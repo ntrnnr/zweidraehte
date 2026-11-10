@@ -48,7 +48,7 @@ use embassy_sync::channel::DynamicSender;
 use crate::buffers::Buffer;
 use crate::config::MAX_APDU_LENGTH_RF;
 use crate::context::{
-    AddressTableContext, IndividualAddressContext, LinkLayerBufferContext, RfDomainAddressContext,
+    AddressTableContext, ApduLengthContext, IndividualAddressContext, LinkLayerBufferContext, RfDomainAddressContext,
     RfRetransmitterContext,
 };
 use crate::layers::linklayers::address_check::{AddressChecker, DeviceAddressChecker};
@@ -214,8 +214,7 @@ where
             context,
             ind_tx,
             conf_tx,
-            history: LfnHistory::new(),
-            tx_lfn: 0,
+            framing: RfFraming::new(),
             _policy: PhantomData,
         };
         async move { ll.run(req_rx).await }
@@ -302,10 +301,12 @@ impl<CTX: RfRetransmitterContext> RetransmitPolicy<CTX> for RetransmitEnabled {
         // §6.1.7.4 RF Repetition Counter: repeat only while RC > 0 and
         // RC > limit, decrementing on this hop. Otherwise discard.
         let rc = meta.rc;
+
         let limit = context.rf_repeat_counter_limit();
         if rc == 0 || rc <= limit {
             return;
         }
+
         let rc_decremented = rc - 1;
 
         // Re-emit the CRC-stripped frame unchanged except for the decremented
@@ -316,6 +317,7 @@ impl<CTX: RfRetransmitterContext> RetransmitPolicy<CTX> for RetransmitEnabled {
         if telegram.len() <= rf::LPCI1_IDX {
             return;
         }
+
         let mut out = [0u8; RF_FRAME_BUF];
         let n = telegram.len().min(out.len());
         out[..n].copy_from_slice(&telegram[..n]);
@@ -337,8 +339,7 @@ struct KnxRfLinkLayer<'a, R: RfTransceiver, CTX, P> {
     context: &'a CTX,
     ind_tx: DynamicSender<'a, IndicationMessage<Buffer<'static>>>,
     conf_tx: DynamicSender<'a, ConfirmationMessage<Buffer<'static>>>,
-    history: LfnHistory,
-    tx_lfn: u8,
+    framing: RfFraming,
     _policy: PhantomData<P>,
 }
 
@@ -383,130 +384,24 @@ where
         }
     }
 
-    /// Decode, filter (frame type, Domain Address, LFN), and forward a received
-    /// telegram up to the network layer as an `L_Data.ind`.
+    /// Decode and filter a received telegram ([`RfFraming::receive`]),
+    /// repeat it where the policy says so, and forward it up to the network
+    /// layer as an `L_Data.ind` when it is for this device.
     async fn handle_received(&mut self, telegram: &[u8]) {
         let mut internal = [0u8; RF_FRAME_BUF];
-        let meta = match rf::rf_to_knx_message(telegram, &mut internal) {
-            Ok(meta) => meta,
-            Err(e) => {
-                trace!("KNX-RF: undecodable frame dropped: {:?}", e);
-                return;
-            }
-        };
-
-        // Only KNX RF-Ready asynchronous data frames (frame-type nibble 0x0,
-        // 0x8, 0x9). BiBat / RF-Multi control frames are not handled.
-        if !matches!(meta.frame_type, 0x0 | 0x8 | 0x9) {
-            trace!("KNX-RF: non-RF-Ready frame type {:#x} dropped", meta.frame_type);
-            return;
-        }
-
-        // RF-Ready here supports ordinary addressing, not LTE. Reject unknown
-        // formats before repeating or delivering them (03/03/02 §2.2.4).
-        if KnxMessageBuffer::from_buffer(internal.as_slice()).ctrl2_field().extended_frame_format() != 0 {
-            return;
-        }
-
-        // Domain-Address acceptance (KNX 03/02/05 §6.1.5.3). A domain-addressed
-        // frame (AET=1) must carry our Domain Address; otherwise it belongs to a
-        // different installation and is discarded here at the DLL. Serial-
-        // addressed frames (AET=0) are system broadcasts or group frames bearing
-        // the sender's KNX Serial Number — no domain check applies; group
-        // membership is filtered by the application layer.
-        let foreign_domain = meta.aet && meta.sn_or_doa != self.context.rf_domain_address();
-
-        if foreign_domain {
-            trace!("KNX-RF: frame for foreign domain dropped");
-            return;
-        }
-
-        // Drop frames we originated ourselves. On KNX-RF a device hears its own
-        // telegrams come back — repeated by a retransmitter on the domain (the
-        // source IA is preserved across retransmission), or directly when
-        // another device still shares our individual address (e.g. the default
-        // 15.15.255 before programming). TP1 never receives its own sent frames,
-        // so the network layer's duplication check assumes a self-sourced frame
-        // means a cloned IA; on RF that is normal traffic. Dropping it here also
-        // stops the application from reprocessing its own telegrams and stops a
-        // combined end-device/retransmitter from re-repeating its own frames.
-        let src = u16::from_be_bytes([internal[1], internal[2]]);
-        if IndividualAddress::from_bytes(&[internal[1], internal[2]]) == self.context.individual_address() {
-            trace!("KNX-RF: own-source frame (echo) dropped");
-            return;
-        }
-
-        // LFN duplicate suppression (KNX 03/02/05 §6.1.4.3), aged by wall-clock.
-        // A single shared history serves both the receiver dedup (§6.1.4.3.3)
-        // and the retransmitter History List (§6.1.7.3): both key on
-        // (sender, LFN) and cap at 7 entries, so one `is_duplicate` call —
-        // which also records the frame — gates both paths below.
         let now_ms = embassy_time::Instant::now().as_millis();
-        let dup = self.history.is_duplicate(&meta.sn_or_doa, src, meta.lfn, now_ms);
+
+        let Some(received) = self.framing.receive(self.context, telegram, &mut internal, now_ms) else { return };
 
         // Retransmit (§6.1.7) before up-delivery, for timely repeating. For the
         // default `NoRetransmit` policy this is a monomorphised no-op.
-        P::maybe_retransmit(&mut self.radio, dup, telegram, &meta, self.context).await;
+        P::maybe_retransmit(&mut self.radio, received.duplicate, telegram, &received.meta, self.context).await;
 
-        if dup {
-            trace!("KNX-RF: duplicate LFN {} from {:#06x} dropped", meta.lfn, src);
-            return;
-        }
+        let Some(len) = received.deliver else { return };
 
-        // Reject frames longer than the APDU ceiling we advertise, before
-        // copying them into a pool buffer. The codec bounds the decoded frame
-        // only by the scratch-buffer size; our pool buffers are sized to the
-        // advertised MAX_APDU_LENGTH, so a longer internal frame would overflow
-        // the buffer the indication is built in. Like the destination filter,
-        // this runs *after* the retransmit branch — a repeater still forwards
-        // frames it cannot itself receive — and only gates local up-delivery.
-        let max_internal = max_outgoing_msg_len(self.context.max_apdu_length(), false);
-        if meta.internal_len > max_internal {
-            trace!("KNX-RF: over-length frame ({} > {}) dropped from up-delivery", meta.internal_len, max_internal);
-            return;
-        }
-
-        // Destination filtering (KNX 03/02/05 §6.1.5.3 reception): only deliver
-        // frames actually addressed to this device. Unlike TP1 — where the
-        // TP-UART ACKs and accepts by address — RF has no Layer-2 ACK, so the
-        // link layer must drop foreign-destination frames itself; otherwise
-        // every individual-addressed telegram on the domain reaches the
-        // transport / secure application layer and (for secure devices) fails
-        // MAC verification. This runs *after* the retransmit branch above: a
-        // retransmitter still repeats frames not meant for it.
-        if !self.is_destination_local(&internal) {
-            trace!("KNX-RF: frame not addressed to us dropped from up-delivery");
-            return;
-        }
-
-        // Enforce the RF communication-mode rule before local delivery. Keep
-        // retransmission transparent above: a repeater does not apply the
-        // local application's acceptance policy to transit traffic.
-        let packet = KnxMessageBuffer::from_buffer(&internal[..meta.internal_len]);
-        if packet.get_address_type() == AddressType::SystemBroadcast && is_secure_data_without_sbc(packet.buf()) {
-            return;
-        }
-
-        let buffer = self.context.buffer_manager().alloc_from_slice(&internal[..meta.internal_len]).await;
+        let buffer = self.context.buffer_manager().alloc_from_slice(&internal[..len]).await;
         let msg = KnxMessageBuffer::new(buffer, ServiceType::L_Data_Ind);
         self.ind_tx.send(IndicationMessage::indication(msg)).await;
-    }
-
-    /// Whether a received frame's destination targets this device, using the
-    /// shared [`DeviceAddressChecker`]: accept broadcasts (destination
-    /// `0x0000`), group frames whose Group Address is in the loaded address
-    /// table (an empty loaded table accepts all, matching the ETS programming
-    /// window), and individual frames addressed to our own IA.
-    ///
-    /// The internal frame's first six octets (`[ctrl, src_hi, src_lo, dst_hi,
-    /// dst_lo, npci]`) share the standard L_Data header layout the checker
-    /// parses, so the same logic the TP1 link layer uses for its ACK decision
-    /// drives RF up-delivery filtering.
-    fn is_destination_local(&self, internal: &[u8]) -> bool {
-        let Ok(header) = <&[u8; 6]>::try_from(&internal[..6]) else {
-            return false;
-        };
-        DeviceAddressChecker::new(self.context).should_ack(header)
     }
 
     /// Encode and transmit an `L_Data.req` from the network layer, then confirm.
@@ -516,22 +411,20 @@ where
         if msg.service_type() != ServiceType::L_Data_Req {
             warn!("KNX-RF: unhandled request service type {:?}", msg.service_type());
             self.conf_tx.send(msg.error().build()).await;
+
             return;
         }
 
         let internal = &msg.buf()[..msg.len()];
-        let (aet, block1) = self.tx_block1(internal);
 
-        let lfn = self.next_lfn();
         let mut telegram = [0u8; RF_FRAME_BUF];
-        // We currently listen continuously. Semi-directional operation would
-        // report its live Bidirectional Mode here (03/02/05 §6.7), never a fixed
-        // device-direction type. TODO: implement that mode and its RX scheduling.
-        let result = match rf::knx_message_to_rf(internal, &block1, aet, lfn, TX_REPEAT_COUNTER, false, &mut telegram) {
+
+        let result = match self.framing.encode(self.context, internal, &mut telegram) {
             Ok(n) => self.radio.transmit(&telegram[..n]).await,
             Err(e) => {
                 warn!("KNX-RF: frame encode failed: {:?}", e);
                 self.conf_tx.send(msg.error().build()).await;
+
                 return;
             }
         };
@@ -545,21 +438,189 @@ where
             }
         }
     }
+}
 
-    /// Pick the block-1 address (Domain Address vs. KNX Serial Number) and AET
-    /// for an outgoing internal frame.
-    fn tx_block1(&self, internal: &[u8]) -> (bool, [u8; 6]) {
-        // Multicast addressing follows the profile, not the receiver's power
-        // state (03/02/05 Table 17; 06/01/35 §3.2.3). Our System B RF profile
-        // uses DoA for individual, multicast and installation broadcasts;
-        // only system broadcasts carry the serial number.
-        let system_broadcast =
-            internal[5] & 0x80 != 0 && internal[3] == 0 && internal[4] == 0 && internal[0] & 0x10 == 0;
-        if system_broadcast {
-            (false, self.context.knx_serial_number())
-        } else {
-            (true, self.context.rf_domain_address())
+// ============================================================================
+// RfFraming — the per-telegram link-layer duties, apart from the radio loop
+// ============================================================================
+
+/// What [`RfFraming::receive`] made of one telegram that survived its checks.
+#[derive(Debug, Clone, Copy)]
+pub struct RfReceived {
+    /// The telegram's link-layer metadata, for a retransmit decision.
+    pub meta: rf::RfRxMeta,
+    /// Whether the telegram's (sender, LFN) was seen recently.
+    pub duplicate: bool,
+    /// The length of the internal frame in the output buffer when it is for
+    /// this device's network layer; `None` when it is only of interest to a
+    /// retransmitter (a duplicate, foreign destination, or over-long frame).
+    pub deliver: Option<usize>,
+}
+
+/// The KNX-RF Ready link layer's per-telegram duties: on reception, frame
+/// type, Domain Address and own-source checks, LFN duplicate suppression,
+/// the APDU ceiling, destination filtering and the system-broadcast rule;
+/// on transmission, the block-1 address and the link-layer Frame Number.
+///
+/// [`KnxRfLinkLayer`] runs it between its radio and the network layer. It is
+/// public so that a link layer over another transport (a conformance test's
+/// IPC channel standing in for the radio) runs the same RF behaviour.
+pub struct RfFraming {
+    history: LfnHistory,
+    tx_lfn: u8,
+}
+
+impl Default for RfFraming {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RfFraming {
+    /// No telegram seen or sent yet.
+    pub const fn new() -> Self {
+        Self { history: LfnHistory::new(), tx_lfn: 0 }
+    }
+
+    /// Decode `telegram` into the internal frame format in `internal` and
+    /// apply the reception checks, at `now_ms` for the duplicate history.
+    /// `None` for a telegram that is dropped outright.
+    pub fn receive<CTX>(
+        &mut self,
+        context: &CTX,
+        telegram: &[u8],
+        internal: &mut [u8],
+        now_ms: u64,
+    ) -> Option<RfReceived>
+    where
+        CTX: ApduLengthContext + RfDomainAddressContext + IndividualAddressContext + AddressTableContext,
+    {
+        let meta = match rf::rf_to_knx_message(telegram, internal) {
+            Ok(meta) => meta,
+            Err(e) => {
+                trace!("KNX-RF: undecodable frame dropped: {:?}", e);
+
+                return None;
+            }
+        };
+
+        // Only KNX RF-Ready asynchronous data frames (frame-type nibble 0x0,
+        // 0x8, 0x9). BiBat / RF-Multi control frames are not handled.
+        if !matches!(meta.frame_type, 0x0 | 0x8 | 0x9) {
+            trace!("KNX-RF: non-RF-Ready frame type {:#x} dropped", meta.frame_type);
+
+            return None;
         }
+
+        // RF-Ready here supports ordinary addressing, not LTE. Reject unknown
+        // formats before repeating or delivering them (03/03/02 §2.2.4).
+        if KnxMessageBuffer::from_buffer(&*internal).ctrl2_field().extended_frame_format() != 0 {
+            return None;
+        }
+
+        // Domain-Address acceptance (KNX 03/02/05 §6.1.5.3). A domain-addressed
+        // frame (AET=1) must carry our Domain Address; otherwise it belongs to a
+        // different installation and is discarded here at the DLL. Serial-
+        // addressed frames (AET=0) are system broadcasts or group frames bearing
+        // the sender's KNX Serial Number — no domain check applies; group
+        // membership is filtered by the application layer.
+        let foreign_domain = meta.aet && meta.sn_or_doa != context.rf_domain_address();
+
+        if foreign_domain {
+            trace!("KNX-RF: frame for foreign domain dropped");
+
+            return None;
+        }
+
+        // Drop frames we originated ourselves. On KNX-RF a device hears its own
+        // telegrams come back — repeated by a retransmitter on the domain (the
+        // source IA is preserved across retransmission), or directly when
+        // another device still shares our individual address (e.g. the default
+        // 15.15.255 before programming). TP1 never receives its own sent frames,
+        // so the network layer's duplication check assumes a self-sourced frame
+        // means a cloned IA; on RF that is normal traffic. Dropping it here also
+        // stops the application from reprocessing its own telegrams and stops a
+        // combined end-device/retransmitter from re-repeating its own frames.
+        let src = u16::from_be_bytes([internal[1], internal[2]]);
+
+        if IndividualAddress::from_bytes(&[internal[1], internal[2]]) == context.individual_address() {
+            trace!("KNX-RF: own-source frame (echo) dropped");
+
+            return None;
+        }
+
+        // LFN duplicate suppression (KNX 03/02/05 §6.1.4.3), aged by wall-clock.
+        // A single shared history serves both the receiver dedup (§6.1.4.3.3)
+        // and the retransmitter History List (§6.1.7.3): both key on
+        // (sender, LFN) and cap at 7 entries, so one `is_duplicate` call —
+        // which also records the frame — gates both paths below.
+        let dup = self.history.is_duplicate(&meta.sn_or_doa, src, meta.lfn, now_ms);
+
+        // The checks below gate only local up-delivery: a retransmitter
+        // still repeats what they drop, so the caller gets the metadata.
+        let only_retransmit = Some(RfReceived { meta, duplicate: dup, deliver: None });
+
+        if dup {
+            trace!("KNX-RF: duplicate LFN {} from {:#06x} dropped", meta.lfn, src);
+
+            return only_retransmit;
+        }
+
+        // Reject frames longer than the APDU ceiling we advertise, before
+        // copying them into a pool buffer. The codec bounds the decoded frame
+        // only by the scratch-buffer size; our pool buffers are sized to the
+        // advertised MAX_APDU_LENGTH, so a longer internal frame would overflow
+        // the buffer the indication is built in. Like the destination filter,
+        // this runs *after* the retransmit branch — a repeater still forwards
+        // frames it cannot itself receive — and only gates local up-delivery.
+        let max_internal = max_outgoing_msg_len(context.max_apdu_length(), false);
+        if meta.internal_len > max_internal {
+            trace!("KNX-RF: over-length frame ({} > {}) dropped from up-delivery", meta.internal_len, max_internal);
+
+            return only_retransmit;
+        }
+
+        // Destination filtering (KNX 03/02/05 §6.1.5.3 reception): only deliver
+        // frames actually addressed to this device. Unlike TP1 — where the
+        // TP-UART ACKs and accepts by address — RF has no Layer-2 ACK, so the
+        // link layer must drop foreign-destination frames itself; otherwise
+        // every individual-addressed telegram on the domain reaches the
+        // transport / secure application layer and (for secure devices) fails
+        // MAC verification. This runs *after* the retransmit branch above: a
+        // retransmitter still repeats frames not meant for it.
+        if !is_destination_local(context, internal) {
+            trace!("KNX-RF: frame not addressed to us dropped from up-delivery");
+
+            return only_retransmit;
+        }
+
+        // Enforce the RF communication-mode rule before local delivery. Keep
+        // retransmission transparent above: a repeater does not apply the
+        // local application's acceptance policy to transit traffic.
+        let packet = KnxMessageBuffer::from_buffer(&internal[..meta.internal_len]);
+        if packet.get_address_type() == AddressType::SystemBroadcast && is_secure_data_without_sbc(packet.buf()) {
+            return only_retransmit;
+        }
+
+        Some(RfReceived { meta, duplicate: false, deliver: Some(meta.internal_len) })
+    }
+
+    /// Encode the internal frame `internal` as a telegram into `telegram`,
+    /// returning its length: the device's Domain Address in block 1, or its
+    /// KNX Serial Number for a system broadcast, and the next Frame Number.
+    pub fn encode<CTX: RfDomainAddressContext>(
+        &mut self,
+        context: &CTX,
+        internal: &[u8],
+        telegram: &mut [u8],
+    ) -> Result<usize, rf::RfError> {
+        let (aet, block1) = tx_block1(context, internal);
+        let lfn = self.next_lfn();
+
+        // We currently listen continuously. Semi-directional operation would
+        // report its live Bidirectional Mode here (03/02/05 §6.7), never a fixed
+        // device-direction type. TODO: implement that mode and its RX scheduling.
+        rf::knx_message_to_rf(internal, &block1, aet, lfn, TX_REPEAT_COUNTER, false, telegram)
     }
 
     /// Advance and return the per-device link-layer Frame Number (mod 8).
@@ -567,6 +628,36 @@ where
         self.tx_lfn = (self.tx_lfn + 1) & 0x07;
         self.tx_lfn
     }
+}
+
+/// Whether a received frame's destination targets this device, using the
+/// shared [`DeviceAddressChecker`]: accept broadcasts (destination
+/// `0x0000`), group frames whose Group Address is in the loaded address
+/// table (an empty loaded table accepts all, so a device stays reachable
+/// while it is programmed), and individual frames addressed to our own IA.
+///
+/// The internal frame's first six octets (`[ctrl, src_hi, src_lo, dst_hi,
+/// dst_lo, npci]`) share the standard L_Data header layout the checker
+/// parses, so the same logic the TP1 link layer uses for its ACK decision
+/// drives RF up-delivery filtering.
+fn is_destination_local<CTX: IndividualAddressContext + AddressTableContext>(context: &CTX, internal: &[u8]) -> bool {
+    let Ok(header) = <&[u8; 6]>::try_from(&internal[..6]) else {
+        return false;
+    };
+
+    DeviceAddressChecker::new(context).should_ack(header)
+}
+
+/// Pick the block-1 address (Domain Address vs. KNX Serial Number) and AET
+/// for an outgoing internal frame.
+fn tx_block1<CTX: RfDomainAddressContext>(context: &CTX, internal: &[u8]) -> (bool, [u8; 6]) {
+    // Multicast addressing follows the profile, not the receiver's power
+    // state (03/02/05 Table 17; 06/01/35 §3.2.3). Our System B RF profile
+    // uses DoA for individual, multicast and installation broadcasts;
+    // only system broadcasts carry the serial number.
+    let system_broadcast = internal[5] & 0x80 != 0 && internal[3] == 0 && internal[4] == 0 && internal[0] & 0x10 == 0;
+
+    if system_broadcast { (false, context.knx_serial_number()) } else { (true, context.rf_domain_address()) }
 }
 
 #[cfg(test)]
@@ -638,6 +729,7 @@ mod tests {
     fn link_layer_transmits_and_receives_with_live_domain() {
         // Buffers sent through the stack channels require static backing memory.
         let pool = Box::leak(Box::new([[0u8; 96]; 1]));
+
         // SAFETY: the leaked pool outlives every buffer and the manager.
         let manager = Box::leak(Box::new(unsafe { BufferManager::new(pool) }));
         let ctx = TxContext {
@@ -652,8 +744,7 @@ mod tests {
             context: &ctx,
             ind_tx: indications.dyn_sender(),
             conf_tx: confirmations.dyn_sender(),
-            history: LfnHistory::new(),
-            tx_lfn: 0,
+            framing: RfFraming::new(),
             _policy: PhantomData,
         };
 
@@ -661,6 +752,7 @@ mod tests {
         // layer was constructed (as when ETS writes the RF Medium Object).
         for domain in [ctx.domain.get(), [9, 8, 7, 6, 5, 4]] {
             ctx.domain.set(domain);
+
             for (ctrl, npdu, dst, aet) in [
                 (CTRL_NORMAL, NPDU_INDIVIDUAL, 0x1003u16, true),
                 (CTRL_NORMAL, NPDU_GROUP, 0x0100, true),
@@ -672,11 +764,14 @@ mod tests {
                 let buffer = ctx.buffers.try_alloc_from_slice(&internal).expect("previous confirmation released");
                 let request = RequestMessage::request(KnxMessageBuffer::new(buffer, ServiceType::L_Data_Req));
                 block_on(layer.handle_request(request));
+
                 let confirmation = confirmations.try_receive().expect("request confirmed");
+
                 assert_eq!(confirmation.service_type(), ServiceType::L_Data_Con);
                 assert_eq!(confirmation.ctrl_field().c(), Confirm::NoError);
 
                 let address = if aet { domain } else { ctx.knx_serial_number() };
+
                 let lfn = (layer.radio.tx_count as u8) & 7;
                 let lpci = (npdu & 0x80) | 0x60 | (lfn << 1) | u8::from(aet);
                 let mut expected = [
@@ -684,23 +779,29 @@ mod tests {
                     0xc4,
                 ];
                 expected[4..10].copy_from_slice(&address);
+
                 assert_eq!(&layer.radio.last[..layer.radio.last_len], &expected);
             }
         }
+
         assert_eq!(layer.radio.tx_count, 8);
 
         // The same link layer receives addressed telegrams from a peer in either
         // receive mode. Its Unidir bit describes the peer, not our capabilities.
         let peer_message = [CTRL_NORMAL, 0x12, 0x03, 0x12, 0x01, NPDU_INDIVIDUAL, 0x00, 0x80, 0x0c, 0xc4];
+
         for eff in 1..16 {
             let mut unsupported = peer_message;
             unsupported[5] |= eff;
+
             let mut telegram = [0u8; 32];
             let len = rf::knx_message_to_rf(&unsupported, &ctx.domain.get(), true, 1, 6, false, &mut telegram)
                 .expect("codec retains unsupported EFF");
             block_on(layer.handle_received(&telegram[..len]));
+
             assert!(indications.try_receive().is_err());
         }
+
         for (lfn, unidir) in [(1, true), (2, false)] {
             let mut telegram = [0u8; 32];
             let len = rf::knx_message_to_rf(&peer_message, &ctx.domain.get(), true, lfn, 6, unidir, &mut telegram)
@@ -708,6 +809,7 @@ mod tests {
             block_on(layer.handle_received(&telegram[..len]));
 
             let indication = indications.try_receive().expect("addressed peer telegram delivered");
+
             assert_eq!(indication.service_type(), ServiceType::L_Data_Ind);
             assert_eq!(&indication.buf()[..indication.len()], &peer_message);
         }
@@ -720,6 +822,7 @@ mod tests {
         use zweidraehte_proto::messages::knx::{ApciCode, DestinationAddress};
 
         let pool = Box::leak(Box::new([[0u8; 96]; 1]));
+
         // SAFETY: the leaked pool outlives all received buffers.
         let manager = Box::leak(Box::new(unsafe { BufferManager::new(pool) }));
         let ctx = TxContext {
@@ -734,30 +837,37 @@ mod tests {
             context: &ctx,
             ind_tx: indications.dyn_sender(),
             conf_tx: confirmations.dyn_sender(),
-            history: LfnHistory::new(),
-            tx_lfn: 0,
+            framing: RfFraming::new(),
             _policy: PhantomData,
         };
 
         let mut lfn = 0;
+
         for destination in [DestinationAddress::Broadcast, DestinationAddress::SystemBroadcast] {
             for service in [SecureServiceType::Data, SecureServiceType::SyncRequest, SecureServiceType::SyncResponse] {
                 for confidentiality in [false, true] {
                     if service != SecureServiceType::Data && !confidentiality {
                         continue;
                     }
+
                     for sbc in [false, true] {
                         let scf =
                             SecurityControlField { service, system_broadcast: sbc, confidentiality, tool_access: true };
                         let internal = secure_frame(destination, scf);
+
                         let aet = destination == DestinationAddress::Broadcast;
+
                         let block1 = if aet { ctx.domain.get() } else { ctx.knx_serial_number() };
+
                         let mut telegram = [0; RF_FRAME_BUF];
                         let len = rf::knx_message_to_rf(&internal, &block1, aet, lfn, 6, false, &mut telegram)
                             .expect("valid RF telegram");
+
                         lfn = (lfn + 1) % 8;
                         block_on(layer.handle_received(&telegram[..len]));
+
                         let accepted = indications.try_receive().is_ok();
+
                         assert_eq!(
                             accepted,
                             aet || service != SecureServiceType::Data || sbc,
@@ -776,10 +886,12 @@ mod tests {
             tool_access: true,
         });
         KnxMessageBuffer::from_buffer(plain.as_mut_slice()).set_apci_code(ApciCode::IndividualAddressRead);
+
         let mut telegram = [0; RF_FRAME_BUF];
         let len = rf::knx_message_to_rf(&plain, &ctx.knx_serial_number(), false, lfn, 6, false, &mut telegram)
             .expect("plain RF broadcast");
         block_on(layer.handle_received(&telegram[..len]));
+
         assert!(indications.try_receive().is_ok());
     }
 
