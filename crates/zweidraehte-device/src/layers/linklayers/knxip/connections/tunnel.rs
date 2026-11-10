@@ -13,13 +13,17 @@
 //!
 //! ## Frame flow
 //!
-//! Client → server: `TunnelingRequest` with cEMI `L_Data.req` → ACK'd and
-//! injected into the network layer via `DataFrameAction::AckAndInject`.
-//! Source address 0x0000 in the cEMI is replaced with the connection's IA.
+//! Client → server: `TunnelingRequest` with cEMI `L_Data.req` → ACK'd (UDP
+//! only, 03/08/04 §2.6) and handed to the KNX/IP runtime via
+//! `DataFrameAction::Inject`, which sends it on the KNX subnetwork and
+//! answers with `L_Data.con`. Source address 0x0000 in the cEMI is replaced
+//! with the connection's IA.
 //!
-//! Server → client: Bus indications are forwarded by the composite link layer
-//! (Phase 3/4) — this handler provides the slot and sequence state but the
-//! actual forwarding is driven externally.
+//! Server → client: frames on the KNX subnetwork are forwarded by the
+//! connection manager, to the channels [`channels_for_bus_indication`]
+//! selects; this handler provides the slot state.
+//!
+//! [`channels_for_bus_indication`]: TunnelConnectionHandler::channels_for_bus_indication
 //!
 //! ## Feature services (spec §4.6)
 //!
@@ -41,6 +45,7 @@ use embassy_time::Instant;
 
 use crate::buffers::DynBufferManager;
 use zweidraehte_proto::address::IndividualAddress;
+use zweidraehte_proto::encoding::cemi::CemiMessageCode;
 use zweidraehte_proto::messages::knxip::substructs::{CRD, CRI, TunnelingCRD, TunnelingLayer, TunnelingSlotInfo};
 use zweidraehte_proto::messages::knxip::{
     ConnectionStatus, KNXnetIPServiceType, TunnelingAck, TunnelingAckBuilder, TunnelingFeatureGet,
@@ -196,8 +201,10 @@ impl<'a, A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelC
         if cemi_data.len() < 2 {
             return channels;
         }
+
         let add_info_len = cemi_data[1] as usize;
         let ctrl2_offset = 2 + add_info_len + 1; // skip mc + add_info_len + add_info + ctrl1
+
         let dst_offset = ctrl2_offset + 1 + 2; // skip ctrl2 + src(2)
 
         if cemi_data.len() < dst_offset + 2 {
@@ -220,6 +227,7 @@ impl<'a, A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelC
             // Individual address: forward only to the connection whose IA matches.
             let dst_addr = IndividualAddress::from_bytes(&[dst_hi, dst_lo]);
             let (addresses, count) = self.current_addresses();
+
             if let Some(channel_id) = self.active_channel_for_address(&addresses[..count], dst_addr) {
                 let _ = channels.push(channel_id);
             }
@@ -241,18 +249,28 @@ impl<'a, A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelC
             .find_map(|(&slot_addr, &channel)| channel.filter(|_| slot_addr == addr))
     }
 
-    /// Build a TunnelingAck as a `PendingResponse`.
-    fn build_ack(
-        channel_id: u8,
+    /// The TUNNELLING_ACK (E_NO_ERROR) for a received request, if the
+    /// connection's transport has one: TCP has none (03/08/04 §2.6.2).
+    fn ack(
         sequence_counter: u8,
-        status: ConnectionStatus,
         conn: &ConnectionContext,
         buffer_manager: &DynBufferManager<'static>,
-    ) -> Option<PendingResponse> {
-        let builder = TunnelingAckBuilder::new(channel_id, sequence_counter, status);
-        let mut buffer = buffer_manager.try_alloc()?;
+    ) -> Result<Option<PendingResponse>, ServerError> {
+        if matches!(conn.transport, ConnectionTransport::Tcp { .. }) {
+            return Ok(None);
+        }
+
+        let builder = TunnelingAckBuilder::new(conn.channel_id, sequence_counter, ConnectionStatus::NoError);
+
+        let Some(mut buffer) = buffer_manager.try_alloc() else {
+            warn!("Tunnel: no buffer for ACK (channel {})", conn.channel_id);
+
+            return Err(ServerError::InternalError);
+        };
+
         buffer.serialize(&builder);
-        Some(PendingResponse { buffer, target: conn.response_target() })
+
+        Ok(Some(PendingResponse { buffer, target: conn.response_target() }))
     }
 
     /// Handle a tunneling feature GET request.
@@ -485,6 +503,7 @@ impl<A: IpAdditionalIndividualAddressContext + Copy, const N: usize> ConnectionT
         if data.len() < 6 + 4 {
             return Err(ServerError::InvalidMessage);
         }
+
         let service_type_raw = u16::from_be_bytes([data[2], data[3]]);
         let service_type = KNXnetIPServiceType::from(service_type_raw);
 
@@ -501,6 +520,7 @@ impl<A: IpAdditionalIndividualAddressContext + Copy, const N: usize> ConnectionT
 
     fn on_data_ack(&mut self, _channel_id: u8, data: &[u8], conn: &mut ConnectionContext) -> Result<(), ServerError> {
         let mut buf = data;
+
         let ack = match buf.parse::<TunnelingAck>() {
             Ok(a) => a,
             Err(_) => return Err(ServerError::ParseError),
@@ -508,33 +528,14 @@ impl<A: IpAdditionalIndividualAddressContext + Copy, const N: usize> ConnectionT
 
         conn.last_activity = Instant::now();
 
-        // Verify the ACK matches our pending outgoing frame.
-        if let Some(pending) = &conn.pending_ack {
-            if ack.sequence_counter == pending.sequence_counter {
-                if ack.status == ConnectionStatus::NoError {
-                    trace!(
-                        "TunnelingAck: channel={}, seq={} — acknowledged",
-                        ack.communication_channel_id, ack.sequence_counter
-                    );
-                } else {
-                    warn!(
-                        "TunnelingAck: channel={}, seq={}, error status {:?}",
-                        ack.communication_channel_id, ack.sequence_counter, ack.status
-                    );
-                }
-                conn.pending_ack = None;
-            } else {
-                warn!(
-                    "TunnelingAck: channel={}, seq={} doesn't match pending seq {}",
-                    ack.communication_channel_id, ack.sequence_counter, pending.sequence_counter
-                );
-            }
-        } else {
-            trace!(
-                "TunnelingAck: channel={}, seq={} (no pending frame)",
-                ack.communication_channel_id, ack.sequence_counter
+        if ack.status != ConnectionStatus::NoError {
+            warn!(
+                "TunnelingAck: channel={}, seq={}, error status {:?}",
+                ack.communication_channel_id, ack.sequence_counter, ack.status
             );
         }
+
+        conn.acknowledge(ack.sequence_counter, ack.status == ConnectionStatus::NoError);
 
         Ok(())
     }
@@ -573,8 +574,8 @@ impl<A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelConne
     /// Handle a `TunnelingRequest` containing a cEMI L_Data frame.
     ///
     /// The cEMI frame is extracted, source address substitution is applied
-    /// (src 0x0000 → connection IA), and the frame is injected into the
-    /// network layer via `AckAndInject`.
+    /// (src 0x0000 → connection IA), and the frame is returned as a
+    /// `TunnelFrame` for the runtime to deliver.
     async fn handle_tunneling_request(
         &mut self,
         data: &[u8],
@@ -582,6 +583,7 @@ impl<A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelConne
         buffer_manager: &DynBufferManager<'static>,
     ) -> Result<DataFrameAction, ServerError> {
         let mut buf = data;
+
         let request = match buf.parse::<TunnelingRequest>() {
             Ok(req) => req,
             Err(_) => return Err(ServerError::ParseError),
@@ -590,118 +592,88 @@ impl<A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelConne
         let sequence_counter = request.sequence_counter;
         let expected_seq = conn.recv_sequence_counter;
 
-        // Sequence counter validation (UDP only, per spec §4.4.7).
+        // Sequence counter validation, UDP only: over TCP the receiver does
+        // not evaluate it (03/08/04 §2.6.2).
         let is_tcp = matches!(conn.transport, ConnectionTransport::Tcp { .. });
         let is_retransmission = !is_tcp && sequence_counter == expected_seq.wrapping_sub(1);
+
         let is_expected = is_tcp || sequence_counter == expected_seq;
 
+        // Neither expected nor one less: no reply, discard (§2.6.1).
         if !is_expected && !is_retransmission {
             debug!(
-                "Tunnel sequence counter mismatch: got {}, expected {} (channel {})",
+                "Tunnel sequence counter mismatch: got {}, expected {} (channel {}), discarded",
                 sequence_counter, expected_seq, conn.channel_id
             );
-            let ack = Self::build_ack(
-                conn.channel_id,
-                sequence_counter,
-                ConnectionStatus::DataConnectionError,
-                conn,
-                buffer_manager,
-            );
-            return match ack {
-                Some(ack) => Ok(DataFrameAction::AckOnly(ack)),
-                None => {
-                    warn!("Tunnel: no buffer for error ACK (channel {})", conn.channel_id);
-                    Err(ServerError::InternalError)
-                }
-            };
+
+            return Ok(DataFrameAction::Responses(heapless::Vec::new()));
         }
+
+        // One less than expected: acknowledge again, discard (§2.6.1).
+        if is_retransmission {
+            return Ok(DataFrameAction::ack_only(Self::ack(sequence_counter, conn, buffer_manager)?));
+        }
+
+        conn.recv_sequence_counter = expected_seq.wrapping_add(1);
+        conn.last_activity = Instant::now();
+
+        let ack = Self::ack(sequence_counter, conn, buffer_manager)?;
 
         // Extract cEMI payload: everything after KNXnet/IP header (6) + tunneling header (4).
         let cemi_offset = 6 + 4;
+
         let cemi_payload = if data.len() > cemi_offset { &data[cemi_offset..] } else { &[] };
 
-        if is_expected {
-            conn.recv_sequence_counter = expected_seq.wrapping_add(1);
-            conn.last_activity = Instant::now();
+        // Data Link Layer tunnelling carries L_Data.req from the client
+        // (§2.2.1). M_Reset.req and anything else is acknowledged, not sent.
+        // TODO: M_Reset.req should reset the tunnelling connection's cEMI
+        // server; the connection holds no such state yet.
+        if cemi_payload.first().copied() != Some(u8::from(CemiMessageCode::LDataReq)) {
+            debug!("Tunnel: ignoring cEMI message code {:?} (channel {})", cemi_payload.first(), conn.channel_id);
 
-            // Source address substitution: if the cEMI source address is
-            // 0x0000, replace it with the connection's individual address.
-            //
-            // cEMI L_Data format: message code (1) + additional info length (1)
-            // + [additional info] + ctrl1 (1) + ctrl2 (1) + source (2) + dest (2) + ...
-            //
-            // For standard L_Data.req (mc=0x11), the source address is at
-            // offset 4 after message code + add.info.len + add.info.
-            let slot_idx = self.slot_index_for_channel(conn.channel_id);
-            let connection_ia = slot_idx.and_then(|i| self.slot_address(i));
-
-            // The connection's element of PID_ADDITIONAL_INDIVIDUAL_ADDRESSES
-            // was removed while it was open. It has no address to send with,
-            // so acknowledge the request (it arrived in sequence) and drop it.
-            // TODO: the spec does not say what happens to such a connection;
-            // disconnecting it would let the client reconnect to a free slot.
-            if slot_idx.is_some() && connection_ia.is_none() {
-                warn!("Tunnel: slot address removed - ACK but dropping frame (channel {})", conn.channel_id);
-                let ack =
-                    Self::build_ack(conn.channel_id, sequence_counter, ConnectionStatus::NoError, conn, buffer_manager);
-                return match ack {
-                    Some(ack) => Ok(DataFrameAction::AckOnly(ack)),
-                    None => {
-                        warn!("Tunnel: no buffer for ACK (channel {})", conn.channel_id);
-                        Err(ServerError::InternalError)
-                    }
-                };
-            }
-
-            let mut cemi_buffer = buffer_manager.alloc_zeroed(cemi_payload.len()).await;
-            cemi_buffer[..cemi_payload.len()].copy_from_slice(cemi_payload);
-
-            // Apply source address substitution if needed.
-            if let Some(ia) = connection_ia {
-                self.apply_source_address_substitution(&mut cemi_buffer, ia);
-            }
-
-            // Reject frames whose APDU exceeds the device's maximum.
-            // cEMI: msg_code(1) + add_info_len(1) + [add_info] + ctrl1(1) + ctrl2(1) + src(2) + dst(2) + npdu_len(1)
-            let add_info_len = if cemi_buffer.len() > 1 { cemi_buffer[1] as usize } else { 0 };
-            let npdu_len_offset = 2 + add_info_len + 6;
-            if cemi_buffer.len() > npdu_len_offset && (cemi_buffer[npdu_len_offset] as u16) > self.max_apdu_length {
-                warn!(
-                    "Tunnel: NPDU length {} exceeds max {} - ACK but dropping frame (channel {})",
-                    cemi_buffer[npdu_len_offset], self.max_apdu_length, conn.channel_id
-                );
-                let ack =
-                    Self::build_ack(conn.channel_id, sequence_counter, ConnectionStatus::NoError, conn, buffer_manager);
-                return match ack {
-                    Some(ack) => Ok(DataFrameAction::AckOnly(ack)),
-                    None => {
-                        warn!("Tunnel: no buffer for ACK (channel {})", conn.channel_id);
-                        Err(ServerError::InternalError)
-                    }
-                };
-            }
-
-            // Build ACK
-            let ack =
-                Self::build_ack(conn.channel_id, sequence_counter, ConnectionStatus::NoError, conn, buffer_manager);
-            let Some(ack) = ack else {
-                warn!("Tunnel: no buffer for ACK (channel {})", conn.channel_id);
-                return Err(ServerError::InternalError);
-            };
-
-            Ok(DataFrameAction::AckAndInject { ack, cemi_buffer })
-        } else {
-            // Retransmission: just re-ACK, don't re-process.
-            let ack =
-                Self::build_ack(conn.channel_id, sequence_counter, ConnectionStatus::NoError, conn, buffer_manager);
-            match ack {
-                Some(ack) => Ok(DataFrameAction::AckOnly(ack)),
-                None => {
-                    warn!("Tunnel: no buffer for retransmit ACK (channel {})", conn.channel_id);
-                    Err(ServerError::InternalError)
-                }
-            }
+            return Ok(DataFrameAction::ack_only(ack));
         }
+
+        // Source address substitution: if the cEMI source address is
+        // 0x0000, replace it with the connection's individual address.
+        let slot_idx = self.slot_index_for_channel(conn.channel_id);
+
+        let connection_ia = slot_idx.and_then(|i| self.slot_address(i));
+
+        // The connection's element of PID_ADDITIONAL_INDIVIDUAL_ADDRESSES
+        // was removed while it was open. It has no address to send with,
+        // so acknowledge the request (it arrived in sequence) and drop it.
+        // TODO: the spec does not say what happens to such a connection;
+        // disconnecting it would let the client reconnect to a free slot.
+        if slot_idx.is_some() && connection_ia.is_none() {
+            warn!("Tunnel: slot address removed - ACK but dropping frame (channel {})", conn.channel_id);
+
+            return Ok(DataFrameAction::ack_only(ack));
+        }
+
+        let mut cemi_buffer = buffer_manager.alloc_zeroed(cemi_payload.len()).await;
+        cemi_buffer[..cemi_payload.len()].copy_from_slice(cemi_payload);
+
+        // Apply source address substitution if needed.
+        if let Some(ia) = connection_ia {
+            self.apply_source_address_substitution(&mut cemi_buffer, ia);
+        }
+
+        // Reject frames whose APDU exceeds the device's maximum.
+        // cEMI: msg_code(1) + add_info_len(1) + [add_info] + ctrl1(1) + ctrl2(1) + src(2) + dst(2) + npdu_len(1)
+        let add_info_len = if cemi_buffer.len() > 1 { cemi_buffer[1] as usize } else { 0 };
+
+        let npdu_len_offset = 2 + add_info_len + 6;
+        if cemi_buffer.len() > npdu_len_offset && (cemi_buffer[npdu_len_offset] as u16) > self.max_apdu_length {
+            warn!(
+                "Tunnel: NPDU length {} exceeds max {} - ACK but dropping frame (channel {})",
+                cemi_buffer[npdu_len_offset], self.max_apdu_length, conn.channel_id
+            );
+
+            return Ok(DataFrameAction::ack_only(ack));
+        }
+
+        Ok(DataFrameAction::Inject { ack, cemi_buffer })
     }
 
     /// Apply source address substitution on a cEMI L_Data frame buffer.
@@ -719,7 +691,9 @@ impl<A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelConne
         if cemi_buf.len() < 2 {
             return;
         }
+
         let add_info_len = cemi_buf[1] as usize;
+
         let src_offset = 2 + add_info_len + 2; // skip mc + add_info_len + add_info + ctrl1 + ctrl2
 
         if cemi_buf.len() < src_offset + 2 {
@@ -727,6 +701,7 @@ impl<A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelConne
         }
 
         let src = [cemi_buf[src_offset], cemi_buf[src_offset + 1]];
+
         if src == [0x00, 0x00] {
             let ia_bytes = connection_ia.as_bytes();
             cemi_buf[src_offset] = ia_bytes[0];
@@ -1080,6 +1055,93 @@ mod tests {
 
         handler.close_connection(9);
         assert!(!occupancy.any_open());
+    }
+
+    /// What the handler makes of a TUNNELLING_REQUEST carrying `cemi`.
+    fn on_request(
+        handler: &mut TunnelConnectionHandler<'_, &Addresses, 2>,
+        conn: &mut ConnectionContext,
+        sequence_counter: u8,
+        cemi: &[u8],
+    ) -> DataFrameAction {
+        let pool = Box::leak(Box::new([[0u8; 64]; 4]));
+
+        // SAFETY: the leaked pool outlives the manager and nothing else uses it.
+        let buffers = Box::leak(Box::new(unsafe { crate::buffers::BufferManager::new(pool) }));
+        let buffers = Box::leak(Box::new(buffers.dyn_buffer_manager()));
+
+        let mut frame = [0u8; 64];
+        let mut cursor = frame.as_mut_slice();
+        let (frame, _) =
+            cursor.serialize(&TunnelingRequestBuilder::with_payload(conn.channel_id, sequence_counter, cemi));
+
+        embassy_futures::block_on(handler.on_data_frame(conn.channel_id, frame, conn, buffers))
+            .expect("the request parses")
+    }
+
+    #[test]
+    fn requests_are_acknowledged_on_udp_in_sequence_only_and_never_on_tcp() {
+        let occupancy = TunnelOccupancy::new();
+        let source = Addresses::new(&[IndividualAddress::new(15, 15, 1)]);
+        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, 0x57b0, 0x0083, 254, &occupancy);
+        let cri = CRI::Tunnel(TunnelingCRI::new(TunnelingLayer::LinkLayer));
+        handler.accept_connection(7, &cri, &ConnectAccess::OPEN).expect("slot available");
+
+        let group_write = [0x11, 0, 0xBC, 0xE0, 0x00, 0x00, 0x00, 0x01, 1, 0x00, 0x81];
+        let reset = [0xF1];
+
+        for transport in [ConnectionTransport::Udp, ConnectionTransport::Tcp { tcp_idx: 0 }] {
+            let udp = matches!(transport, ConnectionTransport::Udp);
+            let endpoint = core::net::SocketAddrV4::new(core::net::Ipv4Addr::LOCALHOST, 3671);
+            let mut conn = ConnectionContext {
+                channel_id: 7,
+                connection_type: zweidraehte_proto::messages::knxip::substructs::ConnectionType::Tunnel,
+                control_endpoint: endpoint,
+                data_endpoint: endpoint,
+                recv_sequence_counter: 0,
+                send_sequence_counter: 0,
+                last_activity: Instant::now(),
+                socket_idx: 0,
+                transport,
+                pending_ack: None,
+                send_queue: heapless::Deque::new(),
+                secure_session_id: None,
+            };
+
+            // In sequence: sent on, with the source stamped, and
+            // acknowledged on UDP only (03/08/04 §2.6).
+            let DataFrameAction::Inject { ack, cemi_buffer } = on_request(&mut handler, &mut conn, 0, &group_write)
+            else {
+                panic!("an L_Data.req in sequence is sent on");
+            };
+
+            assert_eq!(ack.is_some(), udp);
+            assert_eq!(&cemi_buffer[4..6], &[0xFF, 0x01]);
+
+            // The same counter again: on UDP a repetition, acknowledged and
+            // discarded; on TCP the counter is not evaluated (§2.6.2).
+            match on_request(&mut handler, &mut conn, 0, &group_write) {
+                DataFrameAction::Responses(responses) => assert!(udp && responses.len() == 1),
+                DataFrameAction::Inject { ack, .. } => assert!(!udp && ack.is_none()),
+            }
+
+            // Out of sequence: on UDP no reply at all (§2.6.1).
+            match on_request(&mut handler, &mut conn, 5, &group_write) {
+                DataFrameAction::Responses(responses) => assert!(udp && responses.is_empty()),
+                DataFrameAction::Inject { ack, .. } => assert!(!udp && ack.is_none()),
+            }
+
+            // Not an L_Data.req: acknowledged where ACKs exist, not sent.
+            let next = conn.recv_sequence_counter;
+
+            let DataFrameAction::Responses(responses) = on_request(&mut handler, &mut conn, next, &reset) else {
+                panic!("M_Reset.req is not sent on the bus");
+            };
+
+            assert_eq!(responses.len(), usize::from(udp));
+        }
+
+        handler.close_connection(7);
     }
 
     #[test]

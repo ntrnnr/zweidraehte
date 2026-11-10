@@ -18,9 +18,8 @@ use zweidraehte_proto::messages::{
 };
 
 use super::{
-    KnxNetIpContext, KnxNetIpResources, PacketOrigin, PendingResponse, ResponseTarget, ServerContext, ServerError,
-    SubnetConnection, connections,
-    dispatch::{MAX_RETRY_QUEUE_SIZE, PendingRequest},
+    KnxNetIpContext, KnxNetIpResources, PacketOrigin, PendingResponse, ResponseTarget, SubnetConnection, connections,
+    dispatch::{FrameOrigin, MAX_RETRY_QUEUE_SIZE, PendingRequest},
     features::{self, RoutingFeature, TcpFeature},
     secure::{IpSecureFeature, SessionPool},
     services,
@@ -258,6 +257,7 @@ where
                         && config.backbone_key() != [0u8; 16]
                 });
                 let started = <F::IpSecure as IpSecureFeature>::mc_sync_started(&self.mc_timer);
+
                 if secured && !started {
                     // Seed the runtime timer from the durable watermark
                     // before the first sync start, so secure routing
@@ -323,9 +323,9 @@ where
             let next_timer =
                 [self.get_next_retry_time(), heartbeat_time, secure_deadline, mc_deadline].into_iter().flatten().min();
 
-            // Third transport arm: bus bridge indications from the TP1 bus.
+            // Third transport arm: bus bridge events from the TP1 bus.
             // In standalone mode (no bridge), this pends forever.
-            let subnet_ind_future = self.subnet_link.receive_indication();
+            let subnet_event_future = self.subnet_link.receive_event();
 
             // Fourth transport arm: responses from the mandatory cEMI TL bridge.
             let cemi_response_future = self.cemi_response_receiver.receive();
@@ -333,7 +333,7 @@ where
             let transport_future = select4(
                 self.udp_manager.next_event(buffer_manager),
                 <F::Tcp as TcpFeature>::next_event(&mut self.tcp_manager, buffer_manager),
-                subnet_ind_future,
+                subnet_event_future,
                 cemi_response_future,
             );
 
@@ -467,28 +467,23 @@ where
                     Either4::Second(TcpEvent::Closed { tcp_idx, .. }) => {
                         info!("TCP connection {} closed, tearing down KNX/IP channels", tcp_idx);
                         self.connection_manager.on_tcp_closed(tcp_idx);
+
                         // §2.4.2: sessions opened on the stream close
                         // implicitly; their connections share the
                         // stream and died in `on_tcp_closed` above.
                         let _ = <F::IpSecure as IpSecureFeature>::on_tcp_closed(&mut self.secure_sessions, tcp_idx);
                     }
 
-                    // Bus bridge: TP1 bus indication to forward to tunnel clients
-                    Either4::Third(subnet_indication) => {
-                        let forwarded = self
-                            .connection_manager
-                            .forward_bus_indication(&subnet_indication.cemi_data, self.context.buffer_manager());
-
-                        for response in forwarded {
-                            response_channel.send(response).await;
-                        }
-                    }
+                    // Bus bridge: a TP1 frame or a tunnelled frame's
+                    // confirmation for the tunnelling clients.
+                    Either4::Third(subnet_event) => self.on_subnet_event(subnet_event, response_channel).await,
 
                     // cEMI TL response from the Application Layer. Convert
                     // from internal format to cEMI TL wire format and send
                     // as a DeviceConfigurationRequest to the ETS client.
                     Either4::Fourth(cemi_buf) => {
                         let bm = self.context.buffer_manager();
+
                         if let Some(response) = self.connection_manager.send_devmgmt_cemi_frame(&cemi_buf, bm) {
                             self.send_response(response).await;
                         } else {
@@ -497,69 +492,19 @@ where
                     }
                 },
 
-                // Request from the network layer (L_Data.req).
-                //
-                // Only routing can transmit an L_Data.req to the IP side
-                // — tunneling clients send frames to the bus directly via
-                // DevMgmt's `AckAndInject` path, and DevMgmt frames from
-                // the Application Layer are produced through the cEMI TL
-                // bridge (handled in `Either4::Fourth` above), not here.
+                // Request from the network layer (L_Data.req): a frame of
+                // the device's own stack for the KNX subnetwork. Only a
+                // standalone device gets here; in composite mode the bridge
+                // loop sends the stack's frames on the bus.
                 Either4::Second(msg) => {
                     trace!("KNX/IP received request: {:?}", msg);
 
                     match msg.service_type() {
-                        ServiceType::L_Data_Req if F::Routing::supports_requests() => {
+                        ServiceType::L_Data_Req => {
                             debug!("KnxNetIp Link Layer sending L_Data_Req: {:?}", msg);
-
-                            let (addr_buf, addr_count, tunnel_slots) = self.address_and_tunnel_snapshot();
-                            let tunnel_ref = tunnel_slots.as_ref().map(|(len, v)| (*len, v.as_slice()));
-                            // This is an outgoing routing frame, not a reply
-                            // to an incoming UDP packet — socket_idx is unused.
-                            let context =
-                                ServerContext::new(self.context, self.ind_tx, &addr_buf[..addr_count], tunnel_ref, 0);
-
-                            match F::Routing::on_request(&mut self.routing, &msg, &context).await {
-                                Ok(responses) => {
-                                    for response in responses {
-                                        response_channel.send(response).await;
-                                    }
-                                    let inner = msg.into_inner();
-                                    self.conf_tx.send(inner.confirm().build()).await;
-                                }
-                                Err(ServerError::Busy(wait_time)) => {
-                                    if self.retry_queue.len() < MAX_RETRY_QUEUE_SIZE {
-                                        let retry_after = Instant::now() + Duration::from_millis(wait_time as u64);
-                                        let pending = PendingRequest { message: msg, retry_after, retry_count: 0 };
-
-                                        if self.retry_queue.push(pending).is_ok() {
-                                            debug!(
-                                                "Queued message for retry in {}ms (queue size: {})",
-                                                wait_time,
-                                                self.retry_queue.len()
-                                            );
-                                        } else {
-                                            error!("Retry queue push failed unexpectedly");
-                                        }
-                                    } else {
-                                        warn!(
-                                            "Retry queue full ({} messages), cannot queue message",
-                                            MAX_RETRY_QUEUE_SIZE
-                                        );
-                                        let inner = msg.into_inner();
-                                        self.conf_tx.send(inner.error().build()).await;
-                                    }
-                                }
-                                Err(e) => {
-                                    error!("Server error sending request: {:?}", e);
-                                    let inner = msg.into_inner();
-                                    self.conf_tx.send(inner.error().build()).await;
-                                }
-                            }
+                            self.send_on_medium(msg, FrameOrigin::Stack, response_channel).await;
                         }
-                        _ => {
-                            // Unsupported service type or no server supports requests
-                            self.conf_tx.send(msg.into_inner().error().build()).await;
-                        }
+                        _ => self.conf_tx.send(msg.into_inner().error().build()).await,
                     }
                 }
 

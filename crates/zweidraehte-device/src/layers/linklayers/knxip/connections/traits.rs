@@ -21,18 +21,23 @@ pub struct AcceptedConnection {
 
 /// What the connection manager should do after a handler processes a data frame.
 pub enum DataFrameAction {
-    /// Send response frames to the client (ACK + optional data response).
-    /// Used by device management: ACK + M_PropRead.con / M_PropWrite.con.
+    /// Send response frames to the client: the ACK (UDP only), plus any
+    /// data response (device management: M_PropRead.con / M_PropWrite.con).
+    /// Empty when nothing is to be sent, e.g. a TCP frame without response.
     Responses(Vec<PendingResponse, 4>),
-    /// ACK the client and inject a cEMI frame into the KNX stack.
-    /// Used by tunneling: ACK + L_Data forwarded to network layer.
-    /// The `Buffer` contains raw cEMI data (allocated by the handler from
-    /// the buffer manager). The connection manager converts it via
-    /// `KnxMessageBuffer::from_cemi().into_internal()` before sending to
-    /// the network layer.
-    AckAndInject { ack: PendingResponse, cemi_buffer: Buffer<'static> },
-    /// Just ACK (e.g., retransmission that was already processed).
-    AckOnly(PendingResponse),
+    /// ACK the client (UDP only; `None` over TCP, 03/08/04 §2.6.2) and hand
+    /// a tunnelled cEMI L_Data.req to the KNX/IP runtime, which sends it on
+    /// the KNX medium and confirms it to the client. The `Buffer` holds the
+    /// raw cEMI frame (allocated by the handler from the buffer manager).
+    Inject { ack: Option<PendingResponse>, cemi_buffer: Buffer<'static> },
+}
+
+impl DataFrameAction {
+    /// Send only `ack`, if any: a retransmission, or a frame the server
+    /// acknowledges but does not process.
+    pub fn ack_only(ack: Option<PendingResponse>) -> Self {
+        Self::Responses(ack.into_iter().collect())
+    }
 }
 
 /// Trait for connection-type-specific logic.
@@ -184,14 +189,29 @@ pub enum TcpChannelEvent {
 pub struct ConnectionManagerResult {
     pub responses: Vec<PendingResponse, MAX_RESPONSES>,
     pub tcp_events: Vec<TcpChannelEvent, 2>,
+    /// A frame a tunnelling client sent, for the runtime to deliver.
+    pub tunnel_frame: Option<TunnelFrame>,
 }
 
 pub(super) const MAX_RESPONSES: usize = 4;
 
 impl ConnectionManagerResult {
     pub(super) fn responses_only(responses: Vec<PendingResponse, MAX_RESPONSES>) -> Self {
-        Self { responses, tcp_events: Vec::new() }
+        Self { responses, tcp_events: Vec::new(), tunnel_frame: None }
     }
+}
+
+/// A cEMI L_Data.req a tunnelling client sent, with the source address
+/// already substituted (03/08/04 §2.2.2).
+///
+/// The connection manager knows neither the KNX medium nor the local stack,
+/// so it hands the frame to the KNX/IP runtime. The runtime delivers it like
+/// any frame on the KNX subnetwork (to the medium, to the local stack when
+/// addressed to it, and to the other tunnelling clients) and returns an
+/// L_Data.con to `channel_id` once it is sent.
+pub struct TunnelFrame {
+    pub channel_id: u8,
+    pub cemi: Buffer<'static>,
 }
 
 /// Result of [`ConnectionManager::check_ack_timeouts`](super::ConnectionManager::check_ack_timeouts).

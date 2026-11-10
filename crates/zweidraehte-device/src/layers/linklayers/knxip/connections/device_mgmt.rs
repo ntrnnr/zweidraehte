@@ -31,7 +31,6 @@ use zweidraehte_proto::util::packets::{ParseBuffer, SerializeBuffer};
 use super::super::types::{PendingResponse, ServerError};
 use super::{
     AcceptedConnection, ConnectAccess, ConnectionContext, ConnectionTransport, ConnectionTypeHandler, DataFrameAction,
-    PendingAck,
 };
 
 // ============================================================================
@@ -83,16 +82,19 @@ impl<'a, P: PropertyServiceHandler> DeviceMgmtConnectionHandler<'a, P> {
             debug!("Empty cEMI payload");
             ConnectionStatus::DataConnectionError
         })?;
+
         let message_code = CemiMessageCode::from(mc_byte);
 
         // Transport Layer frames (T_Data_Individual.req, T_Data_Connected.req):
         // Convert to internal format and route through the application layer.
         if message_code.is_transport_layer() {
             debug!("cEMI: TL frame {:?} ({} bytes)", message_code, payload.len());
+
             return self.handle_cemi_transport(payload, message_code).await;
         }
 
         debug!("cEMI: Local Management frame {:?} ({} bytes)", message_code, payload.len());
+
         // Local Management frames (M_PropRead/M_PropWrite)
         let mut buf = payload;
         let frame = buf.parse::<CemiLocalMgmt<_>>().map_err(|_| {
@@ -108,6 +110,7 @@ impl<'a, P: PropertyServiceHandler> DeviceMgmtConnectionHandler<'a, P> {
                     "Unknown interface object: type=0x{:04x}, instance={}",
                     frame.object_type, frame.object_instance
                 );
+
                 ConnectionStatus::DataConnectionError
             })?;
 
@@ -118,6 +121,7 @@ impl<'a, P: PropertyServiceHandler> DeviceMgmtConnectionHandler<'a, P> {
             CemiMessageCode::MPropWriteReq => self.handle_prop_write(&frame, object_idx, &mut out)?,
             _ => {
                 debug!("Unsupported cEMI message code: {:?}", frame.message_code);
+
                 return Err(ConnectionStatus::DataConnectionError);
             }
         }
@@ -172,11 +176,17 @@ impl<'a, P: PropertyServiceHandler> DeviceMgmtConnectionHandler<'a, P> {
         status: ConnectionStatus,
         conn: &ConnectionContext,
         buffer_manager: &DynBufferManager<'static>,
-    ) -> PendingResponse {
+    ) -> Option<PendingResponse> {
+        // TCP carries no DEVICE_CONFIGURATION_ACK (03/08/03 §2.3.2).
+        if matches!(conn.transport, ConnectionTransport::Tcp { .. }) {
+            return None;
+        }
+
         let builder = DeviceConfigurationAckBuilder::new(channel_id, sequence_counter, status);
         let mut buffer = buffer_manager.alloc().await;
         buffer.serialize(&builder);
-        PendingResponse { buffer, target: conn.response_target() }
+
+        Some(PendingResponse { buffer, target: conn.response_target() })
     }
 
     fn handle_prop_read(
@@ -301,8 +311,10 @@ impl<P: PropertyServiceHandler> ConnectionTypeHandler for DeviceMgmtConnectionHa
         buffer_manager: &DynBufferManager<'static>,
     ) -> Result<DataFrameAction, ServerError> {
         debug!("DevMgmt raw data ({} bytes): {:?}", data.len(), zweidraehte_util::fmt::Bytes(data));
+
         // Parse the DeviceConfigurationRequest header (consumes KNXnet/IP + connection headers)
         let mut buf = data;
+
         let request = match buf.parse::<DeviceConfigurationRequest>() {
             Ok(req) => req,
             Err(_) => return Err(ServerError::ParseError),
@@ -315,27 +327,23 @@ impl<P: PropertyServiceHandler> ConnectionTypeHandler for DeviceMgmtConnectionHa
         // so sequence counter validation is skipped for TCP connections.
         let is_tcp = matches!(conn.transport, ConnectionTransport::Tcp { .. });
         let is_retransmission = !is_tcp && sequence_counter == expected_seq.wrapping_sub(1);
+
         let is_expected = is_tcp || sequence_counter == expected_seq;
 
+        // An unexpected sequence number gets no ACK; the frame is discarded
+        // (03/08/03 §2.3.2).
         if !is_expected && !is_retransmission {
             debug!(
-                "Sequence counter mismatch: got {}, expected {} (channel {})",
+                "Sequence counter mismatch: got {}, expected {} (channel {}), discarded",
                 sequence_counter, expected_seq, conn.channel_id
             );
-            let ack = self
-                .build_ack(
-                    conn.channel_id,
-                    sequence_counter,
-                    ConnectionStatus::DataConnectionError,
-                    conn,
-                    buffer_manager,
-                )
-                .await;
-            return Ok(DataFrameAction::AckOnly(ack));
+
+            return Ok(DataFrameAction::Responses(heapless::Vec::new()));
         }
 
         // Extract cEMI payload: everything after KNXnet/IP header (6) + connection header (4)
         let cemi_offset = 6 + 4;
+
         let cemi_payload = if data.len() > cemi_offset { &data[cemi_offset..] } else { &[] };
 
         // Process the frame (only if not a retransmission)
@@ -347,7 +355,8 @@ impl<P: PropertyServiceHandler> ConnectionTypeHandler for DeviceMgmtConnectionHa
                 Ok(response) => response,
                 Err(status) => {
                     let ack = self.build_ack(conn.channel_id, sequence_counter, status, conn, buffer_manager).await;
-                    return Ok(DataFrameAction::AckOnly(ack));
+
+                    return Ok(DataFrameAction::ack_only(ack));
                 }
             }
         } else {
@@ -360,11 +369,15 @@ impl<P: PropertyServiceHandler> ConnectionTypeHandler for DeviceMgmtConnectionHa
         // retransmit and we'll try again.
         let mut responses = heapless::Vec::<_, 4>::new();
 
-        // 1. ACK
+        // 1. ACK (UDP only, 03/08/03 §2.3.2)
         let ack_builder =
             DeviceConfigurationAckBuilder::new(conn.channel_id, sequence_counter, ConnectionStatus::NoError);
-        if let Some(mut ack_buffer) = buffer_manager.try_alloc() {
+
+        if is_tcp {
+            // No ACK over TCP.
+        } else if let Some(mut ack_buffer) = buffer_manager.try_alloc() {
             ack_buffer.serialize(&ack_builder);
+
             let _ = responses.push(PendingResponse { buffer: ack_buffer, target: conn.response_target() });
         } else {
             warn!("DevMgmt: skipping ACK for channel {} (no free buffers)", conn.channel_id);
@@ -373,43 +386,28 @@ impl<P: PropertyServiceHandler> ConnectionTypeHandler for DeviceMgmtConnectionHa
         // 2. If handler returned a response, send it as a DeviceConfigurationRequest
         //    (server → client direction) with the cEMI payload embedded.
         if let Some(cemi_response) = response_cemi {
-            let send_seq = conn.send_sequence_counter;
-            conn.send_sequence_counter = send_seq.wrapping_add(1);
-
-            let req_builder =
-                DeviceConfigurationRequestBuilder::with_payload(conn.channel_id, send_seq, &cemi_response);
+            // The connection sets the sequence counter when it sends it.
+            let req_builder = DeviceConfigurationRequestBuilder::with_payload(conn.channel_id, 0, &cemi_response);
 
             if let Some(mut resp_buffer) = buffer_manager.try_alloc() {
                 resp_buffer.serialize(&req_builder);
-                let target = conn.response_target();
 
-                // For UDP connections, save a copy for retransmission if the
-                // client doesn't ACK within the timeout. If no buffer is
-                // available for the copy, fall back to fire-and-forget.
-                if matches!(conn.transport, ConnectionTransport::Udp)
-                    && let Some(retransmit_buffer) = buffer_manager.try_alloc_from_slice(&resp_buffer)
-                {
-                    conn.pending_ack = Some(PendingAck {
-                        sequence_counter: send_seq,
-                        buffer: retransmit_buffer,
-                        target,
-                        sent_at: Instant::now(),
-                        attempt: 0,
-                    });
+                if let Some(response) = conn.send_data_frame(resp_buffer, buffer_manager) {
+                    let _ = responses.push(response);
                 }
-
-                let _ = responses.push(PendingResponse { buffer: resp_buffer, target });
             } else {
                 warn!("DevMgmt: skipping data response for channel {} (no free buffers)", conn.channel_id);
             }
         }
 
         debug!("DevMgmt on_data_frame: returning {} response(s)", responses.len());
+
         Ok(DataFrameAction::Responses(responses))
     }
 
     fn on_data_ack(&mut self, _channel_id: u8, data: &[u8], conn: &mut ConnectionContext) -> Result<(), ServerError> {
         let mut buf = data;
+
         let ack = match buf.parse::<DeviceConfigurationAck>() {
             Ok(a) => a,
             Err(_) => return Err(ServerError::ParseError),
@@ -417,35 +415,14 @@ impl<P: PropertyServiceHandler> ConnectionTypeHandler for DeviceMgmtConnectionHa
 
         conn.last_activity = Instant::now();
 
-        // Verify the ACK matches our pending outgoing frame.
-        if let Some(pending) = &conn.pending_ack {
-            if ack.sequence_counter == pending.sequence_counter {
-                if ack.status == ConnectionStatus::NoError {
-                    trace!(
-                        "DeviceConfigurationAck: channel={}, seq={} — acknowledged",
-                        ack.communication_channel_id, ack.sequence_counter
-                    );
-                } else {
-                    warn!(
-                        "DeviceConfigurationAck: channel={}, seq={}, error status {:?}",
-                        ack.communication_channel_id, ack.sequence_counter, ack.status
-                    );
-                }
-                // Clear the pending frame — either successfully ACKed or
-                // explicitly rejected (don't retransmit a rejected frame).
-                conn.pending_ack = None;
-            } else {
-                warn!(
-                    "DeviceConfigurationAck: channel={}, seq={} doesn't match pending seq {}",
-                    ack.communication_channel_id, ack.sequence_counter, pending.sequence_counter
-                );
-            }
-        } else {
-            trace!(
-                "DeviceConfigurationAck: channel={}, seq={} (no pending frame)",
-                ack.communication_channel_id, ack.sequence_counter
+        if ack.status != ConnectionStatus::NoError {
+            warn!(
+                "DeviceConfigurationAck: channel={}, seq={}, error status {:?}",
+                ack.communication_channel_id, ack.sequence_counter, ack.status
             );
         }
+
+        conn.acknowledge(ack.sequence_counter, ack.status == ConnectionStatus::NoError);
 
         Ok(())
     }

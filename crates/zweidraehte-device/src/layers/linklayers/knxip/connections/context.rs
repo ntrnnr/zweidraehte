@@ -3,11 +3,12 @@
 use core::net::SocketAddrV4;
 
 use embassy_time::Instant;
+use heapless::Deque;
 
-use crate::buffers::Buffer;
+use crate::buffers::{Buffer, DynBufferManager};
 use zweidraehte_proto::messages::knxip::substructs::ConnectionType;
 
-use super::super::types::ResponseTarget;
+use super::super::types::{PendingResponse, ResponseTarget};
 
 // ============================================================================
 // Connect Access
@@ -121,7 +122,30 @@ pub struct PendingAck {
     pub sent_at: Instant,
     /// How many times we've already sent this frame (0 = first send).
     pub attempt: u8,
+    /// The client acknowledged it with an error status. That counts as a
+    /// timeout: the frame is repeated at once (03/08/04 §2.6.1, 03/08/03
+    /// §2.3.2).
+    pub rejected: bool,
 }
+
+impl PendingAck {
+    /// Whether the frame needs its repetition (or, with none left, the
+    /// connection its end): unacknowledged for `timeout`, or rejected.
+    pub fn is_due(&self, now: Instant, timeout: embassy_time::Duration) -> bool {
+        self.rejected || now - self.sent_at >= timeout
+    }
+}
+
+/// Server->client frames a UDP connection can hold back while one waits
+/// for its ACK.
+// TODO: size from the definition once a device needs a deeper queue; four
+// covers an L_Data.con with the frames that follow it on a busy line.
+pub const SEND_QUEUE_SIZE: usize = 4;
+
+/// Offset of the sequence counter in a connection-oriented KNXnet/IP
+/// frame: the 6-octet header, then the connection header's structure
+/// length and channel id (03/08/02 §5.3).
+const SEQUENCE_COUNTER_OFFSET: usize = 8;
 
 // ============================================================================
 // Connection Context
@@ -146,6 +170,9 @@ pub struct ConnectionContext {
     /// Server->client frame awaiting an ACK. `None` when no frame is
     /// in flight or when the connection uses TCP (which has no ACKs).
     pub pending_ack: Option<PendingAck>,
+    /// Server->client frames waiting for `pending_ack` to clear, in order.
+    /// Their sequence counters are set when they are sent.
+    pub send_queue: Deque<Buffer<'static>, SEND_QUEUE_SIZE>,
     /// The IP Secure session this connection was created in, if any.
     ///
     /// Per 03/08/09 §2.2.3.4, connections created within a secure
@@ -169,5 +196,199 @@ impl ConnectionContext {
             }
             ConnectionTransport::Tcp { tcp_idx } => ResponseTarget::Tcp { tcp_idx },
         }
+    }
+
+    /// Send a server->client data frame (TUNNELLING_REQUEST,
+    /// DEVICE_CONFIGURATION_REQUEST), built with any sequence counter.
+    ///
+    /// Over UDP the sender waits for each frame's ACK before the next
+    /// (03/08/04 §2.6.1, 03/08/03 §2.3.2): the client acknowledges only
+    /// the sequence counter it expects, and a second frame in flight would
+    /// leave the first one without its repetition. A frame sent while
+    /// another waits is queued, and [`send_queued`](Self::send_queued) sends
+    /// it once the ACK arrives. Returns the frame to send now, if any.
+    pub fn send_data_frame(
+        &mut self,
+        frame: Buffer<'static>,
+        buffer_manager: &DynBufferManager<'static>,
+    ) -> Option<PendingResponse> {
+        if self.pending_ack.is_some() {
+            if self.send_queue.push_back(frame).is_err() {
+                warn!("Channel {}: send queue full, dropping a frame for the client", self.channel_id);
+            }
+
+            return None;
+        }
+
+        self.transmit(frame, buffer_manager)
+    }
+
+    /// Send the next queued frame once nothing waits for an ACK.
+    pub fn send_queued(&mut self, buffer_manager: &DynBufferManager<'static>) -> Option<PendingResponse> {
+        if self.pending_ack.is_some() {
+            return None;
+        }
+
+        let frame = self.send_queue.pop_front()?;
+        self.transmit(frame, buffer_manager)
+    }
+
+    /// Record the client's ACK for `sequence_counter`. An error status
+    /// keeps the frame for its repetition.
+    pub fn acknowledge(&mut self, sequence_counter: u8, accepted: bool) {
+        let Some(pending) = &mut self.pending_ack else {
+            trace!("Channel {}: ACK seq={} with no frame pending", self.channel_id, sequence_counter);
+
+            return;
+        };
+
+        if sequence_counter != pending.sequence_counter {
+            warn!(
+                "Channel {}: ACK seq={} doesn't match pending seq {}",
+                self.channel_id, sequence_counter, pending.sequence_counter
+            );
+        } else if accepted {
+            trace!("Channel {}: seq={} acknowledged", self.channel_id, sequence_counter);
+            self.pending_ack = None;
+        } else {
+            warn!("Channel {}: seq={} acknowledged with an error, repeating", self.channel_id, sequence_counter);
+            pending.rejected = true;
+        }
+    }
+
+    fn transmit(
+        &mut self,
+        mut frame: Buffer<'static>,
+        buffer_manager: &DynBufferManager<'static>,
+    ) -> Option<PendingResponse> {
+        let Some(counter) = frame.get_mut(SEQUENCE_COUNTER_OFFSET) else {
+            warn!("Channel {}: dropping a frame without a connection header", self.channel_id);
+
+            return None;
+        };
+
+        let sequence_counter = self.send_sequence_counter;
+        *counter = sequence_counter;
+        self.send_sequence_counter = sequence_counter.wrapping_add(1);
+        let target = self.response_target();
+
+        // Over UDP, keep a copy for the repetition. Without a buffer for it
+        // the frame is sent unguarded rather than not at all.
+        if matches!(self.transport, ConnectionTransport::Udp) {
+            match buffer_manager.try_alloc_from_slice(&frame) {
+                Some(buffer) => {
+                    self.pending_ack = Some(PendingAck {
+                        sequence_counter,
+                        buffer,
+                        target,
+                        sent_at: Instant::now(),
+                        attempt: 0,
+                        rejected: false,
+                    })
+                }
+                None => warn!("Channel {}: no buffer to keep seq={} for repetition", self.channel_id, sequence_counter),
+            }
+        }
+
+        Some(PendingResponse { buffer: frame, target })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layers::linklayers::knxip::test_support::leaked_buffer_manager;
+    use embassy_time::Duration;
+
+    fn connection(transport: ConnectionTransport) -> ConnectionContext {
+        let endpoint = SocketAddrV4::new(core::net::Ipv4Addr::LOCALHOST, 3671);
+        ConnectionContext {
+            channel_id: 7,
+            connection_type: ConnectionType::Tunnel,
+            control_endpoint: endpoint,
+            data_endpoint: endpoint,
+            recv_sequence_counter: 0,
+            send_sequence_counter: 0,
+            last_activity: Instant::now(),
+            socket_idx: 0,
+            transport,
+            pending_ack: None,
+            send_queue: Deque::new(),
+            secure_session_id: None,
+        }
+    }
+
+    /// A TUNNELLING_REQUEST carrying `payload`, with a placeholder
+    /// sequence counter.
+    fn frame(buffers: &DynBufferManager<'static>, payload: u8) -> Buffer<'static> {
+        buffers
+            .try_alloc_from_slice(&[0x06, 0x10, 0x04, 0x20, 0x00, 0x0b, 0x04, 0x07, 0xff, 0x00, payload])
+            .expect("test pool has room")
+    }
+
+    fn sent(response: Option<PendingResponse>) -> (u8, u8) {
+        let response = response.expect("a frame to send now");
+        (response.buffer[SEQUENCE_COUNTER_OFFSET], response.buffer[10])
+    }
+
+    #[test]
+    fn udp_sends_the_next_frame_only_after_the_ack_of_the_last() {
+        let buffers = leaked_buffer_manager::<16, 32>();
+        let mut conn = connection(ConnectionTransport::Udp);
+
+        // An L_Data.con followed at once by two frames: only the first
+        // leaves; the others wait in order.
+        assert_eq!(sent(conn.send_data_frame(frame(buffers, 1), buffers)), (0, 1));
+        assert!(conn.send_data_frame(frame(buffers, 2), buffers).is_none());
+        assert!(conn.send_data_frame(frame(buffers, 3), buffers).is_none());
+        assert!(conn.send_queued(buffers).is_none(), "still waiting for seq 0");
+
+        // A stale ACK changes nothing; the right one releases the next frame.
+        conn.acknowledge(5, true);
+
+        assert!(conn.send_queued(buffers).is_none());
+
+        conn.acknowledge(0, true);
+
+        assert_eq!(sent(conn.send_queued(buffers)), (1, 2));
+        assert_eq!(conn.pending_ack.as_ref().map(|p| p.sequence_counter), Some(1));
+
+        conn.acknowledge(1, true);
+
+        assert_eq!(sent(conn.send_queued(buffers)), (2, 3));
+
+        conn.acknowledge(2, true);
+
+        assert!(conn.send_queued(buffers).is_none());
+        assert!(conn.pending_ack.is_none());
+    }
+
+    #[test]
+    fn an_error_ack_keeps_the_frame_for_its_repetition() {
+        let buffers = leaked_buffer_manager::<4, 32>();
+        let mut conn = connection(ConnectionTransport::Udp);
+        assert_eq!(sent(conn.send_data_frame(frame(buffers, 1), buffers)), (0, 1));
+
+        let now = Instant::now();
+
+        let pending = conn.pending_ack.as_ref().expect("frame kept for repetition");
+        assert!(!pending.is_due(now, Duration::from_secs(1)));
+
+        conn.acknowledge(0, false);
+        let pending = conn.pending_ack.as_ref().expect("a rejected frame stays pending");
+        assert!(pending.is_due(now, Duration::from_secs(1)), "an error status counts as a timeout");
+        assert_eq!((pending.buffer[SEQUENCE_COUNTER_OFFSET], pending.buffer[10]), (0, 1), "repeated as sent");
+    }
+
+    #[test]
+    fn tcp_sends_every_frame_at_once() {
+        let buffers = leaked_buffer_manager::<4, 32>();
+        let mut conn = connection(ConnectionTransport::Tcp { tcp_idx: 0 });
+
+        for payload in 0..3 {
+            assert_eq!(sent(conn.send_data_frame(frame(buffers, payload), buffers)), (payload, payload));
+        }
+
+        assert!(conn.pending_ack.is_none() && conn.send_queue.is_empty());
     }
 }

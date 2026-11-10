@@ -5,22 +5,23 @@
 use crate::ip::IpSecureStateView;
 use core::net::SocketAddrV4;
 
-use crate::buffers::Buffer;
+use crate::buffers::{Buffer, DynBufferManager};
 use crate::layers::linklayers::knxip::context::IpAdditionalIndividualAddressContext;
-use embassy_sync::{
-    blocking_mutex::raw::NoopRawMutex,
-    channel::{Channel, DynamicSender},
-};
+use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel::Channel};
 use embassy_time::{Duration, Instant};
+use zweidraehte_proto::encoding::cemi::CemiMessageCode;
 use zweidraehte_proto::messages::{
     buffers::MessageBuffer,
     builder::{ConfirmationExt, IndicationMessage, RequestMessage},
+    knx::{CemiFormat, KnxMessageBuffer, ServiceType},
     knxip::*,
 };
 
+use crate::layers::linklayers::address_check::DeviceAddressChecker;
+
 use super::{
     KnxNetIpContext, PacketOrigin, PendingResponse, ResponseTarget, ServerContext, ServerError, SubnetConnection,
-    connections,
+    SubnetEvent, SubnetFrame, connections,
     features::{self, RemoteConfigFeature, RoutingFeature, TcpFeature},
     secure::{self, IpSecureFeature, SecureEnv, SecureFrameOutcome},
     services,
@@ -38,10 +39,22 @@ type AddressAndTunnelSnapshot<const N: usize> = (
 // Retry Queue
 // ============================================================================
 
+/// Where a frame for the KNX subnetwork came from, and so where its
+/// L_Data.con goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameOrigin {
+    /// The device's own network layer.
+    Stack,
+    /// The tunnelling client on this channel (03/08/04 §2.2.1).
+    Tunnel(u8),
+}
+
 /// A request that is pending retry after being rate-limited.
 pub(super) struct PendingRequest {
     /// The message to retry.
     pub(super) message: RequestMessage<Buffer<'static>>,
+    /// Who sent it, to confirm it to.
+    pub(super) origin: FrameOrigin,
     /// When to retry sending this message.
     pub(super) retry_after: Instant,
     /// Number of times this message has been retried.
@@ -143,11 +156,13 @@ where
             // No server supports outgoing requests — drain any stale entries.
             // (Should be empty, but defensive.)
             self.retry_queue.clear();
+
             return;
         }
 
         let now = Instant::now();
         let mut i = 0;
+
         while i < self.retry_queue.len() {
             if now >= self.retry_queue[i].retry_after {
                 let mut pending = self.retry_queue.swap_remove(i);
@@ -156,6 +171,7 @@ where
 
                 let (addr_buf, addr_count, tunnel_slots) = self.address_and_tunnel_snapshot();
                 let tunnel_ref = tunnel_slots.as_ref().map(|(len, v)| (*len, v.as_slice()));
+
                 // Retries are outgoing routing frames, not replies to an
                 // incoming UDP packet, so no source socket is meaningful here.
                 let context = ServerContext::new(self.context, self.ind_tx, &addr_buf[..addr_count], tunnel_ref, 0);
@@ -165,30 +181,30 @@ where
                         for response in responses {
                             response_channel.send(response).await;
                         }
-                        let inner = pending.message.into_inner();
-                        self.conf_tx.send(inner.confirm().build()).await;
+
+                        self.frame_sent(pending.message, pending.origin, true, response_channel).await;
                     }
                     Err(ServerError::Busy(wait_time)) => {
                         pending.retry_count += 1;
+
                         if pending.retry_count < MAX_RETRY_ATTEMPTS {
                             pending.retry_after = Instant::now() + Duration::from_millis(wait_time as u64);
                             debug!(
                                 "Still busy, requeuing (attempt {}/{}, wait {}ms)",
                                 pending.retry_count, MAX_RETRY_ATTEMPTS, wait_time
                             );
+
                             if self.retry_queue.push(pending).is_err() {
                                 error!("Retry queue full after swap_remove, dropping message");
                             }
                         } else {
                             warn!("Max retry attempts reached, giving up on message");
-                            let inner = pending.message.into_inner();
-                            self.conf_tx.send(inner.error().build()).await;
+                            self.frame_sent(pending.message, pending.origin, false, response_channel).await;
                         }
                     }
                     Err(e) => {
                         error!("Server error during retry: {:?}", e);
-                        let inner = pending.message.into_inner();
-                        self.conf_tx.send(inner.error().build()).await;
+                        self.frame_sent(pending.message, pending.origin, false, response_channel).await;
                     }
                 }
             } else {
@@ -200,6 +216,202 @@ where
     /// Get the next retry time, if any messages are queued.
     pub(super) fn get_next_retry_time(&self) -> Option<Instant> {
         self.retry_queue.iter().map(|r| r.retry_after).min()
+    }
+
+    // ========================================================================
+    // The KNX subnetwork of a standalone KNX IP device
+    // ========================================================================
+    //
+    // A KNX IP device without a TP1 side has the IP network as its KNX
+    // medium: its own stack, every tunnelling connection (each with an
+    // individual address of its own, 03/08/04 §2.2.2) and, with routing,
+    // the routing multicast group are devices on one line. A frame any of
+    // them sends reaches all others it is addressed to, and the sender gets
+    // its confirmation once the frame is sent:
+    //
+    //   stack  -> medium; tunnels it addresses           ; L_Data.con to NL
+    //   tunnel -> medium; stack and other tunnels it addresses ; L_Data.con
+    //             to the tunnel (§2.5)
+    //   routing group -> stack and tunnels it addresses
+    //
+    // In composite (IP Interface) mode the TP1 bus is the medium and the
+    // bridge loop sends there instead.
+
+    /// Deliver a frame a tunnelling client sent (03/08/04 §2.4).
+    pub(super) async fn deliver_tunnel_frame(
+        &mut self,
+        frame: connections::TunnelFrame,
+        response_channel: &Channel<NoopRawMutex, PendingResponse, 16>,
+    ) {
+        let connections::TunnelFrame { channel_id, cemi } = frame;
+        let buffer_manager = self.context.buffer_manager();
+        let cemi_msg: KnxMessageBuffer<Buffer<'static>, CemiFormat> = KnxMessageBuffer::from_cemi(cemi);
+
+        let Ok(message) = cemi_msg.try_into_internal() else {
+            warn!("Tunnel: dropping malformed cEMI frame (channel {})", channel_id);
+
+            return;
+        };
+
+        // In composite mode the bridge loop owns the line: the TP1 bus, the
+        // device's own stack, and the tunnelling addresses. It reports the
+        // frame back as `SubnetEvent::TunnelFrameSent` once it is sent.
+        if let Some(bridge) = self.subnet_link.frame_sender() {
+            bridge.send(SubnetFrame { channel_id, frame: RequestMessage::request(message) }).await;
+
+            return;
+        }
+
+        // The device's own stack is on the line, too. It gets the frame
+        // when it is addressed to it, by the rule the routing receive path
+        // applies; reserved and LTE formats it does not interpret.
+        let local = (message.ctrl2_field().extended_frame_format() == 0
+            && DeviceAddressChecker::new(self.context).accepts_destination(message.get_dest_addr()))
+        .then(|| frame_copy(&message, ServiceType::L_Data_Ind, buffer_manager))
+        .flatten();
+
+        // Send first, so the client has its L_Data.con before any response
+        // of the local stack.
+        self.send_on_medium(RequestMessage::request(message), FrameOrigin::Tunnel(channel_id), response_channel).await;
+
+        if let Some(local) = local {
+            self.ind_tx.send(IndicationMessage::indication(local)).await;
+        }
+    }
+
+    /// Send a frame on the KNX medium of a standalone device: the routing
+    /// group, if the device routes. Rate-limited frames wait in the retry
+    /// queue (03/08/05 §2.3.5).
+    pub(super) async fn send_on_medium(
+        &mut self,
+        message: RequestMessage<Buffer<'static>>,
+        origin: FrameOrigin,
+        response_channel: &Channel<NoopRawMutex, PendingResponse, 16>,
+    ) {
+        // Without routing the tunnelling clients are the only other devices
+        // on the line: delivering to them is the transmission. Without
+        // either, there is nowhere to send to.
+        if !F::Routing::supports_requests() {
+            let sent = <F::Tunneling as features::TunnelingFeature>::ENABLED;
+            self.frame_sent(message, origin, sent, response_channel).await;
+
+            return;
+        }
+
+        let (addr_buf, addr_count, tunnel_slots) = self.address_and_tunnel_snapshot();
+        let tunnel_ref = tunnel_slots.as_ref().map(|(len, v)| (*len, v.as_slice()));
+
+        // An outgoing routing frame, not a reply to an incoming UDP packet:
+        // socket_idx is unused.
+        let context = ServerContext::new(self.context, self.ind_tx, &addr_buf[..addr_count], tunnel_ref, 0);
+
+        match F::Routing::on_request(&mut self.routing, &message, &context).await {
+            Ok(responses) => {
+                for response in responses {
+                    response_channel.send(response).await;
+                }
+
+                self.frame_sent(message, origin, true, response_channel).await;
+            }
+            Err(ServerError::Busy(wait_time)) => {
+                let retry_after = Instant::now() + Duration::from_millis(wait_time as u64);
+                let pending = PendingRequest { message, origin, retry_after, retry_count: 0 };
+
+                match self.retry_queue.push(pending) {
+                    Ok(()) => {
+                        debug!("Queued message for retry in {}ms (queue size: {})", wait_time, self.retry_queue.len());
+                    }
+                    Err(pending) => {
+                        warn!("Retry queue full ({} messages), cannot queue message", MAX_RETRY_QUEUE_SIZE);
+                        self.frame_sent(pending.message, origin, false, response_channel).await;
+                    }
+                }
+            }
+            Err(e) => {
+                error!("Server error sending request: {:?}", e);
+                self.frame_sent(message, origin, false, response_channel).await;
+            }
+        }
+    }
+
+    /// A frame left on the medium (`sent`) or was given up: show it to the
+    /// tunnelling clients it addresses and confirm it to its sender.
+    async fn frame_sent(
+        &mut self,
+        message: RequestMessage<Buffer<'static>>,
+        origin: FrameOrigin,
+        sent: bool,
+        response_channel: &Channel<NoopRawMutex, PendingResponse, 16>,
+    ) {
+        let buffer_manager = self.context.buffer_manager();
+
+        if sent && let Some(cemi) = frame_as_cemi(&message, ServiceType::L_Data_Ind, buffer_manager) {
+            let forwarded = match origin {
+                FrameOrigin::Stack => self.connection_manager.forward_bus_indication(&cemi, buffer_manager),
+                FrameOrigin::Tunnel(channel_id) => {
+                    self.connection_manager.forward_bus_indication_excluding(&cemi, channel_id, buffer_manager)
+                }
+            };
+
+            for response in forwarded {
+                response_channel.send(response).await;
+            }
+        }
+
+        let inner = message.into_inner();
+
+        let confirmation = if sent { inner.confirm().build() } else { inner.error().build() };
+
+        match origin {
+            FrameOrigin::Stack => self.conf_tx.send(confirmation).await,
+            // The tunnelling client gets the L_Data.con of its frame
+            // (03/08/04 §2.2.1), with the confirm flag of the transmission.
+            FrameOrigin::Tunnel(channel_id) => {
+                let Some(cemi) = frame_as_cemi(&confirmation, ServiceType::L_Data_Con, buffer_manager) else {
+                    warn!("Tunnel: no buffer for L_Data.con (channel {})", channel_id);
+
+                    return;
+                };
+
+                if let Some(response) = self.connection_manager.send_to_tunnel(channel_id, &cemi, buffer_manager) {
+                    response_channel.send(response).await;
+                }
+            }
+        }
+    }
+
+    /// Show a frame received from the routing group to the tunnelling
+    /// clients it addresses. `cemi` is the routed cEMI L_Data.ind.
+    async fn forward_routed_frame(
+        &mut self,
+        cemi: &[u8],
+        response_channel: &Channel<NoopRawMutex, PendingResponse, 16>,
+    ) {
+        if cemi.first().copied() != Some(u8::from(CemiMessageCode::LDataInd)) {
+            return;
+        }
+
+        for response in self.connection_manager.forward_bus_indication(cemi, self.context.buffer_manager()) {
+            response_channel.send(response).await;
+        }
+    }
+
+    /// Handle what the composite bridge loop reports from the TP1 bus.
+    pub(super) async fn on_subnet_event(
+        &mut self,
+        event: SubnetEvent,
+        response_channel: &Channel<NoopRawMutex, PendingResponse, 16>,
+    ) {
+        match event {
+            SubnetEvent::Indication(cemi) => {
+                for response in self.connection_manager.forward_bus_indication(&cemi, self.context.buffer_manager()) {
+                    response_channel.send(response).await;
+                }
+            }
+            SubnetEvent::TunnelFrameSent { channel_id, frame, sent } => {
+                self.frame_sent(frame, FrameOrigin::Tunnel(channel_id), sent, response_channel).await;
+            }
+        }
     }
 
     /// Dispatch a received KNX/IP frame to the connection manager or
@@ -342,6 +554,7 @@ where
                         // report destination (None).
                         PacketOrigin::Udp { destination: Some(dest), .. } => {
                             let is_multicast = dest.octets()[0] & 0xF0 == 0xE0;
+
                             let allowed = match rule {
                                 TrafficRule::UnicastOnly => !is_multicast,
                                 TrafficRule::MulticastOnly => is_multicast,
@@ -400,6 +613,7 @@ where
                     && config.secured_service_family(family) != 0
                 {
                     warn!("Dropping plain {:?} from {}: service family is secured", service_type, source);
+
                     return;
                 }
 
@@ -416,7 +630,7 @@ where
                             }
                             _ => connections::ConnectAccess::OPEN,
                         };
-                        let inject_tx = self.subnet_inject_tx();
+
                         match self
                             .connection_manager
                             .on_indication(
@@ -424,7 +638,6 @@ where
                                 buffer,
                                 origin,
                                 self.context.buffer_manager(),
-                                inject_tx,
                                 connections::Requester {
                                     session: secure_session.map(|(session_id, _)| session_id),
                                     access,
@@ -436,7 +649,12 @@ where
                                 for response in result.responses {
                                     response_channel.send(response).await;
                                 }
+
                                 self.apply_tcp_channel_events(&result.tcp_events);
+
+                                if let Some(frame) = result.tunnel_frame {
+                                    self.deliver_tunnel_frame(frame, response_channel).await;
+                                }
                             }
                             Err(e) => {
                                 debug!("Connection manager error for {:?}: {:?}", service_type, e);
@@ -450,6 +668,7 @@ where
                             PacketOrigin::Tcp { tcp_idx, .. } => Some(tcp_idx),
                             PacketOrigin::Udp { .. } => None,
                         };
+
                         self.dispatch_to_services(service_type, buffer, source, socket_idx, tcp_idx, response_channel)
                             .await;
                     }
@@ -493,11 +712,13 @@ where
         // Discovery server (always present)
         {
             use services::KnxNetIpServer;
+
             let discovery_service_types = [
                 KNXnetIPServiceType::SearchRequest,
                 KNXnetIPServiceType::SearchRequestExtended,
                 KNXnetIPServiceType::DescriptionRequest,
             ];
+
             // A discovery/description request is in scope when it arrives on
             // a UDP discovery socket, or over TCP: the control endpoint
             // accepts both transports (03/08/02 §2.2), and DESCRIPTION_REQUEST
@@ -505,8 +726,10 @@ where
             // connection (§7.6). TCP arrivals carry no meaningful UDP socket
             // index, so the socket check does not apply to them.
             let in_discovery_scope = tcp_idx.is_some() || self.discovery_socket_indices.contains(&socket_idx);
+
             if discovery_service_types.contains(&service_type) && in_discovery_scope {
                 let context = make_ctx(self.ind_tx);
+
                 match self.discovery.on_indication(service_type, buffer, source, &context).await {
                     Ok(responses) => {
                         for response in responses {
@@ -523,10 +746,22 @@ where
         // Routing server (compiles to nothing when NoRouting)
         if F::Routing::handles(service_type, socket_idx, &self.routing_socket_indices) {
             let context = make_ctx(self.ind_tx);
+
             match F::Routing::on_indication(&mut self.routing, service_type, buffer, source, &context).await {
                 Ok(responses) => {
                     for response in responses {
                         response_channel.send(response).await;
+                    }
+
+                    // The routing server passes on only what the device
+                    // itself is addressed by; the tunnelling clients are
+                    // devices on the same line with addresses of their own.
+                    if matches!(
+                        service_type,
+                        KNXnetIPServiceType::RoutingIndication | KNXnetIPServiceType::RoutingSystemBroadcast
+                    ) && let Some(cemi) = buffer.get(KNXNETIP_HEADER_SIZE..)
+                    {
+                        self.forward_routed_frame(cemi, response_channel).await;
                     }
                 }
                 Err(e) => {
@@ -538,6 +773,7 @@ where
         // Remote config server (compiles to nothing when NoRemoteConfig)
         if F::RemoteConfig::handles(service_type, socket_idx, &self.remote_config_socket_indices) {
             let context = make_ctx(self.ind_tx);
+
             match F::RemoteConfig::on_indication(&mut self.remote_config, service_type, buffer, source, &context).await
             {
                 Ok(responses) => {
@@ -663,15 +899,6 @@ where
             }
         }
     }
-
-    /// Get the injection TX channel for tunnel-originated frames.
-    ///
-    /// In composite (IP Interface) mode, tunnel-injected frames go to the
-    /// physical bus via `subnet_inject_tx`. In standalone mode, they go to
-    /// the device's own network layer via `ind_tx`.
-    pub(super) fn subnet_inject_tx(&self) -> DynamicSender<'res, IndicationMessage<Buffer<'static>>> {
-        self.subnet_link.injection_sender(self.ind_tx)
-    }
 }
 
 // ============================================================================
@@ -734,4 +961,32 @@ fn secured_family_of(service_type: KNXnetIPServiceType, frame: &[u8]) -> Option<
 fn multicast_wrapper_inner_allowed(service_type: KNXnetIPServiceType) -> bool {
     use KNXnetIPServiceType::*;
     matches!(service_type, RoutingIndication | RoutingBusy | RoutingLostMessage)
+}
+
+// ============================================================================
+// Frame copies
+// ============================================================================
+
+/// A copy of an internal-format frame as `service_type`, from the pool.
+/// `None` when the pool is empty: a copy is never worth blocking for.
+fn frame_copy(
+    message: &KnxMessageBuffer<Buffer<'static>>,
+    service_type: ServiceType,
+    buffer_manager: &DynBufferManager<'static>,
+) -> Option<KnxMessageBuffer<Buffer<'static>>> {
+    let mut buffer = buffer_manager.try_alloc()?;
+    buffer.push_slice(message.buf());
+
+    Some(KnxMessageBuffer::new(buffer, service_type))
+}
+
+/// The cEMI encoding of an internal-format frame as `service_type`
+/// (L_Data.ind for a frame shown to a tunnelling client, L_Data.con for a
+/// confirmation), in a buffer of its own.
+fn frame_as_cemi(
+    message: &KnxMessageBuffer<Buffer<'static>>,
+    service_type: ServiceType,
+    buffer_manager: &DynBufferManager<'static>,
+) -> Option<Buffer<'static>> {
+    Some(frame_copy(message, service_type, buffer_manager)?.into_cemi().into_inner())
 }

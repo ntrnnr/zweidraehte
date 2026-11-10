@@ -29,25 +29,22 @@ mod occupancy;
 pub(crate) mod traits;
 mod tunnel;
 
-pub(crate) use context::{ConnectAccess, ConnectionContext, ConnectionTransport, PendingAck, Requester};
+pub(crate) use context::{ConnectAccess, ConnectionContext, ConnectionTransport, Requester};
 pub(crate) use device_mgmt::DeviceMgmtConnectionHandler;
 pub(crate) use handlers::{CompositeHandlers, ConnectedHandler, NoTunnel, TunnelingConnectedHandler, WithTunnel};
 pub use occupancy::TunnelOccupancy;
 pub(crate) use traits::{
     AcceptedConnection, AckTimeoutResult, ConnectionHandlers, ConnectionManagerResult, ConnectionTypeHandler,
-    DataFrameAction, TcpChannelEvent,
+    DataFrameAction, TcpChannelEvent, TunnelFrame,
 };
 pub(crate) use tunnel::TunnelConnectionHandler;
 
 use core::net::Ipv4Addr;
 
-use embassy_sync::channel::DynamicSender;
 use embassy_time::{Duration, Instant};
 use heapless::Vec;
 
 use crate::buffers::{Buffer, DynBufferManager};
-use zweidraehte_proto::messages::builder::IndicationMessage;
-use zweidraehte_proto::messages::knx::{CemiFormat, KnxMessageBuffer};
 use zweidraehte_proto::messages::knxip::substructs::{CRD, ConnectionType, HPAI};
 use zweidraehte_proto::messages::knxip::{
     ConnectRequest, ConnectResponseBuilder, ConnectionStatus, ConnectionstateRequest, ConnectionstateResponseBuilder,
@@ -119,10 +116,10 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
         data: &[u8],
         origin: PacketOrigin,
         buffer_manager: &DynBufferManager<'static>,
-        ind_tx: DynamicSender<'_, IndicationMessage<Buffer<'static>>>,
         requester: Requester,
     ) -> Result<ConnectionManagerResult, ServerError> {
         let secure_session = requester.session;
+
         match service_type {
             // Connection lifecycle — handled directly by the connection manager
             KNXnetIPServiceType::ConnectRequest => {
@@ -137,9 +134,10 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
 
             // Everything else: route to the handler via channel ID lookup
             _ => {
-                let responses =
-                    self.dispatch_to_handler(service_type, data, buffer_manager, ind_tx, secure_session).await?;
-                Ok(ConnectionManagerResult::responses_only(responses))
+                let (responses, tunnel_frame) =
+                    self.dispatch_to_handler(service_type, data, buffer_manager, secure_session).await?;
+
+                Ok(ConnectionManagerResult { responses, tcp_events: Vec::new(), tunnel_frame })
             }
         }
     }
@@ -154,9 +152,8 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
         service_type: KNXnetIPServiceType,
         data: &[u8],
         buffer_manager: &DynBufferManager<'static>,
-        ind_tx: DynamicSender<'_, IndicationMessage<Buffer<'static>>>,
         secure_session: Option<u16>,
-    ) -> Result<Vec<PendingResponse, MAX_RESPONSES>, ServerError> {
+    ) -> Result<(Vec<PendingResponse, MAX_RESPONSES>, Option<TunnelFrame>), ServerError> {
         // Connection header starts at offset 6 (after KNXnet/IP header).
         // Byte layout: struct_length(1), channel_id(1), sequence_or_reserved(1), status_or_reserved(1)
         if data.len() < 6 + 4 {
@@ -171,6 +168,7 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
 
         let Some(conn_idx) = conn_idx else {
             debug!("Data frame for unknown channel {}, service {:?}", channel_id, service_type);
+
             return Err(ServerError::InvalidMessage);
         };
 
@@ -183,12 +181,14 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
         // sessions are ignored.
         if conn_ref.secure_session_id != secure_session {
             debug!("Data frame for channel {} from wrong security context, discarded", channel_id);
+
             return Err(ServerError::InvalidMessage);
         }
 
         // Verify the handler collection supports this service type for this connection type
         if !self.handlers.handles_service_type(connection_type, service_type) {
             debug!("No handler for service type {:?} on connection type {:?}", service_type, connection_type);
+
             return Err(ServerError::InvalidMessage);
         }
 
@@ -205,7 +205,9 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
         if is_ack {
             let conn = self.connections[conn_idx].as_mut().expect("just verified Some");
             self.handlers.on_data_ack(channel_id, connection_type, service_type, data, conn)?;
-            Ok(Vec::new())
+
+            // The ACK may free the connection for its next queued frame.
+            Ok((conn.send_queued(buffer_manager).into_iter().collect(), None))
         } else {
             let conn = self.connections[conn_idx].as_mut().expect("just verified Some");
             let action = self
@@ -214,71 +216,11 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
                 .await?;
 
             match action {
-                DataFrameAction::Responses(handler_responses) => {
-                    let mut responses = Vec::new();
-                    for r in handler_responses {
-                        let _ = responses.push(r);
-                    }
-                    Ok(responses)
-                }
-                DataFrameAction::AckOnly(ack) => {
-                    let mut responses = Vec::new();
-                    let _ = responses.push(ack);
-                    Ok(responses)
-                }
-                DataFrameAction::AckAndInject { ack, cemi_buffer } => {
-                    let mut responses = Vec::new();
-                    let _ = responses.push(ack);
-
-                    // Take a pool-allocated copy of the cEMI bytes for
-                    // cross-client forwarding before `from_cemi()` consumes
-                    // the original buffer. The forwarded copy has its
-                    // message code changed from L_Data.req (0x11) to
-                    // L_Data.ind (0x29) since other clients receive it as
-                    // an indication, not a request. The pool allocation
-                    // bounds the worst-case footprint at one extra buffer
-                    // per cross-client forward (well within `NUM_BUFS = 8`
-                    // for the tunnel slot counts we ship with).
-                    let mut forwarding_cemi = buffer_manager.try_alloc_from_slice(&cemi_buffer[..]);
-                    if let Some(buf) = forwarding_cemi.as_mut()
-                        && !buf.is_empty()
-                    {
-                        buf[0] = 0x29; // L_Data.ind
-                    }
-
-                    // Convert cEMI buffer to internal format and inject into
-                    // the network layer as an indication — same pattern as
-                    // the routing server (routing.rs). The tunnelling request
-                    // itself arrived in sequence and is still acknowledged,
-                    // like an oversized frame; a malformed frame reaches
-                    // neither the local stack nor the sibling clients.
-                    let cemi_msg: KnxMessageBuffer<Buffer<'static>, CemiFormat> =
-                        KnxMessageBuffer::from_cemi(cemi_buffer);
-
-                    let Ok(internal_msg) = cemi_msg.try_into_internal() else {
-                        warn!("Tunnel: ACK but dropping malformed cEMI frame (channel {})", channel_id);
-                        return Ok(responses);
-                    };
-
-                    let indication = IndicationMessage::indication(internal_msg);
-
-                    ind_tx.send(indication).await;
-
-                    // Forward to other active tunnel clients so they see
-                    // frames originated by sibling connections. Without
-                    // this, the TPUART echo filter would prevent them from
-                    // ever seeing the frame. If the pool was empty we
-                    // skip the forward — the originating client still
-                    // gets its ACK and the local network layer still sees
-                    // the indication via `ind_tx.send` above.
-                    if let Some(buf) = forwarding_cemi.as_ref() {
-                        let forwarded = self.forward_bus_indication_excluding(&buf[..], channel_id, buffer_manager);
-                        for response in forwarded {
-                            let _ = responses.push(response);
-                        }
-                    }
-
-                    Ok(responses)
+                DataFrameAction::Responses(handler_responses) => Ok((handler_responses.into_iter().collect(), None)),
+                // The runtime delivers the frame and confirms it; see
+                // `TunnelFrame`.
+                DataFrameAction::Inject { ack, cemi_buffer } => {
+                    Ok((ack.into_iter().collect(), Some(TunnelFrame { channel_id, cemi: cemi_buffer })))
                 }
             }
         }
@@ -356,7 +298,7 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
                 _ => continue,
             };
 
-            if now - pending.sent_at < timeout {
+            if !pending.is_due(now, timeout) {
                 continue;
             }
 
@@ -365,16 +307,19 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
                 if let Some(retransmit_buffer) = buffer_manager.try_alloc_from_slice(&pending.buffer) {
                     pending.attempt += 1;
                     pending.sent_at = now;
+                    pending.rejected = false;
                     info!(
                         "ACK timeout: channel={}, seq={}, attempt {}/{} — retransmitting",
                         ctx.channel_id, pending.sequence_counter, pending.attempt, max_retries,
                     );
+
                     let _ = retransmissions.push(PendingResponse { buffer: retransmit_buffer, target: pending.target });
                 } else {
                     warn!(
                         "ACK timeout: channel={}, seq={} — no buffer for retransmit, giving up",
                         ctx.channel_id, pending.sequence_counter,
                     );
+
                     // Can't retransmit without a buffer. Treat as exhausted
                     // to avoid silently stalling the connection forever.
                     pending.attempt = max_retries;
@@ -444,6 +389,7 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
         let data = internal_buf.as_ref();
         if data.len() < 7 {
             warn!("cEMI TL response: internal buffer too short ({} bytes)", data.len());
+
             return None;
         }
 
@@ -464,33 +410,16 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
         let mut cemi_payload = buffer_manager.try_alloc()?;
         cemi_payload.serialize(&cemi_builder);
 
-        // Build DeviceConfigurationRequest wrapping the cEMI payload.
-        let send_seq = conn.send_sequence_counter;
-        conn.send_sequence_counter = send_seq.wrapping_add(1);
-
-        let req_builder = DeviceConfigurationRequestBuilder::with_payload(conn.channel_id, send_seq, &cemi_payload[..]);
+        // Build DeviceConfigurationRequest wrapping the cEMI payload. The
+        // connection sets the sequence counter when it sends it.
+        let req_builder = DeviceConfigurationRequestBuilder::with_payload(conn.channel_id, 0, &cemi_payload[..]);
 
         let mut resp_buffer = buffer_manager.try_alloc()?;
         resp_buffer.serialize(&req_builder);
         drop(cemi_payload);
-        let target = conn.response_target();
-
-        // For UDP connections, save a copy for retransmission.
-        if matches!(conn.transport, ConnectionTransport::Udp)
-            && let Some(retransmit_buffer) = buffer_manager.try_alloc_from_slice(&resp_buffer)
-        {
-            conn.pending_ack = Some(PendingAck {
-                sequence_counter: send_seq,
-                buffer: retransmit_buffer,
-                target,
-                sent_at: Instant::now(),
-                attempt: 0,
-            });
-        }
-
         conn.last_activity = Instant::now();
 
-        Some(PendingResponse { buffer: resp_buffer, target })
+        conn.send_data_frame(resp_buffer, buffer_manager)
     }
 
     /// Snapshot the current tunneling slot status for use in DIBs.
@@ -544,13 +473,12 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
     /// originating channel.
     ///
     /// Used for cross-client forwarding: when tunnel client A sends a group
-    /// write, the frame is injected to the TP1 bus, but the TPUART echo
-    /// filter prevents it from returning as a `SubnetIndication`. This
-    /// method ensures sibling tunnel clients (B, C, ...) still see the frame.
+    /// write, the medium does not echo it back, so this method shows it to
+    /// the sibling tunnel clients (B, C, ...).
     ///
     /// The cEMI data should already have its message code set to L_Data.ind
     /// (0x29) by the caller.
-    fn forward_bus_indication_excluding(
+    pub fn forward_bus_indication_excluding(
         &mut self,
         cemi_data: &[u8],
         exclude_channel: u8,
@@ -574,41 +502,43 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
         responses
     }
 
-    /// Build and send a `TunnelingRequest` to a single tunnel client,
-    /// recording a retransmit copy for UDP connections.
-    fn send_tunneling_request(
+    /// Send a cEMI frame (an L_Data.con) to one tunnel client, if its
+    /// connection is still open.
+    pub fn send_to_tunnel(
         &mut self,
         channel_id: u8,
         cemi_data: &[u8],
         buffer_manager: &DynBufferManager<'static>,
-        responses: &mut Vec<PendingResponse, N>,
+    ) -> Option<PendingResponse> {
+        let mut responses = Vec::<_, 1>::new();
+        self.send_tunneling_request(channel_id, cemi_data, buffer_manager, &mut responses);
+        responses.pop()
+    }
+
+    /// Build and send a `TunnelingRequest` to a single tunnel client, or
+    /// queue it behind the frame still waiting for its ACK.
+    fn send_tunneling_request<const R: usize>(
+        &mut self,
+        channel_id: u8,
+        cemi_data: &[u8],
+        buffer_manager: &DynBufferManager<'static>,
+        responses: &mut Vec<PendingResponse, R>,
     ) {
         let Some(conn) = self.find_connection_mut(channel_id) else {
             return;
         };
 
-        let send_seq = conn.send_sequence_counter;
-        conn.send_sequence_counter = send_seq.wrapping_add(1);
+        // The connection sets the sequence counter when it sends it.
         let target = conn.response_target();
-        let is_udp = matches!(conn.transport, ConnectionTransport::Udp);
 
-        if let Some(response) = H::build_tunneling_request(channel_id, send_seq, cemi_data, target, buffer_manager) {
-            // For UDP connections, save a copy for retransmission if the
-            // client doesn't ACK within the timeout.
-            if is_udp && let Some(retransmit_buffer) = buffer_manager.try_alloc_from_slice(&response.buffer) {
-                let conn = self.find_connection_mut(channel_id).expect("connection verified above");
-                conn.pending_ack = Some(PendingAck {
-                    sequence_counter: send_seq,
-                    buffer: retransmit_buffer,
-                    target,
-                    sent_at: Instant::now(),
-                    attempt: 0,
-                });
-            }
-
-            let _ = responses.push(response);
-        } else {
+        let Some(request) = H::build_tunneling_request(channel_id, 0, cemi_data, target, buffer_manager) else {
             warn!("No buffer for tunnel forward (channel {})", channel_id);
+
+            return;
+        };
+
+        if let Some(response) = conn.send_data_frame(request.buffer, buffer_manager) {
+            let _ = responses.push(response);
         }
     }
 
@@ -665,10 +595,12 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
     ) -> Result<ConnectionManagerResult, ServerError> {
         let Requester { session: secure_session, access } = requester;
         let mut buf = data;
+
         let request = match buf.parse::<ConnectRequest>() {
             Ok(req) => req,
             Err(_) => {
                 debug!("Failed to parse ConnectRequest ({} bytes)", data.len());
+
                 return self
                     .send_connect_response(0, ConnectionStatus::DataConnectionError, None, origin, buffer_manager)
                     .await;
@@ -679,8 +611,10 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
 
         // Allocate a connection slot
         let slot_idx = self.connections.iter().position(|s| s.is_none());
+
         let Some(slot_idx) = slot_idx else {
             debug!("No more connection slots available");
+
             return self
                 .send_connect_response(0, ConnectionStatus::NoMoreConnections, None, origin, buffer_manager)
                 .await;
@@ -699,6 +633,7 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
 
         // Determine transport and TCP channel tracking based on origin.
         let source = origin.peer_addr();
+
         let (transport, socket_idx, tcp_event) = match origin {
             PacketOrigin::Tcp { tcp_idx, .. } => {
                 // Per KNX spec 3/8/2 §8.6.3.5: TCP ConnectRequests must use
@@ -710,6 +645,7 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
 
                 if !is_route_back(&request.control_endpoint) || !is_route_back(&request.data_endpoint) {
                     debug!("TCP ConnectRequest with non-Route-Back HPAI, rejecting");
+
                     return self
                         .send_connect_response(
                             channel_id,
@@ -753,6 +689,7 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
             socket_idx,
             transport,
             pending_ack: None,
+            send_queue: heapless::Deque::new(),
             secure_session_id: secure_session,
         });
 
@@ -811,6 +748,7 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
         secure_session: Option<u16>,
     ) -> Result<ConnectionManagerResult, ServerError> {
         let mut buf = data;
+
         let request = match buf.parse::<ConnectionstateRequest>() {
             Ok(req) => req,
             Err(_) => return Err(ServerError::ParseError),
@@ -832,12 +770,14 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
         // authenticated by the socket itself — any request arriving on the TCP
         // stream is from the established peer, so no extra check is needed.
         let source = origin.peer_addr();
+
         let (status, target) = match self.find_connection_mut(channel_id) {
             Some(ctx) => {
                 let source_ok = match ctx.transport {
                     ConnectionTransport::Tcp { .. } => true,
                     ConnectionTransport::Udp => source == ctx.control_endpoint,
                 };
+
                 // Referencing a connection from outside its secure
                 // session yields E_CONNECTION_ID (03/08/09 §2.2.3.4).
                 let source_ok = source_ok && ctx.secure_session_id == secure_session;
@@ -850,6 +790,7 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
                         "Connectionstate request for channel {} from {}, expected control endpoint {} — ignoring",
                         channel_id, source, ctx.control_endpoint
                     );
+
                     // Respond with NoSuchConnectionID to match the treatment
                     // of unknown channels (§8.6.4.3 table row "no such connection").
                     (ConnectionStatus::NoSuchConnectionID, origin.reply_target())
@@ -863,13 +804,16 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
 
         // Build response — non-critical, remote side will retry the keepalive.
         let mut responses = Vec::new();
+
         if let Some(mut buffer) = buffer_manager.try_alloc() {
             let builder = ConnectionstateResponseBuilder::new(channel_id, status);
             buffer.serialize(&builder);
+
             let _ = responses.push(PendingResponse { buffer, target });
         } else {
             warn!("Buffer pool exhausted — skipping ConnectionstateResponse for channel {}", channel_id);
         }
+
         Ok(ConnectionManagerResult::responses_only(responses))
     }
 
@@ -885,6 +829,7 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
         secure_session: Option<u16>,
     ) -> Result<ConnectionManagerResult, ServerError> {
         let mut buf = data;
+
         let request = match buf.parse::<DisconnectRequest>() {
             Ok(req) => req,
             Err(_) => return Err(ServerError::ParseError),
@@ -897,12 +842,16 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
         // (03/08/09 §2.2.3.4).
         if self.find_connection_mut(channel_id).is_some_and(|ctx| ctx.secure_session_id != secure_session) {
             debug!("Disconnect request for channel {} from wrong security context", channel_id);
+
             let mut responses = Vec::new();
+
             if let Some(mut buffer) = buffer_manager.try_alloc() {
                 let builder = DisconnectResponseBuilder::new(channel_id, ConnectionStatus::NoSuchConnectionID);
                 buffer.serialize(&builder);
+
                 let _ = responses.push(PendingResponse { buffer, target: origin.reply_target() });
             }
+
             return Ok(ConnectionManagerResult::responses_only(responses));
         }
 
@@ -915,10 +864,12 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
                 self.handlers.close_connection(channel_id, ctx.connection_type);
 
                 let target = ctx.response_target();
+
                 let tcp_event = match ctx.transport {
                     ConnectionTransport::Tcp { tcp_idx } => Some(TcpChannelEvent::Removed { tcp_idx, channel_id }),
                     ConnectionTransport::Udp => None,
                 };
+
                 (ConnectionStatus::NoError, target, tcp_event)
             }
             None => {
@@ -930,20 +881,23 @@ impl<H: ConnectionHandlers<N>, const N: usize, const MAX_CONNECTIONS: usize> Con
 
         // Build response — non-critical, connection times out on remote side anyway.
         let mut responses = Vec::new();
+
         if let Some(mut buffer) = buffer_manager.try_alloc() {
             let builder = DisconnectResponseBuilder::new(channel_id, status);
             buffer.serialize(&builder);
+
             let _ = responses.push(PendingResponse { buffer, target });
         } else {
             warn!("Buffer pool exhausted — skipping DisconnectResponse for channel {}", channel_id);
         }
 
         let mut tcp_events = Vec::new();
+
         if let Some(event) = tcp_event {
             let _ = tcp_events.push(event);
         }
 
-        Ok(ConnectionManagerResult { responses, tcp_events })
+        Ok(ConnectionManagerResult { responses, tcp_events, tunnel_frame: None })
     }
 
     // ========================================================================

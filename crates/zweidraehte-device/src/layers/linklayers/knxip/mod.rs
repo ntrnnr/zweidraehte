@@ -15,7 +15,7 @@ use crate::{
         IpSecureConfigContext, RemoteRestartContext, RoutingMulticastRebindContext,
     },
 };
-use zweidraehte_proto::messages::builder::IndicationMessage;
+use zweidraehte_proto::messages::builder::RequestMessage;
 
 pub(crate) mod connections; // Connection-oriented state machines
 pub mod context; // IP-specific context traits
@@ -29,7 +29,7 @@ pub(crate) mod services;
 pub(crate) mod session_handler; // IP Secure session state machine (§2.2.3.5.2) // Connectionless service handlers
 
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 
 mod builder;
 mod dispatch; // Frame routing and response sending
@@ -39,6 +39,8 @@ pub(crate) mod types; // Shared protocol types (ServerError, PendingResponse, et
 
 pub use builder::KnxNetIpBuilder;
 pub use definition::KnxNetIpDefinition;
+#[cfg(feature = "ip-interface")]
+pub(crate) use dispatch::FrameOrigin;
 pub use runtime::KnxNetIp;
 pub use types::{PacketOrigin, PendingResponse, ResponseTarget, ServerContext, ServerError};
 
@@ -166,14 +168,28 @@ impl<F: features::FeatureSet> KnxNetIpResources<F> {
 // Subnet Link (IP Interface composite mode)
 // ============================================================================
 
-/// A cEMI subnetwork indication to forward to tunnel clients.
+/// What the composite bridge loop reports to the KNX/IP runtime, in the
+/// order it happened on the KNX subnetwork.
 ///
-/// The composite bridge loop converts TPUART indications to cEMI and
-/// sends them here; the KNX/IP run loop calls
-/// `ConnectionManager::forward_bus_indication()` to deliver them to
-/// matching tunnel connections.
-pub struct SubnetIndication {
-    pub cemi_data: Buffer<'static>,
+/// One channel carries both, so that a tunnelling client gets the
+/// L_Data.con of its frame before the L_Data.ind of any response to it.
+pub enum SubnetEvent {
+    /// A frame on the subnetwork, as a cEMI L_Data.ind, for the tunnelling
+    /// clients it addresses: received from the bus, or sent by the
+    /// device's own stack.
+    Indication(Buffer<'static>),
+    /// A frame a tunnelling client sent has left (`sent`) or was given up.
+    /// The runtime shows it to the other tunnelling clients and confirms
+    /// it to its sender (03/08/04 §2.2.1).
+    TunnelFrameSent { channel_id: u8, frame: RequestMessage<Buffer<'static>>, sent: bool },
+}
+
+/// A frame a tunnelling client sent, for the composite bridge loop.
+pub struct SubnetFrame {
+    /// The tunnelling connection to confirm the frame to.
+    pub channel_id: u8,
+    /// The frame, in internal format.
+    pub frame: RequestMessage<Buffer<'static>>,
 }
 
 /// KNX/IP server's link to the KNX subnetwork for IP Interface composite mode.
@@ -181,15 +197,14 @@ pub struct SubnetIndication {
 /// When a KNX/IP server runs as part of a composite IP Interface link
 /// layer, it needs bidirectional communication with the subnetwork:
 ///
-/// - **`subnet_ind_rx`**: Receive subnetwork indications (cEMI) from the
-///   bridge loop. KNX/IP forwards these to matching tunnel clients.
-/// - **`subnet_inject_tx`**: Send tunnel-injected frames back to the bridge
-///   loop for subnetwork TX. This replaces `ind_tx` for `AckAndInject` so
-///   that tunnel-originated frames go to the physical bus instead of the
-///   device's own network layer.
+/// - **`subnet_event_rx`**: subnetwork frames and confirmations of
+///   tunnelled frames from the bridge loop.
+/// - **`subnet_frame_tx`**: frames the tunnelling clients send, for the
+///   bridge loop to deliver; a standalone device delivers them itself
+///   instead (see `KnxNetIp::deliver_tunnel_frame`).
 pub struct SubnetLink<'a> {
-    pub subnet_ind_rx: DynamicReceiver<'a, SubnetIndication>,
-    pub subnet_inject_tx: DynamicSender<'a, IndicationMessage<Buffer<'static>>>,
+    pub subnet_event_rx: DynamicReceiver<'a, SubnetEvent>,
+    pub subnet_frame_tx: DynamicSender<'a, SubnetFrame>,
 }
 
 /// Compile-time choice of where tunnel frames enter the KNX stack.
@@ -197,14 +212,14 @@ pub struct SubnetLink<'a> {
 /// Channel endpoints still erase their capacity and mutex type deliberately.
 /// The presence of a physical subnet is fixed by the link-layer builder.
 pub trait SubnetConnection<'a> {
-    /// Wait for a frame from the subnet; a standalone IP device never produces one.
-    async fn receive_indication(&mut self) -> SubnetIndication;
+    /// Wait for an event from the subnet; a standalone IP device never produces one.
+    async fn receive_event(&mut self) -> SubnetEvent;
 
-    /// Select the bridge endpoint, or the local stack for a standalone device.
-    fn injection_sender(
-        &self,
-        local: DynamicSender<'a, IndicationMessage<Buffer<'static>>>,
-    ) -> DynamicSender<'a, IndicationMessage<Buffer<'static>>>;
+    /// The bridge loop's endpoint for tunnelled frames. `None` for a
+    /// standalone device: the IP side is its KNX medium, and the KNX/IP
+    /// runtime itself delivers tunnelled frames (see
+    /// `KnxNetIp::deliver_tunnel_frame`).
+    fn frame_sender(&self) -> Option<DynamicSender<'a, SubnetFrame>>;
 }
 
 /// Standalone KNX/IP device with no physical subnet bridge.
@@ -212,28 +227,22 @@ pub trait SubnetConnection<'a> {
 pub struct NoSubnetLink;
 
 impl<'a> SubnetConnection<'a> for NoSubnetLink {
-    async fn receive_indication(&mut self) -> SubnetIndication {
+    async fn receive_event(&mut self) -> SubnetEvent {
         core::future::pending().await
     }
 
-    fn injection_sender(
-        &self,
-        local: DynamicSender<'a, IndicationMessage<Buffer<'static>>>,
-    ) -> DynamicSender<'a, IndicationMessage<Buffer<'static>>> {
-        local
+    fn frame_sender(&self) -> Option<DynamicSender<'a, SubnetFrame>> {
+        None
     }
 }
 
 impl<'a> SubnetConnection<'a> for SubnetLink<'a> {
-    async fn receive_indication(&mut self) -> SubnetIndication {
-        self.subnet_ind_rx.receive().await
+    async fn receive_event(&mut self) -> SubnetEvent {
+        self.subnet_event_rx.receive().await
     }
 
-    fn injection_sender(
-        &self,
-        _local: DynamicSender<'a, IndicationMessage<Buffer<'static>>>,
-    ) -> DynamicSender<'a, IndicationMessage<Buffer<'static>>> {
-        self.subnet_inject_tx
+    fn frame_sender(&self) -> Option<DynamicSender<'a, SubnetFrame>> {
+        Some(self.subnet_frame_tx)
     }
 }
 
@@ -242,34 +251,27 @@ mod tests {
     use super::*;
     use crate::buffers::BufferManager;
     use embassy_futures::{block_on, poll_once};
-    use zweidraehte_proto::messages::knx::KnxMessageBuffer;
 
     #[test]
-    fn subnet_selection_routes_injections_and_receives_only_bridge_indications() {
-        let pool = Box::leak(Box::new([[0u8; 64]; 2]));
+    fn only_the_bridge_takes_tunnel_frames_and_reports_subnet_events() {
+        let pool = Box::leak(Box::new([[0u8; 64]; 1]));
         let buffers = Box::leak(Box::new(unsafe { BufferManager::new(pool) }));
         let buffers = buffers.dyn_buffer_manager();
-        let local: Channel<NoopRawMutex, IndicationMessage<Buffer<'static>>, 1> = Channel::new();
-        let inject: Channel<NoopRawMutex, IndicationMessage<Buffer<'static>>, 1> = Channel::new();
-        let indications: Channel<NoopRawMutex, SubnetIndication, 1> = Channel::new();
+
+        let frames: Channel<NoopRawMutex, SubnetFrame, 1> = Channel::new();
+        let events: Channel<NoopRawMutex, SubnetEvent, 1> = Channel::new();
         let mut standalone = NoSubnetLink;
-        let mut bridge =
-            SubnetLink { subnet_ind_rx: indications.dyn_receiver(), subnet_inject_tx: inject.dyn_sender() };
 
-        // A standalone IP device injects locally; the interface must instead
-        // reach the physical subnet without also delivering locally.
-        let message = IndicationMessage::indication(KnxMessageBuffer::from_buffer(block_on(buffers.alloc())));
-        standalone.injection_sender(local.dyn_sender()).try_send(message).expect("empty local channel");
-        assert!(inject.try_receive().is_err());
-        let message = local.try_receive().expect("standalone injects locally");
-        bridge.injection_sender(local.dyn_sender()).try_send(message).expect("empty bridge channel");
-        assert!(local.try_receive().is_err());
-        drop(inject.try_receive().expect("interface injects into bridge"));
+        let mut bridge = SubnetLink { subnet_event_rx: events.dyn_receiver(), subnet_frame_tx: frames.dyn_sender() };
 
-        assert!(poll_once(standalone.receive_indication()).is_pending());
-        assert!(poll_once(bridge.receive_indication()).is_pending());
-        assert!(indications.try_send(SubnetIndication { cemi_data: block_on(buffers.alloc()) }).is_ok());
-        assert!(poll_once(standalone.receive_indication()).is_pending());
-        assert!(poll_once(bridge.receive_indication()).is_ready());
+        // A standalone IP device delivers tunnelled frames itself.
+        assert!(standalone.frame_sender().is_none());
+        assert!(bridge.frame_sender().is_some());
+
+        assert!(poll_once(standalone.receive_event()).is_pending());
+        assert!(poll_once(bridge.receive_event()).is_pending());
+        assert!(events.try_send(SubnetEvent::Indication(block_on(buffers.alloc()))).is_ok());
+        assert!(poll_once(standalone.receive_event()).is_pending());
+        assert!(poll_once(bridge.receive_event()).is_ready());
     }
 }
