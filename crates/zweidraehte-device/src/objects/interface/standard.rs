@@ -156,21 +156,19 @@ pub struct DeviceObject<'a, S: StackState> {
          read = |this: &Self| *this.state.serial_number())]
     serial_number: (),
 
-    // Manufacturer ID is derived from serial number bytes 0-1.
     #[io(pid = pid::MANUFACTURER_ID, pdt = PDT_UnsignedInt, access = RO,
          policy = AccessPolicy::READ_OPEN_WRITE_TOOL, rl = Runtime, wl = SystemManufacturer,
-         read = |this: &Self| { let sn = this.state.serial_number(); [sn[0], sn[1]] })]
+         read = |this: &Self| this.state.manufacturer_id().to_be_bytes())]
     manufacturer_id: (),
 
     // Max APDU length is read from StackState (may be constrained by link layer).
     //
     // Access policy `3FF/1FF` (OPEN) rather than the default
-    // `3FF/0CC`: ETS reads this PID plaintext to negotiate APDU
-    // size even after Security Mode is enabled (see Falcon
-    // `NegotiateMaxApduLength` → `VerifySecurityMode`). Denying
-    // plain reads makes ETS default to 15 bytes which is too small
-    // for the subsequent secure sync exchange (23 bytes), aborting
-    // commissioning. The property is already `ReadOnly` at the
+    // `3FF/0CC`: a management client reads this PID plaintext to
+    // negotiate the APDU size even after Security Mode is enabled.
+    // Denying plain reads makes it fall back to 15 bytes, which is
+    // too small for the subsequent secure sync exchange (23 bytes)
+    // and aborts commissioning. The property is already `ReadOnly` at the
     // PropertyAccess level, so the `1FF` write bit for unlisted
     // sec-off is not exploitable.
     #[io(pid = pid::device::MAX_APDU_LENGTH, pdt = PDT_UnsignedInt, access = RO,

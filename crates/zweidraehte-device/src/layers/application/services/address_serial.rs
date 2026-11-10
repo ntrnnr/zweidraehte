@@ -56,19 +56,30 @@ impl<D: StackDefinition> ApciHandler<D> for IndividualAddressSerialNumberService
     }
 }
 
+// Both services are broadcast services (03/03/07 §3.2.4, §3.2.5), but a
+// secured request arrives on an open medium in system broadcast mode: the
+// tool sends it with the S-AL's System Broadcast flag set, which a TP1/RF
+// Media Coupler forwards as system broadcast and which an RF or PL110 device
+// must accept exactly then (03/03/07 §5.2.1.3, Table 9; the link layer
+// already drops secured system broadcasts without the flag). Either mode is
+// therefore accepted, and a response goes out in the request's mode.
+
 fn handle_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'static>>, ctx: &AlCtx<'_, D>) {
-    if ind.service_type() != ServiceType::T_Broadcast_Ind {
+    if !matches!(ind.service_type(), ServiceType::T_Broadcast_Ind | ServiceType::T_SystemBroadcast_Ind) {
         warn!("AL IndividualAddressSerialNumberRead with unexpected service type: {:?}", ind.service_type());
+
         return;
     }
 
     let Some(received_serial) = IndividualAddressSerialNumberRead::serial_number(ind.buf()) else {
         error!("IndividualAddressSerialNumberRead message too short: {}", ind.len());
+
         return;
     };
 
     if received_serial != ctx.base.state.serial_number() {
         trace!("AL IndividualAddressSerialNumberRead ignored (serial mismatch)");
+
         return;
     }
 
@@ -77,7 +88,7 @@ fn handle_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'static>>, ctx:
     let serial: &[u8; 6] = ctx.base.state.serial_number();
     ctx.respond_to(
         ind,
-        ResponseTarget::Broadcast(Some(ServiceType::T_Broadcast_Req)),
+        ResponseTarget::Broadcast(None),
         ApciCode::IndividualAddressSerialNumberResponse,
         IndividualAddressSerialNumberResponse::MSG_LEN,
         |buf| IndividualAddressSerialNumberResponse::write_serial(buf, serial),
@@ -85,8 +96,9 @@ fn handle_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'static>>, ctx:
 }
 
 fn handle_write<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'static>>, ctx: &AlCtx<'_, D>) {
-    if ind.service_type() != ServiceType::T_Broadcast_Ind {
+    if !matches!(ind.service_type(), ServiceType::T_Broadcast_Ind | ServiceType::T_SystemBroadcast_Ind) {
         warn!("AL IndividualAddressSerialNumberWrite with unexpected service type: {:?}", ind.service_type());
+
         return;
     }
 
@@ -94,19 +106,23 @@ fn handle_write<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'static>>, ctx
 
     let Some(received_serial) = IndividualAddressSerialNumberWrite::serial_number(buf) else {
         error!("IndividualAddressSerialNumberWrite message too short: {}", ind.len());
+
         return;
     };
 
     if received_serial != ctx.base.state.serial_number() {
         trace!("AL IndividualAddressSerialNumberWrite ignored (serial mismatch)");
+
         return;
     }
 
     // Access policy 3FF/00C.
     use zweidraehte_proto::access::AccessPolicy;
+
     let security_on = ctx.base.state.security_mode_enabled();
     if !AccessPolicy::OPEN_OFF_TOOL_ON.can_write(&ctx.base.access, security_on) {
         debug!("AL IndividualAddressSerialNumberWrite denied by access policy");
+
         return;
     }
 

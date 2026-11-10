@@ -75,7 +75,7 @@ pub struct System7DeviceObject<'a, S: StackState> {
 
     #[io(pid = pid::MANUFACTURER_ID, pdt = PDT_UnsignedInt, access = RO,
          policy = AccessPolicy::READ_OPEN_WRITE_TOOL, rl = Controller, wl = SystemManufacturer,
-         read = |this: &Self| { let sn = this.state.serial_number(); [sn[0], sn[1]] })]
+         read = |this: &Self| this.state.manufacturer_id().to_be_bytes())]
     manufacturer_id: (),
 
     // OPEN rather than the default policy for the same reason as the

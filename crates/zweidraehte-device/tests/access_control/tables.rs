@@ -171,6 +171,7 @@ pub const SYSTEM_B_INTERFACE_PROGRAM: &[Expected] = &[
     e(INTERFACE_PROGRAM, 7, Ro, Free, Sm, OPEN_TOOL, "A.2.7 3/x"),
     e(INTERFACE_PROGRAM, 13, Rw, Free, Free, OPEN_TOOL, "A.2.7 3/3"),
     e(INTERFACE_PROGRAM, 16, Ro, Free, Sm, OPEN_TOOL, "A.2.7 3/(3), read-only allowed"),
+    e(INTERFACE_PROGRAM, 27, Ro, Free, Free, OPEN_TOOL, "A.2.7 (3/3), optional; read-only is a known gap"),
 ];
 
 const fn system_7_program(object_type: u16, pei_type: super::spec::Kind) -> [Expected; 8] {
@@ -217,6 +218,10 @@ pub const SECURITY_OBJECT: &[Expected] = &[
     e(SECURITY, 58, Rw, Cfg, Cfg, "00C/00C", "§9.1.2.6.4 2/2"),
     e(SECURITY, 59, Rw, Cfg, Cfg, "00C/00C", "§9.1.2.6.4 2/2"),
     e(SECURITY, 61, Rw, Cfg, Cfg, "00C/00C", "§9.1.2.6.4 2/2"),
+    // The failure counters' direct view exists in conformance builds only,
+    // which a workspace-wide test run turns on for every crate.
+    #[cfg(feature = "conformance")]
+    e(SECURITY, 203, Rw, Cfg, Cfg, "00C/00C", "manufacturer specific, for TSS 3.8.12.6; as the key tables"),
 ];
 
 /// GO Diagnostics (AN170, 03/05/01 §4.4.1 and §4.8.1), which the secure

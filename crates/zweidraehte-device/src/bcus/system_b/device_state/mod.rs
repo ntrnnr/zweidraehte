@@ -526,6 +526,10 @@ impl<
         &self.identity
     }
 
+    fn manufacturer_id(&self) -> u16 {
+        D::DEVICE.manufacturer_id
+    }
+
     fn is_programming_mode(&self) -> bool {
         self.programming_mode.get()
     }
@@ -614,11 +618,14 @@ impl<const ADT_SIZE: usize, const AST_SIZE: usize, const COT_SIZE: usize, D: Sta
         if level as usize >= SYSTEMB_NUM_AUTH_KEYS {
             return 0xFF;
         }
+
         if ctx.access_level > level {
             return 0xFF;
         }
+
         self.auth_keys.borrow_mut()[level as usize] = *key;
         self.mark_dirty();
+
         level
     }
 }

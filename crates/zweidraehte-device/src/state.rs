@@ -113,6 +113,18 @@ pub trait StackState {
         self.identity().serial_number()
     }
 
+    /// The manufacturer code the Device Object reports as
+    /// `PID_MANUFACTURER_ID`.
+    ///
+    /// Defaults to the serial number's first two octets, which hold the
+    /// manufacturer code by KNX convention. Stacks built from a
+    /// [`StackDefinition`](crate::StackDefinition) report the definition's
+    /// manufacturer instead, as their KNXnet/IP device information does.
+    fn manufacturer_id(&self) -> u16 {
+        let serial = self.serial_number();
+        u16::from_be_bytes([serial[0], serial[1]])
+    }
+
     /// Get the runtime maximum APDU length.
     ///
     /// This value is reported via PID 56 (MAX_APDU_LENGTH) in the Device Object.

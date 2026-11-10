@@ -298,6 +298,7 @@ impl<const CAPS: u16> IpExtensionState<CAPS> {
         // ====================================================================
         if method & 0x01 != 0 {
             let addr = self.configured_ip.get();
+
             let mask = self.configured_subnet.get();
 
             if addr.is_unspecified() || mask.is_unspecified() {
@@ -311,6 +312,7 @@ impl<const CAPS: u16> IpExtensionState<CAPS> {
 
             // Valid static config — apply it to the platform.
             self.apply_current_config(platform);
+
             return IpAssignmentResult::StaticApplied;
         }
 
@@ -420,12 +422,22 @@ impl<const CAPS: u16> ExtensionSections for IpExtensionState<CAPS> {
         if id != ids::IP {
             return Err(SectionError::UnknownSection);
         }
+
         self.set_record(ConfigRecord::decode::<IpRecord, { IpRecord::LEN }>(offset, bytes)?);
+
+        // The link layer binds the default routing group before the stored
+        // configuration exists for it; a restored group reaches it through
+        // the channel a PID write uses, and an unchanged one rebinds
+        // nothing. Without this a restarted device would go back to the
+        // default group and stop hearing its installation.
+        let _ = self.rebind_channel.try_send(self.routing_multicast.get());
+
         Ok(())
     }
 
     fn reset_section(&self, _id: SectionId) {
         self.set_record(IpRecord::FACTORY);
+        let _ = self.rebind_channel.try_send(Ipv4Addr::from(IpRecord::FACTORY.routing_multicast));
     }
 }
 
@@ -912,5 +924,23 @@ mod persistence {
             |s| s.set_routing_busy_wait_time(s.routing_busy_wait_time() + 17),
             |s| s.routing_busy_wait_time(),
         );
+    }
+
+    /// The link layer binds the default group at boot; a restored routing
+    /// multicast address must reach it, or a restarted device would stop
+    /// hearing its installation.
+    #[test]
+    fn a_restored_routing_group_is_announced_to_the_link_layer() {
+        let group = Ipv4Addr::new(239, 192, 39, 238);
+        let before = fresh();
+        before.set_routing_multicast_address(group);
+
+        let mut stored = [0u8; IpRecord::LEN];
+        before.read_section(ids::IP, 0, &mut stored);
+
+        let after = fresh();
+        after.apply_section(ids::IP, 0, &stored).expect("the stored record applies");
+
+        assert_eq!(after.routing_multicast_rebind_channel().try_receive().ok(), Some(group));
     }
 }
