@@ -32,3 +32,5 @@ toml_edit = "=0.25.11"
 zweidraehte-ets-files = { version = "0.1.0", path = "../../crates/zweidraehte-ets-files", features = ["signing"] }
 unicode-width = "0.2.2"
 tempfile = "=3.25.0"
+zweidraehte-download = { version = "0.1.0", path = "../../crates/zweidraehte-download" }
+quick-xml.workspace = true

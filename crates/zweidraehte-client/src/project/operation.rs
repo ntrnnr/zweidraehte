@@ -8,18 +8,13 @@ use super::{
     ProgrammingBatchPlan, ProjectBatchFailure, ProjectBatchFailureStage, ProjectBatchReport,
     ProjectCommissioningSession, ProjectProgrammingInputs,
 };
-use crate::PropertyAddress;
-use crate::commissioning::{
-    CommissioningError, CommissioningObserver, Diagnostic, ExecutionEffects, LearnedTarget, MutationStatus,
-};
+use super::{ProgrammingObserver, ProjectTask};
 use crate::project::error::{Error, Result};
 use crate::security::{Keyring, SecurityStore};
 use crate::{BusResult, KnxBus};
 use std::future::Future;
-use zweidraehte_project::{ProgrammingSection, ProjectDeviceId};
-
-#[cfg(test)]
-mod tests;
+use zweidraehte_download::DownloadOptions;
+use zweidraehte_project::ProjectDeviceId;
 
 /// Run the exact selected queue, retaining all effects and cleanup failures.
 ///
@@ -30,7 +25,7 @@ pub(crate) async fn execute_batch<Connect, Connecting>(
     mut plan: ProgrammingBatchPlan,
     connect: Connect,
     inputs: ProjectProgrammingInputs<'_>,
-    observer: &mut impl CommissioningObserver<ProjectDeviceId>,
+    observer: &mut impl ProgrammingObserver,
 ) -> Result<ProjectBatchReport>
 where
     Connect: FnOnce(SecurityStore) -> Connecting,
@@ -39,21 +34,23 @@ where
     if let Err(error) = ensure_not_cancelled(observer) {
         return Err(setup_failure(session, error));
     }
+
     if plan.policy().generate_missing_tool_keys
         && let Err(error) = session.materialize_tool_keys(&mut plan)
     {
         return Err(setup_failure(session, error));
     }
+
     let operation = ProjectOperation::connect(session, inputs.keyring, connect).await?;
     operation.program(plan, inputs, observer).await
 }
 
-/// Cancellation before a device is touched is a commissioning failure with no
-/// physical effect, exactly like cancellation inside the commissioner.
-pub(super) fn ensure_not_cancelled(observer: &impl CommissioningObserver<ProjectDeviceId>) -> Result<()> {
+/// A batch cancelled before its first device fails with no physical effect.
+pub(super) fn ensure_not_cancelled(observer: &impl ProgrammingObserver) -> Result<()> {
     if observer.cancelled() {
-        return Err(CommissioningError::before_execution(Diagnostic::new("commissioning was cancelled")).into());
+        return Err(Error::Cancelled);
     }
+
     Ok(())
 }
 
@@ -119,7 +116,7 @@ impl ProjectOperation {
         self,
         plan: ProgrammingBatchPlan,
         inputs: ProjectProgrammingInputs<'_>,
-        observer: &mut impl CommissioningObserver<ProjectDeviceId>,
+        observer: &mut impl ProgrammingObserver,
     ) -> Result<ProjectBatchReport> {
         let result = self.session.program_queued(&self.bus, plan, inputs, observer).await;
         self.finish(result).await
@@ -159,7 +156,7 @@ impl ProjectOperation {
 type Outcome = std::result::Result<ProjectBatchReport, Box<ProjectBatchFailure>>;
 
 fn capture(result: Result<ProjectBatchReport>) -> Outcome {
-    let mut outcome = result.map_err(|error| match error {
+    result.map_err(|error| match error {
         Error::ProjectBatch(failure) => failure,
         source => Box::new(ProjectBatchFailure {
             device: None,
@@ -169,32 +166,7 @@ fn capture(result: Result<ProjectBatchReport>) -> Outcome {
             state_errors: Vec::new(),
             finalization: vec![],
         }),
-    });
-    match &mut outcome {
-        Ok(report) => report.capture_effects(),
-        Err(failure) => failure.capture_effects(),
-    }
-    outcome
-}
-
-impl ProjectBatchReport {
-    pub(super) fn from_devices(devices: Vec<super::ProjectDeviceCommissioningReport>) -> Self {
-        let mut report = Self { devices, ..Default::default() };
-        report.capture_effects();
-        report
-    }
-
-    fn capture_effects(&mut self) {
-        for completed in &self.devices {
-            record_effects(
-                &completed.id,
-                completed.report.effects(),
-                completed.report.discovered.serial_number,
-                &mut self.affected_devices,
-                &mut self.learned_targets,
-            );
-        }
-    }
+    })
 }
 
 impl ProjectBatchFailure {
@@ -202,40 +174,6 @@ impl ProjectBatchFailure {
     /// or simulate a batch outcome.
     pub fn new(stage: crate::project::ProjectBatchFailureStage, report: ProjectBatchReport) -> Self {
         Self { device: None, stage, report, source: None, state_errors: Vec::new(), finalization: Vec::new() }
-    }
-
-    pub(super) fn capture_effects(&mut self) {
-        self.report.capture_effects();
-        if let Some(device) = &self.device
-            && let Some(Error::Commissioning(error)) = self.source.as_deref()
-        {
-            record_effects(
-                device,
-                error.effects(),
-                None,
-                &mut self.report.affected_devices,
-                &mut self.report.learned_targets,
-            );
-        }
-    }
-}
-
-fn record_effects(
-    id: &ProjectDeviceId,
-    effects: &ExecutionEffects,
-    serial: Option<[u8; 6]>,
-    affected: &mut std::collections::BTreeSet<ProjectDeviceId>,
-    targets: &mut std::collections::BTreeMap<ProjectDeviceId, LearnedTarget>,
-) {
-    if !effects.affected_sections().is_empty()
-        || matches!(effects.mutation_status(), MutationStatus::PartiallyApplied | MutationStatus::Complete)
-    {
-        affected.insert(id.clone());
-    }
-    if let Some(mut target) = effects.learned_target() {
-        target.serial_number =
-            target.serial_number.filter(|serial| *serial != [0; 6]).or(serial.filter(|serial| *serial != [0; 6]));
-        targets.insert(id.clone(), target);
     }
 }
 
@@ -246,39 +184,30 @@ fn report_mut(outcome: &mut Outcome) -> &mut ProjectBatchReport {
     }
 }
 
+/// Update project serial numbers from batch results. Record a serial number
+/// discovered during a load and clear the association after a device is reset to its
+/// unloaded address.
 async fn reconcile_serials(
     session: &ProjectCommissioningSession,
-    bus: &KnxBus,
+    _bus: &KnxBus,
     outcome: &mut Outcome,
 ) -> Vec<ProjectFinalizationFailure> {
     let report = report_mut(outcome);
-    for target in report.learned_targets.values_mut().filter(|target| target.serial_number.is_none()) {
-        // This is optional identity discovery after confirmed assignment. Some
-        // legacy devices do not expose a serial; their confirmed address remains.
-        if let Ok(value) = bus.network_management().property_read(target.address, serial_number_property(), 1, 1).await
-        {
-            target.serial_number = value.try_into().ok().filter(|serial| *serial != [0; 6]);
-        }
-    }
     let mut updates = std::collections::BTreeMap::new();
-    for completed in &report.devices {
-        if completed.report.effects().cleared_sections().contains(&ProgrammingSection::Address) {
-            updates.insert(completed.id.clone(), None);
-        }
+    for device in &report.devices {
+        let serial = match device.task {
+            ProjectTask::Unload(options) if options.intersects(DownloadOptions::NETWORK_CONFIGURATION) => None,
+            ProjectTask::Unload(_) => continue,
+            ProjectTask::Update | ProjectTask::Load(_) => {
+                let Some(serial) = device.state.serial_number.filter(|serial| *serial != [0; 6]) else { continue };
+
+                Some(serial)
+            }
+        };
+
+        updates.insert(device.id.clone(), serial);
     }
-    if let Err(failure) = &outcome
-        && let Some(device) = &failure.device
-        && let Some(Error::Commissioning(error)) = failure.source.as_deref()
-        && error.effects().cleared_sections().contains(&ProgrammingSection::Address)
-    {
-        updates.insert(device.clone(), None);
-    }
-    let report = report_mut(outcome);
-    for (id, target) in &report.learned_targets {
-        if let Some(serial) = target.serial_number {
-            updates.insert(id.clone(), Some(serial));
-        }
-    }
+
     let mut failures = Vec::new();
     for (device, serial) in updates {
         match session.persist_serial(&device, serial) {
@@ -289,6 +218,7 @@ async fn reconcile_serials(
             Err(source) => failures.push(ProjectFinalizationFailure::AuthoredSerial { device, source }),
         }
     }
+
     failures
 }
 
@@ -323,9 +253,4 @@ pub(super) fn finish_result(outcome: Outcome, failures: Vec<ProjectFinalizationF
             Err(Error::ProjectBatch(failure))
         }
     }
-}
-
-/// `PID_SERIAL_NUMBER` of the device object.
-fn serial_number_property() -> PropertyAddress {
-    PropertyAddress::indexed(0, crate::pid::SERIAL_NUMBER).expect("PID_SERIAL_NUMBER fits one octet")
 }

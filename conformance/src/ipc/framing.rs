@@ -89,11 +89,14 @@ pub fn read_msg_blocking<M: DeserializeOwned>(stream: &mut UnixStream) -> io::Re
     if !read_exact_blocking(stream, &mut header, true)? {
         return Ok(None);
     }
+
     let len = u16::from_le_bytes(header) as usize;
+
     let mut payload = vec![0u8; len];
     if len > 0 && !read_exact_blocking(stream, &mut payload, false)? {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "partial frame"));
     }
+
     decode(&payload).map(Some)
 }
 
@@ -123,7 +126,7 @@ fn read_exact_blocking(stream: &mut UnixStream, buf: &mut [u8], bail_on_timeout:
 
 // ============================================================================
 // Async helpers (used everywhere in the parent harness and the child's
-// IpcLinkLayer main loop).
+// IPC endpoint main loop).
 // ============================================================================
 
 /// Encode `msg` and write it as a length-prefixed frame on an async
@@ -194,10 +197,12 @@ pub async fn read_frame_async(stream: &Async<UnixStream>) -> io::Result<Option<V
     }
 
     let len = u16::from_le_bytes(header) as usize;
+
     let mut payload = vec![0u8; len];
     if len > 0 && !read_exact_async(stream, &mut payload).await? {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "partial frame"));
     }
+
     Ok(Some(payload))
 }
 

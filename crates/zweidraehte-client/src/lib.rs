@@ -23,20 +23,23 @@
 //! the ownership and commissioning design.
 //!
 //! With no default features, bus access and Data Secure are available over
-//! KNX/IP or custom connectors. Opt into `usb`, `commissioning` (including
-//! configuration), `keyring`, or `project` as needed. `javascript` enables
-//! product calculations; `master-data-download` enables catalog acquisition.
-//! `cli` supplies the existing USB/keyring argument vocabulary without project
-//! storage. Bus operations use [`BusError`]/[`BusResult`]; project errors and
-//! results live under `project`, alongside its planning and execution APIs.
-//! Each module's "Errors" section lists the error types that cross it.
+//! KNX/IP or custom connectors. Features add the rest:
+//!
+//! - `usb`: KNX USB interfaces.
+//! - `download`: `BusDeviceManagement` and `BusNetworkConfiguration`,
+//!   the bus side of `zweidraehte-download`'s load and unload tasks.
+//! - `keyring`: `.knxkeys` import.
+//! - `project`: planning and executing downloads of an authored project;
+//!   implies `download` and `keyring`.
+//! - `javascript`: product parameter calculations.
+//! - `master-data-download`: fetching Master Data instead of supplying it.
+//! - `cli`: the shared `--server`/`--usb` argument vocabulary.
+//!
+//! Bus operations use [`BusError`]/[`BusResult`]; project errors and results
+//! live under `project`, alongside its planning and execution APIs. Each
+//! module's "Errors" section lists the error types that cross it.
 //! [`BusTarget`] stores a built-in endpoint without depending on CLI parsing;
 //! the `usb` feature adds its USB choice.
-//!
-//! The crate root provides bus access and common protocol values. Product
-//! lowering lives in `configuration`, programming in `commissioning`, and
-//! project orchestration in `project`. Expert procedure inspection lives in
-//! `commissioning::inspection`; it does not grant permission to execute a program.
 //!
 //! # Usage
 //!
@@ -69,10 +72,6 @@
 pub mod bus;
 #[cfg(feature = "cli")]
 pub mod cli;
-#[cfg(feature = "commissioning")]
-pub mod commissioning;
-#[cfg(feature = "commissioning")]
-pub mod configuration;
 pub mod connector;
 #[cfg(feature = "project")]
 pub mod project;
@@ -82,14 +81,19 @@ pub use bus::access::{ManagementCredential, ManagementKeys};
 pub use bus::group::{GroupService, GroupTelegram};
 
 pub use bus::{
-    AddressTarget, BusError, BusResult, DeviceConnection, FunctionPropertyResult, KnxBus, KnxBusBuilder, MemorySpace,
-    NetworkManagement, ProgrammingModeDevice, PropertyAddress, PropertyDescription, Protection, RestartAck,
-    SerialAddressAssignment, WriteCheck,
+    AddressTarget, BroadcastForm, BusError, BusResult, DeviceConnection, FunctionPropertyResult, KnxBus, KnxBusBuilder,
+    MemorySpace, NetworkManagement, ProgrammingModeDevice, PropertyAddress, PropertyDescription, Protection,
+    RestartAck, SerialAddressAssignment, WriteCheck,
 };
-pub use connector::{BusTarget, ConnectorInfo, IpTunnelConnector, KnxConnector};
+#[cfg(feature = "download")]
+pub use bus::{BusDeviceManagement, BusNetworkConfiguration};
+pub use connector::{
+    BusMedium, BusTarget, ConnectorInfo, IpRoutingConnector, IpSecureTunnelConnector, IpTunnelConnector, KnxConnector,
+    RoutingSecurity, RoutingTarget, SecureCredentials, SecureError, SecureTunnelTarget,
+};
 #[cfg(feature = "usb")]
 pub use connector::{UsbConnector, UsbSelector};
-pub use security::{DeviceSecurityMode, SecurityEntry, SecurityStore, SeqNumberStore};
+pub use security::{DeviceSecurityMode, SecurityEntry, SecurityStore, SeqNumberStore, SerialSync};
 /// Re-export commonly used proto types for convenience.
 pub use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 pub use zweidraehte_proto::com_object::{ComObjectFlags, ComObjectType};

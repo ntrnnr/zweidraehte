@@ -10,7 +10,11 @@ name_decl = { kw_name ~ quoted_string }
 security_decl = { kw_security ~ identifier }
 
 area_decl = { kw_area ~ unsigned ~ identifier ~ "{" ~ line_decl* ~ "}" }
-line_decl = { kw_line ~ unsigned ~ identifier ~ "{" ~ medium_decl ~ domain_decl? ~ project_installation_id_decl? ~ multicast_latency_tolerance_decl? ~ sync_latency_fraction_decl? ~ device_decl* ~ "}" }
+line_decl = { kw_line ~ unsigned ~ identifier ~ "{" ~ medium_decl ~ domain_decl? ~ project_installation_id_decl? ~ multicast_latency_tolerance_decl? ~ sync_latency_fraction_decl? ~ (device_decl | segment_decl)* ~ "}" }
+
+segment_decl = { kw_segment ~ unsigned ~ identifier ~ "{" ~ medium_decl ~ domain_decl? ~ coupler_decl ~ device_decl* ~ "}" }
+coupler_decl = { kw_coupler ~ identifier ~ "{" ~ device_item* ~ "}" }
+
 medium_decl = { kw_medium ~ identifier }
 domain_decl = { kw_domain ~ quoted_string }
 project_installation_id_decl = { kw_project_installation_id ~ unsigned ~ "." ~ unsigned }
@@ -68,6 +72,10 @@ kw_name = @{ "name" ~ !identifier_continue }
 kw_security = @{ "security" ~ !identifier_continue }
 kw_area = @{ "area" ~ !identifier_continue }
 kw_line = @{ "line" ~ !identifier_continue }
+
+kw_segment = @{ "segment" ~ !identifier_continue }
+kw_coupler = @{ "coupler" ~ !identifier_continue }
+
 kw_medium = @{ "medium" ~ !identifier_continue }
 kw_domain = @{ "domain" ~ !identifier_continue }
 kw_project_installation_id = @{ "project_installation_id" ~ !identifier_continue }

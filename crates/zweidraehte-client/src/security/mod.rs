@@ -30,7 +30,7 @@ mod import;
 pub mod keyring;
 pub mod store;
 
-pub use keyring::{DeviceSecurityMode, SecurityEntry, SecurityStore};
+pub use keyring::{DeviceSecurityMode, SecurityEntry, SecurityStore, SerialSync};
 pub use store::{MemSeqStore, SeqNumberStore};
 #[cfg(feature = "keyring")]
 pub use zweidraehte_ets_files::keyring::{Keyring, KeyringDevice, KnxKeysError};

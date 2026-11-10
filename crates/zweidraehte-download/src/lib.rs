@@ -20,20 +20,29 @@
 //! - Normalizing product and installation data into [`provider`] records
 //!   returns [`ProviderError`].
 
+pub mod access;
 pub mod build;
 mod error;
 mod image;
+pub mod interp;
+pub mod load;
 mod location;
 mod options;
+pub mod path;
 mod pdt;
 pub mod procedure;
 pub mod profile;
 pub mod programmability;
 pub mod provider;
+pub mod state;
 
 pub use build::{Build, BuildError, BuildInput, OnlineFacts, build};
 pub use error::ImageError;
 pub use image::{Image, Segment};
+pub use load::{
+    LoadCallbacks, LoadError, LoadOutcome, LoadRequest, LoadStage, LoadWarning, NoCallbacks, PROGRAMMING_MODE_WAIT,
+    ProgrammingModeWait, UnloadRequest, load_device, unload_device,
+};
 pub use location::{AddressSpace, ImageRange, PROPERTY_COUNT_START, ResourceLocation};
 pub use options::{AppliesTo, DownloadOptions, UnknownAppliesTo};
 pub use pdt::PropertyDataType;
@@ -41,3 +50,4 @@ pub use procedure::{Control, Cursor, Procedure, ProcedureError};
 pub use profile::{DeviceProfile, ProfileError};
 pub use programmability::{Programmability, Unprogrammable};
 pub use provider::ProviderError;
+pub use state::DeviceProgrammingState;

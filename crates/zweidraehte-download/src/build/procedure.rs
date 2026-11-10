@@ -7,11 +7,12 @@
 //! connection normalization runs last.
 
 use zweidraehte_ets_files::product::LoadProcedureStyle;
-use zweidraehte_ets_files::schema::{LdCtrlMapError, LdCtrlMasterReset, LdCtrlSetControlVariable, LoadControl};
+use zweidraehte_ets_files::schema::{LdCtrlMasterReset, LdCtrlSetControlVariable, LoadControl};
 
 use super::expand::{expand, hex};
 use super::{BuildError, Context, control};
-use crate::procedure::{Control, Procedure, select_mask_procedure};
+use crate::access::AccessErrorKind;
+use crate::procedure::{Control, InternalAction, Procedure, ToleranceScope, select_mask_procedure};
 use crate::profile::{ManagementModel, ProcedureKind, ResourceName};
 use crate::provider::Application;
 use crate::{AppliesTo, DownloadOptions};
@@ -57,13 +58,11 @@ pub(super) fn basic_load_procedure(context: &mut Context<'_>) -> Result<(), Buil
     }
 
     if options.legacy_do_not_report_property_write_errors().value {
-        // Legacy load-control code 5 is an unverified property write.
-        procedure.append(control(LoadControl::LdCtrlMapError(LdCtrlMapError {
-            ld_ctrl_filter: Some(5),
-            original_error: 0xC004_2008,
-            mapped_error: 0,
-            ..Default::default()
-        })));
+        procedure.append(Control::internal(InternalAction::Tolerate {
+            failure: AccessErrorKind::WriteProtected,
+            scope: ToleranceScope::UnverifiedIndexedPropertyWrites,
+            tolerated: true,
+        }));
     }
 
     let has_second = context.second().is_some();

@@ -4,22 +4,19 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 use zweidraehte_client::project::{
-    BatchSelection, ProgrammingPolicy, ProjectBatchReport, ProjectInputRequest, ProjectOperationInputs,
-    ProjectSetupRequirement, Result as ProjectResult, SerialAddressingSupport,
+    BatchSelection, ProgrammingObserver, ProgrammingPolicy, ProjectBatchReport, ProjectInputRequest,
+    ProjectOperationInputs, ProjectSetupRequirement, ProjectTask, Result as ProjectResult,
 };
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::error_message;
 use zweidraehte_client::cli::SecurityArgs;
-use zweidraehte_client::commissioning::{
-    CommissionerOptions, CommissioningEvent, CommissioningIntent, CommissioningObserver, CommissioningStage,
-    CommissioningVeto, CompiledProgram, DifferentialFallback, DifferentialPolicy, DownloadMode, PreparedProgram,
-    ProgramSections, ProgrammingModePolling, TargetSelection, UnloadMode,
-};
 use zweidraehte_client::{BusTarget, IndividualAddress, KnxBus};
+use zweidraehte_download::{DownloadOptions, LoadStage, ProgrammingModeWait};
 use zweidraehte_project::{ProjectDeviceId, ProjectStore};
 
+/// How long a load waits for the programming button.
 const PROGRAMMING_MODE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// The five programming operations exposed by ETS. Keeping this vocabulary
@@ -62,12 +59,17 @@ impl ProgrammingOperation {
         matches!(self, Self::All | Self::Partial)
     }
 
-    const fn intent(self) -> CommissioningIntent {
+    fn task(self) -> ProjectTask {
+        let application = DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION;
+
         match self {
-            Self::All => CommissioningIntent::AssignAddressAndDownload(DownloadMode::Full),
-            Self::Partial => CommissioningIntent::AssignAddressAndDownload(DownloadMode::Automatic),
-            Self::IndividualAddress | Self::OverwriteIndividualAddress => CommissioningIntent::AssignAddress,
-            Self::Application => CommissioningIntent::Download(DownloadMode::Full),
+            // A current address is left out by the planner.
+            Self::All => ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS | application),
+            Self::Partial => ProjectTask::Update,
+            Self::IndividualAddress | Self::OverwriteIndividualAddress => {
+                ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS)
+            }
+            Self::Application => ProjectTask::Load(application),
         }
     }
 }
@@ -89,10 +91,10 @@ impl UnloadScope {
         }
     }
 
-    const fn mode(self) -> UnloadMode {
+    fn task(self) -> ProjectTask {
         match self {
-            Self::Application => UnloadMode::Application,
-            Self::All => UnloadMode::AllConfiguration,
+            Self::Application => ProjectTask::Unload(DownloadOptions::APPLICATION),
+            Self::All => ProjectTask::Unload(DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION),
         }
     }
 }
@@ -101,7 +103,15 @@ impl UnloadScope {
 pub enum DownloadMsg {
     Task(String, usize, usize),
     Data(u64, u64),
-    AwaitingProgrammingMode { serial_number: Option<[u8; 6]> },
+    AwaitingProgrammingMode {
+        serial_number: Option<[u8; 6]>,
+    },
+    /// The load asks for `device`'s access key: without one the device
+    /// grants only `level`. Answer with [`DownloadControl::AccessKey`].
+    AccessKeyRequest {
+        device: ProjectDeviceId,
+        level: u8,
+    },
     Done(Result<DownloadOutcome, String>),
 }
 
@@ -109,6 +119,8 @@ pub enum DownloadMsg {
 pub enum DownloadControl {
     UseSerialNumber,
     Cancel,
+    /// The operator's answer to an access-key request; `None` declines.
+    AccessKey(Option<u32>),
 }
 
 #[derive(Debug)]
@@ -141,6 +153,7 @@ pub struct UnloadJob {
     pub master_data: Option<PathBuf>,
     pub security: SecurityArgs,
     pub scope: UnloadScope,
+    pub control: UnboundedReceiver<DownloadControl>,
 }
 
 pub fn spawn(job: DownloadJob, tx: Sender<DownloadMsg>) {
@@ -169,21 +182,25 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
     };
 
     stage("Opening project");
+
     let store = ProjectStore::open(&job.project_path).map_err(|error| format!("opening project: {error}"))?;
+
     let selected: Vec<_> = job.device.iter().cloned().collect();
-    let requested_intent = job.operation.intent();
+    let task = job.operation.task();
 
     if job.operation == ProgrammingOperation::OverwriteIndividualAddress && job.affected_only {
         return Err("overwrite IA requires one selected device".into());
     }
 
     let selection = programming_batch_selection(job.affected_only);
-    let mut request = ProjectInputRequest::new(&selected, selection, requested_intent);
+    let mut request = ProjectInputRequest::new(&selected, selection, task);
     request.sources.master_data = job.master_data.as_deref();
     request.sources.keyring_path = job.security.keyring_path();
+
     let inputs = ProjectOperationInputs::load(store, request, || job.security.load_keyring().map_err(Into::into))
         .map_err(|error| format!("loading project programming inputs: {}", error_message(&error)))?;
     let product_scope = inputs.product_scope().clone();
+
     let mut programming =
         inputs.into_programming().map_err(|error| format!("planning project download: {}", error_message(&error)))?;
     if job.operation == ProgrammingOperation::Partial
@@ -197,6 +214,7 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
             status_scope: std::collections::BTreeSet::new(),
         });
     }
+
     if programming.plan().devices().is_empty() {
         return Ok(DownloadOutcome {
             project_path: job.project_path,
@@ -214,16 +232,13 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
     {
         return Err(format!("{device} has no Tool Key; commission its address first"));
     }
+
     if requirements.contains(&ProjectSetupRequirement::RecoverProject) {
         return Err("project keys/state require recovery; use knx-loader recover-state".into());
     }
 
     let mut policy = ProgrammingPolicy::default();
-    policy.differential = if job.operation == ProgrammingOperation::Partial {
-        DifferentialPolicy::FallBackToUndifferenced
-    } else {
-        DifferentialPolicy::Disabled
-    };
+
     // Overwriting a known IA retains the device's Security Mode and Tool Key.
     policy.generate_missing_tool_keys = job.operation != ProgrammingOperation::OverwriteIndividualAddress;
     programming.set_policy(policy);
@@ -232,19 +247,14 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
     let address_targets = plan
         .devices()
         .iter()
-        .filter(|device| {
-            plan.impact().selected.contains(device.id()) && device.commissioning().intent.mutates_address()
-        })
+        .filter(|device| plan.impact().selected.contains(device.id()) && device.mutates_address())
         .map(|device| device.id().clone())
         .collect::<Vec<_>>();
-    let needs_programming_button = address_targets.iter().any(|device| {
-        matches!(
-            plan.device(device).expect("planned device").commissioning().target,
-            TargetSelection::ProgrammingButton(_)
-        )
-    });
+    let needs_programming_button =
+        address_targets.iter().any(|device| plan.device(device).expect("planned device").serial_target().is_none());
 
     let target_label = if job.affected_only { "Affected devices" } else { "Selected device" };
+
     stage(&format!(
         "{target_label}: {}",
         plan.devices().iter().map(|device| device.id().to_string()).collect::<Vec<_>>().join(", ")
@@ -253,30 +263,26 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
     let interactive_assignment = !job.affected_only
         && job.operation != ProgrammingOperation::OverwriteIndividualAddress
         && address_targets.len() == 1;
-    let assignment_target = interactive_assignment.then(|| {
-        let device = plan
-            .devices()
-            .iter()
-            .find(|device| device.id() == &address_targets[0])
-            .expect("address target comes from the plan");
-        (device.id().clone(), device.serial_addressing() == SerialAddressingSupport::Supported, device.serial_target())
-    });
+
+    // The serial number the operator may switch to while the load waits for
+    // the button.
+    let mut assignment_serial = None;
+
     match job.operation {
         ProgrammingOperation::OverwriteIndividualAddress => {
             let current =
                 job.overwrite_current_address.ok_or_else(|| "overwrite IA requires the current address".to_string())?;
             let device =
                 address_targets.first().ok_or_else(|| "overwrite IA requires one address target".to_string())?;
-            programming
-                .set_target(device, TargetSelection::KnownPreviousAddress(current))
-                .map_err(|error| error.to_string())?;
+            programming.set_current_address(device, Some(current)).map_err(|error| error.to_string())?;
         }
         _ if interactive_assignment => {
-            let (device, serial_capable, serial_number) =
-                assignment_target.as_ref().expect("interactive assignment has a target");
-            let selection =
-                await_assignment_target(&job.target, *serial_capable, *serial_number, &mut job.control, tx).await?;
-            programming.set_target(device, selection.target).map_err(|error| error.to_string())?;
+            // The load waits for the button first; the prompt
+            // offers the serial number while it waits.
+            let device = &address_targets[0];
+            let planned = programming.plan().device(device).expect("address target comes from the plan");
+            assignment_serial = planned.serial_target();
+            programming.use_programming_button(device, true).map_err(|error| error.to_string())?;
         }
         _ if needs_programming_button && (job.affected_only || address_targets.len() != 1) => {
             return Err(
@@ -285,22 +291,28 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
         }
         _ => {}
     }
+
     if programming.inputs().state_requirement() == Some(ProjectSetupRequirement::InitializeProject) {
         programming.initialize().map_err(|error| format!("initializing project state: {error}"))?;
     }
+
     stage("Connecting to the bus");
+
+    let mut progress = WorkerProgress { tx, control: Some(&mut job.control), serial_number: assignment_serial };
     let execution = programming
-        .execute(|security| KnxBus::builder().with_security(security).connect(&job.target), &mut WorkerProgress { tx })
+        .execute(|security| KnxBus::builder().with_security(security).connect(&job.target), &mut progress)
         .await;
     let completed = execution
         .as_ref()
         .map(|report| report.devices.iter().map(|device| device.id.to_string()).collect::<Vec<_>>().join(", "))
         .unwrap_or_default();
+
     let verb = match job.operation {
-        ProgrammingOperation::IndividualAddress | ProgrammingOperation::OverwriteIndividualAddress => "Commissioned",
+        ProgrammingOperation::IndividualAddress | ProgrammingOperation::OverwriteIndividualAddress => "Addressed",
         ProgrammingOperation::Application => "Loaded",
         ProgrammingOperation::All | ProgrammingOperation::Partial => "Programmed",
     };
+
     Ok(DownloadOutcome {
         project_path: job.project_path,
         summary: format!("{verb} {completed}"),
@@ -309,150 +321,27 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AssignmentSelection {
-    target: TargetSelection,
+/// Whether the load goes on waiting for the programming button, from the
+/// operator's commands so far. A cancellation is never lost behind a serial
+/// shortcut that is not available.
+fn programming_mode_decision(
+    control: &mut UnboundedReceiver<DownloadControl>,
     serial_number: Option<[u8; 6]>,
-}
-
-async fn await_assignment_target(
-    target: &BusTarget,
-    serial_capable: bool,
-    configured_serial: Option<[u8; 6]>,
-    control: &mut UnboundedReceiver<DownloadControl>,
-    tx: &Sender<DownloadMsg>,
-) -> Result<AssignmentSelection, String> {
-    let _ = tx.send(DownloadMsg::Task("Connecting for individual-address assignment".into(), 0, 0));
-    let bus = KnxBus::connect(target).await.map_err(|error| format!("connecting for IA assignment: {error}"))?;
-    let management = bus.network_management();
-    let scan_window = CommissionerOptions::default().scan_window;
-
-    let _ = tx.send(DownloadMsg::AwaitingProgrammingMode { serial_number: configured_serial });
-
-    let selection = 'waiting: loop {
-        tokio::select! {
-            biased;
-
-            command = control.recv() => {
-                if let Some(decision) = assignment_control_decision(command, configured_serial) {
-                    break decision;
-                }
-            }
-            found = management.await_programming_mode(scan_window, PROGRAMMING_MODE_TIMEOUT) => {
-                let found = match found {
-                    Ok(found) => found,
-                    Err(error) => break Err(format!("polling physical programming mode: {error}")),
-                };
-                match found.as_slice() {
-                    [] => break Err("no device entered physical programming mode within five minutes".to_string()),
-                    [address] => {
-                        if let Some(decision) = pending_assignment_control(control, configured_serial) {
-                            break decision;
-                        }
-
-                        let serial_number = if serial_capable {
-                            let serial_read = tokio::select! {
-                                biased;
-
-                                command = control.recv() => {
-                                    if let Some(decision) = assignment_control_decision(command, configured_serial) {
-                                        break 'waiting decision;
-                                    }
-
-                                    continue 'waiting;
-                                }
-                                serial = read_programming_mode_serial(&management, *address, scan_window) => serial,
-                            };
-
-                            match serial_read {
-                                Ok(serial_number) => serial_number,
-                                Err(error) => break Err(error),
-                            }
-                        } else {
-                            None
-                        };
-
-                        if let Some(decision) = pending_assignment_control(control, configured_serial) {
-                            break decision;
-                        }
-
-                        break Ok(AssignmentSelection {
-                            target: TargetSelection::ProgrammingButton(ProgrammingModePolling::default()),
-                            serial_number,
-                        });
-                    }
-                    _ => break Err(format!(
-                        "{} devices are in physical programming mode; leave exactly one active",
-                        found.len()
-                    )),
-                }
-            }
-        }
-    };
-
-    let disconnect = bus.disconnect().await.map_err(|error| format!("disconnecting IA assignment scan: {error}"));
-    let selection = match pending_assignment_control(control, configured_serial) {
-        Some(decision) if selection.is_ok() => decision,
-        _ => selection,
-    }?;
-    disconnect?;
-
-    Ok(selection)
-}
-
-fn assignment_control_decision(
-    command: Option<DownloadControl>,
-    configured_serial: Option<[u8; 6]>,
-) -> Option<Result<AssignmentSelection, String>> {
-    match command {
-        Some(DownloadControl::UseSerialNumber) if configured_serial.is_some() => Some(Ok(AssignmentSelection {
-            target: TargetSelection::SerialNumber(configured_serial.expect("serial checked above")),
-            serial_number: None,
-        })),
-        Some(DownloadControl::UseSerialNumber) => None,
-        Some(DownloadControl::Cancel) | None => Some(Err("individual-address assignment cancelled".to_string())),
-    }
-}
-
-fn pending_assignment_control(
-    control: &mut UnboundedReceiver<DownloadControl>,
-    configured_serial: Option<[u8; 6]>,
-) -> Option<Result<AssignmentSelection, String>> {
+    waited: Duration,
+) -> ProgrammingModeWait {
     loop {
         match control.try_recv() {
-            Ok(command) => {
-                if let Some(decision) = assignment_control_decision(Some(command), configured_serial) {
-                    return Some(decision);
-                }
+            Ok(DownloadControl::UseSerialNumber) if serial_number.is_some() => {
+                return ProgrammingModeWait::UseSerialNumber;
             }
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return None,
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                return assignment_control_decision(None, configured_serial);
+            Ok(DownloadControl::UseSerialNumber | DownloadControl::AccessKey(_)) => {}
+            Ok(DownloadControl::Cancel) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                return ProgrammingModeWait::Cancel;
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                return ProgrammingModeWait::until(waited, PROGRAMMING_MODE_TIMEOUT);
             }
         }
-    }
-}
-
-async fn read_programming_mode_serial(
-    management: &zweidraehte_client::NetworkManagement<'_>,
-    address: IndividualAddress,
-    scan_window: Duration,
-) -> Result<Option<[u8; 6]>, String> {
-    let found = management
-        .read_programming_mode_devices(scan_window)
-        .await
-        .map_err(|error| format!("reading the programming-mode device serial: {error}"))?;
-    let matching = found.iter().filter(|device| device.address == address).collect::<Vec<_>>();
-
-    match matching.as_slice() {
-        [] => Ok(None),
-        [device] if device.serial_number != [0; 6] => Ok(Some(device.serial_number)),
-        [device] => {
-            log::debug!("programming-mode device {address} reports an all-zero serial number");
-            let _ = device;
-            Ok(None)
-        }
-        _ => Err(format!("{} serial-number responses came from programming-mode device {address}", matching.len())),
     }
 }
 
@@ -471,34 +360,41 @@ pub(crate) fn parse_individual_address(value: &str) -> Option<IndividualAddress>
     value.parse().ok()
 }
 
-async fn run_unload(job: UnloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadOutcome, String> {
+async fn run_unload(mut job: UnloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadOutcome, String> {
     let stage = |text: &str| {
         let _ = tx.send(DownloadMsg::Task(text.to_string(), 0, 0));
     };
 
     stage("Opening project");
+
     let store = ProjectStore::open(&job.project_path).map_err(|error| format!("opening project: {error}"))?;
 
     let selected = [job.device.clone()];
-    let mut request =
-        ProjectInputRequest::new(&selected, BatchSelection::Selected, CommissioningIntent::Unload(job.scope.mode()));
+    let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, job.scope.task());
     request.sources.master_data = job.master_data.as_deref();
     request.sources.keyring_path = job.security.keyring_path();
+
     let inputs = ProjectOperationInputs::load(store, request, || job.security.load_keyring().map_err(Into::into))
         .map_err(|error| format!("loading project unload inputs: {}", error_message(&error)))?;
     let product_scope = inputs.product_scope().clone();
+
     let mut programming =
         inputs.into_programming().map_err(|error| format!("resolving project device: {}", error_message(&error)))?;
     if programming.plan().devices().len() != 1 {
         return Err("project unload did not resolve exactly one device".into());
     }
-    let mut policy = ProgrammingPolicy::default();
-    policy.differential = DifferentialPolicy::Disabled;
-    programming.set_policy(policy);
+
+    programming.set_policy(ProgrammingPolicy::default());
     stage("Connecting to the bus");
+
     let execution = programming
-        .execute(|security| KnxBus::builder().with_security(security).connect(&job.target), &mut WorkerProgress { tx })
+        .execute(|security| KnxBus::builder().with_security(security).connect(&job.target), &mut WorkerProgress {
+            tx,
+            control: Some(&mut job.control),
+            serial_number: None,
+        })
         .await;
+
     Ok(DownloadOutcome {
         project_path: job.project_path,
         summary: format!("Unloaded {} from {}", job.scope.label().to_lowercase(), job.device),
@@ -507,145 +403,130 @@ async fn run_unload(job: UnloadJob, tx: &Sender<DownloadMsg>) -> Result<Download
     })
 }
 
-/// Forwards progress to the UI thread and announces each prepared device.
+/// Forwards progress to the UI thread, and the operator's commands to a
+/// load waiting for a programming button.
 struct WorkerProgress<'a> {
     tx: &'a Sender<DownloadMsg>,
+    /// The operator's commands; `None` where nobody can answer.
+    control: Option<&'a mut UnboundedReceiver<DownloadControl>>,
+    /// The serial number the operator may switch to.
+    serial_number: Option<[u8; 6]>,
 }
 
-impl CommissioningObserver<ProjectDeviceId> for WorkerProgress<'_> {
-    fn event(&mut self, _device: &ProjectDeviceId, event: CommissioningEvent) {
-        forward_commissioning_event(event, self.tx);
+impl ProgrammingObserver for WorkerProgress<'_> {
+    fn started(&mut self, device: &ProjectDeviceId, options: DownloadOptions) {
+        let _ = self.tx.send(DownloadMsg::Task(format!("{device}: {}", options_label(options)), 0, 0));
     }
 
-    fn approve(&mut self, device: &ProjectDeviceId, prepared: &PreparedProgram) -> Result<(), CommissioningVeto> {
-        let plan = prepared.plan();
-        let label = format!(
-            "{device}: {} ({} steps)",
-            commissioning_plan_label(plan),
-            plan.procedure().map_or(0, |procedure| procedure.steps.len())
-        );
-        let _ = self.tx.send(DownloadMsg::Task(label, 0, 0));
-        Ok(())
+    fn progress(&mut self, device: &ProjectDeviceId, stage: LoadStage) {
+        // The worker reports the number of fully completed preceding steps,
+        // so the TUI can blend the current step's progress into the gauge.
+        let message = match stage {
+            LoadStage::Executing { control, of } => DownloadMsg::Task(format!("{device}: executing"), control, of),
+            stage => DownloadMsg::Task(format!("{device}: {}", stage_label(stage)), 0, 0),
+        };
+
+        let _ = self.tx.send(message);
+    }
+
+    async fn access_key(&mut self, device: &ProjectDeviceId, level: u8) -> Option<u32> {
+        let control = self.control.as_deref_mut()?;
+        let _ = self.tx.send(DownloadMsg::AccessKeyRequest { device: device.clone(), level });
+
+        // The project session stores a key that grants access as the
+        // device's own, so the operator is asked once per locked device.
+        loop {
+            match control.recv().await {
+                Some(DownloadControl::AccessKey(key)) => return key,
+                Some(DownloadControl::Cancel) | None => return None,
+                // A serial-number shortcut left over from an earlier prompt.
+                Some(DownloadControl::UseSerialNumber) => {}
+            }
+        }
+    }
+
+    async fn awaiting_programming_mode(
+        &mut self,
+        device: &ProjectDeviceId,
+        address: IndividualAddress,
+        waited: Duration,
+    ) -> ProgrammingModeWait {
+        let Some(control) = self.control.as_deref_mut() else {
+            if waited.is_zero() {
+                let message = format!("{device}: press the programming button to give it {address}");
+                let _ = self.tx.send(DownloadMsg::Task(message, 0, 0));
+            }
+
+            return ProgrammingModeWait::until(waited, PROGRAMMING_MODE_TIMEOUT);
+        };
+
+        if waited.is_zero() {
+            let _ = self.tx.send(DownloadMsg::AwaitingProgrammingMode { serial_number: self.serial_number });
+        }
+
+        programming_mode_decision(control, self.serial_number, waited)
     }
 }
 
-fn forward_commissioning_event(event: CommissioningEvent, tx: &Sender<DownloadMsg>) {
-    let message = match event {
-        // `Complete` is the commissioner's return notification, not another
-        // device operation. The project owner still has to close the bus and
-        // durably compact evidence before the worker can report completion.
-        CommissioningEvent::Stage(CommissioningStage::Complete) => return,
-        CommissioningEvent::Stage(stage) => DownloadMsg::Task(stage_label(stage).into(), 0, 0),
-        CommissioningEvent::TargetDiscovered { address, serial_number } => {
-            let serial = serial_number.map(|serial| format!(" ({})", zweidraehte_project::format_serial(&serial)));
-
-            DownloadMsg::Task(format!("Discovered {address}{}", serial.unwrap_or_default()), 0, 0)
-        }
-        CommissioningEvent::AddressAssigned { previous, current, .. } => {
-            DownloadMsg::Task(format!("Assigned individual address {previous} → {current}"), 0, 0)
-        }
-        CommissioningEvent::ProgrammingSectionsMutated { .. } => return,
-        CommissioningEvent::DifferentialFallback(reason) => DownloadMsg::Task(
-            format!("Using an undifferenced image for the selected scope: {}", differential_fallback_label(reason)),
-            0,
-            0,
-        ),
-        // The worker reports human-facing one-based step numbers, while the
-        // TUI stores the number of fully completed preceding steps so it can
-        // blend the current step's byte progress into the gauge.
-        CommissioningEvent::Step { index, total, description } => {
-            DownloadMsg::Task(description, index.saturating_sub(1), total)
-        }
-        CommissioningEvent::Data { done, total } => DownloadMsg::Data(done, total),
-        CommissioningEvent::ProgressText(text) => DownloadMsg::Task(text, 0, 0),
-        // A newer engine may report events this worker has no message for.
-        _ => return,
-    };
-    let _ = tx.send(message);
-}
-
-fn stage_label(stage: CommissioningStage) -> &'static str {
+fn stage_label(stage: LoadStage) -> &'static str {
     match stage {
-        CommissioningStage::DiscoveringTarget => "Discovering physical target",
-        CommissioningStage::IdentifyingProfile => "Identifying exact programming profile",
-        CommissioningStage::CompilingPlan => "Compiling commissioning plan",
-        CommissioningStage::ValidatingDifferential => "Validating installed state and deployment stamps",
-        CommissioningStage::AssigningAddress => "Assigning individual address",
-        CommissioningStage::BootstrappingSecurity => "Bootstrapping secure management",
-        CommissioningStage::ConfiguringNetwork => "Configuring network identity and security",
-        CommissioningStage::Verifying => "Verifying device state",
-        CommissioningStage::Connecting => "Opening device-management session",
-        CommissioningStage::Executing => "Executing compiled procedure",
-        CommissioningStage::RestoringDeviceState => "Restoring temporary device state",
-        CommissioningStage::Disconnecting => "Closing device-management session",
-        CommissioningStage::Complete => unreachable!("the completion notification is handled before labeling"),
-        _ => "Commissioning device",
+        LoadStage::Addressing => "assigning the individual address",
+        LoadStage::Security => "reconciling Data Secure",
+        LoadStage::Connecting => "connecting and identifying the mask",
+        LoadStage::Checking => "authorizing and checking the device",
+        LoadStage::Building => "building the download",
+        LoadStage::ResettingAddress => "resetting the individual address",
+        _ => "programming",
     }
 }
 
-fn differential_fallback_label(reason: DifferentialFallback) -> &'static str {
-    match reason {
-        DifferentialFallback::MissingDeploymentHistory => "no verified deployment history exists",
-        DifferentialFallback::MissingDeviceStamp => "the exact bound device-stamp set is unavailable",
-        DifferentialFallback::StampMismatch => "a device-resident stamp changed",
-        DifferentialFallback::ProfileChanged => "the exact programming profile changed",
-        DifferentialFallback::UnprovenImageCoverage => "download stamps do not prove previous image coverage",
-        DifferentialFallback::NoUsefulDifference => "the differential image would not save traffic",
-        _ => "a differential download is unavailable",
-    }
-}
+/// What a download with `options` loads, for a progress line.
+fn options_label(options: DownloadOptions) -> String {
+    let mut parts = Vec::new();
 
-fn commissioning_plan_label(plan: &CompiledProgram) -> String {
-    match plan.intent() {
-        CommissioningIntent::AssignAddress => "individual-address commissioning".into(),
-        CommissioningIntent::Download(_) => download_plan_label(plan.program_sections(), plan.is_full_program_scope()),
-        CommissioningIntent::AssignAddressAndDownload(_) => {
-            format!("IA and {}", download_plan_label(plan.program_sections(), plan.is_full_program_scope()))
+    if options.intersects(DownloadOptions::INDIVIDUAL_ADDRESS) {
+        parts.push("individual address");
+    }
+
+    if options.contains(DownloadOptions::FULL_APPLICATION) {
+        parts.push("application");
+    } else {
+        if options.contains(DownloadOptions::PARAMETERS) {
+            parts.push("parameters");
         }
-        CommissioningIntent::Unload(UnloadMode::Application) => "application unload".into(),
-        CommissioningIntent::Unload(UnloadMode::AllConfiguration) => "complete configuration unload".into(),
-        CommissioningIntent::Unload(_) => "unload".into(),
-        _ => "commissioning".into(),
-    }
-}
 
-fn download_plan_label(sections: Option<ProgramSections>, full_program_scope: bool) -> String {
-    let Some(sections) = sections else {
-        return "download".into();
-    };
-    if full_program_scope {
-        return "full download".into();
-    }
-
-    let mut selected = Vec::new();
-    for (section, label) in [
-        (ProgramSections::APPLICATION_PROGRAM_1, "application 1"),
-        (ProgramSections::APPLICATION_PROGRAM_2, "application 2"),
-        (ProgramSections::PARAMETERS, "parameters"),
-        (ProgramSections::GROUP_COMMUNICATION, "group communication"),
-        (ProgramSections::CONFIGURATION, "configuration"),
-    ] {
-        if sections.contains(section) {
-            selected.push(label);
+        if options.contains(DownloadOptions::GROUP_COMMUNICATION) {
+            parts.push("group communication");
         }
     }
 
-    format!("{} download", selected.join(" + "))
+    if options.intersects(DownloadOptions::MEDIUM_CONFIGURATION.without(DownloadOptions::APPLICATION)) {
+        parts.push("medium configuration");
+    }
+
+    if parts.is_empty() { "programming".into() } else { parts.join(" + ") }
 }
 
 #[cfg(test)]
 mod tests {
-    use zweidraehte_client::project::BatchSelection;
+    use zweidraehte_client::project::{BatchSelection, ProjectTask};
 
     use super::{
-        DownloadControl, ProgrammingOperation, UnloadScope, assignment_control_decision, parse_individual_address,
-        pending_assignment_control, programming_batch_selection,
+        DownloadControl, PROGRAMMING_MODE_TIMEOUT, ProgrammingOperation, UnloadScope, parse_individual_address,
+        programming_batch_selection, programming_mode_decision,
     };
+    use std::time::Duration;
+    use zweidraehte_download::ProgrammingModeWait;
 
     #[test]
-    fn unload_scopes_select_the_corresponding_factory_reset() {
-        assert_eq!(UnloadScope::Application.mode(), zweidraehte_client::commissioning::UnloadMode::Application);
-        assert_eq!(UnloadScope::All.mode(), zweidraehte_client::commissioning::UnloadMode::AllConfiguration);
+    fn unload_scopes_select_the_corresponding_unload() {
+        use zweidraehte_download::DownloadOptions;
+
+        assert_eq!(UnloadScope::Application.task(), ProjectTask::Unload(DownloadOptions::APPLICATION));
+        assert_eq!(
+            UnloadScope::All.task(),
+            ProjectTask::Unload(DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION)
+        );
     }
 
     #[test]
@@ -656,18 +537,9 @@ mod tests {
         assert_eq!(ProgrammingOperation::ALL[3], ProgrammingOperation::OverwriteIndividualAddress);
         assert_eq!(ProgrammingOperation::ALL[4], ProgrammingOperation::Application);
 
-        assert_eq!(
-            ProgrammingOperation::All.intent(),
-            zweidraehte_client::commissioning::CommissioningIntent::AssignAddressAndDownload(
-                zweidraehte_client::commissioning::DownloadMode::Full
-            )
-        );
-        assert_eq!(
-            ProgrammingOperation::Application.intent(),
-            zweidraehte_client::commissioning::CommissioningIntent::Download(
-                zweidraehte_client::commissioning::DownloadMode::Full
-            )
-        );
+        assert_eq!(ProgrammingOperation::Partial.task(), ProjectTask::Update);
+        assert!(matches!(ProgrammingOperation::All.task(), ProjectTask::Load(options)
+            if options.contains(zweidraehte_download::DownloadOptions::INDIVIDUAL_ADDRESS)));
     }
 
     #[test]
@@ -680,11 +552,30 @@ mod tests {
     #[test]
     fn cancellation_is_not_lost_behind_an_unavailable_serial_shortcut() {
         let (control, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
         control.send(DownloadControl::UseSerialNumber).expect("control receiver remains alive");
         control.send(DownloadControl::Cancel).expect("control receiver remains alive");
 
-        assert!(matches!(pending_assignment_control(&mut receiver, None), Some(Err(_))));
-        assert!(matches!(assignment_control_decision(Some(DownloadControl::Cancel), None), Some(Err(_))));
+        assert_eq!(programming_mode_decision(&mut receiver, None, Duration::ZERO), ProgrammingModeWait::Cancel);
+    }
+
+    #[test]
+    fn the_wait_switches_to_a_known_serial_number_or_times_out() {
+        let (control, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let serial = Some([0, 0xFA, 0, 0, 0, 1]);
+
+        assert_eq!(programming_mode_decision(&mut receiver, serial, Duration::ZERO), ProgrammingModeWait::Continue);
+        assert_eq!(
+            programming_mode_decision(&mut receiver, serial, PROGRAMMING_MODE_TIMEOUT),
+            ProgrammingModeWait::Stop
+        );
+
+        control.send(DownloadControl::UseSerialNumber).expect("control receiver remains alive");
+
+        assert_eq!(
+            programming_mode_decision(&mut receiver, serial, Duration::from_secs(3)),
+            ProgrammingModeWait::UseSerialNumber
+        );
     }
 
     #[test]

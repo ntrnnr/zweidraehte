@@ -27,14 +27,29 @@ struct MemoryReply<'a> {
     complete: bool,
 }
 
+impl MemoryFamily {
+    /// The most octets one request's count field names.
+    pub(in crate::bus) const fn max_count(self) -> usize {
+        match self {
+            Self::Classic => 63,
+            Self::User => 15,
+            Self::Filter | Self::Router => MAX_COUPLER_MEMORY_COUNT,
+            Self::Extended => 255,
+        }
+    }
+}
+
 impl MemoryTransfer {
     pub(in crate::bus) fn new(family: MemoryFamily, address: u32, count: usize) -> Result<Self> {
-        let (maximum_address, maximum_count, allow_empty) = match family {
-            MemoryFamily::Classic => (0xffff, 63, true),
-            MemoryFamily::User => (0xfffff, 15, false),
-            MemoryFamily::Filter | MemoryFamily::Router => (0xffff, MAX_COUPLER_MEMORY_COUNT, false),
-            MemoryFamily::Extended => (0xffffff, 255, true),
+        let maximum_count = family.max_count();
+
+        let (maximum_address, allow_empty) = match family {
+            MemoryFamily::Classic => (0xffff, true),
+            MemoryFamily::User => (0xfffff, false),
+            MemoryFamily::Filter | MemoryFamily::Router => (0xffff, false),
+            MemoryFamily::Extended => (0xffffff, true),
         };
+
         // Zero is representable for classic/extended memory; a zero-length
         // response to a zero-length read is distinct from a refused real read.
         if count > maximum_count
@@ -44,6 +59,7 @@ impl MemoryTransfer {
         {
             return Err(Error::Parse("memory range exceeds its wire fields"));
         }
+
         Ok(Self { family, address, count })
     }
 
@@ -73,6 +89,7 @@ impl MemoryTransfer {
                     _ => RouterMemoryResponse::parse(buf),
                 }
                 .ok_or(Error::Parse("coupler memory response too short"))?;
+
                 MemoryReply {
                     address: u32::from(reply.address),
                     count: usize::from(reply.count),
@@ -86,9 +103,11 @@ impl MemoryTransfer {
                 if reply.address != self.address {
                     return Err(Error::UnexpectedResponse);
                 }
+
                 if reply.return_code != PropertyReturnCode::Success {
                     return Err(Error::DeviceError(reply.return_code.into()));
                 }
+
                 MemoryReply { address: reply.address, count: reply.data.len(), data: reply.data, complete: true }
             }
         })
@@ -99,25 +118,31 @@ impl MemoryTransfer {
         if reply.address != self.address {
             return Err(Error::UnexpectedResponse);
         }
+
         if reply.count == 0 && self.count != 0 && !matches!(self.family, MemoryFamily::Extended) {
             return Err(Error::DeviceError(0));
         }
+
         if reply.count != self.count || !reply.complete {
             return Err(Error::UnexpectedResponse);
         }
+
         Ok(reply.data)
     }
 
     pub(in crate::bus) fn verify_response(&self, buf: &[u8], expected: &[u8]) -> Result<()> {
         let reply = self.parse(buf)?;
+
         // Keep classic auto-verify's mismatch result for refused writes; the
         // other legacy families have always exposed their zero-count refusal.
         if reply.count == 0 && !matches!(self.family, MemoryFamily::Classic) {
             return Err(Error::DeviceError(0));
         }
+
         if reply.address != self.address || reply.count != self.count || !reply.complete || reply.data != expected {
             return Err(Error::VerifyMismatch { address: self.address });
         }
+
         Ok(())
     }
 
@@ -126,6 +151,7 @@ impl MemoryTransfer {
         if !reply.data.is_empty() {
             return Err(Error::UnexpectedResponse);
         }
+
         Ok(())
     }
 }

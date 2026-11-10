@@ -448,6 +448,7 @@ async fn step_expect_block(
         if now >= deadline {
             break;
         }
+
         let remaining = deadline - now;
         let tagged = match harness.next_frame(remaining).await {
             Ok(Some(t)) => t,
@@ -477,6 +478,7 @@ async fn step_expect_block(
                     let expected_internal = tp1_to_internal(&matcher.expected);
                     let masks_internal = tp1_shrink_per_byte(&matcher.masks, &matcher.expected);
                     let wildcards_internal = tp1_shrink_per_byte(&matcher.wildcards, &matcher.expected);
+
                     let internal_matcher = TelegramMatcher {
                         expected: expected_internal,
                         masks: masks_internal,
@@ -689,14 +691,18 @@ async fn step_full_reset(
     _time_divisor: u64,
 ) -> StepOk {
     println!("  [{}] 🏭 FullReset (wipe SHM + respawn)", index);
+
     if let Err(e) = harness.full_reset().await {
         println!("        ❌ Failed to full-reset DUT: {}", e);
+
         return false;
     }
+
     // Any persisted sec_ctx is stale because the DUT is factory-fresh.
     if let Some(ctx) = sec_ctx {
         ctx.reset_peer_state();
     }
+
     println!("        ✅ DUT fully reset to defaults");
     true
 }
@@ -771,15 +777,19 @@ async fn step_expect_secure(
 ) -> StepOk {
     let time_divisor = ctx.divisor;
     let variables = ctx.vars;
+
     let Some(sec) = ctx.sec_mut() else {
         println!("  [{}] ❌ ExpectSecure used without SecurityTestContext", index);
+
         return false;
     };
 
     let Some(key) = security_key(sec, &sec_params.key_name, index) else {
         return false;
     };
+
     let ms = if timeout_ms == 0 { scale_ms(1000, time_divisor) } else { scale_ms(timeout_ms, time_divisor) };
+
     println!(
         "  [{}] 🔒⬆️  ExpectSecure ({:?}, key={}, timeout={}ms)",
         index, sec_params.sec_type, sec_params.key_name, ms
@@ -792,49 +802,61 @@ async fn step_expect_secure(
     // whole loop, so a flood of plain frames cannot extend the
     // effective timeout — same shape as `step_expect_block` above.
     let deadline = Instant::now() + Duration::from_millis(ms);
+
     loop {
         let now = Instant::now();
         if now >= deadline {
             println!("        ❌ Timeout (no secure response)");
+
             return false;
         }
+
         let remaining = deadline - now;
+
         let tagged = match harness.next_frame(remaining).await {
             Ok(Some(t)) => t,
             Ok(None) => {
                 println!("        ❌ Timeout (no secure response)");
+
                 return false;
             }
             Err(e) => {
                 println!("        ❌ Socket error: {}", e);
+
                 return false;
             }
         };
 
         let internal = tp1_to_internal(&tagged.message.data);
+
         let Some(plaintext_apdu) = crypto::unwrap_secure(&internal, sec_params, sec, &key) else {
             log::debug!(
                 "step_expect_secure: skipping non-Secure frame from {}: {:02X?}",
                 tagged.source.label(),
                 tagged.message.data
             );
+
             continue;
         };
 
         let mut plain_internal = internal[..6].to_vec();
         plain_internal.extend_from_slice(&plaintext_apdu);
+
         let matcher = match TelegramMatcher::parse(template, variables) {
             Ok(m) => m,
             Err(e) => {
                 println!("        ❌ Template error: {}", e);
+
                 return false;
             }
         };
+
         let expected_internal = tp1_to_internal(&matcher.expected);
         let masks_internal = tp1_shrink_per_byte(&matcher.masks, &matcher.expected);
         let wildcards_internal = tp1_shrink_per_byte(&matcher.wildcards, &matcher.expected);
         let internal_matcher =
             TelegramMatcher { expected: expected_internal, masks: masks_internal, wildcards: wildcards_internal };
+
         return if internal_matcher.matches(&plain_internal) {
             println!("        ✅ Secure response matches");
             true
@@ -898,11 +920,14 @@ fn sync_address(template: &str, variables: &BTreeMap<String, TestVariable>) -> R
     if template.contains('?') {
         return Err(format!("sync address {template:?} must not contain wildcards"));
     }
+
     let telegram =
         Telegram::parse(template, variables).map_err(|error| format!("sync address {template:?}: {error}"))?;
+
     let [high, low] = telegram.data.as_slice() else {
         return Err(format!("sync address {template:?} must resolve to two octets"));
     };
+
     Ok(u16::from_be_bytes([*high, *low]))
 }
 
@@ -1007,10 +1032,13 @@ async fn receive_sync_res(
 ) -> Option<SyncCounters> {
     let time_divisor = ctx.divisor;
     let variables = ctx.vars;
+
     let Some(sec) = ctx.sec_mut() else {
         println!("  [{}] ❌ ExpectSyncRes requires security context", index);
+
         return None;
     };
+
     let key = security_key(sec, &sync_expect.key_name, index)?;
     let ms = scale_ms(timeout_ms, time_divisor);
     println!("  [{}] 🔄⬆️  ExpectSyncRes (timeout={}ms)", index, ms);
@@ -1019,15 +1047,18 @@ async fn receive_sync_res(
         Ok(Some(t)) => t,
         Ok(None) => {
             println!("        ❌ Timeout waiting for sync response");
+
             return None;
         }
         Err(e) => {
             println!("        ❌ Socket error: {}", e);
+
             return None;
         }
     };
 
     let internal = tp1_to_internal(&tagged.message.data);
+
     match crypto::unwrap_sync_res(&internal, &key, &sync_expect.challenge) {
         Some(decoded) => {
             let expected_scf = SecurityControlField {
@@ -1037,6 +1068,7 @@ async fn receive_sync_res(
                 tool_access: sync_expect.tool_access,
             };
             let expected_src = sync_address(&sync_expect.expected_src_template, variables);
+
             let actual_src = u16::from_be_bytes([internal[1], internal[2]]);
             if decoded.scf_byte != expected_scf.encode() || expected_src != Ok(actual_src) {
                 println!(
@@ -1046,8 +1078,10 @@ async fn receive_sync_res(
                     actual_src,
                     decoded.scf_byte
                 );
+
                 return None;
             }
+
             let seq_remote = crate::tests::security::context::seq_from_bytes(&decoded.seq_nr_remote);
             let seq_local = crate::tests::security::context::seq_from_bytes(&decoded.seq_nr_local);
             println!("        SeqNr_remote={}, SeqNr_local={}", seq_remote, seq_local);
@@ -1068,12 +1102,15 @@ async fn receive_sync_res(
             }
 
             sec.update_table_seq(seq_remote);
+
             if sync_expect.tool_access && seq_local > sec.tool_seq_nr {
                 sec.tool_seq_nr = seq_local;
             }
+
             if ok {
                 println!("        ✅ Sync response matches");
             }
+
             ok.then_some(SyncCounters { sending: seq_remote, peer_next: seq_local })
         }
         None => {
@@ -1096,11 +1133,14 @@ async fn probe_sync_counters(
     for address in [peer, &expected.expected_src_template] {
         if let Err(error) = sync_address(address, ctx.vars) {
             println!("        ❌ Invalid sync probe address: {error}");
+
             return None;
         }
     }
+
     // Clear the DUT's sync-request rate limit before each observation.
     Timer::after(Duration::from_millis(scale_ms(1500, ctx.divisor))).await;
+
     let probe = SyncReqParams {
         key_name: expected.key_name.clone(),
         tool_access: expected.tool_access,
@@ -1117,6 +1157,7 @@ async fn probe_sync_counters(
     if !step_inject_sync_req(harness, index, &probe, None, 0, ctx).await {
         return None;
     }
+
     receive_sync_res(harness, index, expected, timeout_ms, ctx).await
 }
 
@@ -1129,15 +1170,20 @@ async fn step_verify_unsolicited_sync_res(
 ) -> StepOk {
     let Some(sec) = ctx.sec_mut() else {
         println!("  [{index}] ❌ VerifyUnsolicitedSyncRes requires security context");
+
         return false;
     };
+
     if security_key(sec, &params.key_name, index).is_none() {
         return false;
     }
+
     if params.system_broadcast || params.npdu_byte & 0x80 != 0 || params.tpci_high & 0xFC != 0 {
         println!("        ❌ Unsolicited sync verification requires a unicast, connectionless response");
+
         return false;
     }
+
     let mut expected = SyncResExpect {
         key_name: params.key_name.clone(),
         tool_access: params.tool_access,
@@ -1147,6 +1193,7 @@ async fn step_verify_unsolicited_sync_res(
         challenge: params.challenge,
         expected_src_template: params.dst_template.clone(),
     };
+
     let Some(before) = probe_sync_counters(harness, index, &params.src_template, &expected, timeout_ms, ctx).await
     else {
         return false;
@@ -1155,22 +1202,28 @@ async fn step_verify_unsolicited_sync_res(
     // Both values must advance state if accepted. Fixed XML examples can be
     // below the live counters and turn a rejection test into a false positive.
     let mut response = params.clone();
+
     let Some(sending) = SyncResponseLocalSequence::RequestOffset(1).resolve(before.sending) else {
         println!("        ❌ Cannot advance the DUT sending counter beyond 48 bits");
+
         return false;
     };
     let Some(peer_next) = SyncResponseLocalSequence::RequestOffset(1).resolve(before.peer_next) else {
         println!("        ❌ Cannot advance the peer counter beyond 48 bits");
+
         return false;
     };
+
     response.seq_nr_local = sending;
     response.seq_nr_remote = peer_next;
+
     if !step_inject_sync_res(harness, index, &response, 0, ctx).await {
         return false;
     }
 
     expected.expected_seq_remote = Some(before.sending);
     expected.expected_seq_local = Some(before.peer_next);
+
     // Distinguish the second observation from a replay of the first response.
     expected.challenge[5] ^= 1;
     probe_sync_counters(harness, index, &params.src_template, &expected, timeout_ms, ctx).await.is_some()
@@ -1327,6 +1380,7 @@ async fn step_expect_sync_req_then_respond(
         println!("        Unexpected SCF in DUT sync request: {:02X}", decoded_req.scf_byte);
         return false;
     }
+
     // The serial names the partner the request is meant for (03/03/07
     // §5.3.2); on a broadcast it is the only thing that does.
     let requested_serial = ctx.sec_mut().and_then(|sec| sec.requested_sync_serial.take());
@@ -1339,6 +1393,7 @@ async fn step_expect_sync_req_then_respond(
         );
         return false;
     }
+
     if let Some(expected) = &params.request_frame {
         let (src, dst) =
             match (sync_address(&expected.src_template, variables), sync_address(&expected.dst_template, variables)) {
@@ -1353,6 +1408,7 @@ async fn step_expect_sync_req_then_respond(
         // repeat-bit rule. Only a standard frame's length nibble disappears in
         // internal format. Challenge and counters remain live protocol values.
         let npdu = if expected.ctrl_byte & 0x80 != 0 { expected.npdu_byte & 0xF0 } else { expected.npdu_byte };
+
         let matcher = TelegramMatcher::exact(&[
             expected.ctrl_byte,
             src[0],
@@ -1380,6 +1436,7 @@ async fn step_expect_sync_req_then_respond(
         println!("        Sync response remote sequence is outside the 48-bit range");
         return false;
     }
+
     let expected_sending = match params.verify {
         Some(check) => match check.sending.resolve(seq_local_val) {
             Some(value) if check.peer_next < (1 << 48) => Some(value),
@@ -1620,6 +1677,9 @@ pub async fn run_suites(suites: &[TestSuite], opts: &EngineOptions) -> Summary {
         DutMode::Bcu1 => "BCU1 (conformance-dut-bcu1)",
         DutMode::SystemBSecure => "System B secure (conformance-dut-systemb-secure)",
         DutMode::SystemB => "System B (conformance-dut-systemb)",
+        DutMode::SystemBRf => "System B RF (conformance-dut-systemb-rf)",
+        DutMode::SystemBRfSecure => "System B RF secure (conformance-dut-systemb-rf-secure)",
+        DutMode::SystemBIpDataSecure => "System B KNX/IP Data Secure (conformance-dut-systemb-ip-data-secure)",
         DutMode::System7 => "System 7 (conformance-dut-system7)",
         DutMode::System7Secure => "System 7 secure (conformance-dut-system7-secure)",
         DutMode::Bcu2 => "BCU2 (conformance-dut-bcu2)",
@@ -1647,6 +1707,7 @@ pub async fn run_suites(suites: &[TestSuite], opts: &EngineOptions) -> Summary {
         if selection == SuiteSelection::None {
             continue;
         }
+
         summary.suites += 1;
         let selected_cases = selection.case_count(suite);
         summary.tests += selected_cases;
@@ -1730,6 +1791,7 @@ pub async fn run_suites(suites: &[TestSuite], opts: &EngineOptions) -> Summary {
             if !prep_passed || !selection.selects(case_index) {
                 continue;
             }
+
             if opts.case_order == CaseOrder::Sequential && summary.failed > 0 {
                 summary.blocked += 1;
                 println!("❌ Blocked {}: an earlier case failed", test.name);
@@ -1902,7 +1964,9 @@ mod tests {
         let template = "BC AF FE 10 01 61 03 00";
         let missing = SecureParams::tool_auth_conf("TK-typo");
         let request = inject_sync_req_tool("AF FE", "10 01", "TK-typo", 1, [1; 6]);
+
         let TestStep::InjectSyncReq { sync_params, .. } = request.clone() else { unreachable!() };
+
         let response = SyncResInject {
             key_name: "TK-typo".into(),
             tool_access: true,
@@ -1926,18 +1990,23 @@ mod tests {
             TestStep::InjectSyncRes { params: response.clone(), delay_before_ms: 0 },
             TestStep::VerifyUnsolicitedSyncRes { params: response, timeout_ms: 1000 },
         ];
+
         // Resolve both halves before receiving a request, including when only
         // the response key is misspelled.
         for bad_request in [true, false] {
             let mut paired = expect_sync_req_then_respond("TK1", true, 1, 1, "AF FE", 1000);
+
             let TestStep::ExpectSyncReqThenRespond { params, .. } = &mut paired else { unreachable!() };
+
             if bad_request {
                 params.request_key_name = "TK-typo".into();
             } else {
                 params.key_name = "TK-typo".into();
             }
+
             steps.push(paired);
         }
+
         // A later bad candidate must invalidate the whole block before it
         // consumes frames for an earlier, valid candidate.
         let matcher = TelegramMatcher::exact(&[0; 8]);
@@ -1955,8 +2024,10 @@ mod tests {
         let mut sec = create_security_context();
         sec.tool_seq_nr = 42;
         sec.table_seq_nr = 73;
+
         for (index, step) in steps.iter().enumerate() {
             let mut ctx = StepContext::new(Some(&mut sec), &vars, 1);
+
             // Poll once: returning Pending would mean waiting for traffic or
             // a timer. No DUT is needed to identify an unknown key.
             assert_eq!(block_on(poll_once(execute_step(&mut harness, step, index, &mut ctx))), Some(false), "{step:?}");

@@ -7,8 +7,7 @@
 use super::inputs::{CatalogAcquisition, ProductInputs, ProjectResourceCache};
 use super::revision::FileRevision;
 use super::{BatchSelection, ProgrammingView, ProjectMasterData, ProjectPlanner, ProjectProduct};
-use crate::commissioning::{CommissioningIntent, DownloadMode};
-use crate::configuration::ErrorDetail;
+use crate::project::ErrorDetail;
 use crate::project::error::{Error, Result};
 use crate::security::Keyring;
 use sha2::{Digest, Sha256};
@@ -60,20 +59,21 @@ impl ProgrammingSnapshot {
     pub fn merge(&mut self, newer: Self) {
         if self.revision != newer.revision {
             *self = newer;
+
             return;
         }
+
         for id in &newer.scope {
-            self.view.manifests.remove(id);
             self.view.statuses.remove(id);
-            self.view.requirements.remove(id);
+            self.view.unbuildable.remove(id);
             self.view.impact.affected.remove(id);
             self.view.impact.selected.remove(id);
         }
+
         self.scope.extend(newer.scope);
         self.files = newer.files;
-        self.view.manifests.extend(newer.view.manifests);
         self.view.statuses.extend(newer.view.statuses);
-        self.view.requirements.extend(newer.view.requirements);
+        self.view.unbuildable.extend(newer.view.unbuildable);
         self.view.impact.affected.extend(newer.view.impact.affected);
         self.view.impact.selected.extend(newer.view.impact.selected);
     }
@@ -139,13 +139,17 @@ impl ProjectStatusCache {
         let mut files = FileRevision::capture(
             ProjectStore::input_files(request.project_path).chain(request.keyring_path.map(Path::to_path_buf)),
         )?;
+
         let store = ProjectStore::open(request.project_path)?;
+
         let authored = match request.draft {
             Some((draft, expected)) if store.authored().source() == expected => draft.clone(),
             Some(_) => return Err(Error::StatusInputsChanged),
             None => store.authored().clone(),
         };
+
         let keyring = load_keyring()?;
+
         let scope = request.scope.cloned().unwrap_or_else(|| {
             authored.devices.values().filter(|device| device.active).map(|device| device.id.clone()).collect()
         });
@@ -153,7 +157,7 @@ impl ProjectStatusCache {
             &authored,
             &scope.iter().cloned().collect::<Vec<_>>(),
             BatchSelection::Selected,
-            CommissioningIntent::Download(DownloadMode::Automatic),
+            super::ProjectTask::Update,
         );
         let resources = self.resources.load(
             &authored,
@@ -164,6 +168,7 @@ impl ProjectStatusCache {
             progress,
         )?;
         files.verify(|| Error::StatusInputsChanged)?;
+
         Ok(ProjectStatusInputs { store, authored, resources, keyring, scope, files })
     }
 }
@@ -201,21 +206,24 @@ impl ProjectStatusInputs {
         Ok(snapshot)
     }
 
-    /// Compile the automatic download of `device` from these inputs: the
-    /// draft, project keys, secure peers and deployment evidence a download
-    /// from this project starts with. See
-    /// [`MaterializedDevice::project_download_preview`].
+    /// Build the full download of `device` from these inputs: the draft,
+    /// project keys, secure peers and programming record a download from
+    /// this project starts with. See
+    /// [`MaterializedDevice::download_build`].
     ///
-    /// [`MaterializedDevice::project_download_preview`]: crate::configuration::MaterializedDevice::project_download_preview
-    pub fn download_preview(&self, device: &ProjectDeviceId) -> Result<super::ProjectDownloadPreview> {
-        let intent = CommissioningIntent::Download(DownloadMode::Automatic);
-        let plan = self.planner().plan_commissioning(std::slice::from_ref(device), BatchSelection::Selected, intent)?;
+    /// [`MaterializedDevice::download_build`]: crate::project::MaterializedDevice::download_build
+    pub fn download_build(&self, device: &ProjectDeviceId) -> Result<super::DownloadBuild> {
+        let plan =
+            self.planner().plan(std::slice::from_ref(device), BatchSelection::Selected, super::ProjectTask::Update)?;
         let planned = plan.devices().first().expect("the selected device is planned");
-        planned.device().project_download_preview(device, planned.device().individual_address(), self.store.state())
+        planned
+            .device()
+            .download_build(device, self.store.state())
+            .map_err(|source| Error::DownloadBuild { device: device.clone(), source })
     }
 
     /// Check again after another operation using these captured inputs, e.g. a
-    /// CLI check compiling full procedures rather than just status manifests.
+    /// CLI check building full procedures rather than just part digests.
     pub fn verify_unchanged(&self) -> Result<()> {
         self.files.verify(|| Error::StatusInputsChanged)
     }

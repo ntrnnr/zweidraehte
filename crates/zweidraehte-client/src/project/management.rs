@@ -8,8 +8,7 @@ use super::{
     SerialAddressingSupport,
 };
 use crate::bus::access::{ManagementCredential, ManagementKeys};
-use crate::configuration::ErrorDetail;
-use crate::configuration::ResolvedKeyMaterial;
+use crate::project::ErrorDetail;
 use crate::project::error::{Error, Result};
 use crate::security::Keyring;
 use crate::security::channel::seq_from_bytes;
@@ -18,6 +17,7 @@ use crate::{BusError, DeviceConnection, IndividualAddress, InterfaceObjectType, 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
+use zweidraehte_download::provider::ResolvedKeyMaterial;
 use zweidraehte_project::{
     AuthoredProject, KeyMaterialSource, ProjectDevice, ProjectDeviceId, ProjectStore, SenderIdentity, format_serial,
 };
@@ -54,7 +54,7 @@ impl ProjectManagementTarget {
         self.keys.serial_number()
     }
     pub fn keys(&self) -> ManagementKeys<'_> {
-        self.keys.management_keys()
+        ManagementKeys::from_parts(self.keys.serial_number(), self.keys.tool_key(), self.keys.fdsk())
     }
     pub fn has_credentials(&self) -> bool {
         self.keys.tool_key().is_some() || self.keys.fdsk().is_some()
@@ -184,6 +184,7 @@ impl ProjectOperation {
         if let ProjectSynchronization::Recover { client_floor: Some(floor) } = mode {
             self.session().advance_client_sequence(floor)?;
         }
+
         for target in targets {
             report.devices.push(ProjectDeviceSynchronization {
                 device: target.id.clone(),
@@ -199,14 +200,19 @@ impl ProjectOperation {
                 if !target.has_credentials() {
                     return Err(ProjectSetupRequirement::ManagementCredential { device: target.id.clone() }.into());
                 }
+
                 let address = target.locate(self.bus()).await?;
                 observed.address = Some(address);
+
                 let (connection, access) =
                     self.bus().connect_management_synchronized(address, target.keys(), false).await?;
+
                 observed.access = Some(access);
+
                 Ok::<_, Error>(connection)
             }
             .await;
+
             let mut connection = match connection {
                 Ok(connection) => connection,
                 Err(
@@ -214,9 +220,11 @@ impl ProjectOperation {
                 ) => return Err(error),
                 Err(error) => {
                     observed.unavailable = Some(error);
+
                     continue;
                 }
             };
+
             let result = if matches!(mode, ProjectSynchronization::Recover { .. }) {
                 recover_device_state(
                     self.session(),
@@ -230,11 +238,13 @@ impl ProjectOperation {
             } else {
                 Ok(())
             };
+
             // Closing the device connection is separate from closing the bus.
             // Preserve both errors if observation/persistence and close fail.
             finish_connection(result, connection.close().await)?;
             observed.complete = true;
         }
+
         let unavailable = report
             .devices
             .iter()
@@ -244,6 +254,7 @@ impl ProjectOperation {
         if !unavailable.is_empty() && mode == (ProjectSynchronization::Recover { client_floor: None }) {
             return Err(Error::RecoveryIncomplete { unavailable });
         }
+
         Ok(())
     }
 
@@ -269,6 +280,7 @@ impl ProjectOperation {
             let target = targets.first().expect("selected target resolved");
             let segments = resources.products[device].product().segments();
             let relative = relative_segments(segments);
+
             let ranges = segments
                 .iter()
                 .filter_map(|segment| segment.address.map(|address| (address, segment.size)))
@@ -276,28 +288,36 @@ impl ProjectOperation {
                     let start = u16::try_from(address).map_err(|_| {
                         Error::ProductData(ErrorDetail::new("diagnostic segment address exceeds classic memory"))
                     })?;
+
                     if u64::from(address) + u64::from(size) > 0x1_0000 {
                         return Err(Error::ProductData(ErrorDetail::new("diagnostic segment exceeds classic memory")));
                     }
+
                     Ok((start, size as usize))
                 })
                 .collect::<Result<Vec<_>>>()?;
             if ranges.is_empty() && relative.is_empty() {
                 return Err(Error::ProductData(ErrorDetail::new("product has no memory segments to read")));
             }
+
             let address = target.locate(self.bus()).await?;
             report.address = Some(address);
+
             let (mut connection, access) =
                 self.bus().connect_management(address, target.keys(), allow_plaintext).await?;
+
             report.access = Some(access);
+
             let target_max = connection.read_max_apdu(self.bus().max_apdu()).await;
             report.target_max_apdu = Some(target_max);
+
             let result = async {
                 for (address, length) in ranges {
                     let bytes =
                         connection.read_memory_range(address, length, self.bus().max_apdu(), target_max).await?;
                     report.segments.push(ProjectMemoryReadout { address, bytes });
                 }
+
                 // System B numbers each load machine's interface object by
                 // its machine index, as the load procedures address them.
                 // TODO: resolve the object from the mask's load-machine
@@ -310,12 +330,15 @@ impl ProjectOperation {
                         connection.read_memory_range(address, length, self.bus().max_apdu(), target_max).await?;
                     report.segments.push(ProjectMemoryReadout { address, bytes });
                 }
+
                 Ok(())
             }
             .await;
+
             finish_connection(result, connection.close().await)
         }
         .await;
+
         self.finish_management(report, result, false).await
     }
 
@@ -329,6 +352,7 @@ impl ProjectOperation {
         if result.is_ok() && finalization.is_empty() {
             return Ok(report);
         }
+
         Err(ProjectManagementFailure { report, source: result.err(), finalization })
     }
 }
@@ -397,6 +421,7 @@ async fn recover_device_state(
     let serial =
         target.serial_number().ok_or_else(|| ProjectSetupRequirement::DeviceSerial { device: target.id.clone() })?;
     let serial = format_serial(&serial);
+
     let bytes = connection
         .property_read(
             PropertyAddress::Extended {
@@ -408,9 +433,11 @@ async fn recover_device_state(
             1,
         )
         .await?;
+
     let next = decode_u48(&bytes)?;
     observed.outgoing_next = Some(next);
     session.observe_device_outgoing(serial.clone(), next)?;
+
     let count = connection
         .property_read(
             PropertyAddress::Extended {
@@ -423,6 +450,7 @@ async fn recover_device_state(
         )
         .await?;
     let count = u16::from_be_bytes(count.try_into().map_err(|_| BusError::Parse("SIAT count is not two octets"))?);
+
     for index in 1..=count {
         let row = connection
             .property_read(
@@ -438,11 +466,15 @@ async fn recover_device_state(
         if row.len() != 8 {
             return Err(BusError::Parse("SIAT row is not eight octets").into());
         }
+
         let address = IndividualAddress::from_bytes(&row[..2]);
+
         let last_valid = decode_u48(&row[2..])?;
+
         if address == client_address {
             session.advance_client_sequence(last_valid + 1)?;
         }
+
         let sender = project
             .devices
             .values()
@@ -453,6 +485,7 @@ async fn recover_device_state(
         session.observe_device_siat(serial.clone(), sender, last_valid)?;
         observed.siat_rows += 1;
     }
+
     Ok(())
 }
 

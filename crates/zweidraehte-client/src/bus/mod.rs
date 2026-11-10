@@ -9,7 +9,7 @@
 use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
@@ -19,15 +19,21 @@ use zweidraehte_proto::messages::apdu::group_value::{
 use zweidraehte_proto::messages::knx::ApciCode;
 
 use self::error::{BusError as Error, BusResult as Result};
-use crate::bus::driver::{BusCommand, BusTask};
+use crate::bus::driver::{BusCommand, BusTask, LinkCredential};
 use crate::bus::group::GroupTelegram;
 use crate::connector::{BusTarget, ConnectorInfo, KnxConnector};
 mod error;
 use crate::security::{SecurityEntry, SecurityStore};
 pub use device::{DeviceConnection, MemorySpace, RestartAck, WriteCheck};
+#[cfg(feature = "download")]
+pub use device_management::BusDeviceManagement;
 pub use error::{BusError, BusResult};
 pub use management::{FunctionPropertyResult, PropertyAddress, PropertyDescription};
-pub use network::{AddressTarget, NetworkManagement, ProgrammingModeDevice, Protection, SerialAddressAssignment};
+pub use network::{
+    AddressTarget, BroadcastForm, NetworkManagement, ProgrammingModeDevice, Protection, SerialAddressAssignment,
+};
+#[cfg(feature = "download")]
+pub use network_configuration::BusNetworkConfiguration;
 
 /// Options for opening a [`KnxBus`], from [`KnxBus::builder`].
 ///
@@ -164,6 +170,16 @@ impl KnxBus {
         self.info.max_apdu
     }
 
+    /// Bus medium reported by the interface, if available.
+    pub fn medium(&self) -> Option<crate::connector::BusMedium> {
+        self.info.medium
+    }
+
+    /// Whether the bus is reached through KNXnet/IP routing.
+    pub fn is_routing(&self) -> bool {
+        self.info.routing
+    }
+
     // ========================================================================
     // Group communication
     // ========================================================================
@@ -179,9 +195,11 @@ impl KnxBus {
                 let [value] = data else {
                     return Err(Error::Parse("short group encoding takes exactly one byte"));
                 };
+
                 if *value > 0x3F {
                     return Err(Error::Parse("short group encoding takes a 6-bit value"));
                 }
+
                 let value = *value;
                 frames::build_group_frame(
                     self.info.assigned_address,
@@ -199,6 +217,7 @@ impl KnxBus {
                 |buf| GroupValueWriteRequest::write_full(buf, data),
             ),
         };
+
         self.send_only(frame).await
     }
 
@@ -243,9 +262,20 @@ impl KnxBus {
     }
 
     async fn connect_device_with_sync(&self, addr: IndividualAddress, force_sync: bool) -> Result<DeviceConnection> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx.send(BusCommand::TlOpen { dest: addr, force_sync, tx }).await.map_err(|_| Error::WorkerGone)?;
-        let result = rx.await.map_err(|_| Error::WorkerGone)??;
+        self.connect_device_under(addr, LinkCredential::Keyring, force_sync).await
+    }
+
+    /// Open a management connection under `under` rather than under the
+    /// keyring's entry for `addr`, which is neither read nor changed.
+    pub(crate) async fn connect_device_under(
+        &self,
+        addr: IndividualAddress,
+        under: LinkCredential,
+        force_sync: bool,
+    ) -> Result<DeviceConnection> {
+        let result =
+            driver::request(&self.cmd_tx, |tx| BusCommand::TlOpen { dest: addr, force_sync, under, tx }).await??;
+
         Ok(DeviceConnection::new(
             addr,
             self.cmd_tx.clone(),
@@ -281,26 +311,17 @@ impl KnxBus {
     /// Takes effect for connections opened afterwards, not for one
     /// already open.
     pub async fn set_device_security(&self, ia: IndividualAddress, entry: SecurityEntry) -> Result<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx.send(BusCommand::SetDeviceSecurity { ia, entry, tx }).await.map_err(|_| Error::WorkerGone)?;
-        rx.await.map_err(|_| Error::WorkerGone)
+        driver::request(&self.cmd_tx, |tx| BusCommand::SetDeviceSecurity { ia, entry, tx }).await
     }
 
     /// Move a registered security entry after changing a device's IA.
     pub async fn move_device_security(&self, previous: IndividualAddress, current: IndividualAddress) -> Result<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(BusCommand::MoveDeviceSecurity { previous, current, tx })
-            .await
-            .map_err(|_| Error::WorkerGone)?;
-        rx.await.map_err(|_| Error::WorkerGone)
+        driver::request(&self.cmd_tx, |tx| BusCommand::MoveDeviceSecurity { previous, current, tx }).await
     }
 
     /// Remove a device security entry so subsequent connections are plain.
     pub async fn remove_device_security(&self, ia: IndividualAddress) -> Result<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx.send(BusCommand::RemoveDeviceSecurity { ia, tx }).await.map_err(|_| Error::WorkerGone)?;
-        rx.await.map_err(|_| Error::WorkerGone)
+        driver::request(&self.cmd_tx, |tx| BusCommand::RemoveDeviceSecurity { ia, tx }).await
     }
 
     /// Register or replace the Data Secure key for a group address.
@@ -309,18 +330,14 @@ impl KnxBus {
     /// Incoming secure telegrams are authenticated with it, while plaintext
     /// traffic on the same address is rejected as a downgrade.
     pub async fn set_group_key(&self, group: GroupAddress, key: [u8; 16]) -> Result<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx.send(BusCommand::SetGroupKey { group, key, tx }).await.map_err(|_| Error::WorkerGone)?;
-        rx.await.map_err(|_| Error::WorkerGone)
+        driver::request(&self.cmd_tx, |tx| BusCommand::SetGroupKey { group, key, tx }).await
     }
 
     /// Return the durable next sequence number expected from a managed
     /// device. The programming pipeline combines this observation with the
     /// live PID 59 value before advancing the device.
     pub async fn device_sequence_floor(&self, serial: [u8; 6]) -> Result<u64> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx.send(BusCommand::DeviceSequenceFloor { serial, tx }).await.map_err(|_| Error::WorkerGone)?;
-        rx.await.map_err(|_| Error::WorkerGone)
+        driver::request(&self.cmd_tx, |tx| BusCommand::DeviceSequenceFloor { serial, tx }).await
     }
 
     // ========================================================================
@@ -329,9 +346,7 @@ impl KnxBus {
 
     /// Close the bus connection and stop the background task.
     pub async fn disconnect(self) -> Result<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx.send(BusCommand::Shutdown { tx }).await.map_err(|_| Error::WorkerGone)?;
-        let result = rx.await.map_err(|_| Error::WorkerGone)?;
+        let result = driver::request(&self.cmd_tx, |tx| BusCommand::Shutdown { tx }).await?;
         let _ = self.task.await;
         result
     }
@@ -341,9 +356,7 @@ impl KnxBus {
     // ========================================================================
 
     async fn send_only(&self, frame: Vec<u8>) -> Result<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx.send(BusCommand::SendOnly { frame, tx }).await.map_err(|_| Error::WorkerGone)?;
-        rx.await.map_err(|_| Error::WorkerGone)?
+        driver::request(&self.cmd_tx, |tx| BusCommand::SendOnly { frame, tx }).await?
     }
 }
 
@@ -352,17 +365,23 @@ impl KnxBus {
 // (the detached `JoinHandle` lets it run to completion).
 
 pub(crate) mod access;
+#[cfg(feature = "download")]
+mod couplers;
 mod device;
+#[cfg(feature = "download")]
+mod device_management;
 pub(crate) mod driver;
 pub(crate) mod frames;
 pub(crate) mod group;
 pub(crate) mod management;
 mod network;
+#[cfg(feature = "download")]
+mod network_configuration;
 pub(crate) mod reads;
 #[cfg(test)]
 mod secure_tests;
 
-#[cfg(all(test, feature = "commissioning"))]
+#[cfg(all(test, feature = "project"))]
 mod scripted {
     use super::*;
 

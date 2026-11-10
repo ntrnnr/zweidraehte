@@ -1,8 +1,9 @@
 # zweidraehte-client
 
 The host-side KNX client provides bus access, explicit management services and
-ETS-style configuration downloads. It supports KNX/IP tunneling and USB, with
-Data Secure above the connector. The device and client stacks share the pure
+ETS-style configuration downloads. It supports KNX/IP tunneling (plain over
+UDP, KNX IP Secure over TCP), KNXnet/IP routing and USB, with Data Secure above
+the connector. The device and client stacks share the pure
 transport state machine and packet codecs in `zweidraehte-proto`.
 
 `IndividualAddress` and `GroupAddress` implement allocation-free `FromStr` with
@@ -18,7 +19,7 @@ including in release builds, instead of masking them. Text input uses the fallib
 protocol parser. All valid 16-bit addresses retain their wire representation.
 
 Runtime binding iteration retains insertion order and the first/sending binding.
-Wire-table generation belongs to the client compiler, whose profile-specific
+Wire-table generation belongs to the download builder, whose profile-specific
 ordering must not be replaced by a universal sort.
 
 ## Crate boundaries
@@ -27,9 +28,10 @@ ordering must not be replaced by a universal sort.
 | --- | --- |
 | `zweidraehte-proto` | Allocation-free addresses, packet codecs, table formats and the pure transport state machine, shared with embedded stacks |
 | `zweidraehte-ets-files` | XML/packages, checked product selection, editable product evaluation, translations, parameter descriptions and keyring file formats |
-| `zweidraehte-project` | Authored project data, keys, mutable deployment state, journals and writer exclusion |
-| Client `configuration` / `commissioning` | Installation lowering, exact profile selection, compilation and live execution |
-| Client `project` | Product acquisition, key resolution, planning, status and persisted programming outcomes |
+| `zweidraehte-project` | Authored project data, keys, mutable programming state, journals and writer exclusion |
+| `zweidraehte-download` | Provider normalization, profiles, offline builds, refusals, the procedure interpreter and the load and unload tasks over abstract device management |
+| Client `bus` (`download` feature) | `BusDeviceManagement` and `BusNetworkConfiguration`: the load task's services over a `KnxBus` |
+| Client `project` | Product acquisition, key resolution, planning, status, batch execution and persisted programming records |
 | CLI / TUI | Commands, interaction and presentation over the shared project operations |
 
 The boundaries follow ownership and lifetime. Editable product data belongs to
@@ -54,8 +56,25 @@ A secure connection is exposed only after synchronization completes. Retries reu
 the pending encoded frame; a new synchronization attempt gets a new challenge.
 Tunnel-specific state lives beside the IP connector.
 
+The routing connector has no interface to ask: the client sends from an
+individual address of its own, on a routing multicast address and host
+interface the caller names (`RoutingTarget`). Routing is unconfirmed, so the
+connector confirms each frame locally once it is on the network, after the
+ROUTING_BUSY flow control of 03/08/05 §2.3.5. System broadcasts go out as
+ROUTING_SYSTEM_BROADCAST on 224.0.23.12. KNX IP Secure routing is not yet
+supported.
+
+The KNX IP Secure tunnelling connector runs the same tunnel state machine in
+its TCP mode (route-back endpoints, no TUNNELLING_ACK, sequence counters not
+evaluated) inside a sans-io secure session: the Curve25519 handshake, the
+optional check of the server's Device Authentication Code, the user's
+authentication, SECURE_WRAPPER with 48-bit sequence numbers, and keepalives
+(03/08/09 §2.2.3, §2.4.1). `SecureTunnelTarget::from_keyring` takes the user,
+password and authentication code of a tunnelling slot from an ETS keyring.
+
 `connector::BusTarget` (also exported at the crate root) holds an endpoint before
-it is opened. It is available without `cli`: use `BusTarget::Ip(address)` in a
+it is opened. It is available without `cli`: use `BusTarget::Ip(address)`,
+`BusTarget::IpRouting(target)` or `BusTarget::IpSecureTunnel(target)` in a
 bus-only build, or `BusTarget::Usb(selector)` with `usb`. Open it with
 `KnxBus::builder().with_security(store).connect(&target)`, or with
 `KnxBus::connect(&target)` for an empty store. Nothing on this path reads CLI
@@ -79,7 +98,7 @@ value. Import `zweidraehte_client::BusTarget` instead of the former
 together in `connector/target.rs`, so a build cannot select an unavailable
 connector and no disabled-feature runtime fallback is needed.
 
-## Configuration and compilation
+## Configuration and download
 
 `Device::from_product` binds an editor to a checked `SelectedProduct`.
 Untranslated instances share a lazily built program and lookup tables through
@@ -92,283 +111,82 @@ definition until the selection and its editors are dropped; see
 its borrowed `EvaluatedProduct` prevents mutation while the result is in use.
 Its resolved product retains the sorted active module instances and final
 allocator arguments used for geometry (`ProductData::modules()`);
-`into_product()` transfers it. Client lowering consumes that product without
-walking expanded editor modules again or cloning their arguments.
-`MaterializedDevice::from_evaluated` combines that result with
-`InstallationConfiguration`, which contains no encoded parameters or objects,
-and returns a `MaterializedDevice<Unkeyed>`. That device owns the product,
-address, links, topology, the `EncodedConfiguration` (parameters, objects and
-exact procedure-selector values) and the authored `SecurityIntent`. Key
-resolution reads the intent; `into_keyed(keys)` replaces it with
-`ResolvedKeyMaterial`, and only the resulting `MaterializedDevice<Keyed>`
-compiles. `InstallationConfiguration::max_apdu` makes the optional APDU ceiling
-explicit; `Some(15)` imposes the standard-frame limit, while project
-configuration retains its authored optional limit.
+`into_product()` transfers it.
+
+`project::MaterializedDevice::from_evaluated` encodes that result with
+`zweidraehte_download::provider::encode` and combines it with an
+`InstallationConfiguration` (address, links, topology, optional APDU ceiling).
+It returns a `MaterializedDevice<Unkeyed>` holding the authored
+`SecurityIntent`. Key resolution reads the intent; `into_keyed(keys)` replaces
+it with `ResolvedKeyMaterial`, and only a `MaterializedDevice<Keyed>` yields the
+download builder's input through `provider_device()`. The value types
+(`InstallationConfiguration`, `EncodedConfiguration`, `ResolvedKeyMaterial`,
+security and topology values) belong to `zweidraehte_download::provider`.
 
 `EvaluatedProduct::parameter_overlays()` owns programming selection, effective
 values and storage/type resolution. It yields memory defaults first, visible
-references and legacy/property values next, then derived replacements. Values
-borrow the evaluation where available. This remains separate from authored
-settings export; sorting or collapsing overlays would change union writes.
-The client encodes each value and checks competing refs for byte equality,
-since distinct semantic values can round to the same stored bytes. Derived
-values replace the first matching entry so property lowering sees them too.
-`procedure_selector(id)` supplies the exact requested root/module value and its
-dynamic activity, including hidden active controls. The client collects the
-procedure dependencies and enforces which types `choose` can compare; neither
-path navigates editor internals.
-
-Sparse images expose checked presence, occupied-end and contiguous-range queries.
-Compilation and transfer scheduling use those queries when they need only
-geometry; byte and mask materialization remains explicit.
+references and legacy/property values next, then derived replacements. Sorting
+or collapsing overlays would change union writes. The encoder checks competing
+refs for byte equality, since distinct semantic values can round to the same
+stored bytes. `procedure_selector(id)` supplies the exact requested root/module
+value and its dynamic activity, including hidden active controls.
 
 Product fingerprints use the explicit [version 3 format](docs/PRODUCT_FINGERPRINT.md).
-Master Data keeps its separate exact-document identity. Old deployment image
-baselines are discarded on load; credentials and counters remain durable.
+Master Data keeps its separate exact-document identity.
 
-`MaterializedDevice` holds that product, configuration, modules and resolved keys.
-Application security lives only in
-`ResolvedKeyMaterial`. Requested APDU limits belong to configuration; observed
-limits belong to preparation evidence.
+Everything a download writes and runs comes from the download crate:
 
-`ProgrammingInput::preview` and `ProgrammingInput::compile` use the same private
-`ProgramCompiler`. It borrows the input and owns the selected profile, procedure
-and image while compilation is in progress:
+1. `provider::Device::new` normalizes the configured device and settles its
+   `Programmability`: products the builder refuses (no management model,
+   manufacturer or system plug-ins, external software, and product defects).
+2. `build::device_profile` resolves the mask's profile from Master Data.
+3. `build` makes the image and procedure for a set of `DownloadOptions`; it
+   refuses an unprogrammable product with `BuildError::Unprogrammable`.
+4. `load_device` and `unload_device` run the whole task against a device:
+   address assignment, Data Secure reconciliation, mask identification,
+   authorization, pre-download checks, the build and the procedure.
 
-1. Resolve the exact catalog profile and validate product compatibility.
-2. Select the requested controls and contributions.
-3. Build the desired image (key material included) and its ownership masks.
-4. Bind control operands and final verification reads.
-5. Validate the complete program and its APDU requirements.
-
-The implementation is grouped under `commissioning/compiler/`: selection,
-image construction, procedure binding and immutable compiled output. Fixed feature
-emitters are inherent compiler methods, called explicitly in Data Secure, IP,
-then topology order. The parsed procedure remains available until image-dependent
-operands can be bound. Schema policy, resource views, resolved profiles and
-profile rules live together under `commissioning/catalog/`.
+The client supplies the device services. `BusDeviceManagement` implements
+`DeviceManagement` for one device behind a `KnxBus`, and
+`BusNetworkConfiguration` implements `NetworkConfiguration` for address and
+serial-number services. Both need the `download` feature. The task reports its
+stages through `LoadCallbacks` and asks the caller for decisions it cannot make
+(a full download in place of a partial one, a replacement device, a
+conflicting address). A `LoadOutcome` carries the resulting
+`DeviceProgrammingState`, warnings and the result, so a failed load still
+reports what it established.
 
 Master Data is used directly as `zweidraehte_ets_files::MasterData`, which
 carries its SHA-256 fingerprint from parsing. Acquisition goes through the
 ETS-files `MasterDataLoadRequest` and returns its `MasterDataError` unchanged.
-A product compiles against the document bound to it: callers resolve one
-`ResolvedProfile` for the device (`MaterializedDevice::resolve_profile` or
-`ResolvedProfile::for_product`) and pass that same profile to
-`ProgrammingInput::compile` and `preview`. The compiler never resolves again,
-and refuses a profile resolved for another product or document.
-`ResolvedProfile::resolve` resolves from Master Data alone for inspection.
-Profile resolution and resource lookups return `ProfileError`, whose kind
-separates invalid Master Data, unsupported tokens and missing device
-observations. It rejects documents outside the supported schema range, while
-an unversioned document stays inspectable offline. A compile that meets a
-profile failure converts it into a `CompileError` with the matching kind and
-the authored control path.
-
-Project adapters preserve these as `Error::MasterDataLoad` and `Error::Catalog`;
-the former string-only `Error::MasterData` variant is removed. Library callers
-can match the variants and inspect `Error::source()` without parsing a message.
-CLI reports and TUI worker/status messages render the cause chain at their
-presentation boundary. Execution diagnostics, cleanup failures and physical
-effects retain their separate existing representation.
-
-`CommunicationTables` assembles all three communication tables through
-`TableCodec::encode`. Each codec returns bytes, owned bits and the normalized
-entry count. A closed enum selects the concrete format from the exact catalog
-resource; native descriptor pointers and flags stay inside the object codec.
-`TablePlacement` separately handles authored locations or BCU1 shared allocation.
-Image construction applies the same capacity checks and patches for every format.
+Project adapters preserve it as `Error::MasterDataLoad`; library callers match
+the variants and inspect `Error::source()` without parsing a message.
 
 Association byte coding lives in proto's `AssociationTableFormat` trait and
-`AssociationTableView<F>`, generalized from the former BCU-only view. Client
-compilation still chooses indexed slots, sorted rows or primary-first ordering;
-the shared codec only writes the selected byte/word count and byte/word SAPs.
-Both device stacks decode through the same bounded view. Unused BCU slots and
-RT6's empty-table identity mapping retain their distinct realization rules.
-Association and compact group-object views select their format through
-zero-sized marker types. Device families also select sending-association rules
-through associated types, so table access is monomorphized without runtime
-format fields. Only the host compiler dispatches from product data to a concrete
-codec. The codecs borrow caller-owned storage and need neither `std` nor allocation.
+`AssociationTableView<F>`. Both device stacks decode through the same bounded
+view; the codecs borrow caller-owned storage and need neither `std` nor
+allocation.
 
-Base and evaluated object flags share `ComObjectFlagFields` packing in proto.
-The named fields preserve bit 5 without prematurely choosing read-on-init or
-segment-selection semantics. Module conversion reuses ETS-files'
-`MaterializedModule::from` while retaining deterministic instance sorting.
-
-`ProgramImage` is the only preview result. `projected_regions()` borrows native
-region metadata and projects public bytes in display order, preserving reserved
-bytes and ownership masks. `table_spans()` and `requirements()` expose table
-placement and pending observations. There is no separate preview object graph.
-
-`CompiledProgram` becomes immutable when the compiler returns it. Its fields
-are writable only within the compiler; consumers inspect borrowed accessors.
-Network controls and conservative APDU bounds are complete before live binding.
-
-`Commissioner::prepare` observes the live device and produces a `PreparedProgram`
-bound to its identity, credentials, evidence and bus instance. Live baseline
-checks borrow the compiled program and return a differential decision. That
-decision, baseline bytes and `execution_address()` belong to the prepared binding;
-`ExecutionReport` retains the executed address and decision.
-`Commissioner::execute` accepts only that prepared value. Offline compilation
-cannot authorize device writes.
-
-## Execution ownership
-
-```mermaid
-flowchart LR
-    Planner[ProjectPlanner] --> Device[MaterializedDevice]
-    Device --> Input
-    Input[ProgrammingInput] --> Compiler[ProgramCompiler]
-    Compiler --> Preview[ProgramImage]
-    Compiler --> Program[CompiledProgram]
-    Program --> Preparation[Live preparation]
-    Preparation --> Prepared[PreparedProgram]
-    Prepared --> Session[ExecutionSession]
-    Session --> Runner[ProcedureRunner]
-    Session --> Connection[DeviceConnection]
-    Session --> Image[ImageState]
-    Session --> Effects[ExecutionEffects]
-    Effects --> Outcome[ExecutionReport or failure]
-    Outcome --> ProjectSession[ProjectCommissioningSession]
-```
-
-`commissioning/runtime/` holds `Commissioner`, prepared binding, live preparation,
-execution and cleanup. `ExecutionSession` belongs here because its lifetime is
-one commissioning operation: its image knowledge, credentials, effects and
-cleanup have meaning together. General management callers use `DeviceConnection`;
-project persistence uses `ProjectCommissioningSession`. These are distinct
-lifetimes, not interchangeable kinds of session.
-
-`Commissioner::execute` consumes the prepared value and
-orchestrates its `ExecutionSession` directly. The session checks the
-bus binding and cancellation, revalidates evidence, configures the network,
-runs the application procedure, verifies its result and performs cleanup before
-publishing an outcome. `ProcedureRunner` owns control iteration, tool variables,
-error handlers, cancellation and progress. Its report contains only procedure
-diagnostics. One cleanup-combination operation retains both the primary and
-cleanup diagnostics, including at required intermediate disconnects.
-
-Each runtime transfer checks its resolved range and negotiated chunk geometry
-before changing Verify Mode or invalidating observations. Private writes and
-verification reads carry a borrowed observation policy and group-key rows;
-their zeroizing payload owner remains alive across I/O. Authored public reads
-share cache handling, while retry and error-handler decisions stay in the runner.
-
-`ImageState` keeps three distinct kinds of bytes:
-
-- Desired bytes describe what the product and project own.
-- Working source bytes come from explicit image-load operations, merged with
-  the desired owned bits.
-- Known device bytes come from completed transfers and observations.
-
-Writing a source to the device updates destination knowledge, not the working
-source. In particular, a masked transfer must not turn the device's unowned bits
-into fully owned source bytes for a later transfer.
-
-Pointer aliases, caches, stamps and restart snapshots belong to the same image
-owner. `ImageState::begin_program` binds desired bytes, native regions and stamp
-policy. Its methods own all observation updates and invalidation. A local transfer rejection preserves existing knowledge. Once dispatch
-may affect the device, invalidation remains conservative.
-
-Final readback supplies missing evidence through compiler-bound public ranges.
-Properties and pointer resources require an exact readable catalog declaration.
-Unobserved or different owned bits produce `Unverified`. Credential writes
-publish their bytes like every other confirmed write.
-
-`ExecutionEffects` owns mutation status, affected and cleared sections, address
-assignments with serial identity, credential transitions, group-key exposure and
-erasure, and network-phase results. Reports and execution failures each own one
-value, available through `effects()`. Pure image and operand checks return
-`ImageError` or `CompileError`. Internal I/O returns `Diagnostic`, with an authored
-path and typed cause but no effects. Cleanup failures contain diagnostics;
-finalization attaches accumulated effects once, after cleanup. Validated download
-stamps appear once on `ExecutionReport`. Progress callbacks display observations;
-they do not establish persistence facts. An ignored reset failure cannot prove
-erasure, and an address reset cannot prove application or key erasure.
-
-## Access and execution example
-
-`ManagementAccessOptions` contains plaintext permission and an optional legacy
-access key. Device Tool Keys and FDSKs come from `MaterializedDevice`.
-Discovery and raw diagnostics share `KnxBus` credential acquisition. It tries
-Tool Key, then FDSK, then plaintext when permitted. Raw plaintext access validates
-DD0; commissioning validates it during profile discovery. The synchronized entry
-point forces fresh synchronization; sender probes supply only a Tool Key.
-Each candidate
-creates a session with concrete access; secure variants own their required key.
-Profile observation resolves authorization before binding the program. Active
-credentials, legacy authorization keys and replacement Tool Keys use redacted,
-zeroizing storage. Bootstrap retains its replacement key separately and rejects
-missing material before execution.
-
-```rust
-use zweidraehte_client::commissioning::{
-    Commissioner, CommissioningCancellation, ExecutionReport,
-    ManagementAccessOptions, PreparationOptions, ProgrammingInput, Result,
-};
-
-async fn program_device(
-    commissioner: &Commissioner<'_>,
-    input: ProgrammingInput,
-    cancellation: &mut CommissioningCancellation,
-) -> Result<ExecutionReport> {
-    let access = ManagementAccessOptions::new().allow_plaintext(false);
-    let prepared = commissioner
-        .prepare(input, PreparationOptions::new(access), cancellation)
-        .await?;
-    println!("Target: {}", prepared.execution_address());
-    println!("Baseline: {:?}", prepared.differential());
-    let report = commissioner.execute(prepared, cancellation).await?;
-    println!("Changed sections: {:?}", report.effects().affected_sections());
-    Ok(report)
-}
-```
-
-Both layers report through one `CommissioningObserver<Subject>` trait:
-`event` receives progress, `approve` may veto a prepared program before its
-first write, and `cancelled` is polled at step boundaries. Every method has a
-default, so `&mut ()` observes nothing and `CommissioningCancellation` only
-cancels. The commissioner observes one anonymous device (`Subject = ()`); a
-project batch passes each device's `ProjectDeviceId`. `prepare` and `execute`
-never ask for approval, because their caller holds the prepared program between
-the two calls; `Commissioner::commission` does all three steps and asks.
-
-For a `CommissioningError`, inspect `error.effects()` and
-`error.diagnostic().cleanup_failures()`. A confirmed assignment supplies recovery identity
-through `error.effects().learned_target()`. Use the project session to persist
-these outcomes; progress callbacks are optional. `error.diagnostic().kind()`
-names the failing stage. `DiagnosticKind::Preparation` carries a
-`PreparationFailure`, such as `ManagementAccess`, `TargetNotFound` or
-`AmbiguousTarget`, and means nothing was written. Frontends branch on these
-kinds, never on message text.
+## Errors and API stability
 
 Connectors and bus services return `BusResult<T>` / `BusError`; those errors
-contain no project or commissioning outcomes. `project::Error`
-converts upward at project boundaries. `project::Error::ProjectBatch` owns a boxed
-`ProjectBatchFailure`, including completed physical reports. Diagnostics retain
-raw device codes, optional legacy mappings and original bus/I/O source chains.
-Product errors pass through configuration and client adapters by value; the
-ETS owner boxes only the rare, large AP2 conflict payload. Error messages and
-typed causes are preserved. `project::Error` names devices and nets with their
-typed identifiers. Its other variants classify the failure by domain, such as
-an invalid project, a keyring conflict or missing state evidence, and carry an
-`ErrorDetail` for display that only the library constructs. Frontends report
-their own failures with their own error types.
+contain no project outcomes. `project::Error` converts upward at project
+boundaries and wraps a failed task as `Error::Load(LoadError)`.
+`project::Error::ProjectBatch` owns a boxed `ProjectBatchFailure`, including the
+reports of devices programmed before the failure. `project::Error` names
+devices and nets with their typed identifiers. Its other variants classify the
+failure by domain and carry an `ErrorDetail` for display that only the library
+constructs. Frontends report their own failures with their own error types.
 
 Public errors, options, reports and growing vocabularies are
 `#[non_exhaustive]`. Build an options value from `Default` or its constructor,
 then assign fields; match such enums with a wildcard arm. Types whose
-documentation says "Exhaustive by design" stay matchable: enums fixed by KNX,
-image coordinates, and the procedure IR, whose inspection adapters must fail
-to build when an operation is added.
+documentation says "Exhaustive by design" stay matchable.
 
-Raw management accepts a borrowed `ManagementKeys` view. Obtain it from
-`ResolvedKeyMaterial::management_credentials()` or assemble it from serial,
-Tool Key and FDSK references. `configuration` owns `ResolvedKeyMaterial`,
-`ResolvedIpSecureConfiguration` and application security values; `project` owns
-key lookup, generation and provenance. Secret accessors borrow redacted,
-zeroizing storage. The two resolved-value aliases in `security` remain for
-the external oracle; `project::resolve_project_key_material` is the resolver.
+Raw management accepts a borrowed `ManagementKeys` view, assembled from serial,
+Tool Key and FDSK references. `project` owns key lookup, generation and
+provenance. Secret accessors borrow redacted, zeroizing storage.
+`project::resolve_project_key_material` is the resolver.
 
 ## Project programming
 
@@ -426,20 +244,20 @@ Generated or loose XML uses `product::SelectedProduct::from_document`, which is
 available without archive support and checks the application count and supplied
 hardware relation. Editors retain that selection alongside their baggage.
 
-Persistence borrows the report's confirmed public image directly. It computes
-credential commitments once for success and recovery events; loaded deployment
-records still undergo canonical-image, fingerprint and stamp validation.
-Project and ETS imports share checked `SecretBytes` merging, preserving all
-corroborating provenance. The unused eager `EtsKeyringSource` adapter was removed;
-commissioning resolves the selected keyring topology through the project resolver.
+Persistence records each device's `DeviceProgrammingRecord`: the parts the
+load task reports loaded, the device's address, serial, association row width
+and loaded key, the SHA-256 digest of each part's offline build, and
+commitments to the credentials it carried. A part is current while its digest
+matches the project's current build. Project and ETS imports share checked
+`SecretBytes` merging, preserving all corroborating provenance.
 
-`ProgrammingBatchPlan` owns planned devices and their execution options.
-`configure` sets access and differential defaults for the intent supplied to
-`plan_commissioning`. Evaluated devices, manifests and profile identity expose
-read-only accessors; changing semantic intent requires another evaluation.
-`set_target` overrides physical discovery without expanding application scope.
-An explicit programming-button target restores address assignment when it was
-part of the original intent and automatic planning reused a current address.
+`ProgrammingBatchPlan` owns planned devices and their download options. A
+`ProjectTask` says what the batch does: `Update` loads what each device's
+status says is stale, `Load(options)` and `Unload(options)` name the parts. An
+explicit `Load` leaves out a current address unless the address is all it
+loads. `use_programming_button` finds a device by its button even where its
+serial number is known; `set_current_address` says a device answers at
+another address now, so it is readdressed by the serial it reports there.
 
 Serial acquisition uses the exact product mask's catalog management model,
 including descriptor-qualified identifiers. `SerialAddressingSupport` preserves
@@ -504,22 +322,21 @@ flowchart TD
 `ProjectProgramming::execute(connect, &mut observer)` is the only public way to
 program a project batch; selected and affected CLI/TUI operations both use it.
 It opens the project session and the bus itself, keeps the initial target order
-and explicit overrides, validates static inputs, then replans, prepares, asks the
-observer to approve, executes and persists one target at a time. Later targets
-see earlier durable outcomes. Automatic stale-device queues may skip targets that
-become current; explicit full operations do not. A later failure retains prior
-physical reports, including a successful operation whose journal write failed.
-This queue is not atomic and does not preflight every live device before the
-first mutation. `ProgrammingPolicy` carries the commissioner options, plaintext
-permission, differential policy and `generate_missing_tool_keys`; that
-authorization materializes missing Tool Keys under the project writer before bus
-access. Preparation includes required sender synchronization.
+and explicit overrides, then replans each device from the journal, runs the
+load or unload task and records the outcome one target at a time. Later targets
+see earlier durable outcomes. A later failure retains prior reports, including
+a successful operation whose journal write failed. This queue is not atomic.
+The `ProgrammingObserver` hears each device's start and `LoadStage`, makes the
+task's decisions and is polled for cancellation between devices.
+`ProgrammingPolicy::generate_missing_tool_keys` authorizes materializing
+missing Tool Keys under the project writer before bus access.
 
 `ProjectOperation` owns the session and bus. Its explicit async finalizer
 reconciles learned serials, disconnects, and compacts, attempting every remaining
 phase after an error. `ProjectBatchFailure` retains earlier reports and the
-failing target's physical effects, plus typed state/finalization errors. Reports
-carry affected IDs, learned targets, and successfully persisted serial updates.
+failing target's report, plus typed state/finalization errors. Each
+`ProjectDeviceReport` names its task, options, resulting state and warnings;
+the batch report also carries successfully persisted serial updates.
 The TUI keeps this typed result alongside its display summary. Serial updates
 use the same project writer and compare the exact opened source before writing.
 
@@ -542,8 +359,8 @@ unavailable devices without claiming they were observed.
 `read_device_memory` reads absolute product segments without compiling desired
 bytes. `DeviceConnection::read_memory_range` checks the complete range and splits
 requests using the smaller interface/target APDU, the service header, and actual
-secure-management overhead. Commissioning shares both this budget calculation
-and the target APDU probe. Single-request memory methods remain available.
+secure-management overhead. `BusDeviceManagement` shares this budget
+calculation. Single-request memory methods remain available.
 
 Management returns separate typed reports. `ProjectManagementFailure<T>` retains
 partial observations or completed memory segments, the primary error and all
@@ -596,38 +413,32 @@ releases it. Explicitly disconnect the bus before finishing a session. Use
 Recovery uses narrow observation and sequence-floor methods.
 Security composition is available without the `cli` feature.
 
-The session executes prepared batches and persists results. Recreate a planner after changing project
-state; queued programming does this between devices so later decisions include
-earlier outcomes. The project container format is unchanged; deployment evidence
-uses version 3. Older image baselines become unknown while independent section
-and credential evidence and secure sequence counters survive migration.
+The session executes batches and persists results. Recreate a planner after
+changing project state; queued programming does this between devices so later
+decisions include earlier outcomes. The project container format is unchanged.
+Journals and snapshots written by the legacy commissioner still load: their
+deployment evidence is ignored, and secure sequence counters survive.
 
-## Application and inspection APIs
+## Application APIs
 
 The crate root provides bus access, credentials and common protocol values.
 Higher-level APIs have one owning namespace:
 
 | Namespace | Public responsibility |
 | --- | --- |
-| `configuration` | Evaluated product lowering, installation/topology inputs and resolved key material. |
-| `commissioning` | Inputs, previews, compiled/prepared programs, catalogs, images, reports and errors. |
-| `commissioning::inspection` | Procedure and operand vocabulary for diagnostics, conformance and the compatibility oracle. |
-| `project` | Product acquisition, planning, status, execution, persistence and their `Error`/`Result`. |
+| `project` | Product acquisition, `MaterializedDevice`, planning, status, execution, persistence and their `Error`/`Result`. |
+| `zweidraehte_download` | Provider values, builds, refusals, the interpreter and the load and unload tasks. |
 
-Project APIs are no longer duplicated at the root: import, for example,
-`project::{ProjectPlanner, ProjectProduct}`. Topology configuration types belong
-to `configuration`, without a second export through `commissioning`. Bus response
-parsing and compiler, execution and binding machinery remain internal.
+Project APIs are not duplicated at the root: import, for example,
+`project::{ProjectPlanner, ProjectProduct}`. Bus response parsing remains
+internal.
 
 Normal callers obtain `MaterializedDevice` through
 `MaterializedDevice::from_evaluated(...).into_keyed(keys)`. The expert
 `MaterializedDevice::from_parts(product, installation, encoded)` constructor
 remains available for adapters supplying already evaluated or synthetic facts;
 `product` must already carry its module geometry. It groups those facts without
-proving they describe one consistent evaluation. Compilation validates programming
-constraints; it does not independently verify a caller's dynamic evaluation.
-Inspecting or constructing a procedure does not bypass live preparation before
-execution.
+proving they describe one consistent evaluation.
 
 ## Cargo features and dependency limits
 
@@ -638,29 +449,28 @@ JavaScript, USB or clap dependencies.
 | Feature | Adds |
 | --- | --- |
 | `usb` | USB HID connector and `BusTarget::Usb`. |
-| `commissioning` | Product lowering, compilation and live commissioning; ETS product/Master Data and shared project values, without project parsing or storage. |
-| `keyring` | ETS `.knxkeys` import, including `SecurityStore::import_keyring`; no commissioning or project dependency. |
-| `project` | Project planning, status, execution and persistence; includes `commissioning`, `keyring`, project storage and ETS archives. |
-| `javascript` | Product script execution via Boa; includes `commissioning`. Scripts run only when an edit triggers them, so downloading defaults or a stored project never needs it; without it, a scripted edit returns an explicit error. |
+| `download` | `BusDeviceManagement` and `BusNetworkConfiguration` for the download crate's load task. |
+| `keyring` | ETS `.knxkeys` import, including `SecurityStore::import_keyring`; no project dependency. |
+| `project` | Project planning, status, execution and persistence; includes `download`, `keyring`, project storage and ETS archives. |
+| `javascript` | Product script execution via Boa. Scripts run only when an edit triggers them, so downloading defaults or a stored project never needs it; without it, a scripted edit returns an explicit error. |
 | `cli` | Shared clap arguments, including the existing USB and keyring options; includes `usb` and `keyring`. |
-| `master-data-download` | Fetching/caching Master Data; includes `commissioning`. Without it, supply Master Data explicitly. |
+| `master-data-download` | Fetching/caching Master Data. Without it, supply Master Data explicitly. |
 
 Feature gates select modules and their re-exports. USB bus constructors live
 with the connector; ETS keyring import lives in a separate security adapter.
 Project-only mutation helpers stay in child modules beside the private values
 they update. No fields or enum variants change with features.
 
-Bus operations use `BusError`/`BusResult`. Product lowering now returns
-`configuration::ConfigurationError`/`ConfigurationResult`; project operations
+Bus operations use `BusError`/`BusResult`. Product lowering returns
+`project::ConfigurationError`/`ConfigurationResult`; project operations
 convert these into `project::Error`/`project::Result`. CLI keyring loading uses
 `cli::SecurityArgsError` so its password errors do not depend on project storage.
 
 The CLI and TUI explicitly select `cli`, `project`, `javascript` and
 `master-data-download`; configuration conformance selects the latter three.
-Examples require `--features cli`. The sibling compatibility oracle needs
-`commissioning,javascript`; its temporary security re-exports remain available
-under `commissioning`. Package signing and RSA remain outside the client's
-dependency requirements.
+Examples require `--features cli`. A caller that builds provider devices with
+`zweidraehte-download` directly needs only `javascript`.
+Package signing and RSA remain outside the client's dependency requirements.
 
 `zweidraehte-util::secret` owns `SecretBytes`, shared by secure bus access,
 configuration, ETS keyrings and project storage. Its opt-in `secrets` feature
@@ -673,22 +483,21 @@ output, zeroization and SHA-256 fingerprints are unchanged. `key16` and
 map that value error to the existing `KeyStoreError::InvalidLength`.
 
 This removes the ETS keyring's dependency on project parsing and storage.
-The remaining installation and commissioning values belong to
-`zweidraehte-project`, where they are available with `default-features = false`:
+The installation and programming values belong to `zweidraehte-project`,
+where they are available with `default-features = false`:
 
 | Values | Consumers and contract |
 | --- | --- |
 | Key IDs, scopes, kinds, epochs and metadata | Resolved-key provenance and credential commitments; preserve project identity and existing encodings. |
-| `state` mask/object/resource identities, image spaces and stamps | Catalogs, images and execution evidence; preserve tagged representations and absent/zero/positive occurrence distinctions. |
-| Programming manifests, sections, commitments and semantic fingerprints | Compiler and persistence; preserve fingerprint domains, ordering and legacy decoding. |
-| Commissioning deployment records | Persistence adapters; version 3 records retain section and credential evidence independently of image baselines. |
+| Credential commitments and semantic fingerprints | Planning and persistence; preserve the commitment domain and ordering. |
+| Programming records, loaded parts and statuses | Persistence and status; a record holds the per-part build digests the status compares. |
 | Installation, RF/IP and topology values | Configuration lowering; authored parsing/rendering stays with the project. |
 
 The project crate adds capabilities with two features:
 
 | Features | Available API and dependencies |
 | --- | --- |
-| None | Shared values, key records, manifests and evidence; Serde/JSON compatibility and hashing, without project parsing or filesystem dependencies. |
+| None | Shared values, key records and programming records; Serde/JSON compatibility and hashing, without project parsing or filesystem dependencies. |
 | `syntax` | Lossless authored parsing, rendering and validation; adds Pest. |
 | `storage` (default, includes `syntax`) | Key access/transactions, project snapshots, journals and writer exclusion; adds TOML, filesystem locking and OS randomness. |
 
@@ -700,9 +509,9 @@ Shared `model`, `keys` and `state` contain no feature conditions.
 The crate retains its existing default API and persisted formats. Key metadata
 and records are independent of storage; `KeyStoreError` and `ProjectStoreError`
 stay with their storage operations. Shared values keep their existing type
-identity, serde tags, fingerprint domains and legacy decoding.
+identity, serde tags and fingerprint domains.
 
-Offline commissioning uses only the shared project values. Check these
+Check these
 boundaries with isolated downstream consumers, since workspace feature
 unification and test-only dependencies can hide unwanted dependencies.
 `BusTarget` belongs to the connector API; it does not require the `cli` feature.
@@ -715,7 +524,7 @@ Run Cargo work serially:
 cargo test -p zweidraehte-project --no-default-features
 cargo test -p zweidraehte-project --no-default-features --features syntax
 cargo test -p zweidraehte-client --no-default-features
-cargo test -p zweidraehte-client --no-default-features --features commissioning
+cargo test -p zweidraehte-client --no-default-features --features download
 cargo test -p zweidraehte-client --features cli,project,javascript
 cargo test -p zweidraehte-client -p zweidraehte-project -p knx-config -p knxproj-tui
 cargo test --workspace --no-run
@@ -724,12 +533,7 @@ cargo xtask conformance configuration
 
 The configuration suite launches real local DUT processes and requires Unix
 socket access. Do not run another Cargo command while it is running: the runner
-respawns binaries from `target/`. The sibling `zweietscompat/tools/rust-oracle`
-is a separate workspace and must also be checked after API changes. Its adapter
-consumes checked selections and evaluated products. Validate local changes
-with its explicit local-source override; its published Git pin can be updated
-only after the corresponding client revision is published.
+respawns binaries from `target/`.
 
-See [ETS compatibility](docs/ETS_COMPATIBILITY_MISSION.md) for the oracle boundary
-and limits of those comparisons. Deferred gaps are recorded in the local,
+Deferred gaps are recorded in the local,
 git-ignored `SESSION.md`.

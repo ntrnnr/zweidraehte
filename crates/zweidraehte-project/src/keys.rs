@@ -19,6 +19,9 @@ pub enum KeyKind {
     BackboneKey,
     IpPasswordHash,
     TunnellingKey,
+    /// The 4-byte key a BCU grants an access level for. A device's own key
+    /// wins over the project's.
+    AccessKey,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

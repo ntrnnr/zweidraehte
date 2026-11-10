@@ -1,0 +1,418 @@
+//! Individual and domain address programming: find the device, make sure
+//! no other device answers at its address, secure a Data Secure device by
+//! system broadcast, give an RF, PL110 or tool-managed KNXnet/IP device its
+//! domain, and give it the address.
+//!
+//! The order matters: the address is checked
+//! before the programming button is awaited, and again only after a long
+//! wait. A known serial number selects the device in programming mode by
+//! its serial number, which a secure-capable device then synchronises
+//! under; otherwise its address alone selects it. Another device already
+//! at the address is a conflict the caller resolves; it is never
+//! readdressed or unloaded on the tool's own initiative.
+
+use std::time::Duration;
+use zweidraehte_project::DomainAddress;
+use zweidraehte_project::IpServiceSecurity;
+use zweidraehte_project::Medium;
+use zweidraehte_proto::address::IndividualAddress;
+
+use super::{LoadCallbacks, LoadError, LoadRequest, ProgrammingModeWait};
+use crate::access::{
+    AccessErrorKind, DeviceManagement, IpDomainAddress, NetworkConfiguration, OpenMediumDomainAddress,
+    ProgrammingModeDevice, ProgrammingModeScan, SerialDomainAddress,
+};
+use crate::options::DownloadOptions;
+use crate::path::{
+    BroadcastForm, BroadcastRequirements, DeviceDomains, Domain, OpenedPath, broadcast_requirements,
+    load_system_broadcast,
+};
+use crate::state::DeviceProgrammingState;
+
+/// How long one scan for a device in programming mode listens before the
+/// caller is asked whether to go on waiting. Short, so that the caller can
+/// switch to the serial number or give up while the user is at the device.
+const PROGRAMMING_MODE_SCAN: Duration = Duration::from_secs(1);
+/// A wait for the programming button this long may have let another
+/// device take the address meanwhile, so it is checked again.
+const RECHECK_ADDRESS_AFTER: Duration = Duration::from_secs(60);
+/// The Master Data medium types of KNX PL110, RF and KNX/IP.
+const PL110: &str = "MT-1";
+const RF: &str = "MT-2";
+const IP: &str = "MT-5";
+/// The mask of a KNXnet/IP router: a device on its line whose primary side
+/// is the IP network.
+const IP_ROUTER_MASK: u16 = 0x091A;
+/// Delay, polling interval and timeout for rediscovering a KNX/IP device after a
+/// domain write.
+const IP_DOMAIN_SETTLE_MS: u32 = 1000;
+const IP_DOMAIN_POLL_MS: u32 = 500;
+const IP_DOMAIN_POLL_LIMIT_MS: u32 = 60_000;
+
+/// Device identity and addressing information established during address
+/// programming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Addressed {
+    /// The serial number the device reported, or was addressed by.
+    pub serial: Option<[u8; 6]>,
+    /// The key a system-broadcast synchronisation proved before the
+    /// address was written; the address session runs under it.
+    pub key: Option<[u8; 16]>,
+}
+
+/// How the device was found: by its serial number, or at the address it
+/// answers at in programming mode, with the domain it reported there.
+struct Found {
+    current: IndividualAddress,
+    serial: Option<[u8; 6]>,
+    domain: Option<OpenMediumDomainAddress>,
+    waited: Duration,
+}
+
+/// What the couplers on the way are opened for while the device's network
+/// configuration runs, and the broadcast forms that leaves the tool.
+pub(super) fn broadcasts(request: &LoadRequest<'_>) -> Broadcasts {
+    // Whether the device is reached only by system broadcasts decides what
+    // the couplers on the way are opened for; those, the device's domains
+    // and the interface's decide whether the tool sends system broadcasts
+    // itself. That in turn decides the form of the serial and domain
+    // broadcasts below, and the SBC flag of the synchronisation.
+    // A product handles system broadcasts on KNX/IP when it says so, and
+    // when it is an IP Secure product whose IP configuration the tool
+    // manages.
+    // The device's declared mask says which medium it is built for; its
+    // profile is looked up once for everything addressing asks of it.
+    let device = request.device;
+    let profile = device
+        .applications
+        .first()
+        .and_then(|first| crate::build::device_profile(request.master_data, &first.mask_version, device).ok());
+    let domains = device_domains(device, profile.as_ref());
+
+    let product_ip_system_broadcast =
+        request.device.applications.first().is_some_and(|first| first.options.supports_ip_system_broadcast().value)
+            || super::security::ip_secure_capable(request.device);
+    let path = request.path.for_broadcast(load_system_broadcast(&domains, product_ip_system_broadcast));
+    let requirements = broadcast_requirements(&domains, &request.local, product_ip_system_broadcast, &path);
+    let mask_on_open_medium = profile.is_some_and(|profile| matches!(profile.medium_type(), Some(PL110 | RF)));
+
+    Broadcasts { path, requirements, mask_on_open_medium }
+}
+
+/// Coupler forwarding actions and broadcast types for this network stage.
+pub(super) struct Broadcasts {
+    pub path: OpenedPath,
+    requirements: BroadcastRequirements,
+    /// Whether the device's mask is on PL110 or RF, the medium its line is
+    /// taken to have.
+    mask_on_open_medium: bool,
+}
+
+/// Give the configured device its individual address, and an RF device or a
+/// KNXnet/IP device whose IP configuration the tool manages its domain
+/// address, the couplers on the way opened as `broadcasts` says.
+// TODO: the local device of a USB interface, unloading a conflicting
+// device, and asking the caller when a key other than the recorded one
+// works.
+pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
+    device: &mut D,
+    network: &mut N,
+    request: LoadRequest<'_>,
+    broadcasts: &Broadcasts,
+    state: &mut DeviceProgrammingState,
+    check_address: bool,
+    callbacks: &mut C,
+) -> Result<Addressed, LoadError> {
+    let target = request.device.individual_address;
+    let requirements = broadcasts.requirements;
+    let form = requirements.local_form();
+
+    // The address is checked first, while the user may still be on the
+    // way to the device, unless the device is known to be the one there.
+    let mut occupied = check_address && network.is_present(target).await?;
+
+    // A stored serial number is used without the button only when the
+    // request says it and the address belong together. Otherwise the
+    // button selects the device.
+    let known_serial = state.serial_number.or(request.device.keys.serial_number()).filter(|serial| *serial != [0; 6]);
+    let valid = known_serial.filter(|_| request.options.contains(DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID));
+
+    let found = match valid {
+        Some(serial) => Found {
+            current: network.address_of_serial(serial).await?.ok_or(LoadError::DeviceNotFound { serial })?,
+            serial: Some(serial),
+            domain: None,
+            waited: Duration::ZERO,
+        },
+        // Serial numbers are read in programming mode from a
+        // secure-capable device, to synchronise with it by its serial
+        // number, and from a device on an RF line. Any other device on a
+        // PL110 or RF line reports its domain with its address.
+        None => {
+            let scan = if super::security::secure_capable(request.device)
+                || matches!(request.device.topology.domain_address, Some(DomainAddress::Rf(_)))
+            {
+                ProgrammingModeScan::Serial
+            } else if broadcasts.mask_on_open_medium {
+                ProgrammingModeScan::Domain
+            } else {
+                ProgrammingModeScan::Address
+            };
+
+            await_programming_mode(network, target, known_serial, scan, form, callbacks).await?
+        }
+    };
+
+    if check_address && found.waited >= RECHECK_ADDRESS_AFTER {
+        occupied = network.is_present(target).await?;
+    }
+
+    if occupied {
+        let at_target = match found.serial {
+            Some(serial) => network.address_of_serial(serial).await?,
+            None => Some(found.current),
+        };
+        if at_target != Some(target) {
+            if callbacks.unload_conflicting_device(target).await {
+                return Err(LoadError::Unsupported("unloading the device occupying the address".into()));
+            }
+
+            return Err(LoadError::AddressOccupied { address: target });
+        }
+    }
+
+    // A secure-capable device found by its serial number is synchronised
+    // by its serial number before it gets its address: under the key it
+    // was left with, its FDSK, then the project's tool key. The writes by
+    // serial number that follow reuse the synchronisation.
+    let mut key = None;
+
+    if let Some(serial) = found.serial
+        && super::security::secure_capable(request.device)
+    {
+        let keys = &request.device.keys;
+        let wanted = keys.application_security().is_some() || keys.ip_secure().is_some();
+
+        if let Some(previous) = state.serial_number
+            && previous != serial
+            && wanted
+        {
+            if !callbacks.confirm_replacement(previous, serial).await {
+                return Err(LoadError::ReplacementDeclined { previous, current: serial });
+            }
+
+            state.loaded_key = crate::state::LoadedKey::Unknown;
+        }
+
+        for candidate in super::security::key_candidates(state, keys) {
+            match network
+                .synchronize_by_serial(serial, found.current, candidate, requirements.system_broadcast, form)
+                .await
+            {
+                Ok(()) => {
+                    key = Some(candidate);
+
+                    break;
+                }
+                Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        if key.is_none() && wanted {
+            return Err(LoadError::KeyDidNotWork);
+        }
+
+        state.serial_number = Some(serial);
+    }
+
+    // A device found by its serial number gets its domain before its
+    // address, by serial number too, whatever domain it has: the address
+    // write must reach it in the domain it will be loaded in. A device the
+    // button selected is not an RF device (those are scanned by serial
+    // number), and a KNX/IP domain is only ever written by serial number.
+    if let Some(serial) = found.serial
+        && let Some(domain) = domain_address(request.device)
+    {
+        if domain.is_secret() && key.is_none() {
+            return Err(LoadError::SecretOverPlainConnection);
+        }
+
+        network.write_domain_by_serial(serial, domain, key, form).await?;
+
+        // A KNXnet/IP device rejoins the network in its new routing domain;
+        // the last coupler stops forwarding system broadcasts to the old
+        // one, the device is given a second, then asked for its address
+        // every half second until it answers, for up to a minute. One that
+        // stays silent is still given its address.
+        if matches!(domain, SerialDomainAddress::Ip(_)) {
+            if let Some(coupler) = broadcasts.path.last_system_broadcast_coupler() {
+                network.close_for_system_broadcast(coupler.address).await?;
+            }
+
+            device.delay(IP_DOMAIN_SETTLE_MS).await;
+
+            let mut waited_ms = 0;
+
+            loop {
+                device.delay(IP_DOMAIN_POLL_MS).await;
+                waited_ms += IP_DOMAIN_POLL_MS;
+
+                if matches!(network.address_of_serial(serial).await, Ok(Some(_)))
+                    || waited_ms >= IP_DOMAIN_POLL_LIMIT_MS
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    // A device the button selected on a PL110 or RF line gets the line's
+    // domain in programming mode before its address, unless it reported
+    // that domain already. One that reported none is left as it is: it
+    // cannot be told whether it has a domain at all.
+    if found.serial.is_none()
+        && let Some(domain) = open_medium_domain_address(request.device)
+        && found.domain.is_some_and(|current| current != domain)
+    {
+        network.write_domain(domain).await?;
+    }
+
+    // The address is written without reading it back: the session that
+    // follows reaches the device at it or fails.
+    if found.current != target {
+        match found.serial {
+            Some(serial) => network.write_address_by_serial(serial, target, key).await?,
+            None => network.write_address(target).await?,
+        }
+    }
+
+    state.individual_address_loaded = true;
+
+    Ok(Addressed { serial: found.serial, key })
+}
+
+/// The domains of the device, as far as the provider describes them: its
+/// PL110, RF or KNX/IP domain, else the medium its mask names, and the IP
+/// side of a KNXnet/IP router as its second domain.
+// TODO: the segment's medium from the topology rather than the mask.
+fn device_domains(device: &crate::provider::Device, profile: Option<&crate::DeviceProfile>) -> DeviceDomains {
+    let medium = match device.topology.domain_address {
+        Some(DomainAddress::Pl(_)) => Medium::Pl110,
+        Some(DomainAddress::Rf(_)) => Medium::Rf,
+        Some(DomainAddress::Ip(_)) => Medium::Ip,
+        // The tool manages the IP configuration of devices on an IP line.
+        None if device.topology.ip.is_some() => Medium::Ip,
+        None => match profile.and_then(|profile| profile.medium_type()) {
+            Some(PL110) => Medium::Pl110,
+            Some(RF) => Medium::Rf,
+            Some(IP) => Medium::Ip,
+            _ => Medium::Tp1,
+        },
+    };
+
+    let second =
+        profile.filter(|profile| profile.mask_version() == IP_ROUTER_MASK).map(|_| Domain::new(Medium::Ip, None));
+
+    DeviceDomains { domain: Domain::new(medium, device.topology.domain_address), second }
+}
+
+/// The PL110 or RF domain address of the device's segment.
+fn open_medium_domain_address(device: &crate::provider::Device) -> Option<OpenMediumDomainAddress> {
+    match device.topology.domain_address {
+        Some(DomainAddress::Pl(domain)) => Some(OpenMediumDomainAddress::Pl(domain)),
+        Some(DomainAddress::Rf(domain)) => Some(OpenMediumDomainAddress::Rf(domain)),
+        _ => None,
+    }
+}
+
+/// The domain address a device found by its serial number gets: its RF
+/// line's domain, or for a device whose IP configuration the tool manages,
+/// its routing multicast address. With KNX IP Secure routing on a secure
+/// product that address carries security version 1 and the backbone key.
+// TODO: an IP router serving the target line keeps its domain.
+fn domain_address(device: &crate::provider::Device) -> Option<SerialDomainAddress> {
+    if let Some(DomainAddress::Rf(domain)) = device.topology.domain_address {
+        return Some(OpenMediumDomainAddress::Rf(domain).into());
+    }
+
+    let first = device.applications.first()?;
+    let ip = device.topology.ip.as_ref()?;
+
+    if first.options.ip_configuration().value != zweidraehte_ets_files::product::IpConfigurationMode::Tool {
+        return None;
+    }
+
+    let multicast = ip.routing_multicast_address;
+    let backbone = device
+        .keys
+        .ip_secure()
+        .and_then(|secrets| secrets.backbone_key())
+        .filter(|_| first.options.is_secure_enabled().value)
+        .filter(|_| ip.security.as_ref().is_some_and(|intent| intent.routing == IpServiceSecurity::Secure));
+
+    Some(
+        match backbone {
+            Some(backbone_key) => IpDomainAddress::Secure { multicast, version: 1, backbone_key: *backbone_key },
+            None => IpDomainAddress::Plain(multicast),
+        }
+        .into(),
+    )
+}
+
+/// Scan for the one device in programming mode until it appears or the
+/// caller stops waiting, reading what `scan` asks for with its address. The
+/// caller may switch to the known serial number while the user is at the
+/// device; the device is then looked up by it. Elapsed time is counted in scans, not read from a clock, so a
+/// network that answers at once cannot spin the wait.
+async fn await_programming_mode<N: NetworkConfiguration, C: LoadCallbacks>(
+    network: &mut N,
+    target: IndividualAddress,
+    known_serial: Option<[u8; 6]>,
+    scan: ProgrammingModeScan,
+    form: BroadcastForm,
+    callbacks: &mut C,
+) -> Result<Found, LoadError> {
+    let scan_ms = u32::try_from(PROGRAMMING_MODE_SCAN.as_millis()).expect("one scan is shorter than 49 days");
+    let mut waited = Duration::ZERO;
+
+    loop {
+        match callbacks.awaiting_programming_mode(target, waited).await {
+            ProgrammingModeWait::Continue => {}
+            ProgrammingModeWait::UseSerialNumber => {
+                let serial = known_serial.ok_or_else(|| {
+                    LoadError::Unsupported("addressing a device without a known serial number by it".into())
+                })?;
+                let current = network.address_of_serial(serial).await?.ok_or(LoadError::DeviceNotFound { serial })?;
+
+                return Ok(Found { current, serial: Some(serial), domain: None, waited });
+            }
+            ProgrammingModeWait::Stop => return Err(LoadError::NoDeviceInProgrammingMode),
+            ProgrammingModeWait::Cancel => return Err(LoadError::ProgrammingModeWaitCancelled),
+        }
+
+        // A device's domain answer may be lost while its address answer
+        // arrives; when no device reported a domain, the scan is repeated
+        // once and its answers kept if one did.
+        let mut devices = network.programming_mode_devices(scan, scan_ms, form).await?;
+
+        if scan == ProgrammingModeScan::Domain
+            && !devices.is_empty()
+            && devices.iter().all(|device| device.domain.is_none())
+        {
+            let again = network.programming_mode_devices(scan, scan_ms, form).await?;
+
+            if again.iter().any(|device| device.domain.is_some()) {
+                devices = again;
+            }
+        }
+
+        match <[ProgrammingModeDevice; 1]>::try_from(devices) {
+            Ok([device]) => {
+                return Ok(Found { current: device.address, serial: device.serial, domain: device.domain, waited });
+            }
+            Err(devices) if devices.is_empty() => waited += PROGRAMMING_MODE_SCAN,
+            Err(devices) => return Err(LoadError::MultipleDevicesInProgrammingMode { count: devices.len() }),
+        }
+    }
+}

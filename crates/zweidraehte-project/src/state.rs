@@ -5,7 +5,7 @@
 //! that evidence with a freshly compiled desired manifest and are never stored.
 //! Filesystem persistence and journal replay belong to the `storage` module.
 
-use std::{collections::BTreeMap, fmt, num::NonZeroU16};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
@@ -39,9 +39,11 @@ impl<'de> Deserialize<'de> for SenderIdentity {
         if let Some(serial) = encoded.strip_prefix("serial:") {
             return Ok(Self::ManagedSerial(serial.to_string()));
         }
+
         if let Some(address) = encoded.strip_prefix("ia:") {
             return Ok(Self::UnmanagedAddress(address.to_string()));
         }
+
         Err(de::Error::custom("sender identity needs a serial: or ia: prefix"))
     }
 }
@@ -94,285 +96,78 @@ impl DeviceProgrammingStatus {
 }
 
 /// Compiler-owned sections which ETS exposes as programming state.
+mod credentials;
+pub use credentials::{CredentialCommitment, semantic_fingerprint};
+
+/// What a device holds after its last load, as the load task recorded it.
+///
+/// Updates are staged by operation: a failed load still records what it
+/// established before failing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceProgrammingRecord {
+    pub individual_address_loaded: bool,
+    pub medium_config_loaded: bool,
+    pub application_program_loaded: bool,
+    pub parameters_loaded: bool,
+    pub communication_part_loaded: bool,
+    pub serial_number: Option<[u8; 6]>,
+    pub used_max_apdu: Option<u16>,
+    pub loaded_key: LoadedKeyRecord,
+    /// The association table row width the device reported (System B).
+    #[serde(default)]
+    pub association_entry_size: Option<u8>,
+    /// The individual address the device was given, while it holds one.
+    #[serde(default)]
+    pub individual_address: Option<[u8; 2]>,
+    /// For each loaded part, the SHA-256 of the build that last loaded it,
+    /// as an offline build of the project computes it. A part that changes
+    /// the bytes a download writes changes its hash. A part missing here was
+    /// never loaded by the load task, or was unloaded.
+    #[serde(default)]
+    pub loaded_builds: BTreeMap<LoadedPart, [u8; 32]>,
+    /// The project credentials the loaded builds carried (tool key, group
+    /// keys), by identity and commitment. A group key that differs from one
+    /// a device holds needs a key rotation.
+    #[serde(default)]
+    pub loaded_credentials: Vec<CredentialCommitment>,
+}
+
+impl DeviceProgrammingRecord {
+    /// Whether the device holds its address and a completely loaded
+    /// application with a known build. A record of nothing loaded does not
+    /// count: a load that failed early records the same.
+    pub fn is_completely_loaded(&self) -> bool {
+        self.individual_address_loaded
+            && self.application_program_loaded
+            && self.parameters_loaded
+            && self.communication_part_loaded
+            && self.loaded_builds.contains_key(&LoadedPart::Application)
+    }
+}
+
+/// A part of a device's configuration that a download loads on its own,
+/// as the build for its download options covers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ProgrammingSection {
-    Address,
-    ApplicationProgram1,
-    ApplicationProgram2,
+pub enum LoadedPart {
+    /// Everything a full application download writes.
+    Application,
     Parameters,
     GroupCommunication,
-    Configuration,
+    MediumConfiguration,
 }
 
-mod manifest;
-pub use manifest::{CredentialCommitment, DesiredProgrammingManifest, ProgrammingManifest, semantic_fingerprint};
-
-/// Schema version for durable generic commissioning evidence.
-///
-/// This version is independent of the surrounding mutable-state snapshot so
-/// the deployment format can evolve without invalidating unrelated project
-/// state.
-pub const COMMISSIONING_DEPLOYMENT_RECORD_VERSION: u32 = 3;
-
-const fn default_commissioning_deployment_record_version() -> u32 {
-    1 // Records without a version predate the current image model.
-}
-
-/// Exact Master Data identity. DD0 is not unique: some 0300 profiles also
-/// require the Device Object's management descriptor (PID 72).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct MaskIdentity {
-    pub full_id: String,
-    pub dd0: u16,
-    pub management_descriptor_01: Option<[u8; 10]>,
-}
-
-impl fmt::Display for MaskIdentity {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} (DD0 {:04X})", self.full_id, self.dd0)?;
-        if let Some(descriptor) = self.management_descriptor_01 {
-            write!(formatter, ", PID 72 ")?;
-            for octet in descriptor {
-                write!(formatter, "{octet:02X}")?;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Exact programming-configuration identity within one mask entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommissioningProfileVariant {
-    /// Stable source-document position. A fixed-width integer keeps the
-    /// project format independent of the host architecture.
-    pub source_index: u32,
-    pub legacy_version: Option<i32>,
-    pub ets3_system_plugin: Option<String>,
-}
-
-/// Lossless occurrence spelling used by interface-object selectors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// The Data Secure tool key a device was left with. The key itself stays
+/// in the key store; the record names it by its fingerprint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Occurrence {
-    Absent,
-    Zero,
-    Positive { value: NonZeroU16 },
-}
-
-impl Occurrence {
-    pub const fn from_option(value: Option<u16>) -> Self {
-        match value {
-            None => Self::Absent,
-            Some(0) => Self::Zero,
-            Some(value) => Self::Positive { value: NonZeroU16::new(value).expect("zero is handled above") },
-        }
-    }
-
-    pub const fn value(self) -> Option<u16> {
-        match self {
-            Self::Absent => None,
-            Self::Zero => Some(0),
-            Self::Positive { value } => Some(value.get()),
-        }
-    }
-
-    /// Occurrence named by an MTXML `Occurrence` attribute.
-    ///
-    /// Every such attribute in the KNX project schema defaults to zero, so an
-    /// omitted attribute selects the same first instance as an explicit zero.
-    /// Engines use this canonical form whenever two spellings must address one
-    /// interface object, such as image locations and resource matching.
-    pub const fn from_schema(value: Option<u16>) -> Self {
-        match value {
-            None => Self::Zero,
-            Some(value) => Self::from_option(Some(value)),
-        }
-    }
-
-    /// Zero-based instance addressed on the device; omission is the first.
-    pub const fn instance(self) -> u16 {
-        match self.value() {
-            Some(value) => value,
-            None => 0,
-        }
-    }
-}
-
-/// Client-neutral interface-object selector retained by an image segment.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ObjectSelector {
-    Index { index: u16 },
-    Type { object_type: u16, occurrence: Occurrence },
-}
-
-/// Logical resource name within the separately recorded exact profile.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ResourceId(#[serde(deserialize_with = "resource_name")] pub String);
-
-fn resource_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    let value = String::deserialize(deserializer)?;
-    if value.is_empty() {
-        return Err(de::Error::custom("resource identity must not be empty"));
-    }
-    Ok(value)
-}
-
-impl fmt::Display for ResourceId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-/// Client-neutral address space for one sparse image segment.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ImageSpace {
-    StandardMemory,
-    UserMemory,
-    RelativeMemory {
-        object: ObjectSelector,
-    },
-    Property {
-        object: ObjectSelector,
-        property_id: u16,
-    },
-    Pointer {
-        resource_id: ResourceId,
-    },
-    LineCouplerFilter,
-    LineCouplerSlave,
-    /// Two big-endian bytes for the property's array element count, at byte offset zero.
-    ///
-    /// Count state is distinct from the property data beginning at wire element one.
-    /// Its presence does not authorize a property service operation.
-    PropertyCount {
-        object: ObjectSelector,
-        property_id: u16,
-    },
-}
-
-/// One normalized, bit-masked range of a deployed sparse image.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommissioningImageSegment {
-    pub space: ImageSpace,
-    pub offset: u32,
-    pub data: Vec<u8>,
-    pub mask: Vec<u8>,
-}
-
-/// Device-resident value which validates one logical Master Data resource.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceStamp {
-    #[serde(rename = "resource_id")]
-    pub resource: ResourceId,
-    pub value: Vec<u8>,
-}
-
-/// Observed System B association-table realization, independent of link count.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommissioningAssociationEntrySize {
-    TwoBytes,
-    FourBytes,
-}
-
-/// PDT a target reported for a property which Master Data leaves untyped.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct ObservedPropertyType {
-    pub object: ObjectSelector,
-    pub property_id: u16,
-    pub pdt: u8,
-}
-
-/// Durable, non-secret evidence for a generic commissioning deployment.
-///
-/// These types intentionally duplicate no client implementation types. The
-/// project crate sits below the client in the dependency graph and remains a
-/// serialization boundary rather than depending on the commissioning engine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommissioningDeploymentRecord {
-    #[serde(default = "default_commissioning_deployment_record_version")]
-    pub version: u32,
-    pub mask: MaskIdentity,
-    pub variant: CommissioningProfileVariant,
-    pub master_data_fingerprint: [u8; 32],
-    pub product_fingerprint: [u8; 32],
-    pub image_fingerprint: [u8; 32],
-    pub image_segments: Vec<CommissioningImageSegment>,
-    pub device_stamps: Vec<DeviceStamp>,
-    /// Valid only for this record's exact mask, variant and Master Data identity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub association_table_entry_size: Option<CommissioningAssociationEntrySize>,
-    /// Valid only for this record's exact mask, variant and Master Data identity.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub observed_property_types: Vec<ObservedPropertyType>,
-    /// Mode established by the successful programming operation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data_security_enabled: Option<bool>,
-}
-
-/// Successful physical evidence for one project device.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceDeploymentEvidence {
-    pub manifest: ProgrammingManifest,
-    /// Only a confirmed unload excludes this device from secure sender tables.
-    /// Missing or obsolete image evidence does not establish an unloaded device.
-    #[serde(default)]
-    pub application_unloaded: bool,
-    /// Exact image and live stamps used for verified differential downloads.
-    #[serde(default, deserialize_with = "current_deployment")]
-    pub commissioning: Option<CommissioningDeploymentRecord>,
-}
-
-// Both snapshot evidence and journal outcomes discard obsolete image baselines.
-// Their separately decoded credential commitments remain available.
-fn current_deployment<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<CommissioningDeploymentRecord>, D::Error> {
-    let stored = serde_json::Value::deserialize(deserializer)?;
-    if stored.get("version").and_then(serde_json::Value::as_u64)
-        != Some(u64::from(COMMISSIONING_DEPLOYMENT_RECORD_VERSION))
-    {
-        return Ok(None);
-    }
-    serde_json::from_value(stored).map(Some).map_err(de::Error::custom)
-}
-
-fn current_boxed_deployment<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Box<CommissioningDeploymentRecord>>, D::Error> {
-    current_deployment(deserializer).map(|record| record.map(Box::new))
-}
-
-/// One successful commissioning result recorded as a physical fact.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CommissioningOutcome {
-    Programmed {
-        /// Complete replacement evidence for every listed section.
-        established: ProgrammingManifest,
-        /// Updated exact deployment base when application data was written.
-        #[serde(default, deserialize_with = "current_boxed_deployment")]
-        commissioning: Option<Box<CommissioningDeploymentRecord>>,
-        /// True only when the report proves the complete desired manifest.
-        fully_verified: bool,
-    },
-    Unloaded {
-        preserve_network_configuration: bool,
-        serial: Option<String>,
-    },
-    /// A failed physical run may have changed only these sections. Their
-    /// previous evidence is no longer trustworthy; every unlisted section
-    /// remains a valid factual programming result.
-    Indeterminate {
-        sections: Vec<ProgrammingSection>,
-        /// Keys sent successfully or whose write outcome is unknown. Their
-        /// rotation guards must become durable with the image invalidation.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        exposed_group_keys: Vec<CredentialCommitment>,
+pub enum LoadedKeyRecord {
+    #[default]
+    Unknown,
+    /// Security is off; no tool key is active.
+    None,
+    Key {
+        fingerprint: [u8; 32],
     },
 }
 
@@ -391,8 +186,9 @@ pub struct MutableProjectState {
     pub sender_floors: BTreeMap<SenderIdentity, u64>,
     #[serde(default)]
     pub devices: BTreeMap<String, DeviceSequenceObservation>,
+    /// The programming state of each device the load task programmed.
     #[serde(default)]
-    pub deployments: BTreeMap<String, DeviceDeploymentEvidence>,
+    pub programming: BTreeMap<String, DeviceProgrammingRecord>,
     #[serde(default)]
     pub inconsistent_devices: Vec<String>,
 }
@@ -406,28 +202,47 @@ impl MutableProjectState {
             client_next: 1,
             sender_floors: BTreeMap::new(),
             devices: BTreeMap::new(),
-            deployments: BTreeMap::new(),
+            programming: BTreeMap::new(),
             inconsistent_devices: Vec::new(),
         }
     }
 
-    pub fn deployment(&self, device: &str) -> Option<&DeviceDeploymentEvidence> {
-        self.deployments.get(device)
+    pub fn programming(&self, device: &str) -> Option<&DeviceProgrammingRecord> {
+        self.programming.get(device)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
-// Journal events are short-lived serialization values. Boxing the deployment
-// payload would complicate the public event API without reducing owned data.
-#[allow(clippy::large_enum_variant)]
 pub enum ProjectEvent {
-    AdvanceClient { next: u64 },
-    ObserveSender { sender: SenderIdentity, last_valid: u64 },
-    ObserveDeviceOutgoing { serial: String, next: u64 },
-    ObserveDeviceSiat { serial: String, sender: SenderIdentity, last_valid: u64 },
-    RecordCommissioningOutcome { device: String, outcome: CommissioningOutcome },
-    MarkInconsistent { devices: Vec<String> },
+    AdvanceClient {
+        next: u64,
+    },
+    ObserveSender {
+        sender: SenderIdentity,
+        last_valid: u64,
+    },
+    ObserveDeviceOutgoing {
+        serial: String,
+        next: u64,
+    },
+    ObserveDeviceSiat {
+        serial: String,
+        sender: SenderIdentity,
+        last_valid: u64,
+    },
+    /// A legacy commissioner's outcome. Journals written before the load
+    /// task may hold it; replay ignores it, and nothing writes it.
+    #[serde(skip_serializing)]
+    RecordCommissioningOutcome,
+    /// Replace a device's programming state with what a load left.
+    RecordProgrammingState {
+        device: String,
+        record: DeviceProgrammingRecord,
+    },
+    MarkInconsistent {
+        devices: Vec<String>,
+    },
     BeginRecovery,
     CompleteRecovery,
 }
@@ -435,69 +250,6 @@ pub enum ProjectEvent {
 #[cfg(test)]
 mod v2_tests {
     use super::*;
-
-    #[test]
-    fn shared_image_vocabulary_preserves_persisted_json_shapes() {
-        use serde_json::json;
-
-        let cases = [
-            (ImageSpace::StandardMemory, json!({"kind": "standard_memory"})),
-            (ImageSpace::UserMemory, json!({"kind": "user_memory"})),
-            (
-                ImageSpace::RelativeMemory { object: ObjectSelector::Index { index: 3 } },
-                json!({"kind": "relative_memory", "object": {"kind": "index", "index": 3}}),
-            ),
-            (
-                ImageSpace::Property {
-                    object: ObjectSelector::Type { object_type: 17, occurrence: Occurrence::from_option(Some(2)) },
-                    property_id: 54,
-                },
-                json!({"kind": "property", "object": {"kind": "type", "object_type": 17,
-                    "occurrence": {"kind": "positive", "value": 2}}, "property_id": 54}),
-            ),
-            (
-                ImageSpace::Pointer { resource_id: ResourceId("ApplicationDataPtr".into()) },
-                json!({"kind": "pointer", "resource_id": "ApplicationDataPtr"}),
-            ),
-            (ImageSpace::LineCouplerFilter, json!({"kind": "line_coupler_filter"})),
-            (ImageSpace::LineCouplerSlave, json!({"kind": "line_coupler_slave"})),
-            (
-                ImageSpace::PropertyCount { object: ObjectSelector::Index { index: 4 }, property_id: 71 },
-                json!({"kind": "property_count", "object": {"kind": "index", "index": 4}, "property_id": 71}),
-            ),
-        ];
-        for (space, expected) in cases {
-            assert_eq!(serde_json::to_value(&space).expect("image space serializes"), expected);
-            assert_eq!(serde_json::from_value::<ImageSpace>(expected).expect("legacy shape decodes"), space);
-        }
-        for (occurrence, expected) in [
-            (Occurrence::Absent, json!({"kind": "absent"})),
-            (Occurrence::Zero, json!({"kind": "zero"})),
-            (Occurrence::from_option(Some(u16::MAX)), json!({"kind": "positive", "value": u16::MAX})),
-        ] {
-            assert_eq!(serde_json::to_value(occurrence).expect("occurrence serializes"), expected);
-            assert_eq!(serde_json::from_value::<Occurrence>(expected).expect("occurrence decodes"), occurrence);
-        }
-        let stamp = DeviceStamp { resource: ResourceId("DownloadStamp".into()), value: vec![1, 2, 3] };
-        let encoded = json!({"resource_id": "DownloadStamp", "value": [1, 2, 3]});
-        assert_eq!(serde_json::to_value(&stamp).expect("stamp serializes"), encoded);
-        assert_eq!(serde_json::from_value::<DeviceStamp>(encoded).expect("legacy stamp decodes"), stamp);
-        let mask = MaskIdentity { full_id: "MV-0705".into(), dd0: 0x0705, management_descriptor_01: None };
-        let encoded = json!({"full_id": "MV-0705", "dd0": 1797, "management_descriptor_01": null});
-        assert_eq!(serde_json::to_value(&mask).expect("mask serializes"), encoded);
-        assert_eq!(serde_json::from_value::<MaskIdentity>(encoded).expect("legacy mask decodes"), mask);
-    }
-
-    #[test]
-    fn shared_image_vocabulary_rejects_invalid_occurrences_and_resource_names() {
-        for value in [0, 65536] {
-            assert!(
-                serde_json::from_value::<Occurrence>(serde_json::json!({"kind": "positive", "value": value})).is_err()
-            );
-        }
-        assert!(serde_json::from_str::<ImageSpace>(r#"{"kind":"pointer","resource_id":""}"#).is_err());
-        assert!(serde_json::from_str::<DeviceStamp>(r#"{"resource_id":"","value":[]}"#).is_err());
-    }
 
     #[test]
     fn sender_identities_are_valid_json_map_keys() {

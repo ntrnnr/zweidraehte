@@ -39,6 +39,7 @@ fn management_resolution_ignores_invalid_application_edits_and_missing_group_key
     let fixture = secure_fixture();
     let (directory, session, _, _) = recovery_fixture();
     let mut project = fixture.project.clone();
+
     let id = ProjectDeviceId::new("receiver").expect("literal is an identifier");
     let device = project.devices.get_mut(&id).expect("receiver");
     device.parameters.push(ParameterAssignment {
@@ -46,8 +47,14 @@ fn management_resolution_ignores_invalid_application_edits_and_missing_group_key
         value: ParamValue::Text("invalid".into()),
         span: device.span,
     });
+
     let keyring = fixture.keyring.with_group_keys(BTreeMap::new());
-    assert!(fixture.products[&id].evaluate(&project, &project.devices[&id]).is_err(), "desired application is invalid");
+
+    assert!(
+        fixture.products[&id].evaluate(&project, &project.devices[&id], false).is_err(),
+        "desired application is invalid"
+    );
+
     let target = session
         .inspect(|store| {
             ProjectManagementTarget::resolve(
@@ -59,10 +66,13 @@ fn management_resolution_ignores_invalid_application_edits_and_missing_group_key
         })
         .expect("inspect")
         .expect("independent management credentials");
+
     assert_eq!(target.serial_number(), Some([0, 0xfa, 0, 0, 0, 1]));
     assert!(target.has_credentials());
     assert!(!format!("{target:?}").contains(&"22".repeat(16)), "debug must redact credentials");
+
     drop(session);
+
     assert!(ProjectStore::open(directory.path().join("project.knx")).expect("reader").into_writer().is_ok());
 }
 
@@ -78,14 +88,17 @@ struct PeerOptions {
 async fn recovery_peer(mut rx: mpsc::Receiver<BusCommand>, options: PeerOptions) {
     let client = IndividualAddress::new(1, 1, 250);
     let mut current = IndividualAddress::new(1, 1, 10);
+
     while let Some(command) = rx.recv().await {
         match command {
             BusCommand::SetDeviceSecurity { tx, .. } => {
                 tx.send(()).expect("security reply");
             }
-            BusCommand::TlOpen { dest, force_sync, tx } => {
+            BusCommand::TlOpen { dest, force_sync, tx, .. } => {
                 assert!(force_sync, "synchronization must not reuse a cached handshake");
+
                 current = dest;
+
                 let result = if options.fail_sync_persistence {
                     Err(BusError::Io(std::io::Error::other("sequence journal unavailable")))
                 } else if options.unavailable == Some(dest) {
@@ -97,13 +110,16 @@ async fn recovery_peer(mut rx: mpsc::Receiver<BusCommand>, options: PeerOptions)
                         remote_next_sequence: Some(400),
                     })
                 };
+
                 assert!(tx.send(result).is_ok());
             }
             BusCommand::TlRequest { frame, tx, .. } => {
                 let request = KnxMessageBuffer::from_buffer(frame);
                 assert_eq!(request.get_apci_code(), ApciCode::PropertyExtValueRead);
+
                 let header = PropertyExtValueHeader::parse(request.buf()).expect("extended property request");
                 assert_eq!(header.object_type, u16::from(InterfaceObjectType::Security));
+
                 let value = if options.bad_property == Some((header.prop_id, header.start_idx)) {
                     vec![0]
                 } else {
@@ -117,6 +133,7 @@ async fn recovery_peer(mut rx: mpsc::Receiver<BusCommand>, options: PeerOptions)
                         _ => panic!("unexpected property"),
                     }
                 };
+
                 let response = frames::build_individual_frame(
                     current,
                     client,
@@ -150,8 +167,8 @@ async fn recovery_peer(mut rx: mpsc::Receiver<BusCommand>, options: PeerOptions)
 }
 
 async fn operation(session: ProjectCommissioningSession) -> (ProjectOperation, mpsc::Receiver<BusCommand>) {
-    let (bus, rx) =
-        KnxBus::scripted(ConnectorInfo { assigned_address: IndividualAddress::new(1, 1, 250), max_apdu: 64 });
+    let (bus, rx) = KnxBus::scripted(ConnectorInfo::new(IndividualAddress::new(1, 1, 250), 64));
+
     let operation = ProjectOperation::connect(session, None, |_| async { Ok(bus) }).await.expect("operation");
     (operation, rx)
 }

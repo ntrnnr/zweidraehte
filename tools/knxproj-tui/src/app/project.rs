@@ -51,9 +51,11 @@ impl ProjectEditor {
         writer.check_authored(expected).map_err(|error| error.to_string())?;
         let authored = writer.authored().clone();
         let mut keys = writer.keys_mut().ok_or_else(|| "project keys are not initialized".to_string())?;
+
         match target {
             EditableKey::DeviceFdsk(device) => {
                 let decoded = parse_fdsk(input).map_err(|error| error.to_string())?;
+
                 let configured = authored.devices.get(&device).and_then(|device| device.serial);
                 if let (Some(configured), Some(embedded)) = (configured, decoded.serial)
                     && configured != embedded
@@ -64,12 +66,17 @@ impl ProjectEditor {
                         zweidraehte_project::format_serial(&configured)
                     ));
                 }
+
                 let origin = if decoded.serial.is_some() { KeyOrigin::DeviceLabel } else { KeyOrigin::Manual };
+
                 keys.put_device_fdsk(device.as_str(), input, origin).map_err(|error| error.to_string())
             }
             EditableKey::DeviceToolKey(device) => {
                 keys.put_device_tool_key(device.as_str(), input, KeyOrigin::Manual).map_err(|error| error.to_string())
             }
+            EditableKey::AccessKey(device) => keys
+                .put_access_key(device.as_ref().map(ProjectDeviceId::as_str), input, KeyOrigin::Manual)
+                .map_err(|error| error.to_string()),
             EditableKey::GroupKey { net, epoch } => {
                 keys.put_group_key(&net.0, epoch, input, KeyOrigin::Manual, true).map_err(|error| error.to_string())
             }
@@ -229,27 +236,34 @@ impl ProjectEditor {
         if updates.is_empty() {
             return Ok(());
         }
+
         let mut context = self.context.clone().ok_or_else(|| "no project context is configured".to_string())?;
         let mut authored = context.authored.clone().ok_or_else(|| "no authored project is open".to_string())?;
         let mut original = authored
             .reparse(context.original_source.clone().ok_or_else(|| "no original project source".to_string())?)
             .map_err(|error| error.to_string())?;
+
         for (id, serial) in updates {
             let source = authored.render_device_serial_update(id, *serial).map_err(|error| error.to_string())?;
             authored = authored.reparse(source).map_err(|error| error.to_string())?;
+
             let source = original.render_device_serial_update(id, *serial).map_err(|error| error.to_string())?;
             original = original.reparse(source).map_err(|error| error.to_string())?;
         }
+
         let selected = self.navigation.as_ref().and_then(|navigation| navigation.selected_target().cloned());
         let mut navigation = ProjectNavigation::from_project(&authored, context.device.clone());
+
         if let Some(selected) = selected {
             navigation.select(&selected);
         }
+
         self.navigation = Some(navigation);
         context.original_source = Some(original.source().to_owned());
         context.authored = Some(authored);
         self.context = Some(context);
         self.invalidate();
+
         Ok(())
     }
 
@@ -443,20 +457,26 @@ impl ProjectEditor {
         let mut changed = false;
         {
             let Some(status) = &mut self.status else { return (false, None) };
+
             if status.generation != self.generation {
                 self.status = None;
+
                 return (true, None);
             }
+
             if status.error.is_some() {
                 return (false, None);
             }
+
             status.spinner = status.spinner.wrapping_add(1);
+
             loop {
                 match status.receiver.try_recv() {
                     Ok(crate::status::StatusRefreshMsg::Progress { generation, label, completed, total }) => {
                         if generation != self.generation {
                             continue;
                         }
+
                         status.current = label;
                         status.completed = completed;
                         status.total = total;
@@ -466,14 +486,17 @@ impl ProjectEditor {
                         if generation != self.generation {
                             continue;
                         }
+
                         completion = Some(result);
                         changed = true;
+
                         break;
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         disconnected = true;
                         changed = true;
+
                         break;
                     }
                 }
@@ -484,6 +507,7 @@ impl ProjectEditor {
             if let Some(status) = &mut self.status {
                 status.error = Some("programming-status worker stopped without returning a result".into());
             }
+
             return (true, None);
         }
 
@@ -493,26 +517,31 @@ impl ProjectEditor {
                 Ok(outcome)
             })
         });
+
         match completion {
             Some(Ok(outcome)) => {
                 let count = outcome.snapshot.view().statuses.len();
-                let pending = outcome.snapshot.view().requirements.len();
+                let pending = outcome.snapshot.view().unbuildable.len();
+
                 self.cache = outcome.cache;
                 self.snapshot = Some(outcome.snapshot);
                 self.procedure = outcome.procedure.map(crate::app::ProcedureView::from_preview);
                 self.secured = outcome.secured;
                 self.status = None;
+
                 let message = if pending == 0 {
                     format!("Calculated programming status for {count} devices")
                 } else {
-                    format!("Calculated programming status for {count} devices; {pending} need target observations")
+                    format!("Calculated programming status for {count} devices; {pending} cannot be built offline")
                 };
+
                 (true, Some(message))
             }
             Some(Err(error)) => {
                 if let Some(status) = &mut self.status {
                     status.error = Some(error);
                 }
+
                 (true, None)
             }
             None => (changed, None),

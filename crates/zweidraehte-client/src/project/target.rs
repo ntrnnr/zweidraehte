@@ -1,6 +1,6 @@
 //! Static target acquisition policy before any device can be discovered.
 
-use crate::commissioning::ManagementModel;
+use zweidraehte_download::profile::ManagementModel;
 use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::product::ProductData;
 
@@ -23,13 +23,14 @@ impl SerialAddressingSupport {
         let Some(mask) = master_data.get_mask_version(product.mask_version_id()) else {
             return Self::Unknown;
         };
+
         // A product's full mask identifier selects the entry, including any
         // descriptor qualifier. Numeric mask families are not capability proof.
         match mask.management_model.parse::<ManagementModel>() {
             Ok(ManagementModel::Bcu1 | ManagementModel::None) => Self::Unsupported,
             Ok(
                 ManagementModel::Bcu2
-                | ManagementModel::System7
+                | ManagementModel::BimM112
                 | ManagementModel::SystemB
                 | ManagementModel::PropertyBased,
             ) => Self::Supported,
@@ -46,12 +47,10 @@ impl SerialAddressingSupport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commissioning::catalog_testing::*;
 
     #[test]
     fn exact_catalog_evidence_controls_serial_addressing() {
-        let catalog = parse_master_data(
-            r#"
+        let catalog: MasterData = (r#"
             <KNX xmlns="http://knx.org/xml/project/23"><MasterData Version="1"><MaskVersions>
               <MaskVersion Id="MV-0012" MaskVersion="18" Name="BCU1" ManagementModel="Bcu1"/>
               <MaskVersion Id="MV-0020" MaskVersion="32" Name="BCU2" ManagementModel="Bcu2"/>
@@ -60,9 +59,10 @@ mod tests {
               <MaskVersion Id="MV-FFFF" MaskVersion="65535" Name="Future" ManagementModel="Future"/>
               <MaskVersion Id="MV-57B0-01" MaskVersion="22448" Name="Exact 1" ManagementModel="SystemB"/>
               <MaskVersion Id="MV-57B0-02" MaskVersion="22448" Name="Exact 2" ManagementModel="None"/>
-            </MaskVersions></MasterData></KNX>"#,
-        )
-        .expect("catalog");
+            </MaskVersions></MasterData></KNX>"#)
+            .parse()
+            .expect("catalog");
+
         for (id, expected) in [
             ("MV-0012", SerialAddressingSupport::Unsupported),
             ("MV-0020", SerialAddressingSupport::Supported),
@@ -78,6 +78,7 @@ mod tests {
             let product = ProductData::default().with_fixture_mask_version_id(id);
             let support = SerialAddressingSupport::for_product(&product, &catalog);
             assert_eq!(support, expected, "{id}");
+
             let serial = [0, 0xFA, 0, 0, 0, 1];
             assert_eq!(
                 support.serial_target(Some(serial)),

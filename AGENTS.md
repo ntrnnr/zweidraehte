@@ -49,7 +49,9 @@ download API rather than the step interpreter.
   management and data-security templates work so far; see below.
 - **`conformance-configuration`** generates/loads product data through
   `zweidraehte-client` and verifies complete configuration downloads for the
-  System B, full System 7, micro System 7, and BCU2 fixtures.
+  System B, full System 7, micro System 7, and BCU2 fixtures, and the network
+  load (domain, then address) of the plain and secure KNX-RF light switch and
+  the Data Secure KNX/IP light switch.
 
 Run the hand-written suite with
 `cargo xtask conformance handwritten`.
@@ -951,14 +953,22 @@ Subdirectories:
     `full_reset`, and the unsolicited-frame buffer
   - `frame_source.rs` - captured frames and their provenance tags
   - `client_bridge.rs` - a `KnxConnector` over the DUT IPC, so the
-    client library can drive a DUT (used by `configuration.rs`)
+    client library can drive a DUT (used by `configuration.rs`); it
+    plays a TP1 interface, a KNX-RF interface on one domain, or a
+    KNXnet/IP router on one routing multicast address; the last two reach
+    a DUT outside their domain by system broadcast only
 - `dut/` - the child side (feature `dut`); the real device stack, built
   as a firmware target would build it, over an IPC link layer
   - `common.rs` - plumbing every TP1 DUT binary shares: argv, the
     IPC-forwarding logger, `load_or_seed_snapshot`, erase-code
     dispatch, the exit sequence
-  - `link.rs` - the DUT's KNX link layer over the IPC socket (a
-    `LinkLayerBuilder`, so the stack sits on it unmodified)
+  - `link.rs` - the DUT's end of the IPC socket: `IpcEndpoint` serves
+    the step protocol for an `IpcPort`, and the KNX link layer over it is
+    a `LinkLayerBuilder`, so the stack sits on it unmodified
+  - `ip_transport.rs` - an `IpTransport` whose UDP sockets are the IPC
+    socket, with multicast group membership, so a KNX/IP DUT runs the
+    stack's own KNXnet/IP link layer (`DatagramPort`; datagram framing in
+    `ipc/datagram.rs`)
   - `systemb_stack.rs` / `systemb_secure_stack.rs` /
     `system7_stack.rs` / `system7_secure_stack.rs` - the DUT stack
     fixtures, one per family and security level; each state has a
@@ -982,6 +992,20 @@ Subdirectories:
     `TestParameters`), the certification object, the shm sequence
     store and secure storage plumbing shared by all secure DUTs
   - `ip_secure_stack.rs` - the KNX IP Secure DUT fixture
+  - `rf_light_switch_stack.rs` / `rf_light_switch_product.rs` - the
+    shipping RF light switch on the System B `Rf` and `SecureRf`
+    profiles over `IpcLinkLayerBuilder<Rf>` (`link.rs`'s `IpcMedium`
+    passes RF telegrams through the stack's own `RfFraming`), and its
+    generated MV-27B0 products. Binaries `bin/dut_systemb_rf.rs` and
+    `bin/dut_systemb_rf_secure.rs` boot factory-fresh for the
+    configuration runner's RF scenarios
+  - `ip_light_switch_stack.rs` / `ip_light_switch_product.rs` - the
+    shipping secure IP light switch on the `SecureIp` profile with plain
+    routing over `IpcIpTransport`, and its MV-57B0 product with
+    tool-managed IP configuration (`bin/dut_systemb_ip_data_secure.rs`).
+    Data Secure is what makes its routing multicast address testable: a
+    plain IP device is found by a domain broadcast, which a factory device
+    on another group never hears
   - `system7_product.rs` / `system_b_product.rs` - generate each DUT's
     `.knxprod` product data in-process, for the download round-trip
 - `tests/` - Hand-written test suites
@@ -1180,38 +1204,29 @@ Structure (concrete owners with a private bus driver):
   Its optional USB variant and dispatch arm stay together in `connector/target.rs`.
 - `security/` - KNX Data Secure channels, runtime keyring matching, and sequence
   stores; generic `.knxkeys` parsing/export lives in `zweidraehte-ets-files`
-- `configuration/` - evaluates a product as `MaterializedDevice<Unkeyed>`
-  (authored `SecurityIntent`), keyed into `MaterializedDevice<Keyed>`; owns
-  resolved security values, including
-  `ResolvedKeyMaterial` as the only owner of application security and
-  `ResolvedIpSecureConfiguration`. Project key resolution stays under `project/`.
-- `commissioning/compiler/` - private `ProgramCompiler` owns selection,
-  image construction and operand binding. `ProgrammingInput::compile` and
-  `preview` share this compiler.
-- `commissioning/runtime/` - `Commissioner` prepares immutable programs against
-  live identity, credentials, evidence and bus instance as `PreparedProgram`.
-  `ProcedureRunner` owns control iteration; `ExecutionSession` owns live services
-  and cleanup; `ImageState` owns byte knowledge. The final outcome attaches
-  `ExecutionEffects` for persistence.
-- `commissioning/inspection.rs` - explicit procedure and operand APIs for
-  diagnostics, conformance and compatibility consumers.
-- `project/` - one evaluation path on borrowing `ProjectPlanner`, per-device options on
-  `ProgrammingBatchPlan`, and execution/persistence on the lock-owning
+- `bus/device_management.rs`, `bus/network_configuration.rs` (`download`
+  feature) - `BusDeviceManagement` and `BusNetworkConfiguration`, the download
+  crate's device services over a `KnxBus`.
+- `project/` - `MaterializedDevice<Unkeyed>` (authored `SecurityIntent`), keyed
+  into `MaterializedDevice<Keyed>` whose `provider_device()` feeds the download
+  builder; one evaluation path on borrowing `ProjectPlanner`, per-device
+  `ProjectTask` options on `ProgrammingBatchPlan`, per-part build digests for
+  status (`build.rs`), and execution/persistence on the lock-owning
   `ProjectCommissioningSession`. `ProjectProgramming` owns its inputs and plan and
-  is the only public batch execution path; `ProjectOperation` owns bus lifetime,
-  serial reconciliation and finalization. Reports retain physical effects and
-  typed cleanup failures. Both the commissioner and the project batch report
-  through `CommissioningObserver`, whose events are observational.
+  is the only public batch execution path; it runs `load_device`/`unload_device`
+  per device and journals a `DeviceProgrammingRecord`. `ProjectOperation` owns
+  bus lifetime, serial reconciliation and finalization. Frontends hear progress
+  and make the load task's decisions through `ProgrammingObserver`.
   Status inputs and snapshots bind cached results to exact input revisions.
   `KeyringImportPlan` shares validated import policy across the CLI and TUI.
 
 The client's empty default feature set provides KNX/IP/custom bus access and
-Data Secure without ETS or project dependencies. `usb`, `commissioning`,
+Data Secure without ETS or project dependencies. `usb`, `download`,
 `keyring`, `project` and `javascript` select optional capabilities. `project`
-includes commissioning, keyring import, ETS archives and project storage;
-commissioning alone uses only shared project values. JavaScript is explicit.
-`cli` includes USB/keyring arguments; `master-data-download` includes
-commissioning and remote catalog acquisition. Tools select their full feature
+includes `download`, keyring import, ETS archives and project storage;
+`download` alone adds only the load task's bus services. JavaScript is explicit.
+`cli` includes USB/keyring arguments; `master-data-download` adds remote
+catalog acquisition. Tools select their full feature
 sets explicitly; see `CLIENT.md` for the matrix and error boundaries. Keep gates
 on modules and re-exports, not scattered fields or methods, and test isolated
 consumers to avoid workspace feature unification hiding dependencies.
@@ -1346,10 +1361,6 @@ Notable devices:
 
 - `../CLIENT.md` - Client ownership, evaluated configuration, compilation,
   execution, project operations and build boundaries
-- `COMMISSIONING_ENGINE.md` - Exact profile selection, sparse images, procedure
-  compilation, live preparation, execution and persistence contracts
-- `ETS_COMPATIBILITY_MISSION.md` - External oracle ownership, materialized inputs
-  and the limits of compatibility evidence; lab tooling lives in `zweietscompat`
 - `STACK_ARCHITECTURE.md` - Full reference for the device stack's design
   philosophy, core components, and the context-trait surface. Covers
   the `DeviceDefinition` preset facade, low-level `StackDefinition`,

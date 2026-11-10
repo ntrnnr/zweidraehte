@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 #[cfg(feature = "images")]
 use std::collections::HashMap;
 use std::sync::Arc;
-use zweidraehte_client::commissioning::ImageRequirement;
 use zweidraehte_client::project::product_object_flags;
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_ets_files::runtime::configuration::{
@@ -22,7 +21,7 @@ use zweidraehte_proto::address::GroupAddress;
 mod memory;
 mod presentation;
 mod procedure;
-pub use memory::{MemoryAnnotation, MemorySegment, image_requirements_label};
+pub use memory::{MemoryAnnotation, MemorySegment};
 pub use presentation::*;
 pub use procedure::{DetailField, ProcedureView};
 
@@ -47,7 +46,8 @@ pub struct ProductView {
     pub visible_obj_count: usize,
     pub com_object_rows: Vec<ComObjectRow>,
     pub memory_segments: Vec<MemorySegment>,
-    pub memory_requirements: Vec<ImageRequirement>,
+    /// Why the builder made no image to show, if it failed.
+    pub memory_message: Option<String>,
     pub language_context: Option<LanguageContext>,
     pub current_language: Option<String>,
     pub object_flag_overrides: BTreeMap<u16, ObjectFlagOverrides>,
@@ -91,7 +91,7 @@ impl ProductEditor {
                 visible_obj_count: 0,
                 com_object_rows: Vec::new(),
                 memory_segments: Vec::new(),
-                memory_requirements: Vec::new(),
+                memory_message: None,
                 object_flag_overrides: BTreeMap::new(),
                 data_secure: DataSecureMode::Disabled,
             },
@@ -109,6 +109,7 @@ impl ProductEditor {
         let Some(context) = &self.view.language_context else {
             return Ok(false);
         };
+
         if next == self.view.current_language {
             return Ok(false);
         }
@@ -122,6 +123,7 @@ impl ProductEditor {
             .iter()
             .map(|(&com_object, &flags)| ObjectSetting { com_object, flags: product_object_flags(flags) })
             .collect();
+
         let bindings: Vec<_> = self
             .view
             .device
@@ -130,6 +132,7 @@ impl ProductEditor {
                 (object, bindings.iter().map(|binding| binding.group_address).collect::<Vec<_>>())
             })
             .collect();
+
         let mut device = Device::from_product(context.selected.clone(), context.baggage.clone(), next.as_deref());
         if let Err(e) = apply_configuration(&mut device, &edits) {
             // Values that applied to the old device apply to the new
@@ -137,16 +140,19 @@ impl ProductEditor {
             // be a bug worth seeing, not hiding.
             return Err(format!("Language switch failed replaying edits: {e}"));
         }
+
         for (object, addresses) in bindings {
             for address in addresses {
                 device.assign_group_address(object, address);
             }
         }
+
         self.view.device = device;
         self.view.current_language = next;
 
         self.content_page = None;
         self.mark_derived_views_dirty();
+
         Ok(true)
     }
 
@@ -162,14 +168,17 @@ impl ProductEditor {
 
     pub(super) fn set_object_flags(&mut self, number: u16, flags: ObjectFlagOverrides) -> bool {
         let changed = self.view.object_flag_overrides.get(&number).copied().unwrap_or_default() != flags;
+
         if flags == ObjectFlagOverrides::default() {
             self.view.object_flag_overrides.remove(&number);
         } else {
             self.view.object_flag_overrides.insert(number, flags);
         }
+
         if changed {
             self.mark_derived_views_dirty();
         }
+
         changed
     }
 
@@ -185,6 +194,7 @@ impl ProductEditor {
         if !self.view.device.program().is_secure_enabled.unwrap_or(false) {
             return false;
         }
+
         self.view.data_secure = match self.view.data_secure {
             DataSecureMode::Disabled => DataSecureMode::Enabled,
             DataSecureMode::Enabled => DataSecureMode::Disabled,
@@ -197,6 +207,7 @@ impl ProductEditor {
         if !self.com_objects_dirty {
             return false;
         }
+
         self.rebuild_com_objects();
         true
     }
@@ -235,11 +246,13 @@ impl ProductEditor {
         value: ParameterValue,
     ) -> bool {
         let is_module = self.view.device.is_module_parameter(param_id);
+
         let changed = if is_module {
             self.view.device.get_module_parameter_value_by_composite_id(param_id) != Some(&value)
         } else {
             self.view.device.get_parameter_value(param_id) != Some(&value)
         };
+
         if is_module {
             self.view.device.set_module_parameter_value_by_composite_id(param_id, value);
         } else {
@@ -251,6 +264,7 @@ impl ProductEditor {
             self.rebuild_content(navigation.selected_tree_idx);
             self.mark_derived_views_dirty();
         }
+
         changed
     }
     /// Keep expensive projections lazy while status-bar counts stay current.

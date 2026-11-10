@@ -55,10 +55,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
 
     let args = Args::parse();
-    let bus = KnxBus::connect(&args.target.to_target()).await?;
+    let bus = KnxBus::connect(&args.target.to_target(None)?).await?;
     let nm = bus.network_management();
 
     println!("Looking up serial {}…", format_serial(&args.serial));
+
     let addr =
         nm.read_individual_address(AddressTarget::Serial(args.serial), std::time::Duration::from_secs(3)).await?;
     println!("Device answers as {addr}.");
@@ -83,6 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .await?;
                 let read_back =
                     connection.property_read(PropertyAddress::indexed(0, pid::device::PROGMODE)?, 1, 1).await?;
+
                 Ok::<_, BusError>(read_back.first().is_some_and(|b| b & 0x01 != 0))
             }
             .await;
@@ -94,7 +96,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut connection = bus.connect_device(addr).await?;
             let result = async {
                 let byte = connection.memory_read(MemorySpace::Standard, u32::from(BCU_PROG_MODE_ADDR), 1).await?[0];
+
                 let new = if args.mode == Mode::On { byte | 0x01 } else { byte & !0x01 };
+
                 if new != byte {
                     connection
                         .memory_write(
@@ -105,6 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         )
                         .await?;
                 }
+
                 Ok::<_, BusError>(
                     connection.memory_read(MemorySpace::Standard, u32::from(BCU_PROG_MODE_ADDR), 1).await?[0] & 0x01
                         != 0,
@@ -127,5 +132,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     bus.disconnect().await?;
+
     Ok(())
 }

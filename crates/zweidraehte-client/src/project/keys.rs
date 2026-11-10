@@ -10,13 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use zweidraehte_project::IpServiceSecurity;
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
-use crate::configuration::{
-    GroupObjectProtection, GroupObjectSecurity, MaterializedDevice, NetSecurityPolicy, ResolvedIpSecureConfiguration,
-    ResolvedKeyMaterial, SecurityConfig, Unkeyed,
-};
 use crate::project::error::{Error, Result};
+use crate::project::{MaterializedDevice, Unkeyed};
+use zweidraehte_download::provider::{
+    GroupObjectProtection, GroupObjectSecurity, NetSecurityPolicy, ResolvedIpSecureConfiguration, ResolvedKeyMaterial,
+    SecurityConfig,
+};
 
-use crate::configuration::ErrorDetail;
+use crate::project::ErrorDetail;
 use zweidraehte_ets_files::keyring::{Keyring, KeyringDevice};
 use zweidraehte_project::{
     KeyEncoding, KeyId, KeyKind, KeyMaterialSource, KeyMetadata, KeyOrigin, KeyRecord, KeyScope, KeyState,
@@ -54,15 +55,18 @@ pub fn resolve_project_key_material(
     data_secure_enabled: bool,
 ) -> Result<ResolvedKeyMaterial> {
     let intent = device.security_intent();
+
     let (material, keyring_device) =
         resolve_management_keys(intent.serial_number, device.individual_address(), device_id, source, keyring)?;
     if data_secure_enabled && material.serial_number().is_none() {
         return Err(ProjectSetupRequirement::DeviceSerial { device: device_id.clone() }.into());
     }
+
     let mut provenance = material.provenance().to_vec();
 
     let mut resolved_groups = BTreeMap::new();
     let mut group_keys = Vec::new();
+
     for (&address, &policy) in &intent.net_security {
         let net_id = net_ids.get(&address).ok_or_else(|| {
             Error::InvalidProject(ErrorDetail::new(format!(
@@ -70,6 +74,7 @@ pub fn resolve_project_key_material(
             )))
         })?;
         let id = KeyId { scope: KeyScope::Group(net_id.clone()), kind: KeyKind::GroupKey };
+
         if !data_secure_enabled
             && matches!(policy, NetSecurityPolicy::Authentication | NetSecurityPolicy::AuthenticationConfidentiality)
         {
@@ -77,12 +82,15 @@ pub fn resolve_project_key_material(
                 "device `{device_id}` has Data Secure disabled but is linked to secured net `{net_id}`"
             ))));
         }
+
         // A key retained from an earlier topology must be inert when the
         // effective policy is plain. Reading it here would also turn an
         // unused secret into a desired programming artifact.
         let mut key = None;
+
         if policy != NetSecurityPolicy::Plain {
             key = take_project_secret(source.read(&id, None)?, &mut provenance)?;
+
             let imported = keyring
                 .and_then(|keys| keys.group_key(u16::from_be_bytes(address.0)))
                 .map(|key| SecretBytes::new(key.as_slice()));
@@ -102,12 +110,14 @@ pub fn resolve_project_key_material(
                 return Err(ProjectSetupRequirement::GroupKey { net: NetId(net_id.clone()) }.into());
             }
         };
+
         if protection != GroupObjectProtection::Plain {
             group_keys.push((
                 address,
                 *key.as_ref().expect("secure protection checked the key").key16_ref().expect("resolved key width"),
             ));
         }
+
         resolved_groups.insert(address, protection);
     }
 
@@ -118,14 +128,17 @@ pub fn resolve_project_key_material(
             .find(|(_, protection)| **protection != GroupObjectProtection::Plain)
             .and_then(|(address, _)| net_ids.get(address))
             .map_or("unknown", String::as_str);
+
         return Err(Error::InvalidProject(ErrorDetail::new(format!(
             "device `{device_id}` has Data Secure disabled but automatic policy secures net `{net_id}`"
         ))));
     }
+
     let siat = merge_project_siat(device, project_siat, keyring, keyring_device, &resolved_groups);
     let application_security = data_secure_enabled.then_some(SecurityConfig::new(group_keys, siat, group_objects));
     let ip_secure =
         resolve_ip_secure_configuration(device, device_id, source, keyring, keyring_device, &mut provenance)?;
+
     let ip_secure_management =
         device.topology().ip.as_ref().is_some_and(|configuration| configuration.security.is_some());
     if (data_secure_enabled || ip_secure_management) && material.tool_key().is_none() && material.fdsk().is_none() {
@@ -133,12 +146,15 @@ pub fn resolve_project_key_material(
     }
 
     let mut material = material.with_secured_groups(resolved_groups).with_provenance(provenance);
+
     if let Some(security) = application_security {
         material = material.with_application_security(security);
     }
+
     if let Some(security) = ip_secure {
         material = material.with_ip_secure(security);
     }
+
     Ok(material)
 }
 
@@ -191,6 +207,21 @@ pub(super) fn resolve_management_keys<'a>(
         material = material.with_serial_number(serial);
     }
     Ok((if generate { material.requiring_tool_key_generation() } else { material }, keyring_device))
+}
+
+/// The access key the load task tries for `device`: its own, else the
+/// project's. ETS keyrings carry no access keys.
+pub(super) fn resolve_access_key(keys: &dyn KeyMaterialSource, device: &ProjectDeviceId) -> Result<Option<u32>> {
+    for scope in [KeyScope::Device(device.to_string()), KeyScope::Project] {
+        if let Some(record) = keys.read(&KeyId { scope, kind: KeyKind::AccessKey }, None)? {
+            let bytes = <[u8; 4]>::try_from(record.value.as_slice())
+                .map_err(|_| KeyStoreError::InvalidLength { expected: 4, actual: record.value.as_slice().len() })?;
+
+            return Ok(Some(u32::from_be_bytes(bytes)));
+        }
+    }
+
+    Ok(None)
 }
 
 fn resolve_ip_secure_configuration(
@@ -371,10 +402,10 @@ fn resolve_group_objects(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::configuration::{
+    use std::num::NonZeroU8;
+    use zweidraehte_download::provider::{
         InstallationConfiguration, ObjectMembership, SecurityIntent, ToolManagedIpConfiguration,
     };
-    use std::num::NonZeroU8;
     use zweidraehte_ets_files::keyring::{derive_ip_device_authentication_code, derive_ip_user_password_hash};
     use zweidraehte_project::{IpAssignment, IpSecurityIntent, IpTunnellingUserBinding, ProjectInstallationId};
     use zweidraehte_project::{KeyEpoch, KeyStoreError};
@@ -518,6 +549,7 @@ mod tests {
             }),
             password_users: vec![user],
         });
+
         let mut source = project_source();
         source.add(KeyScope::IpBackbone, KeyKind::BackboneKey, [0x31; 16], KeyOrigin::Manual);
         source.add(
@@ -549,6 +581,7 @@ mod tests {
         assert_eq!(ip.device_authentication_code.as_ref().expect("DAC").key16().expect("key width"), [0x32; 16]);
         assert_eq!(ip.password_hashes[0].0, user);
         assert_eq!(ip.password_hashes[0].1.key16().expect("hash width"), [0x33; 16]);
+
         let diagnostic = format!("{resolved:?}");
         assert!(!diagnostic.contains("31313131"));
         assert!(diagnostic.contains("[REDACTED]"));
@@ -569,6 +602,7 @@ mod tests {
             derive_ip_user_password_hash("router password"),
             KeyOrigin::Manual,
         );
+
         let interface = zweidraehte_ets_files::keyring::KeyringInterface::new(
             zweidraehte_ets_files::keyring::KeyringInterfaceType::Tunneling,
             IndividualAddress::new(1, 1, 43),
@@ -577,14 +611,17 @@ mod tests {
         .with_user_id(Some(1))
         .with_authentication(Some("router auth".into()))
         .with_password(Some("router password".into()));
+
         for conflict in 0..4 {
             let mut candidate = interface.clone();
+
             match conflict {
                 1 => candidate = candidate.with_authentication(Some("different auth".into())),
                 2 => candidate = candidate.with_password(Some("different password".into())),
                 3 => candidate = candidate.with_user_id(Some(2)).with_password(Some("unused password".into())),
                 _ => {}
             }
+
             let foreign = interface
                 .clone()
                 .with_host(Some(IndividualAddress::new(2, 1, 42)))
@@ -610,15 +647,19 @@ mod tests {
                 Some(&keys),
                 true,
             );
+
             if conflict == 1 || conflict == 2 {
                 let error = merged.expect_err("selected imported credentials disagree").to_string();
+
                 assert!(error.contains("conflicting ETS keyring values"));
                 assert!(!error.contains("router auth") && !error.contains("router password"));
             } else {
                 let merged = merged.expect("equal and irrelevant imported candidates");
+
                 for kind in [KeyKind::BackboneKey, KeyKind::DeviceAuthenticationCode, KeyKind::IpPasswordHash] {
                     let origins: BTreeSet<_> =
                         merged.provenance().iter().filter(|row| row.id.kind == kind).map(|row| row.origin).collect();
+
                     assert_eq!(origins, BTreeSet::from([KeyOrigin::Manual, KeyOrigin::Imported]));
                 }
             }
@@ -667,9 +708,10 @@ mod tests {
         configuration.object_memberships.push(ObjectMembership {
             group_address: second,
             com_object: 0,
-            role: crate::configuration::MembershipRole::Additional,
+            role: zweidraehte_download::provider::MembershipRole::Additional,
         });
         configuration.security.net_security.insert(second, NetSecurityPolicy::Plain);
+
         assert!(
             resolve_project_key_material(
                 &device(&configuration),
@@ -689,6 +731,7 @@ mod tests {
             .security
             .net_security
             .insert(GroupAddress::from_three_level(1, 2, 3), NetSecurityPolicy::Automatic);
+
         let error = resolve_project_key_material(
             &device(&configuration),
             &ProjectDeviceId::new("button").expect("literal is an identifier"),
@@ -699,6 +742,7 @@ mod tests {
             true,
         )
         .expect_err("automatic policy resolves before per-object comparison");
+
         assert!(error.to_string().contains("incompatible security policies"));
     }
 

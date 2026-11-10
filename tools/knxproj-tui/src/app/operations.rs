@@ -51,6 +51,9 @@ pub struct DownloadUi {
     /// programming-mode device. A serial shortcut is exposed only when the
     /// project has a usable serial and the product mask supports it.
     pub assignment_prompt: Option<AssignmentPrompt>,
+    /// Present while the load waits for the operator to enter a locked
+    /// device's access key.
+    pub access_key_prompt: Option<AccessKeyPrompt>,
     /// Retain physical reports and typed failures after rendering their summary.
     pub execution: Option<ProjectResult<ProjectBatchReport>>,
     receiver: std::sync::mpsc::Receiver<crate::download::DownloadMsg>,
@@ -60,6 +63,17 @@ pub struct DownloadUi {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssignmentPrompt {
     pub serial_number: Option<[u8; 6]>,
+}
+
+/// The access key being entered for a device that refused the stored one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessKeyPrompt {
+    pub device: zweidraehte_project::ProjectDeviceId,
+    /// The access level the device grants without the key.
+    pub level: u8,
+    /// Hex digits typed so far; rendered masked.
+    pub input: String,
+    pub error: Option<String>,
 }
 
 /// What the App needs to start a download; provided from the CLI.
@@ -98,6 +112,7 @@ impl OperationUi {
             result_scroll: 0,
             spinner: 0,
             assignment_prompt: None,
+            access_key_prompt: None,
             execution: None,
         });
     }
@@ -117,14 +132,18 @@ impl OperationUi {
         let mut completion = None;
         {
             let Some(download) = &mut self.download else { return None };
+
             download.spinner = download.spinner.wrapping_add(1);
+
             while let Ok(message) = download.receiver.try_recv() {
                 match message {
                     crate::download::DownloadMsg::Task(label, index, total) => {
                         download.assignment_prompt = None;
+
                         if let Some(previous) = download.current.take() {
                             download.past.push(previous);
                         }
+
                         download.current = Some(label);
                         download.step = (index, total);
                         download.data = None;
@@ -136,16 +155,24 @@ impl OperationUi {
                         if let Some(previous) = download.current.take() {
                             download.past.push(previous);
                         }
+
                         download.current = Some("Waiting for one device in physical programming mode".into());
                         download.step = (0, 0);
                         download.data = None;
                         download.assignment_prompt = Some(AssignmentPrompt { serial_number });
                     }
+                    crate::download::DownloadMsg::AccessKeyRequest { device, level } => {
+                        download.access_key_prompt =
+                            Some(AccessKeyPrompt { device, level, input: String::new(), error: None });
+                    }
                     crate::download::DownloadMsg::Done(result) => {
                         download.assignment_prompt = None;
+                        download.access_key_prompt = None;
+
                         if let Some(previous) = download.current.take() {
                             download.past.push(previous);
                         }
+
                         completion = Some(result);
                     }
                 }
@@ -232,6 +259,57 @@ impl OperationUi {
         }
     }
 
+    pub fn access_key_prompt_active(&self) -> bool {
+        self.download.as_ref().is_some_and(|download| download.access_key_prompt.is_some())
+    }
+
+    /// Type one character of the access key; only hex digits count, up to
+    /// the key's eight.
+    pub fn access_key_input(&mut self, character: char) {
+        let Some(prompt) = self.download.as_mut().and_then(|download| download.access_key_prompt.as_mut()) else {
+            return;
+        };
+
+        if character.is_ascii_hexdigit() && prompt.input.len() < 8 {
+            prompt.input.push(character);
+            prompt.error = None;
+        }
+    }
+
+    pub fn access_key_backspace(&mut self) {
+        if let Some(prompt) = self.download.as_mut().and_then(|download| download.access_key_prompt.as_mut()) {
+            prompt.input.pop();
+        }
+    }
+
+    /// Answer the load with the entered key. An incomplete key stays in the
+    /// prompt with an error.
+    pub fn submit_access_key(&mut self) {
+        let Some(download) = &mut self.download else { return };
+        let Some(prompt) = &mut download.access_key_prompt else { return };
+
+        match zweidraehte_project::parse_access_key(&prompt.input) {
+            Ok(key) => {
+                let device = prompt.device.clone();
+
+                if download.control.send(crate::download::DownloadControl::AccessKey(Some(key))).is_ok() {
+                    download.access_key_prompt = None;
+                    download.current = Some(format!("{device}: authorizing with the entered access key"));
+                }
+            }
+            Err(_) => prompt.error = Some("an access key is 8 hex digits".into()),
+        }
+    }
+
+    /// Answer the load without a key; the device's load fails as refused.
+    pub fn decline_access_key(&mut self) {
+        let Some(download) = &mut self.download else { return };
+
+        if download.access_key_prompt.take().is_some() {
+            let _ = download.control.send(crate::download::DownloadControl::AccessKey(None));
+        }
+    }
+
     /// Close the popup once the worker finished.
     pub fn dismiss_download(&mut self) {
         if self.download.as_ref().is_some_and(|d| d.result.is_some()) {
@@ -242,13 +320,16 @@ impl OperationUi {
     /// Overall progress of the running download, 0..=100.
     pub fn download_ratio(&self) -> u16 {
         let Some(download) = &self.download else { return 0 };
+
         if download.result.is_some() {
             return 100;
         }
+
         let (index, total) = download.step;
         if total == 0 {
             return 0;
         }
+
         let intra = download.data.map_or(0.0, |(done, all)| if all == 0 { 0.0 } else { done as f64 / all as f64 });
         (((index as f64 + intra) / total as f64) * 100.0).clamp(0.0, 100.0) as u16
     }

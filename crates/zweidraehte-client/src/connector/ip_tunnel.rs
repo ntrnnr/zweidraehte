@@ -73,18 +73,20 @@ impl IpTunnelConnector {
     /// this batch contained it.
     fn process_effects(&mut self, effects: Vec<Effect>) -> Option<ConnectorInfo> {
         let mut opened = None;
+
         for effect in effects {
             match effect {
                 Effect::Send(packet) => self.outbox.push_back(packet),
                 Effect::DeliverCemi(cemi) => self.inbox.push_back(cemi),
                 Effect::SendComplete(result) => self.completions.push_back(result),
-                Effect::Opened { assigned_address, max_apdu } => {
-                    opened = Some(ConnectorInfo { assigned_address, max_apdu });
+                Effect::Opened { assigned_address, max_apdu, medium } => {
+                    opened = Some(ConnectorInfo::new(assigned_address, max_apdu).with_medium(medium));
                 }
                 Effect::Fatal(err) => self.fatal = Some(err),
                 Effect::Closed => self.closed = true,
             }
         }
+
         opened
     }
 
@@ -182,6 +184,7 @@ impl KnxConnector for IpTunnelConnector {
         if let Some(err) = self.fatal {
             return Err(self.map_error(err));
         }
+
         let effects = self.session.send_cemi(cemi.to_vec(), Instant::now());
         self.process_effects(effects);
 
@@ -189,9 +192,11 @@ impl KnxConnector for IpTunnelConnector {
             if let Some(result) = self.completions.pop_front() {
                 return result.map_err(|e| self.map_error(e));
             }
+
             if let Some(err) = self.fatal {
                 return Err(self.map_error(err));
             }
+
             self.drive_once().await?;
         }
     }
@@ -201,9 +206,11 @@ impl KnxConnector for IpTunnelConnector {
             if let Some(cemi) = self.inbox.pop_front() {
                 return Ok(cemi);
             }
+
             if let Some(err) = self.fatal {
                 return Err(self.map_error(err));
             }
+
             self.drive_once().await?;
         }
     }
@@ -212,17 +219,19 @@ impl KnxConnector for IpTunnelConnector {
         if self.fatal.is_some() || self.closed {
             return Ok(());
         }
+
         let effects = self.session.close(Instant::now());
         self.process_effects(effects);
 
         while !self.closed && self.fatal.is_none() {
             self.drive_once().await?;
         }
+
         Ok(())
     }
 }
 
-mod session;
+pub(crate) mod session;
 
 #[cfg(test)]
 mod tests {

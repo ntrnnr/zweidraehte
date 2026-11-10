@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::dpt::InterfaceObjectType;
@@ -10,17 +10,18 @@ use zweidraehte_proto::messages::apdu::device::{
     APCI_ONLY_MSG_LEN, DeviceDescriptorRead, DeviceDescriptorResponse, DomainAddressResponse,
     DomainAddressSerialNumberRead, DomainAddressSerialNumberResponse, DomainAddressSerialNumberWrite,
     DomainAddressWrite, IndividualAddressSerialNumberRead, IndividualAddressSerialNumberResponse,
-    IndividualAddressSerialNumberWrite, IndividualAddressWrite, OpenMediumDomainAddress,
+    IndividualAddressSerialNumberWrite, IndividualAddressWrite, IpDomainAddress, OpenMediumDomainAddress,
 };
 use zweidraehte_proto::messages::apdu::function_property::FunctionPropertyHeader;
 use zweidraehte_proto::messages::apdu::property::{PropertyValueHeader, PropertyValueResponse};
+use zweidraehte_proto::messages::apdu::property_ext::{FunctionPropertyExtRequest, PropertyExtValueRequest};
 use zweidraehte_proto::messages::apdu::system_network_parameter::{
     SystemNetworkParameterRead, SystemNetworkParameterResponse,
 };
 use zweidraehte_proto::messages::knx::{ApciCode, KnxMessageBuffer, Tpci, offsets};
 use zweidraehte_proto::pid;
 
-use crate::bus::driver::BusCommand;
+use crate::bus::driver::{self, BusCommand, LinkCredential};
 use crate::bus::frames;
 use crate::bus::management::{self, FunctionPropertyResult, PropertyAddress, ResponseMatcher};
 use crate::bus::{BusError as Error, BusResult as Result};
@@ -61,12 +62,35 @@ pub enum AddressTarget {
     /// Every device whose physical programming mode is active, by ordinary
     /// broadcast (03/05/02 §2.2, §2.3).
     ProgrammingMode,
-    /// Every device whose physical programming mode is active, by KNX system
-    /// broadcast. The open-medium procedures (03/05/02 §2.9, §2.10) use this
-    /// to stay independent of the interface's ordinary broadcast domain.
-    OpenMediumProgrammingMode,
     /// The device with this KNX serial number (03/05/02 §2.4, §2.5).
     Serial([u8; 6]),
+}
+
+/// The form of a network-management broadcast on the tool's own medium.
+///
+/// On an open medium an ordinary broadcast stays in the sender's domain;
+/// only a system broadcast reaches devices of every domain. Whether a
+/// device needs the latter, and whether the tool sends it itself or a
+/// coupler on the way converts, is the caller's decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BroadcastForm {
+    Ordinary,
+    System,
+}
+
+impl BroadcastForm {
+    fn frame(
+        self,
+        source: IndividualAddress,
+        apci: ApciCode,
+        msg_len: usize,
+        data_writer: impl FnOnce(&mut [u8]),
+    ) -> Vec<u8> {
+        match self {
+            Self::Ordinary => frames::build_broadcast_frame(source, apci, msg_len, data_writer),
+            Self::System => frames::build_system_broadcast_frame(source, apci, msg_len, data_writer),
+        }
+    }
 }
 
 /// Protection of a state-changing network-management broadcast.
@@ -124,15 +148,6 @@ impl<'bus> NetworkManagement<'bus> {
                 frames::build_broadcast_frame(self.source, ApciCode::IndividualAddressRead, APCI_ONLY_MSG_LEN, |_| {}),
                 ResponseMatcher { source: None, apci: Some(ApciCode::IndividualAddressResponse) },
             ),
-            AddressTarget::OpenMediumProgrammingMode => (
-                frames::build_system_broadcast_frame(
-                    self.source,
-                    ApciCode::IndividualAddressRead,
-                    APCI_ONLY_MSG_LEN,
-                    |_| {},
-                ),
-                ResponseMatcher { source: None, apci: Some(ApciCode::IndividualAddressResponse) },
-            ),
             AddressTarget::Serial(serial) => (
                 frames::build_broadcast_frame(
                     self.source,
@@ -143,6 +158,7 @@ impl<'bus> NetworkManagement<'bus> {
                 ResponseMatcher { source: None, apci: Some(ApciCode::IndividualAddressSerialNumberResponse) },
             ),
         };
+
         let responses = self.scan(frame, matcher, scan_window).await?;
 
         // The responding device's address is the response frame's source.
@@ -156,6 +172,7 @@ impl<'bus> NetworkManagement<'bus> {
                         return Err(Error::UnexpectedResponse);
                     }
                 }
+
                 Ok(KnxMessageBuffer::from_buffer(internal.as_slice()).get_source_addr())
             })
             .collect()
@@ -207,23 +224,29 @@ impl<'bus> NetworkManagement<'bus> {
         .unwrap_or_else(|_| Ok(Vec::new()))
     }
 
-    /// `NM_Read_SerialNumber_By_ProgrammingMode` (03/05/02 §2.20.1.3).
+    /// `NM_Read_SerialNumber_By_ProgrammingMode` (03/05/02 §2.20.1.3), sent
+    /// as `form`.
     ///
     /// Unlike an individually addressed `PID_SERIAL_NUMBER` read, this
-    /// system broadcast is answered only by devices whose physical
-    /// programming mode is active. It therefore remains unambiguous while
-    /// several uncommissioned devices still share the default IA.
-    pub async fn read_programming_mode_devices(&self, scan_window: Duration) -> Result<Vec<ProgrammingModeDevice>> {
+    /// broadcast is answered only by devices whose physical programming mode
+    /// is active. It therefore remains unambiguous while several
+    /// uncommissioned devices still share the default IA.
+    pub async fn read_programming_mode_devices(
+        &self,
+        scan_window: Duration,
+        form: BroadcastForm,
+    ) -> Result<Vec<ProgrammingModeDevice>> {
         const OPERAND_BY_PROGRAMMING_MODE: u8 = 0x01;
 
         let object_type: u16 = InterfaceObjectType::Device.into();
         let property_id = pid::SERIAL_NUMBER;
-        let frame = frames::build_system_broadcast_frame(
+        let frame = form.frame(
             self.source,
             ApciCode::SystemNetworkParameterRead,
             SystemNetworkParameterRead::MIN_MSG_LEN,
             |buf| SystemNetworkParameterRead::write(buf, object_type, property_id, OPERAND_BY_PROGRAMMING_MODE, &[]),
         );
+
         let matcher = ResponseMatcher { source: None, apci: Some(ApciCode::SystemNetworkParameterResponse) };
 
         self.scan(frame, matcher, scan_window)
@@ -273,15 +296,6 @@ impl<'bus> NetworkManagement<'bus> {
                 );
                 self.send_only(frame).await
             }
-            (AddressTarget::OpenMediumProgrammingMode, Protection::Plain) => {
-                let frame = frames::build_system_broadcast_frame(
-                    self.source,
-                    ApciCode::IndividualAddressWrite,
-                    IndividualAddressWrite::MSG_LEN,
-                    |buf| IndividualAddressWrite::write(buf, new_addr),
-                );
-                self.send_only(frame).await
-            }
             (AddressTarget::Serial(serial), Protection::Plain) => {
                 let frame = frames::build_broadcast_frame(
                     self.source,
@@ -291,8 +305,11 @@ impl<'bus> NetworkManagement<'bus> {
                 );
                 self.send_only(frame).await
             }
+            // Secured, the write keeps its ordinary-broadcast form, and its
+            // SBC flag stays clear: the address services are not system
+            // broadcast services.
             (AddressTarget::Serial(serial), Protection::Secure { current, key }) => {
-                let frame = frames::build_system_broadcast_frame(
+                let frame = frames::build_broadcast_frame(
                     self.source,
                     ApciCode::IndividualAddressSerialNumberWrite,
                     IndividualAddressSerialNumberWrite::MSG_LEN,
@@ -300,7 +317,7 @@ impl<'bus> NetworkManagement<'bus> {
                 );
                 self.send_secure(frame, current, key).await
             }
-            (AddressTarget::ProgrammingMode | AddressTarget::OpenMediumProgrammingMode, Protection::Secure { .. }) => {
+            (AddressTarget::ProgrammingMode, Protection::Secure { .. }) => {
                 Err(Error::Unsupported("programming-mode address writes have no secure form"))
             }
         }
@@ -323,6 +340,7 @@ impl<'bus> NetworkManagement<'bus> {
         protection: Protection,
     ) -> Result<SerialAddressAssignment> {
         let target = AddressTarget::Serial(*serial);
+
         let previous = self.read_individual_address(target, scan_window).await?;
         if let Protection::Secure { current, .. } = protection
             && current != previous
@@ -331,15 +349,18 @@ impl<'bus> NetworkManagement<'bus> {
                 "secure assignment was synchronized at {current}, but the device answers at {previous}"
             )));
         }
+
         if previous == new_address {
             return Ok(SerialAddressAssignment { previous, current: previous, changed: false });
         }
+
         if self.is_device_present(new_address, scan_window).await? {
             return Err(Error::IndividualAddressOccupied(new_address));
         }
 
         self.write_individual_address(target, new_address, protection).await?;
         let verified = self.read_individual_addresses(target, scan_window).await?;
+
         match verified.as_slice() {
             [address] if *address == new_address => {
                 Ok(SerialAddressAssignment { previous, current: *address, changed: true })
@@ -355,29 +376,28 @@ impl<'bus> NetworkManagement<'bus> {
     // ========================================================================
 
     /// Collect the PL110 or RF domain address of every device `target`
-    /// selects (`NM_DomainAddress_Read`, `A_DomainAddressSerialNumber_Read`).
+    /// selects (`NM_DomainAddress_Read`, `A_DomainAddressSerialNumber_Read`),
+    /// sent as `form`.
     ///
-    /// Both procedures are system broadcasts, so the two programming-mode
-    /// targets send the same request. Returning every response is what lets
-    /// the caller distinguish no selected device, one selected device, and an
-    /// unsafe multi-device selection or duplicated serial number.
+    /// The two programming-mode targets send the same request. Returning
+    /// every response is what lets the caller distinguish no selected
+    /// device, one selected device, and an unsafe multi-device selection or
+    /// duplicated serial number.
     pub async fn read_domain_addresses(
         &self,
         target: AddressTarget,
         scan_window: Duration,
+        form: BroadcastForm,
     ) -> Result<Vec<(IndividualAddress, OpenMediumDomainAddress)>> {
         let (frame, matcher) = match target {
-            AddressTarget::ProgrammingMode | AddressTarget::OpenMediumProgrammingMode => (
-                frames::build_system_broadcast_frame(
-                    self.source,
-                    ApciCode::DomainAddressRead,
-                    APCI_ONLY_MSG_LEN,
-                    |_| {},
-                ),
-                ResponseMatcher { source: None, apci: Some(ApciCode::DomainAddressResponse) },
-            ),
+            AddressTarget::ProgrammingMode => {
+                (form.frame(self.source, ApciCode::DomainAddressRead, APCI_ONLY_MSG_LEN, |_| {}), ResponseMatcher {
+                    source: None,
+                    apci: Some(ApciCode::DomainAddressResponse),
+                })
+            }
             AddressTarget::Serial(serial) => (
-                frames::build_system_broadcast_frame(
+                form.frame(
                     self.source,
                     ApciCode::DomainAddressSerialNumberRead,
                     DomainAddressSerialNumberRead::MSG_LEN,
@@ -398,12 +418,14 @@ impl<'bus> NetworkManagement<'bus> {
                         if response_serial != serial {
                             return Err(Error::UnexpectedResponse);
                         }
+
                         DomainAddressSerialNumberResponse::domain_address(&internal)
                             .ok_or(Error::Parse("serial domain response has neither the PL nor RF width"))?
                     }
                     _ => DomainAddressResponse::domain_address(&internal)
                         .ok_or(Error::Parse("DomainAddressResponse has neither the PL nor RF width"))?,
                 };
+
                 let address = KnxMessageBuffer::from_buffer(internal.as_slice()).get_source_addr();
 
                 Ok((address, domain_address))
@@ -416,8 +438,9 @@ impl<'bus> NetworkManagement<'bus> {
         &self,
         target: AddressTarget,
         scan_window: Duration,
+        form: BroadcastForm,
     ) -> Result<(IndividualAddress, OpenMediumDomainAddress)> {
-        let found = self.read_domain_addresses(target, scan_window).await?;
+        let found = self.read_domain_addresses(target, scan_window, form).await?;
         exactly_one(target, found)
     }
 
@@ -425,17 +448,19 @@ impl<'bus> NetworkManagement<'bus> {
     /// (`A_DomainAddress_Write`, `NM_DomainAddressSerialNumber_Write` and its
     /// secure form, 03/05/02 §2.12, §2.13).
     ///
-    /// The programming-mode service contains no device identity; callers
-    /// requiring authenticated commissioning must address the device by
-    /// serial number.
+    /// The programming-mode write is always a system broadcast; the write by
+    /// serial number is sent as `form`. The programming-mode service
+    /// contains no device identity; callers requiring authenticated
+    /// commissioning must address the device by serial number.
     pub async fn write_domain_address(
         &self,
         target: AddressTarget,
         domain_address: OpenMediumDomainAddress,
         protection: Protection,
+        form: BroadcastForm,
     ) -> Result<()> {
         match (target, protection) {
-            (AddressTarget::ProgrammingMode | AddressTarget::OpenMediumProgrammingMode, Protection::Plain) => {
+            (AddressTarget::ProgrammingMode, Protection::Plain) => {
                 let frame = frames::build_system_broadcast_frame(
                     self.source,
                     ApciCode::DomainAddressWrite,
@@ -445,20 +470,49 @@ impl<'bus> NetworkManagement<'bus> {
                 self.send_only(frame).await
             }
             (AddressTarget::Serial(serial), protection) => {
-                let frame = frames::build_system_broadcast_frame(
+                let frame = form.frame(
                     self.source,
                     ApciCode::DomainAddressSerialNumberWrite,
-                    DomainAddressSerialNumberWrite::msg_len(domain_address),
-                    |buf| DomainAddressSerialNumberWrite::write(buf, &serial, domain_address),
+                    DomainAddressSerialNumberWrite::msg_len(domain_address.into()),
+                    |buf| DomainAddressSerialNumberWrite::write(buf, &serial, domain_address.into()),
                 );
+
                 match protection {
                     Protection::Plain => self.send_only(frame).await,
                     Protection::Secure { current, key } => self.send_secure(frame, current, key).await,
                 }
             }
-            (AddressTarget::ProgrammingMode | AddressTarget::OpenMediumProgrammingMode, Protection::Secure { .. }) => {
+            (AddressTarget::ProgrammingMode, Protection::Secure { .. }) => {
                 Err(Error::Unsupported("programming-mode domain writes have no secure form"))
             }
+        }
+    }
+
+    /// Give the KNXnet/IP device with `serial` its KNX/IP domain address
+    /// (`A_DomainAddressSerialNumber_Write` with the four- or 21-octet
+    /// operand), sent as `form`. The secure form carries the backbone key,
+    /// so it is refused unless the write is secured.
+    pub async fn write_ip_domain_address(
+        &self,
+        serial: [u8; 6],
+        domain_address: IpDomainAddress,
+        protection: Protection,
+        form: BroadcastForm,
+    ) -> Result<()> {
+        if domain_address.is_secret() && matches!(protection, Protection::Plain) {
+            return Err(Error::Unsupported("a KNX/IP domain address with its backbone key is sent only secured"));
+        }
+
+        let frame = form.frame(
+            self.source,
+            ApciCode::DomainAddressSerialNumberWrite,
+            DomainAddressSerialNumberWrite::msg_len(domain_address.into()),
+            |buf| DomainAddressSerialNumberWrite::write(buf, &serial, domain_address.into()),
+        );
+
+        match protection {
+            Protection::Plain => self.send_only(frame).await,
+            Protection::Secure { current, key } => self.send_secure(frame, current, key).await,
         }
     }
 
@@ -474,8 +528,9 @@ impl<'bus> NetworkManagement<'bus> {
         target: AddressTarget,
         expected: OpenMediumDomainAddress,
         scan_window: Duration,
+        form: BroadcastForm,
     ) -> Result<IndividualAddress> {
-        let (address, actual) = self.read_domain_address(target, scan_window).await?;
+        let (address, actual) = self.read_domain_address(target, scan_window, form).await?;
         if actual != expected {
             return Err(Error::ProgrammingVerification(format!(
                 "domain write returned {actual:?}, expected {expected:?}"
@@ -489,37 +544,45 @@ impl<'bus> NetworkManagement<'bus> {
     // Connectionless (RCl) device management
     // ========================================================================
 
-    /// Probe whether a device answers at `addr`: a connectionless
-    /// `A_DeviceDescriptor_Read` with a caller-chosen wait window
-    /// instead of the standard 3 s response timeout.
+    /// Check whether a device answers at `addr` (NM_IndividualAddress_Check,
+    /// 03/05/02 §2.19): connect, read device descriptor 0 on the
+    /// connection, disconnect. A device that answers, or that rejects the
+    /// connection with a disconnect, occupies the address; no answer within
+    /// `window` means it is free.
     ///
-    /// This is the line-scan primitive — sweeping 256 addresses at the
-    /// full timeout costs minutes, and every KNX device must answer a
-    /// connectionless descriptor read (it is how a management tool
-    /// checks reachability before anything else). A window of a few
-    /// hundred milliseconds comfortably covers a TP1 round trip.
+    /// The procedure is connection-oriented: a device need not answer a
+    /// connectionless descriptor read (BCU 1 and BCU 2 do not). The
+    /// connection is plain whatever the keyring holds, as descriptor 0 is
+    /// readable without a key. A connect that the interface reports
+    /// unacknowledged is taken as no device: the procedure reads it as
+    /// occupied, but on TP1 a missing link-layer acknowledgement is how an
+    /// absent device shows.
     pub async fn is_device_present(&self, addr: IndividualAddress, window: Duration) -> Result<bool> {
-        let frame = frames::build_individual_frame(
-            self.source,
-            addr,
-            Tpci::DataIndividual,
-            ApciCode::DeviceDescriptorRead,
-            DeviceDescriptorRead::MIN_MSG_LEN,
-            |buf| DeviceDescriptorRead::write(buf, 0),
-        );
-        let matcher = ResponseMatcher {
-            source: Some(addr),
-            apci: management::expected_response_apci(ApciCode::DeviceDescriptorRead),
+        let opened = match driver::request(self.cmd_tx, |tx| BusCommand::TlOpen {
+            dest: addr,
+            force_sync: false,
+            under: LinkCredential::Plain,
+            tx,
+        })
+        .await?
+        {
+            Ok(opened) => opened,
+            Err(Error::TransportConnectFailed(_) | Error::NegativeConfirmation) => return Ok(false),
+            Err(error) => return Err(error),
         };
-        match self.scan(frame, matcher, window).await {
-            Ok(responses) => Ok(!responses.is_empty()),
-            // An individually addressed TP1 frame to an absent device
-            // draws no link-layer ACK, which the interface reports as
-            // a negative confirmation. For a presence probe that *is*
-            // the answer — and it arrives without waiting the window
-            // out, so sweeping empty addresses is fast.
-            Err(Error::NegativeConfirmation) => Ok(false),
-            Err(e) => Err(e),
+
+        let mut connection =
+            crate::bus::DeviceConnection::new(addr, self.cmd_tx.clone(), false, None, opened.connection);
+        let answer = tokio::time::timeout(window, connection.device_descriptor_read(0)).await;
+        let _ = connection.close().await;
+
+        match answer {
+            Ok(Ok(_)) => Ok(true),
+            // The device closed the connection: it is there, without
+            // transport connections.
+            Ok(Err(Error::TransportClosed)) => Ok(true),
+            Ok(Err(Error::Timeout | Error::NegativeConfirmation)) | Err(_) => Ok(false),
+            Ok(Err(error)) => Err(error),
         }
     }
 
@@ -533,12 +596,56 @@ impl<'bus> NetworkManagement<'bus> {
         if DeviceDescriptorResponse::descriptor_type(&buf) == Some(DeviceDescriptorResponse::ERROR_DESCRIPTOR_TYPE) {
             return Err(Error::DeviceError(DeviceDescriptorResponse::ERROR_DESCRIPTOR_TYPE));
         }
+
         Ok(buf[offsets::MSG_APCI + 2..].to_vec())
     }
 
+    // ========================================================================
+    // Connectionless secure session
+    // ========================================================================
+
+    /// Open the connectionless secure session with `addr`, replacing any
+    /// other, and return whether it is secured.
+    ///
+    /// A device whose keyring entry is `Secure` is synchronized first
+    /// (DM_SecureSync_RCl over `T_Data_Individual`, or the serial-addressed
+    /// system broadcast for FDSK access), unless the same credential
+    /// synchronized moments ago. Until [`close_session`](Self::close_session),
+    /// every connectionless request to `addr` is wrapped under the entry's
+    /// key, and only an authenticated answer completes it (03/03/07
+    /// §5.5.5). A device without a secure entry gets a plain session.
+    pub async fn open_session(&self, addr: IndividualAddress) -> Result<bool> {
+        self.open_session_under(addr, LinkCredential::Keyring).await
+    }
+
+    /// Open the connectionless session under `under` rather than under the
+    /// keyring's entry for `addr`, which is neither read nor changed.
+    pub(crate) async fn open_session_under(&self, addr: IndividualAddress, under: LinkCredential) -> Result<bool> {
+        Ok(driver::request(self.cmd_tx, |tx| BusCommand::ConnectionlessOpen {
+            dest: addr,
+            force_sync: false,
+            under,
+            tx,
+        })
+        .await??
+        .secure_management)
+    }
+
+    /// End the connectionless secure session; later connectionless requests
+    /// are plain.
+    pub async fn close_session(&self) -> Result<()> {
+        driver::request(self.cmd_tx, |tx| BusCommand::ConnectionlessClose { tx }).await
+    }
+
+    // ========================================================================
+    // Connectionless properties (RCl)
+    // ========================================================================
+    //
+    // Each takes a [`PropertyAddress`]; its addressing selects the standard
+    // service or the extended one, both of which 03/03/07 §3.4 defines on
+    // the connectionless communication mode.
+
     /// Read a property value without opening a transport connection.
-    // TODO: connectionless extended property reads, should a caller need
-    // them; only standard addressing is implemented here.
     pub async fn property_read(
         &self,
         addr: IndividualAddress,
@@ -546,54 +653,203 @@ impl<'bus> NetworkManagement<'bus> {
         start_idx: u16,
         count: u16,
     ) -> Result<Vec<u8>> {
-        let (object_index, property_id) = indexed(property)?;
-        let property = management::ClassicProperty::new(object_index, property_id, start_idx, count)?;
+        match property {
+            PropertyAddress::Indexed { object_index, property_id } => {
+                let property_id = u16::from(property_id);
+                let property = management::ClassicProperty::new(object_index, property_id, start_idx, count)?;
+                let buf = self
+                    .unconnected(addr, ApciCode::PropertyValueRead, PropertyValueHeader::MIN_MSG_LEN, |buf| {
+                        PropertyValueResponse::write(buf, object_index, property_id, count, start_idx, &[])
+                    })
+                    .await?;
 
-        let buf = self
-            .unconnected(addr, ApciCode::PropertyValueRead, PropertyValueHeader::MIN_MSG_LEN, |buf| {
-                PropertyValueResponse::write(buf, object_index, property_id, count, start_idx, &[])
-            })
-            .await?;
-        Ok(property.response(&buf)?.to_vec())
+                Ok(property.response(&buf)?.to_vec())
+            }
+            PropertyAddress::Extended { object_type, object_instance, property_id } => {
+                let raw_object_type = u16::from(object_type);
+                let property =
+                    management::ExtendedProperty::new(raw_object_type, object_instance, property_id, start_idx, count)?;
+                let count = property.count();
+                let buf = self
+                    .unconnected(addr, ApciCode::PropertyExtValueRead, PropertyExtValueRequest::msg_len(0), |buf| {
+                        PropertyExtValueRequest::write(
+                            buf,
+                            raw_object_type,
+                            object_instance,
+                            property_id,
+                            count,
+                            start_idx,
+                            &[],
+                        )
+                    })
+                    .await?;
+
+                Ok(property.read_response(&buf)?.to_vec())
+            }
+        }
+    }
+
+    /// Write a property value without opening a transport connection and
+    /// check the device's answer: the echoed value for standard addressing,
+    /// the return code of the confirmed write for extended addressing.
+    pub async fn property_write(
+        &self,
+        addr: IndividualAddress,
+        property: PropertyAddress,
+        start_idx: u16,
+        count: u16,
+        data: &[u8],
+    ) -> Result<()> {
+        match property {
+            PropertyAddress::Indexed { object_index, property_id } => {
+                let property_id = u16::from(property_id);
+                let property = management::ClassicProperty::new(object_index, property_id, start_idx, count)?;
+                property.validate_write(data)?;
+
+                let buf = self
+                    .unconnected(
+                        addr,
+                        ApciCode::PropertyValueWrite,
+                        PropertyValueResponse::msg_len(data.len()),
+                        |buf| PropertyValueResponse::write(buf, object_index, property_id, count, start_idx, data),
+                    )
+                    .await?;
+                property.response(&buf).map(|_| ())
+            }
+            PropertyAddress::Extended { object_type, object_instance, property_id } => {
+                let raw_object_type = u16::from(object_type);
+                let property =
+                    management::ExtendedProperty::new(raw_object_type, object_instance, property_id, start_idx, count)?;
+                property.validate_write(data)?;
+                let count = property.count();
+                let buf = self
+                    .unconnected(
+                        addr,
+                        ApciCode::PropertyExtValueWriteCon,
+                        PropertyExtValueRequest::msg_len(data.len()),
+                        |buf| {
+                            PropertyExtValueRequest::write(
+                                buf,
+                                raw_object_type,
+                                object_instance,
+                                property_id,
+                                count,
+                                start_idx,
+                                data,
+                            )
+                        },
+                    )
+                    .await?;
+                property.write_response(&buf)
+            }
+        }
+    }
+
+    /// Replace the tool key of the device in the connectionless secure
+    /// session.
+    ///
+    /// As on a connection, the request is protected under the old key and
+    /// the confirmed response under `new_key`; the keyring entry changes
+    /// only once that response authenticates. Without a secure session to
+    /// `addr` this fails with [`Error::SecurityMissingKey`].
+    pub async fn write_tool_key(&self, addr: IndividualAddress, new_key: [u8; 16]) -> Result<()> {
+        const SECURITY_OBJECT_INSTANCE: u16 = 1;
+
+        let security_object_type = u16::from(InterfaceObjectType::Security);
+        let frame = frames::build_individual_frame(
+            self.source,
+            addr,
+            Tpci::DataIndividual,
+            ApciCode::PropertyExtValueWriteCon,
+            PropertyExtValueRequest::msg_len(new_key.len()),
+            |buf| {
+                PropertyExtValueRequest::write(
+                    buf,
+                    security_object_type,
+                    SECURITY_OBJECT_INSTANCE,
+                    pid::security::TOOL_KEY,
+                    1,
+                    1,
+                    &new_key,
+                )
+            },
+        );
+
+        // The bus task already checked the answer before it committed the key.
+        driver::request(self.cmd_tx, |tx| BusCommand::UnconnectedToolKeyWrite {
+            frame,
+            expected_apci: ApciCode::PropertyExtValueWriteConRes,
+            new_key,
+            tx,
+        })
+        .await?
+        .map(|_| ())
     }
 
     async fn function_property_request(
         &self,
-        apci: ApciCode,
+        command: bool,
         addr: IndividualAddress,
         property: PropertyAddress,
         service_data: &[u8],
     ) -> Result<FunctionPropertyResult> {
-        let (object_index, property_id) = indexed(property)?;
+        match property {
+            PropertyAddress::Indexed { object_index, property_id } => {
+                let property_id = u16::from(property_id);
 
-        let buf = self
-            .unconnected(addr, apci, FunctionPropertyHeader::msg_len(service_data.len()), |buf| {
-                FunctionPropertyHeader::write(buf, object_index, property_id, service_data)
-            })
-            .await?;
-        FunctionPropertyResult::parse(&buf, object_index, property_id)
+                let apci =
+                    if command { ApciCode::FunctionPropertyCommand } else { ApciCode::FunctionPropertyStateRead };
+
+                let buf = self
+                    .unconnected(addr, apci, FunctionPropertyHeader::msg_len(service_data.len()), |buf| {
+                        FunctionPropertyHeader::write(buf, object_index, property_id, service_data)
+                    })
+                    .await?;
+                FunctionPropertyResult::parse(&buf, object_index, property_id)
+            }
+            PropertyAddress::Extended { object_type, object_instance, property_id } => {
+                management::validate_extended_target(object_instance, property_id)?;
+
+                let apci =
+                    if command { ApciCode::FunctionPropertyExtCommand } else { ApciCode::FunctionPropertyExtStateRead };
+
+                let raw_object_type = u16::from(object_type);
+                let buf = self
+                    .unconnected(addr, apci, FunctionPropertyExtRequest::msg_len(service_data.len()), |buf| {
+                        FunctionPropertyExtRequest::write(
+                            buf,
+                            raw_object_type,
+                            object_instance,
+                            property_id,
+                            service_data,
+                        )
+                    })
+                    .await?;
+                FunctionPropertyResult::parse_extended(&buf, raw_object_type, object_instance, property_id)
+            }
+        }
     }
 
     /// Execute a function property command without opening a transport
-    /// connection. Only standard addressing is implemented connectionless.
+    /// connection.
     pub async fn function_property_command(
         &self,
         addr: IndividualAddress,
         property: PropertyAddress,
         service_data: &[u8],
     ) -> Result<FunctionPropertyResult> {
-        self.function_property_request(ApciCode::FunctionPropertyCommand, addr, property, service_data).await
+        self.function_property_request(true, addr, property, service_data).await
     }
 
     /// Read the state of a function property without opening a transport
-    /// connection. Only standard addressing is implemented connectionless.
+    /// connection.
     pub async fn function_property_state_read(
         &self,
         addr: IndividualAddress,
         property: PropertyAddress,
         service_data: &[u8],
     ) -> Result<FunctionPropertyResult> {
-        self.function_property_request(ApciCode::FunctionPropertyStateRead, addr, property, service_data).await
+        self.function_property_request(false, addr, property, service_data).await
     }
 
     // ========================================================================
@@ -601,12 +857,7 @@ impl<'bus> NetworkManagement<'bus> {
     // ========================================================================
 
     async fn send_secure(&self, frame: Vec<u8>, current: IndividualAddress, key: [u8; 16]) -> Result<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(BusCommand::SecureSystemBroadcast { frame, at: current, key, tx })
-            .await
-            .map_err(|_| Error::WorkerGone)?;
-        rx.await.map_err(|_| Error::WorkerGone)?
+        driver::request(self.cmd_tx, |tx| BusCommand::SecureBroadcast { frame, at: current, key, tx }).await?
     }
 
     async fn unconnected(
@@ -624,21 +875,15 @@ impl<'bus> NetworkManagement<'bus> {
     }
 
     async fn unconnected_raw(&self, frame: Vec<u8>, matcher: ResponseMatcher) -> Result<Vec<u8>> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx.send(BusCommand::Unconnected { frame, matcher, tx }).await.map_err(|_| Error::WorkerGone)?;
-        rx.await.map_err(|_| Error::WorkerGone)?
+        driver::request(self.cmd_tx, |tx| BusCommand::Unconnected { frame, matcher, tx }).await?
     }
 
     async fn scan(&self, frame: Vec<u8>, matcher: ResponseMatcher, window: Duration) -> Result<Vec<Vec<u8>>> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx.send(BusCommand::Scan { frame, matcher, window, tx }).await.map_err(|_| Error::WorkerGone)?;
-        rx.await.map_err(|_| Error::WorkerGone)?
+        driver::request(self.cmd_tx, |tx| BusCommand::Scan { frame, matcher, window, tx }).await?
     }
 
     async fn send_only(&self, frame: Vec<u8>) -> Result<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx.send(BusCommand::SendOnly { frame, tx }).await.map_err(|_| Error::WorkerGone)?;
-        rx.await.map_err(|_| Error::WorkerGone)?
+        driver::request(self.cmd_tx, |tx| BusCommand::SendOnly { frame, tx }).await?
     }
 }
 
@@ -651,16 +896,6 @@ fn exactly_one<T: Copy>(target: AddressTarget, found: Vec<T>) -> Result<T> {
         ([], _) => Err(Error::ProgrammingDeviceNotFound),
         (_, AddressTarget::Serial(_)) => Err(Error::DuplicateSerialNumber(found.len())),
         (_, _) => Err(Error::MultipleProgrammingDevices(found.len())),
-    }
-}
-
-/// The standard addressing the connectionless services implement.
-fn indexed(property: PropertyAddress) -> Result<(u8, u16)> {
-    match property {
-        PropertyAddress::Indexed { object_index, property_id } => Ok((object_index, u16::from(property_id))),
-        PropertyAddress::Extended { .. } => {
-            Err(Error::Unsupported("connectionless property services use standard addressing"))
-        }
     }
 }
 
@@ -721,10 +956,6 @@ mod tests {
         )
     }
 
-    fn open_medium_individual_address_response(address: IndividualAddress) -> Vec<u8> {
-        frames::build_system_broadcast_frame(address, ApciCode::IndividualAddressResponse, APCI_ONLY_MSG_LEN, |_| {})
-    }
-
     fn domain_response(address: IndividualAddress, domain: OpenMediumDomainAddress) -> Vec<u8> {
         frames::build_system_broadcast_frame(
             address,
@@ -758,11 +989,47 @@ mod tests {
         tx.send(Ok(addresses.iter().copied().map(serial_response).collect())).expect("scan receiver remains alive");
     }
 
+    /// Answer NM_IndividualAddress_Check: a plain connection, then, at an
+    /// occupied address, descriptor 0 on it and the close.
     async fn answer_presence_scan(rx: &mut mpsc::Receiver<BusCommand>, occupied: bool) {
-        let BusCommand::Scan { tx, .. } = rx.recv().await.expect("presence command") else {
-            panic!("expected a presence scan")
+        let BusCommand::TlOpen { dest, under: LinkCredential::Plain, tx, .. } =
+            rx.recv().await.expect("presence command")
+        else {
+            panic!("expected a plain connection")
         };
-        tx.send(Ok(if occupied { vec![vec![0]] } else { Vec::new() })).expect("scan receiver remains alive");
+
+        if !occupied {
+            let _ = tx.send(Err(Error::TransportConnectFailed(dest)));
+
+            return;
+        }
+
+        let connection = crate::bus::driver::ConnectionId::TEST;
+        let _ = tx.send(Ok(crate::bus::driver::TlOpenResult {
+            connection,
+            secure_management: false,
+            remote_next_sequence: None,
+        }));
+
+        let BusCommand::TlRequest { tx, .. } = rx.recv().await.expect("descriptor read") else {
+            panic!("expected a connected descriptor read")
+        };
+
+        let response = frames::build_individual_frame(
+            dest,
+            source(),
+            Tpci::DataConnected(0),
+            ApciCode::DeviceDescriptorResponse,
+            DeviceDescriptorResponse::TYPE0_MSG_LEN,
+            |buf| DeviceDescriptorResponse::write_type0(buf, &[0x07, 0xB0]),
+        );
+        tx.send(Ok(response)).expect("request receiver remains alive");
+
+        let BusCommand::TlClose { tx, .. } = rx.recv().await.expect("close") else {
+            panic!("expected the connection to close")
+        };
+
+        tx.send(Ok(())).expect("close receiver remains alive");
     }
 
     #[tokio::test]
@@ -851,11 +1118,13 @@ mod tests {
     async fn programming_mode_scan_uses_the_system_parameter_procedure() {
         let (tx, mut rx) = mpsc::channel(1);
         let management = NetworkManagement::new(&tx, source());
-        let client = management.read_programming_mode_devices(Duration::from_millis(1));
+        let client = management.read_programming_mode_devices(Duration::from_millis(1), BroadcastForm::System);
+
         let device = async {
             let BusCommand::Scan { frame, tx, .. } = rx.recv().await.expect("scan command") else {
                 panic!("expected a scan command")
             };
+
             let request = KnxMessageBuffer::from_buffer(frame);
 
             assert_eq!(request.get_dest_addr(), zweidraehte_proto::messages::knx::DestinationAddress::SystemBroadcast);
@@ -920,88 +1189,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_medium_ia_scan_uses_system_broadcast_and_preserves_cardinality() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let management = NetworkManagement::new(&tx, source());
-        let client =
-            management.read_individual_addresses(AddressTarget::OpenMediumProgrammingMode, Duration::from_millis(1));
-        let device = async {
-            let BusCommand::Scan { frame, tx, .. } = rx.recv().await.expect("scan command") else {
-                panic!("expected a scan command")
-            };
-            let request = KnxMessageBuffer::from_buffer(frame);
-
-            assert_eq!(request.get_dest_addr(), zweidraehte_proto::messages::knx::DestinationAddress::SystemBroadcast);
-            assert_eq!(request.get_tpci(), Some(Tpci::DataSystemBroadcast));
-            assert_eq!(request.get_apci_code(), ApciCode::IndividualAddressRead);
-
-            tx.send(Ok(vec![
-                open_medium_individual_address_response(current()),
-                open_medium_individual_address_response(current()),
-                open_medium_individual_address_response(desired()),
-            ]))
-            .expect("scan receiver remains alive");
-        };
-        let (result, ()) = tokio::join!(client, device);
-
-        assert_eq!(result.expect("open-medium IA scan succeeds"), vec![current(), current(), desired()]);
-    }
-
-    #[tokio::test]
-    async fn singular_open_medium_ia_read_rejects_duplicate_responses() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let management = NetworkManagement::new(&tx, source());
-        let client =
-            management.read_individual_address(AddressTarget::OpenMediumProgrammingMode, Duration::from_millis(1));
-        let device = async {
-            let BusCommand::Scan { tx, .. } = rx.recv().await.expect("scan command") else {
-                panic!("expected a scan command")
-            };
-
-            tx.send(Ok(vec![
-                open_medium_individual_address_response(current()),
-                open_medium_individual_address_response(current()),
-            ]))
-            .expect("scan receiver remains alive");
-        };
-        let (result, ()) = tokio::join!(client, device);
-
-        assert!(matches!(result, Err(Error::MultipleProgrammingDevices(2))));
-    }
-
-    #[tokio::test]
-    async fn open_medium_ia_write_uses_a_standard_system_broadcast() {
-        use zweidraehte_proto::messages::knx::FrameType;
-
-        let (tx, mut rx) = mpsc::channel(1);
-        let management = NetworkManagement::new(&tx, source());
-        let client =
-            management.write_individual_address(AddressTarget::OpenMediumProgrammingMode, desired(), Protection::Plain);
-        let device = async {
-            let BusCommand::SendOnly { frame, tx } = rx.recv().await.expect("write command") else {
-                panic!("expected a send-only command")
-            };
-            let request = KnxMessageBuffer::from_buffer(frame);
-
-            assert_eq!(request.get_dest_addr(), zweidraehte_proto::messages::knx::DestinationAddress::SystemBroadcast);
-            assert_eq!(request.get_tpci(), Some(Tpci::DataSystemBroadcast));
-            assert_eq!(request.get_apci_code(), ApciCode::IndividualAddressWrite);
-            assert_eq!(request.ctrl_field().ft(), FrameType::Standard);
-            assert_eq!(IndividualAddressWrite::address_bytes(request.buf()), Some(desired().as_bytes()));
-
-            tx.send(Ok(())).expect("write receiver remains alive");
-        };
-        let (result, ()) = tokio::join!(client, device);
-
-        result.expect("open-medium IA write succeeds");
-    }
-
-    #[tokio::test]
     async fn serial_assignment_is_a_noop_at_the_desired_address() {
         let (tx, mut rx) = mpsc::channel(4);
         let management = NetworkManagement::new(&tx, source());
         let client =
             management.assign_individual_address(&SERIAL, desired(), Duration::from_millis(1), Protection::Plain);
+
         let device = async { answer_serial_scan(&mut rx, &[desired()]).await };
         let (result, ()) = tokio::join!(client, device);
 
@@ -1068,31 +1261,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn secure_serial_assignment_uses_the_synchronized_system_broadcast_path() {
+    async fn secure_serial_assignment_is_a_secured_ordinary_broadcast() {
         const KEY: [u8; 16] = [0x42; 16];
+
         let (tx, mut rx) = mpsc::channel(4);
+
         let management = NetworkManagement::new(&tx, source());
         let client =
             management.assign_individual_address(&SERIAL, desired(), Duration::from_millis(1), Protection::Secure {
                 current: current(),
                 key: KEY,
             });
+
         let device = async {
             answer_serial_scan(&mut rx, &[current()]).await;
             answer_presence_scan(&mut rx, false).await;
-            let BusCommand::SecureSystemBroadcast { frame, at, key, tx } = rx.recv().await.expect("write command")
-            else {
+
+            let BusCommand::SecureBroadcast { frame, at, key, tx } = rx.recv().await.expect("write command") else {
                 panic!("expected the secure serial write")
             };
+
+            // The address services are no system broadcast services, secured
+            // or not.
             let message = KnxMessageBuffer::from_buffer(frame);
-            assert_eq!(message.get_dest_addr(), zweidraehte_proto::messages::knx::DestinationAddress::SystemBroadcast);
-            assert_eq!(message.get_tpci(), Some(Tpci::DataSystemBroadcast));
+
+            assert_eq!(message.get_dest_addr(), zweidraehte_proto::messages::knx::DestinationAddress::Broadcast);
+            assert_eq!(message.get_tpci(), Some(Tpci::DataBroadcast));
             assert_eq!(at, current());
             assert_eq!(key, KEY);
+
             tx.send(Ok(())).expect("write receiver remains alive");
             answer_serial_scan(&mut rx, &[desired()]).await;
         };
         let (result, ()) = tokio::join!(client, device);
+
         assert_eq!(result.expect("assignment succeeds").current, desired());
     }
 
@@ -1123,13 +1325,19 @@ mod tests {
         let pl = OpenMediumDomainAddress::Pl(0x42);
         let rf = OpenMediumDomainAddress::Rf([1, 2, 3, 4, 5, 6]);
         let (tx, mut rx) = mpsc::channel(1);
+
         let management = NetworkManagement::new(&tx, source());
-        let client =
-            management.read_domain_addresses(AddressTarget::OpenMediumProgrammingMode, Duration::from_millis(1));
+        let client = management.read_domain_addresses(
+            AddressTarget::ProgrammingMode,
+            Duration::from_millis(1),
+            BroadcastForm::System,
+        );
+
         let device = async {
             let BusCommand::Scan { frame, tx, .. } = rx.recv().await.expect("scan command") else {
                 panic!("expected a scan command")
             };
+
             let request = KnxMessageBuffer::from_buffer(frame);
 
             assert_eq!(request.get_dest_addr(), zweidraehte_proto::messages::knx::DestinationAddress::SystemBroadcast);
@@ -1148,12 +1356,19 @@ mod tests {
     async fn singular_programming_mode_domain_read_rejects_ambiguity() {
         let domain = OpenMediumDomainAddress::Pl(0x42);
         let (tx, mut rx) = mpsc::channel(1);
+
         let management = NetworkManagement::new(&tx, source());
-        let client = management.read_domain_address(AddressTarget::OpenMediumProgrammingMode, Duration::from_millis(1));
+        let client = management.read_domain_address(
+            AddressTarget::ProgrammingMode,
+            Duration::from_millis(1),
+            BroadcastForm::System,
+        );
+
         let device = async {
             let BusCommand::Scan { tx, .. } = rx.recv().await.expect("scan command") else {
                 panic!("expected a scan command")
             };
+
             tx.send(Ok(vec![domain_response(current(), domain), domain_response(desired(), domain)]))
                 .expect("scan receiver remains alive");
         };
@@ -1168,13 +1383,20 @@ mod tests {
 
         let domain = OpenMediumDomainAddress::Rf([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
         let (tx, mut rx) = mpsc::channel(1);
+
         let management = NetworkManagement::new(&tx, source());
-        let client =
-            management.write_domain_address(AddressTarget::OpenMediumProgrammingMode, domain, Protection::Plain);
+        let client = management.write_domain_address(
+            AddressTarget::ProgrammingMode,
+            domain,
+            Protection::Plain,
+            BroadcastForm::System,
+        );
+
         let device = async {
             let BusCommand::SendOnly { frame, tx } = rx.recv().await.expect("write command") else {
                 panic!("expected a send-only command")
             };
+
             let request = KnxMessageBuffer::from_buffer(frame);
 
             assert_eq!(request.get_dest_addr(), zweidraehte_proto::messages::knx::DestinationAddress::SystemBroadcast);
@@ -1194,12 +1416,20 @@ mod tests {
     async fn serial_domain_read_checks_the_echo_and_rejects_duplicates() {
         let domain = OpenMediumDomainAddress::Pl(0x7F);
         let (tx, mut rx) = mpsc::channel(1);
+
         let management = NetworkManagement::new(&tx, source());
-        let client = management.verify_domain_address(AddressTarget::Serial(SERIAL), domain, Duration::from_millis(1));
+        let client = management.verify_domain_address(
+            AddressTarget::Serial(SERIAL),
+            domain,
+            Duration::from_millis(1),
+            BroadcastForm::System,
+        );
+
         let device = async {
             let BusCommand::Scan { frame, tx, .. } = rx.recv().await.expect("scan command") else {
                 panic!("expected a scan command")
             };
+
             let request = KnxMessageBuffer::from_buffer(frame);
 
             assert_eq!(request.get_dest_addr(), zweidraehte_proto::messages::knx::DestinationAddress::SystemBroadcast);
@@ -1218,12 +1448,19 @@ mod tests {
     async fn serial_domain_read_rejects_a_different_echoed_serial() {
         let domain = OpenMediumDomainAddress::Pl(0x7F);
         let (tx, mut rx) = mpsc::channel(1);
+
         let management = NetworkManagement::new(&tx, source());
-        let client = management.read_domain_addresses(AddressTarget::Serial(SERIAL), Duration::from_millis(1));
+        let client = management.read_domain_addresses(
+            AddressTarget::Serial(SERIAL),
+            Duration::from_millis(1),
+            BroadcastForm::System,
+        );
+
         let device = async {
             let BusCommand::Scan { tx, .. } = rx.recv().await.expect("scan command") else {
                 panic!("expected a scan command")
             };
+
             let mut response = serial_domain_response(current(), domain);
             response[offsets::MSG_APCI + 2] ^= 0x01;
 
@@ -1242,16 +1479,20 @@ mod tests {
 
         let domain = OpenMediumDomainAddress::Rf([1, 3, 5, 7, 9, 11]);
         let (tx, mut rx) = mpsc::channel(1);
+
         let management = NetworkManagement::new(&tx, source());
-        let client = management.write_domain_address(AddressTarget::Serial(SERIAL), domain, Protection::Secure {
-            current: current(),
-            key: KEY,
-        });
+        let client = management.write_domain_address(
+            AddressTarget::Serial(SERIAL),
+            domain,
+            Protection::Secure { current: current(), key: KEY },
+            BroadcastForm::System,
+        );
+
         let device = async {
-            let BusCommand::SecureSystemBroadcast { frame, at, key, tx } = rx.recv().await.expect("write command")
-            else {
+            let BusCommand::SecureBroadcast { frame, at, key, tx } = rx.recv().await.expect("write command") else {
                 panic!("expected a secure system-broadcast command")
             };
+
             let request = KnxMessageBuffer::from_buffer(frame);
 
             assert_eq!(at, current());

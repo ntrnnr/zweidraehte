@@ -15,7 +15,7 @@ use pest_derive::Parser;
 use thiserror::Error;
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
-use super::{AuthoredArea, AuthoredLine, AuthoredProject};
+use super::{AuthoredArea, AuthoredLine, AuthoredProject, AuthoredSegment};
 use crate::model::{
     CouplerRoutingPolicy, DataSecureMode, DomainAddress, ExternalSender, IpAssignment, IpDeviceConfiguration,
     IpLineConfiguration, IpSecurityIntent, IpServiceSecurity, IpTunnellingUserBinding, Medium, MembershipRole, Net,
@@ -40,6 +40,7 @@ pub struct ParseError {
 pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Result<AuthoredProject, ParseError> {
     let mut parsed = ProjectParser::parse(Rule::project, &source).map_err(pest_error)?;
     let project = parsed.next().expect("successful parse yields the project rule");
+
     let mut group_addresses = BTreeMap::<NetId, (GroupAddress, SourceSpan)>::new();
     let mut raw_nets = BTreeMap::<NetId, RawNet>::new();
     let mut devices = BTreeMap::new();
@@ -55,13 +56,16 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
                 let declaration_span = span(&declaration);
                 let value = meaningful(declaration).next().expect("grammar supplies language");
                 let value_span = span(&value);
+
                 let value = unquote(value, &source)?;
                 if value.is_empty() {
                     return Err(error_at(&source, value_span, "language cannot be empty"));
                 }
+
                 if language.replace(value).is_some() {
                     return Err(error_at(&source, declaration_span, "a project may only declare one language"));
                 }
+
                 language_decl_span = Some(declaration_span);
                 language_value_span = Some(value_span);
             }
@@ -83,6 +87,7 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
             }
             Rule::area_decl => {
                 let parsed = parse_area(declaration, &source)?;
+
                 for device in parsed.devices {
                     if devices.insert(device.id.clone(), device.clone()).is_some() {
                         return Err(error_at(
@@ -92,6 +97,7 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
                         ));
                     }
                 }
+
                 areas.push(parsed.area);
             }
             Rule::external_sender_decl => {
@@ -110,6 +116,7 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
         let Some((address, _)) = group_addresses.remove(&id) else {
             return Err(error_at(&source, raw.span, format!("net `{id}` has no matching `ga` declaration")));
         };
+
         nets.insert(id.clone(), Net {
             id,
             name: raw.name,
@@ -122,6 +129,7 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
             span: raw.span,
         });
     }
+
     if let Some((id, (_, declaration_span))) = group_addresses.into_iter().next() {
         return Err(error_at(
             &source,
@@ -226,21 +234,16 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, source: &str) -> Result<ParsedLine
     let line_pair = fields.next().expect("grammar supplies line number");
     let line = bounded_u8(&line_pair, 15, "line must be 0..15", source)?;
     let _line_name = fields.next().expect("grammar supplies line name");
-    let medium_decl = fields.next().expect("grammar supplies medium");
-    let medium_pair = meaningful(medium_decl).next().expect("grammar supplies medium value");
-    let medium = match medium_pair.as_str() {
-        "tp1" => Medium::Tp1,
-        "rf" => Medium::Rf,
-        "ip" => Medium::Ip,
-        other => return Err(error_at(source, span(&medium_pair), format!("unknown medium `{other}`"))),
-    };
+    let medium = parse_medium(fields.next().expect("grammar supplies medium"), source)?;
 
     let mut domain = None;
     let mut domain_span = None;
     let mut project_installation_id = None;
     let mut multicast_latency_tolerance_ms = None;
     let mut sync_latency_fraction = None;
+
     let mut devices = Vec::new();
+    let mut segments = Vec::new();
 
     for field in fields {
         match field.as_rule() {
@@ -261,6 +264,7 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, source: &str) -> Result<ParsedLine
                     .map_err(|_| error_at(source, span(&project), "project ID exceeds 4095"))?;
                 let installation = u8::try_from(parse_u64(&installation, source)?)
                     .map_err(|_| error_at(source, span(&installation), "installation ID exceeds 15"))?;
+
                 let value = ProjectInstallationId::new(project, installation).ok_or_else(|| {
                     error_at(
                         source,
@@ -274,6 +278,7 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, source: &str) -> Result<ParsedLine
             }
             Rule::multicast_latency_tolerance_decl => {
                 let value = meaningful(field).next().expect("grammar supplies multicast latency");
+
                 let value = u16::try_from(parse_u64(&value, source)?)
                     .map_err(|_| error_at(source, span(&value), "multicast latency exceeds 65535 ms"))?;
                 if multicast_latency_tolerance_ms.replace(value).is_some() {
@@ -282,6 +287,7 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, source: &str) -> Result<ParsedLine
             }
             Rule::sync_latency_fraction_decl => {
                 let value = meaningful(field).next().expect("grammar supplies sync latency fraction");
+
                 let value = u8::try_from(parse_u64(&value, source)?)
                     .map_err(|_| error_at(source, span(&value), "sync latency fraction exceeds 255"))?;
                 if sync_latency_fraction.replace(value).is_some() {
@@ -294,7 +300,12 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, source: &str) -> Result<ParsedLine
                     multicast_latency_tolerance_ms,
                     sync_latency_fraction,
                 });
-                devices.push(parse_device(field, area, line, medium, ip, source)?);
+                devices.push(parse_device(field, area, line, 0, medium, ip, source)?);
+            }
+            Rule::segment_decl => {
+                let (segment, segment_devices) = parse_segment(field, area, line, source)?;
+                segments.push(segment);
+                devices.extend(segment_devices);
             }
             rule => unreachable!("grammar yielded unexpected line rule {rule:?}"),
         }
@@ -303,6 +314,7 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, source: &str) -> Result<ParsedLine
     let any_ip_field = project_installation_id.is_some()
         || multicast_latency_tolerance_ms.is_some()
         || sync_latency_fraction.is_some();
+
     let ip = match (medium, project_installation_id) {
         (Medium::Ip, Some(project_installation_id)) => {
             Some(IpLineConfiguration { project_installation_id, multicast_latency_tolerance_ms, sync_latency_fraction })
@@ -314,13 +326,78 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, source: &str) -> Result<ParsedLine
         _ => None,
     };
 
-    Ok(ParsedLine { line: AuthoredLine { number: line, medium, domain, domain_span, ip, span: line_span }, devices })
+    Ok(ParsedLine {
+        line: AuthoredLine { number: line, medium, domain, domain_span, ip, segments, span: line_span },
+        devices,
+    })
+}
+
+fn parse_medium(declaration: Pair<'_, Rule>, source: &str) -> Result<Medium, ParseError> {
+    let medium_pair = meaningful(declaration).next().expect("grammar supplies medium value");
+    Ok(match medium_pair.as_str() {
+        "tp1" => Medium::Tp1,
+        "pl110" => Medium::Pl110,
+        "rf" => Medium::Rf,
+        "ip" => Medium::Ip,
+        other => return Err(error_at(source, span(&medium_pair), format!("unknown medium `{other}`"))),
+    })
+}
+
+/// A sub-segment: its medium and domain, its coupler, which is a device
+/// declaration on the segment, and its other devices.
+fn parse_segment(
+    pair: Pair<'_, Rule>,
+    area: u8,
+    line: u8,
+    source: &str,
+) -> Result<(AuthoredSegment, Vec<ProjectDevice>), ParseError> {
+    let segment_span = span(&pair);
+    let mut fields = meaningful(pair);
+    let number_pair = fields.next().expect("grammar supplies segment number");
+
+    let number = bounded_u8(&number_pair, 255, "segment must be 1..255", source)?;
+    if number == 0 {
+        return Err(error_at(source, span(&number_pair), "segment 0 is the line itself; sub-segments count from 1"));
+    }
+
+    let _segment_name = fields.next().expect("grammar supplies segment name");
+    let medium = parse_medium(fields.next().expect("grammar supplies medium"), source)?;
+    let mut domain = None;
+    let mut domain_span = None;
+    let mut coupler = None;
+
+    let mut devices = Vec::new();
+    for field in fields {
+        match field.as_rule() {
+            Rule::domain_decl => {
+                let value = meaningful(field).next().expect("grammar supplies domain address");
+                let value_span = span(&value);
+                let value = unquote(value, source)?;
+                domain = Some(
+                    parse_domain_address(&value, medium).map_err(|message| error_at(source, value_span, message))?,
+                );
+                domain_span = Some(value_span);
+            }
+            Rule::coupler_decl => {
+                let device = parse_device(field, area, line, number, medium, None, source)?;
+                coupler = Some(device.id.clone());
+                devices.push(device);
+            }
+            Rule::device_decl => devices.push(parse_device(field, area, line, number, medium, None, source)?),
+            rule => unreachable!("grammar yielded unexpected segment rule {rule:?}"),
+        }
+    }
+
+    let coupler = coupler.expect("grammar requires the segment's coupler");
+
+    Ok((AuthoredSegment { number, medium, domain, domain_span, coupler, span: segment_span }, devices))
 }
 
 fn parse_device(
     pair: Pair<'_, Rule>,
     area: u8,
     line: u8,
+    segment: u8,
     medium: Medium,
     ip_line: Option<IpLineConfiguration>,
     source: &str,
@@ -363,6 +440,7 @@ fn parse_device(
                 let value = meaningful(item).next().expect("grammar supplies package ID");
                 let value_span = span(&value);
                 let value = unquote(value, source)?;
+
                 let parsed = value
                     .parse::<ProjectPackageId>()
                     .map_err(|error| error_at(source, value_span, error.to_string()))?;
@@ -373,16 +451,19 @@ fn parse_device(
             Rule::catalog_item_decl => {
                 let value = meaningful(item).next().expect("grammar supplies CatalogItem ID");
                 let value_span = span(&value);
+
                 let value = unquote(value, source)?;
                 if value.is_empty() {
                     return Err(error_at(source, value_span, "CatalogItem ID cannot be empty"));
                 }
+
                 if catalog_item.replace(value).is_some() {
                     return Err(error_at(source, device_span, "a device may only declare one catalog_item"));
                 }
             }
             Rule::active_decl => {
                 let value = meaningful(item).next().expect("grammar supplies active state");
+
                 let parsed = match value.as_str() {
                     "true" => true,
                     "false" => false,
@@ -400,15 +481,18 @@ fn parse_device(
             }
             Rule::address_decl => {
                 let declaration_span = span(&item);
+
                 let value = meaningful(item).next().expect("grammar supplies address");
                 if address.replace(parse_individual_address(value, source)?).is_some() {
                     return Err(error_at(source, device_span, "a device may only declare one address"));
                 }
+
                 address_decl_span = Some(declaration_span);
             }
             Rule::rf_mode_decl => {
                 let value = meaningful(item).next().expect("grammar supplies RF device mode");
                 let value_span = span(&value);
+
                 let parsed = match value.as_str() {
                     "ready" => RfDeviceMode::Ready,
                     "multi" => RfDeviceMode::Multi,
@@ -423,10 +507,12 @@ fn parse_device(
                 if rf_mode.replace(parsed).is_some() {
                     return Err(error_at(source, device_span, "a device may only declare one rf_mode"));
                 }
+
                 rf_mode_span = Some(value_span);
             }
             Rule::routing_decl => {
                 let value = meaningful(item).next().expect("grammar supplies routing policy");
+
                 let parsed = match value.as_str() {
                     "filter" => CouplerRoutingPolicy::Filter,
                     "route_all" => CouplerRoutingPolicy::RouteAll,
@@ -447,6 +533,7 @@ fn parse_device(
             }
             Rule::ip_assignment_decl => {
                 let value = meaningful(item).next().expect("grammar supplies IP assignment method");
+
                 let parsed = match value.as_str() {
                     "dhcp" => false,
                     "fixed" => true,
@@ -464,6 +551,7 @@ fn parse_device(
             }
             Rule::ip_address_decl => {
                 let value = meaningful(item).next().expect("grammar supplies IP address");
+
                 let parsed =
                     parse_ipv4(&unquote(value, source)?).map_err(|message| error_at(source, device_span, message))?;
                 if ip_address.replace(parsed).is_some() {
@@ -472,6 +560,7 @@ fn parse_device(
             }
             Rule::subnet_mask_decl => {
                 let value = meaningful(item).next().expect("grammar supplies subnet mask");
+
                 let parsed =
                     parse_ipv4(&unquote(value, source)?).map_err(|message| error_at(source, device_span, message))?;
                 if subnet_mask.replace(parsed).is_some() {
@@ -480,6 +569,7 @@ fn parse_device(
             }
             Rule::default_gateway_decl => {
                 let value = meaningful(item).next().expect("grammar supplies default gateway");
+
                 let parsed =
                     parse_ipv4(&unquote(value, source)?).map_err(|message| error_at(source, device_span, message))?;
                 if default_gateway.replace(parsed).is_some() {
@@ -488,6 +578,7 @@ fn parse_device(
             }
             Rule::multicast_ttl_decl => {
                 let value = meaningful(item).next().expect("grammar supplies multicast TTL");
+
                 let parsed = u8::try_from(parse_u64(&value, source)?)
                     .map_err(|_| error_at(source, span(&value), "multicast TTL exceeds 255"))?;
                 if multicast_ttl.replace(parsed).is_some() {
@@ -497,12 +588,14 @@ fn parse_device(
             Rule::friendly_name_decl => {
                 let value = meaningful(item).next().expect("grammar supplies friendly name");
                 let value_span = span(&value);
+
                 let parsed = unquote(value, source)?;
                 if parsed.chars().any(|character| u32::from(character) > u32::from(u8::MAX))
                     || parsed.chars().count() > 30
                 {
                     return Err(error_at(source, value_span, "friendly_name must be at most 30 ISO-8859-1 octets"));
                 }
+
                 if friendly_name.replace(parsed).is_some() {
                     return Err(error_at(source, device_span, "a device may declare friendly_name only once"));
                 }
@@ -546,15 +639,18 @@ fn parse_device(
                 let value = meaningful(item).next().expect("grammar supplies serial");
                 let value_span = span(&value);
                 let value = unquote(value, source)?;
+
                 let parsed = parse_serial(&value).map_err(|message| error_at(source, value_span, message))?;
                 if serial.replace(parsed).is_some() {
                     return Err(error_at(source, device_span, "a device may only declare one serial"));
                 }
+
                 serial_decl_span = Some(declaration_span);
                 serial_value_span = Some(value_span);
             }
             Rule::max_apdu_decl => {
                 let value = meaningful(item).next().expect("grammar supplies APDU size");
+
                 let parsed = u16::try_from(parse_u64(&value, source)?)
                     .map_err(|_| error_at(source, span(&value), "APDU size exceeds 65535"))?;
                 if max_apdu.replace(parsed).is_some() {
@@ -563,6 +659,7 @@ fn parse_device(
             }
             Rule::data_secure_decl => {
                 let value = meaningful(item).next().expect("grammar supplies Data Secure mode");
+
                 let parsed = match value.as_str() {
                     "enabled" => DataSecureMode::Enabled,
                     "disabled" => DataSecureMode::Disabled,
@@ -593,6 +690,7 @@ fn parse_device(
     let catalog_item =
         catalog_item.ok_or_else(|| error_at(source, device_span, "device is missing its `catalog_item`"))?;
     let product = ProductReference::Package { package, catalog_item };
+
     let address = address.ok_or_else(|| error_at(source, device_span, "device is missing its `address`"))?;
     if address.area() != area || address.line() != line {
         return Err(error_at(
@@ -601,6 +699,7 @@ fn parse_device(
             format!("device address {address} does not belong to enclosing area {area}, line {line}"),
         ));
     }
+
     let any_ip_device_field = ip_assignment.is_some()
         || ip_address.is_some()
         || subnet_mask.is_some()
@@ -617,6 +716,7 @@ fn parse_device(
         if medium != Medium::Ip {
             return Err(error_at(source, device_span, "only an IP device may declare IP configuration"));
         }
+
         let assignment = match ip_assignment {
             Some(false) if ip_address.is_none() && subnet_mask.is_none() && default_gateway.is_none() => {
                 IpAssignment::AutomaticDhcp
@@ -669,6 +769,7 @@ fn parse_device(
         if ip_password_users.windows(2).any(|users| users[0] == users[1]) {
             return Err(error_at(source, device_span, "IP password user IDs must be unique"));
         }
+
         ip_password_users.dedup();
         Some(IpDeviceConfiguration {
             assignment,
@@ -683,12 +784,14 @@ fn parse_device(
     } else {
         None
     };
+
     Ok(ProjectDevice {
         id,
         name: None,
         active: active.unwrap_or(true),
         area,
         line,
+        segment,
         medium,
         product,
         address,
@@ -760,10 +863,12 @@ fn parse_object(pair: Pair<'_, Rule>, source: &str) -> Result<ProjectObjectConfi
 
 fn parse_flags(pair: Pair<'_, Rule>, source: &str) -> Result<ObjectFlagOverrides, ParseError> {
     let mut flags = ObjectFlagOverrides::default();
+
     for entry in meaningful(pair) {
         let mut fields = entry.into_inner();
         let name = fields.next().expect("grammar supplies flag name");
         let value = fields.next().expect("grammar supplies flag value");
+
         if name.as_str() == "priority" {
             let priority = match value.as_str() {
                 "system" => ObjectPriority::System,
@@ -772,14 +877,18 @@ fn parse_flags(pair: Pair<'_, Rule>, source: &str) -> Result<ObjectFlagOverrides
                 "low" => ObjectPriority::Low,
                 other => return Err(error_at(source, span(&value), format!("unknown object priority `{other}`"))),
             };
+
             set_once(&mut flags.priority, priority, "priority", span(&name), source)?;
+
             continue;
         }
+
         let enabled = match value.as_str() {
             "true" => true,
             "false" => false,
             _ => return Err(error_at(source, span(&value), "flag values are `true` or `false`")),
         };
+
         let slot = match name.as_str() {
             "communication" => &mut flags.communication,
             "read" => &mut flags.read,
@@ -789,8 +898,10 @@ fn parse_flags(pair: Pair<'_, Rule>, source: &str) -> Result<ObjectFlagOverrides
             "read_on_init" => &mut flags.read_on_init,
             other => return Err(error_at(source, span(&name), format!("unknown object flag `{other}`"))),
         };
+
         set_once(slot, enabled, name.as_str(), span(&name), source)?;
     }
+
     Ok(flags)
 }
 
@@ -843,6 +954,8 @@ fn is_keyword(rule: Rule) -> bool {
             | Rule::kw_security
             | Rule::kw_area
             | Rule::kw_line
+            | Rule::kw_segment
+            | Rule::kw_coupler
             | Rule::kw_medium
             | Rule::kw_domain
             | Rule::kw_project_installation_id
@@ -891,9 +1004,11 @@ fn canonical_dpt(value: &str, value_span: SourceSpan, source: &str) -> Result<St
     let (main, sub) = value.split_once('.').expect("DPT grammar supplies a dot");
     let main: u16 = main.parse().map_err(|_| error_at(source, value_span, "DPT main number is too large"))?;
     let sub: u16 = sub.parse().expect("DPT subtype is at most three digits");
+
     if main > 999 || sub > 999 {
         return Err(error_at(source, value_span, "DPT components must fit three decimal digits"));
     }
+
     Ok(format!("{main}.{sub:03}"))
 }
 
@@ -918,11 +1033,14 @@ fn unquote(pair: Pair<'_, Rule>, source: &str) -> Result<String, ParseError> {
     let raw = pair.as_str();
     let mut value = String::new();
     let mut chars = raw[1..raw.len() - 1].chars();
+
     while let Some(character) = chars.next() {
         if character != '\\' {
             value.push(character);
+
             continue;
         }
+
         let escaped = chars.next().expect("grammar rejects trailing escapes");
         value.push(match escaped {
             'n' => '\n',
@@ -933,6 +1051,7 @@ fn unquote(pair: Pair<'_, Rule>, source: &str) -> Result<String, ParseError> {
             _ => return Err(error_at(source, span(&pair), "unsupported string escape")),
         });
     }
+
     Ok(value)
 }
 
@@ -955,28 +1074,42 @@ fn parse_serial(input: &str) -> Result<[u8; 6], &'static str> {
     if compact.len() != 12 || !compact.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("serial number must contain 12 hexadecimal digits, optionally with a manufacturer separator");
     }
+
     let mut serial = [0; 6];
+
     for (index, byte) in serial.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&compact[index * 2..index * 2 + 2], 16).map_err(|_| "invalid serial number")?;
     }
+
     Ok(serial)
 }
 
 fn parse_domain_address(input: &str, medium: Medium) -> Result<DomainAddress, &'static str> {
     match medium {
+        Medium::Pl110 => {
+            if input.len() != 2 || !input.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err("PL110 domain address must be two hexadecimal digits");
+            }
+
+            Ok(DomainAddress::Pl(u8::from_str_radix(input, 16).map_err(|_| "invalid PL110 domain address")?))
+        }
         Medium::Rf => {
             if !input.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b':') {
                 return Err("RF domain address may contain only hexadecimal digits and colons");
             }
+
             let compact = input.replace(':', "");
             if compact.len() != 12 {
                 return Err("RF domain address must contain twelve hexadecimal digits");
             }
+
             let mut domain = [0; 6];
+
             for (index, byte) in domain.iter_mut().enumerate() {
                 *byte = u8::from_str_radix(&compact[index * 2..index * 2 + 2], 16)
                     .map_err(|_| "invalid RF domain address")?;
             }
+
             Ok(DomainAddress::Rf(domain))
         }
         Medium::Ip => Ok(DomainAddress::Ip(parse_ipv4(input)?)),
@@ -996,6 +1129,7 @@ fn parse_unique_ip_service(
     slot: &mut Option<IpServiceSecurity>,
 ) -> Result<(), ParseError> {
     let value = meaningful(item).next().expect("grammar supplies IP service security");
+
     let parsed = match value.as_str() {
         "plain" => IpServiceSecurity::Plain,
         "secure" => IpServiceSecurity::Secure,
@@ -1010,6 +1144,7 @@ fn parse_unique_ip_service(
     if slot.replace(parsed).is_some() {
         return Err(error_at(source, device_span, format!("a device may declare {name} only once")));
     }
+
     Ok(())
 }
 

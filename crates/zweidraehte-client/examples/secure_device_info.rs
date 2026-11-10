@@ -66,14 +66,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
     let mut security = SecurityStore::new();
-    if let Some((path, password)) = args.keyring.as_deref().zip(args.keyring_password.as_deref()) {
-        let keyring = Keyring::load(path, password)?;
-        let imported = security.import_keyring(&keyring)?;
+
+    let keyring = match args.keyring.as_deref().zip(args.keyring_password.as_deref()) {
+        Some((path, password)) => Some(Keyring::load(path, password)?),
+        None => None,
+    };
+
+    if let Some(keyring) = &keyring {
+        let imported = security.import_keyring(keyring)?;
         println!("Keyring '{}': imported {} secure device(s).", keyring.project, imported);
     } else {
         if args.tool_key.is_none() && args.fdsk.is_none() {
             return Err("one of --tool-key / --fdsk (or --keyring) is required".into());
         }
+
         let serial = args.serial.ok_or("--serial is required with manual key material")?;
         security.set_device_security(
             args.ia,
@@ -86,9 +92,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let bus = KnxBus::builder().with_security(security).connect(&args.target.to_target()).await?;
+    let target = args.target.to_target(keyring.as_ref())?;
+    let bus = KnxBus::builder().with_security(security).connect(&target).await?;
 
     println!("Connecting securely to {} (S-A_Sync handshake)...", args.ia);
+
     let mut dev = bus.connect_device(args.ia).await?;
     println!("Secure connection established.");
 
@@ -99,12 +107,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  Device descriptor: {:02X?}", descriptor);
 
     let order_info = dev.property_read(PropertyAddress::indexed(0, 15)?, 1, 1).await;
+
     match order_info {
         Ok(info) => println!("  PID_ORDER_INFO:    {:02X?}", info),
         Err(e) => println!("  PID_ORDER_INFO:    <not readable: {e}>"),
     }
 
     dev.close().await?;
+
     bus.disconnect().await?;
+
     Ok(())
 }

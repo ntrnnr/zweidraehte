@@ -6,7 +6,7 @@
 
 use super::revision::FileRevision;
 use super::session::LockedProjectStore;
-use crate::configuration::ErrorDetail;
+use crate::project::ErrorDetail;
 use crate::project::error::{Error, Result};
 use crate::security::Keyring;
 use std::collections::BTreeMap;
@@ -231,6 +231,7 @@ impl KeyringImportPlan {
             if imported.sequence_number > 0xFFFF_FFFF_FFFF {
                 return Err(Error::KeyringImport(ErrorDetail::new("ETS sender sequence number exceeds 48 bits")));
             }
+
             if imported.sequence_number > 0 {
                 events.push(ProjectEvent::ObserveSender {
                     sender: SenderIdentity::UnmanagedAddress(sender.address.to_string()),
@@ -325,19 +326,24 @@ pub(super) fn select_keyring_device(
     policy: DeviceMatchPolicy,
 ) -> Result<Option<(usize, &KeyringDevice)>> {
     let Some(keyring) = keyring else { return Ok(None) };
+
     if let Some(serial) = serial {
         let mut matches = keyring.devices.iter().enumerate().filter(|(_, device)| device.serial == Some(serial));
         let selected = matches.next();
+
         if matches.next().is_some() {
             return Err(Error::KeyringImport(ErrorDetail::new(format!(
                 "ETS keyring contains multiple devices with serial {}",
                 format_serial(&serial)
             ))));
         }
+
         if policy == DeviceMatchPolicy::Import {
             return Ok(selected);
         }
+
         let at_desired = unique_at_address(keyring, desired_address)?;
+
         if selected.is_some() {
             // A serial match must not bypass conflicting ownership of the
             // address being assigned, whichever order the entries have.
@@ -346,10 +352,13 @@ pub(super) fn select_keyring_device(
                     "ETS keyring assigns the desired individual address to a different serial number",
                 )));
             }
+
             return Ok(selected);
         }
+
         return Ok(at_desired);
     }
+
     unique_at_address(keyring, desired_address)
 }
 
@@ -358,11 +367,13 @@ pub(super) fn select_keyring_device(
 fn unique_at_address(keyring: &Keyring, address: IndividualAddress) -> Result<Option<(usize, &KeyringDevice)>> {
     let mut matches = keyring.devices.iter().enumerate().filter(|(_, device)| device.individual_address == address);
     let selected = matches.next();
+
     if matches.next().is_some() {
         return Err(Error::KeyringImport(ErrorDetail::new(format!(
             "ETS keyring repeats individual address {address}"
         ))));
     }
+
     Ok(selected)
 }
 

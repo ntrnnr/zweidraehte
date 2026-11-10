@@ -7,6 +7,22 @@
 //!
 //! ```text
 //! --server, -s <ip:port>   KNX/IP interface (tunneling)
+//! --routing=IA[@GROUP][%IFADDR]
+//!                          KNXnet/IP routing, sending from individual
+//!                          address IA on multicast GROUP (default
+//!                          224.0.23.12) through the host interface with
+//!                          address IFADDR (default: the multicast route's),
+//!                          e.g. --routing=1.0.250 or --routing=1.0.250%127.0.0.1
+//! --secure-routing=IA[@GROUP][%IFADDR]
+//!                          KNX IP Secure routing, as --routing, with the
+//!                          backbone key, latency tolerance and (without
+//!                          @GROUP) multicast address of the ETS keyring
+//! --secure-tunnel=IA@HOST[:PORT]
+//!                          KNX IP Secure tunnelling on tunnelling address
+//!                          IA of the interface at HOST (port 3671), with
+//!                          the user, password and authentication code the
+//!                          ETS keyring holds for IA, e.g.
+//!                          --secure-tunnel=1.1.250@192.168.1.100
 //! --usb[=VID:PID]          KNX USB interface (first known one, or by
 //!                          hex VID:PID, e.g. --usb=147B:5120)
 //!
@@ -19,17 +35,37 @@
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 
+use crate::connector::{KeyringRoutingError, KeyringTunnelError};
 use crate::security::{Keyring, KnxKeysError};
-use crate::{BusTarget, IndividualAddress, UsbSelector};
+use crate::{BusTarget, IndividualAddress, RoutingSecurity, RoutingTarget, SecureTunnelTarget, UsbSelector};
 
-/// Bus-target flags shared by every consumer. Exactly one of the two
-/// access paths must be given (clap enforces the group).
+/// The default KNXnet/IP port (03/08/02 §8.6.3.3).
+const KNXNETIP_PORT: u16 = 3671;
+
+/// Bus-target flags shared by every consumer. Exactly one access path
+/// must be given (clap enforces the group).
 #[derive(Debug, clap::Args)]
 #[group(required = true, multiple = false)]
 pub struct TargetArgs {
     /// KNX/IP interface address (tunneling), e.g. 192.168.1.100:3671
     #[arg(short, long)]
     server: Option<SocketAddrV4>,
+
+    /// KNXnet/IP routing: the individual address to send from, the multicast
+    /// group (default 224.0.23.12) and the host interface's address, e.g.
+    /// 1.0.250, 1.0.250@239.192.0.1 or 1.0.250%192.168.1.20
+    #[arg(long, value_name = "IA[@GROUP][%IFADDR]", value_parser = parse_routing_target)]
+    routing: Option<RoutingTarget>,
+
+    /// KNX IP Secure routing: as --routing, with the backbone key, latency
+    /// tolerance and (without @GROUP) multicast address from the ETS keyring
+    #[arg(long, value_name = "IA[@GROUP][%IFADDR]", value_parser = parse_secure_routing)]
+    secure_routing: Option<SecureRoutingArg>,
+
+    /// KNX IP Secure tunnelling: the tunnelling address and the interface,
+    /// with credentials from the ETS keyring, e.g. 1.1.250@192.168.1.100
+    #[arg(long, value_name = "IA@HOST[:PORT]", value_parser = parse_secure_tunnel)]
+    secure_tunnel: Option<SecureTunnelArg>,
 
     /// KNX USB interface: first known one, or a hex VID:PID (e.g. --usb=147B:5120)
     #[arg(long, value_name = "VID:PID", num_args = 0..=1, require_equals = true,
@@ -38,12 +74,16 @@ pub struct TargetArgs {
 }
 
 impl TargetArgs {
-    pub fn to_target(&self) -> BusTarget {
-        match (&self.server, &self.usb) {
-            (Some(addr), _) => BusTarget::Ip(*addr),
-            (None, Some(selector)) => BusTarget::Usb(selector.clone()),
-            (None, None) => unreachable!("clap group requires one target flag"),
-        }
+    /// The selected bus target. A secure tunnel takes its credentials from
+    /// `keyring`; see [`wants_keyring`](Self::wants_keyring).
+    pub fn to_target(&self, keyring: Option<&Keyring>) -> Result<BusTarget, TargetArgsError> {
+        select_target(&self.server, &self.routing, &self.secure_routing, &self.secure_tunnel, &self.usb, keyring)
+            .map(|target| target.expect("clap group requires one target flag"))
+    }
+
+    /// Whether the selected target needs the ETS keyring.
+    pub fn wants_keyring(&self) -> bool {
+        self.secure_routing.is_some() || self.secure_tunnel.is_some()
     }
 }
 
@@ -56,6 +96,22 @@ pub struct OptionalTargetArgs {
     #[arg(short, long)]
     server: Option<SocketAddrV4>,
 
+    /// KNXnet/IP routing: the individual address to send from, the multicast
+    /// group (default 224.0.23.12) and the host interface's address, e.g.
+    /// 1.0.250, 1.0.250@239.192.0.1 or 1.0.250%192.168.1.20
+    #[arg(long, value_name = "IA[@GROUP][%IFADDR]", value_parser = parse_routing_target)]
+    routing: Option<RoutingTarget>,
+
+    /// KNX IP Secure routing: as --routing, with the backbone key, latency
+    /// tolerance and (without @GROUP) multicast address from the ETS keyring
+    #[arg(long, value_name = "IA[@GROUP][%IFADDR]", value_parser = parse_secure_routing)]
+    secure_routing: Option<SecureRoutingArg>,
+
+    /// KNX IP Secure tunnelling: the tunnelling address and the interface,
+    /// with credentials from the ETS keyring, e.g. 1.1.250@192.168.1.100
+    #[arg(long, value_name = "IA@HOST[:PORT]", value_parser = parse_secure_tunnel)]
+    secure_tunnel: Option<SecureTunnelArg>,
+
     /// KNX USB interface: first known one, or a hex VID:PID (e.g. --usb=147B:5120)
     #[arg(long, value_name = "VID:PID", num_args = 0..=1, require_equals = true,
           default_missing_value = "auto", value_parser = parse_usb_selector)]
@@ -63,13 +119,80 @@ pub struct OptionalTargetArgs {
 }
 
 impl OptionalTargetArgs {
-    pub fn to_target(&self) -> Option<BusTarget> {
-        match (&self.server, &self.usb) {
-            (Some(addr), _) => Some(BusTarget::Ip(*addr)),
-            (None, Some(selector)) => Some(BusTarget::Usb(selector.clone())),
-            (None, None) => None,
-        }
+    /// The selected bus target, if any. A secure tunnel takes its
+    /// credentials from `keyring`; see [`wants_keyring`](Self::wants_keyring).
+    pub fn to_target(&self, keyring: Option<&Keyring>) -> Result<Option<BusTarget>, TargetArgsError> {
+        select_target(&self.server, &self.routing, &self.secure_routing, &self.secure_tunnel, &self.usb, keyring)
     }
+
+    /// Whether the selected target needs the ETS keyring.
+    pub fn wants_keyring(&self) -> bool {
+        self.secure_routing.is_some() || self.secure_tunnel.is_some()
+    }
+}
+
+/// The `--secure-routing` value: as `--routing`, but the group is left to
+/// the keyring when not given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecureRoutingArg {
+    pub target: RoutingTarget,
+    pub explicit_group: bool,
+}
+
+/// The `--secure-tunnel` value: a tunnelling address and its interface.
+// TODO: flags for a user ID, password and authentication code, for
+// interfaces commissioned without an ETS keyring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecureTunnelArg {
+    pub tunnel_address: IndividualAddress,
+    pub server: SocketAddrV4,
+}
+
+/// A selected bus target that cannot be opened as given.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum TargetArgsError {
+    #[error("--secure-routing and --secure-tunnel take their keys from an ETS keyring; give --keyring")]
+    MissingKeyring,
+    #[error(transparent)]
+    Keyring(#[from] KeyringTunnelError),
+    #[error(transparent)]
+    Routing(#[from] KeyringRoutingError),
+}
+
+/// The target of whichever flag clap's group let through.
+fn select_target(
+    server: &Option<SocketAddrV4>,
+    routing: &Option<RoutingTarget>,
+    secure_routing: &Option<SecureRoutingArg>,
+    secure_tunnel: &Option<SecureTunnelArg>,
+    usb: &Option<UsbSelector>,
+    keyring: Option<&Keyring>,
+) -> Result<Option<BusTarget>, TargetArgsError> {
+    Ok(Some(match (server, routing, secure_routing, secure_tunnel, usb) {
+        (Some(addr), ..) => BusTarget::Ip(*addr),
+        (None, Some(target), ..) => BusTarget::IpRouting(*target),
+        (None, None, Some(secure), ..) => {
+            let keyring = keyring.ok_or(TargetArgsError::MissingKeyring)?;
+            let (security, group) = RoutingSecurity::from_keyring(keyring)?;
+            let mut target = secure.target;
+
+            if !secure.explicit_group
+                && let Some(group) = group
+            {
+                target.group = group;
+            }
+
+            target.security = Some(security);
+            BusTarget::IpRouting(target)
+        }
+        (None, None, None, Some(secure), _) => {
+            let keyring = keyring.ok_or(TargetArgsError::MissingKeyring)?;
+            BusTarget::IpSecureTunnel(SecureTunnelTarget::from_keyring(secure.server, keyring, secure.tunnel_address)?)
+        }
+        (None, None, None, None, Some(selector)) => BusTarget::Usb(selector.clone()),
+        (None, None, None, None, None) => return Ok(None),
+    }))
 }
 
 /// Security inputs shared by commissioning frontends.
@@ -120,10 +243,63 @@ fn parse_usb_selector(s: &str) -> Result<UsbSelector, String> {
     if s == "auto" {
         return Ok(UsbSelector::AutoDiscover);
     }
+
     let (vid, pid) = s.split_once(':').ok_or_else(|| format!("'{}': expected VID:PID in hex", s))?;
     let vendor_id = u16::from_str_radix(vid, 16).map_err(|_| format!("'{}': VID is not hex", vid))?;
     let product_id = u16::from_str_radix(pid, 16).map_err(|_| format!("'{}': PID is not hex", pid))?;
+
     Ok(UsbSelector::VidPid { vendor_id, product_id })
+}
+
+/// The `--routing` value: `IA[@GROUP][%IFADDR]`.
+fn parse_routing_target(s: &str) -> Result<RoutingTarget, String> {
+    let (s, interface) = match s.split_once('%') {
+        Some((s, interface)) => (s, Some(interface)),
+        None => (s, None),
+    };
+
+    let (address, group) = match s.split_once('@') {
+        Some((address, group)) => (address, Some(group)),
+        None => (s, None),
+    };
+
+    let mut target = RoutingTarget::new(parse_ia(address)?);
+
+    if let Some(interface) = interface {
+        target.interface =
+            interface.parse().map_err(|_| format!("'{interface}': expected the interface's IPv4 address"))?;
+    }
+
+    if let Some(group) = group {
+        target.group = group.parse().map_err(|_| format!("'{group}': expected an IPv4 multicast address"))?;
+        if !target.group.is_multicast() {
+            return Err(format!("'{group}' is not a multicast address"));
+        }
+    }
+
+    Ok(target)
+}
+
+/// The `--secure-routing` value: `IA[@GROUP][%IFADDR]`, as `--routing`.
+fn parse_secure_routing(s: &str) -> Result<SecureRoutingArg, String> {
+    let explicit_group = s.split_once('%').map_or(s, |(s, _)| s).contains('@');
+    Ok(SecureRoutingArg { target: parse_routing_target(s)?, explicit_group })
+}
+
+/// The `--secure-tunnel` value: `IA@HOST[:PORT]`.
+fn parse_secure_tunnel(s: &str) -> Result<SecureTunnelArg, String> {
+    let (address, server) =
+        s.split_once('@').ok_or_else(|| format!("'{s}': expected the tunnelling address, '@' and the interface"))?;
+
+    let server = match server.parse::<SocketAddrV4>() {
+        Ok(server) => server,
+        Err(_) => SocketAddrV4::new(
+            server.parse().map_err(|_| format!("'{server}': expected an IPv4 address with an optional port"))?,
+            KNXNETIP_PORT,
+        ),
+    };
+
+    Ok(SecureTunnelArg { tunnel_address: parse_ia(address)?, server })
 }
 
 /// Parse an individual address in `area.line.device` notation.
@@ -134,6 +310,7 @@ pub fn parse_ia(s: &str) -> Result<IndividualAddress, String> {
 /// Parse a hex string of arbitrary even length.
 pub fn parse_hex_vec(s: &str) -> Result<Vec<u8>, String> {
     let s = s.trim();
+
     // Byte-pair slicing is safe only after excluding multibyte characters.
     if !s.is_ascii() {
         return Err(format!("'{s}': not hex"));
@@ -141,6 +318,7 @@ pub fn parse_hex_vec(s: &str) -> Result<Vec<u8>, String> {
     if !s.len().is_multiple_of(2) {
         return Err("odd number of hex chars".into());
     }
+
     (0..s.len() / 2)
         .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| format!("'{s}': not hex")))
         .collect()
@@ -150,6 +328,7 @@ pub fn parse_hex_vec(s: &str) -> Result<Vec<u8>, String> {
 pub fn parse_hex_array<const N: usize>(s: &str) -> Result<[u8; N], String> {
     let bytes = parse_hex_vec(s)?;
     let len = bytes.len();
+
     bytes.try_into().map_err(|_| format!("expected {} hex chars, got {}", N * 2, len * 2))
 }
 
@@ -186,5 +365,71 @@ mod tests {
         assert_eq!(parse_hex_vec("abc"), Err("odd number of hex chars".into()));
         assert!(parse_hex_vec("0g").is_err());
         assert!(parse_hex_array::<2>("00aBfF").is_err());
+    }
+
+    #[test]
+    fn a_routing_target_names_its_address_and_optionally_its_group() {
+        let target = parse_routing_target("1.0.250").expect("address alone");
+        assert_eq!(target, RoutingTarget::new(IndividualAddress::new(1, 0, 250)));
+
+        let target = parse_routing_target("1.0.250@239.192.0.1").expect("address and group");
+        assert_eq!(target.group, std::net::Ipv4Addr::new(239, 192, 0, 1));
+        assert!(parse_routing_target("1.0.250@192.168.1.1").is_err());
+
+        let target = parse_routing_target("1.0.250@239.192.0.1%127.0.0.1").expect("with an interface");
+        assert_eq!(
+            (target.group, target.interface),
+            (std::net::Ipv4Addr::new(239, 192, 0, 1), std::net::Ipv4Addr::LOCALHOST)
+        );
+        assert!(parse_routing_target("1.0.250%eth0").is_err());
+        assert!(parse_routing_target("250").is_err());
+    }
+
+    #[test]
+    fn a_secure_tunnel_names_its_tunnelling_address_and_its_interface() {
+        let tunnel_address = IndividualAddress::new(1, 1, 250);
+        let target = parse_secure_tunnel("1.1.250@192.168.1.100").expect("default port");
+        assert_eq!(target, SecureTunnelArg {
+            tunnel_address,
+            server: "192.168.1.100:3671".parse().expect("literal address")
+        });
+
+        let target = parse_secure_tunnel("1.1.250@192.168.1.100:3700").expect("explicit port");
+        assert_eq!(target.server.port(), 3700);
+
+        for invalid in ["192.168.1.100", "1.1.250@", "1.1.250@host.example", "250@192.168.1.100"] {
+            assert!(parse_secure_tunnel(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn secure_routing_leaves_the_group_to_the_keyring_unless_given() {
+        let implicit = parse_secure_routing("1.0.250%127.0.0.2").expect("no group");
+        assert!(!implicit.explicit_group);
+        assert_eq!(implicit.target.interface, std::net::Ipv4Addr::new(127, 0, 0, 2));
+
+        let explicit = parse_secure_routing("1.0.250@239.192.0.1").expect("a group");
+        assert!(explicit.explicit_group);
+        assert!(parse_secure_routing("1.0.250@10.0.0.1").is_err());
+    }
+
+    #[test]
+    fn a_secure_tunnel_needs_the_keyring() {
+        let secure = Some(SecureTunnelArg {
+            tunnel_address: IndividualAddress::new(1, 1, 250),
+            server: "192.168.1.100:3671".parse().expect("literal address"),
+        });
+
+        assert!(matches!(
+            select_target(&None, &None, &None, &secure, &None, None),
+            Err(TargetArgsError::MissingKeyring)
+        ));
+        assert!(matches!(select_target(&None, &None, &None, &None, &None, None), Ok(None)));
+
+        let routing = Some(parse_secure_routing("1.0.250%127.0.0.2").expect("secure routing"));
+        assert!(matches!(
+            select_target(&None, &None, &routing, &None, &None, None),
+            Err(TargetArgsError::MissingKeyring)
+        ));
     }
 }

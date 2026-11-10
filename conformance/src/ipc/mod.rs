@@ -8,6 +8,7 @@
 //! - [`protocol`] — the message types, pure serde
 //! - [`framing`] — length-prefixed postcard over a `UnixStream`
 //! - [`shm`] — the mmap region that survives a DUT respawn
+//! - [`datagram`] — the UDP datagrams a KNX/IP DUT exchanges as frames
 //! - [`ip_secure`] — the one DUT that uses none of the above, and the
 //!   env vars and key material that stand in for them
 //!
@@ -31,6 +32,7 @@
 //! `--no-default-features`, and a link that only resolves half the time
 //! is worse than none.)
 
+pub mod datagram;
 pub mod framing;
 pub mod ip_secure;
 pub mod protocol;

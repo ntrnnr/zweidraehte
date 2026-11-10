@@ -429,6 +429,10 @@ impl StackState for ConformanceSystem7State {
         self.inner.identity()
     }
 
+    fn manufacturer_id(&self) -> u16 {
+        self.inner.manufacturer_id()
+    }
+
     fn max_apdu_length(&self) -> u16 {
         device_info::MAX_APDU_LENGTH
     }

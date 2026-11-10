@@ -18,6 +18,12 @@ pub enum BusError {
     #[error("tunnel disconnected by server")]
     Disconnected,
 
+    #[error("KNX IP Secure session to {addr}: {error}")]
+    SecureSession { addr: SocketAddrV4, error: crate::connector::SecureError },
+
+    #[error("connection to {0} closed by the server")]
+    ConnectionClosed(SocketAddrV4),
+
     #[error("connection lost: heartbeat unanswered")]
     HeartbeatLost,
 

@@ -1,0 +1,53 @@
+//! Resolve the couplers between the tool and a project device. The topology
+//! determines their order. Each coupler's project data supplies its media, features,
+//! and credentials.
+
+use zweidraehte_download::path::{
+    CommunicationPath, CouplerFeatures, Interface, RouterFacts, communication_path_with, local_segment,
+};
+use zweidraehte_project::{AuthoredProject, Medium, ProjectDeviceId};
+
+use super::{BatchSelection, ProjectPlanner, ProjectTask, Result};
+
+/// The mask of a KNXnet/IP router, whose primary side is the IP network.
+const IP_ROUTER_MASK: &str = "MV-091A";
+
+/// The couplers between `interface` and `target`, tool side first, each
+/// described by its own project device: the project session plans it.
+pub(super) fn communication_path(
+    project: &AuthoredProject,
+    planner: &ProjectPlanner<'_>,
+    interface: Interface,
+    target: &ProjectDeviceId,
+) -> Result<CommunicationPath> {
+    if local_segment(project, interface).is_none() {
+        log::warn!(
+            "the project places no segment of medium {:?} and domain {:?} at the interface's address {}; \
+             no coupler on the way is opened",
+            interface.medium,
+            interface.domain,
+            interface.address
+        );
+    }
+
+    communication_path_with(project, interface, target, |router| {
+        let plan = planner.plan(std::slice::from_ref(router), BatchSelection::Selected, ProjectTask::Update)?;
+        let router = plan.device(router).expect("the router was planned");
+        let product = router.device().product();
+        let options = product.programming_options();
+
+        Ok(RouterFacts {
+            primary: (product.mask_version_id() == IP_ROUTER_MASK).then_some(Medium::Ip),
+            features: CouplerFeatures {
+                ip_system_broadcast: options.supports_ip_system_broadcast().value,
+                extended_property_services: options.supports_extended_property_services().value,
+                // TODO: RF Multi, from the hardware's RF transmit
+                // capabilities; it only matters to RF Multi switching.
+                rf_multi: false,
+                secure_sbc: options.is_secure_enabled().value,
+            },
+            tool_key: router.device().key_material().tool_key().copied(),
+            access_key: router.access_key(),
+        })
+    })
+}

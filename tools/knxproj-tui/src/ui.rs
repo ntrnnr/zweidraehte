@@ -15,7 +15,7 @@ use ratatui_image::{FilterType, Resize, StatefulImage, protocol::StatefulProtoco
 use crate::app::keep_selection_visible;
 use crate::app::{
     App, ContentItem, DetailField, DeviceOperation, EditMode, Focus, MainTab, ParameterTable, ProgrammingTarget,
-    WidgetType, image_requirements_label,
+    WidgetType,
 };
 use crate::catalog_view::{CatalogAddField, CatalogDialogMode, ProjectCatalogDialog};
 use crate::project_view::ProjectNavigationTarget;
@@ -105,12 +105,14 @@ fn render_project_navigation(frame: &mut Frame, area: Rect, app: &App) {
     let navigation = app.project_navigation().expect("project navigation presence checked");
     let focused = app.navigation().focus == Focus::Project;
     let sections = Layout::vertical([Constraint::Percentage(58), Constraint::Percentage(42)]).split(area);
+
     let border = if focused { Color::Yellow } else { Color::DarkGray };
 
     let topology_block =
         Block::default().borders(Borders::ALL).border_style(Style::default().fg(border)).title(" Topology ");
     let topology_inner = topology_block.inner(sections[0]);
     frame.render_widget(topology_block, sections[0]);
+
     let selected = navigation.selected_target();
     let selected_topology_row = navigation.topology.iter().position(|row| {
         row.target.as_ref().is_some_and(|device| selected == Some(&ProjectNavigationTarget::Device(device.clone())))
@@ -124,6 +126,7 @@ fn render_project_navigation(frame: &mut Frame, area: Rect, app: &App) {
                 .as_ref()
                 .is_some_and(|device| selected == Some(&ProjectNavigationTarget::Device(device.clone())));
             let is_active = row.target.as_ref() == Some(&navigation.active_device);
+
             let style = if is_selected && focused {
                 Style::default().bg(Color::DarkGray).fg(Color::White)
             } else if row.target.is_none() {
@@ -135,6 +138,7 @@ fn render_project_navigation(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 Style::default().fg(Color::White)
             };
+
             let marker = if is_active {
                 "● "
             } else if row.target.is_some() {
@@ -142,29 +146,35 @@ fn render_project_navigation(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 ""
             };
+
             let secured = row.target.as_ref().is_some_and(|device| app.project_device_secured(device));
             let device_line = Line::from(Span::styled(
                 format!("{}{}{}{}", "  ".repeat(row.depth), marker, row.label, if secured { " 🔒" } else { "" }),
                 style,
             ));
+
             if row.inactive {
                 return ListItem::new(device_line);
             }
 
             let Some(device) = row.target.as_ref() else { return ListItem::new(device_line) };
+
             let status = app.project_programming_status(device);
-            let requirements = app.project_programming_requirements(device);
+            let unbuildable = app.project_unbuildable_reason(device);
             let mut lines = vec![
                 device_line,
-                programming_status_line_with_requirements(row.depth + 2, status, !requirements.is_empty()),
+                programming_status_line_with_requirements(row.depth + 2, status, unbuildable.is_some()),
             ];
-            if !requirements.is_empty() {
+
+            if let Some(reason) = unbuildable {
                 lines.push(Line::from(Span::styled(
-                    format!("{}Needs: {}", "  ".repeat(row.depth + 2), image_requirements_label(requirements)),
+                    format!("{}Needs: {reason}", "  ".repeat(row.depth + 2)),
                     Style::default().fg(Color::Yellow),
                 )));
             }
+
             let item = ListItem::new(lines);
+
             if is_selected && focused { item.style(Style::default().bg(Color::DarkGray)) } else { item }
         })
         .collect::<Vec<_>>();
@@ -175,22 +185,27 @@ fn render_project_navigation(frame: &mut Frame, area: Rect, app: &App) {
         Block::default().borders(Borders::ALL).border_style(Style::default().fg(border)).title(" Group addresses ");
     let net_inner = net_block.inner(sections[1]);
     frame.render_widget(net_block, sections[1]);
+
     let selected_net_row =
         navigation.nets.iter().position(|row| selected == Some(&ProjectNavigationTarget::Net(row.id.clone())));
+
     let editing_net = match &app.navigation().edit_mode {
         EditMode::NetNameInput { net, buffer, cursor } => Some((net, buffer, *cursor)),
         _ => None,
     };
+
     let nets = navigation
         .nets
         .iter()
         .map(|row| {
             let is_selected = selected == Some(&ProjectNavigationTarget::Net(row.id.clone()));
+
             let style = if is_selected && focused {
                 Style::default().bg(Color::DarkGray).fg(Color::White)
             } else {
                 Style::default().fg(Color::White)
             };
+
             let label = if let Some((_, buffer, cursor)) = editing_net.filter(|(net, _, _)| *net == &row.id) {
                 let mut value = buffer.clone();
                 value.insert(cursor, '▏');
@@ -198,9 +213,11 @@ fn render_project_navigation(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 row.label.clone()
             };
+
             ListItem::new(Line::from(Span::styled(label, style)))
         })
         .collect::<Vec<_>>();
+
     if nets.is_empty() {
         frame
             .render_widget(Paragraph::new("No group addresses").style(Style::default().fg(Color::DarkGray)), net_inner);
@@ -266,6 +283,7 @@ fn render_project_overview(frame: &mut Frame, app: &App) {
 fn render_key_editor(frame: &mut Frame, app: &App) {
     let area = centered_rect(84, 72, frame.area());
     frame.render_widget(Clear, area);
+
     let editor = app.key_editor().expect("key-editor presence checked");
     let mut lines = editor
         .entries
@@ -273,16 +291,19 @@ fn render_key_editor(frame: &mut Frame, app: &App) {
         .enumerate()
         .map(|(index, entry)| {
             let marker = if index == editor.selected { ">" } else { " " };
+
             Line::from(format!("{marker} {:<42} {}", entry.label, entry.status))
         })
         .collect::<Vec<_>>();
     lines.push(Line::from(""));
+
     if let Some(input) = &editor.input {
         lines.push(Line::from(format!("Key: {}", "*".repeat(input.chars().count()))));
         lines.push(Line::from("Enter saves atomically; Esc clears this input"));
     } else {
         lines.push(Line::from("Enter edits; K/Esc closes. Existing identities cannot be overwritten."));
     }
+
     let paragraph = Paragraph::new(lines)
         .block(Block::default().borders(Borders::ALL).title(" Project keys (masked) "))
         .wrap(Wrap { trim: false });
@@ -311,12 +332,15 @@ fn render_project_catalog_browser<S: Clone>(frame: &mut Frame, area: Rect, dialo
         .title(" Add project device — imported package catalog ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
+
     if inner.width == 0 || inner.height == 0 {
         return;
     }
 
     let footer_height = if dialog.notice().is_some() { 3 } else { 1 };
+
     let vertical = Layout::vertical([Constraint::Min(1), Constraint::Length(footer_height)]).split(inner);
+
     let body = if vertical[0].width >= 72 {
         Layout::horizontal([Constraint::Percentage(53), Constraint::Percentage(47)]).split(vertical[0])
     } else {
@@ -326,6 +350,7 @@ fn render_project_catalog_browser<S: Clone>(frame: &mut Frame, area: Rect, dialo
     let list_block = Block::default().borders(Borders::ALL).title(" Catalog ");
     let list_inner = list_block.inner(body[0]);
     frame.render_widget(list_block, body[0]);
+
     let visible = usize::from(list_inner.height.max(1));
     let offset = dialog.scroll_offset_for(visible);
     let items = dialog
@@ -342,9 +367,11 @@ fn render_project_catalog_browser<S: Clone>(frame: &mut Frame, area: Rect, dialo
             } else {
                 Style::default().fg(Color::White)
             };
+
             ListItem::new(Line::from(Span::styled(format!("{}{}{}", "  ".repeat(row.depth), prefix, row.label), style)))
         })
         .collect::<Vec<_>>();
+
     if items.is_empty() {
         frame.render_widget(
             Paragraph::new("No instantiable Catalog.xml entries are present in the imported packages")
@@ -363,6 +390,7 @@ fn render_project_catalog_browser<S: Clone>(frame: &mut Frame, area: Rect, dialo
     let details_block = Block::default().borders(Borders::ALL).title(" Exact package relation ");
     let details_inner = details_block.inner(body[1]);
     frame.render_widget(details_block, body[1]);
+
     let details = dialog.selected_leaf().map_or_else(
         || {
             vec![Line::from(Span::styled(
@@ -388,6 +416,7 @@ fn render_project_catalog_browser<S: Clone>(frame: &mut Frame, area: Rect, dialo
             Style::default().fg(Color::Cyan),
         ))]
     };
+
     frame.render_widget(Paragraph::new(footer).wrap(Wrap { trim: false }), vertical[1]);
 }
 
@@ -695,8 +724,10 @@ fn render_param_content(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.product_view().content_items.is_empty() {
         let empty = Paragraph::new("No parameters").style(Style::default().fg(Color::DarkGray));
         frame.render_widget(empty, inner);
+
         return;
     }
+
     // Render manually because pictures, separators, and authored multi-line
     // parameter labels may occupy more than one terminal row.
     let label_width = parameter_label_width(
@@ -736,6 +767,7 @@ fn render_param_content(frame: &mut Frame, area: Rect, app: &mut App) {
         .take(inner.height as usize)
         .map(|(i, item)| {
             let is_selected = i == app.navigation().selected_content_idx && focused;
+
             match item {
                 ContentItem::Picture { ref_id, text, alignment } => {
                     (i, is_selected, Some((ref_id.clone(), text.clone(), alignment.clone())), None, None)
@@ -752,6 +784,7 @@ fn render_param_content(frame: &mut Frame, area: Rect, app: &mut App) {
     // Second pass: render. Items may span several rows (pictures, wrapped
     // separator paragraphs).
     let mut y_offset = 0u16;
+
     for (_i, is_selected, picture_ref, table, lines) in items_to_render {
         if y_offset >= inner.height {
             break;
@@ -802,6 +835,7 @@ fn render_param_content(frame: &mut Frame, area: Rect, app: &mut App) {
                 if y_offset >= inner.height {
                     break;
                 }
+
                 let item_area = Rect { x: inner.x, y: inner.y + y_offset, width: inner.width, height: 1 };
                 frame.render_widget(Paragraph::new(line), item_area);
                 y_offset += 1;
@@ -1197,10 +1231,12 @@ fn render_picture_item(
 #[cfg(any(feature = "images", test))]
 fn fit_picture_cells(cols: u16, rows: u16, max_cols: u16, max_rows: u16) -> (u16, u16) {
     let cols = cols.min(max_cols);
+
     let rows = rows.max(1);
     if rows <= max_rows {
         return (cols, rows);
     }
+
     if max_rows == 0 {
         return (0, 0);
     }
@@ -1586,6 +1622,7 @@ fn truncate_string(value: &str, max_width: usize) -> String {
     if UnicodeWidthStr::width(value) <= max_width {
         return value.to_string();
     }
+
     if max_width == 0 {
         return String::new();
     }
@@ -1626,7 +1663,9 @@ fn responsive_left_width(preferred: u16, total: u16, minimum_left: u16, minimum_
     if total == 0 {
         return 0;
     }
+
     let maximum_left = total.saturating_sub(minimum_right).max(1);
+
     if maximum_left < minimum_left { maximum_left } else { preferred.clamp(minimum_left, maximum_left) }
 }
 
@@ -1642,16 +1681,10 @@ fn render_segment_selector(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(block, area);
 
     if app.product_view().memory_segments.is_empty() {
-        let text = if app.product_view().memory_requirements.is_empty() {
-            "No memory segments".to_owned()
-        } else {
-            format!(
-                "Preview needs target observations: {}",
-                image_requirements_label(app.product_view().memory_requirements.as_slice())
-            )
-        };
+        let text = app.product_view().memory_message.clone().unwrap_or_else(|| "No memory segments".to_owned());
         let empty = Paragraph::new(text).wrap(Wrap { trim: true }).style(Style::default().fg(Color::Yellow));
         frame.render_widget(empty, inner);
+
         return;
     }
 
@@ -1708,16 +1741,10 @@ fn render_hex_view(frame: &mut Frame, area: Rect, app: &mut App) {
     let segment = match app.product_view().memory_segments.as_slice().get(selected_segment_idx) {
         Some(s) => s,
         None => {
-            let text = if app.product_view().memory_requirements.is_empty() {
-                "No segment selected".to_owned()
-            } else {
-                format!(
-                    "Preview pending: observe {} from the target device.",
-                    image_requirements_label(app.product_view().memory_requirements.as_slice())
-                )
-            };
+            let text = app.product_view().memory_message.clone().unwrap_or_else(|| "No segment selected".to_owned());
             let empty = Paragraph::new(text).wrap(Wrap { trim: true }).style(Style::default().fg(Color::Yellow));
             frame.render_widget(empty, inner);
+
             return;
         }
     };
@@ -1725,6 +1752,7 @@ fn render_hex_view(frame: &mut Frame, area: Rect, app: &mut App) {
     if segment.data.is_empty() {
         let empty = Paragraph::new("(no data in segment)").style(Style::default().fg(Color::DarkGray));
         frame.render_widget(empty, inner);
+
         return;
     }
 
@@ -1756,6 +1784,7 @@ fn render_hex_view(frame: &mut Frame, area: Rect, app: &mut App) {
         // Hex bytes
         for i in 0..16 {
             let byte_offset = offset + i;
+
             if byte_offset >= segment.data.len() {
                 spans.push(Span::raw("   "));
             } else {
@@ -2191,6 +2220,7 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
             Ok(summary) => (summary.as_str(), Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
             Err(error) => (error.as_str(), Style::default().fg(Color::Red)),
         };
+
         render_download_result(frame, chunks[0], message, style, download.result_scroll)
     } else {
         // While running, retain as many completed tasks as fit above the
@@ -2198,31 +2228,39 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
         let task_rows = chunks[0].height as usize;
         let mut lines: Vec<Line> = Vec::new();
         let prompt_rows =
-            download.assignment_prompt.map_or(0, |prompt| 1 + usize::from(prompt.serial_number.is_some()));
+            download.assignment_prompt.map_or(0, |prompt| 1 + usize::from(prompt.serial_number.is_some()))
+                + download.access_key_prompt.as_ref().map_or(0, |prompt| 2 + usize::from(prompt.error.is_some()));
         let history = task_rows.saturating_sub(1 + prompt_rows);
+
         for label in download.past.iter().rev().take(history).rev() {
             lines.push(Line::from(vec![
                 Span::styled("  ✔ ", Style::default().fg(Color::Green)),
                 Span::styled(label.clone(), Style::default().fg(Color::Gray)),
             ]));
         }
+
         const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
         if let Some(label) = &download.current {
             let frame_glyph = SPINNER[download.spinner % SPINNER.len()];
             let mut spans = vec![
                 Span::styled(format!("  {frame_glyph} "), Style::default().fg(Color::Cyan)),
                 Span::styled(label.clone(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
             ];
+
             if let Some((done, total)) = download.data {
                 spans.push(Span::styled(format!("  {done}/{total} B"), Style::default().fg(Color::Cyan)));
             }
+
             lines.push(Line::from(spans));
         }
+
         if let Some(prompt) = download.assignment_prompt {
             lines.push(Line::from(Span::styled(
                 "    Press the programming button on exactly one device.",
                 Style::default().fg(Color::Yellow),
             )));
+
             if let Some(serial) = prompt.serial_number {
                 lines.push(Line::from(vec![
                     Span::styled("    Known serial: ", Style::default().fg(Color::Gray)),
@@ -2234,14 +2272,36 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
                 ]));
             }
         }
+
+        if let Some(prompt) = &download.access_key_prompt {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "    {} grants only access level {}; enter its access key (8 hex digits):",
+                    prompt.device, prompt.level
+                ),
+                Style::default().fg(Color::Yellow),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("    Key: {}_", "*".repeat(prompt.input.len())),
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            )));
+
+            if let Some(error) = &prompt.error {
+                lines.push(Line::from(Span::styled(format!("    {error}"), Style::default().fg(Color::Red))));
+            }
+        }
+
         frame.render_widget(Paragraph::new(lines), chunks[0]);
         (0, 0)
     };
 
     // The gauge: overall procedure progress, byte-blended.
     let (index, total) = download.step;
+
     let label = if download.result.is_some() {
         "done".to_string()
+    } else if download.access_key_prompt.is_some() {
+        "waiting for the access key…".to_string()
     } else if download.assignment_prompt.is_some() {
         "polling programming mode…".to_string()
     } else if total == 0 {
@@ -2249,6 +2309,7 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
     } else {
         format!("step {}/{}", index + 1, total)
     };
+
     let gauge = Gauge::default()
         .gauge_style(Style::default().fg(border).bg(Color::DarkGray).add_modifier(Modifier::BOLD))
         .percent(app.operations().download_ratio())
@@ -2256,6 +2317,7 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
     frame.render_widget(gauge, chunks[2]);
 
     let footer = match (&download.result, download.operation) {
+        (None, _) if download.access_key_prompt.is_some() => "Enter: use key (stored for the device) | Esc: decline",
         (None, DeviceOperation::Programming)
             if download.assignment_prompt.is_some_and(|prompt| prompt.serial_number.is_some()) =>
         {
@@ -2272,6 +2334,7 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
         (Some(_), _) if maximum_result_scroll > 0 => "↑↓ PgUp/PgDn · Enter/Esc close",
         (Some(_), _) => "Enter / Esc: close",
     };
+
     frame.render_widget(
         Paragraph::new(footer).alignment(Alignment::Center).style(Style::default().fg(Color::Gray)),
         chunks[3],

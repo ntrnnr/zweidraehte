@@ -1,0 +1,340 @@
+//! Offline build digests used to decide which parts of a device need programming.
+//!
+//! The project builds the application, parameters, group communication, and medium
+//! configuration separately. It compares each digest with the digest recorded the
+//! last time that part was loaded.
+//!
+//! A full application build includes parameters and group communication. If either
+//! changes along with the application digest, the planner treats that change as a
+//! possible partial download. Before writing, the load task verifies the installed
+//! program and falls back to a full download if necessary.
+
+use std::collections::BTreeMap;
+
+use zweidraehte_download::{DownloadOptions, OnlineFacts};
+use zweidraehte_project::{
+    CredentialCommitment, DeviceProgrammingRecord, DeviceProgrammingStatus, KeyKind, LoadedPart, MutableProjectState,
+};
+use zweidraehte_proto::address::IndividualAddress;
+
+use super::{DownloadBuild, DownloadBuildError};
+use crate::project::MaterializedDevice;
+
+/// Each part a download loads on its own, and the options of its build.
+pub(crate) const PARTS: [(LoadedPart, DownloadOptions); 4] = [
+    (LoadedPart::Application, DownloadOptions::APPLICATION),
+    (LoadedPart::Parameters, DownloadOptions::PARAMETERS),
+    (LoadedPart::GroupCommunication, DownloadOptions::GROUP_COMMUNICATION),
+    (LoadedPart::MediumConfiguration, DownloadOptions::MEDIUM_CONFIGURATION),
+];
+
+/// The offline build of `device` for `options`.
+///
+/// The builder reads nothing from the device. The one device fact it may
+/// need, a System B association table row width, comes from `record`: what
+/// the device reported in its last load. Without it such a build fails as
+/// unsupported.
+pub(crate) fn build(
+    device: &MaterializedDevice,
+    record: Option<&DeviceProgrammingRecord>,
+    options: DownloadOptions,
+) -> Result<DownloadBuild, DownloadBuildError> {
+    let product = device.product();
+    let master_data = product.master_data().ok_or(DownloadBuildError::MissingMasterData)?;
+    let mask_id = product.mask_version_id().to_owned();
+    let provider = device.provider_device()?;
+    let profile = zweidraehte_download::build::device_profile(master_data, &mask_id, &provider)?;
+
+    let online = OnlineFacts {
+        association_entry_size: record.and_then(|record| record.association_entry_size),
+        ..Default::default()
+    };
+    let build = zweidraehte_download::build(&zweidraehte_download::BuildInput {
+        device: &provider,
+        profile: &profile,
+        options,
+        access: zweidraehte_download::profile::DeviceAccess::Remote,
+        online: &online,
+    })?;
+
+    Ok(DownloadBuild { device: provider, mask_id, build })
+}
+
+/// The digest of each part that has anything to load. A part whose build
+/// neither writes nor runs anything (a medium configuration on a device
+/// without one) is left out and always current.
+pub(crate) fn part_digests(
+    device: &MaterializedDevice,
+    record: Option<&DeviceProgrammingRecord>,
+) -> Result<BTreeMap<LoadedPart, [u8; 32]>, DownloadBuildError> {
+    let mut digests = BTreeMap::new();
+    for (part, options) in PARTS {
+        let built = build(device, record, options)?.build;
+        let loads = built.image.as_ref().is_some_and(|image| !image.is_empty())
+            || built.procedure.as_ref().is_some_and(|procedure| !procedure.controls().is_empty());
+
+        if loads {
+            digests.insert(part, built.digest());
+        }
+    }
+
+    Ok(digests)
+}
+
+/// Which parts of a device at `address` are current, from its record and
+/// the project's part digests. A device the project marked inconsistent,
+/// or one without a record, has nothing current.
+pub(crate) fn status(
+    id: &str,
+    state: Option<&MutableProjectState>,
+    address: IndividualAddress,
+    digests: &BTreeMap<LoadedPart, [u8; 32]>,
+) -> DeviceProgrammingStatus {
+    let Some(state) = state else { return DeviceProgrammingStatus::NONE };
+
+    if state.inconsistent_devices.iter().any(|inconsistent| inconsistent == id) {
+        return DeviceProgrammingStatus::NONE;
+    }
+
+    let Some(record) = state.programming(id) else { return DeviceProgrammingStatus::NONE };
+
+    let same = |part| record.loaded_builds.get(&part) == digests.get(&part);
+    let parameters = record.parameters_loaded && same(LoadedPart::Parameters);
+    let group_communication = record.communication_part_loaded && same(LoadedPart::GroupCommunication);
+
+    DeviceProgrammingStatus {
+        individual_address: record.individual_address_loaded && record.individual_address == Some(address.0),
+        application_program: record.application_program_loaded
+            && record.loaded_builds.contains_key(&LoadedPart::Application)
+            && (same(LoadedPart::Application) || !parameters || !group_communication),
+        parameters,
+        group_communication,
+        medium_configuration: !digests.contains_key(&LoadedPart::MediumConfiguration)
+            || (record.medium_config_loaded && same(LoadedPart::MediumConfiguration)),
+    }
+}
+
+/// Select a full application download when the installed program is out of date.
+/// Otherwise select the parameter and group-communication parts whose status has
+/// changed.
+pub(crate) fn update_options(status: DeviceProgrammingStatus) -> DownloadOptions {
+    let mut options = DownloadOptions::NONE;
+
+    if !status.individual_address {
+        options |= DownloadOptions::INDIVIDUAL_ADDRESS;
+    }
+
+    if !status.application_program {
+        options |= DownloadOptions::APPLICATION;
+    } else {
+        if !status.parameters {
+            options |= DownloadOptions::PARAMETERS;
+        }
+
+        if !status.group_communication {
+            options |= DownloadOptions::GROUP_COMMUNICATION;
+        }
+    }
+
+    if !status.medium_configuration {
+        options |= DownloadOptions::MEDIUM_CONFIGURATION;
+    }
+
+    options
+}
+
+/// The parts a download with `options` loads.
+fn loaded_parts(options: DownloadOptions) -> Vec<LoadedPart> {
+    let mut parts = Vec::new();
+
+    if options.contains(DownloadOptions::FULL_APPLICATION) {
+        parts.extend([LoadedPart::Application, LoadedPart::Parameters, LoadedPart::GroupCommunication]);
+    } else {
+        if options.contains(DownloadOptions::PARAMETERS) {
+            parts.push(LoadedPart::Parameters);
+        }
+
+        if options.contains(DownloadOptions::GROUP_COMMUNICATION) {
+            parts.push(LoadedPart::GroupCommunication);
+        }
+    }
+
+    if options.intersects(DownloadOptions::MEDIUM_CONFIGURATION) {
+        parts.push(LoadedPart::MediumConfiguration);
+    }
+
+    parts
+}
+
+/// Update `record` after a load with `options` of a device at `address`.
+///
+/// A completed load takes the current digests of the parts it loaded; a
+/// partial one that leaves parameters and group communication current also
+/// makes the whole application current. A failed load forgets the digests
+/// of every part it touched, since the device may hold anything there now.
+/// It also keeps the group keys it carried for the group communication it
+/// touched: the device may hold them already, so the rotation guard must
+/// see them as loaded.
+pub(crate) fn record_load(
+    record: &mut DeviceProgrammingRecord,
+    address: IndividualAddress,
+    options: DownloadOptions,
+    completed: bool,
+    digests: &BTreeMap<LoadedPart, [u8; 32]>,
+    credentials: Vec<CredentialCommitment>,
+) {
+    record.individual_address = record.individual_address_loaded.then_some(address.0);
+
+    for part in loaded_parts(options) {
+        match digests.get(&part).filter(|_| completed) {
+            Some(digest) => record.loaded_builds.insert(part, *digest),
+            None => record.loaded_builds.remove(&part),
+        };
+    }
+
+    if !completed && options.intersects(DownloadOptions::GROUP_COMMUNICATION | DownloadOptions::FULL_APPLICATION) {
+        for exposed in credentials.iter().filter(|credential| credential.id.kind == KeyKind::GroupKey) {
+            record.loaded_credentials.retain(|old| old.id != exposed.id);
+            record.loaded_credentials.push(exposed.clone());
+        }
+
+        // Commitments stay ordered by key, as every record keeps them.
+        record.loaded_credentials.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+
+    if completed && options.intersects(DownloadOptions::APPLICATION) {
+        let current = |part| record.loaded_builds.get(&part) == digests.get(&part);
+
+        if current(LoadedPart::Parameters)
+            && current(LoadedPart::GroupCommunication)
+            && let Some(application) = digests.get(&LoadedPart::Application)
+        {
+            record.loaded_builds.insert(LoadedPart::Application, *application);
+        }
+
+        record.loaded_credentials = credentials;
+    }
+}
+
+/// Update `record` after an unload with `options`: the unloaded parts are
+/// no longer loaded with any build.
+pub(crate) fn record_unload(record: &mut DeviceProgrammingRecord, options: DownloadOptions) {
+    if options.intersects(DownloadOptions::APPLICATION) {
+        for part in [LoadedPart::Application, LoadedPart::Parameters, LoadedPart::GroupCommunication] {
+            record.loaded_builds.remove(&part);
+        }
+
+        record.loaded_credentials.clear();
+    }
+
+    if options.intersects(DownloadOptions::NETWORK_CONFIGURATION) {
+        record.loaded_builds.remove(&LoadedPart::MediumConfiguration);
+        record.individual_address = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ADDRESS: IndividualAddress = IndividualAddress::new(1, 1, 10);
+
+    fn digests(application: u8, parameters: u8, group: u8) -> BTreeMap<LoadedPart, [u8; 32]> {
+        BTreeMap::from([
+            (LoadedPart::Application, [application; 32]),
+            (LoadedPart::Parameters, [parameters; 32]),
+            (LoadedPart::GroupCommunication, [group; 32]),
+        ])
+    }
+
+    fn state(record: DeviceProgrammingRecord) -> MutableProjectState {
+        let mut state = MutableProjectState::new("status".into());
+        state.programming.insert("relay".into(), record);
+
+        state
+    }
+
+    fn loaded() -> DeviceProgrammingRecord {
+        let mut record = DeviceProgrammingRecord {
+            individual_address_loaded: true,
+            application_program_loaded: true,
+            parameters_loaded: true,
+            communication_part_loaded: true,
+            ..Default::default()
+        };
+        record_load(&mut record, ADDRESS, DownloadOptions::APPLICATION, true, &digests(1, 2, 3), Vec::new());
+
+        record
+    }
+
+    #[test]
+    fn a_fully_loaded_device_is_current_until_a_part_changes() {
+        let state = state(loaded());
+        let status = |digests| status("relay", Some(&state), ADDRESS, &digests);
+        assert_eq!(status(digests(1, 2, 3)), DeviceProgrammingStatus::ALL);
+        assert_eq!(update_options(status(digests(1, 2, 3))), DownloadOptions::NONE);
+
+        // Changed parameters change the full build too; the program stays.
+        let changed = status(digests(9, 8, 3));
+        assert!(changed.application_program && !changed.parameters && changed.group_communication);
+        assert_eq!(update_options(changed), DownloadOptions::PARAMETERS);
+
+        // A change no part explains needs the whole application.
+        assert_eq!(update_options(status(digests(9, 2, 3))), DownloadOptions::APPLICATION);
+
+        // Another address needs the address too.
+        let moved = super::status("relay", Some(&state), IndividualAddress::new(1, 1, 11), &digests(1, 2, 3));
+        assert_eq!(update_options(moved), DownloadOptions::INDIVIDUAL_ADDRESS);
+    }
+
+    #[test]
+    fn a_partial_load_makes_the_application_current_again_and_a_failed_one_forgets_its_parts() {
+        let mut record = loaded();
+        record_load(&mut record, ADDRESS, DownloadOptions::PARAMETERS, true, &digests(9, 8, 3), Vec::new());
+
+        assert_eq!(
+            status("relay", Some(&state(record.clone())), ADDRESS, &digests(9, 8, 3)),
+            DeviceProgrammingStatus::ALL
+        );
+
+        record_load(&mut record, ADDRESS, DownloadOptions::GROUP_COMMUNICATION, false, &digests(7, 8, 6), Vec::new());
+
+        assert!(!record.loaded_builds.contains_key(&LoadedPart::GroupCommunication));
+        assert!(record.loaded_builds.contains_key(&LoadedPart::Parameters));
+    }
+
+    #[test]
+    fn a_failed_load_keeps_the_group_keys_it_may_have_written() {
+        use zweidraehte_project::{KeyId, KeyScope};
+
+        let commitment = |kind, scope: KeyScope, value| CredentialCommitment {
+            id: KeyId { kind, scope },
+            epoch: None,
+            commitment: [value; 32],
+        };
+        let light = commitment(KeyKind::GroupKey, KeyScope::Group("light".into()), 1);
+        let blind = commitment(KeyKind::GroupKey, KeyScope::Group("blind".into()), 2);
+        let tool = commitment(KeyKind::ToolKey, KeyScope::Device("relay".into()), 3);
+        let mut record = loaded();
+        record.loaded_credentials = vec![commitment(KeyKind::GroupKey, KeyScope::Group("light".into()), 9)];
+
+        // Parameters alone write no group keys.
+        let carried = vec![light.clone(), blind.clone(), tool];
+        record_load(&mut record, ADDRESS, DownloadOptions::PARAMETERS, false, &digests(1, 1, 1), carried.clone());
+
+        assert_eq!(record.loaded_credentials[0].commitment, [9; 32]);
+
+        record_load(&mut record, ADDRESS, DownloadOptions::GROUP_COMMUNICATION, false, &digests(1, 1, 1), carried);
+
+        assert_eq!(record.loaded_credentials, [blind, light]);
+    }
+
+    #[test]
+    fn an_unloaded_device_holds_no_build() {
+        let mut record = loaded();
+        record_unload(&mut record, DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION);
+
+        assert!(record.loaded_builds.is_empty());
+        assert_eq!(record.individual_address, None);
+    }
+}

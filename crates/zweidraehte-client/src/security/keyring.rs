@@ -57,6 +57,28 @@ pub struct SecurityEntry {
     /// without its serial) means the counters are not persisted; the
     /// sync handshake recovers them on every connect.
     serial: Option<[u8; 6]>,
+    /// How a synchronisation by serial number is sent.
+    serial_sync: SerialSync,
+}
+
+/// How a synchronisation by serial number (an FDSK-only entry) is sent.
+///
+/// A device reached only by system broadcasts needs the request's SBC flag;
+/// the frame itself is a system broadcast only where the tool sends system
+/// broadcasts on its own medium, and an ordinary broadcast where a coupler
+/// on the way converts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SerialSync {
+    /// The SCF's system-broadcast flag.
+    pub sbc: bool,
+    /// Whether the frame is a system broadcast rather than an ordinary one.
+    pub system_broadcast_frame: bool,
+}
+
+impl Default for SerialSync {
+    fn default() -> Self {
+        Self { sbc: true, system_broadcast_frame: true }
+    }
 }
 
 impl core::fmt::Debug for SecurityEntry {
@@ -67,6 +89,7 @@ impl core::fmt::Debug for SecurityEntry {
             .field("tool_key", &self.tool_key.as_ref().map(|_| "[REDACTED]"))
             .field("fdsk", &self.fdsk.as_ref().map(|_| "[REDACTED]"))
             .field("serial", &self.serial)
+            .field("serial_sync", &self.serial_sync)
             .finish()
     }
 }
@@ -74,18 +97,36 @@ impl core::fmt::Debug for SecurityEntry {
 impl SecurityEntry {
     /// Secure device with a commissioned tool key.
     pub fn secure_with_tool_key(tool_key: [u8; 16], serial: [u8; 6]) -> Self {
-        Self { mode: DeviceSecurityMode::Secure, tool_key: Some(tool_key.into()), fdsk: None, serial: Some(serial) }
+        Self {
+            mode: DeviceSecurityMode::Secure,
+            tool_key: Some(tool_key.into()),
+            fdsk: None,
+            serial: Some(serial),
+            serial_sync: SerialSync::default(),
+        }
     }
 
     /// Factory-fresh secure device — the FDSK acts as the tool key.
     pub fn secure_with_fdsk(fdsk: [u8; 16], serial: [u8; 6]) -> Self {
-        Self { mode: DeviceSecurityMode::Secure, tool_key: None, fdsk: Some(fdsk.into()), serial: Some(serial) }
+        Self {
+            mode: DeviceSecurityMode::Secure,
+            tool_key: None,
+            fdsk: Some(fdsk.into()),
+            serial: Some(serial),
+            serial_sync: SerialSync::default(),
+        }
     }
 
     /// Device spoken to plain (e.g. secure-capable but security mode
     /// disabled). Any keys carried alongside are inert.
     pub fn plain(serial: [u8; 6]) -> Self {
-        Self { mode: DeviceSecurityMode::Plain, tool_key: None, fdsk: None, serial: Some(serial) }
+        Self {
+            mode: DeviceSecurityMode::Plain,
+            tool_key: None,
+            fdsk: None,
+            serial: Some(serial),
+            serial_sync: SerialSync::default(),
+        }
     }
 
     /// Build an entry with both commissioning credentials. Secure entries are
@@ -100,7 +141,24 @@ impl SecurityEntry {
         if mode == DeviceSecurityMode::Secure && tool_key.is_none() && fdsk.is_none() {
             return Err(SecureError::MissingKey);
         }
-        Ok(Self { mode, tool_key: tool_key.map(Into::into), fdsk: fdsk.map(Into::into), serial })
+
+        Ok(Self {
+            mode,
+            tool_key: tool_key.map(Into::into),
+            fdsk: fdsk.map(Into::into),
+            serial,
+            serial_sync: SerialSync::default(),
+        })
+    }
+
+    /// Send a synchronisation by serial number as `sync`.
+    pub fn with_serial_sync(mut self, sync: SerialSync) -> Self {
+        self.serial_sync = sync;
+        self
+    }
+
+    pub fn serial_sync(&self) -> SerialSync {
+        self.serial_sync
     }
 
     pub fn mode(&self) -> DeviceSecurityMode {
@@ -122,6 +180,18 @@ impl SecurityEntry {
     /// The key secure traffic runs under: tool key if set, else FDSK.
     pub fn active_key(&self) -> Option<&[u8; 16]> {
         self.tool_key().or_else(|| self.fdsk())
+    }
+
+    /// Whether the device uses only its factory device setup key (FDSK).
+    pub(crate) fn is_factory_access(&self) -> bool {
+        self.tool_key.is_none() && self.fdsk.is_some()
+    }
+
+    /// Record that the device now holds `tool_key`. The FDSK stays, so a
+    /// caller can still recover after a factory reset.
+    pub(crate) fn install_tool_key(&mut self, tool_key: [u8; 16]) {
+        self.mode = DeviceSecurityMode::Secure;
+        self.tool_key = Some(tool_key.into());
     }
 }
 
@@ -194,8 +264,7 @@ impl SecurityStore {
     /// reset.
     pub(crate) fn commit_tool_key(&mut self, ia: IndividualAddress, tool_key: [u8; 16]) {
         if let Some(entry) = self.entries.get_mut(&ia) {
-            entry.mode = DeviceSecurityMode::Secure;
-            entry.tool_key = Some(tool_key.into());
+            entry.install_tool_key(tool_key);
         }
     }
 
@@ -203,21 +272,21 @@ impl SecurityStore {
         self.entries.get(&ia)
     }
 
-    /// Build the per-connection secure channel for `ia`, loading its
-    /// counters from the sequence store.
+    /// Build the secure channel of a connection or session opened under
+    /// `entry`, loading its counters from the sequence store. The entry
+    /// need not be the keyring's: a caller may open a link under a
+    /// credential of its own.
     ///
-    /// `Ok(None)` means the connection is plain (no entry, or mode
-    /// `Plain`). `Err(MissingKey)` means the entry demands security but
-    /// carries no key — failing the connect is better than a silent
-    /// plaintext downgrade.
-    pub(crate) fn make_channel(&self, ia: IndividualAddress) -> Result<Option<SecureChannel>, SecureError> {
-        let Some(entry) = self.entries.get(&ia) else {
-            return Ok(None);
-        };
+    /// `Ok(None)` means the link is plain (mode `Plain`). `Err(MissingKey)`
+    /// means the entry demands security but carries no key — failing the
+    /// connect is better than a silent plaintext downgrade.
+    pub(crate) fn make_channel(&self, entry: &SecurityEntry) -> Result<Option<SecureChannel>, SecureError> {
         if entry.mode == DeviceSecurityMode::Plain {
             return Ok(None);
         }
+
         let key = entry.active_key().ok_or(SecureError::MissingKey)?;
+
         Ok(Some(match entry.serial {
             Some(serial) => {
                 let table_seq = self.seq_store.load_device_seq(&serial);
@@ -227,11 +296,12 @@ impl SecurityStore {
         }))
     }
 
-    /// Whether an immediately repeated connection can reuse a recent sync.
-    pub(crate) fn has_fresh_sync(&self, ia: IndividualAddress) -> bool {
-        let Some(entry) = self.entries.get(&ia) else { return false };
+    /// Whether an immediately repeated connection under `entry` can reuse a
+    /// recent sync.
+    pub(crate) fn has_fresh_sync(&self, entry: &SecurityEntry) -> bool {
         let Some(serial) = entry.serial else { return false };
         let Some(active_key) = entry.active_key() else { return false };
+
         if entry.mode != DeviceSecurityMode::Secure {
             return false;
         }
@@ -256,11 +326,11 @@ impl SecurityStore {
             .is_some_and(|credential| credential.key.key16_ref().expect("synchronized keys have fixed width") == key)
     }
 
-    /// Cache the active credential briefly after both sequence directions are
-    /// established successfully.
-    pub(crate) fn mark_synchronized(&mut self, ia: IndividualAddress) {
-        let Some(entry) = self.entries.get(&ia) else { return };
+    /// Cache `entry`'s active credential briefly after both sequence
+    /// directions are established successfully.
+    pub(crate) fn mark_synchronized(&mut self, entry: &SecurityEntry) {
         let (Some(serial), Some(active_key)) = (entry.serial, entry.active_key()) else { return };
+
         self.synchronized_credentials
             .insert(serial, SynchronizedCredential { key: (*active_key).into(), synchronized_at: Instant::now() });
     }
@@ -323,7 +393,7 @@ impl SecurityStore {
 
     /// Persist a sender's replay floor after a verified group frame;
     /// failures logged, not fatal.
-    // TODO: watermark batching if per-frame JSON rewrites ever matter
+    // TODO: watermark batching if a store write per frame ever matters
     // on a busy secured bus (the device batches its *sending* counter
     // the same way).
     pub fn save_sender_seq(&mut self, ia: IndividualAddress, seq: u64) -> std::io::Result<()> {
@@ -354,27 +424,21 @@ mod tests {
     }
 
     #[test]
-    fn no_entry_means_plain() {
-        let store = SecurityStore::new();
-        assert!(store.make_channel(ia()).expect("no entry is not an error").is_none());
-    }
-
-    #[test]
     fn plain_mode_yields_no_channel_even_with_key() {
-        let mut store = SecurityStore::new();
+        let store = SecurityStore::new();
         let entry = SecurityEntry::with_credentials(DeviceSecurityMode::Plain, None, Some(FDSK), Some(SERIAL))
             .expect("plain entries permit retained credentials");
-        store.set_device_security(ia(), entry);
-        assert!(store.make_channel(ia()).expect("plain mode is not an error").is_none());
+
+        assert!(store.make_channel(&entry).expect("plain mode is not an error").is_none());
     }
 
     #[test]
     fn tool_key_takes_precedence_over_fdsk() {
-        let mut store = SecurityStore::new();
+        let store = SecurityStore::new();
         let entry = SecurityEntry::with_credentials(DeviceSecurityMode::Secure, Some(KEY), Some(FDSK), Some(SERIAL))
             .expect("tool key and FDSK form a valid secure entry");
-        store.set_device_security(ia(), entry);
-        let ch = store.make_channel(ia()).expect("keyed entry").expect("secure mode");
+        let ch = store.make_channel(&entry).expect("keyed entry").expect("secure mode");
+
         assert_eq!(ch.key(), &KEY);
     }
 
@@ -395,21 +459,26 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn only_a_recent_sync_suppresses_the_next_handshake() {
         let mut store = SecurityStore::new();
-        store.set_device_security(ia(), SecurityEntry::secure_with_fdsk(FDSK, SERIAL));
+        let factory = SecurityEntry::secure_with_fdsk(FDSK, SERIAL);
+        store.set_device_security(ia(), factory.clone());
         store.seq_store.save_client_seq(42).expect("client floor seeds");
         store.seq_store.save_device_seq(&SERIAL, 17).expect("device floor seeds");
 
-        assert!(!store.has_fresh_sync(ia()), "persisted counters do not prove current agreement");
+        assert!(!store.has_fresh_sync(&factory), "persisted counters do not prove current agreement");
 
-        store.mark_synchronized(ia());
-        assert!(store.has_fresh_sync(ia()), "an immediately repeated connection may reuse the sync");
+        store.mark_synchronized(&factory);
+
+        assert!(store.has_fresh_sync(&factory), "an immediately repeated connection may reuse the sync");
 
         tokio::time::advance(SECURE_SYNC_FRESHNESS).await;
-        assert!(!store.has_fresh_sync(ia()), "the synchronization cache expires after two seconds");
+
+        assert!(!store.has_fresh_sync(&factory), "the synchronization cache expires after two seconds");
         assert!(store.can_send_with(ia(), &FDSK), "expiry requires a new connection sync, not retroactive distrust");
 
-        store.set_device_security(ia(), SecurityEntry::secure_with_tool_key(KEY, SERIAL));
-        assert!(!store.has_fresh_sync(ia()), "durable Tool-Key counters do not suppress synchronization");
+        let commissioned = SecurityEntry::secure_with_tool_key(KEY, SERIAL);
+        store.set_device_security(ia(), commissioned.clone());
+
+        assert!(!store.has_fresh_sync(&commissioned), "durable Tool-Key counters do not suppress synchronization");
         assert!(!store.can_send_with(ia(), &KEY), "a different credential must synchronize before broadcast use");
     }
 
@@ -472,14 +541,16 @@ mod tests {
         seq_store.save_client_seq(42).expect("in-memory save cannot fail");
         seq_store.save_device_seq(&SERIAL, 17).expect("in-memory save cannot fail");
 
-        let mut store = SecurityStore::with_store(Box::new(seq_store));
-        store.set_device_security(ia(), SecurityEntry::secure_with_fdsk(FDSK, SERIAL));
+        let store = SecurityStore::with_store(Box::new(seq_store));
+        let entry = SecurityEntry::secure_with_fdsk(FDSK, SERIAL);
 
         // Capture the lower bound before channel construction. Comparing to
         // a fresh wall-clock reading afterwards is flaky at a millisecond
         // boundary even when the channel selected the correct floor.
         let floor = knx_sequence_timestamp_floor();
-        let mut ch = store.make_channel(ia()).expect("keyed entry").expect("secure mode");
+
+        let mut ch = store.make_channel(&entry).expect("keyed entry").expect("secure mode");
+
         assert!(store.client_sequence() >= floor);
         assert_eq!(ch.apply_remote_sync(1), 17, "channel inherits only the receive floor");
     }

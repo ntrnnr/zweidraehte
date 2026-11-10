@@ -15,7 +15,8 @@ use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::model::{
     CouplerRole, CouplerRoutingPolicy, DomainAddress, ExternalSender, IpLineConfiguration, LineTopology, Medium, Net,
-    NetId, NetSecurityPolicy, ProjectDevice, ProjectDeviceId, SourceSpan, TopologyError,
+    NetId, NetSecurityPolicy, PathHop, ProjectDevice, ProjectDeviceId, RouterRole, SegmentLookup, SegmentRef,
+    SegmentTopology, SourceSpan, TopologyError,
 };
 use parser::parse_project;
 
@@ -49,10 +50,23 @@ pub(crate) struct AuthoredArea {
 #[derive(Debug, Clone)]
 pub(crate) struct AuthoredLine {
     pub number: u8,
+    /// The medium and domain of the line's main segment.
     pub medium: Medium,
     pub domain: Option<DomainAddress>,
     pub domain_span: Option<SourceSpan>,
     pub ip: Option<IpLineConfiguration>,
+    pub segments: Vec<AuthoredSegment>,
+    pub span: SourceSpan,
+}
+
+/// A sub-segment of a line, behind its segment coupler.
+#[derive(Debug, Clone)]
+pub(crate) struct AuthoredSegment {
+    pub number: u8,
+    pub medium: Medium,
+    pub domain: Option<DomainAddress>,
+    pub domain_span: Option<SourceSpan>,
+    pub coupler: ProjectDeviceId,
     pub span: SourceSpan,
 }
 
@@ -113,6 +127,165 @@ impl AuthoredProject {
         }
 
         Some(LineTopology { area: area.number, line, medium: matched.medium, domain: matched.domain, ip: matched.ip })
+    }
+
+    // ========================================================================
+    // Segments and the couplers between them
+    // ========================================================================
+    //
+    // The installation is a tree of segments: the backbone (area 0, line 0)
+    // at the root, each area's main line (line 0) below it, each line below
+    // its area's main line, and each sub-segment below its line's main
+    // segment. Every segment but the backbone is connected to its parent by
+    // one coupler: a backbone coupler x.0.0, a line coupler x.y.0, or a
+    // segment coupler declared on the sub-segment. The way from one segment
+    // to another climbs to their common ancestor and descends again.
+
+    /// The authored segment `at`, if the project declares it.
+    pub fn segment(&self, at: SegmentRef) -> Option<SegmentTopology> {
+        let area = self.unique_area(at.area)?;
+        let mut lines = area.lines.iter().filter(|line| line.number == at.line);
+        let line = lines.next()?;
+
+        if lines.next().is_some() {
+            return None;
+        }
+
+        if at.is_main() {
+            let router = self.main_segment_router(at.area, at.line);
+
+            return Some(SegmentTopology { at, medium: line.medium, domain: line.domain, router, ip: line.ip });
+        }
+
+        let segment = line.segments.iter().find(|segment| segment.number == at.segment)?;
+
+        Some(SegmentTopology {
+            at,
+            medium: segment.medium,
+            domain: segment.domain,
+            router: Some(segment.coupler.clone()),
+            ip: None,
+        })
+    }
+
+    /// Every authored segment, main segments before their sub-segments.
+    pub fn segments(&self) -> impl Iterator<Item = SegmentTopology> + '_ {
+        self.areas.iter().flat_map(move |area| {
+            area.lines.iter().flat_map(move |line| {
+                std::iter::once(SegmentRef::main(area.number, line.number))
+                    .chain(line.segments.iter().map(move |segment| SegmentRef {
+                        area: area.number,
+                        line: line.number,
+                        segment: segment.number,
+                    }))
+                    .filter_map(move |at| self.segment(at))
+            })
+        })
+    }
+
+    /// The segment the device is on.
+    pub fn segment_of_device(&self, id: &ProjectDeviceId) -> Option<SegmentRef> {
+        self.devices.get(id).map(ProjectDevice::segment_ref)
+    }
+
+    /// The segments `address` may be in: the one of the project device
+    /// that has it; otherwise every segment of its line, else of its area's
+    /// main line, else of the backbone.
+    pub fn segments_at(&self, address: IndividualAddress) -> SegmentLookup {
+        if let Some(device) = self.devices.values().find(|device| device.address == address) {
+            return SegmentLookup { found: true, candidates: vec![device.segment_ref()] };
+        }
+
+        let of_line = |area: u8, line: u8| -> Vec<SegmentRef> {
+            self.segments().map(|segment| segment.at).filter(|at| at.area == area && at.line == line).collect()
+        };
+        let (area, line) = (address.area(), address.line());
+        let candidates = [of_line(area, line), of_line(area, 0), of_line(0, 0)]
+            .into_iter()
+            .find(|candidates| !candidates.is_empty())
+            .unwrap_or_default();
+
+        SegmentLookup { found: false, candidates }
+    }
+
+    /// The segment above `at`, if the project declares it.
+    pub fn parent_segment(&self, at: SegmentRef) -> Option<SegmentRef> {
+        let parent = if !at.is_main() {
+            SegmentRef::main(at.area, at.line)
+        } else if at.line != 0 {
+            SegmentRef::main(at.area, 0)
+        } else if at.area != 0 {
+            SegmentRef::BACKBONE
+        } else {
+            return None;
+        };
+
+        self.segment(parent).map(|_| parent)
+    }
+
+    /// The couplers a frame from `from` to `to` passes, in order: upwards
+    /// out of `from`'s branch, then downwards into `to`'s. A segment the
+    /// project does not declare ends its branch, and a coupler the project
+    /// does not contain is left out.
+    pub fn route(&self, from: SegmentRef, to: SegmentRef) -> Vec<PathHop> {
+        let chain = |mut at: Option<SegmentRef>| {
+            let mut chain = Vec::new();
+
+            while let Some(segment) = at.filter(|segment| self.segment(*segment).is_some()) {
+                chain.insert(0, segment);
+                at = self.parent_segment(segment);
+            }
+
+            chain
+        };
+        let mut up = chain(Some(from));
+        let mut down = chain(Some(to));
+
+        while !up.is_empty() && !down.is_empty() && up[0] == down[0] {
+            up.remove(0);
+            down.remove(0);
+        }
+
+        let hop = |segment: SegmentRef, downwards: bool| {
+            let router = self.segment(segment)?.router?;
+
+            let role = if !segment.is_main() {
+                RouterRole::Segment
+            } else if segment.line != 0 {
+                RouterRole::Line
+            } else {
+                RouterRole::Backbone
+            };
+
+            Some(PathHop { router, role, segment, downwards })
+        };
+
+        up.into_iter()
+            .rev()
+            .filter_map(|segment| hop(segment, false))
+            .chain(down.into_iter().filter_map(|segment| hop(segment, true)))
+            .collect()
+    }
+
+    fn unique_area(&self, number: u8) -> Option<&AuthoredArea> {
+        let mut areas = self.areas.iter().filter(move |area| area.number == number);
+        let area = areas.next()?;
+        areas.next().is_none().then_some(area)
+    }
+
+    /// The coupler x.y.0 of a line's main segment: a backbone coupler for an
+    /// area's main line, a line coupler for any other line. The backbone has
+    /// none.
+    fn main_segment_router(&self, area: u8, line: u8) -> Option<ProjectDeviceId> {
+        if area == 0 && line == 0 {
+            return None;
+        }
+
+        let address = IndividualAddress::new(area, line, 0);
+        self.devices
+            .values()
+            .find(|device| device.address == address && device.coupler_role().is_some())
+            .map(|device| device.id.clone())
     }
 
     pub fn topology_lines(&self) -> impl Iterator<Item = LineTopology> + '_ {
@@ -255,6 +428,123 @@ impl AuthoredProject {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A device declaration for `address`, with a routing policy for a
+    /// coupler at device address 0.
+    fn device(keyword: &str, id: &str, address: &str) -> String {
+        let routing = if address.ends_with(".0") { " routing route_all" } else { "" };
+
+        format!(
+            "{keyword} {id} {{ product package:\"sha256:{zero}\" catalog_item \"M-00FA_H-1_P-1_CI-1\" address {address}{routing} }}\n",
+            zero = "0".repeat(64)
+        )
+    }
+
+    /// Backbone 0.0 on IP; area 1 with its main line, line 1 (with an RF
+    /// sub-segment behind a media coupler) and line 2.
+    fn topology() -> AuthoredProject {
+        let source = [
+            "area 0 backbone { line 0 ip { medium ip domain \"224.0.23.12\" } }\n".to_owned(),
+            "area 1 house {\n".into(),
+            format!("line 0 main {{ medium tp1 {} }}\n", device("device", "router", "1.0.0")),
+            format!(
+                "line 1 ground {{ medium tp1 {} {} segment 1 garden {{ medium rf domain \"00:FA:12:34:56:78\" {} {} }} }}\n",
+                device("device", "line_coupler", "1.1.0"),
+                device("device", "switch", "1.1.10"),
+                device("coupler", "media_coupler", "1.1.200"),
+                device("device", "light", "1.1.201"),
+            ),
+            format!("line 2 first {{ medium tp1 {} {} }}\n", device("device", "coupler_2", "1.2.0"), device("device", "dimmer", "1.2.5")),
+            "}\n".into(),
+        ]
+        .concat();
+        AuthoredProject::parse(source).expect("topology parses")
+    }
+
+    fn id(name: &str) -> ProjectDeviceId {
+        name.parse().expect("test identifier")
+    }
+
+    #[test]
+    fn segments_carry_their_medium_domain_and_router() {
+        let project = topology();
+        let garden = SegmentRef { area: 1, line: 1, segment: 1 };
+        let segment = project.segment(garden).expect("the sub-segment is declared");
+
+        assert_eq!(segment.medium, Medium::Rf);
+        assert_eq!(segment.domain, Some(DomainAddress::Rf([0x00, 0xFA, 0x12, 0x34, 0x56, 0x78])));
+        assert_eq!(segment.router, Some(id("media_coupler")));
+        assert_eq!(
+            project.segment(SegmentRef::main(1, 1)).and_then(|segment| segment.router),
+            Some(id("line_coupler"))
+        );
+        assert_eq!(project.segment(SegmentRef::BACKBONE).and_then(|segment| segment.router), None);
+        assert_eq!(project.segment_of_device(&id("light")), Some(garden));
+        assert_eq!(project.devices[&id("light")].medium, Medium::Rf);
+        assert_eq!(project.segments().count(), 5);
+    }
+
+    #[test]
+    fn an_address_without_a_device_may_be_in_any_segment_of_its_line() {
+        let project = topology();
+        let known = project.segments_at(IndividualAddress::new(1, 1, 201));
+        assert_eq!(known, SegmentLookup { found: true, candidates: vec![SegmentRef { area: 1, line: 1, segment: 1 }] });
+
+        let unknown = project.segments_at(IndividualAddress::new(1, 1, 99));
+        assert!(!unknown.found);
+        assert_eq!(unknown.candidates, [SegmentRef::main(1, 1), SegmentRef { area: 1, line: 1, segment: 1 }]);
+
+        // No line 1.5: the area's main line; no area 7: the backbone.
+        assert_eq!(project.segments_at(IndividualAddress::new(1, 5, 1)).candidates, [SegmentRef::main(1, 0)]);
+        assert_eq!(project.segments_at(IndividualAddress::new(7, 1, 1)).candidates, [SegmentRef::BACKBONE]);
+    }
+
+    #[test]
+    fn a_route_climbs_to_the_common_segment_and_descends_again() {
+        let project = topology();
+        let garden = SegmentRef { area: 1, line: 1, segment: 1 };
+        let hops = |from, to| {
+            project
+                .route(from, to)
+                .into_iter()
+                .map(|hop| (hop.router.as_str().to_owned(), hop.role, hop.downwards))
+                .collect::<Vec<_>>()
+        };
+
+        assert!(project.route(garden, garden).is_empty());
+
+        // From the line into its RF sub-segment.
+        assert_eq!(hops(SegmentRef::main(1, 1), garden), [("media_coupler".into(), RouterRole::Segment, true)]);
+
+        // From the backbone: area router, line coupler, media coupler.
+        assert_eq!(hops(SegmentRef::BACKBONE, garden), [
+            ("router".into(), RouterRole::Backbone, true),
+            ("line_coupler".into(), RouterRole::Line, true),
+            ("media_coupler".into(), RouterRole::Segment, true),
+        ]);
+
+        // From line 2 up to the area's main line and down into line 1.
+        assert_eq!(hops(SegmentRef::main(1, 2), SegmentRef::main(1, 1)), [
+            ("coupler_2".into(), RouterRole::Line, false),
+            ("line_coupler".into(), RouterRole::Line, true),
+        ]);
+        assert_eq!(project.parent_segment(garden), Some(SegmentRef::main(1, 1)));
+        assert_eq!(project.parent_segment(SegmentRef::main(1, 0)), Some(SegmentRef::BACKBONE));
+        assert_eq!(project.parent_segment(SegmentRef::BACKBONE), None);
+    }
+
+    #[test]
+    fn a_pl110_segment_takes_a_domain_number() {
+        let source =
+            format!("area 1 a {{ line 1 l {{ medium pl110 domain \"AB\" {} }} }}", device("device", "d", "1.1.1"));
+        let project = AuthoredProject::parse(source.clone()).expect("PL110 line parses");
+
+        assert_eq!(
+            project.segment(SegmentRef::main(1, 1)).and_then(|segment| segment.domain),
+            Some(DomainAddress::Pl(0xAB))
+        );
+        assert!(AuthoredProject::parse(source.replace("\"AB\"", "\"12AB\"")).is_err());
+    }
 
     #[test]
     fn package_store_directory_requires_an_authored_project_path() {

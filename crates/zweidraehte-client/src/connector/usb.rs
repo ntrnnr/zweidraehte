@@ -21,12 +21,13 @@ use futures_lite::StreamExt;
 
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::messages::apdu::limits::MAX_APDU_LENGTH_EXTENDED;
-use zweidraehte_proto::usb_hid::bus_access::{BusAccessFrameBuilder, BusAccessResponse, SupportedEmiTypes};
+use zweidraehte_proto::usb_hid::bus_access::{BusAccessFrameBuilder, BusAccessResponse, FeatureId, SupportedEmiTypes};
 use zweidraehte_proto::usb_hid::hid::{HidReport, MAX_REPORT_SIZE, ReassemblyBuffer, fragment_frame};
 use zweidraehte_proto::usb_hid::is_known_knx_device;
 use zweidraehte_proto::usb_hid::protocol::{EmiId, TransferFrame, encode_cemi_frame};
 
 use crate::bus::{BusError as Error, BusResult as Result};
+use crate::connector::BusMedium;
 use crate::connector::{ConnectorInfo, KnxConnector};
 
 /// Timeout for Bus Access Server and local device management exchanges
@@ -94,6 +95,7 @@ impl UsbConnector {
                 device.usage_id,
                 device.id
             );
+
             let matches = match selector {
                 UsbSelector::AutoDiscover => is_known_knx_device(device.vendor_id, device.product_id),
                 UsbSelector::VidPid { vendor_id, product_id } => {
@@ -112,11 +114,13 @@ impl UsbConnector {
                 device.usage_page,
                 device.usage_id
             );
+
             let (reader, writer): DeviceReaderWriter =
                 device.open().await.map_err(|e| Error::Usb(format!("open failed: {e:?}")))?;
 
             let mut connector = Self { reader, writer, reassembly: ReassemblyBuffer::new(), bus_monitor: false };
             let info = connector.bring_up().await?;
+
             return Ok((connector, info));
         }
 
@@ -134,15 +138,18 @@ impl UsbConnector {
             .await?;
 
         connector.bus_monitor = true;
+
         let mode = match connector.prop_read(interface::CEMI_SERVER_OBJECT, interface::PID_COMM_MODE).await {
             Ok(mode) => mode,
             Err(error) => {
                 let _ = connector.close().await;
+
                 return Err(error);
             }
         };
         if mode.first() != Some(&interface::COMM_MODE_BUS_MONITOR) {
             let _ = connector.close().await;
+
             return Err(Error::Usb(format!("USB interface refused bus-monitor mode: {mode:02X?}")));
         }
 
@@ -156,15 +163,19 @@ impl UsbConnector {
     async fn bring_up(&mut self) -> Result<ConnectorInfo> {
         // EMI negotiation: the interface must speak cEMI.
         log::debug!("Bring-up: querying supported EMI types");
+
         let supported = self.supported_emi_types().await?;
         if !supported.supports_cemi() {
             return Err(Error::Usb("interface does not support cEMI".into()));
         }
 
         log::debug!("Bring-up: querying active EMI type");
+
         let active = self.active_emi_type().await?;
+
         if active != EmiId::CEmi {
             log::info!("Activating cEMI mode (was {:?})", active);
+
             // Device Feature Set is unconfirmed by design — 09/03 Couplers
             // v01.04.03 §3.5.3.2.1: "only the Device Feature Get service is
             // confirmed by a Device Feature Response service. The Device
@@ -190,12 +201,15 @@ impl UsbConnector {
 
         // The interface's own individual address and APDU limit.
         log::debug!("Bring-up: reading interface individual address");
+
         let subnet = self.prop_read(interface::DEVICE_OBJECT, interface::PID_SUBNET_ADDR).await?;
         let device_addr = self.prop_read(interface::DEVICE_OBJECT, interface::PID_DEVICE_ADDR).await?;
+
         let (&subnet, &device_addr) = match (subnet.first(), device_addr.first()) {
             (Some(s), Some(d)) => (s, d),
             _ => return Err(Error::Parse("empty interface address property")),
         };
+
         let assigned_address = IndividualAddress::from_bytes(&[subnet, device_addr]);
 
         let max_apdu = match self.prop_read(interface::DEVICE_OBJECT, interface::PID_MAX_APDU_LENGTH).await {
@@ -207,8 +221,34 @@ impl UsbConnector {
             }
         };
 
-        log::info!("KNX USB interface ready: address {}, max APDU {}", assigned_address, max_apdu);
-        Ok(ConnectorInfo { assigned_address, max_apdu })
+        // The bus medium, from the top nibble of the interface's device
+        // descriptor. An interface that does not answer leaves it unknown.
+        let medium = match self.device_descriptor().await {
+            Ok(mask_version) => BusMedium::from_mask_version(mask_version),
+            Err(error) => {
+                log::warn!("Interface did not report its device descriptor: {error}");
+                None
+            }
+        };
+
+        log::info!("KNX USB interface ready: address {}, max APDU {}, medium {:?}", assigned_address, max_apdu, medium);
+
+        Ok(ConnectorInfo::new(assigned_address, max_apdu).with_medium(medium))
+    }
+
+    /// The interface's device descriptor type 0 (Bus Access Server feature
+    /// 02h), whose top nibble is the medium of its bus.
+    async fn device_descriptor(&mut self) -> Result<u16> {
+        let mut buf = [0u8; TRANSFER_BUF_SIZE];
+        let len = BusAccessFrameBuilder::feature_get(FeatureId::DeviceDescriptorType0, &mut buf)
+            .map_err(|e| Error::Usb(format!("request build failed: {e:?}")))?;
+        let body = self.exchange(&buf[..len], |kind, _| kind == FrameKind::BusAccess).await?;
+        BusAccessResponse::parse(&body)
+            .ok()
+            .filter(|response| response.feature_id == FeatureId::DeviceDescriptorType0)
+            .and_then(|response| <[u8; 2]>::try_from(response.data.get(..2)?).ok())
+            .map(u16::from_be_bytes)
+            .ok_or(Error::Parse("DeviceDescriptorType0 response"))
     }
 
     // ========================================================================
@@ -244,11 +284,14 @@ impl UsbConnector {
         // M_PropRead.req: msg_code, obj_type(2, BE), instance(1-based),
         // PID, count(4 bits) | start index (12 bits) = 1 element at 1.
         let request = [0xFC, 0x00, object_type, 0x01, property_id, 0x10, 0x01];
+
         let response = self.local_mgmt_request(&request, 0xFB).await?;
+
         // Response: 7-byte device management header, then the data.
         if response.len() < 7 {
             return Err(Error::Parse("M_PropRead.con too short"));
         }
+
         Ok(response[7..].to_vec())
     }
 

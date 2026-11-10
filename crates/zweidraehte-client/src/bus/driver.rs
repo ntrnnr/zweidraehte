@@ -28,15 +28,13 @@ use zweidraehte_proto::{dpt::InterfaceObjectType, pid};
 
 use crate::bus::frames;
 use crate::bus::group::GroupTelegram;
-use crate::bus::management::{ExtendedProperty, RESPONSE_TIMEOUT, ResponseMatcher};
+use crate::bus::management::{self, ExtendedProperty, RESPONSE_TIMEOUT, ResponseMatcher};
 use crate::connector::{ConnectorInfo, KnxConnector};
 // 03/03/04 §5.5.4: acknowledgements expire after 3 s, idle connections after 6 s.
 const TL_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const TL_CONNECTION_TIMEOUT: Duration = Duration::from_secs(6);
 use crate::bus::{BusError as Error, BusResult as Result};
-use crate::security::channel::{
-    SecureChannel, group_unwrap, group_wrap, seq_from_bytes, seq_to_bytes, system_broadcast_wrap,
-};
+use crate::security::channel::{SecureChannel, broadcast_wrap, group_unwrap, group_wrap, seq_from_bytes, seq_to_bytes};
 use crate::security::{SecureError, SecurityEntry, SecurityStore};
 
 /// What completes one connected request after transport acknowledgement.
@@ -92,20 +90,50 @@ pub(crate) enum BusCommand {
     /// Send a frame and resolve as soon as the interface accepted it
     /// (group writes/reads, NM broadcasts without replies).
     SendOnly { frame: Vec<u8>, tx: oneshot::Sender<Result<()>> },
-    /// Protect and send serial-addressed commissioning data as a system
-    /// broadcast. `at` identifies the security entry whose exact credential
-    /// a preceding sync proved during this bus session.
-    SecureSystemBroadcast { frame: Vec<u8>, at: IndividualAddress, key: [u8; 16], tx: oneshot::Sender<Result<()>> },
+    /// Protect and send serial-addressed commissioning data as the
+    /// (ordinary or system) broadcast the frame is. `at` identifies the
+    /// security entry whose exact credential a preceding sync proved during
+    /// this bus session.
+    SecureBroadcast { frame: Vec<u8>, at: IndividualAddress, key: [u8; 16], tx: oneshot::Sender<Result<()>> },
     /// Connectionless request: send, then await the one frame matching
     /// `matcher` (RCl management, unconnected device descriptor reads).
+    /// A request to the peer of the connectionless secure session is
+    /// wrapped, and only its authenticated answer completes it.
     Unconnected { frame: Vec<u8>, matcher: ResponseMatcher, tx: oneshot::Sender<Result<Vec<u8>>> },
+    /// Rotate the tool key in a connectionless secure session. This is the
+    /// connectionless counterpart of [`TlToolKeyWrite`](Self::TlToolKeyWrite).
+    UnconnectedToolKeyWrite {
+        frame: Vec<u8>,
+        expected_apci: ApciCode,
+        new_key: [u8; 16],
+        tx: oneshot::Sender<Result<Vec<u8>>>,
+    },
+    /// Open the connectionless secure session with `dest`, replacing any
+    /// other: a secured peer synchronizes over `T_Data_Individual`
+    /// (DM_SecureSync_RCl) before the session resolves, unless the same
+    /// credential synchronized moments ago and `force_sync` is unset.
+    /// `under` names the credential that secures it.
+    ConnectionlessOpen {
+        dest: IndividualAddress,
+        force_sync: bool,
+        under: LinkCredential,
+        tx: oneshot::Sender<Result<TlOpenResult>>,
+    },
+    /// End the connectionless secure session; later requests are plain.
+    ConnectionlessClose { tx: oneshot::Sender<()> },
     /// Broadcast request collecting every matching answer within `window`
     /// (NM_IndividualAddress_Read scans).
     Scan { frame: Vec<u8>, matcher: ResponseMatcher, window: Duration, tx: oneshot::Sender<Result<Vec<Vec<u8>>>> },
     /// Open the single transport connection to `dest`. Secure connections
     /// synchronize before resolving unless the same credential synchronized
     /// moments ago; `force_sync` bypasses that short freshness cache.
-    TlOpen { dest: IndividualAddress, force_sync: bool, tx: oneshot::Sender<Result<TlOpenResult>> },
+    /// `under` names the credential that secures it.
+    TlOpen {
+        dest: IndividualAddress,
+        force_sync: bool,
+        under: LinkCredential,
+        tx: oneshot::Sender<Result<TlOpenResult>>,
+    },
     /// Connected request on the open transport connection. The frame was
     /// built with `Tpci::DataConnected(0)`; the task stamps the live
     /// sequence number. Completion selects transport acknowledgement or a
@@ -137,8 +165,37 @@ pub(crate) enum BusCommand {
     Shutdown { tx: oneshot::Sender<Result<()>> },
 }
 
-/// State established while opening one transport connection.
+/// Select the credentials for one transport connection or connectionless session.
+///
+/// The link retains its chosen entry for its entire lifetime, including
+/// synchronization and freshness checks. A caller can try a candidate credential
+/// without replacing the device's keyring entry.
+pub(crate) enum LinkCredential {
+    /// Use the peer's keyring entry, or plaintext if there is no entry.
+    Keyring,
+    /// Always use plaintext.
+    Plain,
+    /// Use the supplied entry for this link.
+    Entry(Box<SecurityEntry>),
+}
+
+/// Send the bus task a command built around a reply channel and wait for
+/// its answer. A task that has stopped answers nothing: [`Error::WorkerGone`].
+pub(crate) async fn request<T>(
+    commands: &mpsc::Sender<BusCommand>,
+    command: impl FnOnce(oneshot::Sender<T>) -> BusCommand,
+) -> Result<T> {
+    let (tx, rx) = oneshot::channel();
+
+    commands.send(command(tx)).await.map_err(|_| Error::WorkerGone)?;
+    rx.await.map_err(|_| Error::WorkerGone)
+}
+
+/// State established while opening one transport connection or the
+/// connectionless secure session.
 pub(crate) struct TlOpenResult {
+    /// The transport conversation; a connectionless session has its own
+    /// identity, which no connected request accepts.
     pub connection: ConnectionId,
     /// Whether the open transport connection is protected by an
     /// authenticated management channel. This remains true when a recent
@@ -151,8 +208,28 @@ pub(crate) struct TlOpenResult {
     pub remote_next_sequence: Option<u64>,
 }
 
+/// Which secured exchange a sync establishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncScope {
+    /// The open transport connection: its channel is `tl_security`.
+    Transport,
+    /// The connectionless secure session: its channel is `connectionless`.
+    Connectionless,
+}
+
+/// The connectionless secure session: point-to-point management on
+/// `T_Data_Individual` (03/03/07 §5.5.5), protected like a connection's.
+struct ConnectionlessSecurity {
+    peer: IndividualAddress,
+    /// Credential entry selected when the session opened.
+    entry: SecurityEntry,
+    channel: SecureChannel,
+}
+
 /// An S-A_Sync handshake awaiting its response.
 struct SyncPending {
+    peer: IndividualAddress,
+    scope: SyncScope,
     /// The challenge we encrypted into the request; XORed against the
     /// response's challenge_xor_random to recover the device's Random.
     challenge: [u8; 6],
@@ -173,6 +250,18 @@ struct Transmission {
     ack_deadline: Option<Instant>,
 }
 
+struct UnconnectedExchange {
+    matcher: ResponseMatcher,
+    deadline: Instant,
+    /// Whether the request used Data Secure. A secured request requires a response
+    /// authenticated by the same connectionless session.
+    secured: bool,
+    /// The tool key a connectionless tool-key write installs once its
+    /// response authenticates.
+    tool_key_rotation: Option<[u8; 16]>,
+    tx: oneshot::Sender<Result<Vec<u8>>>,
+}
+
 struct ConnectedExchange {
     transmission: Transmission,
     completion: Completion,
@@ -187,10 +276,9 @@ struct ConnectedExchange {
 // ============================================================================
 
 enum Pending {
-    Unconnected {
-        matcher: ResponseMatcher,
-        deadline: Instant,
-        tx: oneshot::Sender<Result<Vec<u8>>>,
+    Unconnected(UnconnectedExchange),
+    ConnectionlessOpen {
+        tx: oneshot::Sender<Result<TlOpenResult>>,
     },
     Scan {
         matcher: ResponseMatcher,
@@ -201,6 +289,8 @@ enum Pending {
     TlOpen {
         dest: IndividualAddress,
         force_sync: bool,
+        /// The entry the connection is opened under; `None` opens it plain.
+        entry: Option<SecurityEntry>,
         tx: oneshot::Sender<Result<TlOpenResult>>,
     },
     TlRequest(ConnectedExchange),
@@ -209,18 +299,18 @@ enum Pending {
 impl Pending {
     fn deadline(&self) -> Option<Instant> {
         match self {
-            Pending::Unconnected { deadline, .. } => Some(*deadline),
+            Pending::Unconnected(exchange) => Some(exchange.deadline),
             Pending::Scan { deadline, .. } => Some(*deadline),
-            Pending::TlOpen { .. } => None,
+            Pending::TlOpen { .. } | Pending::ConnectionlessOpen { .. } => None,
             Pending::TlRequest(exchange) => exchange.response_deadline,
         }
     }
 
     fn fail(self, err: Error) {
         match self {
-            Pending::Unconnected { tx, .. } => drop(tx.send(Err(err))),
+            Pending::Unconnected(exchange) => drop(exchange.tx.send(Err(err))),
             Pending::Scan { tx, .. } => drop(tx.send(Err(err))),
-            Pending::TlOpen { tx, .. } => drop(tx.send(Err(err))),
+            Pending::TlOpen { tx, .. } | Pending::ConnectionlessOpen { tx } => drop(tx.send(Err(err))),
             Pending::TlRequest(exchange) => drop(exchange.tx.send(Err(err))),
         }
     }
@@ -244,9 +334,16 @@ pub(crate) struct BusTask<C: KnxConnector> {
 
     /// Keyring + sequence-counter store for Data Secure.
     security: SecurityStore,
-    /// Secure wrap/unwrap state of the open TL connection, if the peer
-    /// is keyed `Secure` in the keyring.
+    /// Secure wrap/unwrap state of the open TL connection, if it was
+    /// opened under a `Secure` entry.
     tl_security: Option<SecureChannel>,
+    /// The entry that connection was opened under; set and cleared with
+    /// `tl_security`.
+    tl_entry: Option<SecurityEntry>,
+    /// The connectionless secure session, if one is open.
+    connectionless: Option<ConnectionlessSecurity>,
+    /// The S-A_Sync in flight, for the transport connection or the
+    /// connectionless session.
     tl_sync: Option<SyncPending>,
 }
 
@@ -269,6 +366,8 @@ impl<C: KnxConnector> BusTask<C> {
             pending: None,
             security,
             tl_security: None,
+            tl_entry: None,
+            connectionless: None,
             tl_sync: None,
         }
     }
@@ -353,42 +452,115 @@ impl<C: KnxConnector> BusTask<C> {
                         Ok(sequence) => sequence,
                         Err(error) => {
                             let _ = tx.send(Err(error.into()));
+
                             return Ok(());
                         }
                     };
+
                     let src = u16::from_be_bytes(self.info.assigned_address.0);
                     frame = group_wrap(&key, seq, src, &frame);
                 }
+
                 let result = self.send_internal(&frame).await;
                 let _ = tx.send(result);
             }
 
-            BusCommand::SecureSystemBroadcast { frame, at, key, tx } => {
+            BusCommand::SecureBroadcast { frame, at, key, tx } => {
                 if !self.security.can_send_with(at, &key) {
                     let _ = tx.send(Err(Error::SecuritySyncRequired));
+
                     return Ok(());
                 }
+
                 // Reserve before wrapping or forwarding, just like connected
                 // tool traffic. The shared client counter must survive a lost
                 // link confirmation because the target may have accepted it.
                 let result = match self.security.reserve_management_sequence() {
                     Ok(sequence) => {
                         let src = u16::from_be_bytes(self.info.assigned_address.0);
-                        let frame = system_broadcast_wrap(&key, sequence, src, &frame);
+                        let frame = broadcast_wrap(&key, sequence, src, &frame);
                         self.send_internal(&frame).await
                     }
                     Err(error) => Err(error.into()),
                 };
+
                 let _ = tx.send(result);
             }
 
-            BusCommand::Unconnected { frame, matcher, tx } => match self.send_internal(&frame).await {
-                Ok(()) => {
-                    self.pending =
-                        Some(Pending::Unconnected { matcher, deadline: Instant::now() + RESPONSE_TIMEOUT, tx });
+            BusCommand::Unconnected { frame, matcher, tx } => {
+                self.start_unconnected_request(frame, matcher, None, tx).await;
+            }
+
+            BusCommand::UnconnectedToolKeyWrite { frame, expected_apci, new_key, tx } => {
+                let dest = KnxMessageBuffer::from_buffer(frame.as_slice()).get_dest_addr();
+
+                let Some(peer) = self
+                    .connectionless
+                    .as_ref()
+                    .map(|session| session.peer)
+                    .filter(|peer| dest == DestinationAddress::Individual(*peer))
+                else {
+                    let _ = tx.send(Err(Error::SecurityMissingKey));
+
+                    return Ok(());
+                };
+
+                let matcher = ResponseMatcher { source: Some(peer), apci: Some(expected_apci) };
+                self.start_unconnected_request(frame, matcher, Some(new_key), tx).await;
+
+                // The request left under the old key before this point, and
+                // no receive interleaves in this actor loop: the response is
+                // the first frame the rotated channel sees.
+                if matches!(self.pending, Some(Pending::Unconnected(_)))
+                    && let Some(session) = self.connectionless.as_mut()
+                {
+                    session.channel.rotate_key(new_key);
                 }
-                Err(err) => drop(tx.send(Err(err))),
-            },
+            }
+
+            BusCommand::ConnectionlessOpen { dest, force_sync, under, tx } => {
+                self.connectionless = None;
+                let entry = self.link_entry(dest, under);
+                let channel = entry.as_ref().map_or(Ok(None), |entry| self.security.make_channel(entry));
+
+                match (channel, entry) {
+                    (Ok(Some(channel)), Some(entry)) => {
+                        let fresh = !force_sync && self.security.has_fresh_sync(&entry);
+                        self.connectionless = Some(ConnectionlessSecurity { peer: dest, entry, channel });
+
+                        if fresh {
+                            log::debug!("reusing a recently synchronized secure credential");
+
+                            let _ = tx.send(Ok(TlOpenResult {
+                                connection: ConnectionId::allocate(),
+                                secure_management: true,
+                                remote_next_sequence: None,
+                            }));
+                        } else {
+                            self.pending = Some(Pending::ConnectionlessOpen { tx });
+                            self.start_secure_sync(dest, SyncScope::Connectionless).await?;
+                        }
+                    }
+                    (Ok(_), _) => {
+                        let _ = tx.send(Ok(TlOpenResult {
+                            connection: ConnectionId::allocate(),
+                            secure_management: false,
+                            remote_next_sequence: None,
+                        }));
+                    }
+                    (Err(error), _) => {
+                        log::warn!("connectionless secure session not opened: {error}");
+
+                        let _ = tx.send(Err(Error::SecurityMissingKey));
+                    }
+                }
+            }
+
+            BusCommand::ConnectionlessClose { tx } => {
+                self.close_connectionless();
+
+                let _ = tx.send(());
+            }
 
             BusCommand::Scan { frame, matcher, window, tx } => match self.send_internal(&frame).await {
                 Ok(()) => {
@@ -398,13 +570,17 @@ impl<C: KnxConnector> BusTask<C> {
                 Err(err) => drop(tx.send(Err(err))),
             },
 
-            BusCommand::TlOpen { dest, force_sync, tx } => {
+            BusCommand::TlOpen { dest, force_sync, under, tx } => {
                 if self.tl.state != ConnectionState::Closed {
                     let _ = tx.send(Err(Error::ConnectionBusy));
+
                     return Ok(());
                 }
+
                 self.connection = Some(ConnectionId::allocate());
-                self.pending = Some(Pending::TlOpen { dest, force_sync, tx });
+                let entry = self.link_entry(dest, under);
+                self.pending = Some(Pending::TlOpen { dest, force_sync, entry, tx });
+
                 let result = process_event(&mut self.tl, TlEvent::RequestConnect { dest }, TlStyle::Style3);
                 self.execute_tl(result, None).await?;
             }
@@ -412,20 +588,25 @@ impl<C: KnxConnector> BusTask<C> {
             BusCommand::TlRequest { connection, frame, completion, tx } => {
                 if self.connection != Some(connection) {
                     let _ = tx.send(Err(Error::TransportClosed));
+
                     return Ok(());
                 }
+
                 self.start_tl_request(frame, completion, None, tx).await?;
             }
 
             BusCommand::TlToolKeyWrite { connection, frame, expected_apci, new_key, tx } => {
                 if self.connection != Some(connection) {
                     let _ = tx.send(Err(Error::TransportClosed));
+
                     return Ok(());
                 }
+
                 if self.tl_security.is_none() {
                     let _ = tx.send(Err(Error::SecurityMissingKey));
                     return Ok(());
                 }
+
                 self.start_tl_request(frame, Completion::Response(Some(expected_apci)), Some(new_key), tx).await?;
                 // `start_tl_request` has completed the connector send before
                 // returning. No receive can interleave in this actor loop, so
@@ -464,10 +645,12 @@ impl<C: KnxConnector> BusTask<C> {
                     let _ = tx.send(Ok(()));
                     return Ok(());
                 }
+
                 if self.connection != Some(connection) {
                     let _ = tx.send(Err(Error::TransportClosed));
                     return Ok(());
                 }
+
                 let dest = self.tl.remote_addr;
                 // E26 resolves synchronously (A14/A15 emit ConfirmDisconnect
                 // in the same action batch), so no Pending entry is needed.
@@ -497,10 +680,13 @@ impl<C: KnxConnector> BusTask<C> {
     ) -> Result<()> {
         if self.tl.state != ConnectionState::OpenIdle {
             let _ = tx.send(Err(Error::TransportClosed));
+
             return Ok(());
         }
+
         let dest = self.tl.remote_addr;
         frames::set_connected_seq(&mut frame, self.tl.seq_no_send);
+
         // Wrap once, here — SendData and every Retransmit then
         // send identical bytes.
         if let Some(channel) = &self.tl_security {
@@ -509,12 +695,15 @@ impl<C: KnxConnector> BusTask<C> {
                 Ok(sequence) => sequence,
                 Err(error) => {
                     let _ = tx.send(Err(error.into()));
+
                     return Ok(());
                 }
             };
+
             let src = u16::from_be_bytes(self.info.assigned_address.0);
             frame = channel.wrap_at(sequence, src, &frame);
         }
+
         self.pending = Some(Pending::TlRequest(ConnectedExchange {
             transmission: Transmission { frame: Some(frame), ack_deadline: None },
             response_deadline: None,
@@ -523,9 +712,68 @@ impl<C: KnxConnector> BusTask<C> {
             tool_key_rotation,
             tx,
         }));
+
         let result = process_event(&mut self.tl, TlEvent::RequestData { dest }, TlStyle::Style3);
         self.execute_tl(result, None).await?;
+
         Ok(())
+    }
+
+    /// Send one connectionless request. A request to the connectionless
+    /// session's peer is wrapped under the session's key with a durably
+    /// reserved sequence number, as connected tool traffic is.
+    async fn start_unconnected_request(
+        &mut self,
+        mut frame: Vec<u8>,
+        matcher: ResponseMatcher,
+        tool_key_rotation: Option<[u8; 16]>,
+        tx: oneshot::Sender<Result<Vec<u8>>>,
+    ) {
+        let dest = KnxMessageBuffer::from_buffer(frame.as_slice()).get_dest_addr();
+        let secured =
+            self.connectionless.as_ref().is_some_and(|session| dest == DestinationAddress::Individual(session.peer));
+
+        if let Some(session) = self.connectionless.as_ref().filter(|_| secured) {
+            if let Err(error) = management::validate_apdu_length(frame.len(), true) {
+                let _ = tx.send(Err(error));
+
+                return;
+            }
+
+            let sequence = match self.security.reserve_management_sequence() {
+                Ok(sequence) => sequence,
+                Err(error) => {
+                    let _ = tx.send(Err(error.into()));
+
+                    return;
+                }
+            };
+
+            let src = u16::from_be_bytes(self.info.assigned_address.0);
+            frame = session.channel.wrap_at(sequence, src, &frame);
+        }
+
+        match self.send_internal(&frame).await {
+            Ok(()) => {
+                self.pending = Some(Pending::Unconnected(UnconnectedExchange {
+                    matcher,
+                    deadline: Instant::now() + RESPONSE_TIMEOUT,
+                    secured,
+                    tool_key_rotation,
+                    tx,
+                }));
+            }
+            Err(err) => drop(tx.send(Err(err))),
+        }
+    }
+
+    /// End the connectionless secure session and any sync it started.
+    fn close_connectionless(&mut self) {
+        self.connectionless = None;
+
+        if self.tl_sync.as_ref().is_some_and(|sync| sync.scope == SyncScope::Connectionless) {
+            self.tl_sync = None;
+        }
     }
 
     // ========================================================================
@@ -569,6 +817,7 @@ impl<C: KnxConnector> BusTask<C> {
             && msg.get_dest_addr() == DestinationAddress::Individual(self.tl.remote_addr)
         {
             let result = process_event(&mut self.tl, TlEvent::ConnectConfirm { success: !negative }, TlStyle::Style3);
+
             return self.execute_tl(result, None).await;
         }
 
@@ -595,6 +844,7 @@ impl<C: KnxConnector> BusTask<C> {
             {
                 return self.fail_connected_exchange(Error::NegativeConfirmation).await;
             }
+
             return Ok(());
         }
 
@@ -610,11 +860,12 @@ impl<C: KnxConnector> BusTask<C> {
         }
 
         if negative
-            && matches!(self.pending, Some(Pending::Unconnected { .. }))
-            && let Some(pending) = self.pending.take()
+            && matches!(self.pending, Some(Pending::Unconnected(_)))
+            && let Some(Pending::Unconnected(exchange)) = self.pending.take()
         {
-            pending.fail(Error::NegativeConfirmation);
+            self.fail_unconnected(exchange, Error::NegativeConfirmation);
         }
+
         Ok(())
     }
 
@@ -625,6 +876,7 @@ impl<C: KnxConnector> BusTask<C> {
         if KnxMessageBuffer::from_buffer(internal).ctrl2_field().extended_frame_format() != 0 {
             return Ok(());
         }
+
         let msg = KnxMessageBuffer::from_buffer(internal);
         let source = msg.get_source_addr();
 
@@ -675,6 +927,7 @@ impl<C: KnxConnector> BusTask<C> {
                         }
                     }
                 }
+
                 Ok(())
             }
 
@@ -685,7 +938,7 @@ impl<C: KnxConnector> BusTask<C> {
             }
 
             DestinationAddress::Broadcast | DestinationAddress::SystemBroadcast => {
-                self.feed_pending_response(internal);
+                self.feed_pending_response(internal, false);
                 Ok(())
             }
 
@@ -720,10 +973,12 @@ impl<C: KnxConnector> BusTask<C> {
                             process_event(&mut self.tl, TlEvent::ReceivedData { source, seq_no }, TlStyle::Style3);
                         let sync_response_accepted = is_sync_response
                             && result.actions.iter().any(|action| matches!(action, TlAction::IndicateData { .. }));
+
                         // The TL still has to acknowledge and sequence a
                         // connected sync response, but S-A_Sync has its own
                         // authenticated payload format rather than S-A_Data.
                         self.execute_tl(result, (!is_sync_response).then_some(internal)).await?;
+
                         if sync_response_accepted { self.handle_sync_response(internal).await } else { Ok(()) }
                     }
                     Some(Tpci::DataIndividual) => {
@@ -732,7 +987,13 @@ impl<C: KnxConnector> BusTask<C> {
                         if self.is_pending_sync_response(source, internal) {
                             return self.handle_sync_response(internal).await;
                         }
-                        self.feed_pending_response(internal);
+
+                        if self.connectionless.as_ref().is_some_and(|session| session.peer == source) {
+                            return self.handle_connectionless_secure(source, internal);
+                        }
+
+                        self.feed_pending_response(internal, false);
+
                         Ok(())
                     }
                     Some(Tpci::Connect) => {
@@ -757,11 +1018,53 @@ impl<C: KnxConnector> BusTask<C> {
         }
     }
 
+    /// Authenticate a connectionless frame from the session's peer before
+    /// it may answer anything. As on a secure connection, plaintext from
+    /// a secured peer would be a downgrade path and is dropped.
+    fn handle_connectionless_secure(&mut self, source: IndividualAddress, frame: &[u8]) -> Result<()> {
+        if decode_apci_code(frame) != Some(ApciCode::SecureService) {
+            log::warn!("dropping plaintext frame from connectionless secure peer {source}");
+
+            return Ok(());
+        }
+
+        let session = self.connectionless.as_mut().expect("caller checked the session");
+
+        match session.channel.unwrap(frame) {
+            Ok((plain, new_table_seq)) => {
+                if let Some(serial) = session.channel.serial().copied() {
+                    self.security.save_device_seq(&serial, new_table_seq)?;
+                }
+
+                self.feed_pending_response(&plain, true);
+            }
+            Err(SecureError::Replay { received, expected }) => {
+                log::warn!("dropping replayed secure frame from {source} (seq {received}, expected >= {expected})");
+            }
+            // Without a connection there is nothing to tear down, and anyone
+            // can put a frame with this source on the bus: a forgery must
+            // not end the request, which waits for the authentic answer or
+            // its timeout.
+            Err(error) => log::warn!("dropping connectionless secure frame from {source}: {error}"),
+        }
+
+        Ok(())
+    }
+
+    /// Fail a connectionless request. One that rotated the session's key
+    /// leaves the session's key unknown, so the session ends with it.
+    fn fail_unconnected(&mut self, exchange: UnconnectedExchange, error: Error) {
+        if exchange.tool_key_rotation.is_some() {
+            self.close_connectionless();
+        }
+
+        let _ = exchange.tx.send(Err(error));
+    }
+
     fn is_pending_sync_response(&self, source: IndividualAddress, frame: &[u8]) -> bool {
-        self.tl_sync.is_some()
-            && self.tl.state != ConnectionState::Closed
-            && source == self.tl.remote_addr
-            && decode_apci_code(frame) == Some(ApciCode::SecureService)
+        self.tl_sync.as_ref().is_some_and(|sync| {
+            sync.peer == source && (sync.scope == SyncScope::Connectionless || self.tl.state != ConnectionState::Closed)
+        }) && decode_apci_code(frame) == Some(ApciCode::SecureService)
             && frame
                 .get(secure::SCF)
                 .and_then(|byte| SecurityControlField::parse(*byte).ok())
@@ -769,24 +1072,57 @@ impl<C: KnxConnector> BusTask<C> {
     }
 
     /// Connectionless traffic cannot prove a connected exchange completed.
-    fn feed_pending_response(&mut self, internal: &[u8]) {
+    /// `authenticated` tells whether `internal` is the plaintext of a frame
+    /// that verified under the connectionless session; only such a frame
+    /// answers a secured request.
+    fn feed_pending_response(&mut self, internal: &[u8], authenticated: bool) {
         match self.pending.take() {
-            Some(Pending::Unconnected { matcher, deadline, tx }) => {
-                if matcher.matches(internal) {
-                    let _ = tx.send(Ok(internal.to_vec()));
+            Some(Pending::Unconnected(exchange)) => {
+                if exchange.matcher.matches(internal) && exchange.secured == authenticated {
+                    self.complete_unconnected(exchange, internal);
                 } else {
                     log::debug!("Skipping non-matching frame during unconnected request");
-                    self.pending = Some(Pending::Unconnected { matcher, deadline, tx });
+                    self.pending = Some(Pending::Unconnected(exchange));
                 }
             }
             Some(Pending::Scan { matcher, deadline, mut collected, tx }) => {
                 if matcher.matches(internal) {
                     collected.push(internal.to_vec());
                 }
+
                 self.pending = Some(Pending::Scan { matcher, deadline, collected, tx });
             }
             other => self.pending = other,
         }
+    }
+
+    /// Resolve a connectionless request with its answer. A tool-key write
+    /// commits the new key only once its authenticated answer confirms
+    /// this exact write, as on a connection.
+    fn complete_unconnected(&mut self, exchange: UnconnectedExchange, response: &[u8]) {
+        let result = match (exchange.tool_key_rotation, exchange.matcher.source) {
+            (Some(new_key), Some(peer)) => {
+                ExtendedProperty::new(u16::from(InterfaceObjectType::Security), 1, pid::security::TOOL_KEY, 1, 1)
+                    .and_then(|property| property.write_response(response))
+                    .map(|()| {
+                        // The session goes on under the new key, and so
+                        // does what the keyring knows of the device.
+                        if let Some(session) = self.connectionless.as_mut().filter(|session| session.peer == peer) {
+                            session.entry.install_tool_key(new_key);
+                        }
+
+                        self.security.commit_tool_key(peer, new_key);
+                        response.to_vec()
+                    })
+            }
+            _ => Ok(response.to_vec()),
+        };
+
+        if result.is_err() && exchange.tool_key_rotation.is_some() {
+            self.close_connectionless();
+        }
+
+        let _ = exchange.tx.send(result);
     }
 
     /// Only TL-delivered data, authenticated and persisted when required,
@@ -808,24 +1144,33 @@ impl<C: KnxConnector> BusTask<C> {
             && let Some(Pending::TlRequest(exchange)) = self.pending.take()
         {
             let response = exchange.response.unwrap_or_default();
+
             let result = if let Some(new_key) = exchange.tool_key_rotation {
                 // A new-key authenticated packet still has to confirm this
                 // exact write before it can replace the registered credential.
                 ExtendedProperty::new(u16::from(InterfaceObjectType::Security), 1, pid::security::TOOL_KEY, 1, 1)
                     .and_then(|property| property.write_response(&response))
                     .map(|()| {
+                        // The connection goes on under the new key, and so
+                        // does what the keyring knows of the device.
+                        if let Some(entry) = self.tl_entry.as_mut() {
+                            entry.install_tool_key(new_key);
+                        }
+
                         self.security.commit_tool_key(self.tl.remote_addr, new_key);
+
                         response
                     })
             } else {
                 Ok(response)
             };
+
             let _ = exchange.tx.send(result);
         }
     }
 
     fn transmission(&self) -> Option<&Transmission> {
-        if let Some(sync) = &self.tl_sync {
+        if let Some(sync) = self.tl_sync.as_ref().filter(|sync| sync.scope == SyncScope::Transport) {
             Some(&sync.transmission)
         } else if let Some(Pending::TlRequest(exchange)) = &self.pending {
             Some(&exchange.transmission)
@@ -835,7 +1180,7 @@ impl<C: KnxConnector> BusTask<C> {
     }
 
     fn transmission_mut(&mut self) -> Option<&mut Transmission> {
-        if let Some(sync) = &mut self.tl_sync {
+        if let Some(sync) = self.tl_sync.as_mut().filter(|sync| sync.scope == SyncScope::Transport) {
             Some(&mut sync.transmission)
         } else if let Some(Pending::TlRequest(exchange)) = &mut self.pending {
             Some(&mut exchange.transmission)
@@ -923,17 +1268,24 @@ impl<C: KnxConnector> BusTask<C> {
                             if let Some(Pending::TlOpen { dest, tx, .. }) = self.pending.take() {
                                 let _ = tx.send(Err(Error::TransportConnectFailed(dest)));
                             }
-                        } else if let Some(Pending::TlOpen { dest, force_sync, .. }) = &self.pending {
+                        } else if let Some(Pending::TlOpen { force_sync, entry, .. }) = &self.pending {
                             // A secure management connection is not exposed until
                             // both peers have established their sequence state.
                             // Only an immediately preceding sync of this exact
                             // credential may suppress another wire exchange.
-                            match self.security.make_channel(*dest) {
+                            let channel = entry.as_ref().map_or(Ok(None), |entry| self.security.make_channel(entry));
+
+                            match channel {
                                 Ok(Some(channel)) => {
-                                    let reuse_recent_sync = !*force_sync && self.security.has_fresh_sync(*dest);
+                                    let entry = entry.clone().expect("a channel is made from an entry");
+                                    let reuse_recent_sync = !*force_sync && self.security.has_fresh_sync(&entry);
+
                                     self.tl_security = Some(channel);
+                                    self.tl_entry = Some(entry);
+
                                     if reuse_recent_sync {
                                         log::debug!("reusing a recently synchronized secure credential");
+
                                         if let Some(Pending::TlOpen { tx, .. }) = self.pending.take() {
                                             let _ = tx.send(Ok(TlOpenResult {
                                                 connection: self.connection.expect("open attempt has an identity"),
@@ -1063,6 +1415,7 @@ impl<C: KnxConnector> BusTask<C> {
             }
 
             result.apply_state(&mut self.tl);
+
             if self.tl.state == ConnectionState::Closed {
                 self.connection = None;
             }
@@ -1070,11 +1423,14 @@ impl<C: KnxConnector> BusTask<C> {
             let follow_up = if abort_connection {
                 self.disconnect_transition()
             } else if start_sync_after_transition {
-                self.start_secure_sync().await?
+                let peer = self.tl.remote_addr;
+                self.start_secure_sync(peer, SyncScope::Transport).await?
             } else {
                 None
             };
+
             let Some(next) = follow_up else { return Ok(()) };
+
             result = next;
             data_frame = None;
         }
@@ -1107,21 +1463,76 @@ impl<C: KnxConnector> BusTask<C> {
         close
     }
 
+    /// Forget the transport connection's security; the connectionless
+    /// session is independent of it.
     fn clear_secure_state(&mut self) {
         self.tl_security = None;
-        self.tl_sync = None;
+        self.tl_entry = None;
+
+        if self.tl_sync.as_ref().is_some_and(|sync| sync.scope == SyncScope::Transport) {
+            self.tl_sync = None;
+        }
+    }
+
+    /// The channel a sync of `scope` establishes.
+    fn sync_channel(&mut self, scope: SyncScope) -> Option<&mut SecureChannel> {
+        match scope {
+            SyncScope::Transport => self.tl_security.as_mut(),
+            SyncScope::Connectionless => self.connectionless.as_mut().map(|session| &mut session.channel),
+        }
+    }
+
+    /// Resolve the open a sync of `scope` was started for.
+    fn resolve_sync_open(&mut self, scope: SyncScope, result: Result<Option<u64>>) {
+        let connection = match (scope, self.pending.take()) {
+            (SyncScope::Transport, Some(Pending::TlOpen { tx, .. })) => {
+                (tx, self.connection.expect("open attempt has an identity"))
+            }
+            (SyncScope::Connectionless, Some(Pending::ConnectionlessOpen { tx })) => (tx, ConnectionId::allocate()),
+            (_, other) => {
+                self.pending = other;
+
+                return;
+            }
+        };
+
+        let (tx, connection) = connection;
+        let _ = tx.send(result.map(|remote_next_sequence| TlOpenResult {
+            connection,
+            secure_management: true,
+            remote_next_sequence,
+        }));
+    }
+
+    /// Close the connection or session whose synchronization failed.
+    async fn abandon_sync_scope(&mut self, scope: SyncScope) -> Result<()> {
+        match scope {
+            SyncScope::Transport => self.close_tl_connection().await,
+            SyncScope::Connectionless => {
+                self.close_connectionless();
+                Ok(())
+            }
+        }
     }
 
     // ========================================================================
     // Data Secure sync handshake
     // ========================================================================
 
-    /// Send an S-A_Sync_Req before exposing a secure connection.
-    async fn start_secure_sync(&mut self) -> Result<Option<zweidraehte_proto::transport::ProcessResult>> {
+    /// Send an S-A_Sync_Req before exposing a secure connection or
+    /// connectionless session to `peer`.
+    async fn start_secure_sync(
+        &mut self,
+        peer: IndividualAddress,
+        scope: SyncScope,
+    ) -> Result<Option<zweidraehte_proto::transport::ProcessResult>> {
         let mut challenge = [0u8; 6];
         getrandom::fill(&mut challenge).expect("OS CSPRNG is available");
-        let connected = self.secure_sync_is_connected();
+
+        let connected = scope == SyncScope::Transport && !self.is_factory_access(scope);
         self.tl_sync = Some(SyncPending {
+            peer,
+            scope,
             challenge,
             retry_count: 0,
             connected,
@@ -1133,27 +1544,49 @@ impl<C: KnxConnector> BusTask<C> {
     }
 
     /// Application Layer §5.3.2 requires point-to-point sync to use the
-    /// existing connection's communication mode. Only initial FDSK access
-    /// remains a serial-addressed system broadcast outside TL.
-    fn secure_sync_is_connected(&self) -> bool {
-        let remote = self.tl.remote_addr;
-        !self.security.entry(remote).is_some_and(|entry| entry.tool_key().is_none() && entry.fdsk().is_some())
+    /// existing connection's communication mode: connected inside a
+    /// transport connection, `T_Data_Individual` for a connectionless
+    /// session (DM_SecureSync_RCl). Only initial FDSK access remains a
+    /// serial-addressed system broadcast in either case.
+    fn is_factory_access(&self, scope: SyncScope) -> bool {
+        self.sync_entry(scope).is_some_and(SecurityEntry::is_factory_access)
+    }
+
+    /// The entry the link of `scope` was opened under.
+    fn sync_entry(&self, scope: SyncScope) -> Option<&SecurityEntry> {
+        match scope {
+            SyncScope::Transport => self.tl_entry.as_ref(),
+            SyncScope::Connectionless => self.connectionless.as_ref().map(|session| &session.entry),
+        }
+    }
+
+    /// The entry a link to `dest` opens under; `None` opens it plain.
+    fn link_entry(&self, dest: IndividualAddress, under: LinkCredential) -> Option<SecurityEntry> {
+        match under {
+            LinkCredential::Keyring => self.security.entry(dest).cloned(),
+            LinkCredential::Plain => None,
+            LinkCredential::Entry(entry) => Some(*entry),
+        }
     }
 
     async fn send_secure_sync_attempt(&mut self) -> Result<Option<zweidraehte_proto::transport::ProcessResult>> {
         let sync = self.tl_sync.as_ref().expect("sync state exists before sending");
-        let frame = self.build_secure_sync_frame(&sync.challenge);
+        let frame = self.build_secure_sync_frame(sync);
+
         if sync.connected {
             let sync = self.tl_sync.as_mut().expect("sync state exists before sending");
             sync.transmission = Transmission { frame: Some(frame), ack_deadline: None };
             sync.deadline = None;
+
             let dest = self.tl.remote_addr;
             let result = process_event(&mut self.tl, TlEvent::RequestData { dest }, TlStyle::Style3);
+
             Ok(Some(result))
         } else {
             self.tl_sync.as_mut().expect("sync state exists before sending").deadline =
                 Some(Instant::now() + SYNC_ATTEMPT_TIMEOUT);
             self.send_internal(&frame).await?;
+
             Ok(None)
         }
     }
@@ -1161,27 +1594,37 @@ impl<C: KnxConnector> BusTask<C> {
     /// Initial FDSK access is selected by serial number on system broadcast;
     /// an installed Tool Key uses the ordinary point-to-point form. Both
     /// forms establish the same per-peer sequence state for the open
-    /// transport connection.
-    fn build_secure_sync_frame(&self, challenge: &[u8; 6]) -> Vec<u8> {
-        let remote = self.tl.remote_addr;
-        let sec = self.tl_security.as_ref().expect("secure channel is set before the sync starts");
+    /// transport connection or connectionless session.
+    fn build_secure_sync_frame(&self, sync: &SyncPending) -> Vec<u8> {
+        let (remote, challenge) = (sync.peer, &sync.challenge);
+        let sec = match sync.scope {
+            SyncScope::Transport => self.tl_security.as_ref(),
+            SyncScope::Connectionless => self.connectionless.as_ref().map(|session| &session.channel),
+        }
+        .expect("secure channel is set before the sync starts");
         let sequence = seq_to_bytes(self.security.client_sequence());
-        let factory_serial = self.security.entry(remote).and_then(|entry| {
-            (entry.tool_key().is_none() && entry.fdsk().is_some()).then_some(entry.serial()).flatten()
+        let factory_serial = self.sync_entry(sync.scope).and_then(|entry| {
+            entry.is_factory_access().then_some(entry.serial().map(|serial| (serial, entry.serial_sync()))).flatten()
         });
+
         match factory_serial {
-            Some(serial) => {
-                log::debug!("starting serial-addressed system-broadcast S-A_Sync for FDSK access");
-                frames::build_system_broadcast_sync_req_frame(
+            Some((serial, serial_sync)) => {
+                log::debug!("starting serial-addressed broadcast S-A_Sync for FDSK access ({serial_sync:?})");
+                frames::build_serial_sync_req_frame(
                     self.info.assigned_address,
                     &serial,
                     sec.key(),
                     &sequence,
                     challenge,
+                    serial_sync,
                 )
             }
             None => {
-                let tpci = Tpci::DataConnected(self.tl.seq_no_send);
+                let tpci = match sync.scope {
+                    SyncScope::Transport => Tpci::DataConnected(self.tl.seq_no_send),
+                    SyncScope::Connectionless => Tpci::DataIndividual,
+                };
+
                 let serial = sec.serial().copied().unwrap_or([0; 6]);
 
                 log::debug!("starting serial-qualified point-to-point S-A_Sync for Tool Key access");
@@ -1221,13 +1664,17 @@ impl<C: KnxConnector> BusTask<C> {
             // Keep the request bytes and ACK timer until transport completes,
             // even when the application response wins the receive race.
             sync.response.get_or_insert_with(|| frame.to_vec());
+
             return Ok(());
         }
+
         let Some(sync) = self.tl_sync.take() else {
             return Ok(());
         };
 
-        let key = match &self.tl_security {
+        let scope = sync.scope;
+
+        let key = match self.sync_channel(scope) {
             Some(sec) => *sec.key(),
             None => return Ok(()),
         };
@@ -1238,6 +1685,7 @@ impl<C: KnxConnector> BusTask<C> {
             // (03/03/07 §5.3.2).
             let cxr = res.challenge_xor_random();
             let mut random = [0u8; 6];
+
             for i in 0..6 {
                 random[i] = sync.challenge[i] ^ cxr[i];
             }
@@ -1260,35 +1708,31 @@ impl<C: KnxConnector> BusTask<C> {
 
         let Some(payload) = verified else {
             log::warn!("S-A_Sync_Res verification failed — wrong key or malformed frame");
-            match self.pending.take() {
-                Some(Pending::TlOpen { tx, .. }) => drop(tx.send(Err(Error::SecurityMacMismatch))),
-                other => self.pending = other,
-            }
-            return self.close_tl_connection().await;
+            self.resolve_sync_open(scope, Err(Error::SecurityMacMismatch));
+
+            return self.abandon_sync_scope(scope).await;
         };
 
         let seq_nr_remote = seq_from_bytes(&payload[0..6].try_into().expect("6-byte slice"));
         let seq_nr_local = seq_from_bytes(&payload[6..12].try_into().expect("6-byte slice"));
 
         let (serial, table_seq) = {
-            let sec = self.tl_security.as_mut().expect("checked above");
+            let sec = self.sync_channel(scope).expect("checked above");
             (sec.serial().copied(), sec.apply_remote_sync(seq_nr_remote))
         };
         let client_seq = self.security.advance_client_sequence(seq_nr_local)?;
+
         if let Some(serial) = serial {
             self.security.save_device_seq(&serial, table_seq)?;
         }
-        self.security.mark_synchronized(self.tl.remote_addr);
+
+        if let Some(entry) = self.sync_entry(scope).cloned() {
+            self.security.mark_synchronized(&entry);
+        }
 
         log::debug!("secure sync complete: client_seq={client_seq}, device_seq={table_seq}");
-        match self.pending.take() {
-            Some(Pending::TlOpen { tx, .. }) => drop(tx.send(Ok(TlOpenResult {
-                connection: self.connection.expect("open attempt has an identity"),
-                secure_management: true,
-                remote_next_sequence: Some(seq_nr_remote),
-            }))),
-            other => self.pending = other,
-        }
+        self.resolve_sync_open(scope, Ok(Some(seq_nr_remote)));
+
         Ok(())
     }
 
@@ -1303,6 +1747,7 @@ impl<C: KnxConnector> BusTask<C> {
             && now >= deadline
         {
             self.transmission_mut().expect("active ACK timer").ack_deadline = None;
+
             let result = process_event(&mut self.tl, TlEvent::AckTimeout, TlStyle::Style3);
             self.execute_tl(result, None).await?;
         }
@@ -1311,6 +1756,7 @@ impl<C: KnxConnector> BusTask<C> {
             && now >= deadline
         {
             self.tl_conn_deadline = None;
+
             let result = process_event(&mut self.tl, TlEvent::ConnectionTimeout, TlStyle::Style3);
             self.execute_tl(result, None).await?;
         }
@@ -1320,7 +1766,10 @@ impl<C: KnxConnector> BusTask<C> {
         {
             if let Some(mut sync) = self.tl_sync.take() {
                 sync.deadline = None;
-                let can_retry = sync.retry_count == 0 && self.tl.state != ConnectionState::Closed;
+                let scope = sync.scope;
+                let can_retry = sync.retry_count == 0
+                    && (scope == SyncScope::Connectionless || self.tl.state != ConnectionState::Closed);
+
                 if can_retry {
                     // One retry with a fresh challenge — the first attempt
                     // may have fallen into the device's 1 s sync-response
@@ -1328,28 +1777,27 @@ impl<C: KnxConnector> BusTask<C> {
                     sync.retry_count = 1;
                     getrandom::fill(&mut sync.challenge).expect("OS CSPRNG is available");
                     self.tl_sync = Some(sync);
+
                     if let Some(result) = self.send_secure_sync_attempt().await? {
                         self.execute_tl(result, None).await?;
                     }
                 } else {
                     log::warn!("S-A_Sync handshake timed out");
-                    match self.pending.take() {
-                        Some(Pending::TlOpen { tx, .. }) => drop(tx.send(Err(Error::SecuritySyncTimeout))),
-                        other => self.pending = other,
-                    }
+                    self.resolve_sync_open(scope, Err(Error::SecuritySyncTimeout));
+
                     // Nothing owns the connection once the open failed —
                     // close it rather than leaving it to hit ConnectionBusy.
-                    self.close_tl_connection().await?;
+                    self.abandon_sync_scope(scope).await?;
                 }
             }
         }
 
         match self.pending.take() {
-            Some(Pending::Unconnected { matcher, deadline, tx }) => {
-                if now >= deadline {
-                    let _ = tx.send(Err(Error::Timeout));
+            Some(Pending::Unconnected(exchange)) => {
+                if now >= exchange.deadline {
+                    self.fail_unconnected(exchange, Error::Timeout);
                 } else {
-                    self.pending = Some(Pending::Unconnected { matcher, deadline, tx });
+                    self.pending = Some(Pending::Unconnected(exchange));
                 }
             }
             Some(Pending::Scan { matcher, deadline, collected, tx }) => {

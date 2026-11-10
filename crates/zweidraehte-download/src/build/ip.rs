@@ -5,23 +5,20 @@
 //! applies them only after a restart.
 
 use zweidraehte_ets_files::product::IpConfigurationMode;
-use zweidraehte_ets_files::schema::{
-    LdCtrlInvokeFunctionProp, LdCtrlLoadImageProp, LdCtrlMapError, LdCtrlWriteProp, LoadControl,
-};
+use zweidraehte_ets_files::schema::{LdCtrlInvokeFunctionProp, LdCtrlLoadImageProp, LdCtrlWriteProp, LoadControl};
 use zweidraehte_project::{IpAssignment, IpServiceSecurity};
 
 use super::{BuildError, Context, before_restart, control};
+use crate::access::AccessErrorKind;
 use crate::image::Segment;
 use crate::location::ResourceLocation;
 use crate::options::DownloadOptions;
-use crate::procedure::{Control, CredentialReport, Cursor, InternalAction, Procedure};
+use crate::procedure::{Control, CredentialReport, Cursor, InternalAction, Procedure, ToleranceScope};
 
 /// The KNXnet/IP parameter object.
 const IP_PARAMETERS: u16 = 11;
 /// The friendly name's fixed length.
 const FRIENDLY_NAME_LENGTH: usize = 30;
-/// "Function not available", which a disabled security family may answer.
-const FUNCTION_NOT_AVAILABLE: u32 = 0xC004_2B25;
 
 fn location(property_id: u16) -> ResourceLocation {
     ResourceLocation::property(IP_PARAMETERS, 0, property_id, 0)
@@ -197,18 +194,21 @@ pub(super) fn add_ip_security_config_data(context: &mut Context<'_>) -> Result<(
             inline_data: Some(format!("0000{family:02X}{:02X}", u8::from(enabled))),
             ..Default::default()
         }));
-        let map = |mapped| {
-            control(LoadControl::LdCtrlMapError(LdCtrlMapError {
-                original_error: FUNCTION_NOT_AVAILABLE,
-                mapped_error: mapped,
-                ..Default::default()
-            }))
+
+        // A device may answer that it has no such function when a family
+        // is switched off; that is tolerated for this one call.
+        let tolerate = |tolerated| {
+            Control::internal(InternalAction::Tolerate {
+                failure: AccessErrorKind::ControlFailed,
+                scope: ToleranceScope::EveryControl,
+                tolerated,
+            })
         };
         let mut controls = vec![invoke];
 
         if !enabled {
-            controls.insert(0, map(0));
-            controls.push(map(FUNCTION_NOT_AVAILABLE));
+            controls.insert(0, tolerate(true));
+            controls.push(tolerate(false));
         }
 
         for mut control in controls {

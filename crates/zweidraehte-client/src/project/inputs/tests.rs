@@ -1,21 +1,22 @@
 use super::*;
-use crate::commissioning::catalog_testing::*;
-use crate::commissioning::{DifferentialPolicy, DownloadMode, ProgrammingModePolling, UnloadMode};
 use crate::project::tests::secure_fixture;
 use crate::project::{ProjectStatusCache, ProjectStatusRequest, SerialAddressingSupport};
 use std::fs;
+use zweidraehte_download::DownloadOptions;
+use zweidraehte_ets_files::MasterData;
 use zweidraehte_project::ProjectStoreError;
 
 fn empty_project() -> (tempfile::TempDir, ProjectOperationInputs) {
     let directory = tempfile::tempdir().expect("project directory");
     let path = directory.path().join("project.knx");
     fs::write(&path, "# project\n").expect("source");
+
     let inputs = ProjectOperationInputs::load(
         ProjectStore::open(&path).expect("reader"),
         ProjectInputRequest {
             selected: &[],
             selection: BatchSelection::All,
-            intent: CommissioningIntent::AssignAddress,
+            task: ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS),
             sources: Default::default(),
         },
         || Ok(None),
@@ -24,17 +25,16 @@ fn empty_project() -> (tempfile::TempDir, ProjectOperationInputs) {
     (directory, inputs)
 }
 
-fn secure_inputs(
-    selection: BatchSelection,
-    intent: CommissioningIntent,
-) -> (tempfile::TempDir, ProjectOperationInputs) {
+fn secure_inputs(selection: BatchSelection, task: ProjectTask) -> (tempfile::TempDir, ProjectOperationInputs) {
     let fixture = secure_fixture();
     let directory = tempfile::tempdir().expect("project directory");
     let path = directory.path().join("project.knx");
     fs::write(&path, fixture.project.source()).expect("source");
+
     let store = ProjectStore::open(&path).expect("reader").initialize().expect("initialize");
     let selected = vec![ProjectDeviceId::new("receiver").expect("literal is an identifier")];
-    let scope = crate::project::product_scope(store.authored(), &selected, selection, intent);
+    let scope = crate::project::product_scope(store.authored(), &selected, selection, task);
+
     // Reuse semantic product fixtures; their package-reader contract is tested
     // by ETS-files. Filesystem acquisition itself is exercised independently.
     let inputs = ProjectOperationInputs {
@@ -43,7 +43,7 @@ fn secure_inputs(
         keyring: Some(fixture.keyring),
         selected,
         selection,
-        intent,
+        task,
         scope,
         files: FileRevision::capture(ProjectStore::input_files(&path)).expect("revision"),
     };
@@ -71,20 +71,26 @@ fn acquisition_and_planning_require_explicit_initialization_and_retain_exclusion
 fn operation_acquisition_rejects_changed_saved_source_and_loader_inputs() {
     let (_directory, inputs) = empty_project();
     let path = inputs.store().project_path();
+
     let request = ProjectInputRequest {
         selected: &[],
         selection: BatchSelection::All,
-        intent: CommissioningIntent::AssignAddress,
+        task: ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS),
         sources: Default::default(),
     };
+
     let stale = ProjectStore::open(path).expect("old source");
+
     fs::write(path, "# newer source\n").expect("external editor");
+
     assert!(matches!(ProjectOperationInputs::load(stale, request, || Ok(None)), Err(Error::OperationInputsChanged)));
+
     let current = ProjectStore::open(path).expect("current source");
     let changed = ProjectOperationInputs::load(current, request, || {
         fs::write(path, "# changed during loading\n").expect("external editor");
         Ok(None)
     });
+
     assert!(matches!(changed, Err(Error::OperationInputsChanged)));
 }
 
@@ -96,17 +102,19 @@ fn partial_initialization_requires_recovery_without_creating_missing_files() {
         let path = inputs.store().project_path();
         let missing = ProjectStore::input_files(path).nth(missing_index).expect("sidecar path");
         fs::remove_file(&missing).expect("lost sidecar");
+
         if missing_index == 2 {
             // A surviving journal with no snapshot is corrupt, not merely
             // uninitialized. Exercise loss of the complete state here.
             fs::remove_file(ProjectStore::input_files(path).nth(3).expect("journal path")).expect("lost journal");
         }
+
         let inputs = ProjectOperationInputs::load(
             ProjectStore::open(path).expect("partial project"),
             ProjectInputRequest {
                 selected: &[],
                 selection: BatchSelection::All,
-                intent: CommissioningIntent::AssignAddress,
+                task: ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS),
                 sources: Default::default(),
             },
             || Ok(None),
@@ -142,12 +150,13 @@ fn keyring_revision_survives_explicit_project_initialization() {
     let path = inputs.store().project_path();
     let keyring_path = path.with_file_name("import.knxkeys");
     fs::write(&keyring_path, "decrypted by caller").expect("keyring input");
+
     let mut inputs = ProjectOperationInputs::load(
         ProjectStore::open(path).expect("reader"),
         ProjectInputRequest {
             selected: &[],
             selection: BatchSelection::All,
-            intent: CommissioningIntent::AssignAddress,
+            task: ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS),
             sources: ProjectInputSources { keyring_path: Some(&keyring_path), ..Default::default() },
         },
         || Ok(None),
@@ -155,6 +164,7 @@ fn keyring_revision_survives_explicit_project_initialization() {
     .expect("inputs");
     inputs.initialize().expect("initialize");
     fs::write(keyring_path, "different credentials").expect("external keyring edit");
+
     assert!(matches!(inputs.begin_session(), Err(Error::OperationInputsChanged)));
 }
 
@@ -182,29 +192,33 @@ fn operation_and_status_loading_share_read_only_empty_scope_policy() {
 }
 
 #[test]
-fn owned_and_borrowed_planning_keep_selection_intent_catalogs_and_requirements() {
+fn owned_and_borrowed_planning_keep_selection_task_catalogs_and_requirements() {
     for selection in [BatchSelection::Selected, BatchSelection::All, BatchSelection::AllStale] {
-        for intent in [
-            CommissioningIntent::AssignAddress,
-            CommissioningIntent::AssignAddressAndDownload(DownloadMode::Automatic),
-            CommissioningIntent::Download(DownloadMode::Full),
-            CommissioningIntent::Unload(UnloadMode::Application),
+        for task in [
+            ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS),
+            ProjectTask::Update,
+            ProjectTask::Load(DownloadOptions::APPLICATION),
+            ProjectTask::Unload(DownloadOptions::APPLICATION),
         ] {
-            let (_directory, inputs) = secure_inputs(selection, intent);
+            let (_directory, inputs) = secure_inputs(selection, task);
             let owned = inputs.plan().expect("owned plan");
-            let borrowed =
-                inputs.planner().plan_commissioning(&inputs.selected, selection, intent).expect("borrowed plan");
+
+            let borrowed = inputs.planner().plan(&inputs.selected, selection, task).expect("borrowed plan");
+
             assert_eq!(owned.devices().len(), if selection == BatchSelection::Selected { 1 } else { 2 });
             assert_eq!(inputs.requirements(&owned), inputs.requirements(&borrowed));
+
             for (left, right) in owned.devices().iter().zip(borrowed.devices()) {
                 assert_eq!(left.id(), right.id());
-                assert_eq!(left.commissioning().intent, intent);
-                assert_eq!(left.commissioning().intent, right.commissioning().intent);
-                assert_eq!(left.commissioning().target, right.commissioning().target);
-                assert_eq!(left.desired_manifest(), right.desired_manifest());
+                assert_eq!(left.task(), task);
+                assert_eq!(left.options(), right.options());
+                assert_eq!(left.status(), right.status());
+                assert_eq!(left.serial_target(), right.serial_target());
                 assert_eq!(left.serial_addressing(), SerialAddressingSupport::Supported);
+
                 let catalog =
                     inputs.programming_inputs().master_data.for_product(left.device().product()).expect("catalog");
+
                 assert!(std::sync::Arc::ptr_eq(
                     &std::sync::Arc::clone(&catalog),
                     left.device().product().master_data().expect("bound catalog")
@@ -215,28 +229,27 @@ fn owned_and_borrowed_planning_keep_selection_intent_catalogs_and_requirements()
 }
 
 #[test]
-fn explicit_previous_address_survives_reconfiguration_and_removes_physical_requirement() {
-    let (_directory, inputs) = secure_inputs(BatchSelection::Selected, CommissioningIntent::AssignAddress);
+fn the_programming_button_is_a_physical_requirement_only_while_chosen() {
+    let (_directory, inputs) =
+        secure_inputs(BatchSelection::Selected, ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS));
     let mut plan = inputs.plan().expect("plan");
     let id = inputs.selected[0].clone();
-    plan.set_target(&id, TargetSelection::ProgrammingButton(ProgrammingModePolling::default())).expect("button");
-    assert!(inputs.requirements(&plan).contains(&ProjectSetupRequirement::PhysicalTarget { device: id.clone() }));
-    let previous = crate::IndividualAddress::new(1, 1, 42);
-    plan.set_target(&id, TargetSelection::KnownPreviousAddress(previous)).expect("previous address");
-    plan.set_policy(crate::project::ProgrammingPolicy {
-        differential: DifferentialPolicy::Disabled,
-        ..Default::default()
-    });
-    assert_eq!(
-        plan.device(&id).expect("device").commissioning().target,
-        TargetSelection::KnownPreviousAddress(previous)
-    );
-    assert!(
-        !inputs
-            .requirements(&plan)
+    let physical = |plan: &ProgrammingBatchPlan| {
+        inputs
+            .requirements(plan)
             .iter()
             .any(|requirement| matches!(requirement, ProjectSetupRequirement::PhysicalTarget { .. }))
-    );
+    };
+
+    assert!(!physical(&plan), "the known serial number reaches the device");
+
+    plan.use_programming_button(&id, true).expect("button");
+
+    assert!(inputs.requirements(&plan).contains(&ProjectSetupRequirement::PhysicalTarget { device: id.clone() }));
+
+    plan.use_programming_button(&id, false).expect("serial number again");
+
+    assert!(!physical(&plan));
 }
 
 #[test]
@@ -248,48 +261,53 @@ fn bcu1_and_unknown_masks_keep_serial_metadata_without_selecting_serial_manageme
         ("MV-FFFF", "Future", SerialAddressingSupport::Unknown),
         ("", "SystemB", SerialAddressingSupport::Unknown),
     ] {
-        for intent in [CommissioningIntent::AssignAddress, CommissioningIntent::Unload(UnloadMode::Application)] {
-            let (_directory, mut inputs) = secure_inputs(BatchSelection::Selected, intent);
+        for task in
+            [ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS), ProjectTask::Unload(DownloadOptions::APPLICATION)]
+        {
+            let (_directory, mut inputs) = secure_inputs(BatchSelection::Selected, task);
             let id = inputs.selected[0].clone();
             let mut document = inputs.resources.products[&id].document().clone();
             document.manufacturer_data.manufacturer.application_programs.programs[0].mask_version = mask.into();
+
             let product = ProjectProduct::new(SelectedProduct::from_document(document, None, None).expect("product"));
             inputs.resources.products.insert(id.clone(), product);
-            let catalog = parse_master_data(&format!(
+
+            let catalog: MasterData = format!(
                 r#"
                 <KNX xmlns="http://knx.org/xml/project/23"><MasterData Version="1"><MaskVersions>
                   <MaskVersion Id="{}" MaskVersion="65535" Name="target" ManagementModel="{model}"/>
                 </MaskVersions></MasterData></KNX>"#,
                 if mask.is_empty() { "MV-07B0" } else { mask }
-            ))
+            )
+            .parse()
             .expect("catalog");
-            inputs.resources.master_data = ProjectMasterData::with_installation(catalog);
+
+            inputs.resources.master_data = ProjectMasterData::with_installation(std::sync::Arc::new(catalog));
 
             let plan = inputs.plan().expect("management-only plan");
             let device = plan.device(&id).expect("target");
             assert!(device.serial_number().is_some(), "metadata remains available");
             assert_eq!(device.serial_addressing(), expected);
             assert_eq!(device.serial_target(), None);
-            if intent.mutates_address() {
-                assert!(matches!(device.commissioning().target, TargetSelection::ProgrammingButton(_)));
-                assert!(inputs.requirements(&plan).contains(&ProjectSetupRequirement::PhysicalTarget { device: id }));
-            } else {
-                assert_eq!(
-                    device.commissioning().target,
-                    TargetSelection::ExistingAddress(crate::IndividualAddress::new(1, 1, 10))
-                );
-            }
+
+            let physical = inputs.requirements(&plan).contains(&ProjectSetupRequirement::PhysicalTarget { device: id });
+            assert_eq!(physical, device.mutates_address(), "only an address needs the programming button");
         }
     }
 }
 
 #[test]
 fn missing_credentials_and_tool_key_generation_are_typed() {
-    let (_directory, mut inputs) = secure_inputs(BatchSelection::Selected, CommissioningIntent::AssignAddress);
+    let (_directory, mut inputs) =
+        secure_inputs(BatchSelection::Selected, ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS));
+
     let receiver = crate::IndividualAddress::new(1, 1, 10);
+
     inputs.keyring = Some(Keyring::new("fixture".into(), "test".into(), "test".into()));
+
     assert!(matches!(inputs.plan(), Err(Error::ProjectSetup(ProjectSetupRequirement::ManagementCredential { device }))
         if device == ProjectDeviceId::new("receiver").expect("literal is an identifier")));
+
     inputs.keyring = Some(
         inputs
             .keyring
@@ -298,6 +316,7 @@ fn missing_credentials_and_tool_key_generation_are_typed() {
             .with_devices(vec![crate::security::KeyringDevice::new(receiver).with_fdsk(Some([0x11; 16]))]),
     );
     let plan = inputs.plan().expect("FDSK permits initial commissioning");
+
     assert!(inputs.requirements(&plan).contains(&ProjectSetupRequirement::GenerateToolKey {
         device: ProjectDeviceId::new("receiver").expect("literal is an identifier")
     }));

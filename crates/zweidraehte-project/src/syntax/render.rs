@@ -114,11 +114,13 @@ impl AuthoredProject {
         if language.is_some_and(str::is_empty) {
             return Err(RenderError::EmptyLanguage);
         }
+
         if self.language.as_deref() == language {
             return Ok(self.source.clone());
         }
 
         let mut source = self.source.clone();
+
         match (self.language_value_span, self.language_decl_span, language) {
             (Some(value_span), Some(_), Some(language)) => {
                 source.replace_range(value_span.start..value_span.end, &quote(language));
@@ -127,6 +129,7 @@ impl AuthoredProject {
             (None, None, Some(language)) => source.insert_str(0, &format!("language {}\n\n", quote(language))),
             _ => unreachable!("language value and declaration spans are recorded together"),
         }
+
         Ok(source)
     }
 
@@ -179,23 +182,29 @@ impl AuthoredProject {
         if name.is_empty() {
             return Err(RenderError::EmptyNetName);
         }
+
         let net = self.nets.get(id).ok_or_else(|| RenderError::UnknownNet(id.clone()))?;
         let quoted = quote(name);
         let mut source = self.source.clone();
+
         if let Some(span) = net.name_span {
             source.replace_range(span.start..span.end, &quoted);
+
             return Ok(source);
         }
 
         let at = net.security_decl_span.start;
         let line_start = source[..at].rfind('\n').map_or(0, |newline| newline + 1);
         let prefix = &source[line_start..at];
+
         let insertion = if prefix.chars().all(|character| matches!(character, ' ' | '\t')) {
             format!("name {quoted}\n{prefix}")
         } else {
             format!("name {quoted} ")
         };
+
         source.insert_str(at, &insertion);
+
         Ok(source)
     }
 
@@ -209,21 +218,26 @@ impl AuthoredProject {
         if self.devices.contains_key(&draft.id) {
             return Err(RenderError::DuplicateDevice(draft.id.clone()));
         }
+
         validate_draft(self, draft)?;
 
         let area_number = draft.address.area();
         let line_number = draft.address.line();
         let matching_areas: Vec<_> = self.areas.iter().filter(|area| area.number == area_number).collect();
+
         if matching_areas.len() > 1 {
             return Err(RenderError::AmbiguousTopology { area: area_number, line: line_number });
         }
 
         let mut source = self.source.clone();
+
         if let Some(area) = matching_areas.first() {
             let matching_lines: Vec<_> = area.lines.iter().filter(|line| line.number == line_number).collect();
+
             if matching_lines.len() > 1 {
                 return Err(RenderError::AmbiguousTopology { area: area_number, line: line_number });
             }
+
             if let Some(line) = matching_lines.first() {
                 ensure_line_matches(line, area_number, draft)?;
 
@@ -236,7 +250,9 @@ impl AuthoredProject {
         } else {
             append_block(&mut source, &render_area(draft));
         }
+
         insert_new_nets(self, draft, &mut source);
+
         Ok(source)
     }
 
@@ -247,6 +263,7 @@ impl AuthoredProject {
         if current.area != draft.address.area() || current.line != draft.address.line() {
             return Err(RenderError::TopologyMove { device: draft.id.clone() });
         }
+
         validate_draft(self, draft)?;
 
         let line = self
@@ -259,6 +276,7 @@ impl AuthoredProject {
         if line.len() != 1 {
             return Err(RenderError::AmbiguousTopology { area: current.area, line: current.line });
         }
+
         ensure_line_matches(line[0], current.area, draft)?;
 
         // Locate the enclosing top-level declarations before replacing the
@@ -275,6 +293,7 @@ impl AuthoredProject {
         // idempotent, this pulls files affected by the old bug back into place.
         let (device_span, rendered_device) = self.device_replacement(current, draft);
         let mut replacements = vec![(device_span, rendered_device.trim_end().to_string())];
+
         for (id, net) in &draft.nets {
             if let Some(existing) = self.nets.get(id)
                 && existing.security != net.security
@@ -282,23 +301,30 @@ impl AuthoredProject {
                 replacements.push((existing.security_span, policy_name(net.security).to_string()));
             }
         }
+
         let area_shift: isize = replacements
             .iter()
             .filter(|(span, _)| span.end <= area_start)
             .map(|(span, replacement)| replacement.len() as isize - (span.end - span.start) as isize)
             .sum();
         replacements.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+
         let mut source = self.source.clone();
+
         for (span, replacement) in replacements {
             source.replace_range(span.start..span.end, &replacement);
         }
+
         let new_ids: BTreeSet<_> = draft.nets.keys().filter(|id| !self.nets.contains_key(*id)).cloned().collect();
+
         if !new_ids.is_empty() {
             let mut added = String::new();
             render_nets(&mut added, new_ids.iter().map(|id| &draft.nets[id]));
+
             let adjusted_area = usize::try_from(area_start as isize + area_shift).expect("area remains in source");
             source.insert_str(adjusted_area, &added);
         }
+
         Ok(source)
     }
 
@@ -354,9 +380,11 @@ fn validate_draft(project: &AuthoredProject, draft: &ProjectDeviceDraft) -> Resu
 
 fn validate_product_reference(product: &ProductReference) -> Result<(), RenderError> {
     let ProductReference::Package { catalog_item, .. } = product;
+
     if catalog_item.is_empty() {
         return Err(RenderError::EmptyCatalogItem);
     }
+
     Ok(())
 }
 
@@ -370,10 +398,12 @@ fn validate_topology_draft(draft: &ProjectDeviceDraft) -> Result<(), RenderError
         (Medium::Ip, None) => {
             return Err(RenderError::InvalidDomain { medium: draft.medium, expected: "IPv4 multicast" });
         }
+        (Medium::Pl110, Some(DomainAddress::Pl(_))) => {}
+        (Medium::Pl110, None) => {
+            return Err(RenderError::InvalidDomain { medium: draft.medium, expected: "PL110 domain number" });
+        }
         (Medium::Tp1, None) => {}
-        (Medium::Tp1, Some(_))
-        | (Medium::Rf, Some(DomainAddress::Ip(_)))
-        | (Medium::Ip, Some(DomainAddress::Rf(_))) => {
+        (Medium::Tp1 | Medium::Pl110 | Medium::Rf | Medium::Ip, Some(_)) => {
             return Err(RenderError::UnexpectedDomain { medium: draft.medium });
         }
     }
@@ -395,7 +425,7 @@ fn validate_topology_draft(draft: &ProjectDeviceDraft) -> Result<(), RenderError
     }
 
     match (draft.medium, draft.rf_mode) {
-        (Medium::Rf, _) | (Medium::Tp1 | Medium::Ip, None) => {}
+        (Medium::Rf, _) | (Medium::Tp1 | Medium::Pl110 | Medium::Ip, None) => {}
         (_, Some(_)) => return Err(RenderError::UnexpectedRfMode { medium: draft.medium }),
     }
 
@@ -417,6 +447,7 @@ fn ensure_line_matches(line: &AuthoredLine, area: u8, draft: &ProjectDeviceDraft
             requested: draft.medium,
         });
     }
+
     if line.domain != draft.domain {
         return Err(RenderError::DomainConflict {
             area,
@@ -425,19 +456,24 @@ fn ensure_line_matches(line: &AuthoredLine, area: u8, draft: &ProjectDeviceDraft
             requested: draft.domain,
         });
     }
+
     if line.ip != draft.ip_line {
         return Err(RenderError::InvalidIpLine { medium: draft.medium });
     }
+
     Ok(())
 }
 
 fn insert_new_nets(project: &AuthoredProject, draft: &ProjectDeviceDraft, source: &mut String) {
     let new_ids: BTreeSet<_> = draft.nets.keys().filter(|id| !project.nets.contains_key(*id)).cloned().collect();
+
     if new_ids.is_empty() {
         return;
     }
+
     let mut added = String::new();
     render_nets(&mut added, new_ids.iter().map(|id| &draft.nets[id]));
+
     let at = project.areas.iter().map(|area| area.span.start).min().unwrap_or(0);
     source.insert_str(at, &added);
 }
@@ -675,6 +711,7 @@ fn policy_name(policy: NetSecurityPolicy) -> &'static str {
 fn medium_name(medium: Medium) -> &'static str {
     match medium {
         Medium::Tp1 => "tp1",
+        Medium::Pl110 => "pl110",
         Medium::Rf => "rf",
         Medium::Ip => "ip",
     }

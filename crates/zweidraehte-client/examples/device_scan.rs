@@ -26,9 +26,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
 
     let args = Args::parse();
-    let bus = KnxBus::connect(&args.target.to_target()).await?;
+    let bus = KnxBus::connect(&args.target.to_target(None)?).await?;
 
     println!("Scanning for devices in programming mode (3 s)...");
+
     let found = bus
         .network_management()
         .read_individual_addresses(AddressTarget::ProgrammingMode, Duration::from_secs(3))
@@ -49,6 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Err(_) => println!("  {addr}  (serial not readable)"),
             }
         }
+
         if found.len() > 1 {
             println!(
                 "Warning: {} devices are in programming mode — an address write would hit all of them.",
@@ -58,5 +60,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     bus.disconnect().await?;
+
     Ok(())
 }

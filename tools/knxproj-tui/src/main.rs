@@ -108,6 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .into(),
                 );
         }
+
         let store = ProjectStore::open(&args.file)?;
         let authored = store.authored().clone();
         let device_id = args
@@ -201,10 +202,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = explicit_master_data {
         let master = product.master_data();
         eprintln!("Loaded {} mask versions from {:?}", master.mask_version_count(), path);
+
         if let Some(catalog) = &mut package_catalog {
             override_catalog_manufacturer_names(catalog, master);
         }
     }
+
     if let Some(language) = requested_language {
         if product.current_language().is_some() {
             eprintln!("Display language: {language}");
@@ -215,11 +218,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut app = App::new(product);
     app.set_project_context(project_context, project_flags);
+
     if let Some(catalog) = package_catalog {
         app.set_package_catalog(catalog);
     }
+
+    // A secure tunnel takes its credentials from the keyring; other
+    // targets leave loading it to the download, which may not need it.
+    let tunnel_keyring = if args.target.wants_keyring() { args.security.load_keyring()? } else { None };
+
     app.set_download_context(app::DownloadContext {
-        target: args.target.to_target(),
+        target: args.target.to_target(tunnel_keyring.as_ref())?,
         master_data: args.master_data.clone(),
         security: args.security,
     });
@@ -252,25 +261,31 @@ fn load_standalone_document(
     if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("knxprod")) {
         let archive = PackageArchive::open(path)?;
         let choice = select_archive_device(&archive, path, catalog_item, application_program)?;
+
         let selected = match choice.catalog_item_id {
             Some(item) => archive.load_product(&item)?,
             None => archive.load_application(&choice.application_program_id)?,
         };
+
         let baggage = archive
             .materialize_baggages_from_document(selected.document(), baggage_cache)?
             .map(|root| BaggageIndex::from_directory(&root))
             .transpose()?;
+
         return Ok(EditorDocument::new(selected, baggage));
     }
+
     if catalog_item.is_some() {
         return Err("--catalog-item requires a .knxprod archive".into());
     }
+
     let loaded = zweidraehte_ets_files::archive::load_program(path, ProgramSelection {
         catalog_product: None,
         application_program,
     })?;
     let selected = SelectedProduct::from_document(loaded.document, None, None)?;
     let baggage = path.parent().and_then(|directory| BaggageIndex::from_directory(directory).ok());
+
     Ok(EditorDocument::new(selected, baggage))
 }
 
@@ -317,11 +332,13 @@ fn select_archive_device(
     if devices.is_empty() {
         return Err(format!("{} contains no importable device", path.display()).into());
     }
+
     if let Some(catalog_item) = catalog_item {
         let matches = devices
             .into_iter()
             .filter(|device| device.catalog_item_id.as_deref() == Some(catalog_item))
             .collect::<Vec<_>>();
+
         return match matches.as_slice() {
             [device] if application_program.is_none_or(|id| id == device.application_program_id) => Ok(device.clone()),
             [_] => Err("--catalog-item and --application select different applications".into()),
@@ -334,11 +351,13 @@ fn select_archive_device(
             .into()),
         };
     }
+
     if let Some(application_program) = application_program {
         let matches = devices
             .into_iter()
             .filter(|device| device.application_program_id == application_program)
             .collect::<Vec<_>>();
+
         return match matches.as_slice() {
             [device] => Ok(device.clone()),
             [] => Err(format!("{} has no device using application `{application_program}`", path.display()).into()),
@@ -349,6 +368,7 @@ fn select_archive_device(
             .into()),
         };
     }
+
     if devices.len() == 1 {
         return Ok(devices.into_iter().next().expect("one device checked"));
     }
@@ -360,6 +380,7 @@ fn select_archive_device(
         .default(0)
         .interact_opt()?
         .ok_or("product selection cancelled")?;
+
     Ok(devices[selected].clone())
 }
 
@@ -422,12 +443,14 @@ fn project_object_bindings(
 fn validate_catalog_medium(leaf: &PackageCatalogLeaf, medium: Medium) -> Result<(), String> {
     let required = match medium {
         Medium::Tp1 => "MT-0",
+        Medium::Pl110 => "MT-1",
         Medium::Rf => "MT-2",
         Medium::Ip => "MT-5",
     };
     if leaf.medium_types.split_whitespace().any(|candidate| candidate == required) {
         return Ok(());
     }
+
     Err(format!(
         "CatalogItem {:?} declares H2P MediumTypes={:?}, which is incompatible with the authored {:?} line ({required})",
         leaf.selector.catalog_item_id, leaf.medium_types, medium
@@ -450,6 +473,7 @@ fn add_catalog_device(
             .package_store_directory()
             .ok_or_else(|| "project source has no filesystem path for its package store".to_string())?,
     );
+
     let leaf = packages.resolve_catalog_item(&request.selector).map_err(|error| error.to_string())?;
     if !leaf.instantiable {
         return Err(format!(
@@ -457,6 +481,7 @@ fn add_catalog_device(
             leaf.selector.catalog_item_id, leaf.effective_registration.status,
         ));
     }
+
     ProjectProduct::load(&packages, &request.selector)
         .map_err(|error| format!("loading the selected package relation: {error}"))?;
 
@@ -487,6 +512,7 @@ fn add_catalog_device(
         objects: BTreeMap::new(),
         nets: BTreeMap::new(),
     };
+
     let source = project.render_device_add(&draft).map_err(|error| error.to_string())?;
     let authored = project.reparse(source).map_err(|error| error.to_string())?;
     authored.validate_download().map_err(|error| {
@@ -500,6 +526,7 @@ fn add_catalog_device(
     app.finish_catalog_add();
     app.open_project_device(loaded);
     app.set_status_message(format!("Added project device {device_id}; press e to save"));
+
     Ok(device_id)
 }
 
@@ -543,10 +570,12 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
     // whole input backlog before drawing so key autorepeat coalesces
     // into one redraw instead of queueing a frame per keypress.
     let mut needs_redraw = true;
+
     loop {
         needs_redraw |= app.poll_startup_status();
         app.poll_download();
         needs_redraw |= app.poll_status_message();
+
         if needs_redraw || app.startup_status_active() || app.operations().download_active() {
             terminal.draw(|frame| ui::render(frame, app))?;
             needs_redraw = false;
@@ -558,27 +587,33 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
             if app.navigation().should_quit {
                 return Ok(());
             }
+
             continue;
         }
+
         // Cap the drain: under key autorepeat the queue refills as fast
         // as it drains, and waiting for it to empty would starve the
         // draw for as long as the key is held. After the cap a frame is
         // forced and draining resumes next iteration.
         let drain_start = std::time::Instant::now();
+
         loop {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     handle_key(app, key.code, key.modifiers);
+
                     if let Some(device) = app.take_pending_project_device()
                         && let Err(error) = switch_project_device(app, device)
                     {
                         app.set_status_message(format!("Cannot open project device: {error}"));
                     }
+
                     if let Some(request) = app.take_pending_catalog_add()
                         && let Err(error) = add_catalog_device(app, request)
                     {
                         app.reject_catalog_add(error);
                     }
+
                     needs_redraw = true;
                 }
                 Event::Resize(_, _) => {
@@ -586,6 +621,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
                 }
                 _ => {}
             }
+
             if drain_start.elapsed() >= std::time::Duration::from_millis(100)
                 || !event::poll(std::time::Duration::ZERO)?
             {
@@ -606,6 +642,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         if app.startup_status_failed() && matches!(code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) {
             app.dismiss_startup_status();
         }
+
         return;
     }
 
@@ -613,12 +650,25 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
     // procedure remains non-interactive, while a finished result may need
     // scrolling before it is dismissed.
     if app.operations().download_active() {
+        if app.operations().access_key_prompt_active() {
+            match code {
+                KeyCode::Char(character) => app.operations_mut().access_key_input(character),
+                KeyCode::Backspace => app.operations_mut().access_key_backspace(),
+                KeyCode::Enter => app.operations_mut().submit_access_key(),
+                KeyCode::Esc => app.operations_mut().decline_access_key(),
+                _ => {}
+            }
+
+            return;
+        }
+
         if app.operations().assignment_prompt_active() {
             match code {
                 KeyCode::Char('s') | KeyCode::Char('S') => app.operations_mut().use_serial_number_for_assignment(),
                 KeyCode::Esc | KeyCode::Char('q') => app.operations_mut().cancel_assignment_prompt(),
                 _ => {}
             }
+
             return;
         }
 

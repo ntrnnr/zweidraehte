@@ -91,7 +91,7 @@ socket2 = "0.6.4"
 getrandom = "0.4.2"
 
 # --- DUT only (feature `dut`) -----------------------------------------------
-zweidraehte-device = { path = "../crates/zweidraehte-device", features = ["log", "linux", "knxip", "ip-secure", "conformance"], optional = true }
+zweidraehte-device = { path = "../crates/zweidraehte-device", features = ["log", "linux", "knxip", "ip-secure", "rf", "conformance"], optional = true }
 zweidraehte-nv = { path = "../crates/zweidraehte-nv", optional = true }
 # The BCU2 DUT is the no-async micro stack — a different crate on
 # purpose, so the blocking DUT binary proves it runs without embassy.
@@ -118,6 +118,8 @@ heapless = { workspace = true, optional = true }
 serde_with = { workspace = true, features = ["macros"], optional = true }
 zweidraehte-project = { version = "0.1.0", path = "../crates/zweidraehte-project" }
 zweidraehte-ets-files = { version = "0.1.0", path = "../crates/zweidraehte-ets-files", optional = true, features = ["knxkeys"] }
+zweidraehte-download = { version = "0.1.0", path = "../crates/zweidraehte-download" }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 # ==============================================================================
 # Binaries
@@ -159,6 +161,26 @@ required-features = ["dut"]
 [[bin]]
 name = "conformance-dut-systemb-secure"
 path = "src/bin/dut_systemb_secure.rs"
+required-features = ["dut"]
+
+# The KNX-RF light switch, plain and Data Secure: the System B RF profiles
+# on the IPC link layer in its RF form.
+[[bin]]
+name = "conformance-dut-systemb-rf"
+path = "src/bin/dut_systemb_rf.rs"
+required-features = ["dut"]
+
+[[bin]]
+name = "conformance-dut-systemb-rf-secure"
+path = "src/bin/dut_systemb_rf_secure.rs"
+required-features = ["dut"]
+
+# The Data Secure KNX/IP light switch: the System B secure KNX/IP profile
+# with its own KNXnet/IP link layer (plain routing), over UDP sockets the
+# IPC channel stands in for.
+[[bin]]
+name = "conformance-dut-systemb-ip-data-secure"
+path = "src/bin/dut_systemb_ip_data_secure.rs"
 required-features = ["dut"]
 
 [[bin]]

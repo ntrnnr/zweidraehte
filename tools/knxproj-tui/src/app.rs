@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use zweidraehte_client::commissioning::ImageRequirement;
 use zweidraehte_client::project::Error as ProjectError;
 #[cfg(test)]
 use zweidraehte_client::project::{ProgrammingSnapshot, ProjectStatusCache};
@@ -36,7 +35,7 @@ use product::ProductEditor;
 pub use product::{
     ComObjectRow, ContentItem, DetailField, LanguageContext, MemoryAnnotation, MemorySegment, NodeType, ParameterTable,
     ParameterTableCell, ParameterTableColumn, ParameterTableRow, ProcedureView, ProductView, TreeBuilderVisitor,
-    TreeNode, VisibleNodeType, VisibleTreeNode, WidgetType, image_requirements_label,
+    TreeNode, VisibleNodeType, VisibleTreeNode, WidgetType,
 };
 
 #[cfg(feature = "images")]
@@ -122,13 +121,16 @@ impl TuiPreferences {
 
     fn load(project_path: &Path) -> Result<Option<Self>, String> {
         let path = Self::state_path(project_path);
+
         let source = match fs::read_to_string(&path) {
             Ok(source) => source,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("reading {}: {error}", path.display())),
         };
+
         let document =
             source.parse::<toml_edit::DocumentMut>().map_err(|error| format!("parsing {}: {error}", path.display()))?;
+
         let version = document
             .get("version")
             .and_then(toml_edit::Item::as_integer)
@@ -138,6 +140,7 @@ impl TuiPreferences {
         }
 
         let defaults = Self::default();
+
         Ok(Some(Self {
             panes: PaneLayout {
                 project_width: pane_dimension(&document, "project_width", defaults.panes.project_width, 24, 60, &path)?,
@@ -574,8 +577,10 @@ impl App {
         self.project.secured().contains(device)
     }
 
-    pub fn project_programming_requirements(&self, device: &ProjectDeviceId) -> &[ImageRequirement] {
-        self.project.snapshot().and_then(|snapshot| snapshot.view().requirements.get(device)).map_or(&[], Vec::as_slice)
+    /// Why the device's offline build failed, usually a fact only the device
+    /// reports.
+    pub fn project_unbuildable_reason(&self, device: &ProjectDeviceId) -> Option<&str> {
+        self.project.snapshot()?.view().unbuildable.get(device).map(String::as_str)
     }
 
     pub fn project_overview(&self) -> Option<&ProjectOverview> {
@@ -937,8 +942,10 @@ impl App {
             self.product.view().content_items.get(self.navigation.selected_content_idx)
         else {
             self.navigation.selected_table_cell = None;
+
             return;
         };
+
         if self
             .navigation
             .selected_table_cell
@@ -947,6 +954,7 @@ impl App {
         {
             return;
         }
+
         self.navigation.selected_table_cell = table.rows.iter().enumerate().find_map(|(row_index, row)| {
             row.cells
                 .iter()
@@ -959,11 +967,14 @@ impl App {
     /// is not a table; `Some(false)` means the cursor hit the table boundary.
     fn move_table_row(&mut self, down: bool) -> Option<bool> {
         self.normalize_selected_table_cell();
+
         let table = match self.product.view().content_items.get(self.navigation.selected_content_idx) {
             Some(ContentItem::Table(table)) => table,
             _ => return None,
         };
+
         let (current_row, current_column) = self.navigation.selected_table_cell?;
+
         let next = if down {
             (current_row.saturating_add(1)..table.rows.len()).find_map(|row_index| {
                 nearest_parameter_cell(&table.rows[row_index], current_column)
@@ -977,8 +988,10 @@ impl App {
         };
         if let Some(cell) = next {
             self.navigation.selected_table_cell = Some(cell);
+
             return Some(true);
         }
+
         Some(false)
     }
 
@@ -1516,6 +1529,7 @@ impl App {
                 let net = net.clone();
                 let name = buffer.clone();
                 let result = self.rename_net_label(&net, &name);
+
                 if let Err(error) = result {
                     self.navigation.status_message = Some(format!("Cannot rename group address: {error}"));
                 } else {
@@ -1605,6 +1619,7 @@ impl App {
                         && node.has_children
                     {
                         let id = node.id.clone();
+
                         if self.navigation.expanded_nodes.contains(&id) {
                             self.navigation.expanded_nodes.remove(&id);
                         } else {
@@ -1636,10 +1651,12 @@ impl App {
         if self.navigation.focus != Focus::Project || !matches!(self.navigation.edit_mode, EditMode::None) {
             return;
         }
+
         let Some(ProjectNavigationTarget::Net(net)) =
             self.project.navigation().and_then(ProjectNavigation::selected_target).cloned()
         else {
             self.navigation.status_message = Some("Select a group address before renaming it".into());
+
             return;
         };
 
@@ -1648,11 +1665,14 @@ impl App {
         // testing the reset selection, which is always the active device.
         if let Err(error) = self.stage_current_project_device() {
             self.navigation.status_message = Some(format!("Cannot stage project edits: {error}"));
+
             return;
         }
+
         if let Some(navigation) = self.project.navigation_mut() {
             navigation.select(&ProjectNavigationTarget::Net(net.clone()));
         }
+
         let name = self
             .project
             .context()
@@ -1707,15 +1727,18 @@ impl App {
             Ok(false) => return,
             Err(error) => {
                 self.navigation.status_message = Some(error);
+
                 return;
             }
         }
+
         // Language is project presentation state, not part of the device
         // draft. Stage the one root declaration independently so switching
         // products cannot create conflicting per-device preferences.
         let preferred_language = self.product.view().current_language.clone();
         if let Err(error) = self.project.set_language(preferred_language.as_deref()) {
             self.navigation.status_message = Some(format!("Cannot update language preference: {error}"));
+
             return;
         }
 
@@ -1734,6 +1757,7 @@ impl App {
         // The normal save command remains the point that writes project.knx.
         if let Err(error) = self.refresh_project_navigation() {
             self.navigation.status_message = Some(format!("Cannot update language preference: {error}"));
+
             return;
         }
 
@@ -1963,7 +1987,9 @@ impl App {
         if self.navigation.project_overview.take().is_some() {
             return;
         }
+
         let Some(context) = self.project.context() else { return };
+
         match zweidraehte_project::ProjectStore::open(&context.path)
             .map_err(|error| error.to_string())
             .and_then(|store| ProjectOverview::load(&store))
@@ -1977,11 +2003,15 @@ impl App {
         if self.navigation.key_editor.take().is_some() {
             return;
         }
+
         if let Err(error) = self.save_project() {
             self.navigation.status_message = Some(format!("Project save failed: {error}"));
+
             return;
         }
+
         let context = self.project.context().expect("save establishes project context");
+
         match zweidraehte_project::ProjectStore::open(&context.path)
             .map_err(|error| error.to_string())
             .and_then(|store| ProjectKeyEditor::load(&store))
@@ -2009,19 +2039,24 @@ impl App {
 
     pub fn key_editor_activate(&mut self) {
         let Some(editor) = &mut self.navigation.key_editor else { return };
+
         if editor.input.is_none() {
             editor.input = Some(String::new());
+
             return;
         }
+
         let target = editor.selected_target().cloned();
         let input = editor.input.take().unwrap_or_default();
         let result = target.map_or_else(
             || Err("the project has no editable key slots".to_string()),
             |target| self.project.persist_key_input(target, &input),
         );
+
         match result {
             Ok(()) => {
                 let context = self.project.context().expect("key editor has project context");
+
                 match zweidraehte_project::ProjectStore::open(&context.path)
                     .map_err(|error| error.to_string())
                     .and_then(|store| ProjectKeyEditor::load(&store))
@@ -2038,6 +2073,7 @@ impl App {
                 if let Some(editor) = &mut self.navigation.key_editor {
                     editor.input = Some(input);
                 }
+
                 self.navigation.status_message = Some(format!("Key rejected: {error}"));
             }
         }
@@ -2071,6 +2107,7 @@ impl App {
         let Some(row) = self.product.view().com_object_rows.get(self.navigation.selected_obj_idx) else { return };
         let Some(project) = self.project.context().and_then(|context| context.authored.as_ref()) else {
             self.navigation.status_message = Some("Save the product draft before editing net security".into());
+
             return;
         };
         let Some(object) = project
@@ -2079,6 +2116,7 @@ impl App {
             .and_then(|device| device.objects.get(&row.number))
         else {
             self.navigation.status_message = Some("The selected object has no authored project membership".into());
+
             return;
         };
         let Some(primary) = object
@@ -2087,27 +2125,37 @@ impl App {
             .find(|membership| membership.role == zweidraehte_project::MembershipRole::Primary)
         else {
             self.navigation.status_message = Some("The selected object has no primary net".into());
+
             return;
         };
+
         let primary_net = primary.net.clone();
         let next = self.project.cycle_net_security(primary_net.clone(), project.nets[&primary_net].security);
+
         if let Err(error) = self.refresh_programming_statuses_after_edit() {
             self.navigation.status_message = Some(format!("Cannot recalculate programming status: {error}"));
+
             return;
         }
+
         self.navigation.status_message = Some(format!("Net {primary_net} security: {next:?}"));
     }
 
     pub fn toggle_data_secure(&mut self) {
         if !self.product.view().device.program().is_secure_enabled.unwrap_or(false) {
             self.navigation.status_message = Some("This product does not support Data Secure".into());
+
             return;
         }
+
         self.product.toggle_data_secure();
+
         if let Err(error) = self.refresh_programming_statuses_after_edit() {
             self.navigation.status_message = Some(format!("Cannot recalculate programming status: {error}"));
+
             return;
         }
+
         self.navigation.status_message = Some(format!(
             "Data Secure {}",
             if self.product.view().data_secure.is_enabled() { "enabled" } else { "disabled" }
@@ -2267,6 +2315,7 @@ impl App {
 
     pub fn programming_effect_summary(&self) -> Option<String> {
         let dialog = self.operations.programming_dialog.as_ref()?;
+
         let fixed = match dialog.operation {
             crate::download::ProgrammingOperation::All => Some("Adr Prg Par Grp Cfg"),
             crate::download::ProgrammingOperation::IndividualAddress => Some("Adr"),
@@ -2281,6 +2330,7 @@ impl App {
         }
 
         let unknown = "Programming status is not available yet";
+
         let statuses: Vec<_> = match dialog.target {
             ProgrammingTarget::Selected => {
                 let Some(status) =
@@ -2288,6 +2338,7 @@ impl App {
                 else {
                     return Some(unknown.into());
                 };
+
                 vec![status]
             }
             ProgrammingTarget::Affected => {
@@ -2303,9 +2354,11 @@ impl App {
                 else {
                     return Some(unknown.into());
                 };
+
                 statuses.into_iter().filter(|status| !status.is_complete()).collect()
             }
         };
+
         if statuses.is_empty() {
             return Some("No stale project data is currently known".into());
         }
@@ -2346,17 +2399,19 @@ impl App {
     fn start_unload(&mut self, scope: crate::download::UnloadScope) {
         let Some(target) = self.operations.download_context.as_ref().and_then(|context| context.target.clone()) else {
             self.navigation.status_message = Some("Start the TUI with --server or --usb to unload the device".into());
+
             return;
         };
 
         if let Err(error) = self.save_project() {
             self.navigation.status_message = Some(format!("Project save failed: {error}"));
+
             return;
         }
 
         let project = self.project.context().expect("save establishes project context");
         let (tx, rx) = std::sync::mpsc::channel();
-        let (control, _) = tokio::sync::mpsc::unbounded_channel();
+        let (control, control_receiver) = tokio::sync::mpsc::unbounded_channel();
         crate::download::spawn_unload(
             crate::download::UnloadJob {
                 target,
@@ -2371,6 +2426,7 @@ impl App {
                     .security
                     .clone(),
                 scope,
+                control: control_receiver,
             },
             tx,
         );
@@ -2387,15 +2443,20 @@ impl App {
         if self.operations.download().is_some_and(|d| d.result.is_none()) {
             return; // already running
         }
+
         let Some(target) = self.operations.download_context.as_ref().and_then(|c| c.target.clone()) else {
             self.navigation.status_message =
                 Some("Start the TUI with --server or --usb to program the device".to_string());
+
             return;
         };
+
         if let Err(error) = self.save_project() {
             self.navigation.status_message = Some(format!("Project save failed: {error}"));
+
             return;
         };
+
         let project = self.project.context().expect("save establishes project context");
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2463,9 +2524,11 @@ impl App {
 
     pub(crate) fn startup_status_ratio(&self) -> u16 {
         let Some(status) = self.project.status() else { return 0 };
+
         if status.total == 0 {
             return 0;
         }
+
         ((status.completed as f64 / status.total as f64) * 100.0).clamp(0.0, 100.0) as u16
     }
 
@@ -2488,16 +2551,20 @@ impl App {
         if !self.navigation.tui_preferences_dirty {
             return Ok(());
         }
+
         let Some(context) = self.project.context() else {
             return Ok(());
         };
+
         // Opening a product must remain side-effect free until the first save
         // turns it into a real project.
         if context.authored.is_none() {
             return Ok(());
         }
+
         self.navigation.tui_preferences.persist(&context.path)?;
         self.navigation.tui_preferences_dirty = false;
+
         Ok(())
     }
 
@@ -3262,6 +3329,45 @@ mod project_editor_tests {
     }
 
     #[test]
+    fn an_access_key_request_takes_eight_hex_digits_or_a_decline() {
+        let (_directory, mut app, button) = app_with_project();
+        let (tx, receiver) = std::sync::mpsc::channel();
+        let (control, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        app.operations.start(DeviceOperation::Programming, receiver, control);
+
+        let request = || crate::download::DownloadMsg::AccessKeyRequest { device: button.clone(), level: 15 };
+        tx.send(request()).expect("send request");
+        app.poll_download();
+
+        assert!(app.operations.access_key_prompt_active());
+
+        // Only hex digits count, and an incomplete key is not sent.
+        for character in "12g34".chars() {
+            app.operations.access_key_input(character);
+        }
+
+        app.operations.submit_access_key();
+
+        assert!(app.operations.access_key_prompt_active());
+        assert!(answers.try_recv().is_err());
+
+        for character in "5678".chars() {
+            app.operations.access_key_input(character);
+        }
+
+        app.operations.submit_access_key();
+
+        assert!(!app.operations.access_key_prompt_active());
+        assert_eq!(answers.try_recv(), Ok(crate::download::DownloadControl::AccessKey(Some(0x1234_5678))));
+
+        tx.send(request()).expect("send request");
+        app.poll_download();
+        app.operations.decline_access_key();
+
+        assert_eq!(answers.try_recv(), Ok(crate::download::DownloadControl::AccessKey(None)));
+    }
+
+    #[test]
     fn download_completion_retains_typed_failure_and_ignores_another_projects_serials() {
         use zweidraehte_client::project::{ProjectBatchFailure, ProjectBatchFailureStage, ProjectBatchReport};
 
@@ -3269,9 +3375,10 @@ mod project_editor_tests {
         let (tx, receiver) = std::sync::mpsc::channel();
         let (control, _) = tokio::sync::mpsc::unbounded_channel();
         app.operations.start(DeviceOperation::Unloading, receiver, control);
+
         let mut report = ProjectBatchReport::default();
         report.serial_updates = BTreeMap::from([(button.clone(), Some([0, 0xFA, 0, 0, 0, 1]))]);
-        report.affected_devices = BTreeSet::from([button.clone()]);
+
         let mut failure = ProjectBatchFailure::new(ProjectBatchFailureStage::Finalization, report);
         failure.device = Some(button.clone());
         tx.send(crate::download::DownloadMsg::Done(Ok(crate::download::DownloadOutcome {
@@ -3282,8 +3389,9 @@ mod project_editor_tests {
         })))
         .expect("send worker outcome");
         app.poll_download();
+
         assert!(
-            matches!(&app.operations.download().expect("download").execution, Some(Err(ProjectError::ProjectBatch(failure))) if failure.report.affected_devices.contains(&button))
+            matches!(&app.operations.download().expect("download").execution, Some(Err(ProjectError::ProjectBatch(failure))) if failure.device.as_ref() == Some(&button))
         );
         assert_eq!(
             app.project.context().expect("context").authored.as_ref().expect("authored").devices[&button].serial,
@@ -3298,23 +3406,27 @@ mod project_editor_tests {
         context.device = relay.clone();
         let project_path = context.path.clone();
         app.project.replace_context(context);
+
         let snapshot = status_snapshot(&app, BTreeSet::from([button.clone(), relay.clone()]));
         install_snapshot(&mut app, snapshot);
+
         let generation = app.project.generation();
+
         tx.send(crate::download::DownloadMsg::Done(Ok(crate::download::DownloadOutcome {
             project_path,
             summary: String::new(),
             execution: Err(ProjectError::ProjectBatch(Box::new({
-                let mut report = ProjectBatchReport::default();
-                report.affected_devices = BTreeSet::from([button.clone()]);
-                let mut failure = ProjectBatchFailure::new(ProjectBatchFailureStage::Commissioning, report);
+                let mut failure =
+                    ProjectBatchFailure::new(ProjectBatchFailureStage::Programming, ProjectBatchReport::default());
                 failure.device = Some(button.clone());
+
                 failure
             }))),
             status_scope: BTreeSet::from([button.clone()]),
         })))
         .expect("partial failure");
         app.poll_download();
+
         assert!(app.project.generation() > generation);
         assert!(app.project.status().is_some());
         assert_eq!(app.project_programming_status(&button), None);

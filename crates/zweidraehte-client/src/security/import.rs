@@ -28,6 +28,7 @@ impl SecurityStore {
         for (ga, key) in keyring.group_keys() {
             self.set_group_key(GroupAddress(ga.to_be_bytes()), *key);
         }
+
         let mut added = 0;
         for device in &keyring.devices {
             if device.sequence_number > 0 {
@@ -35,11 +36,14 @@ impl SecurityStore {
                 if let Some(serial) = device.serial {
                     self.save_device_seq(&serial, floor)?;
                 }
+
                 self.save_sender_seq(device.individual_address, floor)?;
             }
+
             if device.tool_key().is_none() && device.fdsk().is_none() {
                 continue;
             }
+
             self.set_device_security(
                 device.individual_address,
                 SecurityEntry::with_credentials(
@@ -52,6 +56,7 @@ impl SecurityStore {
             );
             added += 1;
         }
+
         Ok(added)
     }
 }
@@ -80,9 +85,11 @@ mod tests {
             // No key material at all: skipped.
             KeyringDevice::new(IndividualAddress::new(1, 0, 7)),
         ];
+
         let mut group_keys = std::collections::BTreeMap::new();
         group_keys.insert(0x0901u16, [0x42u8; 16]);
         group_keys.insert(0x1202u16, [0x43u8; 16]);
+
         let keyring = Keyring::new("test".into(), "6.4.1".into(), "2026-08-05T00:00:00".into())
             .with_group_keys(group_keys)
             .with_devices(devices);
@@ -105,7 +112,7 @@ mod tests {
         assert_eq!(full.tool_key(), Some(&KEY));
         assert_eq!(full.fdsk(), Some(&FDSK));
 
-        let ch = store.make_channel(IndividualAddress::new(1, 0, 203)).expect("keyed").expect("secure");
+        let ch = store.make_channel(full).expect("keyed").expect("secure");
         assert_eq!(ch.key(), &KEY, "tool key preferred over FDSK");
 
         // The keyring seq number seeded the store: table_seq = seq + 1.

@@ -495,6 +495,11 @@ impl StackState for SecureSystem7State {
     fn identity(&self) -> &Self::Identity {
         self.inner.identity()
     }
+
+    fn manufacturer_id(&self) -> u16 {
+        self.inner.manufacturer_id()
+    }
+
     fn max_apdu_length(&self) -> u16 {
         device_info::MAX_APDU_LENGTH
     }
@@ -615,6 +620,7 @@ impl MemoryMap<SecureSystem7State> for SecureSystem7MemoryMap {
             let offset = (address - Self::LINEAR_MEMORY_BASE) as usize;
             let mem = state.linear_memory.borrow();
             data.copy_from_slice(&mem[offset..offset + data.len()]);
+
             return Ok(data.len());
         }
 
@@ -622,9 +628,11 @@ impl MemoryMap<SecureSystem7State> for SecureSystem7MemoryMap {
             && end_address <= Self::READONLY_MEMORY_BASE + Self::READONLY_MEMORY_SIZE
         {
             let offset = (address - Self::READONLY_MEMORY_BASE) as usize;
+
             for (i, byte) in data.iter_mut().enumerate() {
                 *byte = (offset + i) as u8;
             }
+
             return Ok(data.len());
         }
 
@@ -646,9 +654,11 @@ impl MemoryMap<SecureSystem7State> for SecureSystem7MemoryMap {
             if !AccessPolicy::OPEN_OFF_TOOL_ON.can_read(&ctx, security_on) {
                 return Err(MemoryError::AccessDenied);
             }
+
             let offset = (address - Self::LEVEL2_MEMORY_BASE) as usize;
             let mem = state.level2_memory.borrow();
             data.copy_from_slice(&mem[offset..offset + data.len()]);
+
             return Ok(data.len());
         }
 
@@ -656,9 +666,11 @@ impl MemoryMap<SecureSystem7State> for SecureSystem7MemoryMap {
             if !ctx.has_level(2) {
                 return Err(MemoryError::AccessDenied);
             }
+
             let offset = (address - Self::LEVEL2_MEMORY_BASE) as usize;
             let mem = state.level2_memory.borrow();
             data.copy_from_slice(&mem[offset..offset + data.len()]);
+
             return Ok(data.len());
         }
 
@@ -666,9 +678,11 @@ impl MemoryMap<SecureSystem7State> for SecureSystem7MemoryMap {
             if !ctx.has_level(1) {
                 return Err(MemoryError::AccessDenied);
             }
+
             let offset = (address - Self::LEVEL1_MEMORY_BASE) as usize;
             let mem = state.level1_memory.borrow();
             data.copy_from_slice(&mem[offset..offset + data.len()]);
+
             return Ok(data.len());
         }
 
@@ -676,6 +690,7 @@ impl MemoryMap<SecureSystem7State> for SecureSystem7MemoryMap {
             let offset = (address - Self::USER_MEMORY_BASE) as usize;
             let mem = state.user_memory.borrow();
             data.copy_from_slice(&mem[offset..offset + data.len()]);
+
             return Ok(data.len());
         }
 
@@ -701,6 +716,7 @@ impl MemoryMap<SecureSystem7State> for SecureSystem7MemoryMap {
             let offset = (address - Self::LINEAR_MEMORY_BASE) as usize;
             let mut mem = state.linear_memory.borrow_mut();
             mem[offset..offset + data.len()].copy_from_slice(data);
+
             return Ok(data.len());
         }
 
@@ -726,9 +742,11 @@ impl MemoryMap<SecureSystem7State> for SecureSystem7MemoryMap {
             if !AccessPolicy::OPEN_OFF_TOOL_ON.can_write(&ctx, security_on) {
                 return Err(MemoryError::AccessDenied);
             }
+
             let offset = (address - Self::LEVEL2_MEMORY_BASE) as usize;
             let mut mem = state.level2_memory.borrow_mut();
             mem[offset..offset + data.len()].copy_from_slice(data);
+
             return Ok(data.len());
         }
 
@@ -736,9 +754,11 @@ impl MemoryMap<SecureSystem7State> for SecureSystem7MemoryMap {
             if !ctx.has_level(2) {
                 return Err(MemoryError::AccessDenied);
             }
+
             let offset = (address - Self::LEVEL2_MEMORY_BASE) as usize;
             let mut mem = state.level2_memory.borrow_mut();
             mem[offset..offset + data.len()].copy_from_slice(data);
+
             return Ok(data.len());
         }
 
@@ -746,9 +766,11 @@ impl MemoryMap<SecureSystem7State> for SecureSystem7MemoryMap {
             if !ctx.has_level(1) {
                 return Err(MemoryError::AccessDenied);
             }
+
             let offset = (address - Self::LEVEL1_MEMORY_BASE) as usize;
             let mut mem = state.level1_memory.borrow_mut();
             mem[offset..offset + data.len()].copy_from_slice(data);
+
             return Ok(data.len());
         }
 
@@ -756,6 +778,7 @@ impl MemoryMap<SecureSystem7State> for SecureSystem7MemoryMap {
             let offset = (address - Self::USER_MEMORY_BASE) as usize;
             let mut mem = state.user_memory.borrow_mut();
             mem[offset..offset + data.len()].copy_from_slice(data);
+
             return Ok(data.len());
         }
 

@@ -4,7 +4,7 @@
 //! and `conformance-eitt` (vendor XML templates): where those two
 //! drive the DUT with scripted telegrams, this one runs the **real
 //! `zweidraehte-client` library** — `KnxBus`, `DeviceConnection`, the
-//! commissioning engine — against the System 7 and System B DUTs through
+//! load task over its bus device management — against the System 7 and System B DUTs through
 //! the [`client_bridge`]. The scenarios are the end-to-end tier for
 //! the ETS-style configuration download (roadmap items 4 + 5):
 //! from-zero addressing, full download, re-download, unload, error
@@ -30,40 +30,43 @@
 
 use std::env;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 use zweidraehte_client::{AddressTarget, MemorySpace, PropertyAddress, Protection, WriteCheck};
 
 use log::LevelFilter;
-use zweidraehte_project::ProgrammingSection;
 
-use zweidraehte_client::commissioning::inspection::RestartKind;
-use zweidraehte_client::commissioning::inspection::{MemoryAddress, MemoryService};
-use zweidraehte_client::commissioning::inspection::{OperationData, OperationTarget, ProcedureOperation};
-use zweidraehte_client::commissioning::{
-    Commissioner, CommissionerOptions, CommissioningEvent, CommissioningIntent, CommissioningObserver,
-    CommissioningSectionOutcome, CommissioningStage, CommissioningVeto, CompileOptions, CompiledProgram, DownloadMode,
-    ExecutionReport, ImageSpace, ManagementAccessOptions, ManagementModel, MutationStatus, ObjectSelector,
-    PreparationOptions, PreparedProgram, ProgramSections, ProgrammingInput, ProgrammingModePolling,
-    ResourceManagementStyle, TargetSelection, UnloadMode,
+use zweidraehte_client::project::PlannedProjectDevice;
+use zweidraehte_client::project::{
+    BatchSelection, ProgrammingPolicy, ProjectBatchReport, ProjectInputRequest, ProjectMasterData,
+    ProjectOperationInputs, ProjectPlanner, ProjectProduct, ProjectStatusCache, ProjectStatusRequest, ProjectTask,
 };
-use zweidraehte_client::configuration::ResolvedKeyMaterial;
-use zweidraehte_client::configuration::{
-    EncodedConfiguration, EncodedParameter, GroupObjectProtection, GroupObjectSecurity, InstallationConfiguration,
-    MaterializedDevice, ObjectMembership, SecurityConfig as DownloadSecurityConfig,
-};
-use zweidraehte_client::project::{BatchSelection, ProjectMasterData, ProjectPlanner, ProjectProduct};
 use zweidraehte_client::{
-    ConnectorInfo, DeviceConnection, GroupAddress, GroupService, GroupValueEncoding, IndividualAddress,
-    InterfaceObjectType, KnxBus, SecurityEntry,
+    BusDeviceManagement, BusNetworkConfiguration, ConnectorInfo, DeviceConnection, GroupAddress, GroupService,
+    GroupValueEncoding, IndividualAddress, InterfaceObjectType, KnxBus, SecurityEntry,
 };
 use zweidraehte_conformance::dut::fixture_common::SECURE_FDSK;
 use zweidraehte_conformance::dut::{
-    bcu1_product, bcu1_stack, bcu2_light_switch_product, bcu2_product, bcu2_stack, micro_system7_product,
-    micro_system7_stack, system_b_product, system7_product, system7_stack, systemb_stack,
+    bcu1_product, bcu1_stack, bcu2_light_switch_product, bcu2_product, bcu2_stack, ip_light_switch_product,
+    ip_light_switch_stack, micro_system7_product, micro_system7_stack, rf_light_switch_product, rf_light_switch_stack,
+    system_b_product, system7_product, system7_stack, systemb_stack,
 };
-use zweidraehte_conformance::harness::client_bridge::{self, DutControl};
+use zweidraehte_conformance::harness::client_bridge::{self, BridgeMedium, DutControl};
 use zweidraehte_conformance::harness::{ChildLifecycle, DutMode};
 use zweidraehte_conformance::logger;
+use zweidraehte_download::access::{
+    AccessResult, ConnectionFacts, Credential, DeviceManagement, MemorySpace as AccessMemorySpace, ObjectSelector,
+    PropertyDescription,
+};
+use zweidraehte_download::provider::{
+    Device, EncodedConfiguration, EncodedParameter, GroupObjectProtection, GroupObjectSecurity,
+    InstallationConfiguration, ObjectMembership, ResolvedKeyMaterial, SecurityConfig as DownloadSecurityConfig,
+};
+use zweidraehte_download::{
+    AddressSpace, BuildInput, DeviceProgrammingState, DownloadOptions, LoadCallbacks, LoadRequest, OnlineFacts,
+    UnloadRequest,
+};
+use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::keyring::{Keyring, KeyringDevice, KeyringInterface, KeyringInterfaceType};
 use zweidraehte_ets_files::product::{ApplicationProgramRelation, ManufacturerContent, ProductData, SelectedProduct};
 use zweidraehte_ets_files::runtime::parse_application_program;
@@ -71,8 +74,9 @@ use zweidraehte_ets_files::schema::HardwareKnx;
 use zweidraehte_knxprod::KnxprodOutput;
 use zweidraehte_microdevice::frame::{EXTENDED_APDU, SYSTEM7_APDU};
 use zweidraehte_project::{
-    AuthoredProject, KeyEncoding, KeyEpoch, KeyId, KeyKind, KeyMaterialSource, KeyMetadata, KeyOrigin, KeyRecord,
-    KeyScope, KeyState, KeyStoreError, ProductReference, ProjectDeviceId, SecretBytes,
+    AuthoredProject, DeviceProgrammingRecord, DeviceProgrammingStatus, KeyEncoding, KeyEpoch, KeyId, KeyKind,
+    KeyMaterialSource, KeyMetadata, KeyOrigin, KeyRecord, KeyScope, KeyState, KeyStoreError, ProductReference,
+    ProjectDeviceId, ProjectStore, SecretBytes,
 };
 use zweidraehte_proto::messages::apdu::load_control::{
     AbsSegment, LoadControlRecord, LoadEvent, LoadState, LsmMachine, MemLoadControlRecord, RelSegment,
@@ -93,299 +97,427 @@ fn tester_ia() -> IndividualAddress {
     IndividualAddress::new(10, 15, 254)
 }
 
-/// Run one complete application operation through the public commissioning
-/// boundary. The product's mask and application metadata select the exact
-/// profile inside the stable current Master Data catalog.
-async fn commission_operation(
-    bus: &KnxBus,
-    device: MaterializedDevice,
-    intent: CommissioningIntent,
-    target: TargetSelection,
-    allow_plaintext: bool,
-    context: &str,
-) -> Result<ExecutionReport, String> {
-    commission_operation_with_sections(bus, device, intent, target, allow_plaintext, None, context).await
+// ============================================================================
+// The load task against the DUT
+// ============================================================================
+//
+// Every download and unload runs the library's load task
+// (`zweidraehte_download::load_device` / `unload_device`) over the client's
+// bus implementation of device management, exactly as a project batch
+// does. The scenarios then check three kinds of evidence: the services the
+// task sent (recorded below), the programming state it reports, and what
+// the restarted DUT holds and does.
+
+/// A configured DUT: the provider's normalized device and the Master Data
+/// its mask is looked up in.
+struct Configured {
+    device: Device,
+    master_data: Arc<MasterData>,
 }
 
-/// Splits commissioning events at approval, and approves only a preparation
-/// that visibly ran every read-only stage.
-#[derive(Default)]
-struct StagedEvents {
-    preparation: Vec<CommissioningEvent>,
-    execution: Vec<CommissioningEvent>,
-    approved: bool,
-}
+impl Configured {
+    /// The device a project plan materialized.
+    fn planned(planned: &PlannedProjectDevice) -> Result<Self, String> {
+        let materialized = planned.device();
+        let master_data = Arc::clone(
+            materialized.product().master_data().ok_or_else(|| "the planned product has no Master Data".to_string())?,
+        );
+        let device =
+            materialized.provider_device().map_err(|error| format!("normalizing the planned device: {error}"))?;
 
-impl CommissioningObserver for StagedEvents {
-    fn event(&mut self, _device: &(), event: CommissioningEvent) {
-        if self.approved { self.execution.push(event) } else { self.preparation.push(event) }
+        Ok(Self { device, master_data })
     }
 
-    fn approve(&mut self, _device: &(), _prepared: &PreparedProgram) -> Result<(), CommissioningVeto> {
-        for expected in [
-            CommissioningStage::DiscoveringTarget,
-            CommissioningStage::IdentifyingProfile,
-            CommissioningStage::CompilingPlan,
-            CommissioningStage::ValidatingDifferential,
-        ] {
-            if !self
-                .preparation
-                .iter()
-                .any(|event| matches!(event, CommissioningEvent::Stage(stage) if *stage == expected))
-            {
-                return Err(CommissioningVeto::new(format!("preparation emitted no {expected:?} stage")));
-            }
-        }
-        self.approved = true;
-        Ok(())
-    }
-}
-
-async fn commission_operation_with_sections(
-    bus: &KnxBus,
-    device: MaterializedDevice,
-    intent: CommissioningIntent,
-    target: TargetSelection,
-    allow_plaintext: bool,
-    automatic_sections: Option<ProgramSections>,
-    context: &str,
-) -> Result<ExecutionReport, String> {
-    let mut commissioner_options = CommissionerOptions::default();
-    commissioner_options.scan_window = Duration::from_millis(150);
-    commissioner_options.restart_delay = Duration::from_millis(50);
-    let commissioner = Commissioner::new(bus).with_options(commissioner_options);
-    let expected_target = target.clone();
-    let mut compile_options = CompileOptions::new(target);
-    compile_options.automatic_sections = automatic_sections;
-    let input = ProgrammingInput::new(device, intent, compile_options);
-    let options = PreparationOptions::new(ManagementAccessOptions::new().allow_plaintext(allow_plaintext));
-
-    // Preparation is contractually read-only. Retaining its events makes the
-    // conformance scenario prove that discovery, exact profile selection and
-    // complete compilation all happened before execution was allowed.
-    let mut events = StagedEvents::default();
-    let report = commissioner
-        .commission(input, options, &mut events)
-        .await
-        .map_err(|error| format!("{context}: commissioning: {error}"))?;
-    let execution_events = events.execution;
-
-    if report.plan.intent() != intent || report.plan.target() != &expected_target {
-        return Err(format!(
-            "{context}: report changed the requested intent or target: {:?}, {:?}",
-            report.plan.intent(),
-            report.plan.target()
-        ));
-    }
-    match intent {
-        CommissioningIntent::Download(DownloadMode::Full)
-        | CommissioningIntent::AssignAddressAndDownload(DownloadMode::Full) => {
-            if !report.plan.is_full_program_scope() {
-                return Err(format!(
-                    "{context}: full download resolved a partial program scope {:?}",
-                    report.plan.program_sections()
-                ));
-            }
-        }
-        CommissioningIntent::Unload(_) => {
-            if report.plan.program_sections().is_some() {
-                return Err(format!(
-                    "{context}: unload unexpectedly selected application sections {:?}",
-                    report.plan.program_sections()
-                ));
-            }
-        }
-        CommissioningIntent::Download(DownloadMode::Partial(sections)) => {
-            if report.plan.program_sections() != Some(sections) || report.plan.is_full_program_scope() {
-                return Err(format!("{context}: partial operation changed its exact scope"));
-            }
-        }
-        CommissioningIntent::Download(DownloadMode::Automatic) => {
-            let required = automatic_sections.ok_or_else(|| format!("{context}: missing automatic scope evidence"))?;
-            if !report.plan.program_sections().is_some_and(|sections| sections.contains(required)) {
-                return Err(format!("{context}: automatic operation omitted a requested section"));
-            }
-        }
-        other => return Err(format!("{context}: unsupported conformance helper intent {other:?}")),
-    }
-    if report.effects().mutation_status() != MutationStatus::Complete {
-        return Err(format!("{context}: successful report retained status {:?}", report.effects().mutation_status()));
-    }
-    if !execution_events.iter().any(|event| matches!(event, CommissioningEvent::Stage(CommissioningStage::Complete))) {
-        return Err(format!("{context}: execution emitted no Complete stage"));
-    }
-
-    let procedure = report.procedure.as_ref().ok_or_else(|| format!("{context}: operation executed no procedure"))?;
-    let planned_procedure =
-        report.plan.procedure().ok_or_else(|| format!("{context}: operation compiled no procedure"))?;
-    let planned_steps = planned_procedure.steps.len();
-    if procedure.steps_completed != planned_steps {
-        return Err(format!("{context}: procedure completed {}/{} steps", procedure.steps_completed, planned_steps));
-    }
-
-    // The completed procedure exercises the public Commissioner's selected
-    // access policy. A System B target's confirmed-restart capability must not
-    // silently replace Basic on a plain application load, while its separate
-    // network phase retains the capability-derived service.
-    if report.plan.profile().management_model() == ManagementModel::SystemB
-        && matches!(intent, CommissioningIntent::Download(_) | CommissioningIntent::AssignAddressAndDownload(_))
-    {
-        let expected_restart =
-            if report.discovered.secure_management { RestartKind::Confirmed } else { RestartKind::Basic };
-        let program_restarts: Vec<_> = planned_procedure
-            .steps
-            .iter()
-            .filter_map(|step| match &step.operation {
-                ProcedureOperation::Restart { kind } => Some(*kind),
-                _ => None,
-            })
-            .collect();
-        if program_restarts.is_empty() || program_restarts.iter().any(|kind| *kind != expected_restart) {
-            return Err(format!(
-                "{context}: System B program restarts {program_restarts:?}, expected {expected_restart:?} \
-                 for selected secure management {}",
-                report.discovered.secure_management,
-            ));
-        }
-        if report.plan.network_restart_kind() != RestartKind::Confirmed {
-            return Err(format!(
-                "{context}: System B network restart {:?}, expected Confirmed",
-                report.plan.network_restart_kind(),
-            ));
-        }
-    }
-
-    if matches!(intent, CommissioningIntent::Download(DownloadMode::Partial(_) | DownloadMode::Automatic)) {
-        let sections = report.plan.program_sections().expect("download selects sections");
-        let expected = |section| {
-            if sections.contains(section) {
-                CommissioningSectionOutcome::Programmed
-            } else {
-                CommissioningSectionOutcome::NotRequested
-            }
+    /// Assemble a direct fixture device with the product's default object
+    /// roster, against the product's own installation document.
+    fn direct(
+        product: &ProductData,
+        installation: &InstallationConfiguration,
+        parameters: Vec<EncodedParameter>,
+        keys: ResolvedKeyMaterial,
+    ) -> Result<Self, String> {
+        let master_data = zweidraehte_ets_files::master_data::MasterDataLoadRequest::Product(product)
+            .load()
+            .map_err(|error| format!("loading versioned Master Data: {error}"))?;
+        let product = product
+            .clone()
+            .bind_master_data(Arc::clone(&master_data))
+            .map_err(|error| format!("associating Master Data: {error}"))?;
+        let encoded = EncodedConfiguration {
+            parameters,
+            com_objects: product.com_objects().to_vec(),
+            ..EncodedConfiguration::default()
         };
-        if report.section(ProgrammingSection::Address) != CommissioningSectionOutcome::NotRequested
-            || [
-                (ProgramSections::APPLICATION_PROGRAM_1, ProgrammingSection::ApplicationProgram1),
-                (ProgramSections::APPLICATION_PROGRAM_2, ProgrammingSection::ApplicationProgram2),
-                (ProgramSections::PARAMETERS, ProgrammingSection::Parameters),
-                (ProgramSections::GROUP_COMMUNICATION, ProgrammingSection::GroupCommunication),
-                (ProgramSections::CONFIGURATION, ProgrammingSection::Configuration),
-            ]
-            .into_iter()
-            .any(|(flag, section)| report.section(section) != expected(flag))
-        {
-            return Err(format!(
-                "{context}: scoped operation reported unrelated section outcomes: {:?}; {}",
-                report.sections,
-                image_evidence_gaps(&report)
-            ));
-        }
-        return Ok(report);
+        let device = Device::new(&product, installation.clone(), &encoded, keys)
+            .map_err(|error| format!("normalizing the fixture device: {error}"))?;
+
+        Ok(Self { device, master_data })
     }
 
-    let expected_sections = match intent {
-        CommissioningIntent::Download(DownloadMode::Full) => {
-            (CommissioningSectionOutcome::NotRequested, CommissioningSectionOutcome::Programmed)
-        }
-        CommissioningIntent::AssignAddressAndDownload(DownloadMode::Full) => {
-            (CommissioningSectionOutcome::Programmed, CommissioningSectionOutcome::Programmed)
-        }
-        CommissioningIntent::Unload(UnloadMode::Application) => {
-            (CommissioningSectionOutcome::NotRequested, CommissioningSectionOutcome::Cleared)
-        }
-        CommissioningIntent::Unload(UnloadMode::AllConfiguration) => {
-            (CommissioningSectionOutcome::Cleared, CommissioningSectionOutcome::Cleared)
-        }
-        other => return Err(format!("{context}: unsupported conformance helper intent {other:?}")),
-    };
-    if report.section(ProgrammingSection::Address) != expected_sections.0
-        || [
-            ProgrammingSection::ApplicationProgram1,
-            ProgrammingSection::Parameters,
-            ProgrammingSection::GroupCommunication,
-            ProgrammingSection::Configuration,
-        ]
-        .into_iter()
-        .any(|section| {
-            // Legacy application unload invalidates the load machines while
-            // preserving network configuration. A factory reset also clears it.
-            let expected = if intent == CommissioningIntent::Unload(UnloadMode::Application)
-                && section == ProgrammingSection::Configuration
-                && !report.plan.procedure().is_some_and(|procedure| {
-                    procedure.steps.iter().any(|step| {
-                        matches!(step.operation, ProcedureOperation::MasterReset { erase_code: 2 | 7, channel: 0 })
-                    })
-                }) {
-                CommissioningSectionOutcome::NotRequested
-            } else {
-                expected_sections.1
-            };
-            report.section(section) != expected
+    /// The load-control path the profile of `mask` selects: memory where
+    /// its Master Data declares `PropertyMappedLsms` zero, else properties.
+    fn load_control_path(&self, mask: &str) -> Result<ExpectedLoadControlPath, String> {
+        let profile = zweidraehte_download::build::device_profile(&self.master_data, mask, &self.device)
+            .map_err(|error| format!("resolving the {mask} profile: {error}"))?;
+
+        Ok(if profile.has_memory_mapped_load_controls() {
+            ExpectedLoadControlPath::Memory
+        } else {
+            ExpectedLoadControlPath::Property
         })
+    }
+
+    /// The device's full application download, built offline for `mask`,
+    /// with the association row width the device reported where its mask
+    /// leaves it to the device.
+    fn offline_build(
+        &self,
+        mask: &str,
+        association_entry_size: Option<u8>,
+    ) -> Result<zweidraehte_download::Build, String> {
+        let profile = zweidraehte_download::build::device_profile(&self.master_data, mask, &self.device)
+            .map_err(|error| format!("resolving the {mask} profile: {error}"))?;
+
+        zweidraehte_download::build(&BuildInput {
+            device: &self.device,
+            profile: &profile,
+            options: DownloadOptions::APPLICATION,
+            access: zweidraehte_download::profile::DeviceAccess::Remote,
+            online: &OnlineFacts { association_entry_size, ..Default::default() },
+        })
+        .map_err(|error| format!("building the {mask} download offline: {error}"))
+    }
+}
+
+/// How the load task finds the DUT before giving it its address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// By the serial number the project knows.
+    Serial([u8; 6]),
+    /// By the programming button, which the scenario has pressed.
+    ProgrammingButton,
+    /// Already at its configured address; the address is not loaded.
+    Configured,
+}
+
+/// One management service the load task asked of the DUT, as far as the
+/// scenarios check it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Service {
+    Connect,
+    WriteMemory { address: u32, data: Vec<u8> },
+    WriteProperty { object: ObjectSelector, pid: u16 },
+    ControlProperty { object: ObjectSelector, pid: u16 },
+    FunctionProperty { object: ObjectSelector, pid: u16 },
+    Restart,
+    MasterReset { erase_code: u8 },
+}
+
+/// Device management over the conformance bus that records the services
+/// the load task sends.
+struct Recording<'a> {
+    inner: BusDeviceManagement<'a>,
+    services: Vec<Service>,
+    /// The mask (device descriptor type 0) of the last connection.
+    mask: Option<u16>,
+    /// Whether any connection was secured.
+    secured: bool,
+}
+
+impl<'a> Recording<'a> {
+    fn new(bus: &'a KnxBus, address: IndividualAddress) -> Self {
+        Self {
+            // The DUT sits on the tool's own line: no coupler is on the way.
+            inner: BusDeviceManagement::new(bus, address, &zweidraehte_download::path::CommunicationPath::direct()),
+            services: Vec::new(),
+            mask: None,
+            secured: false,
+        }
+    }
+}
+
+impl DeviceManagement for Recording<'_> {
+    async fn connect(&mut self, connectionless: bool, credential: &Credential) -> AccessResult<ConnectionFacts> {
+        self.services.push(Service::Connect);
+        let facts = self.inner.connect(connectionless, credential).await?;
+        self.mask = Some(facts.descriptor);
+        self.secured |= credential.is_secure();
+
+        Ok(facts)
+    }
+
+    async fn disconnect(&mut self) -> AccessResult<()> {
+        self.inner.disconnect().await
+    }
+
+    fn is_connected(&self) -> bool {
+        self.inner.is_connected()
+    }
+
+    async fn synchronize(&mut self) -> AccessResult<()> {
+        self.inner.synchronize().await
+    }
+
+    async fn read_memory(
+        &mut self,
+        space: AccessMemorySpace,
+        address: u32,
+        count: u32,
+        extended: bool,
+    ) -> AccessResult<Vec<u8>> {
+        self.inner.read_memory(space, address, count, extended).await
+    }
+
+    async fn write_memory(
+        &mut self,
+        space: AccessMemorySpace,
+        address: u32,
+        data: &[u8],
+        verify: bool,
+        extended: bool,
+    ) -> AccessResult<()> {
+        self.services.push(Service::WriteMemory { address, data: data.to_vec() });
+        self.inner.write_memory(space, address, data, verify, extended).await
+    }
+
+    async fn read_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        start: u16,
+        count: u16,
+        element_size: u16,
+    ) -> AccessResult<Vec<u8>> {
+        self.inner.read_property(object, pid, start, count, element_size).await
+    }
+
+    async fn write_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        start: u16,
+        count: u16,
+        data: &[u8],
+        verify: bool,
+    ) -> AccessResult<()> {
+        self.services.push(Service::WriteProperty { object, pid });
+        self.inner.write_property(object, pid, start, count, data, verify).await
+    }
+
+    async fn describe_property(&mut self, object: ObjectSelector, pid: u16) -> AccessResult<PropertyDescription> {
+        self.inner.describe_property(object, pid).await
+    }
+
+    async fn control_property(&mut self, object: ObjectSelector, pid: u16, data: &[u8]) -> AccessResult<u8> {
+        self.services.push(Service::ControlProperty { object, pid });
+        self.inner.control_property(object, pid, data).await
+    }
+
+    async fn function_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        data: &[u8],
+        read: bool,
+    ) -> AccessResult<Vec<u8>> {
+        if !read {
+            self.services.push(Service::FunctionProperty { object, pid });
+        }
+
+        self.inner.function_property(object, pid, data, read).await
+    }
+
+    async fn restart(&mut self) -> AccessResult<()> {
+        self.services.push(Service::Restart);
+        self.inner.restart().await
+    }
+
+    async fn master_reset(&mut self, erase_code: u8, channel: u8) -> AccessResult<u16> {
+        self.services.push(Service::MasterReset { erase_code });
+        self.inner.master_reset(erase_code, channel).await
+    }
+
+    async fn authorize(&mut self, key: u32) -> AccessResult<u8> {
+        self.inner.authorize(key).await
+    }
+
+    async fn write_tool_key(&mut self, key: [u8; 16]) -> AccessResult<()> {
+        self.inner.write_tool_key(key).await
+    }
+
+    async fn write_key(&mut self, level: u8, key: u32) -> AccessResult<u8> {
+        self.inner.write_key(level, key).await
+    }
+
+    async fn read_adc(&mut self, channel: u8, count: u8) -> AccessResult<u16> {
+        self.inner.read_adc(channel, count).await
+    }
+
+    async fn delay(&mut self, milliseconds: u32) {
+        self.inner.delay(milliseconds).await;
+    }
+}
+
+/// The decisions a scenario makes: none is expected, so a full download in
+/// place of a partial one is allowed but noted, and every other decision
+/// declines.
+#[derive(Default)]
+struct Decisions {
+    full_download_confirmed: bool,
+}
+
+impl LoadCallbacks for Decisions {
+    async fn access_key(&mut self, _level: u8) -> Option<u32> {
+        None
+    }
+
+    async fn confirm_full_download(&mut self) -> bool {
+        self.full_download_confirmed = true;
+        true
+    }
+
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
+        false
+    }
+
+    async fn unload_conflicting_device(&mut self, _address: IndividualAddress) -> bool {
+        false
+    }
+}
+
+/// What one load or unload did.
+struct Run {
+    services: Vec<Service>,
+    /// What the task says the device holds afterwards.
+    state: DeviceProgrammingState,
+    /// The mask the DUT reported.
+    mask: Option<u16>,
+    /// Whether the task managed the DUT over a secured connection.
+    secured: bool,
+    /// Whether a partial download fell back to a full one.
+    full_download_confirmed: bool,
+}
+
+/// Load `options` into the DUT, found as `target`, from `state`.
+async fn load(
+    bus: &KnxBus,
+    configured: &Configured,
+    options: DownloadOptions,
+    target: Target,
+    mut state: DeviceProgrammingState,
+    context: &str,
+) -> Result<Run, String> {
+    let options = match target {
+        Target::Serial(serial) => {
+            state.serial_number = Some(serial);
+            options | DownloadOptions::INDIVIDUAL_ADDRESS | DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID
+        }
+        Target::ProgrammingButton => options | DownloadOptions::INDIVIDUAL_ADDRESS,
+        Target::Configured => options,
+    };
+
+    let mut device = Recording::new(bus, configured.device.individual_address);
+    let mut decisions = Decisions::default();
+    let request = LoadRequest {
+        device: &configured.device,
+        master_data: &configured.master_data,
+        options,
+        access_key: None,
+        // The runner's interface stands on the DUT's own segment, in its
+        // domain. A device on an IP line has no domain address of its own:
+        // the IP configuration the tool manages says it is on one.
+        local: zweidraehte_download::path::Domain::new(
+            match configured.device.topology.domain_address {
+                Some(zweidraehte_project::DomainAddress::Pl(_)) => zweidraehte_project::Medium::Pl110,
+                Some(zweidraehte_project::DomainAddress::Rf(_)) => zweidraehte_project::Medium::Rf,
+                Some(zweidraehte_project::DomainAddress::Ip(_)) => zweidraehte_project::Medium::Ip,
+                None if configured.device.topology.ip.is_some() => zweidraehte_project::Medium::Ip,
+                None => zweidraehte_project::Medium::Tp1,
+            },
+            configured.device.topology.domain_address,
+        ),
+        path: &zweidraehte_download::path::CommunicationPath::direct(),
+        ip_routing: false,
+    };
+    let outcome = zweidraehte_download::load_device(
+        &mut device,
+        &mut BusNetworkConfiguration::new(bus),
+        request,
+        state,
+        &mut decisions,
+    )
+    .await;
+
+    let Recording { inner, services, mask, secured, .. } = device;
+    let _ = inner.close().await;
+    outcome.result.map_err(|error| format!("{context}: load: {error}"))?;
+
+    // A completed load reports every part it loaded as loaded.
+    let state = outcome.state;
+    if options.contains(DownloadOptions::INDIVIDUAL_ADDRESS) && !state.individual_address_loaded {
+        return Err(format!("{context}: the address is not reported loaded"));
+    }
+
+    if options.contains(DownloadOptions::FULL_APPLICATION)
+        && !(state.application_program_loaded && state.parameters_loaded && state.communication_part_loaded)
     {
-        return Err(format!(
-            "{context}: unexpected successful section outcomes: {:?}; {}",
-            report.sections,
-            image_evidence_gaps(&report)
-        ));
+        return Err(format!("{context}: a full download left parts unloaded: {state:?}"));
     }
 
-    Ok(report)
+    if options.contains(DownloadOptions::GROUP_COMMUNICATION) && !state.communication_part_loaded {
+        return Err(format!("{context}: group communication is not reported loaded"));
+    }
+
+    Ok(Run { services, state, mask, secured, full_download_confirmed: decisions.full_download_confirmed })
 }
 
-fn image_evidence_gaps(report: &ExecutionReport) -> String {
-    let desired = report.plan.image();
-    let mut gaps = Vec::new();
-    for owner in desired.ownership() {
-        let mut unknown = 0;
-        let mut different = 0;
-        let mut differing_offsets = Vec::new();
-        for (offset, mask) in owner.mask.iter().enumerate() {
-            let mut at = owner.location.clone();
-            at.offset += offset as u32;
-            let wanted = desired.byte(&at).expect("owned byte is present").0;
-            let (actual, known) = report.programmed_image.byte(&at).unwrap_or_default();
-            unknown += (mask & !known).count_ones();
-            let differing_bits = ((wanted ^ actual) & mask & known).count_ones();
-            different += differing_bits;
-            if differing_bits != 0 {
-                differing_offsets.push(at.offset);
-            }
-        }
-        if unknown != 0 || different != 0 {
-            // Report geometry and bit counts only; credentials or image byte
-            // values never belong in a failed conformance assertion.
-            gaps.push(format!(
-                "{:?} {:?}+{}: {unknown} unknown/{different} different bits at {differing_offsets:?}",
-                owner.section,
-                owner.location,
-                owner.mask.len()
-            ));
+/// Unload `options` from the DUT at its configured address; the task
+/// starts from a device that holds everything.
+async fn unload(bus: &KnxBus, configured: &Configured, options: DownloadOptions, context: &str) -> Result<Run, String> {
+    let state = DeviceProgrammingState {
+        individual_address_loaded: true,
+        medium_config_loaded: true,
+        application_program_loaded: true,
+        parameters_loaded: true,
+        communication_part_loaded: true,
+        ..Default::default()
+    };
+    let mut device = Recording::new(bus, configured.device.individual_address);
+    let mut decisions = Decisions::default();
+    let request = UnloadRequest {
+        device: &configured.device,
+        master_data: &configured.master_data,
+        options,
+        access_key: None,
+        path: &zweidraehte_download::path::CommunicationPath::direct(),
+    };
+    let outcome = zweidraehte_download::unload_device(
+        &mut device,
+        &mut BusNetworkConfiguration::new(bus),
+        request,
+        state,
+        &mut decisions,
+    )
+    .await;
+    let Recording { inner, services, mask, secured, .. } = device;
+    let _ = inner.close().await;
+    outcome.result.map_err(|error| format!("{context}: unload: {error}"))?;
+
+    let state = outcome.state;
+    if state.application_program_loaded || state.parameters_loaded || state.communication_part_loaded {
+        return Err(format!("{context}: the unload left application parts loaded: {state:?}"));
+    }
+
+    Ok(Run { services, state, mask, secured, full_download_confirmed: decisions.full_download_confirmed })
+}
+
+impl Run {
+    fn require_mask(&self, expected: u16, context: &str) -> Result<(), String> {
+        match self.mask {
+            Some(mask) if mask == expected => Ok(()),
+            other => Err(format!("{context}: the DUT reported mask {other:04X?}, expected {expected:04X}")),
         }
     }
-    gaps.join("; ")
-}
-
-/// Assemble a direct fixture device with the product's default object roster.
-///
-/// Planned project devices arrive bound; a direct fixture selects the
-/// product's installation document here, before it is assembled.
-fn materialized_device(
-    product: &ProductData,
-    installation: &InstallationConfiguration,
-    parameters: Vec<EncodedParameter>,
-    key_material: ResolvedKeyMaterial,
-) -> Result<MaterializedDevice, String> {
-    let document = zweidraehte_ets_files::master_data::MasterDataLoadRequest::Product(product)
-        .load()
-        .map_err(|error| format!("loading versioned Master Data: {error}"))?;
-    let product =
-        product.clone().bind_master_data(document).map_err(|error| format!("associating Master Data: {error}"))?;
-    let mut encoded = EncodedConfiguration::default();
-    encoded.parameters = parameters;
-    encoded.com_objects = product.com_objects().to_vec();
-    Ok(MaterializedDevice::from_parts(product, installation.clone(), encoded).into_keyed(key_material))
 }
 
 // ============================================================================
@@ -424,9 +556,10 @@ async fn main() -> ExitCode {
     // single-connection client.
     // ------------------------------------------------------------------
     type ScenarioGroup = (&'static str, DutMode, &'static [(&'static str, Scenario)]);
+
     let groups: &[ScenarioGroup] = &[
         ("BCU1 (mask 0012)", DutMode::Bcu1, &[(
-            "BCU1 programming-button download through Commissioner",
+            "BCU1 programming-button download through the load task",
             scenario_bcu1_programmer_download,
         )]),
         ("System 7 (mask 0705)", DutMode::System7, &[
@@ -437,7 +570,7 @@ async fn main() -> ExitCode {
             ("oversized segment allocation enters Error", scenario_system7_oversized_segment),
         ]),
         ("System 7 (mask 0705, Data Secure capable)", DutMode::System7Secure, &[(
-            "secure System 7 commissioning through Commissioner",
+            "secure System 7 commissioning through the load task",
             scenario_system7_secure_programmer,
         )]),
         ("BCU2 (mask 0020)", DutMode::Bcu2, &[
@@ -456,15 +589,15 @@ async fn main() -> ExitCode {
             ("BCU2 0021 unload-all invalidates the tables", scenario_bcu2_0021_unload_all),
             ("BCU2 0021 low-level secure table and group regression", scenario_bcu2_secure_commission),
         ]),
-        ("BCU2 (mask 0021, Commissioner isolation)", DutMode::Bcu2Secure, &[(
-            "BCU2 0021 secure commissioning through Commissioner",
+        ("BCU2 (mask 0021, load-task isolation)", DutMode::Bcu2Secure, &[(
+            "BCU2 0021 secure commissioning through the load task",
             scenario_bcu2_secure_programmer,
         )]),
         ("Micro System 7 (mask 0705, micro stack)", DutMode::MicroSystem7, &[
             ("micro-S7 descriptor smoke read", scenario_micro_s7_descriptor::<SYSTEM7_APDU>),
             ("micro-S7 programming-mode individual addressing", scenario_micro_s7_programming_mode_addressing),
-            ("micro-S7 download over the memory path", scenario_micro_s7_full_download::<SYSTEM7_APDU>),
-            ("micro-S7 unload-all over the memory window", scenario_micro_s7_unload_all),
+            ("micro-S7 download over the profile's load-control path", scenario_micro_s7_full_download::<SYSTEM7_APDU>),
+            ("micro-S7 unload-all over the profile's load-control path", scenario_micro_s7_unload_all),
             ("micro-S7 oversized segment allocation enters Error", scenario_micro_s7_oversized_segment),
         ]),
         ("Micro System 7 (mask 0705, Data Secure capable)", DutMode::MicroSystem7Secure, &[
@@ -478,21 +611,37 @@ async fn main() -> ExitCode {
             ("micro-S7 secure composition oversized allocation enters Error", scenario_micro_s7_secure_plain_oversized),
             ("micro-S7 low-level secure persistence and group regression", scenario_micro_s7_secure_commission),
         ]),
-        ("Micro System 7 (Commissioner isolation)", DutMode::MicroSystem7Secure, &[(
-            "micro-S7 secure commissioning through Commissioner",
+        ("Micro System 7 (load-task isolation)", DutMode::MicroSystem7Secure, &[(
+            "micro-S7 secure commissioning through the load task",
             scenario_micro_s7_secure_programmer,
         )]),
         ("System B (mask 07B0)", DutMode::SystemB, &[
             ("system B descriptor smoke read", scenario_system_b_descriptor),
             ("system B download over the property path", scenario_system_b_full_download),
-            ("system B application unload via confirmed reset", scenario_system_b_unload_all),
+            ("system B application unload over the load state machines", scenario_system_b_unload_all),
             ("system B oversized relative allocation enters Error", scenario_system_b_oversized_segment),
             ("system B re-download without factory reset", scenario_system_b_redownload),
-            ("system B partial and automatic group downloads", scenario_system_b_scoped_downloads),
+            ("system B partial group downloads from known and unknown state", scenario_system_b_scoped_downloads),
+            ("system B project batch: update, current device, complete unload", scenario_system_b_project_batch),
         ]),
-        ("System B (mask 07B0, Data Secure capable)", DutMode::SystemBSecure, &[(
-            "secure System B commissioning through Commissioner",
-            scenario_system_b_secure_programmer,
+        ("System B (mask 07B0, Data Secure capable)", DutMode::SystemBSecure, &[
+            ("secure System B commissioning through the load task", scenario_system_b_secure_programmer),
+            // Runs after a scenario whose telegrams the runner bus has seen:
+            // commissioning must raise the device's sending sequence number
+            // above them.
+            ("secure System B commissioning through a project batch", scenario_system_b_secure_project_batch),
+        ]),
+        ("System B RF (mask 27B0)", DutMode::SystemBRf, &[(
+            "RF network load writes the domain before the address",
+            scenario_rf_network_load,
+        )]),
+        ("System B RF (mask 27B0, Data Secure capable)", DutMode::SystemBRfSecure, &[(
+            "secure RF network load writes the domain under the FDSK",
+            scenario_rf_secure_network_load,
+        )]),
+        ("System B KNX/IP (mask 57B0, Data Secure capable)", DutMode::SystemBIpDataSecure, &[(
+            "secure KNX/IP network load writes the routing multicast address under the FDSK",
+            scenario_ip_secure_network_load,
         )]),
     ];
 
@@ -504,6 +653,7 @@ async fn main() -> ExitCode {
             .iter()
             .filter(|(name, _)| filters.is_empty() || filters.iter().any(|f| name.to_lowercase().contains(f)))
             .collect();
+
         if selected.is_empty() {
             continue;
         }
@@ -514,26 +664,43 @@ async fn main() -> ExitCode {
             Ok(lifecycle) => lifecycle,
             Err(e) => {
                 eprintln!("failed to set up the {group_name} DUT lifecycle: {e}");
+
                 return ExitCode::FAILURE;
             }
         };
         if let Err(e) = lifecycle.spawn_and_wait_roi().await {
             eprintln!("failed to spawn the {group_name} DUT: {e}");
+
             return ExitCode::FAILURE;
         }
 
-        let (connector, control) = client_bridge::spawn(lifecycle);
+        // An RF or KNX/IP DUT is reached through an interface on the
+        // project's domain, which the factory-fresh DUT is not in.
+        let medium = match dut_mode {
+            DutMode::SystemBRf | DutMode::SystemBRfSecure => {
+                BridgeMedium::Rf { domain: RF_PROJECT_DOMAIN, serial: RF_INTERFACE_SERIAL }
+            }
+            DutMode::SystemBIpDataSecure => {
+                BridgeMedium::Ip { multicast: IP_PROJECT_MULTICAST, address: IP_ROUTER_ADDRESS }
+            }
+            _ => BridgeMedium::Tp1,
+        };
+
+        let (connector, control) = client_bridge::spawn_on(lifecycle, medium);
         let bus = KnxBus::builder().attach(connector, ConnectorInfo::new(tester_ia(), 254));
 
         for (name, scenario) in selected {
             print!("• {name} ... ");
             logger::start_test(name);
+
             if let Err(e) = control.full_reset().await {
                 println!("FAIL (DUT reset: {e})");
                 logger::end_test();
                 failed += 1;
+
                 continue;
             }
+
             match scenario(&bus, &control).await {
                 Ok(()) => {
                     println!("PASS");
@@ -566,127 +733,92 @@ async fn close_quietly(conn: DeviceConnection) {
     let _ = conn.close().await;
 }
 
+/// The path the load task drove the load state machines over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExpectedLoadControlPath {
+    /// `PID_LOAD_STATE_CONTROL` of each table object.
     Property,
+    /// The memory-mapped load control at 0104h.
     Memory,
 }
-fn assert_load_control_plan(
-    plan: &CompiledProgram,
-    expected_style: ResourceManagementStyle,
-    expected_path: ExpectedLoadControlPath,
-    context: &str,
-) -> Result<(), String> {
-    if plan.profile().management_style() != Some(expected_style) {
-        return Err(format!(
-            "{context}: expected {expected_style:?} target management, got {:?}",
-            plan.profile().management_style()
-        ));
-    }
-    let procedure = plan.procedure().ok_or_else(|| format!("{context}: plan has no procedure"))?;
-    let records: Vec<_> = procedure
-        .steps
+
+/// The memory-mapped load-control address of System 7 masks.
+const MEMORY_LOAD_CONTROL: u32 = 0x0104;
+
+/// Check that the run drove its load state machines over `expected` and
+/// only over it.
+fn assert_load_control_path(run: &Run, expected: ExpectedLoadControlPath, context: &str) -> Result<(), String> {
+    let property = run.services.iter().any(|service| {
+        matches!(service,
+            Service::ControlProperty { pid, .. } | Service::WriteProperty { pid, .. }
+                if *pid == pid::LOAD_STATE_CONTROL)
+    });
+    let memory = run
+        .services
         .iter()
-        .filter_map(|step| match &step.operation {
-            ProcedureOperation::LoadRecord(record) | ProcedureOperation::AbsoluteSegment { record, .. } => Some(record),
-            _ => None,
-        })
-        .collect();
-    if records.is_empty() {
-        return Err(format!("{context}: procedure drives no load-state machine"));
+        .any(|service| matches!(service, Service::WriteMemory { address, .. } if *address == MEMORY_LOAD_CONTROL));
+
+    let observed = match (property, memory) {
+        (true, false) => ExpectedLoadControlPath::Property,
+        (false, true) => ExpectedLoadControlPath::Memory,
+        (false, false) => return Err(format!("{context}: the task drove no load state machine")),
+        (true, true) => return Err(format!("{context}: the task drove load state machines over both paths")),
+    };
+    if observed != expected {
+        return Err(format!("{context}: expected {expected:?} load control, the task used {observed:?}"));
     }
 
-    // Inspect the actual bound services. Re-resolving an abstract machine here
-    // would only repeat the compiler and could miss a wrong executable operand.
-    // System 7 publishes memory-window metadata while PropertyMappedLsms
-    // explicitly selects equivalent property services for online programming.
-    let property_mapped =
-        plan.profile().feature("PropertyMappedLsms").map_err(|error| format!("{context}: {error}"))?.unwrap_or(0) != 0;
-    for record in records {
-        for service in std::iter::once(&record.write).chain(record.poll.iter().map(|(read, _)| read)) {
-            let matches = match expected_path {
-                ExpectedLoadControlPath::Property => matches!(service.target, OperationTarget::Property { .. }),
-                ExpectedLoadControlPath::Memory if property_mapped => {
-                    matches!(service.target, OperationTarget::Property { .. })
-                }
-                ExpectedLoadControlPath::Memory => matches!(service.target, OperationTarget::Memory {
-                    service: MemoryService::Classic,
-                    address: MemoryAddress::Fixed(_),
-                }),
-            };
-            if !matches {
-                return Err(format!("{context}: expected {expected_path:?} load control, got {:?}", service.target));
-            }
-        }
-    }
     Ok(())
 }
 
-fn assert_bcu2_run_error_window(plan: &CompiledProgram) -> Result<(), String> {
-    let procedure = plan.procedure().ok_or_else(|| "BCU2 plan has no procedure".to_string())?;
-    let connect = procedure
-        .steps
-        .iter()
-        .position(|step| matches!(&step.operation, ProcedureOperation::Connect))
-        .ok_or_else(|| "BCU2 procedure has no Connect step".to_string())?;
-    let halt = procedure
-        .steps
-        .iter()
-        .position(|step| {
-            matches!(
-                &step.operation,
-                ProcedureOperation::Write {
-                    target: OperationTarget::Memory { service: MemoryService::Classic, address: MemoryAddress::Fixed(0x010D) },
-                    data: OperationData::Inline(data),
-                    ..
-                } if data == &[0x00]
-            )
-        })
-        .ok_or_else(|| "BCU2 procedure never halts the application through RunError".to_string())?;
-    let resume = procedure
-        .steps
-        .iter()
-        .rposition(|step| {
-            matches!(
-                &step.operation,
-                ProcedureOperation::Write {
-                    target: OperationTarget::Memory { service: MemoryService::Classic, address: MemoryAddress::Fixed(0x010D) },
-                    data: OperationData::Inline(data),
-                    ..
-                } if data == &[0xFF]
-            )
-        })
-        .ok_or_else(|| "BCU2 procedure never releases RunError after writing the image".to_string())?;
-    let restart = procedure
-        .steps
-        .iter()
-        .rposition(|step| matches!(&step.operation, ProcedureOperation::Restart { .. }))
-        .ok_or_else(|| "BCU2 procedure never restarts the loaded application".to_string())?;
+/// The BCU2 RunError byte, which halts the application while its image is
+/// written.
+const BCU2_RUN_ERROR: u32 = 0x010D;
 
-    if !(connect < halt && halt < resume && resume < restart) {
-        return Err(format!(
-            "BCU2 RunError window is out of order: Connect {connect}, halt {halt}, resume {resume}, Restart {restart}"
-        ));
+/// Check that the BCU2 download halted the application through RunError
+/// before writing image bytes into its live EEPROM, released it afterwards,
+/// and restarted the device last.
+fn assert_bcu2_run_error_window(run: &Run) -> Result<(), String> {
+    let services = &run.services;
+    let run_error = |value: u8| move |service: &Service| matches!(service, Service::WriteMemory { address, data } if *address == BCU2_RUN_ERROR && data == &[value]);
+    let halt = services
+        .iter()
+        .position(run_error(0x00))
+        .ok_or_else(|| "BCU2 download never halts the application through RunError".to_string())?;
+    let resume = services
+        .iter()
+        .rposition(run_error(0xFF))
+        .ok_or_else(|| "BCU2 download never releases RunError after writing the image".to_string())?;
+
+    let restart = services
+        .iter()
+        .rposition(|service| *service == Service::Restart)
+        .ok_or_else(|| "BCU2 download never restarts the loaded application".to_string())?;
+    if !(halt < resume && resume < restart) {
+        return Err(format!("BCU2 RunError window is out of order: halt {halt}, resume {resume}, restart {restart}"));
     }
 
-    // Segment declarations and task records precede this window. The
-    // application only needs to be stopped while the mask procedure writes
-    // actual image bytes into its live EEPROM image.
-    let image_writes: Vec<_> = procedure
-        .steps
+    // Image bytes are the memory writes into the BCU2's EEPROM other than
+    // RunError and the load control; they belong inside the window.
+    let image_writes: Vec<_> = services
         .iter()
         .enumerate()
-        .filter_map(|(index, step)| {
-            matches!(&step.operation, ProcedureOperation::Write {
-                data: OperationData::Image { .. } | OperationData::Buffer { .. } | OperationData::ImageWindow { .. },
-                ..
-            })
-            .then_some(index)
+        .filter_map(|(index, service)| match service {
+            Service::WriteMemory { address, .. }
+                if (0x0100..0x0470).contains(address)
+                    && *address != BCU2_RUN_ERROR
+                    && *address != MEMORY_LOAD_CONTROL =>
+            {
+                Some(index)
+            }
+            _ => None,
         })
         .collect();
+
     if image_writes.is_empty() {
-        return Err("BCU2 procedure writes no compiled image data".to_string());
+        return Err("BCU2 download writes no image data".to_string());
     }
+
     if image_writes.iter().any(|index| *index <= halt || *index >= resume) {
         return Err(format!("BCU2 image writes {image_writes:?} escape the RunError window {halt}..{resume}"));
     }
@@ -694,28 +826,19 @@ fn assert_bcu2_run_error_window(plan: &CompiledProgram) -> Result<(), String> {
     Ok(())
 }
 
-fn assert_system_b_relative_image(plan: &CompiledProgram) -> Result<(), String> {
-    let segments = plan.image().segments();
-    if segments.iter().any(|segment| matches!(&segment.location().space, ImageSpace::StandardMemory)) {
+/// Check that a System B build places its tables relative to the load
+/// state machines' allocations, never at absolute addresses.
+fn assert_system_b_relative_image(build: &zweidraehte_download::Build) -> Result<(), String> {
+    let segments = build.image.as_ref().map_or(&[][..], |image| image.segments());
+    if segments.iter().any(|segment| segment.location().space() == AddressSpace::StandardMemory) {
         return Err("a System B image must carry no absolute standard-memory segments".to_string());
     }
-    if !segments.iter().any(|segment| {
-        matches!(&segment.location().space, ImageSpace::RelativeMemory { object: ObjectSelector::Index { index: 1 } })
-    }) {
-        return Err("no address-table image content compiled for System B object 1".to_string());
-    }
 
-    Ok(())
-}
-
-fn assert_confirmed_application_reset_plan(plan: &CompiledProgram, context: &str) -> Result<(), String> {
-    let procedure = plan.procedure().ok_or_else(|| format!("{context}: plan has no procedure"))?;
-    if !procedure
-        .steps
+    if !segments
         .iter()
-        .any(|step| matches!(&step.operation, ProcedureOperation::MasterReset { erase_code: 7, .. }))
+        .any(|segment| segment.location().space() == AddressSpace::RelativeMemory && segment.location().object() == 1)
     {
-        return Err(format!("{context}: confirmed-restart profile compiled no application-reset operation"));
+        return Err("no address-table image content built for System B object 1".to_string());
     }
 
     Ok(())
@@ -770,11 +893,13 @@ async fn assert_micro_system7_cot(connection: &mut DeviceConnection, context: &s
     let expected_cot = micro_system7_stack::COM_OBJECTS;
     let cot_len = 3 + expected_cot.len() * 4;
     let mut cot = Vec::with_capacity(cot_len);
+
     for offset in (0..cot_len).step_by(MAX_MEMORY_DATA) {
         let count = (cot_len - offset).min(MAX_MEMORY_DATA);
         let address = COT_ADDRESS
             .checked_add(u16::try_from(offset).map_err(|_| format!("{context}: COT offset exceeds u16"))?)
             .ok_or_else(|| format!("{context}: COT read address overflow"))?;
+
         let chunk = connection
             .memory_read(
                 MemorySpace::Standard,
@@ -789,6 +914,7 @@ async fn assert_micro_system7_cot(connection: &mut DeviceConnection, context: &s
                 chunk.len()
             ));
         }
+
         cot.extend_from_slice(&chunk);
     }
 
@@ -799,8 +925,10 @@ async fn assert_micro_system7_cot(connection: &mut DeviceConnection, context: &s
             &cot[..3]
         ));
     }
+
     for (asap, expected) in expected_cot.iter().enumerate() {
         let offset = 3 + asap * 4;
+
         let row = &cot[offset..offset + 4];
         if row[..2] != expected.data_ptr.to_be_bytes() {
             return Err(format!(
@@ -809,6 +937,7 @@ async fn assert_micro_system7_cot(connection: &mut DeviceConnection, context: &s
                 expected.data_ptr
             ));
         }
+
         if (asap == 0 || asap >= 8) && row[2..] != [expected.config, expected.value_type] {
             return Err(format!(
                 "{context}: COT undeclared ASAP {asap} config/type {:02X?}, expected {:02X?}",
@@ -838,6 +967,7 @@ async fn raw_memory_oversized_segment(
         )
         .await
         .map_err(|error| format!("{context}: starting memory load: {error}"))?;
+
     if memory_load_state(connection, MACHINE, context).await? != LoadState::Loading {
         return Err(format!("{context}: address table did not enter Loading"));
     }
@@ -851,6 +981,7 @@ async fn raw_memory_oversized_segment(
         )
         .await
         .map_err(|error| format!("{context}: declaring oversized memory segment: {error}"))?;
+
     let rejected = memory_load_state(connection, MACHINE, context).await?;
     if rejected != LoadState::Err {
         return Err(format!("{context}: oversized segment left address table in {rejected:?}, expected Error"));
@@ -865,6 +996,7 @@ async fn raw_memory_oversized_segment(
         )
         .await
         .map_err(|error| format!("{context}: recovering memory load state: {error}"))?;
+
     let recovered = memory_load_state(connection, MACHINE, context).await?;
     if recovered != LoadState::Unloaded {
         return Err(format!("{context}: recovery left address table in {recovered:?}, expected Unloaded"));
@@ -889,6 +1021,7 @@ async fn raw_property_oversized_segment(
         )
         .await
         .map_err(|error| format!("{context}: starting property load: {error}"))?;
+
     if property_load_state(connection, OBJECT, context).await? != LoadState::Loading {
         return Err(format!("{context}: address table did not enter Loading"));
     }
@@ -902,6 +1035,7 @@ async fn raw_property_oversized_segment(
         )
         .await
         .map_err(|error| format!("{context}: declaring oversized relative segment: {error}"))?;
+
     let rejected = property_load_state(connection, OBJECT, context).await?;
     if rejected != LoadState::Err {
         return Err(format!("{context}: oversized segment left address table in {rejected:?}, expected Error"));
@@ -916,6 +1050,7 @@ async fn raw_property_oversized_segment(
         )
         .await
         .map_err(|error| format!("{context}: recovering property load state: {error}"))?;
+
     let recovered = property_load_state(connection, OBJECT, context).await?;
     if recovered != LoadState::Unloaded {
         return Err(format!("{context}: recovery left address table in {recovered:?}, expected Unloaded"));
@@ -1013,12 +1148,14 @@ fn generated_fixture_product(output: KnxprodOutput, context: &str) -> Result<Sel
     let content = ManufacturerContent::from(&output);
     let catalogue_products =
         content.catalogue_products().map_err(|error| format!("{context}: resolving generated catalogue: {error}"))?;
+
     let [catalogue_product] = catalogue_products.as_slice() else {
         return Err(format!(
             "{context}: generated catalogue resolves {} products, expected one",
             catalogue_products.len()
         ));
     };
+
     let mtxml = output
         .application_programs
         .iter()
@@ -1041,6 +1178,7 @@ fn generated_fixture_product(output: KnxprodOutput, context: &str) -> Result<Sel
         .ok_or_else(|| format!("{context}: generated application document is empty"))?;
     let hardware: HardwareKnx = quick_xml::de::from_str(output.hardware.trim_start_matches('\u{feff}'))
         .map_err(|error| format!("{context}: parsing generated Hardware.xml: {error}"))?;
+
     let pairing = hardware
         .resolve_application_program_pairing(&program.id, Some(&program.program_type))
         .map_err(|error| format!("{context}: validating generated hardware relation: {error}"))?
@@ -1056,11 +1194,13 @@ fn generated_fixture_product(output: KnxprodOutput, context: &str) -> Result<Sel
             pairing.hardware2program_id
         ));
     }
+
     let relation = ApplicationProgramRelation {
         product_id: Some(catalogue_product.product_id.clone()),
         catalog_item_id: Some(catalogue_product.catalogue_item_id.clone()),
         hardware: pairing,
     };
+
     SelectedProduct::from_document(document, Some(relation), None)
         .map_err(|error| format!("{context}: extracting generated product: {error}"))
 }
@@ -1084,9 +1224,10 @@ fn parse_fixture_project(source: impl Into<String>, context: &str) -> Result<Aut
     Ok(authored)
 }
 
+/// Plan the one-device plain project around `product` and return its
+/// configured device.
 #[allow(clippy::too_many_arguments)]
-async fn program_plain_project_fixture(
-    bus: &KnxBus,
+fn plain_project_fixture(
     product: SelectedProduct,
     desired_address: IndividualAddress,
     serial_number: Option<[u8; 6]>,
@@ -1094,9 +1235,7 @@ async fn program_plain_project_fixture(
     dpt: &str,
     com_object: u16,
     max_apdu: u16,
-    intent: CommissioningIntent,
-    target: TargetSelection,
-) -> Result<ExecutionReport, String> {
+) -> Result<Configured, String> {
     let serial = serial_number
         .map(|serial| format!("\n            serial \"{}\"", zweidraehte_project::format_serial(&serial)))
         .unwrap_or_default();
@@ -1122,6 +1261,7 @@ area {} conformance {{
         desired_address.line(),
     );
     let authored = parse_fixture_project(source, "plain fixture")?;
+
     let id = ProjectDeviceId::new("dut").expect("literal is an identifier");
     let products = [(id.clone(), ProjectProduct::new(product))].into_iter().collect();
     let catalogs = ProjectMasterData::load_for(&products, None)
@@ -1129,12 +1269,20 @@ area {} conformance {{
     let plan = ProjectPlanner::new(&authored, &products)
         .with_keys(&FixtureKeySource::default())
         .with_master_data(&catalogs)
-        .plan_commissioning(std::slice::from_ref(&id), BatchSelection::Selected, intent)
+        .plan(std::slice::from_ref(&id), BatchSelection::Selected, FIXTURE_TASK)
         .map_err(|error| format!("planning plain project fixture: {error}"))?;
-    let planned = plan.devices().into_iter().next().ok_or_else(|| "plain project plan is empty".to_string())?;
-    commission_operation(bus, planned.device().clone(), intent, target, true, "plain project commissioning pipeline")
-        .await
+    let planned = plan.devices().first().ok_or_else(|| "plain project plan is empty".to_string())?;
+    Configured::planned(planned)
 }
+
+/// What the fixture plans load: everything, so the plan lowers the
+/// device's application data. Each scenario then loads or unloads its
+/// own parts of it.
+const FIXTURE_TASK: ProjectTask = ProjectTask::Load(DownloadOptions::from_bits(
+    DownloadOptions::INDIVIDUAL_ADDRESS.bits()
+        | DownloadOptions::APPLICATION.bits()
+        | DownloadOptions::MEDIUM_CONFIGURATION.bits(),
+));
 
 fn scenario_bcu1_programmer_download<'a>(
     bus: &'a KnxBus,
@@ -1144,8 +1292,8 @@ fn scenario_bcu1_programmer_download<'a>(
         let desired = IndividualAddress::new(1, 0, 55);
         let group = GroupAddress::from_three_level(3, 1, 1);
         control.set_programming_mode(true).await.map_err(|error| format!("prog mode on: {error}"))?;
-        let report = program_plain_project_fixture(
-            bus,
+
+        let configured = plain_project_fixture(
             loose_fixture_product(&bcu1_product::generate_mtxml())?,
             desired,
             Some(bcu1_stack::SERIAL_NUMBER),
@@ -1153,34 +1301,28 @@ fn scenario_bcu1_programmer_download<'a>(
             "1.001",
             1,
             15,
-            CommissioningIntent::AssignAddressAndDownload(DownloadMode::Full),
-            TargetSelection::ProgrammingButton({
-                let mut polling = ProgrammingModePolling::default();
-                polling.wait_when_none_found = false;
-                polling
-            }),
+        )?;
+        let run = load(
+            bus,
+            &configured,
+            DownloadOptions::APPLICATION,
+            Target::ProgrammingButton,
+            DeviceProgrammingState::default(),
+            "BCU1 programming-button download",
         )
         .await?;
-        if report.discovered.mask.dd0 != 0x0012
-            || report.plan.profile().management_style() != Some(ResourceManagementStyle::Simple)
-        {
-            return Err(format!(
-                "unexpected commissioning profile: {}, style {:?}",
-                report.discovered.mask,
-                report.plan.profile().management_style()
-            ));
-        }
-        if !report.effects().address_assignment().is_some_and(|assignment| assignment.changed) {
-            return Err("the programming-button assignment did not move the BCU1".to_string());
-        }
+        run.require_mask(0x0012, "BCU1 programming-button download")?;
 
         let mut connection = bus.connect_device(desired).await.map_err(|error| format!("reconnect: {error}"))?;
+
         let association_offset = 0x0100 + definition_offset(bcu1_stack::definition().assoc_table_offset())?;
         let association = connection
             .memory_read(MemorySpace::Standard, u32::from(association_offset), 5)
             .await
             .map_err(|error| format!("association table: {error}"))?;
+
         close_quietly(connection).await;
+
         if association != [2, 0xFE, 0, 1, 1] {
             return Err(format!(
                 "association table {association:02X?}, expected the unused-object placeholder and TSAP 1 -> ASAP 1"
@@ -1189,6 +1331,7 @@ fn scenario_bcu1_programmer_download<'a>(
 
         let mut events = bus.group_events();
         control.trigger_group_write(1).await.map_err(|error| format!("trigger: {error}"))?;
+
         let telegram = tokio::time::timeout(Duration::from_secs(2), events.recv())
             .await
             .map_err(|_| "no BCU1 group telegram after trigger".to_string())?
@@ -1196,6 +1339,7 @@ fn scenario_bcu1_programmer_download<'a>(
         if telegram.group != group {
             return Err(format!("telegram on {}, expected {group}", telegram.group));
         }
+
         Ok(())
     })
 }
@@ -1215,14 +1359,16 @@ async fn program_secure_fixture(
     group_key: [u8; 16],
     max_apdu: u16,
     key_sources: SecureFixtureKeySources,
-) -> Result<ExecutionReport, String> {
+) -> Result<Run, String> {
     // Erase code 02 is the secure-device factory state: FDSK active,
     // Security Mode off, and IA 15.15.255. The commissioner must find the
     // serial and restore the project IA before loading the application.
     control.master_reset(2).await.map_err(|error| format!("factory reset: {error}"))?;
+
     let stale_group = GroupAddress::from_three_level(3, 7, 254);
     let mut stale_group_key = group_key;
     stale_group_key[0] ^= 0x5A;
+
     let fixture_package = FIXTURE_PACKAGE_ID;
     let fixture_catalog_item = FIXTURE_CATALOG_ITEM_ID;
 
@@ -1296,11 +1442,15 @@ area 1 conformance {{
     let source_group_keys = [("test", group_key), ("stale", stale_group_key)];
     let keyring = fixture_keyring(serial_number, tool_key, &group_keys);
     let direct = FixtureKeySource::secure(tool_key, &source_group_keys);
+
     let empty = FixtureKeySource::default();
+
     let catalogs = ProjectMasterData::load_for(&products, None)
         .map_err(|error| format!("loading secure fixture catalog: {error}"))?;
+
     let selected = [ProjectDeviceId::new("dut").expect("literal is an identifier")];
     let selection = BatchSelection::Selected;
+
     let (source, imported) = match key_sources {
         SecureFixtureKeySources::Direct => (&direct as &dyn KeyMaterialSource, None),
         SecureFixtureKeySources::KeyringOnly => (&empty as &dyn KeyMaterialSource, Some(&keyring)),
@@ -1308,61 +1458,58 @@ area 1 conformance {{
         SecureFixtureKeySources::RejectedConflictThenKeyring => {
             let mut conflicting_key = group_key;
             conflicting_key[0] ^= 0xFF;
+
             let conflicting =
                 FixtureKeySource::secure(tool_key, &[("test", conflicting_key), ("stale", stale_group_key)]);
             if ProjectPlanner::new(&authored_with_stale, &products)
                 .with_keys(&conflicting)
                 .with_keyring(&keyring)
                 .with_master_data(&catalogs)
-                .plan_commissioning(
-                    &selected,
-                    selection,
-                    CommissioningIntent::AssignAddressAndDownload(DownloadMode::Full),
-                )
+                .plan(&selected, selection, FIXTURE_TASK)
                 .is_ok()
             {
                 return Err("conflicting project and keyring group keys were accepted".to_string());
             }
+
             (&empty as &dyn KeyMaterialSource, Some(&keyring))
         }
     };
 
     let plan = |project: &AuthoredProject| {
         let mut planner = ProjectPlanner::new(project, &products).with_keys(source).with_master_data(&catalogs);
+
         if let Some(imported) = imported {
             planner = planner.with_keyring(imported);
         }
+
         let batch = planner
-            .plan_commissioning(&selected, selection, CommissioningIntent::AssignAddressAndDownload(DownloadMode::Full))
+            .plan(&selected, selection, FIXTURE_TASK)
             .map_err(|error| format!("planning secure project fixture: {error}"))?;
         let planned = batch.devices().first().ok_or_else(|| "secure project plan is empty".to_string())?;
 
-        Ok::<_, String>(planned.device().clone())
+        Configured::planned(planned)
     };
     let initial_device = plan(&authored_with_stale)?;
     let replacement_device = plan(&authored)?;
 
-    let first = commission_operation(
+    let first = load(
         bus,
-        initial_device,
-        CommissioningIntent::AssignAddressAndDownload(DownloadMode::Full),
-        TargetSelection::SerialNumber(serial_number),
-        false,
+        &initial_device,
+        DownloadOptions::APPLICATION,
+        Target::Serial(serial_number),
+        DeviceProgrammingState::default(),
         "first secure commission",
     )
     .await?;
-    if !first.discovered.secure_management
-        || !first.effects().address_assignment().is_some_and(|assignment| assignment.changed)
-    {
-        return Err(
-            "the secure commission did not authenticate the factory device and assign its project IA".to_string()
-        );
+    if !first.secured {
+        return Err("the secure commission did not authenticate the factory device".to_string());
     }
 
     // Confirm that the initial project really exercised both valid rows before
     // testing replacement. This assertion also guards the project/key-source
     // fixture against silently losing its additional membership.
     tokio::time::sleep(Duration::from_millis(1_100)).await;
+
     let mut connection =
         bus.connect_device(dut_ia()).await.map_err(|error| format!("initial table check sync: {error}"))?;
     let initial_table_check = async {
@@ -1381,6 +1528,7 @@ area 1 conformance {{
         if count != 2u16.to_be_bytes() {
             return Err(format!("initial PID 53 count {count:02X?}, expected two rows"));
         }
+
         let mode = connection
             .function_property_state_read(
                 PropertyAddress::Extended {
@@ -1402,6 +1550,7 @@ area 1 conformance {{
         Ok(())
     }
     .await;
+
     close_quietly(connection).await;
     initial_table_check?;
 
@@ -1412,17 +1561,24 @@ area 1 conformance {{
     // the removed row inactive before the replacement is streamed.
     control.power_cycle().await.map_err(|error| format!("power cycle: {error}"))?;
     tokio::time::sleep(Duration::from_millis(1_100)).await;
-    let repeated = commission_operation(
+
+    // The second load starts from what the first one recorded, as a
+    // project's programming record would carry it.
+    let repeated = load(
         bus,
-        replacement_device,
-        CommissioningIntent::Download(DownloadMode::Full),
-        TargetSelection::ExistingAddress(dut_ia()),
-        false,
+        &replacement_device,
+        DownloadOptions::APPLICATION,
+        Target::Configured,
+        first.state.clone(),
         "repeat secure download",
     )
     .await?;
+    if !repeated.secured {
+        return Err("the repeated download did not manage the device securely".to_string());
+    }
 
     tokio::time::sleep(Duration::from_millis(1_100)).await;
+
     let mut connection =
         bus.connect_device(dut_ia()).await.map_err(|error| format!("replacement check sync: {error}"))?;
     let replacement_check = async {
@@ -1445,10 +1601,11 @@ area 1 conformance {{
         Ok(())
     }
     .await;
+
     close_quietly(connection).await;
     replacement_check?;
 
-    // Commissioner programs one target and deliberately does not mutate the
+    // The load task programs one target and deliberately does not mutate the
     // caller-wide group-security context. Install the resolved fixture key in
     // this conformance client's receiver before asking it to authenticate the
     // device's secured telegram. The low-level secure scenarios establish the
@@ -1467,8 +1624,9 @@ fn scenario_system7_secure_programmer<'a>(
     Box::pin(async move {
         const TOOL_KEY: [u8; 16] = [0x72; 16];
         const GROUP_KEY: [u8; 16] = [0x73; 16];
+
         let group = GroupAddress::from_three_level(3, 4, 5);
-        let report = program_secure_fixture(
+        let run = program_secure_fixture(
             bus,
             control,
             loose_fixture_product(&system7_product::generate_secure_mtxml()?)?,
@@ -1482,9 +1640,7 @@ fn scenario_system7_secure_programmer<'a>(
             SecureFixtureKeySources::MatchingProjectAndKeyring,
         )
         .await?;
-        if report.discovered.mask.dd0 != 0x0705 {
-            return Err(format!("secure System 7 reported mask {}", report.discovered.mask));
-        }
+        run.require_mask(0x0705, "secure System 7")?;
         verify_secure_group_trigger(bus, control, group, 3).await
     })
 }
@@ -1496,10 +1652,11 @@ fn scenario_system_b_secure_programmer<'a>(
     Box::pin(async move {
         const TOOL_KEY: [u8; 16] = [0xB2; 16];
         const GROUP_KEY: [u8; 16] = [0xB3; 16];
+
         let group = GroupAddress::from_three_level(3, 4, 6);
         let fixture =
             generated_fixture_product(system_b_product::generate_secure_output()?, "secure System B fixture")?;
-        let report = program_secure_fixture(
+        let run = program_secure_fixture(
             bus,
             control,
             fixture,
@@ -1513,9 +1670,7 @@ fn scenario_system_b_secure_programmer<'a>(
             SecureFixtureKeySources::KeyringOnly,
         )
         .await?;
-        if report.discovered.mask.dd0 != 0x07B0 {
-            return Err(format!("secure System B reported mask {}", report.discovered.mask));
-        }
+        run.require_mask(0x07B0, "secure System B")?;
         verify_secure_group_trigger(bus, control, group, 1).await
     })
 }
@@ -1527,8 +1682,9 @@ fn scenario_bcu2_secure_programmer<'a>(
     Box::pin(async move {
         const TOOL_KEY: [u8; 16] = [0x22; 16];
         const GROUP_KEY: [u8; 16] = [0x23; 16];
+
         let group = GroupAddress::from_three_level(3, 5, 1);
-        let report = program_secure_fixture(
+        let run = program_secure_fixture(
             bus,
             control,
             loose_fixture_product(&bcu2_light_switch_product::generate_secure_mtxml()?)?,
@@ -1542,9 +1698,7 @@ fn scenario_bcu2_secure_programmer<'a>(
             SecureFixtureKeySources::RejectedConflictThenKeyring,
         )
         .await?;
-        if report.discovered.mask.dd0 != 0x0021 {
-            return Err(format!("secure BCU2 reported mask {}", report.discovered.mask));
-        }
+        run.require_mask(0x0021, "secure BCU2")?;
         verify_secure_group_trigger(bus, control, group, 0).await
     })
 }
@@ -1556,8 +1710,9 @@ fn scenario_micro_s7_secure_programmer<'a>(
     Box::pin(async move {
         const TOOL_KEY: [u8; 16] = [0x77; 16];
         const GROUP_KEY: [u8; 16] = [0x78; 16];
+
         let group = GroupAddress::from_three_level(3, 5, 2);
-        let report = program_secure_fixture(
+        let run = program_secure_fixture(
             bus,
             control,
             loose_fixture_product(&micro_system7_product::generate_secure_mtxml()?)?,
@@ -1571,9 +1726,7 @@ fn scenario_micro_s7_secure_programmer<'a>(
             SecureFixtureKeySources::Direct,
         )
         .await?;
-        if report.discovered.mask.dd0 != 0x0705 {
-            return Err(format!("secure micro System 7 reported mask {}", report.discovered.mask));
-        }
+        run.require_mask(0x0705, "secure micro System 7")?;
         verify_secure_group_trigger(bus, control, group, 3).await
     })
 }
@@ -1586,6 +1739,7 @@ async fn verify_secure_group_trigger(
 ) -> Result<(), String> {
     let mut events = bus.group_events();
     control.trigger_group_write(com_object).await.map_err(|error| format!("secure group trigger: {error}"))?;
+
     let telegram = tokio::time::timeout(Duration::from_secs(2), events.recv())
         .await
         .map_err(|_| "no secure group telegram after trigger".to_string())?
@@ -1593,7 +1747,337 @@ async fn verify_secure_group_trigger(
     if telegram.group != group || !telegram.secured {
         return Err(format!("unexpected secure group telegram: {telegram:?}"));
     }
+
     Ok(())
+}
+
+// ============================================================================
+// Project batches
+// ============================================================================
+//
+// The scenarios above drive the load task directly. These run the path the
+// CLI and TUI use: a project on disk whose product is a stored package,
+// `ProjectProgramming::execute` with its own bus, the journal it writes, and
+// the programming status computed from that journal.
+
+/// A project directory holding `project.knx`, its package store and its key
+/// and state files.
+struct ProjectFixture {
+    _directory: tempfile::TempDir,
+    path: std::path::PathBuf,
+}
+
+impl ProjectFixture {
+    /// Store `output` as an unsigned package, write the project `source`
+    /// renders for its catalogue item, initialize keys and state, and let
+    /// `keys` add credentials.
+    fn new(
+        output: &KnxprodOutput,
+        source: impl FnOnce(&str) -> String,
+        keys: impl FnOnce(&mut zweidraehte_project::ProjectKeys<'_>) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let directory = tempfile::tempdir().map_err(|error| format!("project directory: {error}"))?;
+        let path = directory.path().join("project.knx");
+        let packages =
+            zweidraehte_ets_files::archive::PackageStore::new(directory.path().join(".zweidraehte/packages"));
+        let imported =
+            packages.import_bytes(&unsigned_knxprod(output)?).map_err(|error| format!("package import: {error}"))?;
+
+        let [leaf] = imported.package.leaves().collect::<Vec<_>>()[..] else {
+            return Err("the fixture package must hold one catalogue item".to_string());
+        };
+
+        let product = format!(
+            r#"product package:"{}"
+            catalog_item "{}""#,
+            leaf.selector.package, leaf.selector.catalog_item_id
+        );
+        std::fs::write(&path, source(&product)).map_err(|error| format!("writing project.knx: {error}"))?;
+
+        let store = ProjectStore::open(&path)
+            .and_then(ProjectStore::initialize)
+            .map_err(|error| format!("initializing the project: {error}"))?;
+        let mut writer = store.into_writer().map_err(|error| format!("project writer: {error}"))?;
+        keys(&mut writer.keys_mut().ok_or_else(|| "initialized project has no keys".to_string())?)?;
+        drop(writer);
+
+        Ok(Self { _directory: directory, path })
+    }
+
+    fn store(&self) -> Result<ProjectStore, String> {
+        ProjectStore::open(&self.path).map_err(|error| format!("opening the project: {error}"))
+    }
+
+    /// Run `task` on the `dut` device as a project batch, on a bus of its own
+    /// that the batch connects and disconnects.
+    async fn run(&self, control: &DutControl, task: ProjectTask) -> Result<ProjectBatchReport, String> {
+        let selected = [ProjectDeviceId::new("dut").expect("literal is an identifier")];
+        let request = ProjectInputRequest::new(&selected, BatchSelection::Selected, task);
+        let inputs = ProjectOperationInputs::load(self.store()?, request, || Ok(None))
+            .map_err(|error| format!("loading project inputs: {error}"))?;
+        let mut programming = inputs.into_programming().map_err(|error| format!("planning the batch: {error}"))?;
+
+        let mut policy = ProgrammingPolicy::default();
+        policy.generate_missing_tool_keys = true;
+        programming.set_policy(policy);
+
+        let connector = control.connector().await.map_err(|error| format!("lending a connector: {error}"))?;
+        programming
+            .execute(
+                |security| {
+                    std::future::ready(Ok(KnxBus::builder()
+                        .with_security(security)
+                        .attach(connector, ConnectorInfo::new(tester_ia(), 254))))
+                },
+                &mut (),
+            )
+            .await
+            .map_err(|error| format!("project batch: {error}"))
+    }
+
+    /// The `dut` device's programming status, computed from the journal
+    /// as `status` and the TUI compute it.
+    fn status(&self) -> Result<DeviceProgrammingStatus, String> {
+        let request = ProjectStatusRequest::new(&self.path);
+        let inputs = ProjectStatusCache::default()
+            .load(request, || Ok(None), |_, _, _| {})
+            .map_err(|error| format!("loading status inputs: {error}"))?;
+        let snapshot = inputs.snapshot().map_err(|error| format!("computing status: {error}"))?;
+
+        let id = ProjectDeviceId::new("dut").expect("literal is an identifier");
+        snapshot.view().statuses.get(&id).copied().ok_or_else(|| "no status for `dut`".to_string())
+    }
+
+    fn record(&self) -> Result<Option<DeviceProgrammingRecord>, String> {
+        Ok(self.store()?.state().and_then(|state| state.programming("dut")).cloned())
+    }
+}
+
+/// An unsigned `.knxprod` of the generated catalogue, hardware and
+/// application documents. A project imports such a package as Unsigned.
+fn unsigned_knxprod(output: &KnxprodOutput) -> Result<Vec<u8>, String> {
+    use std::io::Write as _;
+
+    let manufacturer = format!("M-{}", output.manufacturer_id);
+
+    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    let entries = [
+        (format!("{manufacturer}/Catalog.xml"), output.catalog.as_str()),
+        (format!("{manufacturer}/Hardware.xml"), output.hardware.as_str()),
+    ]
+    .into_iter()
+    .chain(output.application_programs.iter().map(|(id, xml)| (format!("{manufacturer}/{id}.xml"), xml.as_str())));
+
+    for (name, contents) in entries {
+        archive.start_file(name, options).map_err(|error| format!("package entry: {error}"))?;
+        archive.write_all(contents.as_bytes()).map_err(|error| format!("package entry: {error}"))?;
+    }
+
+    Ok(archive.finish().map_err(|error| format!("package: {error}"))?.into_inner())
+}
+
+/// The one device report of a batch that programmed `dut`.
+fn only_device(report: &ProjectBatchReport, context: &str) -> Result<DeviceProgrammingState, String> {
+    match &report.devices[..] {
+        [device] => Ok(device.state.clone()),
+        devices => Err(format!("{context}: the batch programmed {} devices, expected one", devices.len())),
+    }
+}
+
+/// Update a plain System B device from factory state through the project
+/// batch, check the journal makes it current, update it again without a
+/// change, then unload it completely.
+fn scenario_system_b_project_batch<'a>(
+    bus: &'a KnxBus,
+    control: &'a DutControl,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + 'a>> {
+    Box::pin(async move {
+        let group = GroupAddress::from_three_level(4, 2, 7);
+        let serial = zweidraehte_project::format_serial(&systemb_stack::device_info::SERIAL_NUMBER);
+        let address = dut_ia();
+        let fixture = ProjectFixture::new(
+            &system_b_product::generate_output()?,
+            |product| {
+                format!(
+                    r#"ga test = {group}
+net test : 1.001 {{ security plain }}
+area {} conformance {{
+    line {} main {{
+        medium tp1
+        device dut {{
+            {product}
+            address {address}
+            serial "{serial}"
+            max_apdu 254
+            object 1 {{ on test }}
+        }}
+    }}
+}}
+"#,
+                    address.area(),
+                    address.line(),
+                )
+            },
+            |_| Ok(()),
+        )?;
+
+        let report = fixture.run(control, ProjectTask::Update).await?;
+
+        let state = only_device(&report, "first update")?;
+        if !(state.individual_address_loaded && state.application_program_loaded) {
+            return Err(format!("first update left parts unloaded: {state:?}"));
+        }
+
+        let record = fixture.record()?.ok_or_else(|| "the batch journaled no programming record".to_string())?;
+        if record.association_entry_size.is_none() || record.loaded_builds.is_empty() {
+            return Err(format!("the record lacks the row width or build digests: {record:?}"));
+        }
+
+        let status = fixture.status()?;
+        if !status.is_complete() {
+            return Err(format!("a freshly loaded device is not current: {status:?}"));
+        }
+
+        // The device runs what the project loaded.
+        let mut events = bus.group_events();
+        control.trigger_group_write(1).await.map_err(|error| format!("trigger: {error}"))?;
+
+        let telegram = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .map_err(|_| "no group telegram after the project batch".to_string())?
+            .map_err(|error| format!("group events: {error}"))?;
+        if telegram.group != group {
+            return Err(format!("telegram on {}, expected {group}", telegram.group));
+        }
+
+        // A current device is left alone.
+        let report = fixture.run(control, ProjectTask::Update).await?;
+        if report.devices.iter().any(|device| !device.options.is_empty()) {
+            return Err(format!("updating a current device loaded {:?}", report.devices[0].options));
+        }
+
+        let report = fixture
+            .run(control, ProjectTask::Unload(DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION))
+            .await?;
+
+        let state = only_device(&report, "complete unload")?;
+        if state.individual_address_loaded || state.application_program_loaded {
+            return Err(format!("the complete unload left parts loaded: {state:?}"));
+        }
+
+        let status = fixture.status()?;
+        if status.individual_address || status.application_program {
+            return Err(format!("an unloaded device still counts as current: {status:?}"));
+        }
+
+        Ok(())
+    })
+}
+
+/// Commission a factory-fresh secure System B device through the project
+/// batch: the batch generates the Tool Key, the load replaces the FDSK with
+/// it, and the device sends secured group telegrams under the project's
+/// group key.
+fn scenario_system_b_secure_project_batch<'a>(
+    bus: &'a KnxBus,
+    control: &'a DutControl,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + 'a>> {
+    Box::pin(async move {
+        const GROUP_KEY: [u8; 16] = [0xB5; 16];
+
+        let group = GroupAddress::from_three_level(3, 4, 7);
+        let serial = zweidraehte_project::format_serial(
+            &zweidraehte_conformance::dut::systemb_secure_stack::SECURE_SERIAL_NUMBER,
+        );
+        let address = dut_ia();
+        let tester = tester_ia();
+        let hex = |key: [u8; 16]| key.iter().map(|byte| format!("{byte:02X}")).collect::<String>();
+
+        // Erase code 02 is the secure-device factory state: FDSK active,
+        // Security Mode off, and the unloaded individual address.
+        control.master_reset(2).await.map_err(|error| format!("factory reset: {error}"))?;
+
+        let fixture = ProjectFixture::new(
+            &system_b_product::generate_secure_output()?,
+            |product| {
+                format!(
+                    r#"ga test = {group}
+net test : 1.001 {{
+    security authentication_confidentiality
+}}
+
+external_sender conformance_client {{
+    address {tester}
+    data_secure enabled
+    on test
+}}
+
+area {} conformance {{
+    line {} main {{
+        medium tp1
+        device dut {{
+            {product}
+            address {address}
+            serial "{serial}"
+            max_apdu 254
+            data_secure enabled
+            object 1 {{
+                on test
+                flags {{
+                    communication true
+                    transmit true
+                }}
+            }}
+        }}
+    }}
+}}
+"#,
+                    address.area(),
+                    address.line(),
+                )
+            },
+            |keys| {
+                keys.put_device_fdsk("dut", &hex(SECURE_FDSK), KeyOrigin::Manual)
+                    .and_then(|()| keys.put_group_key("test", KeyEpoch(1), &hex(GROUP_KEY), KeyOrigin::Manual, true))
+                    .map_err(|error| format!("seeding project keys: {error}"))
+            },
+        )?;
+
+        let report = fixture.run(control, ProjectTask::Update).await?;
+
+        let state = only_device(&report, "secure update")?;
+        if !(state.individual_address_loaded && state.application_program_loaded) {
+            return Err(format!("the secure update left parts unloaded: {state:?}"));
+        }
+
+        let record = fixture.record()?.ok_or_else(|| "the batch journaled no programming record".to_string())?;
+        if !matches!(record.loaded_key, zweidraehte_project::LoadedKeyRecord::Key { .. }) {
+            return Err(format!("the device is not recorded under a tool key: {:?}", record.loaded_key));
+        }
+
+        if !record.loaded_credentials.iter().any(|credential| credential.id.kind == KeyKind::GroupKey) {
+            return Err("the record carries no group-key commitment".to_string());
+        }
+
+        let status = fixture.status()?;
+        if !status.is_complete() {
+            return Err(format!("a freshly loaded secure device is not current: {status:?}"));
+        }
+
+        // The raised sending sequence number is journaled for the device's
+        // receivers.
+        let outgoing = fixture
+            .store()?
+            .state()
+            .and_then(|state| state.devices.get(&serial).map(|observed| observed.outgoing_next));
+        if !outgoing.is_some_and(|next| next > 1 << 37) {
+            return Err(format!("no raised sending sequence number was journaled: {outgoing:?}"));
+        }
+
+        bus.set_group_key(group, GROUP_KEY).await.map_err(|error| format!("installing the receive key: {error}"))?;
+        verify_secure_group_trigger(bus, control, group, 1).await
+    })
 }
 
 fn definition_offset(offset: usize) -> Result<u16, String> {
@@ -1611,11 +2095,14 @@ fn scenario_system7_descriptor<'a>(
     Box::pin(async move {
         let mut conn = bus.connect_device(dut_ia()).await.map_err(|e| format!("connect: {e}"))?;
         let result = conn.device_descriptor_read(0).await;
+
         close_quietly(conn).await;
+
         let descriptor = result.map_err(|e| format!("descriptor read: {e}"))?;
         if descriptor != [0x07, 0x05] {
             return Err(format!("descriptor {descriptor:02X?}, expected mask 0705"));
         }
+
         Ok(())
     })
 }
@@ -1654,8 +2141,7 @@ fn scenario_system7_full_download<'a>(
         // The three layers, exactly as ETS has them: the mask from
         // master data, the product from its (generated) product file,
         // and the project from what this test wants.
-        let report = program_plain_project_fixture(
-            bus,
+        let configured = plain_project_fixture(
             loose_fixture_product(&system7_product::generate_mtxml()?)?,
             dut_ia(),
             Some(system7_stack::device_info::SERIAL_NUMBER),
@@ -1663,25 +2149,18 @@ fn scenario_system7_full_download<'a>(
             "1.001",
             1,
             254,
-            CommissioningIntent::AssignAddressAndDownload(DownloadMode::Full),
-            TargetSelection::SerialNumber(system7_stack::device_info::SERIAL_NUMBER),
+        )?;
+        let run = load(
+            bus,
+            &configured,
+            DownloadOptions::APPLICATION,
+            Target::Serial(system7_stack::device_info::SERIAL_NUMBER),
+            DeviceProgrammingState::default(),
+            "System 7 download",
         )
         .await?;
-        if report.discovered.mask.dd0 != 0x0705
-            || report.plan.profile().management_style() != Some(ResourceManagementStyle::LoadStateMachine)
-        {
-            return Err(format!(
-                "unexpected commissioning profile: {}, style {:?}",
-                report.discovered.mask,
-                report.plan.profile().management_style()
-            ));
-        }
-        assert_load_control_plan(
-            &report.plan,
-            ResourceManagementStyle::LoadStateMachine,
-            ExpectedLoadControlPath::Memory,
-            "System 7 download",
-        )?;
+        run.require_mask(0x0705, "System 7 download")?;
+        assert_load_control_path(&run, configured.load_control_path("MV-0705")?, "System 7 download")?;
 
         // The procedure ended in a restart — the DUT respawned from
         // its flushed state. Everything must have survived the reboot.
@@ -1692,16 +2171,19 @@ fn scenario_system7_full_download<'a>(
             if states != [u8::from(LoadState::Loaded); 3] {
                 return Err(format!("load states {states:02X?}, expected all Loaded"));
             }
+
             // ADT: length 2 for the IA and one group address.
             let adt = conn.memory_read(MemorySpace::Standard, 0x4000, 5).await.map_err(|e| format!("ADT read: {e}"))?;
             if adt != [2, 0x10, 0x01, 0x19, 0x01] {
                 return Err(format!("ADT {adt:02X?}, expected [02 10 01 19 01]"));
             }
+
             // AST: the single link, TSAP 1 → object 1.
             let ast = conn.memory_read(MemorySpace::Standard, 0x4100, 3).await.map_err(|e| format!("AST read: {e}"))?;
             if ast != [1, 1, 1] {
                 return Err(format!("AST {ast:02X?}, expected [01 01 01]"));
             }
+
             // COT: built from the product file's object definitions,
             // so ASAP 1 carries the flags the generator declared.
             let cot =
@@ -1709,12 +2191,15 @@ fn scenario_system7_full_download<'a>(
             if cot[0] < 2 {
                 return Err(format!("COT count {} covers no objects", cot[0]));
             }
+
             if cot[9] == 0 {
                 return Err("COT object 1 has no flags — the product's definitions did not land".to_string());
             }
+
             Ok(())
         }
         .await;
+
         close_quietly(conn).await;
         checks?;
 
@@ -1723,6 +2208,7 @@ fn scenario_system7_full_download<'a>(
         // the TSAP lookup.
         let mut events = bus.group_events();
         control.trigger_group_write(1).await.map_err(|e| format!("trigger: {e}"))?;
+
         let telegram = tokio::time::timeout(Duration::from_secs(2), events.recv())
             .await
             .map_err(|_| "no group telegram after trigger".to_string())?
@@ -1730,6 +2216,7 @@ fn scenario_system7_full_download<'a>(
         if telegram.group != rewired_ga || telegram.service != GroupService::Write {
             return Err(format!("unexpected telegram {:?} on {}", telegram.service, telegram.group));
         }
+
         Ok(())
     })
 }
@@ -1739,16 +2226,17 @@ fn scenario_system7_unload_all<'a>(
     _control: &'a DutControl,
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + 'a>> {
     Box::pin(async move {
-        // Capture the table before commissioning owns the connection so the
+        // Capture the table before the unload owns the connection so the
         // retention check covers the unload itself.
         let mut conn = bus.connect_device(dut_ia()).await.map_err(|e| format!("connect: {e}"))?;
         let original_adt =
             conn.memory_read(MemorySpace::Standard, 0x4000, 3).await.map_err(|e| format!("original ADT read: {e}"));
+
         close_quietly(conn).await;
+
         let original_adt = original_adt?;
 
-        let report = program_plain_project_fixture(
-            bus,
+        let configured = plain_project_fixture(
             loose_fixture_product(&system7_product::generate_mtxml()?)?,
             dut_ia(),
             Some(system7_stack::device_info::SERIAL_NUMBER),
@@ -1756,16 +2244,9 @@ fn scenario_system7_unload_all<'a>(
             "1.001",
             1,
             254,
-            CommissioningIntent::Unload(UnloadMode::Application),
-            TargetSelection::ExistingAddress(dut_ia()),
-        )
-        .await?;
-        assert_load_control_plan(
-            &report.plan,
-            ResourceManagementStyle::LoadStateMachine,
-            ExpectedLoadControlPath::Memory,
-            "System 7 unload",
         )?;
+        let run = unload(bus, &configured, DownloadOptions::APPLICATION, "System 7 unload").await?;
+        assert_load_control_path(&run, configured.load_control_path("MV-0705")?, "System 7 unload")?;
 
         let mut conn = bus.connect_device(dut_ia()).await.map_err(|e| format!("reconnect: {e}"))?;
         let result = async {
@@ -1774,16 +2255,20 @@ fn scenario_system7_unload_all<'a>(
             if states != [u8::from(LoadState::Unloaded); 4] {
                 return Err(format!("load states {states:02X?}, expected all Unloaded"));
             }
+
             // Unload invalidates the table while retaining its bytes, including
             // the IA slot needed to keep this connection alive.
             let adt = conn.memory_read(MemorySpace::Standard, 0x4000, 3).await.map_err(|e| format!("ADT read: {e}"))?;
             if adt != original_adt {
                 return Err(format!("ADT head {adt:02X?}, expected retained {original_adt:02X?}"));
             }
+
             Ok(())
         }
         .await;
+
         close_quietly(conn).await;
+
         result
     })
 }
@@ -1876,10 +2361,12 @@ async fn run_bcu2_descriptor(bus: &KnxBus, target: Bcu2Target) -> Result<(), Str
     let mut conn = bus.connect_device(dut_ia()).await.map_err(|e| format!("connect: {e}"))?;
     let result = async {
         let descriptor = conn.device_descriptor_read(0).await.map_err(|e| format!("descriptor read: {e}"))?;
+
         let expected = target.mask_version().to_be_bytes();
         if descriptor != expected {
             return Err(format!("descriptor {descriptor:02X?}, expected mask {:04X}", target.mask_version()));
         }
+
         // Volume 9 calls 0115h UsrSavPtr. The ETS mask fixtures use
         // 48h there, alongside the factory level-0 authorization key.
         let user_save =
@@ -1887,14 +2374,18 @@ async fn run_bcu2_descriptor(bus: &KnxBus, target: Bcu2Target) -> Result<(), Str
         if user_save != [0x48] {
             return Err(format!("UsrSavPtr {user_save:02X?}, expected 48h"));
         }
+
         let level = conn.authorize(&[0xFF; 4]).await.map_err(|e| format!("authorize: {e}"))?;
         if level != 0 {
             return Err(format!("authorize granted level {level}, expected 0"));
         }
+
         Ok(())
     }
     .await;
+
     close_quietly(conn).await;
+
     result
 }
 
@@ -1920,6 +2411,7 @@ fn scenario_bcu2_required_properties<'a>(
             if level != 0 {
                 return Err(format!("authorize granted level {level}, expected 0"));
             }
+
             for &(object, property, written, expected, name) in values {
                 conn.property_write(
                     PropertyAddress::indexed(object, property).expect("PID fits one octet"),
@@ -1929,6 +2421,7 @@ fn scenario_bcu2_required_properties<'a>(
                 )
                 .await
                 .map_err(|e| format!("write {name}: {e}"))?;
+
                 let actual = conn
                     .property_read(PropertyAddress::indexed(object, property).expect("PID fits one octet"), 1, 1)
                     .await
@@ -1948,9 +2441,11 @@ fn scenario_bcu2_required_properties<'a>(
             if actual_pei != [0] {
                 return Err(format!("device PEI {actual_pei:02X?}, expected none"));
             }
+
             conn.restart().await.map_err(|e| format!("restart: {e}"))
         }
         .await;
+
         close_quietly(conn).await;
         result?;
 
@@ -1965,10 +2460,13 @@ fn scenario_bcu2_required_properties<'a>(
                     return Err(format!("persisted {name} {actual:02X?}, expected {expected:02X?}"));
                 }
             }
+
             Ok(())
         }
         .await;
+
         close_quietly(conn).await;
+
         result
     })
 }
@@ -1981,6 +2479,7 @@ fn scenario_bcu2_programming_mode_addressing<'a>(
         let new_ia = IndividualAddress::new(1, 0, 77);
 
         control.set_programming_mode(true).await.map_err(|e| format!("prog mode on: {e}"))?;
+
         let nm = bus.network_management();
         nm.write_individual_address(AddressTarget::ProgrammingMode, new_ia, Protection::Plain)
             .await
@@ -1997,10 +2496,13 @@ fn scenario_bcu2_programming_mode_addressing<'a>(
             if slot != new_ia.as_bytes() {
                 return Err(format!("IA slot {slot:02X?}, expected {:02X?}", new_ia.as_bytes()));
             }
+
             Ok(())
         }
         .await;
+
         close_quietly(conn).await;
+
         result
     })
 }
@@ -2026,8 +2528,7 @@ async fn run_bcu2_full_download(bus: &KnxBus, control: &DutControl, target: Bcu2
         reset_secure_fixture(bus, control, &bcu2_stack::SERIAL_NUMBER).await?;
     }
 
-    let report = program_plain_project_fixture(
-        bus,
+    let configured = plain_project_fixture(
         loose_fixture_product(&target.product_mtxml()?)?,
         dut_ia(),
         Some(bcu2_stack::SERIAL_NUMBER),
@@ -2035,24 +2536,19 @@ async fn run_bcu2_full_download(bus: &KnxBus, control: &DutControl, target: Bcu2
         "1.001",
         3,
         target.max_apdu(),
-        CommissioningIntent::AssignAddressAndDownload(DownloadMode::Full),
-        TargetSelection::SerialNumber(bcu2_stack::SERIAL_NUMBER),
+    )?;
+    let run = load(
+        bus,
+        &configured,
+        DownloadOptions::APPLICATION,
+        Target::Serial(bcu2_stack::SERIAL_NUMBER),
+        DeviceProgrammingState::default(),
+        "BCU2 download",
     )
     .await?;
-    if report.discovered.mask.dd0 != target.mask_version() {
-        return Err(format!(
-            "commissioner selected mask {}, expected {:04X}",
-            report.discovered.mask,
-            target.mask_version()
-        ));
-    }
-    assert_load_control_plan(
-        &report.plan,
-        ResourceManagementStyle::Simple,
-        ExpectedLoadControlPath::Property,
-        "BCU2 download",
-    )?;
-    assert_bcu2_run_error_window(&report.plan)?;
+    run.require_mask(target.mask_version(), "BCU2 download")?;
+    assert_load_control_path(&run, ExpectedLoadControlPath::Property, "BCU2 download")?;
+    assert_bcu2_run_error_window(&run)?;
 
     // The procedure ended in a restart; everything must have
     // survived the respawn.
@@ -2065,27 +2561,32 @@ async fn run_bcu2_full_download(bus: &KnxBus, control: &DutControl, target: Bcu2
         if state.first() != Some(&u8::from(LoadState::Loaded)) {
             return Err(format!("application load state {state:02X?}, expected Loaded"));
         }
+
         // The RT2 address table at 0116h: length counts the IA
         // slot, then the IA, then the single rewired GA.
         let adt = conn.memory_read(MemorySpace::Standard, 0x0116, 5).await.map_err(|e| format!("ADT read: {e}"))?;
         if adt != [0x02, 0x10, 0x01, 0x19, 0x01] {
             return Err(format!("ADT {adt:02X?}, expected [02 10 01 19 01]"));
         }
+
         // RunError cleared back to FFh — the application runs.
         let run_error =
             conn.memory_read(MemorySpace::Standard, 0x010D, 1).await.map_err(|e| format!("RunError: {e}"))?;
         if run_error != [0xFF] {
             return Err(format!("RunError {run_error:02X?}, expected FFh"));
         }
+
         Ok(())
     }
     .await;
+
     close_quietly(conn).await;
     checks?;
 
     // The wiring is live: GO3 transmitting must hit the rewired GA.
     let mut events = bus.group_events();
     control.trigger_group_write(3).await.map_err(|e| format!("trigger: {e}"))?;
+
     let telegram = tokio::time::timeout(Duration::from_secs(2), events.recv())
         .await
         .map_err(|_| "no group telegram after trigger".to_string())?
@@ -2093,6 +2594,7 @@ async fn run_bcu2_full_download(bus: &KnxBus, control: &DutControl, target: Bcu2
     if telegram.group != rewired_ga || telegram.service != GroupService::Write {
         return Err(format!("unexpected telegram {:?} on {}", telegram.service, telegram.group));
     }
+
     Ok(())
 }
 
@@ -2120,14 +2622,17 @@ async fn run_bcu2_light_switch_download(bus: &KnxBus, control: &DutControl, targ
     if target == Bcu2Target::Mask0021 {
         reset_secure_fixture(bus, control, &bcu2_stack::SERIAL_NUMBER).await?;
     }
+
     let mtxml = target.light_switch_mtxml()?;
     let product =
         ProductData::from_mtxml_str(&mtxml).map_err(|e| format!("reading the light-switch product back: {e}"))?;
 
     let mut project = InstallationConfiguration::new(dut_ia());
+
     // Button 1's primary object onto a group address.
     project.object_memberships = vec![ObjectMembership::primary(GroupAddress::from_three_level(3, 2, 1), 0)];
     project.max_apdu = Some(target.max_apdu());
+
     // Two overrides on top of the defaults: debounce 150 ms (4),
     // long press 1000 ms (3). Parameter ids are ordinal in the
     // generated MTXML, so the memory offset — the struct layout,
@@ -2146,23 +2651,17 @@ async fn run_bcu2_light_switch_download(bus: &KnxBus, control: &DutControl, targ
         value: vec![3],
     }];
 
-    let configuration = project.clone();
-    let report = commission_operation(
+    let configured = Configured::direct(&product, &project, parameters, ResolvedKeyMaterial::default())?;
+    let run = load(
         bus,
-        materialized_device(&product, &configuration, parameters.clone(), ResolvedKeyMaterial::default())?,
-        CommissioningIntent::Download(DownloadMode::Full),
-        TargetSelection::ExistingAddress(dut_ia()),
-        true,
+        &configured,
+        DownloadOptions::APPLICATION,
+        Target::Configured,
+        DeviceProgrammingState::default(),
         "BCU2 light-switch download",
     )
     .await?;
-    if report.discovered.mask.dd0 != target.mask_version() {
-        return Err(format!(
-            "BCU2 light-switch commissioner selected mask {}, expected {:04X}",
-            report.discovered.mask,
-            target.mask_version()
-        ));
-    }
+    run.require_mask(target.mask_version(), "BCU2 light-switch download")?;
 
     let mut conn = bus.connect_device(dut_ia()).await.map_err(|e| format!("reconnect: {e}"))?;
     let checks = async {
@@ -2179,14 +2678,17 @@ async fn run_bcu2_light_switch_download(bus: &KnxBus, control: &DutControl, targ
         cot.extend(
             conn.memory_read(MemorySpace::Standard, 0x0150, 10).await.map_err(|e| format!("COT tail read: {e}"))?,
         );
+
         if cot[0] != 6 || cot[1] != 0xD0 {
             return Err(format!("COT header {:02X?}, expected count 6, RAM flags D0h", &cot[..2]));
         }
+
         for (i, row) in cot[2..].chunks(3).enumerate() {
             if row[0] != 0xC6 + i as u8 {
                 return Err(format!("object {i} data pointer {:02X}, expected {:02X}", row[0], 0xC6 + i as u8));
             }
         }
+
         // The parameter block at 0200h: the defaults with the two
         // overridden bytes.
         let params =
@@ -2194,10 +2696,13 @@ async fn run_bcu2_light_switch_download(bus: &KnxBus, control: &DutControl, targ
         if params != [4, 3, 1, 0, 0, 0, 0, 0] {
             return Err(format!("params {params:02X?}, expected [04 03 01 00 00 00 00 00]"));
         }
+
         Ok(())
     }
     .await;
+
     close_quietly(conn).await;
+
     checks
 }
 
@@ -2216,8 +2721,7 @@ fn scenario_bcu2_0021_unload_all<'a>(
 }
 
 async fn run_bcu2_unload_all(bus: &KnxBus, target: Bcu2Target) -> Result<(), String> {
-    let report = program_plain_project_fixture(
-        bus,
+    let configured = plain_project_fixture(
         loose_fixture_product(&target.product_mtxml()?)?,
         dut_ia(),
         Some(bcu2_stack::SERIAL_NUMBER),
@@ -2225,16 +2729,9 @@ async fn run_bcu2_unload_all(bus: &KnxBus, target: Bcu2Target) -> Result<(), Str
         "1.001",
         3,
         target.max_apdu(),
-        CommissioningIntent::Unload(UnloadMode::Application),
-        TargetSelection::ExistingAddress(dut_ia()),
-    )
-    .await?;
-    assert_load_control_plan(
-        &report.plan,
-        ResourceManagementStyle::Simple,
-        ExpectedLoadControlPath::Property,
-        "BCU2 unload",
     )?;
+    let run = unload(bus, &configured, DownloadOptions::APPLICATION, "BCU2 unload").await?;
+    assert_load_control_path(&run, ExpectedLoadControlPath::Property, "BCU2 unload")?;
 
     let mut conn = bus.connect_device(dut_ia()).await.map_err(|e| format!("reconnect: {e}"))?;
     let result = async {
@@ -2251,6 +2748,7 @@ async fn run_bcu2_unload_all(bus: &KnxBus, target: Bcu2Target) -> Result<(), Str
                 return Err(format!("object {obj} load state {state:02X?}, expected Unloaded"));
             }
         }
+
         // The address table collapsed to the mute length with the
         // IA intact, and the ApplicationID's DevType is zeroed —
         // the device is unconfigured but still commissioned.
@@ -2258,15 +2756,19 @@ async fn run_bcu2_unload_all(bus: &KnxBus, target: Bcu2Target) -> Result<(), Str
         if adt != [0x01, 0x10, 0x01] {
             return Err(format!("ADT head {adt:02X?}, expected mute length with IA intact"));
         }
+
         let dev_type =
             conn.memory_read(MemorySpace::Standard, 0x0105, 3).await.map_err(|e| format!("DevType read: {e}"))?;
         if dev_type != [0x00, 0x00, 0x00] {
             return Err(format!("ApplicationID tail {dev_type:02X?}, expected zeroed"));
         }
+
         Ok(())
     }
     .await;
+
     close_quietly(conn).await;
+
     result
 }
 
@@ -2303,11 +2805,13 @@ fn scenario_bcu2_secure_commission<'a>(
         // client's mid-request channel rotation rather than merely changing a
         // keyring between connections.
         let mut first = bus.connect_device(dut_ia()).await.map_err(|e| format!("FDSK sync: {e}"))?;
+
         let descriptor = first.device_descriptor_read(0).await.map_err(|e| format!("secure descriptor: {e}"))?;
         if descriptor != [0x00, 0x21] {
             close_quietly(first).await;
             return Err(format!("descriptor {descriptor:02X?}, expected mask 0021"));
         }
+
         first.write_tool_key(TOOL_KEY).await.map_err(|e| format!("tool-key rotation: {e}"))?;
         close_quietly(first).await;
 
@@ -2339,6 +2843,7 @@ fn scenario_bcu2_secure_commission<'a>(
             id: param_id(1)?,
             value: vec![3],
         }];
+
         let application_security = DownloadSecurityConfig::new(
             vec![(rewired_ga, GROUP_KEY)],
             // The client itself is the secure group sender in the second
@@ -2350,27 +2855,30 @@ fn scenario_bcu2_secure_commission<'a>(
             ],
         );
 
-        let configuration = project.clone();
-        let report = commission_operation(
+        let configured = Configured::direct(
+            &product,
+            &project,
+            parameters.clone(),
+            ResolvedKeyMaterial::default()
+                .with_serial_number(bcu2_stack::SERIAL_NUMBER)
+                .with_tool_key(TOOL_KEY)
+                .with_application_security(application_security.clone()),
+        )?;
+        let run = load(
             bus,
-            materialized_device(
-                &product,
-                &configuration,
-                parameters.clone(),
-                ResolvedKeyMaterial::default()
-                    .with_serial_number(bcu2_stack::SERIAL_NUMBER)
-                    .with_tool_key(TOOL_KEY)
-                    .with_application_security(application_security.clone()),
-            )?,
-            CommissioningIntent::Download(DownloadMode::Full),
-            TargetSelection::ExistingAddress(dut_ia()),
-            false,
+            &configured,
+            DownloadOptions::APPLICATION,
+            Target::Configured,
+            DeviceProgrammingState::default(),
             "secure BCU2 download",
         )
         .await?;
-        if report.discovered.mask.dd0 != 0x0021 || !report.discovered.secure_management {
-            return Err(format!("secure BCU2 download used unexpected discovery facts: {:?}", report.discovered));
+        run.require_mask(0x0021, "secure BCU2 download")?;
+
+        if !run.secured {
+            return Err("secure BCU2 download managed the device in plain".to_string());
         }
+
         bus.set_group_key(rewired_ga, GROUP_KEY).await.map_err(|e| format!("install group key: {e}"))?;
 
         // The restart at the end of the download must preserve the Tool Key,
@@ -2441,11 +2949,13 @@ fn scenario_bcu2_secure_commission<'a>(
             if cot[0] != 6 || cot[1] != 0xD0 {
                 return Err(format!("COT header {:02X?}, expected six objects at D0h", &cot[..2]));
             }
+
             let params =
                 conn.memory_read(MemorySpace::Standard, 0x0200, 8).await.map_err(|e| format!("parameter read: {e}"))?;
             if params != [4, 3, 1, 0, 0, 0, 0, 0] {
                 return Err(format!("parameters {params:02X?}, expected secure light-switch overrides"));
             }
+
             Ok(())
         }
         .await;
@@ -2463,6 +2973,7 @@ fn scenario_bcu2_secure_commission<'a>(
         tokio::time::sleep(Duration::from_millis(50)).await;
         let mut events = bus.group_events();
         control.trigger_group_write(1).await.map_err(|e| format!("secure group trigger: {e}"))?;
+
         let telegram = tokio::time::timeout(Duration::from_secs(2), events.recv())
             .await
             .map_err(|_| "no secure group telegram after trigger".to_string())?
@@ -2474,6 +2985,7 @@ fn scenario_bcu2_secure_commission<'a>(
         {
             return Err(format!("unexpected post-commission group telegram: {telegram:?}"));
         }
+
         Ok(())
     })
 }
@@ -2500,6 +3012,7 @@ fn scenario_micro_s7_descriptor<'a, const MAX_APDU: u16>(
             if descriptor != [0x07, 0x05] {
                 return Err(format!("descriptor {descriptor:02X?}, expected mask 0705"));
             }
+
             // The System 7 signature reads: the plain (uninverted)
             // OptionReg at 0100h, and sixteen-level authorization with
             // the factory key granting level 0.
@@ -2508,6 +3021,7 @@ fn scenario_micro_s7_descriptor<'a, const MAX_APDU: u16>(
             if option_reg != [0x00] {
                 return Err(format!("OptionReg {option_reg:02X?}, expected 00h uninverted"));
             }
+
             let level = conn.authorize(&[0xFF; 4]).await.map_err(|e| format!("authorize: {e}"))?;
             if level != 0 {
                 return Err(format!("authorize granted level {level}, expected 0"));
@@ -2545,10 +3059,13 @@ fn scenario_micro_s7_descriptor<'a, const MAX_APDU: u16>(
                     return Err(format!("{name} {actual:02X?}, expected {expected:02X?}"));
                 }
             }
+
             Ok(())
         }
         .await;
+
         close_quietly(conn).await;
+
         result
     })
 }
@@ -2561,6 +3078,7 @@ fn scenario_micro_s7_programming_mode_addressing<'a>(
         let new_ia = IndividualAddress::new(1, 0, 88);
 
         control.set_programming_mode(true).await.map_err(|e| format!("prog mode on: {e}"))?;
+
         let nm = bus.network_management();
         nm.write_individual_address(AddressTarget::ProgrammingMode, new_ia, Protection::Plain)
             .await
@@ -2577,10 +3095,13 @@ fn scenario_micro_s7_programming_mode_addressing<'a>(
             if slot != new_ia.as_bytes() {
                 return Err(format!("IA slot {slot:02X?}, expected {:02X?}", new_ia.as_bytes()));
             }
+
             Ok(())
         }
         .await;
+
         close_quietly(conn).await;
+
         result
     })
 }
@@ -2592,8 +3113,7 @@ fn scenario_micro_s7_full_download<'a, const MAX_APDU: u16>(
     Box::pin(async move {
         let rewired_ga = GroupAddress::from_three_level(3, 1, 1);
 
-        let report = program_plain_project_fixture(
-            bus,
+        let configured = plain_project_fixture(
             loose_fixture_product(&micro_system7_product::generate_mtxml()?)?,
             dut_ia(),
             Some(micro_system7_stack::SERIAL_NUMBER),
@@ -2601,16 +3121,17 @@ fn scenario_micro_s7_full_download<'a, const MAX_APDU: u16>(
             "5.010",
             3,
             MAX_APDU,
-            CommissioningIntent::AssignAddressAndDownload(DownloadMode::Full),
-            TargetSelection::SerialNumber(micro_system7_stack::SERIAL_NUMBER),
+        )?;
+        let run = load(
+            bus,
+            &configured,
+            DownloadOptions::APPLICATION,
+            Target::Serial(micro_system7_stack::SERIAL_NUMBER),
+            DeviceProgrammingState::default(),
+            "micro System 7 download",
         )
         .await?;
-        assert_load_control_plan(
-            &report.plan,
-            ResourceManagementStyle::LoadStateMachine,
-            ExpectedLoadControlPath::Memory,
-            "micro System 7 download",
-        )?;
+        assert_load_control_path(&run, configured.load_control_path("MV-0705")?, "micro System 7 download")?;
 
         // The procedure ended in a restart; everything must have
         // survived the respawn.
@@ -2623,24 +3144,29 @@ fn scenario_micro_s7_full_download<'a, const MAX_APDU: u16>(
             if states[..3] != [u8::from(LoadState::Loaded); 3] || states[3] != u8::from(LoadState::Unloaded) {
                 return Err(format!("load states {states:02X?}, expected [Loaded ×3, Unloaded]"));
             }
+
             // The RT8 address table at 4000h: length 2 counts the IA
             // and the single rewired GA.
             let adt = conn.memory_read(MemorySpace::Standard, 0x4000, 5).await.map_err(|e| format!("ADT read: {e}"))?;
             if adt != [0x02, 0x10, 0x01, 0x19, 0x01] {
                 return Err(format!("ADT {adt:02X?}, expected [02 10 01 19 01]"));
             }
+
             // Product-visible ASAPs 1..=7 share this physical table with
             // spare slot 0 and the DUT's management-only ASAPs 8..=11.
             assert_micro_system7_cot(&mut conn, "micro System 7 download").await?;
+
             Ok(())
         }
         .await;
+
         close_quietly(conn).await;
         checks?;
 
         // The wiring is live: GO3 transmitting must hit the rewired GA.
         let mut events = bus.group_events();
         control.trigger_group_write(3).await.map_err(|e| format!("trigger: {e}"))?;
+
         let telegram = tokio::time::timeout(Duration::from_secs(2), events.recv())
             .await
             .map_err(|_| "no group telegram after trigger".to_string())?
@@ -2648,6 +3174,7 @@ fn scenario_micro_s7_full_download<'a, const MAX_APDU: u16>(
         if telegram.group != rewired_ga || telegram.service != GroupService::Write {
             return Err(format!("unexpected telegram {:?} on {}", telegram.service, telegram.group));
         }
+
         Ok(())
     })
 }
@@ -2673,11 +3200,13 @@ fn scenario_micro_s7_secure_commission<'a>(
         .map_err(|e| format!("install FDSK: {e}"))?;
 
         let mut first = bus.connect_device(dut_ia()).await.map_err(|e| format!("FDSK sync: {e}"))?;
+
         let descriptor = first.device_descriptor_read(0).await.map_err(|e| format!("secure descriptor: {e}"))?;
         if descriptor != [0x07, 0x05] {
             close_quietly(first).await;
             return Err(format!("descriptor {descriptor:02X?}, expected mask 0705"));
         }
+
         let max_apdu = first
             .property_read(PropertyAddress::indexed(0, pid::device::MAX_APDU_LENGTH).expect("PID fits one octet"), 1, 1)
             .await
@@ -2686,7 +3215,9 @@ fn scenario_micro_s7_secure_commission<'a>(
             close_quietly(first).await;
             return Err(format!("secure maximum APDU {max_apdu:02X?}, expected 0028h"));
         }
+
         first.write_tool_key(TOOL_KEY).await.map_err(|e| format!("tool-key rotation: {e}"))?;
+
         close_quietly(first).await;
 
         tokio::time::sleep(Duration::from_millis(1_100)).await;
@@ -2695,37 +3226,42 @@ fn scenario_micro_s7_secure_commission<'a>(
             .map_err(|e| format!("reading secure micro System 7 product back: {e}"))?;
 
         let mut project = InstallationConfiguration::new(dut_ia());
+
         // Object 3 is the fixture's byte-sized, fully enabled GO. System 7
         // has a real slot zero, so its GO-security flag is element four.
         project.object_memberships = vec![ObjectMembership::primary(group, 3)];
         project.max_apdu = Some(40);
+
         let application_security =
             DownloadSecurityConfig::new(vec![(group, GROUP_KEY)], vec![(tester_ia(), 0)], vec![GroupObjectSecurity {
                 com_object: 3,
                 protection: GroupObjectProtection::AuthenticationConfidentiality,
             }]);
 
-        let configuration = project.clone();
-        let report = commission_operation(
+        let configured = Configured::direct(
+            &product,
+            &project,
+            Vec::new(),
+            ResolvedKeyMaterial::default()
+                .with_serial_number(micro_system7_stack::SERIAL_NUMBER)
+                .with_tool_key(TOOL_KEY)
+                .with_application_security(application_security.clone()),
+        )?;
+        let run = load(
             bus,
-            materialized_device(
-                &product,
-                &configuration,
-                Vec::new(),
-                ResolvedKeyMaterial::default()
-                    .with_serial_number(micro_system7_stack::SERIAL_NUMBER)
-                    .with_tool_key(TOOL_KEY)
-                    .with_application_security(application_security.clone()),
-            )?,
-            CommissioningIntent::Download(DownloadMode::Full),
-            TargetSelection::ExistingAddress(dut_ia()),
-            false,
+            &configured,
+            DownloadOptions::APPLICATION,
+            Target::Configured,
+            DeviceProgrammingState::default(),
             "secure micro System 7 download",
         )
         .await?;
-        if report.discovered.mask.dd0 != 0x0705 || !report.discovered.secure_management {
-            return Err(format!("secure micro System 7 used unexpected discovery facts: {:?}", report.discovered));
+        run.require_mask(0x0705, "secure micro System 7 download")?;
+
+        if !run.secured {
+            return Err("secure micro System 7 download managed the device in plain".to_string());
         }
+
         bus.set_group_key(group, GROUP_KEY).await.map_err(|e| format!("install group key: {e}"))?;
 
         let mut conn = bus.connect_device(dut_ia()).await.map_err(|e| format!("post-download sync: {e}"))?;
@@ -2745,6 +3281,7 @@ fn scenario_micro_s7_secure_commission<'a>(
             if load_state != [u8::from(LoadState::Loaded)] {
                 return Err(format!("Security IO state {load_state:02X?}, expected Loaded"));
             }
+
             for (property, expected, name) in [
                 (pid::security::GROUP_KEY_TABLE, 1u16, "group-key table"),
                 (pid::security::SECURITY_INDIVIDUAL_ADDRESS_TABLE, 1u16, "SIAT"),
@@ -2766,6 +3303,7 @@ fn scenario_micro_s7_secure_commission<'a>(
                     return Err(format!("{name} count {count:02X?}, expected {expected}"));
                 }
             }
+
             let mode = conn
                 .function_property_state_read(
                     PropertyAddress::Extended {
@@ -2783,6 +3321,7 @@ fn scenario_micro_s7_secure_commission<'a>(
                     mode.return_code, mode.data
                 ));
             }
+
             assert_micro_system7_cot(&mut conn, "secure micro System 7 persistence").await?;
             Ok(())
         }
@@ -2794,8 +3333,10 @@ fn scenario_micro_s7_secure_commission<'a>(
             .await
             .map_err(|e| format!("secure group write to DUT: {e}"))?;
         tokio::time::sleep(Duration::from_millis(50)).await;
+
         let mut events = bus.group_events();
         control.trigger_group_write(3).await.map_err(|e| format!("secure group trigger: {e}"))?;
+
         let telegram = tokio::time::timeout(Duration::from_secs(2), events.recv())
             .await
             .map_err(|_| "no secure group telegram after trigger".to_string())?
@@ -2812,20 +3353,12 @@ fn scenario_micro_s7_secure_commission<'a>(
         // second time. A counter reset or a lost loaded/run state would make
         // the following button telegram disappear or be rejected as a replay.
         control.power_cycle().await.map_err(|e| format!("power cycle before re-download: {e}"))?;
-        commission_operation(
+        load(
             bus,
-            materialized_device(
-                &product,
-                &configuration,
-                Vec::new(),
-                ResolvedKeyMaterial::default()
-                    .with_serial_number(micro_system7_stack::SERIAL_NUMBER)
-                    .with_tool_key(TOOL_KEY)
-                    .with_application_security(application_security.clone()),
-            )?,
-            CommissioningIntent::Download(DownloadMode::Full),
-            TargetSelection::ExistingAddress(dut_ia()),
-            false,
+            &configured,
+            DownloadOptions::APPLICATION,
+            Target::Configured,
+            run.state.clone(),
             "secure micro System 7 re-download",
         )
         .await?;
@@ -2838,8 +3371,10 @@ fn scenario_micro_s7_secure_commission<'a>(
             .await
             .map_err(|e| format!("secure group write after re-download: {e}"))?;
         tokio::time::sleep(Duration::from_millis(50)).await;
+
         let mut events = bus.group_events();
         control.trigger_group_write(3).await.map_err(|e| format!("post-re-download secure group trigger: {e}"))?;
+
         let telegram = tokio::time::timeout(Duration::from_secs(2), events.recv())
             .await
             .map_err(|_| "no secure group telegram after power cycle and re-download".to_string())?
@@ -2851,6 +3386,7 @@ fn scenario_micro_s7_secure_commission<'a>(
         {
             return Err(format!("unexpected post-re-download group telegram: {telegram:?}"));
         }
+
         Ok(())
     })
 }
@@ -2910,8 +3446,7 @@ fn scenario_micro_s7_unload_all<'a>(
     _control: &'a DutControl,
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + 'a>> {
     Box::pin(async move {
-        let report = program_plain_project_fixture(
-            bus,
+        let configured = plain_project_fixture(
             loose_fixture_product(&micro_system7_product::generate_mtxml()?)?,
             dut_ia(),
             Some(micro_system7_stack::SERIAL_NUMBER),
@@ -2919,16 +3454,9 @@ fn scenario_micro_s7_unload_all<'a>(
             "5.010",
             3,
             15,
-            CommissioningIntent::Unload(UnloadMode::Application),
-            TargetSelection::ExistingAddress(dut_ia()),
-        )
-        .await?;
-        assert_load_control_plan(
-            &report.plan,
-            ResourceManagementStyle::LoadStateMachine,
-            ExpectedLoadControlPath::Memory,
-            "micro System 7 unload",
         )?;
+        let run = unload(bus, &configured, DownloadOptions::APPLICATION, "micro System 7 unload").await?;
+        assert_load_control_path(&run, configured.load_control_path("MV-0705")?, "micro System 7 unload")?;
 
         let mut conn = bus.connect_device(dut_ia()).await.map_err(|e| format!("reconnect: {e}"))?;
         let result = async {
@@ -2937,16 +3465,20 @@ fn scenario_micro_s7_unload_all<'a>(
             if states != [u8::from(LoadState::Unloaded); 4] {
                 return Err(format!("load states {states:02X?}, expected all Unloaded"));
             }
+
             // RT8 unload keeps only the IA slot in the length and
             // spares its bytes 1–2.
             let adt = conn.memory_read(MemorySpace::Standard, 0x4000, 3).await.map_err(|e| format!("ADT read: {e}"))?;
             if adt != [0x01, 0x10, 0x01] {
                 return Err(format!("ADT head {adt:02X?}, expected IA-only mute length"));
             }
+
             Ok(())
         }
         .await;
+
         close_quietly(conn).await;
+
         result
     })
 }
@@ -2989,11 +3521,14 @@ fn scenario_system_b_descriptor<'a>(
     Box::pin(async move {
         let mut conn = bus.connect_device(dut_ia()).await.map_err(|e| format!("connect: {e}"))?;
         let result = conn.device_descriptor_read(0).await;
+
         close_quietly(conn).await;
+
         let descriptor = result.map_err(|e| format!("descriptor read: {e}"))?;
         if descriptor != [0x07, 0xB0] {
             return Err(format!("descriptor {descriptor:02X?}, expected mask 07B0"));
         }
+
         Ok(())
     })
 }
@@ -3010,9 +3545,8 @@ fn scenario_system_b_full_download<'a>(
         let fixture = generated_fixture_product(system_b_product::generate_output()?, "System B fixture")?;
 
         // Drive it through the public API — the same call a real
-        // caller makes — which now selects the property path itself.
-        let report = program_plain_project_fixture(
-            bus,
+        // caller makes — which selects the property path itself.
+        let configured = plain_project_fixture(
             fixture,
             dut_ia(),
             Some(systemb_stack::device_info::SERIAL_NUMBER),
@@ -3020,39 +3554,29 @@ fn scenario_system_b_full_download<'a>(
             "1.001",
             1,
             254,
-            CommissioningIntent::AssignAddressAndDownload(DownloadMode::Full),
-            TargetSelection::SerialNumber(systemb_stack::device_info::SERIAL_NUMBER),
+        )?;
+        let run = load(
+            bus,
+            &configured,
+            DownloadOptions::APPLICATION,
+            Target::Serial(systemb_stack::device_info::SERIAL_NUMBER),
+            DeviceProgrammingState::default(),
+            "System B download",
         )
         .await?;
-        if report.discovered.mask.dd0 != 0x07B0
-            || report.plan.profile().management_style() != Some(ResourceManagementStyle::LoadStateMachine)
-        {
-            return Err(format!(
-                "unexpected commissioning profile: {}, style {:?}",
-                report.discovered.mask,
-                report.plan.profile().management_style()
-            ));
-        }
-        assert_load_control_plan(
-            &report.plan,
-            ResourceManagementStyle::LoadStateMachine,
-            ExpectedLoadControlPath::Property,
-            "System B download",
-        )?;
-        assert_system_b_relative_image(&report.plan)?;
+        run.require_mask(0x07B0, "System B download")?;
+        assert_load_control_path(&run, ExpectedLoadControlPath::Property, "System B download")?;
+        assert_system_b_relative_image(&configured.offline_build("MV-07B0", run.state.association_entry_size)?)?;
 
         // The profile advertises a fixed PEI Program object, but the package
         // relation authoritatively declares that this product has no AP2.
-        // Therefore neither compilation nor post-download evidence may turn
-        // the mask capability into a fabricated PEI-program deployment.
-        let pei_stamp_resource = report
-            .plan
-            .profile()
-            .resource("PeiprogStamp")
-            .map_err(|error| format!("resolve PEI stamp: {error}"))?
-            .ok_or_else(|| "System B profile resolved no PEI application-program stamp resource".to_string())?;
-        if report.device_stamps.iter().any(|stamp| stamp.resource == pei_stamp_resource.id) {
-            return Err("System B AP1-only download captured a PEI application-program stamp".to_string());
+        // The device therefore carries one application, and the builder
+        // drops the second-application bit of every download.
+        if configured.device.applications.len() != 1 {
+            return Err(format!(
+                "System B AP1-only product normalized {} applications",
+                configured.device.applications.len()
+            ));
         }
 
         // Reconnect to the restarted device and check what survived.
@@ -3073,6 +3597,7 @@ fn scenario_system_b_full_download<'a>(
                     return Err(format!("object {obj} load state {state:02X?}, expected Loaded"));
                 }
             }
+
             // Read each table back from the base the *device* chose,
             // which is the whole point of the relative path.
             let read_table = async |conn: &mut DeviceConnection, obj: u8, len: u8| -> Result<Vec<u8>, String> {
@@ -3095,23 +3620,28 @@ fn scenario_system_b_full_download<'a>(
             if adt != [0x00, 0x01, 0x22, 0x02] {
                 return Err(format!("address table {adt:02X?}, expected one entry for 4/2/2"));
             }
+
             // Association table: TSAP 1 → ASAP 1, both 16-bit.
             let ast = read_table(&mut conn, 2, 6).await?;
             if ast != [0x00, 0x01, 0x00, 0x01, 0x00, 0x01] {
                 return Err(format!("association table {ast:02X?}, expected TSAP 1 -> ASAP 1"));
             }
+
             // Group object table: object 1 must carry transmit-capable
             // flags, or the trigger below cannot produce a telegram.
             let cot = read_table(&mut conn, 3, 4).await?;
             if cot[0..2] != [0x00, 0x04] {
                 return Err(format!("group object table count {:02X?}, expected 4 objects", &cot[0..2]));
             }
+
             if cot[2] & 0x40 == 0 {
                 return Err(format!("object 1 flags {:02X} have transmit disabled", cot[2]));
             }
+
             Ok(())
         }
         .await;
+
         close_quietly(conn).await;
         checks?;
 
@@ -3119,6 +3649,7 @@ fn scenario_system_b_full_download<'a>(
         // group address this download put in its tables.
         let mut events = bus.group_events();
         control.trigger_group_write(1).await.map_err(|e| format!("trigger: {e}"))?;
+
         let telegram = tokio::time::timeout(Duration::from_secs(2), events.recv())
             .await
             .map_err(|_| "no group telegram after trigger".to_string())?
@@ -3126,22 +3657,21 @@ fn scenario_system_b_full_download<'a>(
         if telegram.group != rewired_ga {
             return Err(format!("telegram on {}, expected the rewired {rewired_ga}", telegram.group));
         }
+
         Ok(())
     })
 }
 
-/// Application unload through the profile-selected confirmed-restart path.
-/// System B supports the scoped erase code, so the normalized plan deliberately
-/// uses that standard operation instead of interpreting the fallback unload
-/// template intended for devices without confirmed restart.
+/// Application unload over the load state machines: the load task unloads
+/// every table object over `PID_LOAD_STATE_CONTROL` rather than resetting
+/// the application with erase code 07h.
 fn scenario_system_b_unload_all<'a>(
     bus: &'a KnxBus,
     _control: &'a DutControl,
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + 'a>> {
     Box::pin(async move {
         let fixture = generated_fixture_product(system_b_product::generate_output()?, "System B fixture")?;
-        let report = program_plain_project_fixture(
-            bus,
+        let configured = plain_project_fixture(
             fixture,
             dut_ia(),
             Some(systemb_stack::device_info::SERIAL_NUMBER),
@@ -3149,11 +3679,9 @@ fn scenario_system_b_unload_all<'a>(
             "1.001",
             1,
             254,
-            CommissioningIntent::Unload(UnloadMode::Application),
-            TargetSelection::ExistingAddress(dut_ia()),
-        )
-        .await?;
-        assert_confirmed_application_reset_plan(&report.plan, "System B unload")?;
+        )?;
+        let run = unload(bus, &configured, DownloadOptions::APPLICATION, "System B unload").await?;
+        assert_load_control_path(&run, ExpectedLoadControlPath::Property, "System B unload")?;
 
         let mut conn = bus.connect_device(dut_ia()).await.map_err(|e| format!("reconnect: {e}"))?;
         let result = async {
@@ -3172,10 +3700,13 @@ fn scenario_system_b_unload_all<'a>(
                     return Err(format!("object {obj} load state {state:02X?}, expected Unloaded"));
                 }
             }
+
             Ok(())
         }
         .await;
+
         close_quietly(conn).await;
+
         result
     })
 }
@@ -3213,40 +3744,34 @@ fn scenario_system_b_scoped_downloads<'a>(
         project.max_apdu = Some(254);
 
         // Establish installed application identity before either scoped update.
-        // Each update changes the group table and proves the live device uses it.
-        for (mode, group, automatic_sections) in [
-            (DownloadMode::Full, GroupAddress::from_three_level(4, 2, 1), None),
-            (
-                DownloadMode::Partial(ProgramSections::GROUP_COMMUNICATION),
-                GroupAddress::from_three_level(4, 2, 2),
-                None,
-            ),
-            (
-                DownloadMode::Automatic,
-                GroupAddress::from_three_level(4, 2, 3),
-                Some(ProgramSections::GROUP_COMMUNICATION),
-            ),
+        // Each update changes the group table and proves the live device uses
+        // it. The second update starts from a programming state that knows
+        // nothing, so the device's own application identity must justify the
+        // partial download.
+        let mut state = DeviceProgrammingState::default();
+
+        for (options, group, known_state) in [
+            (DownloadOptions::APPLICATION, GroupAddress::from_three_level(4, 2, 1), true),
+            (DownloadOptions::GROUP_COMMUNICATION, GroupAddress::from_three_level(4, 2, 2), true),
+            (DownloadOptions::GROUP_COMMUNICATION, GroupAddress::from_three_level(4, 2, 3), false),
         ] {
             project.object_memberships = vec![ObjectMembership::primary(group, 1)];
-            let configuration = project.clone();
-            let report = commission_operation_with_sections(
-                bus,
-                materialized_device(&product, &configuration, Vec::new(), ResolvedKeyMaterial::default())?,
-                CommissioningIntent::Download(mode),
-                TargetSelection::ExistingAddress(dut_ia()),
-                true,
-                automatic_sections,
-                "System B scoped group download",
-            )
-            .await?;
-            if !matches!(mode, DownloadMode::Full)
-                && report.plan.program_sections() != Some(ProgramSections::GROUP_COMMUNICATION)
-            {
-                return Err("System B group procedure unexpectedly widened its scope".to_owned());
+
+            let configured = Configured::direct(&product, &project, Vec::new(), ResolvedKeyMaterial::default())?;
+
+            let start = if known_state { state.clone() } else { DeviceProgrammingState::default() };
+
+            let run =
+                load(bus, &configured, options, Target::Configured, start, "System B scoped group download").await?;
+            if options != DownloadOptions::APPLICATION && run.full_download_confirmed {
+                return Err("System B group download unexpectedly widened to a full download".to_owned());
             }
+
+            state = run.state;
 
             let mut events = bus.group_events();
             control.trigger_group_write(1).await.map_err(|error| format!("trigger group write: {error}"))?;
+
             let telegram = tokio::time::timeout(Duration::from_secs(2), events.recv())
                 .await
                 .map_err(|_| "no group telegram after scoped download".to_owned())?
@@ -3255,6 +3780,7 @@ fn scenario_system_b_scoped_downloads<'a>(
                 return Err(format!("scoped download sent on {}, expected {group}", telegram.group));
             }
         }
+
         Ok(())
     })
 }
@@ -3274,29 +3800,24 @@ fn scenario_system_b_redownload<'a>(
 
         // First commissioning, from factory state.
         project.object_memberships = vec![ObjectMembership::primary(first_ga, 1)];
-        let first_configuration = project.clone();
-        commission_operation(
+
+        let first = Configured::direct(&product, &project, Vec::new(), ResolvedKeyMaterial::default())?;
+        let first = load(
             bus,
-            materialized_device(&product, &first_configuration, Vec::new(), ResolvedKeyMaterial::default())?,
-            CommissioningIntent::Download(DownloadMode::Full),
-            TargetSelection::ExistingAddress(dut_ia()),
-            true,
+            &first,
+            DownloadOptions::APPLICATION,
+            Target::Configured,
+            DeviceProgrammingState::default(),
             "first System B download",
         )
         .await?;
 
         // Second download straight onto the configured device.
         project.object_memberships = vec![ObjectMembership::primary(second_ga, 1)];
-        let second_configuration = project.clone();
-        commission_operation(
-            bus,
-            materialized_device(&product, &second_configuration, Vec::new(), ResolvedKeyMaterial::default())?,
-            CommissioningIntent::Download(DownloadMode::Full),
-            TargetSelection::ExistingAddress(dut_ia()),
-            true,
-            "System B re-download",
-        )
-        .await?;
+
+        let second = Configured::direct(&product, &project, Vec::new(), ResolvedKeyMaterial::default())?;
+        load(bus, &second, DownloadOptions::APPLICATION, Target::Configured, first.state, "System B re-download")
+            .await?;
 
         // The old address must be *gone*, not shadowed: exactly one
         // table entry, and it is the new group address.
@@ -3307,6 +3828,7 @@ fn scenario_system_b_redownload<'a>(
                 .await
                 .map_err(|e| format!("table reference: {e}"))?;
             let addr = u16::from_be_bytes([base[2], base[3]]);
+
             let adt = conn
                 .memory_read(MemorySpace::Standard, u32::from(addr), 4)
                 .await
@@ -3314,9 +3836,11 @@ fn scenario_system_b_redownload<'a>(
             if adt != [0x00, 0x01, 0x2B, 0x03] {
                 return Err(format!("address table {adt:02X?}, expected one entry for 5/3/3"));
             }
+
             Ok(())
         }
         .await;
+
         close_quietly(conn).await;
         checks?;
 
@@ -3324,6 +3848,7 @@ fn scenario_system_b_redownload<'a>(
         // second download's address.
         let mut events = bus.group_events();
         control.trigger_group_write(1).await.map_err(|e| format!("trigger: {e}"))?;
+
         let telegram = tokio::time::timeout(Duration::from_secs(2), events.recv())
             .await
             .map_err(|_| "no group telegram after trigger".to_string())?
@@ -3331,6 +3856,320 @@ fn scenario_system_b_redownload<'a>(
         if telegram.group != second_ga {
             return Err(format!("telegram on {}, expected the re-downloaded {second_ga}", telegram.group));
         }
+
         Ok(())
+    })
+}
+
+// ============================================================================
+// Open-medium and KNX/IP network loads
+// ============================================================================
+//
+// The RF and KNX/IP DUTs boot in their factory domain at 15.15.255: RF
+// Domain Address 000000000000, or routing multicast address 224.0.23.12.
+// The runner's interface stands on the project's domain, so domain-addressed
+// frames pass between the two only once the load has written the project's
+// domain into the DUT: the address write by serial number (a domain
+// broadcast, unless it is secured) and every session after it fail
+// otherwise. What reaches the DUT before that is system broadcast: the
+// programming-mode serial-number scan, the secure synchronisation, and the
+// domain write.
+
+/// The RF line's Domain Address in the scenarios' projects, and the domain
+/// of the runner's RF interface.
+const RF_PROJECT_DOMAIN: [u8; 6] = [0x00, 0xFA, 0x52, 0x46, 0xAA, 0x01];
+
+/// The KNX Serial Number of the runner's RF interface, which names it in
+/// the system broadcasts it sends.
+const RF_INTERFACE_SERIAL: [u8; 6] = [0x00, 0xFA, 0x52, 0x46, 0xEE, 0x01];
+
+/// The IP backbone's routing multicast address in the scenarios' projects,
+/// and the group of the runner's KNXnet/IP router. Not the default
+/// `224.0.23.12`, so the domain write is what moves the DUT onto it.
+const IP_PROJECT_MULTICAST: std::net::Ipv4Addr = std::net::Ipv4Addr::new(239, 192, 39, 238);
+
+/// The address of the runner's KNXnet/IP router.
+const IP_ROUTER_ADDRESS: std::net::SocketAddrV4 =
+    std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 1), 3671);
+
+/// The line a network-load scenario puts its DUT on.
+#[derive(Debug, Clone, Copy)]
+enum NetworkLine {
+    /// An RF line in [`RF_PROJECT_DOMAIN`].
+    Rf,
+    /// The IP backbone on [`IP_PROJECT_MULTICAST`], with the DUT's IP
+    /// configuration managed by the tool.
+    Ip,
+}
+
+impl NetworkLine {
+    /// The line's medium and domain, and the device's medium settings.
+    fn project_lines(self) -> (String, &'static str) {
+        match self {
+            Self::Rf => {
+                let domain = RF_PROJECT_DOMAIN.map(|octet| format!("{octet:02X}")).join(":");
+                (format!("medium rf\n        domain \"{domain}\""), "rf_mode ready")
+            }
+            Self::Ip => (
+                format!("medium ip\n        domain \"{IP_PROJECT_MULTICAST}\"\n        project_installation_id 1.0"),
+                "ip_assignment dhcp\n            multicast_ttl 16\n            friendly_name \"Conformance IP DUT\"",
+            ),
+        }
+    }
+
+    /// The DUT's domain property and the value the project gives it.
+    fn domain_property(self) -> (InterfaceObjectType, u16, Vec<u8>, &'static str) {
+        match self {
+            Self::Rf => (
+                InterfaceObjectType::RFMedium,
+                pid::rf::RF_DOMAIN_ADDRESS,
+                RF_PROJECT_DOMAIN.to_vec(),
+                "RF Domain Address",
+            ),
+            Self::Ip => (
+                InterfaceObjectType::IPParameter,
+                pid::ip::ROUTING_MULTICAST_ADDRESS,
+                IP_PROJECT_MULTICAST.octets().to_vec(),
+                "routing multicast address",
+            ),
+        }
+    }
+}
+
+/// Plan the one-device project around `product`: the DUT at `address` on
+/// `line`, with Data Secure management when `tool_key` is given.
+fn network_project_fixture(
+    output: KnxprodOutput,
+    line: NetworkLine,
+    address: IndividualAddress,
+    serial_number: [u8; 6],
+    tool_key: Option<[u8; 16]>,
+) -> Result<Configured, String> {
+    let context = format!("{line:?} fixture");
+    let product = generated_fixture_product(output, &context)?;
+    let (medium, device_medium) = line.project_lines();
+
+    let data_secure = if tool_key.is_some() { "\n            data_secure enabled" } else { "" };
+
+    let fixture_package = FIXTURE_PACKAGE_ID;
+    let fixture_catalog_item = FIXTURE_CATALOG_ITEM_ID;
+    let source = format!(
+        r#"area {} conformance {{
+    line {} network {{
+        {medium}
+        device dut {{
+            product package:"{fixture_package}"
+            catalog_item "{fixture_catalog_item}"
+            address {address}
+            serial "{}"
+            {device_medium}{data_secure}
+        }}
+    }}
+}}
+"#,
+        address.area(),
+        address.line(),
+        zweidraehte_project::format_serial(&serial_number),
+    );
+    let authored = parse_fixture_project(source, &context)?;
+
+    let id = ProjectDeviceId::new("dut").expect("literal is an identifier");
+    let products = [(id.clone(), ProjectProduct::new(product))].into_iter().collect();
+    let catalogs =
+        ProjectMasterData::load_for(&products, None).map_err(|error| format!("loading {context} catalog: {error}"))?;
+
+    let keys = match tool_key {
+        Some(tool_key) => FixtureKeySource::secure(tool_key, &[]),
+        None => FixtureKeySource::default(),
+    };
+
+    let plan = ProjectPlanner::new(&authored, &products)
+        .with_keys(&keys)
+        .with_master_data(&catalogs)
+        .plan(std::slice::from_ref(&id), BatchSelection::Selected, FIXTURE_TASK)
+        .map_err(|error| format!("planning {context}: {error}"))?;
+    let planned = plan.devices().first().ok_or_else(|| format!("{context} plan is empty"))?;
+    Configured::planned(planned)
+}
+
+/// The index of the first interface object of `object_type`, found by
+/// reading each object's type (PID 1). The RF profiles serve only the
+/// standard property services, which address objects by index.
+async fn object_index(connection: &mut DeviceConnection, object_type: InterfaceObjectType) -> Result<u8, String> {
+    let wanted: u16 = object_type.into();
+
+    // A device has far fewer objects; the first index it rejects ends the
+    // list.
+    for index in 0..u8::MAX {
+        let property = PropertyAddress::Indexed { object_index: index, property_id: pid::OBJECT_TYPE as u8 };
+
+        let Ok(found) = connection.property_read(property, 1, 1).await else {
+            break;
+        };
+
+        if found == wanted.to_be_bytes() {
+            return Ok(index);
+        }
+    }
+
+    Err(format!("the device has no {object_type:?} object"))
+}
+
+/// Load the fresh DUT on `line`, found by its programming button, and check
+/// that it reports `mask`, answers at `address` in the project's domain and
+/// holds that domain.
+async fn network_load(
+    bus: &KnxBus,
+    control: &DutControl,
+    configured: &Configured,
+    line: NetworkLine,
+    mask: u16,
+    address: IndividualAddress,
+    context: &str,
+) -> Result<Run, String> {
+    control.set_programming_mode(true).await.map_err(|error| format!("{context}: prog mode on: {error}"))?;
+
+    let run = load(
+        bus,
+        configured,
+        DownloadOptions::APPLICATION,
+        Target::ProgrammingButton,
+        DeviceProgrammingState::default(),
+        context,
+    )
+    .await?;
+    run.require_mask(mask, context)?;
+
+    // A secured session needs the device's sequence-number window to pass
+    // since the load's last one.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+
+    let mut connection =
+        bus.connect_device(address).await.map_err(|error| format!("{context}: reconnect at {address}: {error}"))?;
+
+    let (object_type, property_id, expected, name) = line.domain_property();
+
+    let domain = match object_index(&mut connection, object_type).await {
+        Ok(index) => connection
+            .property_read(PropertyAddress::Indexed { object_index: index, property_id: property_id as u8 }, 1, 1)
+            .await
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(error),
+    };
+
+    close_quietly(connection).await;
+
+    let domain = domain.map_err(|error| format!("{context}: reading the {name}: {error}"))?;
+    if domain != expected {
+        return Err(format!("{context}: {name} {domain:02X?}, expected {expected:02X?}"));
+    }
+
+    Ok(run)
+}
+
+/// Check that the DUT at `address` runs with its Security Mode on.
+async fn require_security_mode(bus: &KnxBus, address: IndividualAddress) -> Result<(), String> {
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+
+    let mut connection = bus.connect_device(address).await.map_err(|error| format!("security mode check: {error}"))?;
+
+    let mode = match object_index(&mut connection, InterfaceObjectType::Security).await {
+        Ok(index) => connection
+            .function_property_state_read(
+                PropertyAddress::Indexed { object_index: index, property_id: pid::security::SECURITY_MODE as u8 },
+                &[0, 0],
+            )
+            .await
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(error),
+    };
+
+    close_quietly(connection).await;
+
+    let mode = mode.map_err(|error| format!("reading the Security Mode: {error}"))?;
+    if mode.return_code != 0 || mode.data != [0, 1] {
+        return Err(format!(
+            "Security Mode response code {:02X}, data {:02X?}; expected enabled",
+            mode.return_code, mode.data
+        ));
+    }
+
+    Ok(())
+}
+
+fn scenario_rf_network_load<'a>(
+    bus: &'a KnxBus,
+    control: &'a DutControl,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + 'a>> {
+    Box::pin(async move {
+        let address = IndividualAddress::new(1, 1, 20);
+        let configured = network_project_fixture(
+            rf_light_switch_product::generate_output()?,
+            NetworkLine::Rf,
+            address,
+            rf_light_switch_stack::SERIAL_NUMBER,
+            None,
+        )?;
+
+        let run =
+            network_load(bus, control, &configured, NetworkLine::Rf, 0x27B0, address, "plain RF network load").await?;
+        if run.secured {
+            return Err("the plain RF load managed the device securely".to_string());
+        }
+
+        Ok(())
+    })
+}
+
+fn scenario_rf_secure_network_load<'a>(
+    bus: &'a KnxBus,
+    control: &'a DutControl,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + 'a>> {
+    Box::pin(async move {
+        const TOOL_KEY: [u8; 16] = [0xC2; 16];
+
+        let address = IndividualAddress::new(1, 1, 21);
+        let configured = network_project_fixture(
+            rf_light_switch_product::generate_secure_output()?,
+            NetworkLine::Rf,
+            address,
+            rf_light_switch_stack::SECURE_SERIAL_NUMBER,
+            Some(TOOL_KEY),
+        )?;
+
+        let run =
+            network_load(bus, control, &configured, NetworkLine::Rf, 0x27B0, address, "secure RF network load").await?;
+        if !run.secured {
+            return Err("the secure RF load did not authenticate the factory device".to_string());
+        }
+
+        require_security_mode(bus, address).await
+    })
+}
+
+fn scenario_ip_secure_network_load<'a>(
+    bus: &'a KnxBus,
+    control: &'a DutControl,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + 'a>> {
+    Box::pin(async move {
+        const TOOL_KEY: [u8; 16] = [0xC3; 16];
+
+        let address = IndividualAddress::new(1, 0, 30);
+        let configured = network_project_fixture(
+            ip_light_switch_product::generate_output()?,
+            NetworkLine::Ip,
+            address,
+            ip_light_switch_stack::SERIAL_NUMBER,
+            Some(TOOL_KEY),
+        )?;
+
+        let run =
+            network_load(bus, control, &configured, NetworkLine::Ip, 0x57B0, address, "secure KNX/IP network load")
+                .await?;
+        if !run.secured {
+            return Err("the secure KNX/IP load did not authenticate the factory device".to_string());
+        }
+
+        require_security_mode(bus, address).await
     })
 }

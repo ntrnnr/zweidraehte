@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::dpt::InterfaceObjectType;
-use zweidraehte_proto::messages::apdu::auth::{AuthorizeRequest, AuthorizeResponse};
+use zweidraehte_proto::messages::apdu::auth::{AuthorizeRequest, AuthorizeResponse, KeyResponse, KeyWrite};
 use zweidraehte_proto::messages::apdu::coupler::{
     FilterTableOpenRequest, FilterTableReadRequest, FilterTableWriteRequest, RouterMemoryReadRequest,
     RouterMemoryWriteRequest,
@@ -24,7 +24,7 @@ use zweidraehte_proto::messages::apdu::restart::{EraseCode, RestartError, Restar
 use zweidraehte_proto::messages::knx::{ApciCode, Tpci, offsets};
 use zweidraehte_proto::pid;
 
-use crate::bus::driver::{BusCommand, Completion, ConnectionId};
+use crate::bus::driver::{self, BusCommand, Completion, ConnectionId};
 use crate::bus::frames;
 use crate::bus::management::{self, FunctionPropertyResult, PropertyAddress, PropertyDescription};
 use crate::bus::{BusError as Error, BusResult as Result};
@@ -99,6 +99,14 @@ pub enum WriteCheck {
     /// Write, then read the bytes back and compare (`DMP_MemWrite_RCoV`,
     /// 03/05/02 §3.16.3).
     ReadBack,
+}
+
+/// Data octets left in an APDU of `max_apdu` octets after a service header
+/// that makes a message of `header` octets. The APDU length counts the
+/// octets after the first TPCI/APCI octet, as the frame's length field does.
+#[cfg(feature = "download")]
+fn apdu_payload(header: usize, max_apdu: u16) -> usize {
+    usize::from(max_apdu).saturating_sub(header - offsets::MSG_TPCI - 1)
 }
 
 impl DeviceConnection {
@@ -189,12 +197,8 @@ impl DeviceConnection {
     }
 
     async fn send_request(&self, frame: Vec<u8>, completion: Completion) -> Result<Vec<u8>> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(BusCommand::TlRequest { connection: self.connection, frame, completion, tx })
-            .await
-            .map_err(|_| Error::WorkerGone)?;
-        rx.await.map_err(|_| Error::WorkerGone)?
+        driver::request(&self.cmd_tx, |tx| BusCommand::TlRequest { connection: self.connection, frame, completion, tx })
+            .await?
     }
 
     // ========================================================================
@@ -250,17 +254,32 @@ impl DeviceConnection {
         count: u16,
         data: &[u8],
     ) -> Result<()> {
+        self.property_write_answer(property, start_idx, count, data).await.map(|_| ())
+    }
+
+    /// Write a property value and return the value the device answers with:
+    /// a control property (load state control) answers its new state. The
+    /// confirmed extended write answers only a return code, so its answer is
+    /// empty.
+    pub(crate) async fn property_write_answer(
+        &mut self,
+        property: PropertyAddress,
+        start_idx: u16,
+        count: u16,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
         match property {
             PropertyAddress::Indexed { object_index, property_id } => {
                 let property_id = u16::from(property_id);
                 let property = management::ClassicProperty::new(object_index, property_id, start_idx, count)?;
                 property.validate_write(data)?;
+
                 let buf = self
                     .request(ApciCode::PropertyValueWrite, PropertyValueResponse::msg_len(data.len()), |buf| {
                         PropertyValueResponse::write(buf, object_index, property_id, count, start_idx, data)
                     })
                     .await?;
-                property.response(&buf).map(|_| ())
+                property.response(&buf).map(<[u8]>::to_vec)
             }
             PropertyAddress::Extended { object_type, object_instance, property_id } => {
                 let raw_object_type = u16::from(object_type);
@@ -281,7 +300,7 @@ impl DeviceConnection {
                         )
                     })
                     .await?;
-                property.write_response(&buf)
+                property.write_response(&buf).map(|()| Vec::new())
             }
         }
     }
@@ -334,6 +353,7 @@ impl DeviceConnection {
     /// entry only after the new-key response authenticates.
     pub async fn write_tool_key(&mut self, new_key: [u8; 16]) -> Result<()> {
         const SECURITY_OBJECT_INSTANCE: u16 = 1;
+
         let security_object_type = u16::from(InterfaceObjectType::Security);
 
         let frame = frames::build_individual_frame(
@@ -354,18 +374,15 @@ impl DeviceConnection {
                 )
             },
         );
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(BusCommand::TlToolKeyWrite {
-                connection: self.connection,
-                frame,
-                expected_apci: ApciCode::PropertyExtValueWriteConRes,
-                new_key,
-                tx,
-            })
-            .await
-            .map_err(|_| Error::WorkerGone)?;
-        let buf = rx.await.map_err(|_| Error::WorkerGone)??;
+        let buf = driver::request(&self.cmd_tx, |tx| BusCommand::TlToolKeyWrite {
+            connection: self.connection,
+            frame,
+            expected_apci: ApciCode::PropertyExtValueWriteConRes,
+            new_key,
+            tx,
+        })
+        .await??;
+
         management::ExtendedProperty::new(
             security_object_type,
             SECURITY_OBJECT_INSTANCE,
@@ -395,11 +412,13 @@ impl DeviceConnection {
                         PropertyDescriptionRead::write(buf, object_index, u16::from(property_id), 0)
                     })
                     .await?;
+
                 let description =
                     PropertyDescription::parse(&buf).ok_or(Error::Parse("PropertyDescriptionResponse too short"))?;
                 if buf[offsets::MSG_APCI + 2] != object_index || description.prop_id != u16::from(property_id) {
                     return Err(Error::UnexpectedResponse);
                 }
+
                 Ok(description)
             }
             PropertyAddress::Extended { object_type, object_instance, property_id } => {
@@ -411,6 +430,7 @@ impl DeviceConnection {
                         PropertyExtDescriptionRead::write(buf, raw_object_type, object_instance, property_id, 0, 0)
                     })
                     .await?;
+
                 let description = PropertyExtDescription::parse(&buf)
                     .ok_or(Error::Parse("PropertyExtDescriptionResponse too short"))?;
                 if description.object_type != raw_object_type
@@ -419,6 +439,7 @@ impl DeviceConnection {
                 {
                     return Err(Error::UnexpectedResponse);
                 }
+
                 Ok(PropertyDescription::from_extended(description))
             }
         }
@@ -494,10 +515,12 @@ impl DeviceConnection {
             object_instance: 1,
             property_id: pid::security::SECURITY_MODE,
         };
+
         let result = self.function_property_command(security_mode, &[0, 0, 1]).await?;
         if result.return_code != 0 {
             return Err(Error::DeviceError(result.return_code));
         }
+
         Ok(())
     }
 
@@ -506,17 +529,20 @@ impl DeviceConnection {
         if channel > 0x3F {
             return Err(Error::Parse("ADC channel exceeds six bits"));
         }
+
         if count == 0 {
             return Err(Error::Parse("ADC read count is zero"));
         }
 
         let buf =
             self.request(ApciCode::AdcRead, AdcRead::MIN_MSG_LEN, |buf| AdcRead::write(buf, channel, count)).await?;
+
         let response = AdcResponse::parse(&buf).ok_or(Error::Parse("AdcResponse too short"))?;
 
         if response.count == 0 {
             return Err(Error::DeviceError(0));
         }
+
         if response.channel != channel || response.count != count || buf.len() != AdcResponse::MSG_LEN {
             return Err(Error::UnexpectedResponse);
         }
@@ -527,6 +553,33 @@ impl DeviceConnection {
     // ========================================================================
     // Memory
     // ========================================================================
+
+    /// Maximum memory data per request or response in `space`, in bytes. Both the
+    /// APDU size and the service's count field limit the transfer.
+    #[cfg(feature = "download")]
+    pub(crate) fn memory_payload(space: MemorySpace, max_apdu: u16) -> usize {
+        let header = match space {
+            MemorySpace::Standard => MemoryWriteRequest::msg_len(0),
+            MemorySpace::Extended => MemoryExtendedAccess::msg_len(0),
+            MemorySpace::User => UserMemoryWriteRequest::msg_len(0),
+            MemorySpace::FilterTable => FilterTableWriteRequest::msg_len(0),
+            MemorySpace::Router => RouterMemoryWriteRequest::msg_len(0),
+        };
+
+        apdu_payload(header, max_apdu).min(space.family().max_count())
+    }
+
+    /// The most data octets one property value request or response carries
+    /// when the connection's APDU holds `max_apdu` octets.
+    #[cfg(feature = "download")]
+    pub(crate) fn property_payload(property: PropertyAddress, max_apdu: u16) -> usize {
+        let header = match property {
+            PropertyAddress::Indexed { .. } => PropertyValueResponse::msg_len(0),
+            PropertyAddress::Extended { .. } => PropertyExtValueRequest::msg_len(0),
+        };
+
+        apdu_payload(header, max_apdu)
+    }
 
     /// Select the legacy Filter Table memory access procedure.
     ///
@@ -599,9 +652,11 @@ impl DeviceConnection {
         check: WriteCheck,
     ) -> Result<()> {
         let transfer = management::MemoryTransfer::new(space.family(), address, data.len())?;
+
         if space == MemorySpace::FilterTable && !self.filter_table_open {
             return Err(Error::FilterTableNotOpen);
         }
+
         if space == MemorySpace::Extended && check == WriteCheck::DeviceVerify {
             return Err(Error::Unsupported("extended memory writes have no Verify Mode response"));
         }
@@ -615,6 +670,7 @@ impl DeviceConnection {
                 Completion::Acknowledgement
             }
         };
+
         let response = match space {
             MemorySpace::Standard => {
                 let address = u16::try_from(address).expect("checked standard memory address");
@@ -676,6 +732,7 @@ impl DeviceConnection {
                 if self.memory_read(space, address, count).await? != data {
                     return Err(Error::VerifyMismatch { address });
                 }
+
                 Ok(())
             }
         }
@@ -690,6 +747,14 @@ impl DeviceConnection {
         AuthorizeResponse::parse(&buf).ok_or(Error::Parse("AuthorizeResponse too short"))
     }
 
+    /// Set the access key of `level` (`DMP_SetKey_RCo`). Returns the level
+    /// the device confirms; FFh means it refused.
+    pub async fn key_write(&mut self, level: u8, key: &[u8; 4]) -> Result<u8> {
+        let buf =
+            self.request(ApciCode::KeyWrite, KeyWrite::MIN_MSG_LEN, |buf| KeyWrite::write(buf, level, key)).await?;
+        KeyResponse::parse(&buf).ok_or(Error::Parse("KeyResponse too short"))
+    }
+
     /// Read the device descriptor.
     pub async fn device_descriptor_read(&mut self, descriptor_type: u8) -> Result<Vec<u8>> {
         let buf = self
@@ -700,9 +765,11 @@ impl DeviceConnection {
         if DeviceDescriptorResponse::descriptor_type(&buf) == Some(DeviceDescriptorResponse::ERROR_DESCRIPTOR_TYPE) {
             return Err(Error::DeviceError(DeviceDescriptorResponse::ERROR_DESCRIPTOR_TYPE));
         }
+
         if buf.len() < offsets::MSG_APCI + 2 {
             return Err(Error::Parse("DeviceDescriptorResponse too short"));
         }
+
         Ok(buf[offsets::MSG_APCI + 2..].to_vec())
     }
 
@@ -727,22 +794,19 @@ impl DeviceConnection {
                 Completion::Response(None),
             )
             .await?;
+
         let (error, process_time_100ms) =
             RestartResponse::parse(&buf).ok_or(Error::Parse("A_Restart_Response malformed"))?;
         if error != RestartError::NoError {
             return Err(Error::RestartRefused(error));
         }
+
         Ok(RestartAck { process_time: Duration::from_millis(u64::from(process_time_100ms) * 100) })
     }
 
     /// Close the transport connection (`DMP_Disconnect_RCo`).
     pub async fn close(self) -> Result<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(BusCommand::TlClose { connection: self.connection, tx })
-            .await
-            .map_err(|_| Error::WorkerGone)?;
-        rx.await.map_err(|_| Error::WorkerGone)?
+        driver::request(&self.cmd_tx, |tx| BusCommand::TlClose { connection: self.connection, tx }).await?
     }
 }
 

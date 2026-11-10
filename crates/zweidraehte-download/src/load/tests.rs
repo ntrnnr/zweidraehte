@@ -1,0 +1,2210 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use zweidraehte_ets_files::MasterData;
+use zweidraehte_ets_files::product::ProductData;
+use zweidraehte_proto::address::IndividualAddress;
+
+use super::*;
+use crate::access::{AccessResult, ConnectionFacts, Credential, PropertyDescription};
+use crate::access::{NetworkConfiguration, OpenMediumDomainAddress, ProgrammingModeDevice, ProgrammingModeScan};
+use crate::path::{CouplerFeatures, OpenedPath, PathCoupler};
+use crate::provider::SecurityConfig;
+use crate::provider::{EncodedConfiguration, InstallationConfiguration, ResolvedKeyMaterial};
+use crate::state::LoadedKey;
+use zweidraehte_project::Medium;
+
+/// The path of a device on the tool's own segment.
+static DIRECT: CommunicationPath = CommunicationPath { couplers: Vec::new() };
+
+/// A BCU 1 mask writing the application segment, with `{features}` and
+/// `{resources}` spliced into its configuration data.
+const MASTER_DATA: &str = r#"
+<KNX xmlns="http://knx.org/xml/project/23">
+  <MasterData Id="MD-LOAD" Version="1"><MaskVersions>
+    <MaskVersion Id="MV-0012" MaskVersion="18" Name="Load fixture" ManagementModel="Bcu1" MediumTypeRefId="MT-0">
+      <HawkConfigurationData>
+        <Features>{features}</Features>
+        <Resources>{resources}</Resources>
+        <Procedures>
+          <Procedure ProcedureType="Load" ProcedureSubType="all" Access="remote">
+            <LdCtrlConnect />
+            <LdCtrlWriteMem Address="256" Size="4" Verify="false" />
+            <LdCtrlDisconnect />
+          </Procedure>
+        </Procedures>
+      </HawkConfigurationData>
+    </MaskVersion>
+  </MaskVersions></MasterData>
+</KNX>"#;
+
+/// Manufacturer 00FA's application with one four-byte segment at 100h.
+const PRODUCT: &str = r#"
+<KNX xmlns="http://knx.org/xml/project/23" CreatedBy="load-test" ToolVersion="1">
+  <ManufacturerData><Manufacturer RefId="M-00FA"><ApplicationPrograms>
+    <ApplicationProgram Id="M-00FA_A-0001-01-0000" ApplicationNumber="1" ApplicationVersion="1"
+      ProgramType="ApplicationProgram" MaskVersion="MV-0012" Name="Load fixture"
+      LoadProcedureStyle="DefaultProcedure" PeiType="0" DefaultLanguage="en-US"
+      DynamicTableManagement="false" Linkable="false"{secure}>
+      <Static><Code>
+        <AbsoluteSegment Id="M-00FA_A-0001-01-0000_AS-100" Address="256" Size="4" MemoryType="EEPROM">
+          <Data>AQIDBA==</Data>
+        </AbsoluteSegment>
+      </Code>{options}</Static>
+    </ApplicationProgram>
+  </ApplicationPrograms></Manufacturer></ManufacturerData>
+</KNX>"#;
+
+/// The serial number as a device-object property.
+const SERIAL_RESOURCE: &str = r#"<Resource Name="DeviceSerialNumber" Access="remote">
+  <Location AddressSpace="SystemProperty" InterfaceObjectRef="0" PropertyID="11" StartAddress="0"/>
+  <ResourceType Length="6"/><AccessRights Read="Runtime" Write="None"/></Resource>"#;
+
+/// The device manufacturer as a device-object property.
+const MANUFACTURER_RESOURCE: &str = r#"<Resource Name="DeviceManufacturerId" Access="remote">
+  <Location AddressSpace="SystemProperty" InterfaceObjectRef="0" PropertyID="12" StartAddress="0"/>
+  <ResourceType Length="2"/><AccessRights Read="Runtime" Write="None"/></Resource>"#;
+
+fn catalog(features: &str, resources: &str) -> Arc<MasterData> {
+    let xml = MASTER_DATA.replace("{features}", features).replace("{resources}", resources);
+    Arc::new(xml.parse().expect("fixture Master Data parses"))
+}
+
+fn device(catalog: &Arc<MasterData>) -> Device {
+    device_with(catalog, "")
+}
+
+/// The fixture device with `options` as the program's `Options` element.
+fn device_with(catalog: &Arc<MasterData>, options: &str) -> Device {
+    let product = ProductData::from_mtxml_str(&PRODUCT.replace("{options}", options).replace("{secure}", ""))
+        .expect("fixture product parses")
+        .bind_master_data(Arc::clone(catalog))
+        .expect("fixture document binds");
+
+    Device::new(
+        &product,
+        InstallationConfiguration::new(IndividualAddress::new(1, 1, 23)),
+        &EncodedConfiguration::default(),
+        ResolvedKeyMaterial::default(),
+    )
+    .expect("fixture device normalizes")
+}
+
+/// A device that answers from maps and records each service.
+struct Fake {
+    descriptor: u16,
+    properties: HashMap<(u16, u16), Vec<u8>>,
+    memory: BTreeMap<u32, u8>,
+    /// The level each key grants; unknown keys grant level 15.
+    keys: HashMap<u32, u8>,
+    /// Data Secure: the mode, the key the device answers to, its FDSK and
+    /// the credential the next connection uses.
+    security_on: bool,
+    device_key: Option<[u8; 16]>,
+    fdsk: Option<[u8; 16]>,
+    credential: Credential,
+    open: bool,
+    calls: Vec<String>,
+}
+
+impl Fake {
+    fn new(descriptor: u16) -> Self {
+        Self {
+            descriptor,
+            properties: HashMap::new(),
+            memory: BTreeMap::new(),
+            keys: HashMap::new(),
+            security_on: false,
+            device_key: None,
+            fdsk: None,
+            credential: Credential::Plain,
+            open: false,
+            calls: Vec::new(),
+        }
+    }
+}
+
+fn unavailable(what: String) -> AccessError {
+    AccessError::new(AccessErrorKind::ResourceUnavailable, what)
+}
+
+impl DeviceManagement for Fake {
+    async fn connect(&mut self, _connectionless: bool, credential: &Credential) -> AccessResult<ConnectionFacts> {
+        // The credential a connection opens under is recorded before it.
+        self.calls.push(match credential {
+            Credential::Plain => "credential plain".into(),
+            Credential::Secure { key, .. } => format!("credential key {:02x}", key.as_slice()[0]),
+        });
+        self.calls.push("connect".into());
+
+        self.credential = credential.clone();
+
+        // A secured connection synchronises under its key; a device
+        // answers only the key it holds.
+        if let Credential::Secure { key, .. } = &self.credential
+            && self.device_key.as_ref().map(|device| device.as_slice()) != Some(key.as_slice())
+        {
+            return Err(AccessError::new(AccessErrorKind::NoSecureResponse, "no sync response"));
+        }
+
+        self.open = true;
+
+        Ok(ConnectionFacts { descriptor: self.descriptor, max_apdu: 15 })
+    }
+
+    async fn disconnect(&mut self) -> AccessResult<()> {
+        self.calls.push("disconnect".into());
+        self.open = false;
+
+        Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        self.open
+    }
+
+    async fn synchronize(&mut self) -> AccessResult<()> {
+        Ok(())
+    }
+
+    async fn read_memory(
+        &mut self,
+        _space: MemorySpace,
+        address: u32,
+        count: u32,
+        _extended: bool,
+    ) -> AccessResult<Vec<u8>> {
+        self.calls.push(format!("read {address:#x} {count}"));
+        Ok((address..address + count).map(|at| self.memory.get(&at).copied().unwrap_or(0)).collect())
+    }
+
+    async fn write_memory(
+        &mut self,
+        _space: MemorySpace,
+        address: u32,
+        data: &[u8],
+        _verify: bool,
+        _extended: bool,
+    ) -> AccessResult<()> {
+        let bytes: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
+        self.calls.push(format!("write {address:#x} {bytes}"));
+
+        for (offset, byte) in data.iter().enumerate() {
+            self.memory.insert(address + offset as u32, *byte);
+        }
+
+        Ok(())
+    }
+
+    async fn read_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        _start: u16,
+        _count: u16,
+        _element_size: u16,
+    ) -> AccessResult<Vec<u8>> {
+        self.calls.push(format!("read {object:?} pid {pid}"));
+
+        let ObjectSelector::Index(index) = object else { return Err(unavailable(format!("{object:?}"))) };
+
+        self.properties.get(&(index, pid)).cloned().ok_or_else(|| unavailable(format!("pid {pid}")))
+    }
+
+    /// Only a secure device's sending sequence number is writable.
+    async fn write_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        start: u16,
+        _count: u16,
+        data: &[u8],
+        _verify: bool,
+    ) -> AccessResult<()> {
+        if object == (ObjectSelector::Type { object_type: 17, occurrence: 0 }) && pid == 59 && data.len() == 6 {
+            self.calls.push("sequence".into());
+
+            return Ok(());
+        }
+
+        if object == (ObjectSelector::Type { object_type: 11, occurrence: 0 }) {
+            self.calls.push(format!("ip pid {pid}[{start}] {:02x}", data[0]));
+
+            return Ok(());
+        }
+
+        Err(unavailable(format!("pid {pid}")))
+    }
+
+    /// A property the device holds is a generic one of its length.
+    async fn describe_property(&mut self, object: ObjectSelector, pid: u16) -> AccessResult<PropertyDescription> {
+        let ObjectSelector::Index(index) = object else { return Err(unavailable(format!("{object:?}"))) };
+
+        let value = self.properties.get(&(index, pid)).ok_or_else(|| unavailable(format!("pid {pid}")))?;
+
+        Ok(PropertyDescription { property_id: pid, pdt: 16 + value.len() as u8, max_elements: 1, writable: false })
+    }
+
+    async fn control_property(&mut self, _object: ObjectSelector, pid: u16, _data: &[u8]) -> AccessResult<u8> {
+        Err(unavailable(format!("pid {pid}")))
+    }
+
+    async fn function_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        data: &[u8],
+        read: bool,
+    ) -> AccessResult<Vec<u8>> {
+        // An IP Secure device switches a service family by its PID 94; this
+        // one has no tunnelling to switch.
+        if object == (ObjectSelector::Type { object_type: 11, occurrence: 0 }) && pid == 94 && !read {
+            if data.get(2) == Some(&4) {
+                return Err(unavailable("tunnelling".to_string()));
+            }
+
+            self.calls.push(format!("ip family {} {}", data[2], if data[3] == 0 { "off" } else { "on" }));
+
+            return Ok(vec![0]);
+        }
+
+        if object != (ObjectSelector::Type { object_type: 17, occurrence: 0 }) || pid != 51 {
+            return Err(unavailable(format!("pid {pid}")));
+        }
+
+        if read {
+            self.calls.push("mode?".into());
+
+            return Ok(vec![0, 0, u8::from(self.security_on)]);
+        }
+
+        self.security_on = data.get(2) == Some(&1);
+        self.calls.push(format!("mode {}", if self.security_on { "on" } else { "off" }));
+
+        Ok(vec![0])
+    }
+
+    async fn restart(&mut self) -> AccessResult<()> {
+        self.calls.push("restart".into());
+        Ok(())
+    }
+
+    async fn master_reset(&mut self, erase_code: u8, _channel: u8) -> AccessResult<u16> {
+        self.calls.push(format!("master reset {erase_code}"));
+
+        // A factory reset (erase code 2, or 7 keeping the address) returns
+        // the device to its FDSK; a confirmed restart (1) keeps its key.
+        if matches!(erase_code, 2 | 7) {
+            self.device_key = self.fdsk;
+        }
+
+        Ok(0)
+    }
+
+    async fn write_tool_key(&mut self, key: [u8; 16]) -> AccessResult<()> {
+        self.calls.push(format!("tool key {:02x}", key[0]));
+        self.device_key = Some(key);
+
+        Ok(())
+    }
+
+    async fn authorize(&mut self, key: u32) -> AccessResult<u8> {
+        self.calls.push(format!("authorize {key:08x}"));
+        Ok(self.keys.get(&key).copied().unwrap_or(15))
+    }
+
+    async fn write_key(&mut self, level: u8, key: u32) -> AccessResult<u8> {
+        self.calls.push(format!("key {level} {key:08x}"));
+        Ok(level)
+    }
+
+    async fn read_adc(&mut self, _channel: u8, _count: u8) -> AccessResult<u16> {
+        Ok(0)
+    }
+
+    async fn delay(&mut self, _milliseconds: u32) {}
+}
+
+/// Callbacks that hand out one access key.
+struct Key(Option<u32>);
+
+impl LoadCallbacks for Key {
+    async fn access_key(&mut self, _level: u8) -> Option<u32> {
+        self.0
+    }
+
+    async fn confirm_full_download(&mut self) -> bool {
+        false
+    }
+
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
+        false
+    }
+
+    async fn unload_conflicting_device(&mut self, _address: IndividualAddress) -> bool {
+        false
+    }
+}
+
+/// Callbacks that answer whether a full download may run.
+struct Confirm(bool);
+
+impl LoadCallbacks for Confirm {
+    async fn access_key(&mut self, _level: u8) -> Option<u32> {
+        None
+    }
+
+    async fn confirm_full_download(&mut self) -> bool {
+        self.0
+    }
+
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
+        false
+    }
+
+    async fn unload_conflicting_device(&mut self, _address: IndividualAddress) -> bool {
+        false
+    }
+}
+
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+    fn noop(_: *const ()) {}
+    fn clone(data: *const ()) -> RawWaker {
+        RawWaker::new(data, &VTABLE)
+    }
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+
+    // SAFETY: the vtable's functions ignore their data pointer.
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    let mut context = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+    }
+}
+
+fn load(catalog: &Arc<MasterData>, target: &mut Fake, callbacks: &mut impl LoadCallbacks) -> LoadOutcome {
+    let configured = device(catalog);
+    let request = LoadRequest {
+        device: &configured,
+        master_data: catalog,
+        options: DownloadOptions::APPLICATION,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    block_on(load_device(target, &mut NoNetwork, request, DeviceProgrammingState::default(), callbacks))
+}
+
+#[test]
+fn a_plain_download_runs_on_the_identifying_connection_and_records_the_device() {
+    let catalog = catalog("", SERIAL_RESOURCE);
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 11), vec![0, 0xFA, 0, 0, 0, 23]);
+
+    let outcome = load(&catalog, &mut target, &mut NoCallbacks);
+
+    outcome.result.expect("the download completes");
+
+    // One connection: the procedure's connect reuses the one the load opened.
+    assert_eq!(target.calls, [
+        "credential plain",
+        "connect",
+        "read Index(0) pid 11",
+        "write 0x100 01020304",
+        "disconnect"
+    ]);
+    assert_eq!(outcome.state, DeviceProgrammingState {
+        individual_address_loaded: true,
+        medium_config_loaded: true,
+        application_program_loaded: true,
+        parameters_loaded: true,
+        communication_part_loaded: true,
+        serial_number: Some([0, 0xFA, 0, 0, 0, 23]),
+        used_max_apdu: Some(15),
+        loaded_key: LoadedKey::Unknown,
+        association_entry_size: None,
+        last_valid_sequence: None,
+    });
+}
+
+#[test]
+fn an_unknown_mask_stops_after_the_connection() {
+    let catalog = catalog("", "");
+    let mut target = Fake::new(0x0701);
+    let outcome = load(&catalog, &mut target, &mut NoCallbacks);
+
+    assert!(matches!(outcome.result, Err(LoadError::Profile { ref mask, .. }) if mask == "MV-0701"));
+
+    // The address answered; nothing of the application was loaded.
+    assert!(outcome.state.individual_address_loaded);
+    assert!(!outcome.state.application_program_loaded);
+}
+
+#[test]
+fn a_protected_device_is_authorized_with_the_callers_key() {
+    let catalog = catalog(r#"<Feature Name="AuthorizeLevels" Value="3" />"#, "");
+    let mut target = Fake::new(0x0012);
+    target.keys.insert(0x1122_3344, 1);
+
+    let outcome = load(&catalog, &mut target, &mut Key(Some(0x1122_3344)));
+    outcome.result.expect("the caller's key grants level 1");
+
+    assert_eq!(target.calls[2..4], ["authorize ffffffff", "authorize 11223344"]);
+
+    // The download locks the device with it, so the caller learns it.
+    assert_eq!(outcome.supplied_access_key, Some(0x1122_3344));
+
+    // A wrong key is refused and not reported.
+    let mut target = Fake::new(0x0012);
+    target.keys.insert(0x1122_3344, 1);
+
+    let outcome = load(&catalog, &mut target, &mut Key(Some(0x5566_7788)));
+    assert!(matches!(outcome.result, Err(LoadError::AccessDenied { .. })));
+    assert_eq!(outcome.supplied_access_key, None);
+
+    // Without a key the download is refused before anything is written.
+    let mut target = Fake::new(0x0012);
+    let outcome = load(&catalog, &mut target, &mut Key(None));
+    assert_eq!(outcome.result, Err(LoadError::AccessDenied { level: 15 }));
+    assert!(!target.calls.iter().any(|call| call.starts_with("write")));
+}
+
+#[test]
+fn another_manufacturers_device_is_refused_before_building() {
+    let catalog = catalog("", MANUFACTURER_RESOURCE);
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 12), vec![0x00, 0x01]);
+
+    let outcome = load(&catalog, &mut target, &mut NoCallbacks);
+
+    assert_eq!(outcome.result, Err(LoadError::IncompatibleManufacturer { device: 0x0001, program: 0x00FA }));
+
+    // The program's own manufacturer passes.
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 12), vec![0x00, 0xFA]);
+    load(&catalog, &mut target, &mut NoCallbacks).result.expect("the manufacturers agree");
+}
+
+/// The application's load state and identifier, in memory.
+const PARTIAL_RESOURCES: &str = r#"
+<Resource Name="ApplicationLoadStatus" Access="remote"><Location AddressSpace="StandardMemory" StartAddress="267"/>
+  <ResourceType Length="1"/><AccessRights Read="Runtime" Write="None"/></Resource>
+<Resource Name="ApplicationId" Access="remote"><Location AddressSpace="StandardMemory" StartAddress="260"/>
+  <ResourceType Length="5"/><AccessRights Read="Runtime" Write="None"/></Resource>"#;
+
+/// The configured program's identifier: manufacturer 00FA, number 0001,
+/// version 01.
+const PROGRAM: [u8; 5] = [0x00, 0xFA, 0x00, 0x01, 0x01];
+
+/// A device whose application slot is in `state` and holds `program`.
+fn holding(state: u8, program: [u8; 5]) -> Fake {
+    let mut target = Fake::new(0x0012);
+    target.memory.insert(267, state);
+
+    for (offset, byte) in program.into_iter().enumerate() {
+        target.memory.insert(260 + offset as u32, byte);
+    }
+
+    target
+}
+
+fn load_options(
+    catalog: &Arc<MasterData>,
+    product_options: &str,
+    target: &mut Fake,
+    options: DownloadOptions,
+    callbacks: &mut impl LoadCallbacks,
+) -> LoadOutcome {
+    let configured = device_with(catalog, product_options);
+    let request = LoadRequest {
+        device: &configured,
+        master_data: catalog,
+        options,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    block_on(load_device(target, &mut NoNetwork, request, DeviceProgrammingState::default(), callbacks))
+}
+
+#[test]
+fn a_partial_download_needs_the_configured_program_loaded() {
+    let catalog = catalog("", PARTIAL_RESOURCES);
+    let mut target = holding(1, PROGRAM);
+    let outcome = load_options(&catalog, "", &mut target, DownloadOptions::parameters(), &mut NoCallbacks);
+    outcome.result.expect("the device holds the program");
+
+    assert!(outcome.state.parameters_loaded && !outcome.state.communication_part_loaded);
+
+    // An unloaded slot or another program refuses an explicit partial
+    // download before anything is written.
+    for mut target in [holding(0, PROGRAM), holding(1, [0x00, 0xFA, 0x00, 0x02, 0x01])] {
+        let outcome = load_options(&catalog, "", &mut target, DownloadOptions::parameters(), &mut NoCallbacks);
+
+        assert!(matches!(outcome.result, Err(LoadError::DifferentApplicationLoaded { .. })), "{:?}", outcome.result);
+        assert!(!target.calls.iter().any(|call| call.starts_with("write")));
+    }
+}
+
+#[test]
+fn a_product_preferring_partial_downloads_falls_back_to_full_when_confirmed() {
+    let catalog = catalog("", PARTIAL_RESOURCES);
+    let prefers = r#"<Options PreferPartialDownloadIfApplicationLoaded="true" PromptBeforeFullDownload="true" />"#;
+
+    // Holding the program, the full download runs as a partial one.
+    let mut target = holding(1, PROGRAM);
+    let outcome = load_options(&catalog, prefers, &mut target, DownloadOptions::APPLICATION, &mut NoCallbacks);
+    outcome.result.expect("the partial download runs");
+
+    // Without it, the full download needs the caller's confirmation.
+    let mut target = holding(0, PROGRAM);
+    let outcome = load_options(&catalog, prefers, &mut target, DownloadOptions::APPLICATION, &mut Confirm(false));
+
+    assert_eq!(outcome.result, Err(LoadError::Cancelled));
+
+    let mut target = holding(0, PROGRAM);
+    let outcome = load_options(&catalog, prefers, &mut target, DownloadOptions::APPLICATION, &mut Confirm(true));
+    outcome.result.expect("the confirmed full download runs");
+}
+
+#[test]
+fn a_locking_download_sets_the_keys_from_the_granted_level_to_level_two() {
+    let catalog = catalog(r#"<Feature Name="AuthorizeLevels" Value="3" />"#, "");
+    let configured = device(&catalog);
+
+    let mut target = Fake::new(0x0012);
+    target.keys.insert(NO_KEY, 0);
+
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::APPLICATION | DownloadOptions::LOCK_DEVICE,
+        access_key: Some(0x0BAD_CAFE),
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    block_on(load_device(&mut target, &mut NoNetwork, request, DeviceProgrammingState::default(), &mut NoCallbacks))
+        .result
+        .expect("the unprotected device downloads");
+
+    // The project's key is tried first; the unprotected key grants level 0.
+    let keys: Vec<&str> = target.calls.iter().map(String::as_str).filter(|call| call.starts_with("key")).collect();
+
+    assert_eq!(keys, ["key 0 0badcafe", "key 1 0badcafe", "key 2 0badcafe"]);
+    assert_eq!(target.calls[2..4], ["authorize 0badcafe", "authorize ffffffff"]);
+}
+
+// ------------------------------------------------------------------------
+// Security reconciliation
+// ------------------------------------------------------------------------
+
+const FDSK: [u8; 16] = [0xF0; 16];
+const TOOL_KEY: [u8; 16] = [0x70; 16];
+const SERIAL: [u8; 6] = [0, 0xFA, 0, 0, 0, 23];
+
+/// The secure-capable fixture device; with `secure`, the project wants Data
+/// Secure with its tool key, knowing the FDSK.
+fn secure_device(catalog: &Arc<MasterData>, secure: bool) -> Device {
+    let product = ProductData::from_mtxml_str(
+        &PRODUCT.replace("{options}", "").replace("{secure}", r#" IsSecureEnabled="true""#),
+    )
+    .expect("fixture product parses")
+    .bind_master_data(Arc::clone(catalog))
+    .expect("fixture document binds");
+    let mut keys = ResolvedKeyMaterial::default().with_serial_number(SERIAL).with_fdsk(FDSK);
+
+    if secure {
+        keys = keys.with_tool_key(TOOL_KEY).with_application_security(SecurityConfig::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+
+    Device::new(
+        &product,
+        InstallationConfiguration::new(IndividualAddress::new(1, 1, 23)),
+        &EncodedConfiguration::default(),
+        keys,
+    )
+    .expect("fixture device normalizes")
+}
+
+/// A secure-capable KNXnet/IP product whose IP configuration the tool
+/// manages, with `keys`.
+fn ip_secure_device(catalog: &Arc<MasterData>, keys: ResolvedKeyMaterial) -> Device {
+    let product = ProductData::from_mtxml_str(
+        &PRODUCT.replace("{options}", "").replace("{secure}", r#" IsSecureEnabled="true" IPConfig="Tool""#),
+    )
+    .expect("fixture product parses")
+    .bind_master_data(Arc::clone(catalog))
+    .expect("fixture document binds");
+
+    let mut installation = InstallationConfiguration::new(IndividualAddress::new(1, 1, 23));
+    installation.topology.ip = Some(crate::provider::ToolManagedIpConfiguration::new(
+        zweidraehte_project::ProjectInstallationId::new(1, 1).expect("in range"),
+        zweidraehte_project::IpAssignment::AutomaticDhcp,
+        [224, 0, 23, 12],
+        16,
+    ));
+    Device::new(&product, installation, &EncodedConfiguration::default(), keys).expect("fixture device normalizes")
+}
+
+#[test]
+fn switching_an_ip_secure_device_off_returns_its_ip_security_to_the_factory_state() {
+    let catalog = catalog("", "");
+    let configured =
+        ip_secure_device(&catalog, ResolvedKeyMaterial::default().with_serial_number(SERIAL).with_fdsk(FDSK));
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::APPLICATION,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    let mut target = secure_target(true, Some(TOOL_KEY));
+
+    let state = DeviceProgrammingState { loaded_key: LoadedKey::Key(TOOL_KEY.into()), ..Default::default() };
+    let outcome = block_on(load_device(&mut target, &mut NoNetwork, request, state, &mut NoCallbacks));
+
+    // The rest of the fixture download may fail; the reconciliation is what
+    // is checked.
+    let _ = outcome.result;
+    let calls: Vec<&str> = target.calls.iter().map(String::as_str).collect();
+    let reset = calls.iter().position(|call| *call == "master reset 7").expect("the device is reset");
+
+    let off = calls.iter().position(|call| *call == "mode off").expect("the mode goes off");
+
+    // Every family the device has goes plain, a missing one is skipped,
+    // and the tables return to their factory values before the mode.
+    assert_eq!(calls[reset + 4..off], [
+        "ip family 3 off",
+        "ip family 5 off",
+        "ip pid 92[1] f0",
+        "ip pid 97[0] 00",
+        "ip pid 93[0] 00",
+        "ip pid 93[1] e9",
+    ]);
+}
+
+#[test]
+fn over_ip_routing_an_ip_configuration_change_runs_as_a_network_download_of_the_device_where_it_is() {
+    let catalog = catalog("", "");
+    let keys = ResolvedKeyMaterial::default().with_serial_number(SERIAL).with_fdsk(FDSK).with_tool_key(TOOL_KEY);
+    let configured = ip_secure_device(&catalog, keys);
+    let run = |ip_routing: bool| {
+        let request = LoadRequest {
+            device: &configured,
+            master_data: &catalog,
+            options: DownloadOptions::IP_CONFIGURATION,
+            access_key: None,
+            local: Domain::new(Medium::Ip, None),
+            path: &DIRECT,
+            ip_routing,
+        };
+        let mut network =
+            Network { serials: HashMap::from([(SERIAL, TARGET)]), sync_keys: vec![TOOL_KEY], ..Default::default() };
+        let state = DeviceProgrammingState {
+            serial_number: Some(SERIAL),
+            loaded_key: LoadedKey::Key(TOOL_KEY.into()),
+            ..Default::default()
+        };
+        let mut target = secure_target(true, Some(TOOL_KEY));
+        let _ = block_on(load_device(&mut target, &mut network, request, state, &mut NoCallbacks));
+        network.calls
+    };
+
+    // The device is taken by its known serial number at its address, with
+    // no check of that address, and synchronised under its key.
+    assert_eq!(run(true)[..2], ["serial?", "sync key 70"]);
+
+    // Through an interface the same request touches no network service.
+    assert!(run(false).is_empty());
+}
+
+/// A secure-capable device with its serial number, answering `key`.
+fn secure_target(on: bool, key: Option<[u8; 16]>) -> Fake {
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 11), SERIAL.to_vec());
+    target.security_on = on;
+    target.device_key = key;
+    target.fdsk = Some(FDSK);
+
+    target
+}
+
+fn load_secure(
+    secure: bool,
+    target: &mut Fake,
+    state: DeviceProgrammingState,
+    callbacks: &mut impl LoadCallbacks,
+) -> LoadOutcome {
+    load_secure_with(DownloadOptions::APPLICATION, &mut NoNetwork, secure, target, state, callbacks)
+}
+
+fn load_secure_with(
+    options: DownloadOptions,
+    network: &mut impl NetworkConfiguration,
+    secure: bool,
+    target: &mut Fake,
+    state: DeviceProgrammingState,
+    callbacks: &mut impl LoadCallbacks,
+) -> LoadOutcome {
+    let catalog = catalog("", "");
+    let configured = secure_device(&catalog, secure);
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    block_on(load_device(target, network, request, state, callbacks))
+}
+
+/// Credential used to open the download's management connection.
+fn download_credential(target: &Fake) -> &str {
+    let connect = target.calls.iter().rposition(|call| call == "connect").expect("the download connects");
+    &target.calls[connect - 1]
+}
+
+/// The calls up to the download's own connection and its credential.
+fn reconciliation(target: &Fake) -> Vec<&str> {
+    let end = target.calls.iter().rposition(|call| call == "connect").expect("the download connects");
+    target.calls[..end - 1].iter().map(String::as_str).collect()
+}
+
+#[test]
+fn a_plain_device_that_should_stay_plain_needs_no_key() {
+    let mut target = secure_target(false, Some(FDSK));
+    let outcome = load_secure(false, &mut target, DeviceProgrammingState::default(), &mut NoCallbacks);
+    outcome.result.expect("the plain download completes");
+
+    assert_eq!(reconciliation(&target), [
+        "credential plain",
+        "connect",
+        "read Index(0) pid 11",
+        "disconnect",
+        "credential plain",
+        "connect",
+        "mode?",
+        "disconnect"
+    ]);
+    assert_eq!(outcome.state.loaded_key, LoadedKey::None);
+}
+
+#[test]
+fn switching_security_on_tries_the_fdsk_then_writes_the_tool_key() {
+    let mut target = secure_target(false, Some(FDSK));
+    let outcome = load_secure(true, &mut target, DeviceProgrammingState::default(), &mut NoCallbacks);
+    outcome.result.expect("the secured download completes");
+
+    // A device that should be secured skips the plain mode check.
+    assert_eq!(reconciliation(&target)[..4], ["credential plain", "connect", "read Index(0) pid 11", "disconnect"]);
+    assert_eq!(reconciliation(&target)[4..], [
+        "credential key f0",
+        "connect",
+        "mode?",
+        "mode on",
+        "tool key 70",
+        "disconnect"
+    ]);
+    assert_eq!(download_credential(&target), "credential key 70");
+    assert!(target.security_on);
+    assert_eq!(outcome.state.loaded_key, LoadedKey::Key(TOOL_KEY.into()));
+
+    // A load of a device already at its address leaves its sending
+    // sequence number alone.
+    assert_eq!(outcome.state.last_valid_sequence, None);
+}
+
+/// A secured load that also gives the device its address, found by its
+/// serial number already at that address.
+/// 2^37 + 5 milliseconds after 2018-01-05 UTC, the origin of the default
+/// sending sequence number.
+const PINNED_SEQUENCE: u64 = (1 << 37) + 5;
+
+/// Callbacks that decline everything and pin the clock.
+struct PinnedClock;
+
+impl LoadCallbacks for PinnedClock {
+    fn now(&mut self) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + Duration::from_secs(1_515_110_400) + Duration::from_millis(PINNED_SEQUENCE)
+    }
+
+    async fn access_key(&mut self, _level: u8) -> Option<u32> {
+        None
+    }
+
+    async fn confirm_full_download(&mut self) -> bool {
+        false
+    }
+
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
+        false
+    }
+
+    async fn unload_conflicting_device(&mut self, _address: IndividualAddress) -> bool {
+        false
+    }
+}
+
+fn load_secure_with_address(target: &mut Fake, state: DeviceProgrammingState) -> LoadOutcome {
+    let mut network =
+        Network { serials: HashMap::from([(SERIAL, TARGET)]), sync_keys: vec![FDSK], ..Default::default() };
+    let options = DownloadOptions::APPLICATION
+        | DownloadOptions::INDIVIDUAL_ADDRESS
+        | DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID;
+    load_secure_with(options, &mut network, true, target, state, &mut PinnedClock)
+}
+
+#[test]
+fn securing_a_device_while_loading_its_address_raises_its_sending_sequence_number() {
+    let mut target = secure_target(false, Some(FDSK));
+    let outcome = load_secure_with_address(&mut target, DeviceProgrammingState::default());
+    outcome.result.expect("the secured download completes");
+
+    let calls = reconciliation(&target);
+    let mode = calls.iter().position(|call| *call == "mode on").expect("security is switched on");
+
+    assert_eq!(calls[mode..mode + 3], ["mode on", "tool key 70", "sequence"]);
+
+    // The device sends the default next; the one before it is the last
+    // its receivers may have seen.
+    assert_eq!(outcome.state.last_valid_sequence, Some(PINNED_SEQUENCE - 1));
+}
+
+/// A secured device the project runs plainly is switched off while its
+/// address is loaded. It then holds no active tool key, so the download
+/// that follows connects plainly, not under the key the address session ran
+/// with.
+#[test]
+fn a_device_switched_off_while_loading_its_address_is_downloaded_plainly() {
+    let mut target = secure_target(true, Some(FDSK));
+    let mut network =
+        Network { serials: HashMap::from([(SERIAL, TARGET)]), sync_keys: vec![FDSK], ..Default::default() };
+    let options = DownloadOptions::APPLICATION
+        | DownloadOptions::INDIVIDUAL_ADDRESS
+        | DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID;
+    let outcome = load_secure_with(
+        options,
+        &mut network,
+        false,
+        &mut target,
+        DeviceProgrammingState::default(),
+        &mut NoCallbacks,
+    );
+    outcome.result.expect("the plain download completes");
+
+    let calls = reconciliation(&target);
+    assert_eq!(calls[..2], ["credential key f0", "connect"]);
+
+    let off = calls.iter().position(|call| *call == "mode off").expect("security is switched off");
+    assert_eq!(calls[off..off + 3], ["mode off", "tool key f0", "master reset 7"]);
+    assert_eq!(download_credential(&target), "credential plain");
+    assert_eq!(outcome.state.loaded_key, LoadedKey::None);
+}
+
+#[test]
+fn a_device_known_to_send_beyond_the_default_keeps_its_sequence_number() {
+    let mut target = secure_target(false, Some(FDSK));
+    let state = DeviceProgrammingState { last_valid_sequence: Some(0xFFFF_FFFF_FF00), ..Default::default() };
+    let outcome = load_secure_with_address(&mut target, state);
+    outcome.result.expect("the secured download completes");
+
+    assert!(!target.calls.iter().any(|call| call == "sequence"));
+    assert_eq!(outcome.state.last_valid_sequence, Some(0xFFFF_FFFF_FF00));
+}
+
+#[test]
+fn a_secured_device_under_its_known_key_is_identified_and_checked_under_it() {
+    let mut target = secure_target(true, Some(TOOL_KEY));
+    let state = DeviceProgrammingState { loaded_key: LoadedKey::Key(TOOL_KEY.into()), ..Default::default() };
+    let outcome = load_secure(true, &mut target, state, &mut NoCallbacks);
+    outcome.result.expect("the secured download completes");
+
+    // The device answers only under its key, so the plain identification
+    // is skipped; already secured under the wanted key, it needs no trials.
+    assert_eq!(reconciliation(&target), [
+        "credential key 70",
+        "connect",
+        "read Index(0) pid 11",
+        "disconnect",
+        "credential key 70",
+        "connect",
+        "mode?",
+        "disconnect"
+    ]);
+    assert_eq!(outcome.state.loaded_key, LoadedKey::Key(TOOL_KEY.into()));
+}
+
+#[test]
+fn a_device_answering_no_key_fails_after_trying_each_once() {
+    let mut target = secure_target(true, Some([0x99; 16]));
+    let outcome = load_secure(true, &mut target, DeviceProgrammingState::default(), &mut NoCallbacks);
+    assert_eq!(outcome.result, Err(LoadError::KeyDidNotWork));
+
+    let tried: Vec<&str> =
+        target.calls.iter().map(String::as_str).filter(|call| call.starts_with("credential key")).collect();
+
+    assert_eq!(tried, ["credential key f0", "credential key 70"]);
+    assert!(!target.calls.iter().any(|call| call.starts_with("write") || call.starts_with("tool key")));
+}
+
+#[test]
+fn switching_security_off_resets_the_device_to_its_fdsk_and_reloads_in_full() {
+    let mut target = secure_target(true, Some(TOOL_KEY));
+    let state = DeviceProgrammingState { loaded_key: LoadedKey::Key(TOOL_KEY.into()), ..Default::default() };
+    let outcome = load_secure(false, &mut target, state, &mut NoCallbacks);
+    outcome.result.expect("the plain download completes");
+
+    assert_eq!(reconciliation(&target)[8..], [
+        "credential key 70",
+        "connect",
+        "mode?",
+        "master reset 7",
+        "disconnect",
+        "credential key f0",
+        "connect",
+        "mode off",
+        "tool key f0",
+        "disconnect",
+    ]);
+    assert_eq!(download_credential(&target), "credential plain");
+    assert!(!target.security_on);
+    assert_eq!(outcome.state.loaded_key, LoadedKey::None);
+}
+
+#[test]
+fn a_replaced_device_is_programmed_only_when_the_caller_agrees() {
+    let mut target = secure_target(false, Some(FDSK));
+    let state = DeviceProgrammingState { serial_number: Some([0, 0xFA, 0, 0, 0, 1]), ..Default::default() };
+    let outcome = load_secure(false, &mut target, state, &mut NoCallbacks);
+
+    assert_eq!(
+        outcome.result,
+        Err(LoadError::ReplacementDeclined { previous: [0, 0xFA, 0, 0, 0, 1], current: SERIAL })
+    );
+    assert!(!target.calls.iter().any(|call| call.starts_with("write")));
+}
+
+// ------------------------------------------------------------------------
+// Individual address programming
+// ------------------------------------------------------------------------
+
+/// A bus of devices by address, some in programming mode, some known by
+/// serial number.
+#[derive(Default)]
+struct Network {
+    programming: Vec<IndividualAddress>,
+    present: Vec<IndividualAddress>,
+    serials: HashMap<[u8; 6], IndividualAddress>,
+    /// The serial number the devices in programming mode report.
+    programming_serial: Option<[u8; 6]>,
+    /// The domain the devices in programming mode report with their
+    /// address, scan by scan; later scans repeat the last.
+    programming_domains: Vec<Option<OpenMediumDomainAddress>>,
+    /// The keys a system-broadcast synchronisation succeeds under.
+    sync_keys: Vec<[u8; 16]>,
+    /// The next sending sequence number of each secure peer that answers.
+    sequences: HashMap<IndividualAddress, u64>,
+    calls: Vec<String>,
+    /// The form of each broadcast whose form the load chooses, with the SBC
+    /// flag of a synchronisation.
+    forms: Vec<(&'static str, crate::path::BroadcastForm, Option<bool>)>,
+}
+
+impl NetworkConfiguration for Network {
+    async fn open_path(&mut self, path: &OpenedPath) -> AccessResult<()> {
+        let actions: Vec<String> =
+            path.couplers.iter().map(|opened| format!("{} {:?}", opened.coupler.address, opened.action)).collect();
+        self.calls.push(format!("open {}", actions.join(", ")));
+
+        Ok(())
+    }
+
+    async fn close_for_system_broadcast(&mut self, coupler: IndividualAddress) -> AccessResult<()> {
+        self.calls.push(format!("close system broadcast {coupler}"));
+        Ok(())
+    }
+
+    async fn close_path(&mut self) -> AccessResult<()> {
+        self.calls.push("close".into());
+        Ok(())
+    }
+
+    async fn programming_mode_devices(
+        &mut self,
+        scan: ProgrammingModeScan,
+        _wait_ms: u32,
+        form: crate::path::BroadcastForm,
+    ) -> AccessResult<Vec<ProgrammingModeDevice>> {
+        let (serial, domain) = match scan {
+            ProgrammingModeScan::Address => {
+                self.calls.push("scan".into());
+                (None, None)
+            }
+            ProgrammingModeScan::Serial => {
+                self.calls.push("serial scan".into());
+                self.forms.push(("serial scan", form, None));
+
+                // Without a serial number to report, no device answers.
+                let Some(serial) = self.programming_serial else { return Ok(Vec::new()) };
+
+                (Some(serial), None)
+            }
+            ProgrammingModeScan::Domain => {
+                self.calls.push("domain scan".into());
+                self.forms.push(("domain scan", form, None));
+
+                let domain = if self.programming_domains.len() > 1 {
+                    self.programming_domains.remove(0)
+                } else {
+                    self.programming_domains.first().copied().flatten()
+                };
+
+                (None, domain)
+            }
+        };
+
+        Ok(self.programming.iter().map(|address| ProgrammingModeDevice { address: *address, serial, domain }).collect())
+    }
+
+    async fn is_present(&mut self, address: IndividualAddress) -> AccessResult<bool> {
+        self.calls.push(format!("present {address}"));
+
+        // The device being loaded answers once it has the address.
+        Ok(self.present.contains(&address)
+            || self.programming.contains(&address)
+            || self.serials.values().any(|current| *current == address))
+    }
+
+    async fn address_of_serial(&mut self, serial: [u8; 6]) -> AccessResult<Option<IndividualAddress>> {
+        self.calls.push("serial?".into());
+        Ok(self.serials.get(&serial).copied())
+    }
+
+    async fn write_address(&mut self, address: IndividualAddress) -> AccessResult<()> {
+        self.calls.push(format!("write {address}"));
+
+        for programming in &mut self.programming {
+            *programming = address;
+        }
+
+        Ok(())
+    }
+
+    async fn write_domain(&mut self, domain: OpenMediumDomainAddress) -> AccessResult<()> {
+        self.calls.push(format!("write domain {domain:?}"));
+        Ok(())
+    }
+
+    async fn synchronize_by_serial(
+        &mut self,
+        _serial: [u8; 6],
+        _current: IndividualAddress,
+        key: [u8; 16],
+        system_broadcast: bool,
+        form: crate::path::BroadcastForm,
+    ) -> AccessResult<()> {
+        self.calls.push(format!("sync key {:02x}", key[0]));
+        self.forms.push(("sync", form, Some(system_broadcast)));
+
+        if self.sync_keys.contains(&key) {
+            Ok(())
+        } else {
+            Err(AccessError::new(AccessErrorKind::NoSecureResponse, "no answer"))
+        }
+    }
+
+    async fn write_address_by_serial(
+        &mut self,
+        serial: [u8; 6],
+        address: IndividualAddress,
+        key: Option<[u8; 16]>,
+    ) -> AccessResult<()> {
+        match key {
+            Some(key) => self.calls.push(format!("write {address} by serial key {:02x}", key[0])),
+            None => self.calls.push(format!("write {address} by serial")),
+        }
+
+        self.serials.insert(serial, address);
+
+        for programming in &mut self.programming {
+            *programming = address;
+        }
+
+        Ok(())
+    }
+
+    async fn write_domain_by_serial(
+        &mut self,
+        _serial: [u8; 6],
+        domain: crate::access::SerialDomainAddress,
+        key: Option<[u8; 16]>,
+        form: crate::path::BroadcastForm,
+    ) -> AccessResult<()> {
+        self.forms.push(("domain by serial", form, None));
+
+        let mut octets = vec![0; domain.encoded_len()];
+        domain.write(&mut octets);
+
+        match key {
+            Some(key) => self.calls.push(format!("domain {octets:02x?} by serial key {:02x}", key[0])),
+            None => self.calls.push(format!("domain {octets:02x?} by serial")),
+        }
+
+        Ok(())
+    }
+
+    async fn restart_device(&mut self, address: IndividualAddress) -> AccessResult<()> {
+        self.calls.push(format!("restart {address}"));
+
+        // A restart ends programming mode.
+        self.programming.retain(|programming| *programming != address);
+
+        Ok(())
+    }
+
+    async fn read_sequence_number(
+        &mut self,
+        peer: IndividualAddress,
+        key: [u8; 16],
+        _serial: Option<[u8; 6]>,
+    ) -> AccessResult<u64> {
+        self.calls.push(format!("sequence {peer} key {:02x}", key[0]));
+        self.sequences.get(&peer).copied().ok_or_else(|| unavailable(format!("{peer}")))
+    }
+}
+
+/// BCU 1 programming mode: bit 0 of the system status at 60h.
+const PROGRAMMING_MODE_RESOURCE: &str = r#"<Resource Name="ProgrammingMode" Access="remote">
+  <Location AddressSpace="StandardMemory" StartAddress="96"/>
+  <ResourceType Length="1" Flavour="ProgrammingMode_Bcu1"/><AccessRights Read="Runtime" Write="Configuration"/></Resource>"#;
+
+const TARGET: IndividualAddress = IndividualAddress::new(1, 1, 23);
+const FACTORY: IndividualAddress = IndividualAddress::new(15, 15, 255);
+
+fn load_network(
+    network: &mut Network,
+    target: &mut Fake,
+    options: DownloadOptions,
+    state: DeviceProgrammingState,
+) -> LoadOutcome {
+    load_network_with(network, target, options, state, &mut NoCallbacks)
+}
+
+fn load_network_with(
+    network: &mut Network,
+    target: &mut Fake,
+    options: DownloadOptions,
+    state: DeviceProgrammingState,
+    callbacks: &mut impl LoadCallbacks,
+) -> LoadOutcome {
+    let catalog = catalog("", PROGRAMMING_MODE_RESOURCE);
+    let configured = device(&catalog);
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    block_on(load_device(target, network, request, state, callbacks))
+}
+
+#[test]
+fn a_device_in_programming_mode_gets_its_address_and_leaves_programming_mode() {
+    let mut network = Network { programming: vec![FACTORY], ..Default::default() };
+    let mut target = Fake::new(0x0012);
+
+    // Programming mode on, with even parity in bit 7.
+    target.memory.insert(0x60, 0x81);
+
+    let options = DownloadOptions::APPLICATION | DownloadOptions::INDIVIDUAL_ADDRESS;
+    let outcome = load_network(&mut network, &mut target, options, DeviceProgrammingState::default());
+    outcome.result.expect("the address and application load");
+
+    // The address is checked before the button is
+    // awaited, and written without reading it back; a restart then ends
+    // programming mode and the device is awaited at its new address.
+    assert_eq!(network.calls, ["present 1.1.23", "scan", "write 1.1.23", "present 1.1.23"]);
+    assert_eq!(target.calls, [
+        "credential plain",
+        "connect",
+        "restart",
+        "disconnect",
+        "credential plain",
+        "connect",
+        "write 0x100 01020304",
+        "disconnect"
+    ]);
+    assert!(outcome.state.individual_address_loaded);
+}
+
+#[test]
+fn a_network_load_of_a_device_without_a_domain_loads_only_its_address() {
+    let mut network = Network { programming: vec![FACTORY], ..Default::default() };
+    let mut target = Fake::new(0x0012);
+    target.memory.insert(0x60, 0x81);
+
+    let options = DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION;
+    let outcome = load_network(&mut network, &mut target, options, DeviceProgrammingState::default());
+    outcome.result.expect("a twisted-pair line has no domain address to load");
+
+    assert_eq!(network.calls, ["present 1.1.23", "scan", "write 1.1.23", "present 1.1.23"]);
+    assert!(outcome.state.individual_address_loaded);
+}
+
+#[test]
+fn an_occupied_address_or_ambiguous_programming_mode_stops_before_writing() {
+    let mut network = Network { programming: vec![FACTORY], present: vec![TARGET], ..Default::default() };
+    let outcome =
+        load_network(&mut network, &mut Fake::new(0x0012), DownloadOptions::individual_address(), Default::default());
+
+    assert_eq!(outcome.result, Err(LoadError::AddressOccupied { address: TARGET }));
+
+    assert!(!network.calls.iter().any(|call| call.starts_with("write")));
+
+    let mut network = Network { programming: vec![FACTORY, IndividualAddress::new(1, 1, 9)], ..Default::default() };
+    let outcome =
+        load_network(&mut network, &mut Fake::new(0x0012), DownloadOptions::individual_address(), Default::default());
+
+    assert_eq!(outcome.result, Err(LoadError::MultipleDevicesInProgrammingMode { count: 2 }));
+
+    assert!(!network.calls.iter().any(|call| call.starts_with("write")));
+}
+
+#[test]
+fn a_known_serial_number_addresses_the_device_without_its_button() {
+    let mut network = Network { serials: HashMap::from([(SERIAL, FACTORY)]), ..Default::default() };
+    let mut target = Fake::new(0x0012);
+    let state = DeviceProgrammingState { serial_number: Some(SERIAL), ..Default::default() };
+    let options = DownloadOptions::individual_address() | DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID;
+    let outcome = load_network(&mut network, &mut target, options, state);
+    outcome.result.expect("the address loads");
+
+    assert_eq!(network.calls, ["present 1.1.23", "serial?", "write 1.1.23 by serial"]);
+
+    // An address-only download builds nothing, but the address session
+    // still identifies and restarts the device; only a download that
+    // follows waits for it to answer again.
+    assert_eq!(target.calls, ["credential plain", "connect", "restart", "disconnect"]);
+}
+
+#[test]
+fn the_default_wait_for_the_programming_button_gives_up_after_two_minutes() {
+    let mut network = Network::default();
+    let outcome =
+        load_network(&mut network, &mut Fake::new(0x0012), DownloadOptions::individual_address(), Default::default());
+
+    assert_eq!(outcome.result, Err(LoadError::NoDeviceInProgrammingMode));
+
+    // The address check, then one scan a second, counted rather than timed.
+    assert_eq!(network.calls.len(), 121);
+}
+
+#[test]
+fn an_rf_device_is_found_by_its_serial_number_and_gets_its_domain_before_its_address() {
+    let catalog = catalog("", PROGRAMMING_MODE_RESOURCE);
+    let mut configured = device(&catalog);
+    configured.topology.domain_address = Some(zweidraehte_project::DomainAddress::Rf([1, 2, 3, 4, 5, 6]));
+
+    let mut network = Network { programming: vec![FACTORY], programming_serial: Some(SERIAL), ..Default::default() };
+    let mut target = Fake::new(0x0012);
+    target.memory.insert(0x60, 0x81);
+
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::individual_address(),
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    let outcome = block_on(load_device(&mut target, &mut network, request, Default::default(), &mut NoCallbacks));
+    outcome.result.expect("the domain and address load");
+
+    // The device is scanned by its serial number, as every RF device is,
+    // and gets its domain whatever domain it had.
+    assert_eq!(network.calls, [
+        "present 1.1.23",
+        "serial scan",
+        "domain [01, 02, 03, 04, 05, 06] by serial",
+        "write 1.1.23 by serial"
+    ]);
+}
+
+#[test]
+fn an_rf_device_is_sent_system_broadcasts_only_from_an_rf_interface() {
+    use crate::path::BroadcastForm::{Ordinary, System};
+
+    let catalog = catalog("", PROGRAMMING_MODE_RESOURCE);
+    let mut configured = device(&catalog);
+    configured.topology.domain_address = Some(zweidraehte_project::DomainAddress::Rf([1, 2, 3, 4, 5, 6]));
+
+    for (local_medium, form) in [(Medium::Tp1, Ordinary), (Medium::Rf, System)] {
+        let mut network =
+            Network { programming: vec![FACTORY], programming_serial: Some(SERIAL), ..Default::default() };
+        let mut target = Fake::new(0x0012);
+        target.memory.insert(0x60, 0x81);
+
+        let request = LoadRequest {
+            device: &configured,
+            master_data: &catalog,
+            options: DownloadOptions::individual_address(),
+            access_key: None,
+            local: Domain::new(local_medium, None),
+            path: &DIRECT,
+            ip_routing: false,
+        };
+        let outcome = block_on(load_device(&mut target, &mut network, request, Default::default(), &mut NoCallbacks));
+        outcome.result.expect("the domain and address load");
+
+        // From TP1, a coupler would have to convert; with no coupler on the
+        // way the tool's own broadcasts stay ordinary.
+        assert_eq!(network.forms, [("serial scan", form, None), ("domain by serial", form, None)], "{local_medium:?}");
+    }
+}
+
+#[test]
+fn a_tp1_device_is_never_sent_system_broadcasts() {
+    let catalog = catalog("", PROGRAMMING_MODE_RESOURCE);
+    let configured = device(&catalog);
+
+    let mut network = Network { programming: vec![FACTORY], programming_serial: Some(SERIAL), ..Default::default() };
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::individual_address(),
+        access_key: None,
+        local: Domain::new(Medium::Rf, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    let mut target = Fake::new(0x0012);
+    target.memory.insert(0x60, 0x81);
+    block_on(load_device(&mut target, &mut network, request, Default::default(), &mut NoCallbacks))
+        .result
+        .expect("the address loads");
+
+    assert!(network.forms.iter().all(|(_, form, _)| *form == crate::path::BroadcastForm::Ordinary));
+}
+
+/// A coupler at `address` between `primary` and `secondary`, passed
+/// `downwards` or not.
+fn path_coupler(address: IndividualAddress, primary: Medium, secondary: Medium, downwards: bool) -> PathCoupler {
+    PathCoupler {
+        address,
+        primary,
+        secondary,
+        downwards,
+        features: CouplerFeatures::default(),
+        segment_coupler: false,
+        tool_key: None,
+        access_key: None,
+    }
+}
+
+const RF_COUPLER: IndividualAddress = IndividualAddress::new(1, 1, 0);
+
+#[test]
+fn the_couplers_to_an_rf_device_are_opened_around_its_addressing_and_converted_for_it() {
+    let catalog = catalog("", PROGRAMMING_MODE_RESOURCE);
+    let mut configured = device(&catalog);
+    configured.topology.domain_address = Some(zweidraehte_project::DomainAddress::Rf([1, 2, 3, 4, 5, 6]));
+
+    let path = CommunicationPath { couplers: vec![path_coupler(RF_COUPLER, Medium::Tp1, Medium::Rf, true)] };
+    let mut network = Network { programming: vec![FACTORY], programming_serial: Some(SERIAL), ..Default::default() };
+    let mut target = Fake::new(0x0012);
+    target.memory.insert(0x60, 0x81);
+
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::individual_address(),
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &path,
+        ip_routing: false,
+    };
+    block_on(load_device(&mut target, &mut network, request, Default::default(), &mut NoCallbacks))
+        .result
+        .expect("the domain and address load");
+
+    // The media coupler turns the tool's ordinary broadcasts into system
+    // broadcasts, so the tool sends them ordinary.
+    assert_eq!(network.calls, [
+        "open 1.1.0 Some(SystemBroadcast)",
+        "present 1.1.23",
+        "serial scan",
+        "domain [01, 02, 03, 04, 05, 06] by serial",
+        "write 1.1.23 by serial",
+        "close"
+    ]);
+    assert!(network.forms.iter().all(|(_, form, _)| *form == crate::path::BroadcastForm::Ordinary));
+}
+
+#[test]
+fn an_opened_path_is_closed_when_the_addressing_fails() {
+    let catalog = catalog("", PROGRAMMING_MODE_RESOURCE);
+    let configured = device(&catalog);
+
+    // A TP1 device behind an RF segment: the coupler only forwards
+    // broadcasts for it.
+    let path = CommunicationPath { couplers: vec![path_coupler(RF_COUPLER, Medium::Tp1, Medium::Rf, false)] };
+    let mut network = Network::default();
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::individual_address(),
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &path,
+        ip_routing: false,
+    };
+    let outcome =
+        block_on(load_device(&mut Fake::new(0x0012), &mut network, request, Default::default(), &mut NoCallbacks));
+
+    assert_eq!(outcome.result, Err(LoadError::NoDeviceInProgrammingMode));
+    assert_eq!(network.calls.first().map(String::as_str), Some("open 1.1.0 Some(Broadcast)"));
+    assert_eq!(network.calls.last().map(String::as_str), Some("close"));
+}
+
+#[test]
+fn a_path_that_opens_nothing_is_neither_opened_nor_closed() {
+    let catalog = catalog("", PROGRAMMING_MODE_RESOURCE);
+    let configured = device(&catalog);
+
+    let path = CommunicationPath { couplers: vec![path_coupler(RF_COUPLER, Medium::Tp1, Medium::Tp1, true)] };
+    let mut network = Network { programming: vec![FACTORY], ..Default::default() };
+    let mut target = Fake::new(0x0012);
+    target.memory.insert(0x60, 0x81);
+
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::individual_address(),
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &path,
+        ip_routing: false,
+    };
+    block_on(load_device(&mut target, &mut network, request, Default::default(), &mut NoCallbacks))
+        .result
+        .expect("the address loads");
+
+    assert!(!network.calls.iter().any(|call| call.starts_with("open") || call == "close"));
+}
+
+#[test]
+fn the_ip_router_on_the_way_stops_converting_once_a_knx_ip_device_has_its_new_domain() {
+    let mut ip_router = path_coupler(IndividualAddress::new(1, 0, 0), Medium::Ip, Medium::Tp1, false);
+    ip_router.features.ip_system_broadcast = true;
+
+    let path = CommunicationPath { couplers: vec![ip_router] };
+    let mut network = Network { serials: HashMap::from([(SERIAL, FACTORY)]), ..Default::default() };
+    ip_domain_load_over(&mut network, false, None, r#"<Options SupportsIpSystemBroadcast="true" />"#, &path)
+        .expect("the domain and address load");
+
+    // The load opens the path around the addressing; within it, the router
+    // stops converting as soon as the device has its new domain.
+    assert_eq!(network.calls, [
+        "present 1.1.23",
+        "serial?",
+        "domain [e0, 00, 17, 0c] by serial",
+        "close system broadcast 1.0.0",
+        "serial?",
+        "write 1.1.23 by serial"
+    ]);
+}
+
+/// BCU 1 PL110's power-line configuration byte at 101h.
+const PL_CONFIGURATION_RESOURCE: &str = r#"<Resource Name="ReConfig" Access="remote local1">
+  <Location AddressSpace="StandardMemory" StartAddress="257"/>
+  <ResourceType Length="1" Flavour="ReConfig_Bcu1PL"/><AccessRights Read="Runtime" Write="Configuration"/></Resource>"#;
+
+/// The network load of the fixture program on a PL110 mask, found by its
+/// programming button.
+fn load_pl110_network(network: &mut Network, target: &mut Fake) -> LoadOutcome {
+    let xml = MASTER_DATA
+        .replace("{features}", "")
+        .replace("{resources}", &format!("{PROGRAMMING_MODE_RESOURCE}{PL_CONFIGURATION_RESOURCE}"))
+        .replace(r#"MediumTypeRefId="MT-0""#, r#"MediumTypeRefId="MT-1""#);
+    let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+
+    let configured = device(&catalog);
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::NETWORK_CONFIGURATION,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    block_on(load_device(target, network, request, Default::default(), &mut NoCallbacks))
+}
+
+#[test]
+fn a_pl110_device_reports_its_domain_in_programming_mode_and_gets_its_power_line_configuration() {
+    // The first scan's domain answer is lost; the scan is repeated once.
+    let pl = Some(OpenMediumDomainAddress::Pl(7));
+    let mut network = Network { programming: vec![FACTORY], programming_domains: vec![None, pl], ..Default::default() };
+    let mut target = Fake::new(0x0012);
+    target.memory.insert(0x101, 0x40);
+
+    let outcome = load_pl110_network(&mut network, &mut target);
+    outcome.result.expect("the address loads");
+
+    // The project describes no PL110 domain, so none is written.
+    assert_eq!(network.calls, ["present 1.1.23", "domain scan", "domain scan", "write 1.1.23", "present 1.1.23"]);
+
+    // On the address session, before the restart, the configuration byte
+    // keeps its other bits and is marked as on a domain without a
+    // repeater, not being one.
+    assert_eq!(target.calls, [
+        "credential plain",
+        "connect",
+        "read 0x101 1",
+        "write 0x101 54",
+        "restart",
+        "disconnect",
+        "credential plain",
+        "connect",
+        "disconnect"
+    ]);
+}
+
+#[test]
+fn a_pl110_domain_scan_is_repeated_only_while_no_device_reports_a_domain() {
+    let mut network = Network {
+        programming: vec![FACTORY],
+        programming_domains: vec![Some(OpenMediumDomainAddress::Pl(7))],
+        ..Default::default()
+    };
+    load_pl110_network(&mut network, &mut Fake::new(0x0012)).result.expect("the address loads");
+
+    assert_eq!(network.calls, ["present 1.1.23", "domain scan", "write 1.1.23", "present 1.1.23"]);
+
+    // Neither scan reported one: the first scan's answers stand.
+    let mut network = Network { programming: vec![FACTORY], ..Default::default() };
+    load_pl110_network(&mut network, &mut Fake::new(0x0012)).result.expect("the address loads");
+
+    assert_eq!(network.calls, ["present 1.1.23", "domain scan", "domain scan", "write 1.1.23", "present 1.1.23"]);
+}
+
+/// A KNXnet/IP device whose IP configuration the tool manages, on routing
+/// multicast address 224.0.23.12, found by its known serial number.
+fn ip_domain_load(
+    network: &mut Network,
+    secure: bool,
+    key: Option<[u8; 16]>,
+) -> Result<super::network::Addressed, LoadError> {
+    ip_domain_load_over(network, secure, key, "", &DIRECT)
+}
+
+/// [`ip_domain_load`] of a product with `options`, over `path`.
+fn ip_domain_load_over(
+    network: &mut Network,
+    secure: bool,
+    key: Option<[u8; 16]>,
+    options: &str,
+    path: &CommunicationPath,
+) -> Result<super::network::Addressed, LoadError> {
+    let catalog = catalog("", PROGRAMMING_MODE_RESOURCE);
+
+    let secure_attribute = if secure { r#" IsSecureEnabled="true""# } else { "" };
+
+    let product = ProductData::from_mtxml_str(
+        &PRODUCT.replace("{options}", options).replace("{secure}", &format!(r#" IPConfig="Tool"{secure_attribute}"#)),
+    )
+    .expect("fixture product parses")
+    .bind_master_data(Arc::clone(&catalog))
+    .expect("fixture document binds");
+
+    let mut installation = InstallationConfiguration::new(TARGET);
+    let mut ip = crate::provider::ToolManagedIpConfiguration::new(
+        zweidraehte_project::ProjectInstallationId::new(1, 1).expect("in range"),
+        zweidraehte_project::IpAssignment::AutomaticDhcp,
+        [224, 0, 23, 12],
+        16,
+    );
+    let mut keys = ResolvedKeyMaterial::default();
+
+    if secure {
+        ip.security = Some(zweidraehte_project::IpSecurityIntent {
+            routing: zweidraehte_project::IpServiceSecurity::Secure,
+            device_management: zweidraehte_project::IpServiceSecurity::Plain,
+            tunnelling: zweidraehte_project::IpServiceSecurity::Plain,
+            multicast_latency_tolerance_ms: 1000,
+            sync_latency_fraction: 8,
+            tunnelling_users: Vec::new(),
+        });
+        keys = keys.with_ip_secure(crate::provider::ResolvedIpSecureConfiguration::new().with_backbone_key([0x55; 16]));
+    }
+
+    installation.topology.ip = Some(ip);
+
+    let configured =
+        Device::new(&product, installation, &EncodedConfiguration::default(), keys).expect("fixture device normalizes");
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::individual_address() | DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path,
+        ip_routing: false,
+    };
+    let mut state = DeviceProgrammingState { serial_number: Some(SERIAL), ..Default::default() };
+
+    if let Some(key) = key {
+        network.sync_keys.push(key);
+        state.loaded_key = LoadedKey::Key(key.into());
+    }
+
+    block_on(super::network::program_address(
+        &mut Fake::new(0x0012),
+        network,
+        request,
+        &super::network::broadcasts(&request),
+        &mut state,
+        true,
+        &mut NoCallbacks,
+    ))
+}
+
+#[test]
+fn a_tool_managed_ip_device_gets_its_routing_multicast_address_as_its_domain_and_is_awaited() {
+    let mut network = Network { serials: HashMap::from([(SERIAL, FACTORY)]), ..Default::default() };
+    ip_domain_load(&mut network, false, None).expect("the domain and address load");
+
+    // After the domain the device is asked for its address until it
+    // answers, then given its new one.
+    assert_eq!(network.calls, [
+        "present 1.1.23",
+        "serial?",
+        "domain [e0, 00, 17, 0c] by serial",
+        "serial?",
+        "write 1.1.23 by serial"
+    ]);
+}
+
+#[test]
+fn the_backbone_key_travels_in_the_domain_only_under_a_proven_key() {
+    // Without a key the secure product is not even synchronised; the
+    // domain guard behind that check never sees a plain secret.
+    let mut network = Network { serials: HashMap::from([(SERIAL, FACTORY)]), ..Default::default() };
+
+    assert_eq!(ip_domain_load(&mut network, true, None), Err(LoadError::KeyDidNotWork));
+    assert!(!network.calls.iter().any(|call| call.starts_with("domain")));
+
+    let mut network = Network { serials: HashMap::from([(SERIAL, FACTORY)]), ..Default::default() };
+    ip_domain_load(&mut network, true, Some(FDSK)).expect("the secured domain loads");
+
+    let mut secure = vec![0xE0, 0x00, 0x17, 0x0C, 0x01];
+    secure.extend([0x55; 16]);
+
+    assert!(network.calls.contains(&format!("domain {secure:02x?} by serial key {:02x}", FDSK[0])));
+}
+
+#[test]
+fn an_ip_secure_product_is_synchronised_for_system_broadcasts_without_declaring_them() {
+    use crate::path::BroadcastForm::Ordinary;
+
+    // The product does not claim KNX/IP system broadcasts, but an IP
+    // Secure product whose IP configuration the tool manages counts as
+    // handling them. From TP1 the frame stays an ordinary broadcast.
+    let mut network = Network { serials: HashMap::from([(SERIAL, FACTORY)]), ..Default::default() };
+    ip_domain_load(&mut network, true, Some(FDSK)).expect("the secured domain loads");
+
+    assert!(network.forms.contains(&("sync", Ordinary, Some(true))), "{:?}", network.forms);
+}
+
+/// Waits for the button for `scans` scans, then answers `then`.
+struct SwitchToSerial {
+    scans: u32,
+    asked: Vec<Duration>,
+    then: ProgrammingModeWait,
+}
+
+impl LoadCallbacks for SwitchToSerial {
+    async fn access_key(&mut self, _level: u8) -> Option<u32> {
+        None
+    }
+
+    async fn confirm_full_download(&mut self) -> bool {
+        false
+    }
+
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
+        false
+    }
+
+    async fn awaiting_programming_mode(
+        &mut self,
+        _address: IndividualAddress,
+        waited: Duration,
+    ) -> ProgrammingModeWait {
+        self.asked.push(waited);
+
+        if self.asked.len() > self.scans as usize { self.then } else { ProgrammingModeWait::Continue }
+    }
+
+    async fn unload_conflicting_device(&mut self, _address: IndividualAddress) -> bool {
+        false
+    }
+}
+
+#[test]
+fn the_caller_switches_from_the_button_to_the_serial_number_while_waiting() {
+    // The request does not say the serial number is valid, so the load
+    // waits for the button until the caller switches.
+    let mut network = Network { serials: HashMap::from([(SERIAL, FACTORY)]), ..Default::default() };
+    let state = DeviceProgrammingState { serial_number: Some(SERIAL), ..Default::default() };
+    let mut callbacks = SwitchToSerial { scans: 2, asked: Vec::new(), then: ProgrammingModeWait::UseSerialNumber };
+    let outcome = load_network_with(
+        &mut network,
+        &mut Fake::new(0x0012),
+        DownloadOptions::individual_address(),
+        state,
+        &mut callbacks,
+    );
+    outcome.result.expect("the address loads by serial number");
+
+    assert_eq!(callbacks.asked, [Duration::ZERO, Duration::from_secs(1), Duration::from_secs(2)]);
+
+    // A product without Data Secure is awaited by its address until the
+    // caller switches to the serial number.
+    assert_eq!(network.calls, ["present 1.1.23", "scan", "scan", "serial?", "write 1.1.23 by serial"]);
+
+    // Without a known serial number there is nothing to switch to.
+    let mut network = Network::default();
+    let outcome = load_network_with(
+        &mut network,
+        &mut Fake::new(0x0012),
+        DownloadOptions::individual_address(),
+        Default::default(),
+        &mut SwitchToSerial { scans: 0, asked: Vec::new(), then: ProgrammingModeWait::UseSerialNumber },
+    );
+
+    assert!(matches!(outcome.result, Err(LoadError::Unsupported(_))));
+
+    // A cancelled wait says so, rather than that no device was found.
+    let outcome = load_network_with(
+        &mut Network::default(),
+        &mut Fake::new(0x0012),
+        DownloadOptions::individual_address(),
+        Default::default(),
+        &mut SwitchToSerial { scans: 1, asked: Vec::new(), then: ProgrammingModeWait::Cancel },
+    );
+
+    assert_eq!(outcome.result, Err(LoadError::ProgrammingModeWaitCancelled));
+}
+
+/// The procedure built for the fixture program on a coupler whose
+/// secondary medium is RF, in RF domain 010203040506.
+fn rf_coupler_procedure(local_medium: Option<Medium>) -> Vec<String> {
+    let xml = MASTER_DATA
+        .replace("{features}", "")
+        .replace("{resources}", "")
+        .replace(r#"MediumTypeRefId="MT-0""#, r#"MediumTypeRefId="MT-0" OtherMediumTypeRefId="MT-2""#);
+    let rf_catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+    let product = ProductData::from_mtxml_str(&PRODUCT.replace("{options}", "").replace("{secure}", ""))
+        .expect("fixture product parses")
+        .bind_master_data(Arc::clone(&rf_catalog))
+        .expect("fixture document binds");
+
+    let mut installation = InstallationConfiguration::new(IndividualAddress::new(1, 1, 23));
+    installation.topology.domain_address = Some(zweidraehte_project::DomainAddress::Rf([1, 2, 3, 4, 5, 6]));
+
+    let device = Device::new(&product, installation, &EncodedConfiguration::default(), ResolvedKeyMaterial::default())
+        .expect("fixture device normalizes");
+    let profile = crate::build::device_profile(&rf_catalog, "MV-0012", &device).expect("the fixture mask resolves");
+    let built = crate::build(&BuildInput {
+        device: &device,
+        profile: &profile,
+        options: DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION,
+        access: DeviceAccess::Remote,
+        online: &OnlineFacts { local_medium, ..Default::default() },
+    })
+    .expect("the fixture builds");
+    let procedure = built.procedure.expect("the fixture mask has a load procedure");
+    procedure.controls().iter().map(|control| format!("{:?}", control.as_record())).collect()
+}
+
+#[test]
+fn an_rf_coupler_configured_online_from_another_medium_gets_its_domain_before_disconnecting() {
+    let controls = rf_coupler_procedure(Some(Medium::Tp1));
+    let domain = controls
+        .iter()
+        .position(|control| control.contains("prop_id: 56") && control.contains("010203040506"))
+        .expect("the procedure writes the domain address");
+
+    assert!(controls[domain].contains("obj_type: Some(19)") && controls[domain].contains("verify: true"));
+    assert!(controls[domain + 1].contains("LdCtrlDisconnect"));
+
+    // Offline, or from an RF interface, the domain is not the procedure's.
+    for local_medium in [None, Some(Medium::Rf)] {
+        let controls = rf_coupler_procedure(local_medium);
+        assert!(!controls.iter().any(|control| control.contains("prop_id: 56")));
+    }
+}
+
+/// A plain, secure-capable coupler whose router object (index 1) reports
+/// coupler type `running`, loaded as the line coupler it is configured as.
+fn load_coupler(running: u8) -> Fake {
+    let catalog = catalog("", "");
+    let product = ProductData::from_mtxml_str(
+        &PRODUCT.replace("{options}", "").replace("{secure}", r#" IsSecureEnabled="true""#),
+    )
+    .expect("fixture product parses")
+    .bind_master_data(Arc::clone(&catalog))
+    .expect("fixture document binds");
+
+    let mut installation = InstallationConfiguration::new(IndividualAddress::new(1, 1, 23));
+    installation.topology.group_filter =
+        Some(crate::provider::GroupFilterConfiguration::new(zweidraehte_project::CouplerRoutingPolicy::Filter));
+
+    let configured =
+        Device::new(&product, installation, &EncodedConfiguration::default(), ResolvedKeyMaterial::default())
+            .expect("fixture device normalizes");
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 1), vec![0, 0]);
+    target.properties.insert((1, 1), vec![0, 6]);
+    target.properties.insert((1, 59), vec![running]);
+
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::APPLICATION,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    block_on(load_device(&mut target, &mut NoNetwork, request, DeviceProgrammingState::default(), &mut NoCallbacks))
+        .result
+        .expect("the coupler downloads");
+
+    target
+}
+
+#[test]
+fn a_coupler_running_as_another_coupler_type_is_reset_before_the_download() {
+    let check =
+        ["connect", "read Index(0) pid 71", "read Index(0) pid 1", "read Index(1) pid 1", "read Index(1) pid 59"];
+
+    let target = load_coupler(0);
+    let calls = reconciliation(&target);
+    let start = calls.len() - check.len() - 2;
+    assert_eq!(calls[start..], [&check[..], &["master reset 7", "disconnect"]].concat());
+
+    let target = load_coupler(1);
+    let calls = reconciliation(&target);
+    assert_eq!(calls[calls.len() - check.len() - 1..], [&check[..], &["disconnect"]].concat());
+}
+
+#[test]
+fn secure_peers_that_answer_update_their_siat_entries_and_absent_ones_keep_theirs() {
+    let catalog = catalog("", "");
+    let answering = IndividualAddress::new(1, 1, 30);
+    let absent = IndividualAddress::new(1, 1, 31);
+    let mut configured = secure_device(&catalog, true);
+    configured.keys = configured
+        .keys
+        .clone()
+        .with_application_security(SecurityConfig::new(Vec::new(), vec![(answering, 5), (absent, 7)], Vec::new()))
+        .with_secure_peers(
+            [answering, absent]
+                .into_iter()
+                .map(|address| crate::provider::SecurePeer {
+                    address,
+                    tool_key: [0x77; 16].into(),
+                    serial_number: None,
+                })
+                .collect(),
+        );
+
+    let mut network = Network { sequences: HashMap::from([(answering, 0x100)]), ..Default::default() };
+    let peered = block_on(read_peer_sequences(&mut network, &configured)).expect("the device has secure peers");
+
+    assert_eq!(network.calls, ["sequence 1.1.30 key 77", "sequence 1.1.31 key 77"]);
+
+    let siat = peered.keys.application_security().expect("security stays configured").siat();
+    assert_eq!(siat, [(answering, 0xFF), (absent, 7)]);
+}
+
+// ================================================================================
+// Unload
+// ================================================================================
+
+/// The fixture mask with an Unload procedure that ends its connection.
+fn unload_catalog(resources: &str) -> Arc<MasterData> {
+    let xml = MASTER_DATA.replace("{features}", "").replace("{resources}", resources).replace(
+        "</Procedures>",
+        r#"<Procedure ProcedureType="Unload" ProcedureSubType="all" Access="remote">
+            <LdCtrlConnect />
+            <LdCtrlDisconnect />
+          </Procedure>
+        </Procedures>"#,
+    );
+    Arc::new(xml.parse().expect("fixture Master Data parses"))
+}
+
+/// A device holding everything a full download loads.
+fn loaded() -> DeviceProgrammingState {
+    DeviceProgrammingState {
+        individual_address_loaded: true,
+        medium_config_loaded: true,
+        application_program_loaded: true,
+        parameters_loaded: true,
+        communication_part_loaded: true,
+        ..Default::default()
+    }
+}
+
+fn unload(
+    catalog: &Arc<MasterData>,
+    target: &mut Fake,
+    network: &mut Network,
+    options: DownloadOptions,
+) -> LoadOutcome {
+    unload_over(catalog, target, network, options, &DIRECT)
+}
+
+fn unload_over(
+    catalog: &Arc<MasterData>,
+    target: &mut Fake,
+    network: &mut Network,
+    options: DownloadOptions,
+    path: &CommunicationPath,
+) -> LoadOutcome {
+    let configured = device(catalog);
+    let request = UnloadRequest { device: &configured, master_data: catalog, options, access_key: None, path };
+    block_on(unload_device(target, network, request, loaded(), &mut Key(None)))
+}
+
+#[test]
+fn an_application_unload_runs_the_mask_procedure_and_keeps_the_address() {
+    let catalog = unload_catalog("");
+    let mut target = Fake::new(0x0012);
+    let mut network = Network::default();
+    let outcome = unload(&catalog, &mut target, &mut network, DownloadOptions::APPLICATION);
+    outcome.result.expect("the unload succeeds");
+
+    // The procedure's disconnect leaves the task's connection open; the
+    // task closes it.
+    assert_eq!(target.calls, ["credential plain", "connect", "disconnect"]);
+    assert!(network.calls.is_empty());
+    assert!(!outcome.state.application_program_loaded && !outcome.state.parameters_loaded);
+    assert!(outcome.state.individual_address_loaded);
+}
+
+#[test]
+fn a_device_with_a_serial_number_is_readdressed_by_it_on_the_procedures_connection() {
+    let catalog = unload_catalog(SERIAL_RESOURCE);
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 11), vec![0x00, 0xFA, 1, 2, 3, 4]);
+
+    let mut network = Network::default();
+    let options = DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION;
+    let outcome = unload(&catalog, &mut target, &mut network, options);
+    outcome.result.expect("the unload succeeds");
+
+    assert_eq!(target.calls, ["credential plain", "connect", "read Index(0) pid 11", "disconnect"]);
+    assert_eq!(network.calls, ["write 15.15.255 by serial"]);
+    assert!(!outcome.state.individual_address_loaded);
+}
+
+#[test]
+fn an_unloaded_address_goes_back_through_couplers_opened_for_ordinary_broadcasts() {
+    let catalog = unload_catalog(SERIAL_RESOURCE);
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 11), vec![0x00, 0xFA, 1, 2, 3, 4]);
+
+    let mut network = Network::default();
+    let path = CommunicationPath { couplers: vec![path_coupler(RF_COUPLER, Medium::Tp1, Medium::Rf, true)] };
+    let options = DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION;
+    let outcome = unload_over(&catalog, &mut target, &mut network, options, &path);
+    outcome.result.expect("the unload succeeds");
+
+    assert_eq!(network.calls, ["open 1.1.0 Some(Broadcast)", "write 15.15.255 by serial", "close"]);
+}
+
+#[test]
+fn a_device_without_a_serial_number_is_readdressed_in_programming_mode_and_restarted() {
+    let catalog = unload_catalog("");
+    let mut target = Fake::new(0x0012);
+    let mut network = Network { programming: vec![FACTORY], ..Default::default() };
+    let options = DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION;
+    let outcome = unload(&catalog, &mut target, &mut network, options);
+    outcome.result.expect("the unload succeeds");
+
+    // Programming mode is bit 0 of the BCU status byte, bit 7 its parity.
+    assert_eq!(target.calls, ["credential plain", "connect", "read 0x60 1", "write 0x60 81", "disconnect"]);
+    assert_eq!(network.calls, ["write 15.15.255", "restart 15.15.255", "scan"]);
+}
+
+/// Callbacks that decline every decision and keep each stage.
+#[derive(Default)]
+struct Stages(Vec<LoadStage>);
+
+impl LoadCallbacks for Stages {
+    fn progress(&mut self, stage: LoadStage) {
+        self.0.push(stage);
+    }
+
+    async fn access_key(&mut self, _level: u8) -> Option<u32> {
+        None
+    }
+
+    async fn confirm_full_download(&mut self) -> bool {
+        false
+    }
+
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
+        false
+    }
+
+    async fn unload_conflicting_device(&mut self, _address: IndividualAddress) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_load_reports_each_stage_and_each_control_of_its_procedure() {
+    let catalog = catalog("", "");
+    let mut stages = Stages::default();
+    let outcome = load(&catalog, &mut Fake::new(0x0012), &mut stages);
+    outcome.result.expect("the load succeeds");
+
+    // The fixture procedure connects, writes the segment and disconnects.
+    assert_eq!(stages.0, [
+        LoadStage::Security,
+        LoadStage::Connecting,
+        LoadStage::Checking,
+        LoadStage::Building,
+        LoadStage::Executing { control: 0, of: 3 },
+        LoadStage::Executing { control: 1, of: 3 },
+        LoadStage::Executing { control: 2, of: 3 },
+    ]);
+}
+
+#[test]
+fn a_plug_in_product_builds_no_application_download_but_still_unloads() {
+    let catalog = catalog("", "");
+    let device = device_with(&catalog, r#"<Extension EtsDownloadPlugin="vendor.download" />"#);
+    let profile = crate::build::device_profile(&catalog, "MV-0012", &device).expect("the fixture mask resolves");
+
+    let online = OnlineFacts::default();
+    let input = |options| BuildInput {
+        device: &device,
+        profile: &profile,
+        options,
+        access: DeviceAccess::Remote,
+        online: &online,
+    };
+
+    assert!(matches!(
+        crate::build(&input(DownloadOptions::APPLICATION)),
+        Err(crate::BuildError::Unprogrammable(crate::Unprogrammable::ManufacturerPlugin))
+    ));
+    assert!(crate::build::build_unload(&input(DownloadOptions::APPLICATION)).is_ok());
+}
+
+/// The full procedure built for the fixture program on a new-style `0x0912`
+/// coupler at 1.1.23 whose procedure loads its secondary router object,
+/// with `topology`.
+fn coupler_build(topology: crate::provider::TopologyConfiguration) -> (Vec<String>, crate::image::Image) {
+    let xml = MASTER_DATA
+        .replace("{features}", "")
+        .replace("{resources}", "")
+        .replace(r#"Id="MV-0012" MaskVersion="18""#, r#"Id="MV-0912" MaskVersion="2322""#)
+        .replace("<LdCtrlConnect />", r#"<LdCtrlConnect /><LdCtrlLoad ObjType="6" Occurrence="1" />"#);
+    let coupler_catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+    let product = ProductData::from_mtxml_str(
+        &PRODUCT
+            .replace("{options}", r#"<Options LineCoupler0912NewProgrammingStyle="true" />"#)
+            .replace("{secure}", "")
+            .replace("MV-0012", "MV-0912"),
+    )
+    .expect("fixture product parses")
+    .bind_master_data(Arc::clone(&coupler_catalog))
+    .expect("fixture document binds");
+
+    let mut installation = InstallationConfiguration::new(IndividualAddress::new(1, 1, 23));
+    installation.topology = topology;
+
+    let device = Device::new(&product, installation, &EncodedConfiguration::default(), ResolvedKeyMaterial::default())
+        .expect("fixture device normalizes");
+    let profile =
+        crate::build::device_profile(&coupler_catalog, "MV-0912", &device).expect("the fixture mask resolves");
+    let built = crate::build(&BuildInput {
+        device: &device,
+        profile: &profile,
+        options: DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION,
+        access: DeviceAccess::Remote,
+        online: &OnlineFacts::default(),
+    })
+    .expect("the fixture builds");
+    let procedure = built.procedure.expect("the fixture mask has a load procedure");
+    (
+        procedure.controls().iter().map(|control| format!("{:?}", control.as_record())).collect(),
+        built.image.expect("a full download builds an image"),
+    )
+}
+
+#[test]
+fn a_segment_coupler_proves_its_manufacturer_runs_as_one_and_passes_its_sub_segment() {
+    let segment = crate::provider::SegmentCouplerConfiguration { addresses: [23, 24, 200].into() };
+    let topology = crate::provider::TopologyConfiguration { segment_coupler: Some(segment), ..Default::default() };
+    let (controls, image) = coupler_build(topology);
+
+    let compare = controls.iter().position(|control| control.contains("LdCtrlCompareProp")).expect("a compare");
+    assert!(controls[compare - 1].contains("LdCtrlConnect"));
+    assert!(controls[compare].contains("prop_id: 12") && controls[compare].contains("\"00FA\""));
+
+    let load = controls.iter().position(|control| control.contains("LdCtrlLoad(")).expect("the router load");
+    assert!(controls[load + 1].contains("prop_id: 59") && controls[load + 1].contains("occurrence: Some(0)"));
+    assert!(controls[load + 2].contains("prop_id: 68") && controls[load + 2].contains("count: Some(32)"));
+
+    let data = |location: crate::ResourceLocation| {
+        image.iter().find(|segment| *segment.location() == location).expect("the image holds it").data().to_vec()
+    };
+
+    assert_eq!(data(crate::ResourceLocation::property(6, 0, 59, 0)), [0x02]);
+
+    let mut filter = vec![0u8; 32];
+    filter[2] = 0x80; // 23
+    filter[3] = 0x01; // 24
+    filter[25] = 0x01; // 200
+
+    assert_eq!(data(crate::ResourceLocation::property(6, 1, 68, 0)), filter);
+}
+
+#[test]
+fn a_tp1_coupler_on_a_device_address_without_a_sub_segment_runs_as_a_repeater() {
+    let (controls, _) = coupler_build(crate::provider::TopologyConfiguration::default());
+
+    assert!(!controls.iter().any(|control| control.contains("LdCtrlCompareProp")));
+
+    let load = controls.iter().position(|control| control.contains("LdCtrlLoad(")).expect("the router load");
+    assert!(controls[load + 1].contains("prop_id: 59") && controls[load + 1].contains("ResourceNotFound"));
+}

@@ -1,0 +1,417 @@
+//! KNX IP Secure tunnelling connector: a tokio I/O shell that runs a
+//! tunnelling connection inside a secure session inside one TCP
+//! connection (03/08/09 §2.4.1, 03/08/02 §6.5.1).
+//!
+//! ```text
+//! TCP stream ── KNXnet/IP frames (03/08/02 §8.4.3.3)
+//!   └─ SecureSession: handshake, SECURE_WRAPPER, keepalive
+//!        └─ TunnelSession (TCP mode): CONNECT, TUNNELLING_REQUEST, heartbeat
+//! ```
+//!
+//! Both state machines are sans-io; this shell owns the stream, recovers
+//! frames from it by their header's total length, and moves effects
+//! between the two layers. Received cEMI frames and send completions are
+//! queued, which keeps `recv_cemi` cancel-safe as in the UDP connector.
+
+mod session;
+
+use std::collections::VecDeque;
+use std::net::SocketAddrV4;
+use std::time::Instant;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use zweidraehte_proto::address::IndividualAddress;
+
+use self::session::{Effect as SecureEffect, SecureSession};
+pub use self::session::{SecureCredentials, SecureError};
+use crate::bus::{BusError as Error, BusResult as Result};
+use crate::connector::ip_tunnel::session::{Effect as TunnelEffect, SessionError, Transport, TunnelSession};
+use crate::connector::{ConnectorInfo, KnxConnector};
+
+/// The KNXnet/IP header: length 06h and protocol version 10h.
+const HEADER: [u8; 2] = [0x06, 0x10];
+const HEADER_LENGTH: usize = 6;
+
+/// A KNX IP Secure tunnelling server and how to authenticate to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecureTunnelTarget {
+    /// The server's control endpoint, reached over TCP.
+    pub server: SocketAddrV4,
+    pub credentials: SecureCredentials,
+    /// The tunnelling address to open the tunnel on (an extended CRI);
+    /// `None` lets the server choose among the user's addresses.
+    pub tunnel_address: Option<IndividualAddress>,
+    /// The KNX serial number the client's wrappers carry.
+    pub serial: [u8; 6],
+}
+
+impl SecureTunnelTarget {
+    pub fn new(server: SocketAddrV4, credentials: SecureCredentials) -> Self {
+        Self { server, credentials, tunnel_address: None, serial: [0; 6] }
+    }
+
+    /// The secure tunnel an ETS keyring describes for tunnelling address
+    /// `tunnel_address` of the interface at `server`: the slot's user and
+    /// password, and the Device Authentication Code of the slot or of the
+    /// device hosting it, both hashed as the specification derives them
+    /// (§2.3.1.3, §2.3.1.4). The tunnel is requested on that address.
+    #[cfg(feature = "keyring")]
+    pub fn from_keyring(
+        server: SocketAddrV4,
+        keyring: &crate::security::Keyring,
+        tunnel_address: IndividualAddress,
+    ) -> core::result::Result<Self, KeyringTunnelError> {
+        use zweidraehte_ets_files::keyring::{
+            KeyringInterfaceType, derive_ip_device_authentication_code, derive_ip_user_password_hash,
+        };
+
+        let interface = keyring
+            .interfaces
+            .iter()
+            .find(|interface| {
+                interface.interface_type == KeyringInterfaceType::Tunneling
+                    && interface.individual_address == tunnel_address
+            })
+            .ok_or(KeyringTunnelError::NoInterface(tunnel_address))?;
+        let user_id = interface.user_id.ok_or(KeyringTunnelError::NoUser(tunnel_address))?;
+        let password = interface.password().ok_or(KeyringTunnelError::NoPassword(tunnel_address))?;
+        let authentication = interface.authentication().or_else(|| {
+            let host = interface.host?;
+            keyring.devices.iter().find(|device| device.individual_address == host)?.authentication()
+        });
+        let credentials = SecureCredentials {
+            user_id,
+            password_hash: derive_ip_user_password_hash(password),
+            device_authentication_code: authentication.map(derive_ip_device_authentication_code),
+        };
+
+        Ok(Self { tunnel_address: Some(tunnel_address), ..Self::new(server, credentials) })
+    }
+}
+
+/// Why an ETS keyring does not describe a secure tunnel.
+#[cfg(feature = "keyring")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum KeyringTunnelError {
+    #[error("the keyring has no tunnelling interface {0}")]
+    NoInterface(IndividualAddress),
+    #[error("the keyring's tunnelling interface {0} names no user")]
+    NoUser(IndividualAddress),
+    #[error("the keyring's tunnelling interface {0} has no password")]
+    NoPassword(IndividualAddress),
+}
+
+pub struct IpSecureTunnelConnector {
+    stream: TcpStream,
+    server: SocketAddrV4,
+    secure: SecureSession,
+    /// Started once the session is authenticated.
+    tunnel: Option<TunnelSession>,
+    /// Octets received but not yet a whole frame.
+    received: Vec<u8>,
+    /// Frames to write to the stream.
+    outbox: VecDeque<Vec<u8>>,
+    inbox: VecDeque<Vec<u8>>,
+    completions: VecDeque<core::result::Result<(), SessionError>>,
+    opened: Option<ConnectorInfo>,
+    fatal: Option<Fatal>,
+    closed: bool,
+}
+
+/// The first failure, sticky like the UDP connector's.
+#[derive(Debug, Clone, Copy)]
+enum Fatal {
+    Secure(SecureError),
+    Tunnel(SessionError),
+    StreamClosed,
+}
+
+impl IpSecureTunnelConnector {
+    /// Connect, authenticate, and open the tunnel.
+    pub async fn connect(target: SecureTunnelTarget) -> Result<(Self, ConnectorInfo)> {
+        let stream = TcpStream::connect(target.server).await?;
+        stream.set_nodelay(true)?;
+
+        let mut entropy = [0u8; 32];
+        getrandom::fill(&mut entropy).expect("OS CSPRNG is available");
+
+        let (secure, effects) = SecureSession::start(Instant::now(), entropy, target.credentials, target.serial);
+
+        let mut connector = Self {
+            stream,
+            server: target.server,
+            secure,
+            tunnel: None,
+            received: Vec::new(),
+            outbox: VecDeque::new(),
+            inbox: VecDeque::new(),
+            completions: VecDeque::new(),
+            opened: None,
+            fatal: None,
+            closed: false,
+        };
+        connector.secure_effects(effects, target.tunnel_address);
+
+        loop {
+            if let Some(fatal) = connector.fatal {
+                return Err(connector.map_error(fatal));
+            }
+
+            if let Some(info) = connector.opened {
+                return Ok((connector, info));
+            }
+
+            connector.drive_once(target.tunnel_address).await?;
+        }
+    }
+
+    /// Execute secure-session effects. Delivered frames belong to the
+    /// tunnel; authentication starts it.
+    fn secure_effects(&mut self, effects: Vec<SecureEffect>, tunnel_address: Option<IndividualAddress>) {
+        for effect in effects {
+            match effect {
+                SecureEffect::Send(frame) => self.outbox.push_back(frame),
+                SecureEffect::Deliver(frame) => {
+                    if let Some(tunnel) = &mut self.tunnel {
+                        let effects = tunnel.handle_packet(&frame, Instant::now());
+                        self.tunnel_effects(effects);
+                    }
+                }
+                SecureEffect::Authenticated => {
+                    let (tunnel, effects) = TunnelSession::start_with(Instant::now(), Transport::Tcp, tunnel_address);
+                    self.tunnel = Some(tunnel);
+                    self.tunnel_effects(effects);
+                }
+                SecureEffect::Fatal(error) => self.fatal = self.fatal.or(Some(Fatal::Secure(error))),
+            }
+        }
+    }
+
+    /// Execute tunnel effects; every frame the tunnel sends goes through
+    /// the session.
+    fn tunnel_effects(&mut self, effects: Vec<TunnelEffect>) {
+        for effect in effects {
+            match effect {
+                TunnelEffect::Send(packet) => {
+                    let frames = self.secure.send(&packet, Instant::now());
+                    self.secure_effects(frames, None);
+                }
+                TunnelEffect::DeliverCemi(cemi) => self.inbox.push_back(cemi),
+                TunnelEffect::SendComplete(result) => self.completions.push_back(result),
+                TunnelEffect::Opened { assigned_address, max_apdu, medium } => {
+                    self.opened = Some(ConnectorInfo::new(assigned_address, max_apdu).with_medium(medium));
+                }
+                TunnelEffect::Fatal(error) => self.fatal = self.fatal.or(Some(Fatal::Tunnel(error))),
+                TunnelEffect::Closed => self.closed = true,
+            }
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        [self.secure.next_deadline(), self.tunnel.as_ref().and_then(TunnelSession::next_deadline)]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// One step: write pending frames, then wait for stream data or the
+    /// next timer. Cancel-safe: a frame leaves the outbox only once
+    /// written whole, and `read` loses no data when dropped.
+    async fn drive_once(&mut self, tunnel_address: Option<IndividualAddress>) -> Result<()> {
+        while let Some(frame) = self.outbox.front() {
+            self.stream.write_all(frame).await?;
+            self.outbox.pop_front();
+        }
+
+        let mut buf = [0u8; 1024];
+
+        let read = match self.next_deadline() {
+            Some(deadline) => {
+                match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), self.stream.read(&mut buf))
+                    .await
+                {
+                    Ok(read) => Some(read?),
+                    Err(_) => None,
+                }
+            }
+            None => Some(self.stream.read(&mut buf).await?),
+        };
+
+        let now = Instant::now();
+
+        match read {
+            // The server closed its side: every session and connection in
+            // the stream is gone (03/08/02 §8.4.3.3).
+            Some(0) => self.fatal = self.fatal.or(Some(Fatal::StreamClosed)),
+            Some(len) => {
+                self.received.extend_from_slice(&buf[..len]);
+
+                while let Some(frame) = self.next_frame()? {
+                    let effects = self.secure.handle_frame(&frame, now);
+                    self.secure_effects(effects, tunnel_address);
+                }
+            }
+            None => {
+                let effects = self.secure.poll(now);
+                self.secure_effects(effects, tunnel_address);
+
+                if let Some(tunnel) = &mut self.tunnel {
+                    let effects = tunnel.poll(now);
+                    self.tunnel_effects(effects);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The next whole frame in the received octets. A malformed header
+    /// ends the connection (03/08/02 §8.4.3.3).
+    fn next_frame(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.received.len() < HEADER_LENGTH {
+            return Ok(None);
+        }
+
+        let total = usize::from(u16::from_be_bytes([self.received[4], self.received[5]]));
+        if self.received[..2] != HEADER || total < HEADER_LENGTH {
+            return Err(Error::Parse("malformed KNXnet/IP header on the TCP stream"));
+        }
+
+        if self.received.len() < total {
+            return Ok(None);
+        }
+
+        Ok(Some(self.received.drain(..total).collect()))
+    }
+
+    fn map_error(&self, fatal: Fatal) -> Error {
+        match fatal {
+            Fatal::Secure(error) => Error::SecureSession { addr: self.server, error },
+            Fatal::StreamClosed => Error::ConnectionClosed(self.server),
+            Fatal::Tunnel(SessionError::Refused(status)) => Error::ConnectionRefused { addr: self.server, status },
+            Fatal::Tunnel(SessionError::ConnectTimeout) => Error::Timeout,
+            Fatal::Tunnel(SessionError::Malformed) => Error::Parse("malformed CONNECT_RESPONSE"),
+            Fatal::Tunnel(SessionError::AckTimeout) => Error::AckTimeout,
+            Fatal::Tunnel(SessionError::NegativeAck(_)) => Error::NegativeConfirmation,
+            Fatal::Tunnel(SessionError::HeartbeatLost) => Error::HeartbeatLost,
+            Fatal::Tunnel(SessionError::Disconnected) => Error::Disconnected,
+        }
+    }
+}
+
+impl KnxConnector for IpSecureTunnelConnector {
+    async fn send_cemi(&mut self, cemi: &[u8]) -> Result<()> {
+        if let Some(fatal) = self.fatal {
+            return Err(self.map_error(fatal));
+        }
+
+        let tunnel = self.tunnel.as_mut().expect("the connector is returned only with an open tunnel");
+        let effects = tunnel.send_cemi(cemi.to_vec(), Instant::now());
+        self.tunnel_effects(effects);
+
+        loop {
+            if let Some(result) = self.completions.pop_front() {
+                // The completion comes as the frame is queued; it is
+                // written before the call returns.
+                while let Some(frame) = self.outbox.front() {
+                    self.stream.write_all(frame).await?;
+                    self.outbox.pop_front();
+                }
+
+                return result.map_err(|error| self.map_error(Fatal::Tunnel(error)));
+            }
+
+            if let Some(fatal) = self.fatal {
+                return Err(self.map_error(fatal));
+            }
+
+            self.drive_once(None).await?;
+        }
+    }
+
+    async fn recv_cemi(&mut self) -> Result<Vec<u8>> {
+        loop {
+            if let Some(cemi) = self.inbox.pop_front() {
+                return Ok(cemi);
+            }
+
+            if let Some(fatal) = self.fatal {
+                return Err(self.map_error(fatal));
+            }
+
+            self.drive_once(None).await?;
+        }
+    }
+
+    /// Close in the order the client must (03/08/02 §8.4.3.2): the tunnel,
+    /// then the session, then the TCP connection.
+    async fn close(&mut self) -> Result<()> {
+        if self.fatal.is_none()
+            && let Some(tunnel) = &mut self.tunnel
+        {
+            let effects = tunnel.close(Instant::now());
+            self.tunnel_effects(effects);
+
+            while !self.closed && self.fatal.is_none() {
+                self.drive_once(None).await?;
+            }
+        }
+
+        let effects = self.secure.close(Instant::now());
+        self.secure_effects(effects, None);
+
+        while let Some(frame) = self.outbox.pop_front() {
+            self.stream.write_all(&frame).await?;
+        }
+
+        self.stream.shutdown().await?;
+
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "keyring"))]
+mod tests {
+    use super::*;
+    use crate::security::{Keyring, KeyringDevice};
+    use zweidraehte_ets_files::keyring::{
+        KeyringInterface, KeyringInterfaceType, derive_ip_device_authentication_code, derive_ip_user_password_hash,
+    };
+
+    const SERVER: SocketAddrV4 = SocketAddrV4::new(std::net::Ipv4Addr::new(192, 168, 1, 20), 3671);
+
+    fn keyring() -> Keyring {
+        let host = IndividualAddress::new(1, 0, 0);
+        Keyring::new("Project".into(), "ETS".into(), "2026-11-08T00:00:00".into())
+            .with_interfaces(vec![
+                KeyringInterface::new(KeyringInterfaceType::Tunneling, IndividualAddress::new(1, 0, 1))
+                    .with_host(Some(host))
+                    .with_user_id(Some(2))
+                    .with_password(Some("tunnel-secret".into())),
+                KeyringInterface::new(KeyringInterfaceType::Tunneling, IndividualAddress::new(1, 0, 2))
+                    .with_host(Some(host)),
+            ])
+            .with_devices(vec![KeyringDevice::new(host).with_authentication(Some("trustme".into()))])
+    }
+
+    #[test]
+    fn a_keyring_slot_names_the_user_its_password_and_the_hosts_device_code() {
+        let target = SecureTunnelTarget::from_keyring(SERVER, &keyring(), IndividualAddress::new(1, 0, 1))
+            .expect("the slot is complete");
+
+        assert_eq!(target.tunnel_address, Some(IndividualAddress::new(1, 0, 1)));
+        assert_eq!(target.credentials, SecureCredentials {
+            user_id: 2,
+            password_hash: derive_ip_user_password_hash("tunnel-secret"),
+            device_authentication_code: Some(derive_ip_device_authentication_code("trustme")),
+        });
+
+        let incomplete = SecureTunnelTarget::from_keyring(SERVER, &keyring(), IndividualAddress::new(1, 0, 2));
+        assert_eq!(incomplete.err(), Some(KeyringTunnelError::NoUser(IndividualAddress::new(1, 0, 2))));
+
+        let missing = SecureTunnelTarget::from_keyring(SERVER, &keyring(), IndividualAddress::new(1, 0, 9));
+        assert_eq!(missing.err(), Some(KeyringTunnelError::NoInterface(IndividualAddress::new(1, 0, 9))));
+    }
+}

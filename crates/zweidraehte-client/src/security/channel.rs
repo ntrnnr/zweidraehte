@@ -129,10 +129,13 @@ fn wrap_with_scf(key: &[u8; 16], scf: SecurityControlField, seq_nr: [u8; 6], src
     let mut out = frame.to_vec();
     out.resize(frame.len() + secure::OVERHEAD, 0);
     KnxMessageBuffer::from_buffer(out.as_mut_slice()).set_source_addr(src.to_be_bytes().into());
+
     let layout =
         secure::wrap_plaintext(&mut out, frame.len(), scf.encode(), &seq_nr).expect("buffer includes secure overhead");
+
     let envelope = secure::SecureApduRef::parse(&out).expect("wrapped frame has an APDU");
     let context = envelope.ccm_context(src);
+
     let mac = ccm::encrypt_and_mac(key, &context, scf.encode(), &mut out[layout.payload_start..layout.payload_end]);
     out[layout.mac_start..].copy_from_slice(&mac);
 
@@ -143,6 +146,7 @@ fn wrap_with_scf(key: &[u8; 16], scf: SecurityControlField, seq_nr: [u8; 6], src
     let data_length = out.len().checked_sub(offsets::MSG_TPCI + 1).expect("secure frame contains a TPCI octet");
     let frame_type =
         if crate::bus::frames::uses_standard_frame(data_length) { FrameType::Standard } else { FrameType::Extended };
+
     let mut message = KnxMessageBuffer::from_buffer(out);
     message.ctrl_field_mut().set_ft(frame_type);
 
@@ -159,6 +163,7 @@ fn wrap_with_scf(key: &[u8; 16], scf: SecurityControlField, seq_nr: [u8; 6], src
 /// and the *received* sequence number.
 fn unwrap_with_floor(key: &[u8; 16], frame: &[u8], floor: u64) -> Result<(Vec<u8>, u64), SecureError> {
     let envelope = secure::SecureApduRef::parse(frame).map_err(|_| SecureError::TooShort)?;
+
     let scf = envelope.scf().map_err(|_| SecureError::InvalidScf)?;
     if scf.service != SecureServiceType::Data {
         return Err(SecureError::UnexpectedService);
@@ -174,6 +179,7 @@ fn unwrap_with_floor(key: &[u8; 16], frame: &[u8], floor: u64) -> Result<(Vec<u8
     let mac = envelope.mac();
     let mut out = frame.to_vec();
     let mut plaintext = secure::SecureApduMut::parse(&mut out).expect("validated secure frame");
+
     if scf.confidentiality {
         ccm::verify_and_decrypt(key, &context, envelope.scf_byte(), plaintext.payload_mut(), &mac)
             .map_err(|_| SecureError::MacMismatch)?;
@@ -181,6 +187,7 @@ fn unwrap_with_floor(key: &[u8; 16], frame: &[u8], floor: u64) -> Result<(Vec<u8
         ccm::verify_mac_auth_only(key, &context, envelope.scf_byte(), plaintext.payload_mut(), &mac)
             .map_err(|_| SecureError::MacMismatch)?;
     }
+
     let plain_len = plaintext.unwrap_to_plaintext();
     out.truncate(plain_len);
 
@@ -212,22 +219,44 @@ pub(crate) fn group_wrap(key: &[u8; 16], seq: u64, src: u16, frame: &[u8]) -> Ve
     wrap_with_scf(key, scf, seq_to_bytes(seq), src, frame)
 }
 
-/// Protect tool-access data sent as a system broadcast during initial
-/// commissioning. Unlike secured group traffic this sets both the system-
-/// broadcast and tool-access bits; the inner serial-number service selects
-/// the one factory device which owns the FDSK.
-pub(crate) fn system_broadcast_wrap(key: &[u8; 16], seq: u64, src: u16, frame: &[u8]) -> Vec<u8> {
-    debug_assert_eq!(
-        KnxMessageBuffer::from_buffer(frame).get_dest_addr(),
-        DestinationAddress::SystemBroadcast,
-        "system_broadcast_wrap needs a system-broadcast frame"
+/// Wrap a broadcast (ordinary or system) for commissioning by serial
+/// number under a tool key.
+///
+/// The SCF's SBC flag is set for a system-broadcast frame and for the
+/// system-broadcast services whatever their frame: the system network
+/// parameter services and the domain address services (03/03/07 §3.5.3).
+/// An individual address service by serial number keeps it clear.
+pub(crate) fn broadcast_wrap(key: &[u8; 16], seq: u64, src: u16, frame: &[u8]) -> Vec<u8> {
+    use zweidraehte_proto::messages::knx::ApciCode;
+
+    let message = KnxMessageBuffer::from_buffer(frame);
+    let destination = message.get_dest_addr();
+    debug_assert!(
+        matches!(destination, DestinationAddress::Broadcast | DestinationAddress::SystemBroadcast),
+        "broadcast_wrap needs a broadcast frame"
     );
+
+    // `A_SystemNetworkParameter_Write` and `A_DomainAddressSelective_Read`
+    // belong to the same ranges; the client sends neither.
+    let system_broadcast_service = matches!(
+        message.get_apci_code(),
+        ApciCode::SystemNetworkParameterRead
+            | ApciCode::SystemNetworkParameterResponse
+            | ApciCode::DomainAddressWrite
+            | ApciCode::DomainAddressRead
+            | ApciCode::DomainAddressResponse
+            | ApciCode::DomainAddressSerialNumberRead
+            | ApciCode::DomainAddressSerialNumberResponse
+            | ApciCode::DomainAddressSerialNumberWrite
+    );
+
     let scf = SecurityControlField {
         service: SecureServiceType::Data,
-        system_broadcast: true,
+        system_broadcast: destination == DestinationAddress::SystemBroadcast || system_broadcast_service,
         confidentiality: true,
         tool_access: true,
     };
+
     wrap_with_scf(key, scf, seq_to_bytes(seq), src, frame)
 }
 
@@ -249,6 +278,7 @@ pub(crate) fn group_unwrap(key: &[u8; 16], frame: &[u8], floor: u64) -> Result<(
     if frame.len() < secure::MIN_FRAME_LEN {
         return Err(SecureError::TooShort);
     }
+
     let scf = SecurityControlField::parse(frame[secure::SCF]).map_err(|_| SecureError::InvalidScf)?;
     if scf.tool_access {
         return Err(SecureError::ToolAccessOnGroup);
@@ -330,16 +360,35 @@ mod tests {
             offsets::MSG_APCI + 10,
             |_| {},
         );
-        let secure = system_broadcast_wrap(&TOOL_KEY, 5, u16::from_be_bytes(source.0), &plain);
+        let secure = broadcast_wrap(&TOOL_KEY, 5, u16::from_be_bytes(source.0), &plain);
         let scf = SecurityControlField::parse(secure[secure::SCF]).expect("SCF parses");
 
         assert!(scf.system_broadcast);
         assert!(scf.confidentiality);
         assert!(scf.tool_access);
         assert_eq!(KnxMessageBuffer::from_buffer(secure.as_slice()).ctrl_field().ft(), FrameType::Extended);
+
         let (recovered, sequence) = unwrap_with_floor(&TOOL_KEY, &secure, 1).expect("frame verifies");
+
         assert_eq!(&recovered[1..], &plain[1..]);
         assert_eq!(sequence, 5);
+    }
+
+    #[test]
+    fn the_sbc_flag_follows_the_frame_form_or_a_system_broadcast_service() {
+        use zweidraehte_proto::messages::knx::ApciCode;
+
+        let source = zweidraehte_proto::address::IndividualAddress::new(1, 0, 2);
+        let sbc = |frame: &[u8]| {
+            let secure = broadcast_wrap(&TOOL_KEY, 5, u16::from_be_bytes(source.0), frame);
+            SecurityControlField::parse(secure[secure::SCF]).expect("SCF parses").system_broadcast
+        };
+        let ordinary = |apci| crate::bus::frames::build_broadcast_frame(source, apci, offsets::MSG_APCI + 10, |_| {});
+
+        assert!(!sbc(&ordinary(ApciCode::IndividualAddressSerialNumberWrite)));
+
+        // A domain service is a system broadcast service in either form.
+        assert!(sbc(&ordinary(ApciCode::DomainAddressSerialNumberWrite)));
     }
 
     #[test]

@@ -42,6 +42,19 @@ pub enum InternalAction {
     FactoryDataOptimization { erase_code: u8 },
     /// Report a credential to the project after it has been written.
     ReportCredential(CredentialReport),
+    /// From here on, `failure` on the controls of `scope` does not stop the
+    /// procedure (`tolerated`), or stops it again.
+    Tolerate { failure: crate::access::AccessErrorKind, scope: ToleranceScope, tolerated: bool },
+}
+
+/// The controls a tolerance covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ToleranceScope {
+    EveryControl,
+    /// Property writes that address their object by index and do not
+    /// verify.
+    UnverifiedIndexedPropertyWrites,
 }
 
 impl InternalAction {
@@ -55,6 +68,9 @@ impl InternalAction {
                 CredentialReport::DeviceAuthenticationKey => b"device-authentication-key".to_vec(),
                 CredentialReport::DeviceManagementPasswordHash => b"device-management-password-hash".to_vec(),
             }),
+            Self::Tolerate { failure, scope, tolerated } => {
+                ("tolerate", format!("{failure:?} {scope:?} {tolerated}").into_bytes())
+            }
         }
     }
 }
@@ -187,17 +203,18 @@ impl Control {
     /// Whether the control talks to the device and so needs a connection.
     /// Bookkeeping controls run without one; progress text counts as active.
     pub fn is_active(&self) -> bool {
-        !matches!(
-            self.as_record(),
-            Some(
-                LoadControl::LdCtrlDelay(_)
-                    | LoadControl::LdCtrlDeclarePropDesc(_)
-                    | LoadControl::LdCtrlClearCachedObjectTypes(_)
-                    | LoadControl::LdCtrlMapError(_)
-                    | LoadControl::LdCtrlMerge(_)
-                    | LoadControl::LdCtrlSetControlVariable(_)
+        !matches!(self.as_internal(), Some(InternalAction::Tolerate { .. }))
+            && !matches!(
+                self.as_record(),
+                Some(
+                    LoadControl::LdCtrlDelay(_)
+                        | LoadControl::LdCtrlDeclarePropDesc(_)
+                        | LoadControl::LdCtrlClearCachedObjectTypes(_)
+                        | LoadControl::LdCtrlMapError(_)
+                        | LoadControl::LdCtrlMerge(_)
+                        | LoadControl::LdCtrlSetControlVariable(_)
+                )
             )
-        )
     }
 
     pub fn is_connect(&self) -> bool {

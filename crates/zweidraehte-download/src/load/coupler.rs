@@ -1,0 +1,86 @@
+//! Coupler type verification.
+//!
+//! A secure-capable coupler that the project places as a line coupler or
+//! as a segment coupler must run as one. Before the download's own connection, the coupler type is
+//! read connectionlessly from the router object; a device running as
+//! another type is reset to its factory state, keeping its address, and
+//! everything it held is downloaded again.
+//!
+//! The check is advisory: a device that cannot answer it, or refuses the
+//! reset, is downloaded as it is.
+
+use super::LoadRequest;
+use crate::access::{Credential, DeviceManagement, ObjectSelector};
+use crate::interp::{PropertyTypes, Session, Target};
+
+/// The router object and its coupler type property.
+const ROUTER: u16 = 6;
+const COUPLER_TYPE: u16 = 59;
+/// The coupler types of a line coupler and a segment coupler.
+const LINE_COUPLER: u8 = 1;
+const SEGMENT_COUPLER: u8 = 2;
+/// Factory reset keeping the individual address.
+const FACTORY_RESET_KEEP_ADDRESS: u8 = 7;
+
+/// Make a coupler run as the coupler type the project configures; `true`
+/// when the device ran as another type and was reset.
+pub(super) async fn verify_coupler_type<D: DeviceManagement>(
+    device: &mut D,
+    request: LoadRequest<'_>,
+    credential: &Credential,
+) -> bool {
+    // Only couplers can be reset into another type, and only secure-capable
+    // products offer the reset. A coupler at a line's address zero, or a
+    // line coupler joining an open-medium domain, keeps the type it has.
+    let configured = request.device;
+
+    let Some(application) = configured.applications.first() else { return false };
+
+    if !application.options.is_secure_enabled().value || configured.individual_address.device() == 0 {
+        return false;
+    }
+
+    let expected = if configured.topology.segment_coupler.is_some() {
+        SEGMENT_COUPLER
+    } else if configured.topology.group_filter.is_some() && configured.topology.domain_address.is_none() {
+        LINE_COUPLER
+    } else {
+        return false;
+    };
+
+    // The router object is found as a download finds it on the product's
+    // mask.
+    let Ok(profile) = crate::build::device_profile(request.master_data, &application.mask_version, configured) else {
+        return false;
+    };
+
+    let Ok(facts) = device.connect(true, credential).await else {
+        let _ = device.disconnect().await;
+
+        return false;
+    };
+
+    let mut session = Session::new(credential.clone());
+    session.connected(facts);
+
+    // The object is always located and read by index, even where the mask
+    // offers type-addressed services.
+    let property_types = PropertyTypes::default();
+    let mut target = Target::new(device, &profile, &property_types, session);
+
+    let running = match target.locate_object(ROUTER, 0).await {
+        Ok(index) => target.device.read_property(ObjectSelector::Index(index), COUPLER_TYPE, 1, 1, 1).await,
+        Err(error) => Err(error),
+    };
+
+    let mismatch = matches!(running, Ok(ref running) if running.first() != Some(&expected));
+
+    if mismatch && let Ok(seconds) = device.master_reset(FACTORY_RESET_KEEP_ADDRESS, 0).await {
+        // Wait out the restart it announces, twice over, before the
+        // download connects again.
+        device.delay(u32::from(seconds) * 2 * 1000).await;
+    }
+
+    let _ = device.disconnect().await;
+    mismatch
+}

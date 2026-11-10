@@ -1,12 +1,12 @@
 //! Shared acquisition for read-only inspection and explicit programming setup.
 
+use super::ProjectTask;
 use super::product::ProductCache;
 use super::revision::{FileRevision, file_digest};
 use super::{
     BatchSelection, ProgrammingBatchPlan, ProjectCommissioningSession, ProjectMasterData, ProjectPlanner,
     ProjectProduct, ProjectProgramming, ProjectProgrammingInputs,
 };
-use crate::commissioning::{CommissioningIntent, TargetSelection};
 use crate::project::error::{Error, Result};
 use crate::security::Keyring;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,20 +23,20 @@ pub struct ProjectInputSources<'a> {
     pub keyring_path: Option<&'a Path>,
 }
 
-/// Selection and semantic intent, independent of frontend shortcut names.
+/// Selection and task, independent of frontend shortcut names.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct ProjectInputRequest<'a> {
     pub selected: &'a [ProjectDeviceId],
     pub selection: BatchSelection,
-    pub intent: CommissioningIntent,
+    pub task: ProjectTask,
     pub sources: ProjectInputSources<'a>,
 }
 
 impl<'a> ProjectInputRequest<'a> {
     /// A request without explicit Master Data or keyring files.
-    pub fn new(selected: &'a [ProjectDeviceId], selection: BatchSelection, intent: CommissioningIntent) -> Self {
-        Self { selected, selection, intent, sources: ProjectInputSources::default() }
+    pub fn new(selected: &'a [ProjectDeviceId], selection: BatchSelection, task: ProjectTask) -> Self {
+        Self { selected, selection, task, sources: ProjectInputSources::default() }
     }
 }
 
@@ -52,7 +52,7 @@ pub enum ProjectSetupRequirement {
     RecoverProject,
     #[error("Data Secure device `{device}` needs a serial from project.knx, its FDSK label, or the ETS keyring")]
     DeviceSerial { device: ProjectDeviceId },
-    #[error("secure commissioning for `{device}` requires a tool key or FDSK")]
+    #[error("secure programming of `{device}` requires a tool key or FDSK")]
     ManagementCredential { device: ProjectDeviceId },
     #[error("net `{net}` requires secure group traffic but has no active group key")]
     GroupKey { net: NetId },
@@ -133,7 +133,7 @@ pub struct ProjectOperationInputs {
     keyring: Option<Keyring>,
     selected: Vec<ProjectDeviceId>,
     selection: BatchSelection,
-    intent: CommissioningIntent,
+    task: ProjectTask,
     scope: BTreeSet<ProjectDeviceId>,
     files: FileRevision,
 }
@@ -144,7 +144,7 @@ impl std::fmt::Debug for ProjectOperationInputs {
             .field("project", &self.store.project_path())
             .field("selected", &self.selected)
             .field("selection", &self.selection)
-            .field("intent", &self.intent)
+            .field("task", &self.task)
             .finish_non_exhaustive()
     }
 }
@@ -161,15 +161,18 @@ impl ProjectOperationInputs {
         let mut files = FileRevision::capture(
             ProjectStore::input_files(store.project_path()).chain(request.sources.keyring_path.map(Path::to_path_buf)),
         )?;
+
         // The supplied snapshot can predate acquisition. Preserve its intended
         // source, but refresh durable evidence inside the consistency window.
         let current = ProjectStore::open(store.project_path())?;
         if current.authored().source() != store.authored().source() {
             return Err(Error::OperationInputsChanged);
         }
+
         let store = current;
         let keyring = load_keyring()?;
-        let scope = super::product_scope(store.authored(), request.selected, request.selection, request.intent);
+
+        let scope = super::product_scope(store.authored(), request.selected, request.selection, request.task);
         let resources = ProjectResourceCache::default().load(
             store.authored(),
             &scope,
@@ -179,13 +182,14 @@ impl ProjectOperationInputs {
             |_, _, _| {},
         )?;
         files.verify(|| Error::OperationInputsChanged)?;
+
         Ok(Self {
             store,
             resources,
             keyring,
             selected: request.selected.to_vec(),
             selection: request.selection,
-            intent: request.intent,
+            task: request.task,
             scope,
             files,
         })
@@ -216,8 +220,9 @@ impl ProjectOperationInputs {
 
     /// Evaluate this request and recheck its files before returning the plan.
     pub(crate) fn plan(&self) -> Result<ProgrammingBatchPlan> {
-        let plan = self.planner().plan_commissioning(&self.selected, self.selection, self.intent)?;
+        let plan = self.planner().plan(&self.selected, self.selection, self.task)?;
         self.verify_unchanged()?;
+
         Ok(plan)
     }
 
@@ -239,14 +244,19 @@ impl ProjectOperationInputs {
     /// Inspect the configured plan, including any explicit target overrides.
     pub(crate) fn requirements(&self, plan: &ProgrammingBatchPlan) -> Vec<ProjectSetupRequirement> {
         let mut requirements: Vec<_> = self.state_requirement().into_iter().collect();
+
         for device in plan.devices() {
             if device.needs_tool_key_generation() {
                 requirements.push(ProjectSetupRequirement::GenerateToolKey { device: device.id().clone() });
             }
-            if matches!(device.commissioning().target, TargetSelection::ProgrammingButton(_)) {
+
+            // An address is given by the programming button unless the
+            // device's serial number reaches it.
+            if device.mutates_address() && device.serial_target().is_none() && device.current_address().is_none() {
                 requirements.push(ProjectSetupRequirement::PhysicalTarget { device: device.id().clone() });
             }
         }
+
         requirements
     }
 
@@ -267,6 +277,7 @@ impl ProjectOperationInputs {
         if let Some(requirement) = self.state_requirement() {
             return Err(requirement.into());
         }
+
         let writer = ProjectStore::open(self.store.project_path())?.into_writer()?;
         self.verify_unchanged()?;
         ProjectCommissioningSession::from_writer(writer)

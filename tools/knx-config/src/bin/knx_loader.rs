@@ -8,10 +8,10 @@ use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use zweidraehte_client::project::{
-    BatchSelection, Error as ClientError, KeyringExport, ManagementSources, MemoryReadOptions, PlannedProjectDevice,
+    BatchSelection, Error as ClientError, KeyringExport, ManagementSources, MemoryReadOptions, ProgrammingObserver,
     ProgrammingPolicy, ProjectCommissioningSession, ProjectInputRequest, ProjectOperation, ProjectOperationInputs,
     ProjectProduct, ProjectProgramming, ProjectSetupRequirement, ProjectStatusCache, ProjectStatusInputs,
-    ProjectStatusRequest, ProjectSynchronization, build_project_keyring,
+    ProjectStatusRequest, ProjectSynchronization, ProjectTask, build_project_keyring,
 };
 
 use anyhow::{Context, Result, bail};
@@ -19,12 +19,10 @@ use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use dialoguer::{Select, theme::ColorfulTheme};
 
 use zweidraehte_client::cli::{OptionalTargetArgs, SecurityArgs};
-use zweidraehte_client::commissioning::{
-    CommissioningEvent, CommissioningIntent, CommissioningObserver, CommissioningStage, CommissioningVeto,
-    DifferentialDecision, DifferentialFallback, DifferentialPolicy, DownloadMode, ImageSpace, PreparedProgram,
-    ProfileSelection, ProgrammingModePolling, TargetSelection, UnloadMode,
+use zweidraehte_client::{BusTarget, IndividualAddress, KnxBus};
+use zweidraehte_download::{
+    AddressSpace, DownloadOptions, LoadError, LoadStage, PROGRAMMING_MODE_WAIT, ProgrammingModeWait,
 };
-use zweidraehte_client::{BusTarget, KnxBus, MaskVersion};
 use zweidraehte_ets_files::archive::{
     PackageCatalogLeaf, PackageCatalogOnlyReason, PackageInstantiation, PackageInstantiationBlock, PackageStore,
     StoredPackage,
@@ -39,8 +37,6 @@ use zweidraehte_project::{
     ProjectInstallationId, ProjectPackageId, ProjectStore, RfDeviceMode, format_serial, parse_fdsk, parse_serial,
 };
 
-const DEFAULT_PROGRAMMING_MODE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-
 #[derive(Parser)]
 #[command(about = "Check, program, read, and unload devices from a KNX project")]
 struct Args {
@@ -52,8 +48,16 @@ struct Args {
     target: OptionalTargetArgs,
     #[command(flatten)]
     security: SecurityArgs,
+    /// Access key (8 hex digits) to try when a device refuses the stored
+    /// one; a key that works is stored as the device's access key
+    #[arg(long, global = true, value_name = "HEX", value_parser = parse_access_key_arg)]
+    access_key: Option<u32>,
     #[command(subcommand)]
     command: Command,
+}
+
+fn parse_access_key_arg(value: &str) -> std::result::Result<u32, String> {
+    zweidraehte_project::parse_access_key(value).map_err(|error| error.to_string())
 }
 
 #[derive(Subcommand)]
@@ -116,11 +120,9 @@ enum Command {
         /// Use the physical programming-button procedure instead of serial addressing
         #[arg(long)]
         program_ia: bool,
-        /// Seconds to wait for a device to enter programming mode (default: 300)
-        #[arg(long, value_name = "SECONDS", requires = "program_ia")]
-        programming_mode_timeout: Option<u64>,
-        #[arg(long, value_name = "MASK")]
-        device_mask: Option<String>,
+        /// Seconds to wait for a device's programming button
+        #[arg(long, value_name = "SECONDS", default_value_t = PROGRAMMING_MODE_WAIT.as_secs())]
+        programming_mode_timeout: u64,
     },
     /// Download application and Security IO configuration without changing the IA
     Load {
@@ -132,11 +134,6 @@ enum Command {
         affected: bool,
         #[arg(long)]
         dry_run: bool,
-        /// Force the complete application procedure instead of differential programming
-        #[arg(long)]
-        full: bool,
-        #[arg(long, value_name = "MASK")]
-        device_mask: Option<String>,
         #[arg(long, value_name = "DIR")]
         dump_blobs: Option<PathBuf>,
     },
@@ -150,17 +147,16 @@ enum Command {
         affected: bool,
         #[arg(long)]
         dry_run: bool,
-        /// Force the complete application procedure instead of differential programming
+        /// Load the complete application rather than only what the
+        /// programming status says is stale
         #[arg(long)]
         full: bool,
         /// Use the physical programming-button procedure instead of serial addressing
         #[arg(long)]
         program_ia: bool,
-        /// Seconds to wait for a device to enter programming mode (default: 300)
-        #[arg(long, value_name = "SECONDS", requires = "program_ia")]
-        programming_mode_timeout: Option<u64>,
-        #[arg(long, value_name = "MASK")]
-        device_mask: Option<String>,
+        /// Seconds to wait for a device's programming button
+        #[arg(long, value_name = "SECONDS", default_value_t = PROGRAMMING_MODE_WAIT.as_secs())]
+        programming_mode_timeout: u64,
         #[arg(long, value_name = "DIR")]
         dump_blobs: Option<PathBuf>,
     },
@@ -190,6 +186,7 @@ enum Command {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ProjectMedium {
     Tp1,
+    Pl110,
     Rf,
     Ip,
 }
@@ -277,18 +274,20 @@ enum ProgrammingOperation {
 }
 
 impl ProgrammingOperation {
-    fn requested_intent(self, force_full: bool) -> CommissioningIntent {
-        let download = if force_full { DownloadMode::Full } else { DownloadMode::Automatic };
+    /// The project task each command runs. `load` never assigns an address
+    /// and so always loads the whole application: a status-driven update
+    /// would also load a stale address. `program` updates what is stale
+    /// unless `--full` asks for everything; the planner leaves a current
+    /// address out either way.
+    fn task(self, force_full: bool) -> ProjectTask {
+        let application = DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION;
 
         match self {
-            Self::Address => CommissioningIntent::AssignAddress,
-            Self::Load => CommissioningIntent::Download(download),
-            Self::Program => CommissioningIntent::AssignAddressAndDownload(download),
+            Self::Address => ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS),
+            Self::Load => ProjectTask::Load(application),
+            Self::Program if force_full => ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS | application),
+            Self::Program => ProjectTask::Update,
         }
-    }
-
-    const fn includes_application(self) -> bool {
-        matches!(self, Self::Load | Self::Program)
     }
 }
 
@@ -296,6 +295,7 @@ impl From<ProjectMedium> for Medium {
     fn from(value: ProjectMedium) -> Self {
         match value {
             ProjectMedium::Tp1 => Self::Tp1,
+            ProjectMedium::Pl110 => Self::Pl110,
             ProjectMedium::Rf => Self::Rf,
             ProjectMedium::Ip => Self::Ip,
         }
@@ -337,6 +337,10 @@ impl AddTopologyArgs {
         let domain = match (medium, self.domain.as_deref()) {
             (Medium::Tp1, None) => None,
             (Medium::Tp1, Some(_)) => bail!("TP1 does not have a line domain"),
+            (Medium::Pl110, Some(value)) => Some(DomainAddress::Pl(
+                u8::from_str_radix(value, 16).context("while attempting to parse the PL110 domain number")?,
+            )),
+            (Medium::Pl110, None) => bail!("PL110 requires `--domain` with its domain number in hexadecimal"),
             (Medium::Rf, Some(value)) => Some(DomainAddress::Rf(parse_rf_domain(value)?)),
             (Medium::Rf, None) => bail!("RF requires `--domain` with six hexadecimal octets"),
             (Medium::Ip, Some(value)) => Some(DomainAddress::Ip(
@@ -351,17 +355,20 @@ impl AddTopologyArgs {
         let rf_mode = match (medium, self.rf_mode) {
             (Medium::Rf, Some(ProjectRfMode::Ready)) => Some(RfDeviceMode::Ready),
             (Medium::Rf, Some(ProjectRfMode::Multi)) => Some(RfDeviceMode::Multi),
-            (Medium::Rf, None) | (Medium::Tp1 | Medium::Ip, None) => None,
+            (Medium::Rf, None) | (Medium::Tp1 | Medium::Pl110 | Medium::Ip, None) => None,
             (_, Some(_)) => bail!("`--rf-mode` requires `--medium rf`"),
         };
+
         let routing = self.routing.map(|policy| match policy {
             ProjectRouting::Filter => CouplerRoutingPolicy::Filter,
             ProjectRouting::RouteAll => CouplerRoutingPolicy::RouteAll,
             ProjectRouting::BlockAll => CouplerRoutingPolicy::BlockAll,
         });
+
         if address.device() == 0 && routing.is_none() {
             bail!("an address-zero coupler requires `--routing`");
         }
+
         if address.device() != 0 && routing.is_some() {
             bail!("`--routing` is only valid for an address-zero coupler");
         }
@@ -513,6 +520,7 @@ fn parse_tunnelling_user(value: &str) -> core::result::Result<IpTunnellingUserBi
 #[tokio::main]
 async fn main() -> Result<()> {
     env_logger::init();
+
     let args = Args::parse();
 
     match &args.command {
@@ -534,6 +542,7 @@ async fn main() -> Result<()> {
         }
         _ => {}
     }
+
     let store = ProjectStore::open(&args.project)
         .with_context(|| format!("while attempting to open {}", args.project.display()))?;
 
@@ -545,8 +554,7 @@ async fn main() -> Result<()> {
         Command::ImportKeyring => run_import_keyring(store, &args.security),
         Command::ExportKeyring { out, name } => run_export_keyring(&store, &args.security, &out, name.as_deref()),
         Command::Check => run_check(&store, args.master_data.as_deref(), &args.security),
-        Command::Address { device, all, dry_run, program_ia, programming_mode_timeout, device_mask } => {
-            let device_mask = device_mask.as_deref().map(parse_mask).transpose()?;
+        Command::Address { device, all, dry_run, program_ia, programming_mode_timeout } => {
             run_programming(store, args.master_data.as_deref(), &args.target, &args.security, ProgrammingRun {
                 operation: ProgrammingOperation::Address,
                 device,
@@ -555,39 +563,28 @@ async fn main() -> Result<()> {
                 dry_run,
                 force_full: false,
                 program_ia,
-                programming_mode_timeout,
-                device_mask,
+                programming_mode_wait: Duration::from_secs(programming_mode_timeout),
+                access_key: args.access_key,
                 dump_blobs: None,
             })
             .await
         }
-        Command::Load { device, affected, dry_run, full, device_mask, dump_blobs } => {
-            let device_mask = device_mask.as_deref().map(parse_mask).transpose()?;
+        Command::Load { device, affected, dry_run, dump_blobs } => {
             run_programming(store, args.master_data.as_deref(), &args.target, &args.security, ProgrammingRun {
                 operation: ProgrammingOperation::Load,
                 device,
                 affected,
                 all: false,
                 dry_run,
-                force_full: full,
+                force_full: false,
                 program_ia: false,
-                programming_mode_timeout: None,
-                device_mask,
+                programming_mode_wait: PROGRAMMING_MODE_WAIT,
+                access_key: args.access_key,
                 dump_blobs: dump_blobs.as_deref(),
             })
             .await
         }
-        Command::Program {
-            device,
-            affected,
-            dry_run,
-            full,
-            program_ia,
-            programming_mode_timeout,
-            device_mask,
-            dump_blobs,
-        } => {
-            let device_mask = device_mask.as_deref().map(parse_mask).transpose()?;
+        Command::Program { device, affected, dry_run, full, program_ia, programming_mode_timeout, dump_blobs } => {
             run_programming(store, args.master_data.as_deref(), &args.target, &args.security, ProgrammingRun {
                 operation: ProgrammingOperation::Program,
                 device,
@@ -596,8 +593,8 @@ async fn main() -> Result<()> {
                 dry_run,
                 force_full: full,
                 program_ia,
-                programming_mode_timeout,
-                device_mask,
+                programming_mode_wait: Duration::from_secs(programming_mode_timeout),
+                access_key: args.access_key,
                 dump_blobs: dump_blobs.as_deref(),
             })
             .await
@@ -606,8 +603,12 @@ async fn main() -> Result<()> {
             run_read(store, args.master_data.as_deref(), &args.target, &args.security, &device, &out).await
         }
         Command::Unload { device, all, application } => {
-            let mode = cli_unload_mode(application, all)?;
-            run_unload(store, args.master_data.as_deref(), &args.target, &args.security, &device, mode).await
+            let options = cli_unload_options(application, all)?;
+            let observer =
+                ProgressPrinter { programming_mode_wait: PROGRAMMING_MODE_WAIT, access_key: args.access_key };
+
+            run_unload(store, args.master_data.as_deref(), &args.target, &args.security, &device, options, observer)
+                .await
         }
         Command::Sync => run_sync(store, args.master_data.as_deref(), &args.target, &args.security, false, None).await,
         Command::RecoverState { client_floor } => {
@@ -793,12 +794,14 @@ fn registration_label(leaf: &PackageCatalogLeaf) -> String {
 fn validate_catalog_medium(leaf: &PackageCatalogLeaf, medium: Medium) -> Result<()> {
     let required = match medium {
         Medium::Tp1 => "MT-0",
+        Medium::Pl110 => "MT-1",
         Medium::Rf => "MT-2",
         Medium::Ip => "MT-5",
     };
     if leaf.medium_types.split_whitespace().any(|candidate| candidate == required) {
         return Ok(());
     }
+
     bail!(
         "CatalogItem {:?} declares H2P MediumTypes={:?}, which is incompatible with the authored {:?} line ({required})",
         leaf.selector.catalog_item_id,
@@ -827,13 +830,16 @@ fn run_add(
         .canonicalize()
         .with_context(|| format!("while attempting to locate product {}", product_path.display()))?;
     require_knxprod_path(&canonical_product)?;
+
     let package_store = project_package_store(&store)?;
     let imported = package_store
         .import(&canonical_product)
         .with_context(|| format!("while attempting to index and import {}", canonical_product.display()))?;
+
     for notice in &imported.notices {
         eprintln!("notice: {notice}");
     }
+
     let leaf = select_catalog_leaf(&imported.package, catalog_item)?;
     let selected_product = ProjectProduct::load(&package_store, &leaf.selector)
         .context("while attempting to load the selected package catalogue item")?;
@@ -848,14 +854,17 @@ fn run_add(
     let decoded_fdsk =
         fdsk.map(parse_fdsk).transpose().context("while attempting to parse the FDSK or device certificate")?;
     let serial = reconcile_certificate_serial(serial, decoded_fdsk.as_ref())?;
+
     if let Some(decoded) = &decoded_fdsk {
         let keys = store.keys().context("project keys are not initialized; run `knx-loader --project ... init`")?;
         let id = KeyId { scope: KeyScope::Device(device.to_string()), kind: KeyKind::Fdsk };
+
         if let Some(existing) = keys.read(&id, None).context("while attempting to check the existing device FDSK")? {
             if existing.value.key16().context("while attempting to decode the existing device FDSK")? != *decoded.key()
             {
                 bail!("a different FDSK is already stored for device `{device}`");
             }
+
             if let (Some(project_serial), Some(stored_serial)) = (serial, existing.embedded_serial)
                 && project_serial != stored_serial
             {
@@ -870,12 +879,14 @@ fn run_add(
 
     let topology = topology.to_draft(address)?;
     validate_catalog_medium(&leaf, topology.medium)?;
+
     if topology.medium == Medium::Ip {
         validate_ip_configuration_ownership(
             &topology,
             &selected_product.product().programming_options().ip_configuration().value,
         )?;
     }
+
     let draft = ProjectDeviceDraft {
         id: ProjectDeviceId::new(device).context("while attempting to name the new device")?,
         active: true,
@@ -897,6 +908,7 @@ fn run_add(
         objects: BTreeMap::new(),
         nets: BTreeMap::new(),
     };
+
     let source =
         store.authored().render_device_add(&draft).context("while attempting to add the device declaration")?;
     let checked = zweidraehte_project::AuthoredProject::parse(source.clone())
@@ -907,12 +919,15 @@ fn run_add(
             error.diagnostics().iter().map(|diagnostic| diagnostic.message.as_str()).collect::<Vec<_>>().join("; ")
         )
     })?;
+
     // Acquire after interactive selection, then keep credentials and source
     // under one writer. A stale project must fail before the FDSK is stored.
     let expected = store.authored().source().to_string();
     let mut writer = store.into_writer().context("while attempting to acquire the project writer")?;
+
     if let (Some(encoded), Some(decoded)) = (fdsk, decoded_fdsk) {
         let origin = if decoded.serial.is_some() { KeyOrigin::DeviceLabel } else { KeyOrigin::Manual };
+
         writer
             .update_authored_with_keys(&expected, source, |keys| keys.put_device_fdsk(device, encoded, origin))
             .context("while attempting to persist the device FDSK and updated project")?;
@@ -928,6 +943,7 @@ fn run_add(
         serial.as_ref().map_or_else(String::new, |serial| format!(", serial {}", format_serial(serial))),
         fdsk.map_or("", |_| ", FDSK stored")
     );
+
     Ok(())
 }
 
@@ -1022,24 +1038,28 @@ fn changed_programming_components(status: zweidraehte_project::DeviceProgramming
 
 fn run_check(store: &ProjectStore, master_data: Option<&Path>, security: &SecurityArgs) -> Result<()> {
     let inputs = load_status_inputs(store, master_data, security).context("acquire project validation inputs")?;
-    let intent = CommissioningIntent::Download(DownloadMode::Full);
-    let plan = inputs
-        .planner()
-        .plan_commissioning(&[], BatchSelection::All, intent)
-        .context("validate and lower the project")?;
+    let task = ProjectTask::Load(DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION);
+
+    let plan = inputs.planner().plan(&[], BatchSelection::All, task).context("validate and lower the project")?;
     if plan.devices().is_empty() {
         println!("0 devices validated and compiled");
+
         return Ok(());
     }
 
     for device in plan.devices() {
-        compile_offline(device, intent, None).context("compile project device")?;
+        if let Some(build) = device.download_build() {
+            build.context("build project device")?;
+        }
+
         for warning in device.warnings() {
             eprintln!("warning: {warning}");
         }
     }
+
     inputs.verify_unchanged().context("verify project validation inputs")?;
     println!("{} devices validated and compiled", plan.devices().len());
+
     Ok(())
 }
 
@@ -1105,6 +1125,7 @@ fn run_export_keyring(
 fn write_new_secret_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
+
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -1112,12 +1133,16 @@ fn write_new_secret_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
+
     let mut file = options.open(path)?;
     if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
         drop(file);
+
         let _ = fs::remove_file(path);
+
         return Err(error);
     }
+
     File::open(parent)?.sync_all()
 }
 
@@ -1130,8 +1155,9 @@ struct ProgrammingRun<'a> {
     dry_run: bool,
     force_full: bool,
     program_ia: bool,
-    programming_mode_timeout: Option<u64>,
-    device_mask: Option<MaskVersion>,
+    /// How long to wait for a programming button.
+    programming_mode_wait: Duration,
+    access_key: Option<u32>,
     dump_blobs: Option<&'a Path>,
 }
 
@@ -1150,32 +1176,37 @@ async fn run_programming(
         dry_run,
         force_full,
         program_ia,
-        programming_mode_timeout,
-        device_mask,
+        programming_mode_wait,
+        access_key,
         dump_blobs,
     } = run;
     let (selected, selection) = programming_selection(device, affected, all, operation)
         .context("while attempting to select the programming scope")?;
-    let requested_intent = operation.requested_intent(force_full);
-    let mut request = ProjectInputRequest::new(&selected, selection, requested_intent);
+
+    let mut request = ProjectInputRequest::new(&selected, selection, operation.task(force_full));
     request.sources.master_data = master_data;
     request.sources.keyring_path = security.keyring_path();
+
     let inputs = ProjectOperationInputs::load(store, request, || security.load_keyring().map_err(Into::into))
         .context("while attempting to acquire project programming inputs")?;
     let mut programming = inputs.into_programming().context("while attempting to plan the commissioning batch")?;
     ensure_single_programming_button_target(&programming, program_ia)
         .context("while attempting to validate programming-button selection")?;
+
     if programming.plan().devices().is_empty() {
         println!("no affected devices");
+
         return Ok(());
     }
+
     let mut policy = ProgrammingPolicy::default();
-    policy.differential = DifferentialPolicy::FallBackToUndifferenced;
     policy.generate_missing_tool_keys = true;
     programming.set_policy(policy);
-    configure_programming_button_target(&mut programming, program_ia, programming_mode_timeout)
+    configure_programming_button_target(&mut programming, program_ia)
         .context("while attempting to configure programming-button discovery")?;
+
     let requirements = programming.requirements();
+
     if operation == ProgrammingOperation::Load
         && let Some(ProjectSetupRequirement::GenerateToolKey { device }) = requirements
             .iter()
@@ -1183,6 +1214,7 @@ async fn run_programming(
     {
         bail!("device `{device}` has no Tool Key; run `knx-loader ... address {device}` or `program {device}` first");
     }
+
     for planned in programming.plan().devices() {
         for warning in planned.warnings() {
             eprintln!("warning: {warning}");
@@ -1191,23 +1223,23 @@ async fn run_programming(
 
     if dry_run {
         for planned in programming.plan().devices() {
-            let intent = planned.commissioning().intent;
-            if operation.includes_application() {
-                let compiled = compile_offline(planned, intent, device_mask)
-                    .context("while attempting to compile the device offline")?;
-                print_compiled(planned, &compiled);
-                dump_blob_files(dump_blobs, planned.id().as_str(), &compiled)
-                    .context("while attempting to export compiled memory blobs")?;
-            } else {
-                println!("{}: would commission {}", planned.id(), planned.device().individual_address());
+            println!("{}: would load {} at {}", planned.id(), planned.options(), planned.device().individual_address());
+
+            if let Some(build) = planned.download_build() {
+                let build = build.context("while attempting to build the device's planned download offline")?;
+                print_build(&build);
+                dump_blob_files(dump_blobs, planned.id().as_str(), &build.build)
+                    .context("while attempting to export built memory blobs")?;
             }
 
             if planned.needs_tool_key_generation() {
                 println!("{}: would generate and persist a tool key before bus access", planned.id());
             }
         }
+
         programming.inputs().verify_unchanged().context("while attempting to verify dry-run inputs")?;
         println!("dry run: {} planned devices", programming.plan().devices().len());
+
         return Ok(());
     }
 
@@ -1220,83 +1252,87 @@ async fn run_programming(
         }
         None => {}
     }
-    let target = require_target(target).context("while attempting to select the bus interface")?;
+
+    let target = require_target(target, security).context("while attempting to select the bus interface")?;
 
     let execution = programming
         .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut ProgressPrinter {
-            device_mask,
+            programming_mode_wait,
+            access_key,
         })
         .await;
 
     let reports = execution.map_err(|error| {
-        if operation == ProgrammingOperation::Load && selected.len() == 1 && is_management_access_preflight_error(&error) {
+        if operation == ProgrammingOperation::Load && selected.len() == 1 && is_device_access_error(&error) {
             let device = &selected[0];
             anyhow::Error::new(error).context(format!(
-                "preflight application-only `load` for `{device}`; `load` never assigns an IA, so use `program {device} --program-ia` when its IA was unloaded"
+                "load `{device}`; `load` never assigns an IA, so use `program {device} --program-ia` when its IA was unloaded"
             ))
         } else { anyhow::Error::new(error) }
     }).context("execute the project programming queue")?;
+
     for completed in &reports.devices {
-        let report = &completed.report;
-        println!(
-            "{}: {} at {}, mask {}{}",
-            completed.id,
-            operation_completed(operation),
-            report.plan.individual_address(),
-            report.plan.profile().mask(),
-            if let Some(procedure) = &report.procedure {
-                format!(", {} steps", procedure.steps_completed)
-            } else {
-                String::new()
-            }
-        );
+        println!("{}: {} {}", completed.id, operation_completed(operation), completed.options);
+
+        for warning in &completed.warnings {
+            eprintln!("warning: {}: {warning:?}", completed.id);
+        }
     }
+
     println!("{} {} devices", operation_completed(operation), reports.devices.len());
+
     Ok(())
 }
 
-/// Prints every device's progress and preflight, and refuses a device whose
-/// live profile contradicts an explicitly requested `--device-mask`.
+/// Prints every device's progress. A device that does not hold the
+/// configured program takes a full download in place of a partial one, as
+/// `load` and `program` always did; every other decision declines and so
+/// stops the device's load with an error that names it.
 struct ProgressPrinter {
-    device_mask: Option<MaskVersion>,
+    programming_mode_wait: Duration,
+    /// The `--access-key` offered to a device that refuses the stored one.
+    access_key: Option<u32>,
 }
 
-impl CommissioningObserver<ProjectDeviceId> for ProgressPrinter {
-    fn event(&mut self, device: &ProjectDeviceId, event: CommissioningEvent) {
-        print_commissioning_progress(Some(device), event);
+impl ProgrammingObserver for ProgressPrinter {
+    fn started(&mut self, device: &ProjectDeviceId, options: DownloadOptions) {
+        println!("{device}: loading {options}");
     }
 
-    fn approve(&mut self, device: &ProjectDeviceId, prepared: &PreparedProgram) -> Result<(), CommissioningVeto> {
-        let profile = prepared.plan().profile();
-        if let Some(expected) = self.device_mask
-            && profile.mask().dd0 != expected.as_u16()
-        {
-            return Err(CommissioningVeto::new(format!(
-                "{device} resolved live DD0 {:04X}, not requested --device-mask {:04X}",
-                profile.mask().dd0,
-                expected.as_u16(),
-            )));
+    fn progress(&mut self, device: &ProjectDeviceId, stage: LoadStage) {
+        match stage {
+            LoadStage::Executing { control, of } => println!("    {device}: step {}/{of}", control + 1),
+            stage => println!("  {device}: {}", load_stage_name(stage)),
         }
+    }
 
-        let fallback = match prepared.differential() {
-            DifferentialDecision::FellBackToUndifferenced { reason } => Some(*reason),
-            DifferentialDecision::VerifiedUndifferenced { .. } => Some(DifferentialFallback::NoUsefulDifference),
-            _ => None,
-        };
-        if let Some(reason) = fallback {
-            eprintln!(
-                "warning: {device} cannot use a sparse difference ({reason:?}); using the undifferenced selected scope"
+    async fn awaiting_programming_mode(
+        &mut self,
+        device: &ProjectDeviceId,
+        address: IndividualAddress,
+        waited: Duration,
+    ) -> ProgrammingModeWait {
+        if waited.is_zero() {
+            println!(
+                "{device}: press the programming button to give it {address} (waiting {} s)",
+                self.programming_mode_wait.as_secs()
             );
         }
 
-        let steps = prepared.plan().procedure().map_or(0, |procedure| procedure.steps.len());
-        println!(
-            "preflight {device}: current {}, profile {}, sections {:?}, {steps} steps",
-            prepared.discovered_device().address.map_or_else(|| "unknown".to_owned(), |address| address.to_string()),
-            profile.mask(),
-            prepared.plan().program_sections()
-        );
-        Ok(())
+        ProgrammingModeWait::until(waited, self.programming_mode_wait)
+    }
+
+    async fn access_key(&mut self, device: &ProjectDeviceId, level: u8) -> Option<u32> {
+        if self.access_key.is_none() {
+            eprintln!("{device}: grants only access level {level}; give its key with --access-key");
+        }
+
+        self.access_key
+    }
+
+    async fn confirm_full_download(&mut self, device: &ProjectDeviceId) -> bool {
+        eprintln!("warning: {device} does not hold the configured program; loading it completely");
+        true
     }
 }
 
@@ -1310,22 +1346,27 @@ fn programming_selection(
         if all {
             bail!("a device identifier cannot be combined with --all");
         }
+
         if affected {
             bail!("--affected is project-wide; omit the device identifier");
         }
 
         let device = ProjectDeviceId::new(device).context("while attempting to parse the device identifier")?;
+
         return Ok((vec![device], BatchSelection::Selected));
     }
+
     if all {
         return Ok((
             Vec::new(),
             if operation == ProgrammingOperation::Address { BatchSelection::All } else { BatchSelection::AllStale },
         ));
     }
+
     if !affected {
         bail!("give a device identifier or use --affected");
     }
+
     Ok((Vec::new(), BatchSelection::AllStale))
 }
 
@@ -1343,11 +1384,7 @@ fn ensure_single_programming_button_target(programming: &ProjectProgramming, pro
     Ok(())
 }
 
-fn configure_programming_button_target(
-    programming: &mut ProjectProgramming,
-    program_ia: bool,
-    timeout: Option<u64>,
-) -> Result<()> {
+fn configure_programming_button_target(programming: &mut ProjectProgramming, program_ia: bool) -> Result<()> {
     if !program_ia {
         return Ok(());
     }
@@ -1359,17 +1396,14 @@ fn configure_programming_button_target(
         .find(|device| plan.impact().selected.contains(device.id()))
         .context("programming-button target is not part of the plan")?;
     let id = planned.id().clone();
-    let mut polling = ProgrammingModePolling::default();
-    polling.timeout = timeout.map_or(DEFAULT_PROGRAMMING_MODE_TIMEOUT, Duration::from_secs);
-
-    programming
-        .set_target(&id, TargetSelection::ProgrammingButton(polling))
-        .context("select the programming-button target")?;
+    programming.use_programming_button(&id, true).context("select the programming-button target")?;
 
     Ok(())
 }
 
-fn is_management_access_preflight_error(error: &ClientError) -> bool {
+/// Whether the batch failed reaching the device, as a `load` of a device
+/// whose address was unloaded does.
+fn is_device_access_error(error: &ClientError) -> bool {
     let error = match error {
         ClientError::ProjectBatch(failure) => match failure.source.as_deref() {
             Some(source) => source,
@@ -1377,20 +1411,14 @@ fn is_management_access_preflight_error(error: &ClientError) -> bool {
         },
         error => error,
     };
-    let ClientError::Commissioning(source) = error else {
-        return false;
-    };
 
-    source.diagnostic().kind()
-        == zweidraehte_client::commissioning::DiagnosticKind::Preparation(
-            zweidraehte_client::commissioning::PreparationFailure::ManagementAccess,
-        )
+    matches!(error, ClientError::Load(LoadError::Access(_)))
 }
 
-fn cli_unload_mode(application: bool, all: bool) -> Result<UnloadMode> {
+fn cli_unload_options(application: bool, all: bool) -> Result<DownloadOptions> {
     match (application, all) {
-        (true, false) => Ok(UnloadMode::Application),
-        (false, true) => Ok(UnloadMode::AllConfiguration),
+        (true, false) => Ok(DownloadOptions::APPLICATION),
+        (false, true) => Ok(DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION),
         _ => bail!("select exactly one unload scope: --application or --all"),
     }
 }
@@ -1412,17 +1440,19 @@ async fn run_read(
     out: &Path,
 ) -> Result<()> {
     let keyring = security.load_keyring().context("while attempting to load the ETS keyring")?;
-    let target = require_target(target).context("while attempting to select the bus interface")?;
+    let target = require_target(target, security).context("while attempting to select the bus interface")?;
     let session = ProjectCommissioningSession::begin(store).context("while attempting to open the project session")?;
     let operation = ProjectOperation::connect(session, keyring.as_ref(), |security| {
         KnxBus::builder().with_security(security).connect(&target)
     })
     .await
     .context("while attempting to open the project operation")?;
+
     let mut options = MemoryReadOptions::default();
     options.sources.keyring = keyring.as_ref();
     options.sources.master_data = master_data;
     options.allow_plaintext = true;
+
     let device = ProjectDeviceId::new(device_id).context("while attempting to parse the device identifier")?;
     let result = operation.read_device_memory(&device, options).await;
 
@@ -1430,22 +1460,27 @@ async fn run_read(
         Ok(report) => report,
         Err(failure) => &failure.report,
     };
+
     if let Some(access) = report.access {
         println!("access: {access:?}");
     }
+
     // Preserve completed blobs even if a later segment failed. File errors
     // happen after bus finalization and must not replace the read failure.
     let export = (|| -> Result<()> {
         if !report.segments.is_empty() {
             std::fs::create_dir_all(out).with_context(|| format!("while attempting to create {}", out.display()))?;
         }
+
         for segment in &report.segments {
             let path = out.join(format!("region_{:04X}.bin", segment.address));
             std::fs::write(&path, &segment.bytes)
                 .with_context(|| format!("while attempting to write {}", path.display()))?;
         }
+
         Ok(())
     })();
+
     match (result, export) {
         (Err(read), Err(export)) => Err(anyhow::Error::new(read).context(export)),
         (Err(read), _) => Err(anyhow::Error::new(read)),
@@ -1461,31 +1496,27 @@ async fn run_unload(
     target: &OptionalTargetArgs,
     security: &SecurityArgs,
     device_id: &str,
-    mode: UnloadMode,
+    options: DownloadOptions,
+    mut observer: ProgressPrinter,
 ) -> Result<()> {
     let selected = [ProjectDeviceId::new(device_id).context("while attempting to parse the device identifier")?];
-    let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, CommissioningIntent::Unload(mode));
+    let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, ProjectTask::Unload(options));
     request.sources.master_data = master_data;
     request.sources.keyring_path = security.keyring_path();
+
     let inputs = ProjectOperationInputs::load(store, request, || security.load_keyring().map_err(Into::into))
         .context("while attempting to acquire project unload inputs")?;
-    let mut programming = inputs.into_programming().context("while attempting to plan the unload")?;
-    let mut policy = ProgrammingPolicy::default();
-    policy.differential = DifferentialPolicy::Disabled;
-    programming.set_policy(policy);
-    let target = require_target(target).context("while attempting to select the bus interface")?;
+    let programming = inputs.into_programming().context("while attempting to plan the unload")?;
+    let target = require_target(target, security).context("while attempting to select the bus interface")?;
     programming
-        .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut ProgressPrinter {
-            device_mask: None,
-        })
+        .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut observer)
         .await
         .context("while attempting to unload the device")?;
 
-    println!("unloaded {} from `{device_id}`", match mode {
-        UnloadMode::Application => "application",
-        UnloadMode::AllConfiguration => "all configuration",
-        _ => "the selected scope",
-    });
+    let scope =
+        if options.intersects(DownloadOptions::NETWORK_CONFIGURATION) { "all configuration" } else { "application" };
+
+    println!("unloaded {scope} from `{device_id}`");
 
     Ok(())
 }
@@ -1499,7 +1530,7 @@ async fn run_sync(
     client_floor: Option<u64>,
 ) -> Result<()> {
     let keyring = security.load_keyring().context("while attempting to load the ETS keyring")?;
-    let target = require_target(target).context("while attempting to select the bus interface")?;
+    let target = require_target(target, security).context("while attempting to select the bus interface")?;
     let session = if recover {
         ProjectCommissioningSession::begin_recovery(store)
     } else {
@@ -1511,16 +1542,21 @@ async fn run_sync(
     })
     .await
     .context("while attempting to open the project operation")?;
+
     let mode =
         if recover { ProjectSynchronization::Recover { client_floor } } else { ProjectSynchronization::Synchronize };
+
     let mut sources = ManagementSources::default();
     sources.keyring = keyring.as_ref();
     sources.master_data = master_data;
+
     let result = operation.synchronize(mode, sources).await;
+
     let report = match &result {
         Ok(report) => report,
         Err(failure) => &failure.report,
     };
+
     for device in &report.devices {
         if let Some(error) = &device.unavailable {
             eprintln!("{}: unavailable ({error})", device.device);
@@ -1530,160 +1566,79 @@ async fn run_sync(
             eprintln!("{}: synchronization interrupted", device.device);
         }
     }
+
     result.map(|_| ()).context("while attempting to synchronize project state")
 }
 
-fn compile_offline(
-    planned: &PlannedProjectDevice,
-    intent: CommissioningIntent,
-    device_mask: Option<MaskVersion>,
-) -> Result<zweidraehte_client::commissioning::CompiledProgram> {
-    let product_mask = planned.device().product().mask_version().context("product has no mask version")?;
-    // The planned device already carries its product's selected Master Data.
-    let profile = planned
-        .device()
-        .resolve_profile(&ProfileSelection::discovered(device_mask.unwrap_or(product_mask).as_u16()))
-        .context("while attempting to resolve the exact offline programming profile")?;
-    // The planned device derives the automatic section set, an offline
-    // credential and its last recorded security mode itself.
-    planned.compile_preview(&profile, intent).context("while attempting to compile the commissioning plan")
-}
+fn print_build(build: &zweidraehte_client::project::DownloadBuild) {
+    let steps = build.build.procedure.as_ref().map_or(0, |procedure| procedure.len());
+    let segments = build.build.image.as_ref().map_or(&[][..], |image| image.segments());
+    let transfer_bytes: u64 = segments.iter().map(|segment| u64::from(segment.size())).sum();
+    println!("  mask {}, {steps} controls, {transfer_bytes} image bytes", build.mask_id);
 
-fn print_compiled(planned: &PlannedProjectDevice, compiled: &zweidraehte_client::commissioning::CompiledProgram) {
-    let steps = compiled.procedure().map_or(0, |procedure| procedure.steps.len());
-    let transfer_bytes: u64 = compiled
-        .procedure()
-        .into_iter()
-        .flat_map(|procedure| &procedure.steps)
-        .filter_map(|step| match &step.operation {
-            zweidraehte_client::commissioning::inspection::ProcedureOperation::Write { extent, .. } => {
-                Some(u64::from(extent.byte_length))
-            }
-            _ => None,
-        })
-        .sum();
-    let stamp_reads = compiled
-        .procedure()
-        .into_iter()
-        .flat_map(|procedure| &procedure.steps)
-        .filter(|step| {
-            matches!(
-                &step.operation,
-                zweidraehte_client::commissioning::inspection::ProcedureOperation::ReadIntoImage {
-                    capture_as: Some(_),
-                    ..
-                }
-            )
-        })
-        .count();
-    let procedure = compiled.procedure().map_or_else(|| "none".to_owned(), |procedure| format!("{:?}", procedure.id));
-    println!(
-        "{}: {}, profile {}, procedure {procedure}, sections {:?}, {} parameters, {} associations, {steps} steps, \
-         {transfer_bytes} transfer bytes",
-        planned.id(),
-        planned.device().individual_address(),
-        compiled.profile().mask(),
-        compiled.program_sections(),
-        planned.device().parameters().len(),
-        planned.device().object_memberships().len(),
-    );
-    if stamp_reads > 0 {
-        println!("  captures {stamp_reads} download stamps before restart");
-    }
-    for segment in compiled.image().segments() {
-        println!(
-            "  {:?} at {:#08X}: {} bytes",
-            segment.location().space,
-            segment.location().offset,
-            segment.data().len()
-        );
+    for segment in segments {
+        println!("  {:?} at {:#08X}: {} bytes", segment.location().space(), segment.location().start(), segment.size());
     }
 }
 
-fn dump_blob_files(
-    directory: Option<&Path>,
-    device: &str,
-    compiled: &zweidraehte_client::commissioning::CompiledProgram,
-) -> Result<()> {
+fn dump_blob_files(directory: Option<&Path>, device: &str, build: &zweidraehte_download::Build) -> Result<()> {
     let Some(directory) = directory else { return Ok(()) };
+
     let directory = directory.join(device);
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("while attempting to create {}", directory.display()))?;
-    for (index, segment) in compiled.image().segments().into_iter().enumerate() {
-        let space = match &segment.location().space {
-            ImageSpace::StandardMemory => "standard_memory",
-            ImageSpace::UserMemory => "user_memory",
-            ImageSpace::RelativeMemory { .. } => "relative_memory",
-            ImageSpace::Property { .. } => "property",
-            ImageSpace::PropertyCount { .. } => "property_count",
-            ImageSpace::Pointer { .. } => "pointer",
-            ImageSpace::LineCouplerFilter => "line_coupler_filter",
-            ImageSpace::LineCouplerSlave => "line_coupler_slave",
+
+    for (index, segment) in build.image.iter().flat_map(|image| image.segments()).enumerate() {
+        let space = match segment.location().space() {
+            AddressSpace::None => "none",
+            AddressSpace::StandardMemory => "standard_memory",
+            AddressSpace::UserMemory => "user_memory",
+            AddressSpace::SystemProperty => "system_property",
+            AddressSpace::AppProperty => "app_property",
+            AddressSpace::LcSlaveMemory => "line_coupler_slave",
+            AddressSpace::LcFilterMemory => "line_coupler_filter",
+            AddressSpace::Adc => "adc",
+            AddressSpace::Constant => "constant",
+            AddressSpace::Pointer => "pointer",
+            AddressSpace::Property => "property",
+            AddressSpace::RelativeMemory => "relative_memory",
+            AddressSpace::RelativeMemoryByObjectType => "relative_memory_by_object_type",
         };
-        let path = directory.join(format!("{index:03}_{space}_{:08X}.bin", segment.location().offset));
+
+        let path = directory.join(format!("{index:03}_{space}_{:08X}.bin", segment.location().start()));
         std::fs::write(&path, segment.data())
             .with_context(|| format!("while attempting to write {}", path.display()))?;
     }
+
     Ok(())
 }
 
-fn print_commissioning_progress(device: Option<&ProjectDeviceId>, event: CommissioningEvent) {
-    let prefix = device.map_or_else(String::new, |device| format!("{device}: "));
-
-    match event {
-        CommissioningEvent::Stage(stage) => println!("  {prefix}{}", commissioning_stage_name(stage)),
-        CommissioningEvent::TargetDiscovered { address, serial_number } => {
-            println!(
-                "  {prefix}found {address}{}",
-                serial_number.map_or_else(String::new, |serial| format!(" ({})", format_serial(&serial)))
-            );
-        }
-        CommissioningEvent::AddressAssigned { previous, current, serial_number } => {
-            println!(
-                "  {prefix}assigned {current} (previous {previous}){}",
-                serial_number.map_or_else(String::new, |serial| format!(" ({})", format_serial(&serial)))
-            );
-        }
-        CommissioningEvent::ProgrammingSectionsMutated { .. } => {}
-        CommissioningEvent::DifferentialFallback(reason) => {
-            println!("  {prefix}sparse difference unavailable ({reason:?}); using the undifferenced selected scope");
-        }
-        CommissioningEvent::Step { index, total, description } => {
-            println!("    {prefix}step {index}/{total}: {description}");
-        }
-        CommissioningEvent::Data { done, total } => println!("    {prefix}data {done}/{total}"),
-        CommissioningEvent::ProgressText(message) => println!("    {prefix}{message}"),
-        other => println!("    {prefix}{other:?}"),
-    }
-}
-
-fn commissioning_stage_name(stage: CommissioningStage) -> &'static str {
+fn load_stage_name(stage: LoadStage) -> &'static str {
     match stage {
-        CommissioningStage::DiscoveringTarget => "discovering target",
-        CommissioningStage::IdentifyingProfile => "identifying exact profile",
-        CommissioningStage::CompilingPlan => "compiling plan",
-        CommissioningStage::ValidatingDifferential => "validating differential evidence",
-        CommissioningStage::AssigningAddress => "assigning individual address",
-        CommissioningStage::BootstrappingSecurity => "bootstrapping security",
-        CommissioningStage::ConfiguringNetwork => "configuring network",
-        CommissioningStage::Verifying => "verifying",
-        CommissioningStage::Connecting => "connecting",
-        CommissioningStage::Executing => "executing procedure",
-        CommissioningStage::RestoringDeviceState => "restoring device state",
-        CommissioningStage::Disconnecting => "disconnecting",
-        CommissioningStage::Complete => "complete",
-        _ => "commissioning",
+        LoadStage::Addressing => "assigning the individual address",
+        LoadStage::Security => "reconciling Data Secure",
+        LoadStage::Connecting => "connecting and identifying the mask",
+        LoadStage::Checking => "authorizing and checking the device",
+        LoadStage::Building => "building the download",
+        LoadStage::Executing { .. } => "executing the procedure",
+        LoadStage::ResettingAddress => "resetting the individual address",
+        _ => "programming",
     }
 }
 
-fn parse_mask(value: &str) -> Result<MaskVersion> {
-    u16::from_str_radix(value.trim_start_matches("0x"), 16)
-        .map(MaskVersion::from)
-        .context("--device-mask wants a hexadecimal mask such as 0020")
-}
+/// The bus target. A secure tunnel loads the keyring for its credentials;
+/// other targets leave it to the operation, which may not need it.
+fn require_target(target: &OptionalTargetArgs, security: &SecurityArgs) -> Result<BusTarget> {
+    let keyring = if target.wants_keyring() {
+        security.load_keyring().context("while attempting to load the ETS keyring for the secure tunnel")?
+    } else {
+        None
+    };
 
-fn require_target(target: &OptionalTargetArgs) -> Result<BusTarget> {
-    target.to_target().context("give --server or --usb before the subcommand")
+    target
+        .to_target(keyring.as_ref())
+        .context("while attempting to resolve the bus target")?
+        .context("give --server, --routing, --secure-tunnel or --usb before the subcommand")
 }
 
 #[cfg(test)]
@@ -1755,26 +1710,31 @@ mod tests {
             Command::Load { .. }
         ));
         assert!(matches!(
-            Args::try_parse_from([
-                "knx-loader",
-                "program",
-                "button",
-                "--program-ia",
-                "--programming-mode-timeout",
-                "45"
-            ])
-            .expect("combined command parses")
-            .command,
-            Command::Program { program_ia: true, programming_mode_timeout: Some(45), .. }
-        ));
-        assert!(Args::try_parse_from(["knx-loader", "load", "button", "--program-ia"]).is_err());
-        assert!(Args::try_parse_from(["knx-loader", "program", "button", "--programming-mode-timeout", "45"]).is_err());
-        assert!(matches!(
-            Args::try_parse_from(["knx-loader", "load", "button", "--full"])
-                .expect("full application command parses")
+            Args::try_parse_from(["knx-loader", "program", "button", "--program-ia"])
+                .expect("combined command parses")
                 .command,
-            Command::Load { full: true, .. }
+            Command::Program { program_ia: true, .. }
         ));
+        assert!(matches!(
+            Args::try_parse_from(["knx-loader", "address", "button"]).expect("address command parses").command,
+            Command::Address { programming_mode_timeout: 120, .. }
+        ));
+        assert!(matches!(
+            Args::try_parse_from(["knx-loader", "program", "button", "--programming-mode-timeout", "300"])
+                .expect("a programming-mode timeout parses")
+                .command,
+            Command::Program { programming_mode_timeout: 300, .. }
+        ));
+
+        let args = Args::try_parse_from(["knx-loader", "program", "button", "--access-key", "0000BEEF"])
+            .expect("an access key after the command parses");
+
+        assert_eq!(args.access_key, Some(0xBEEF));
+        assert!(Args::try_parse_from(["knx-loader", "--access-key", "BEEF", "program", "button"]).is_err());
+        assert!(Args::try_parse_from(["knx-loader", "load", "button", "--program-ia"]).is_err());
+
+        // `load` always loads the whole application.
+        assert!(Args::try_parse_from(["knx-loader", "load", "button", "--full"]).is_err());
         assert!(matches!(
             Args::try_parse_from(["knx-loader", "program", "button", "--full"])
                 .expect("full combined command parses")
@@ -1782,22 +1742,14 @@ mod tests {
             Command::Program { full: true, .. }
         ));
 
-        assert_eq!(ProgrammingOperation::Address.requested_intent(false), CommissioningIntent::AssignAddress);
+        let application = DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION;
+
+        assert_eq!(ProgrammingOperation::Address.task(false), ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS));
+        assert_eq!(ProgrammingOperation::Load.task(false), ProjectTask::Load(application));
+        assert_eq!(ProgrammingOperation::Program.task(false), ProjectTask::Update);
         assert_eq!(
-            ProgrammingOperation::Load.requested_intent(false),
-            CommissioningIntent::Download(DownloadMode::Automatic)
-        );
-        assert_eq!(
-            ProgrammingOperation::Load.requested_intent(true),
-            CommissioningIntent::Download(DownloadMode::Full)
-        );
-        assert_eq!(
-            ProgrammingOperation::Program.requested_intent(false),
-            CommissioningIntent::AssignAddressAndDownload(DownloadMode::Automatic)
-        );
-        assert_eq!(
-            ProgrammingOperation::Program.requested_intent(true),
-            CommissioningIntent::AssignAddressAndDownload(DownloadMode::Full)
+            ProgrammingOperation::Program.task(true),
+            ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS | application)
         );
     }
 
@@ -1935,8 +1887,11 @@ mod tests {
         assert!(Args::try_parse_from(["knx-loader", "unload", "button", "--all", "--application"]).is_err());
         assert!(Args::try_parse_from(["knx-loader", "unload", "button"]).is_err());
 
-        assert_eq!(cli_unload_mode(true, false).expect("scope is explicit"), UnloadMode::Application);
-        assert_eq!(cli_unload_mode(false, true).expect("scope is explicit"), UnloadMode::AllConfiguration);
+        assert_eq!(cli_unload_options(true, false).expect("scope is explicit"), DownloadOptions::APPLICATION);
+        assert_eq!(
+            cli_unload_options(false, true).expect("scope is explicit"),
+            DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION
+        );
     }
 
     #[test]

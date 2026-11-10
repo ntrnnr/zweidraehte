@@ -57,7 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Connect to the bus
     // ========================================================================
 
-    let bus = KnxBus::connect(&config.target.to_target()).await?;
+    let bus = KnxBus::connect(&config.target.to_target(None)?).await?;
 
     println!("Connected. Assigned address: {}", bus.assigned_address());
 
@@ -86,6 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(response) => {
             println!("Response:");
             println!("  Return code: {:#04x}", response.return_code);
+
             if response.data.is_empty() {
                 println!("  Data: (empty)");
             } else {

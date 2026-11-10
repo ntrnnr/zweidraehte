@@ -1,109 +1,57 @@
-//! Batch preparation and execution under the project lock.
+//! Batch execution under the project lock.
+//!
+//! Each queued device is planned again from the journal as it stands, so a
+//! device programmed earlier in the batch counts as programmed for the next.
+//! A device with nothing to do is skipped. Every other device runs the load
+//! or unload task over the bus, and what it left is journaled before the
+//! next device starts, also after a failure.
 
 use crate::KnxBus;
-use crate::commissioning::{
-    Commissioner, CommissioningEvent, CommissioningIntent, CommissioningObserver, CommissioningVeto,
-    DifferentialPolicy, ExecutionReport, ManagementAccessOptions, PreparationOptions, PreparedProgram,
-    ProgrammingInput, TargetSelection,
-};
-use crate::configuration::ResolvedKeyMaterial;
+use crate::bus::{BusDeviceManagement, BusNetworkConfiguration};
 use crate::project::error::{Error, Result};
 use crate::security::{Keyring, SecurityStore};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use zweidraehte_project::{ProjectDeviceId, ProjectEvent, ProjectKeys, ProjectStore, ProjectWriter, SenderIdentity};
+use zweidraehte_download::path::{CommunicationPath, Domain};
+use zweidraehte_download::state::DeviceProgrammingState;
+use zweidraehte_download::{
+    DownloadOptions, LoadCallbacks, LoadOutcome, LoadRequest, LoadStage, LoadWarning, UnloadRequest,
+};
+use zweidraehte_project::{
+    KeyOrigin, Medium, ProjectDeviceId, ProjectEvent, ProjectKeys, ProjectStore, ProjectWriter, SenderIdentity,
+    format_serial,
+};
+use zweidraehte_proto::address::IndividualAddress;
+use zweidraehte_util::secret::SecretBytes;
 
 use super::keyring::KeyringImportPlan;
+use super::persistence::record_outcome;
 use super::revision::FileRevision;
 use super::sequence::ProjectSeqStore;
-
-use super::operation::ensure_not_cancelled;
-use super::persistence::{
-    commissioning_deployment_from_project, intent_with_baseline, record_programming_failure, record_success,
-};
 use super::{
-    PlannedProjectDevice, ProgrammingBatchPlan, ProgrammingPolicy, ProjectBatchFailureStage, accept_zero_siat_sequence,
+    BatchSelection, PlannedProjectDevice, ProgrammingBatchPlan, ProgrammingObserver, ProjectBatchFailureStage,
+    ProjectPlanner, ProjectTask,
 };
-use crate::configuration::ErrorDetail;
-/// Per-device policy which cannot be inferred from project topology alone.
-#[derive(Clone)]
-#[non_exhaustive]
-pub struct ProjectDeviceCommissioningOptions {
-    pub intent: CommissioningIntent,
-    pub target: TargetSelection,
-    pub allow_plaintext: bool,
-    pub differential_policy: DifferentialPolicy,
-}
+use zweidraehte_download::path::Interface;
 
-impl ProjectDeviceCommissioningOptions {
-    /// Secure-only access without a differential download.
-    pub fn new(intent: CommissioningIntent, target: TargetSelection) -> Self {
-        Self { intent, target, allow_plaintext: false, differential_policy: DifferentialPolicy::Disabled }
-    }
-}
-
-/// One device's commissioning prepared against the live bus, retained with
-/// the exact materialized input it was compiled from.
-pub(crate) struct PreparedProjectDevice {
-    planned: PlannedProjectDevice,
-    commissioning: PreparedProgram,
-}
-
-impl PreparedProjectDevice {
-    pub(crate) fn id(&self) -> &ProjectDeviceId {
-        &self.planned.id
-    }
-
-    pub(crate) fn commissioning(&self) -> &PreparedProgram {
-        &self.commissioning
-    }
-}
-
-pub(crate) struct PreparedProjectBatch {
-    devices: Vec<PreparedProjectDevice>,
-    policy: ProgrammingPolicy,
-}
-
-impl PreparedProjectBatch {
-    pub(crate) fn devices(&self) -> &[PreparedProjectDevice] {
-        &self.devices
-    }
-}
-
-/// Scopes a project observer to one device for the single-device commissioner.
-struct DeviceObserver<'a, Observer: ?Sized> {
-    device: &'a ProjectDeviceId,
-    project: &'a mut Observer,
-}
-
-impl<Observer: CommissioningObserver<ProjectDeviceId> + ?Sized> CommissioningObserver for DeviceObserver<'_, Observer> {
-    fn event(&mut self, _device: &(), event: CommissioningEvent) {
-        self.project.event(self.device, event);
-    }
-
-    fn approve(&mut self, _device: &(), prepared: &PreparedProgram) -> core::result::Result<(), CommissioningVeto> {
-        self.project.approve(self.device, prepared)
-    }
-
-    fn cancelled(&self) -> bool {
-        self.project.cancelled()
-    }
-}
-
+/// What one device's load or unload did.
 #[derive(Debug)]
 #[non_exhaustive]
-pub struct ProjectDeviceCommissioningReport {
+pub struct ProjectDeviceReport {
     pub id: ProjectDeviceId,
-    pub report: ExecutionReport,
+    pub task: ProjectTask,
+    /// The options the operation ran with.
+    pub options: DownloadOptions,
+    /// Device state established by the task, including progress before a failure.
+    pub state: DeviceProgrammingState,
+    pub warnings: Vec<LoadWarning>,
 }
 
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct ProjectBatchReport {
-    pub devices: Vec<ProjectDeviceCommissioningReport>,
-    /// Completed devices and failed targets with confirmed or uncertain physical effects.
-    pub affected_devices: BTreeSet<ProjectDeviceId>,
-    pub learned_targets: BTreeMap<ProjectDeviceId, crate::commissioning::LearnedTarget>,
+    /// Every device whose operation ran, in order.
+    pub devices: Vec<ProjectDeviceReport>,
     /// Serial changes successfully persisted to authored project text.
     pub serial_updates: BTreeMap<ProjectDeviceId, Option<[u8; 6]>>,
 }
@@ -178,11 +126,14 @@ impl ProjectCommissioningSession {
 
     pub(super) fn persist_serial(&self, device: &ProjectDeviceId, serial: Option<[u8; 6]>) -> Result<bool> {
         let mut store = self.store.lock().map_err(|_| Error::ProjectStorePoisoned)?;
+
         let source = store.authored().render_device_serial_update(device, serial)?;
         if source == store.authored().source() {
             return Ok(false);
         }
+
         store.update_authored(source)?;
+
         Ok(true)
     }
 
@@ -242,173 +193,35 @@ impl ProgrammingBatchPlan {
     /// Generate every missing tool key and persist it before a bus is opened.
     pub(crate) fn materialize_tool_keys(&mut self, keys: &mut ProjectKeys<'_>) -> Result<usize> {
         let mut generated = 0;
+
         for device in &mut self.devices {
             if !device.device.key_material().needs_tool_key_generation() {
                 continue;
             }
+
             let key = keys.generate_tool_key(device.id.as_str())?;
             super::keys::install_generated_tool_key(device.device.key_material_mut(), &device.id, key);
             generated += 1;
         }
+
         Ok(generated)
-    }
-
-    /// Run complete read-only discovery and compilation while forwarding the
-    /// generic events which make target polling visible and cancellable.
-    pub(crate) async fn prepare(
-        self,
-        bus: &KnxBus,
-        observer: &mut impl CommissioningObserver<ProjectDeviceId>,
-    ) -> Result<PreparedProjectBatch> {
-        let ProgrammingBatchPlan { devices: mut planned_devices, siat_senders, policy, .. } = self;
-
-        // Missing or obsolete image history cannot authorize a partial run.
-        // Resolve this before opening even the read-only sender connections.
-        let mut deployments = BTreeMap::new();
-        for planned in &mut planned_devices {
-            let device_options = &mut planned.commissioning;
-            let deployment = planned.previous_commissioning.as_ref().and_then(|record| {
-                commissioning_deployment_from_project(record)
-                    .map_err(|error| {
-                        log::warn!("unusable commissioning baseline for `{}`: {error}", planned.id);
-                    })
-                    .ok()
-            });
-            device_options.intent =
-                intent_with_baseline(device_options.intent, device_options.differential_policy, deployment.is_some())?;
-            if device_options.differential_policy != DifferentialPolicy::Disabled {
-                deployments.insert(planned.id.clone(), deployment);
-            }
-        }
-
-        // Resolve each zero SIAT row by opening the sender with its Tool Key
-        // and running `S-A_Sync`. Do not read PID 59 here: that
-        // property belongs to commissioning the sender, while this pass asks
-        // what the sender will use on the wire now.
-        //
-        // The returned `SeqNrremote` is the sender's next sequence number.
-        // Although 03/03/07 defines live receiver state as `SeqNrremote - 1`,
-        // the project image carries the returned value unchanged in
-        // `LastValidSeqNr`. Keep the representations distinct instead of
-        // folding them into a vaguely named counter.
-        let mut remote_next_sequences = BTreeMap::new();
-        for sender in siat_senders.iter().filter(|sender| sender.query) {
-            ensure_not_cancelled(observer)?;
-            let key_material = match &sender.probe_key_material {
-                Some(key_material) => key_material.clone(),
-                None => planned_devices
-                    .iter()
-                    .find(|device| device.device.individual_address() == sender.address)
-                    .map(|device| device.device.key_material().clone())
-                    .ok_or_else(|| {
-                        Error::InvalidProject(ErrorDetail::new(format!(
-                            "managed SIAT sender {} has neither an affected device nor probe credentials",
-                            sender.address
-                        )))
-                    })?,
-            };
-
-            // Query each sender independently with the installed Tool Key. Do
-            // not let the general commissioning helper fall back to the FDSK:
-            // this pass is proving the sequence used by an already
-            // commissioned sender, not bootstrapping its security.
-            //
-            // Zero is safe only when durable state proves that the device is
-            // untouched or was completely unloaded. Once commissioning or
-            // sequence evidence exists, an unavailable sender must stop
-            // preparation instead of silently weakening every receiver's
-            // replay floor.
-            let queried = bus
-                .connect_management_synchronized(sender.address, key_material.management_keys().tool_key_only(), false)
-                .await;
-            let (connection, _) = match queried {
-                Ok(opened) => opened,
-                Err(error) => {
-                    accept_zero_siat_sequence(sender, &error.to_string())?;
-                    continue;
-                }
-            };
-
-            let remote_next_sequence = connection.last_security_sync_remote_sequence();
-            if let Err(error) = connection.close().await {
-                log::warn!("could not close SIAT sender {} after synchronization: {error}", sender.address);
-            }
-
-            let Some(remote_next_sequence) = remote_next_sequence.filter(|sequence| *sequence != 0) else {
-                accept_zero_siat_sequence(sender, "synchronization returned no nonzero remote sequence")?;
-                continue;
-            };
-
-            remote_next_sequences.insert(sender.address, remote_next_sequence);
-        }
-
-        // Prepared commissioning plans are immutable. Raise every SIAT row
-        // before lowering application security, then compile exactly once so
-        // the inspected image and the executed image cannot diverge.
-        for device in &mut planned_devices {
-            raise_siat_rows(device.device.key_material_mut(), &remote_next_sequences);
-        }
-
-        let mut devices = Vec::with_capacity(planned_devices.len());
-
-        for mut planned in planned_devices {
-            ensure_not_cancelled(observer)?;
-            let commissioner = Commissioner::new(bus).with_options(policy.commissioner);
-
-            let ProjectDeviceCommissioningOptions { intent, target, allow_plaintext, differential_policy } =
-                planned.commissioning.clone();
-            let deployment = deployments.remove(&planned.id).flatten();
-
-            let credentials = commissioning_credentials(allow_plaintext);
-            let mut preparation = PreparationOptions::new(credentials);
-            preparation.differential_policy = differential_policy;
-            preparation.deployment = deployment;
-            let input = ProgrammingInput::new(planned.device.clone(), intent, planned.compile_options(intent, target));
-
-            let mut device = DeviceObserver { device: &planned.id, project: &mut *observer };
-            let commissioning = commissioner.prepare(input, preparation, &mut device).await?;
-            if let Some(sections) = commissioning.plan().program_sections() {
-                planned.automatic_sections = sections;
-            }
-
-            // Retain the complete materialized input beside the prepared
-            // procedure. This makes the preparation reproducible and lets a
-            // compatibility runner hand the exact same instance to another
-            // engine instead of reconstructing its key or selector state.
-            devices.push(PreparedProjectDevice { planned, commissioning });
-        }
-
-        Ok(PreparedProjectBatch { devices, policy })
     }
 }
 
 impl ProjectCommissioningSession {
-    /// Re-evaluate each initially selected target after persisting the preceding
-    /// outcome. Inputs are loaded before this call; no store guard crosses I/O.
-    /// The observer may inspect/veto a prepared target before it is executed.
-    /// Later failures retain all earlier physical reports in `ProjectBatch`.
+    /// Program the queue in order. The whole queue is planned once before
+    /// the first device is touched, so a plan that no longer evaluates
+    /// fails before any write; each device is then planned again right
+    /// before it runs. Later failures retain every earlier device report.
     pub(crate) async fn program_queued(
         &self,
         bus: &KnxBus,
         initial: ProgrammingBatchPlan,
         inputs: ProjectProgrammingInputs<'_>,
-        observer: &mut impl CommissioningObserver<ProjectDeviceId>,
+        observer: &mut impl ProgrammingObserver,
     ) -> Result<ProjectBatchReport> {
-        let mut reports = Vec::new();
-        // The caller's plan may predate this locked session or use different
-        // loaded inputs. Validate the complete queue before its first write;
-        // later per-target evaluation incorporates newly persisted evidence.
         for original in &initial.devices {
-            ensure_not_cancelled(observer).map_err(|source| {
-                project_batch_error(
-                    original.id.clone(),
-                    ProjectBatchFailureStage::Preparation,
-                    Vec::new(),
-                    source,
-                    Vec::new(),
-                )
-            })?;
-            self.replan_queued_device(original, &inputs, initial.policy).map_err(|source| {
+            self.replan_queued_device(original, &inputs).map_err(|source| {
                 project_batch_error(
                     original.id.clone(),
                     ProjectBatchFailureStage::Preparation,
@@ -418,27 +231,41 @@ impl ProjectCommissioningSession {
                 )
             })?;
         }
+
+        let mut reports = Vec::new();
         for original in initial.devices {
             let id = original.id.clone();
-            let prepare = async {
-                ensure_not_cancelled(observer)?;
-                let plan = self.replan_queued_device(&original, &inputs, initial.policy)?;
-                if initial.skip_current && plan.devices.iter().all(|device| device.status.is_complete()) {
+
+            // Everything up to the task's own outcome can still stop the
+            // batch before this device is touched.
+            let prepared = async {
+                if observer.cancelled() {
+                    return Err(Error::Cancelled);
+                }
+
+                let planned = self.replan_queued_device(&original, &inputs)?;
+                if planned.options.is_empty() {
                     return Ok(None);
                 }
-                let batch = plan.prepare(bus, observer).await?;
-                for device in batch.devices() {
-                    observer.approve(device.id(), device.commissioning()).map_err(Error::Vetoed)?;
-                }
-                Ok(Some(batch))
+
+                observer.started(&id, planned.options);
+
+                let serial = planned.serial_number().map(|serial| format_serial(&serial));
+                let last_valid = serial.as_deref().and_then(|serial| self.last_valid_sequence(serial));
+
+                let path = self.queued_path(&planned, &inputs, bus)?;
+                let outcome = run(bus, &planned, &path, &inputs, last_valid, observer).await?;
+
+                Ok(Some((planned, serial, last_valid, outcome)))
             }
             .await;
-            let batch = match prepare {
-                Ok(Some(batch)) => batch,
+
+            let (planned, serial, last_valid, outcome) = match prepared {
+                Ok(Some(prepared)) => prepared,
                 Ok(None) => continue,
                 Err(source) => {
                     return Err(project_batch_error(
-                        id.clone(),
+                        id,
                         ProjectBatchFailureStage::Preparation,
                         reports,
                         source,
@@ -446,96 +273,274 @@ impl ProjectCommissioningSession {
                     ));
                 }
             };
-            match self.execute(bus, batch, observer).await {
-                Ok(batch) => reports.extend(batch.devices),
-                Err(Error::ProjectBatch(mut failure)) => {
-                    reports.append(&mut failure.report.devices);
-                    failure.report.devices = reports;
-                    failure.capture_effects();
-                    return Err(Error::ProjectBatch(failure));
-                }
-                Err(source) => {
+
+            let persisted = record_outcome(&self.store, &planned, &outcome)
+                .and_then(|()| match outcome.supplied_access_key {
+                    Some(key) => self.persist_supplied_access_key(&id, key),
+                    None => Ok(()),
+                })
+                .and_then(|()| {
+                    // Commissioning security may have raised the device's sending
+                    // sequence number; its receivers' floors follow it.
+                    let serial = outcome.state.serial_number.map(|serial| format_serial(&serial)).or(serial);
+
+                    match (serial, outcome.state.last_valid_sequence) {
+                        (Some(serial), Some(raised)) if Some(raised) > last_valid => {
+                            self.observe_device_outgoing(serial, raised + 1)
+                        }
+                        _ => Ok(()),
+                    }
+                });
+            let failed = outcome.result.clone().err();
+            reports.push(ProjectDeviceReport {
+                id: id.clone(),
+                task: planned.task,
+                options: planned.options,
+                state: outcome.state,
+                warnings: outcome.warnings,
+            });
+
+            match (failed, persisted) {
+                (Some(error), persisted) => {
+                    let state_errors = persisted.err().into_iter().collect();
+
                     return Err(project_batch_error(
-                        id.clone(),
-                        ProjectBatchFailureStage::Commissioning,
+                        id,
+                        ProjectBatchFailureStage::Programming,
+                        reports,
+                        error.into(),
+                        state_errors,
+                    ));
+                }
+                (None, Err(source)) => {
+                    return Err(project_batch_error(
+                        id,
+                        ProjectBatchFailureStage::SuccessPersistence,
                         reports,
                         source,
                         Vec::new(),
                     ));
                 }
+                (None, Ok(())) => {}
             }
         }
-        Ok(ProjectBatchReport::from_devices(reports))
+
+        Ok(ProjectBatchReport { devices: reports, ..Default::default() })
     }
 
+    /// Store the operator-supplied access key that the device accepted. It replaces
+    /// the rejected key so the next load can use the accepted one.
+    pub(super) fn persist_supplied_access_key(&self, device: &ProjectDeviceId, key: u32) -> Result<()> {
+        let mut store = self.store.lock().map_err(|_| Error::ProjectStorePoisoned)?;
+        let mut keys = store.keys_mut().ok_or(zweidraehte_project::ProjectStoreError::NotInitialized)?;
+
+        Ok(keys.replace_device_access_key(device.as_str(), key, KeyOrigin::Manual)?)
+    }
+
+    /// The last secure sequence number the project knows device `serial` to
+    /// have sent: below its next outgoing number, or a receiver's floor.
+    fn last_valid_sequence(&self, serial: &str) -> Option<u64> {
+        self.inspect(|store| {
+            let state = store.state()?;
+            let outgoing = state.devices.get(serial).map(|observed| observed.outgoing_next.saturating_sub(1));
+            let floor = state.sender_floors.get(&SenderIdentity::ManagedSerial(serial.to_owned())).copied();
+            outgoing.max(floor)
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// The couplers between `bus`'s interface and `planned`'s device, from
+    /// the project as it stands now.
+    fn queued_path(
+        &self,
+        planned: &PlannedProjectDevice,
+        inputs: &ProjectProgrammingInputs<'_>,
+        bus: &KnxBus,
+    ) -> Result<CommunicationPath> {
+        let interface = Interface {
+            address: bus.assigned_address(),
+            medium: bus.medium().map(project_medium),
+            // TODO: the domain of RF and PL110 interfaces that report one.
+            domain: None,
+            routing: bus.is_routing(),
+        };
+
+        self.inspect(|store| {
+            let planner = ProjectPlanner::for_store(store.authored(), store, inputs.products, inputs.keyring)
+                .with_master_data(inputs.master_data);
+            super::path::communication_path(store.authored(), &planner, interface, &planned.id)
+        })?
+    }
+
+    /// Replan the device using the latest journal, preserving its task and
+    /// programming-button selection.
     fn replan_queued_device(
         &self,
         original: &PlannedProjectDevice,
         inputs: &ProjectProgrammingInputs<'_>,
-        policy: ProgrammingPolicy,
-    ) -> Result<ProgrammingBatchPlan> {
+    ) -> Result<PlannedProjectDevice> {
         self.inspect(|store| {
-            let mut plan = super::ProjectPlanner::for_store(store.authored(), store, inputs.products, inputs.keyring)
+            let mut plan = ProjectPlanner::for_store(store.authored(), store, inputs.products, inputs.keyring)
                 .with_master_data(inputs.master_data)
-                .plan_commissioning(
-                    std::slice::from_ref(&original.id),
-                    super::BatchSelection::Selected,
-                    original.evaluated_intent,
-                )?;
-            plan.set_policy(policy);
-            if let Some(target) = &original.target_override {
-                plan.set_target(&original.id, target.clone())?;
-            }
-            Ok(plan)
+                .plan(std::slice::from_ref(&original.id), BatchSelection::Selected, original.task)?;
+            plan.use_programming_button(&original.id, original.programming_button)?;
+            plan.set_current_address(&original.id, original.current_address)?;
+
+            Ok(plan.devices.remove(0))
         })?
     }
+}
 
-    /// Execute the immutable prepared batch with frontend-owned cancellation.
-    /// The same event vocabulary is used during preparation and mutation.
-    pub(crate) async fn execute(
-        &self,
-        bus: &KnxBus,
-        batch: PreparedProjectBatch,
-        observer: &mut impl CommissioningObserver<ProjectDeviceId>,
-    ) -> Result<ProjectBatchReport> {
-        let PreparedProjectBatch { devices, policy } = batch;
-        let mut reports = Vec::with_capacity(devices.len());
+/// Run `planned`'s load or unload over `bus`, starting from its record.
+/// What fails before the task starts (the device's records, its Master
+/// Data) is an error; what fails inside it is the outcome's.
+async fn run(
+    bus: &KnxBus,
+    planned: &PlannedProjectDevice,
+    path: &CommunicationPath,
+    inputs: &ProjectProgrammingInputs<'_>,
+    last_valid_sequence: Option<u64>,
+    observer: &mut impl ProgrammingObserver,
+) -> Result<LoadOutcome> {
+    let configured = planned
+        .device
+        .provider_device()
+        .map_err(|error| Error::ProductData(crate::project::ErrorDetail::new(error.to_string())))?;
+    let product = planned.device.product();
 
-        for device in devices {
-            let PreparedProjectDevice { planned, commissioning } = device;
-            let commissioner = Commissioner::new(bus).with_options(policy.commissioner);
-            let id = planned.id.clone();
-            let mut device = DeviceObserver { device: &id, project: &mut *observer };
-            match commissioner.execute(commissioning, &mut device).await {
-                Ok(report) => {
-                    let persistence =
-                        record_success(&self.store, &planned, &report, report.effects().affected_sections());
-                    reports.push(ProjectDeviceCommissioningReport { id, report });
-                    if let Err(failure) = persistence {
-                        return Err(project_batch_error(
-                            planned.id.clone(),
-                            ProjectBatchFailureStage::SuccessPersistence,
-                            reports,
-                            failure.source,
-                            failure.state_errors,
-                        ));
-                    }
-                }
-                Err(source) => {
-                    let invalidated = source.effects().affected_sections().clone();
-                    let state_errors = record_programming_failure(&self.store, &planned, invalidated, &source);
-                    return Err(project_batch_error(
-                        id.clone(),
-                        ProjectBatchFailureStage::Commissioning,
-                        reports,
-                        Error::Commissioning(source),
-                        state_errors,
-                    ));
-                }
-            }
+    let master_data = match product.master_data() {
+        Some(master_data) => master_data.clone(),
+        None => inputs.master_data.for_product(product)?,
+    };
+
+    let keys = planned.device.key_material();
+
+    // The record names the loaded key by fingerprint; the project's keys
+    // for the device are the candidates.
+    let candidates: Vec<SecretBytes> =
+        [keys.tool_key(), keys.fdsk()].into_iter().flatten().map(|key| SecretBytes::from(*key)).collect();
+    let mut state = planned.record.as_ref().map_or_else(DeviceProgrammingState::default, |record| {
+        DeviceProgrammingState::from_record(record, |fingerprint| {
+            candidates.iter().find(|key| key.fingerprint() == *fingerprint).cloned()
+        })
+    });
+    state.last_valid_sequence = last_valid_sequence;
+
+    // A device answering at another address than configured is found by the
+    // serial number it reports there.
+    let mut found_by_serial = planned.serial_target().is_some();
+
+    if let Some(current) = planned.current_address {
+        let serial = bus
+            .network_management()
+            .property_read(current, serial_number_property(), 1, 1)
+            .await
+            .ok()
+            .and_then(|value| <[u8; 6]>::try_from(value).ok())
+            .filter(|serial| *serial != [0; 6])
+            .ok_or_else(|| {
+                Error::Unsupported(crate::project::ErrorDetail::new(format!(
+                    "the device at {current} reports no serial number to readdress it by"
+                )))
+            })?;
+        state.serial_number = Some(serial);
+        found_by_serial = true;
+    }
+
+    let address = planned.device.individual_address();
+    let mut device = BusDeviceManagement::new(bus, address, path);
+    let mut network = BusNetworkConfiguration::new(bus);
+    let mut callbacks = DeviceCallbacks { device: &planned.id, observer };
+
+    let outcome = match planned.task {
+        ProjectTask::Unload(options) => {
+            let request = UnloadRequest {
+                device: &configured,
+                master_data: &master_data,
+                options,
+                access_key: planned.access_key(),
+                path,
+            };
+            zweidraehte_download::unload_device(&mut device, &mut network, request, state, &mut callbacks).await
         }
+        ProjectTask::Update | ProjectTask::Load(_) => {
+            // A known serial number finds the device unless its programming
+            // button is to be used.
+            let options = if found_by_serial {
+                planned.options | DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID
+            } else {
+                planned.options
+            };
 
-        Ok(ProjectBatchReport::from_devices(reports))
+            let request = LoadRequest {
+                device: &configured,
+                master_data: &master_data,
+                options,
+                access_key: planned.access_key(),
+                local: Domain::new(bus.medium().map_or(Medium::Tp1, project_medium), None),
+                path,
+                ip_routing: bus.is_routing(),
+            };
+            zweidraehte_download::load_device(&mut device, &mut network, request, state, &mut callbacks).await
+        }
+    };
+
+    if let Err(error) = device.close().await {
+        log::warn!("could not close the connection to {address}: {error}");
+    }
+
+    Ok(outcome)
+}
+
+/// The project's name for the medium of the interface's bus.
+fn project_medium(medium: crate::BusMedium) -> Medium {
+    match medium {
+        crate::BusMedium::Tp1 => Medium::Tp1,
+        crate::BusMedium::Pl110 => Medium::Pl110,
+        crate::BusMedium::Rf => Medium::Rf,
+        crate::BusMedium::Ip => Medium::Ip,
+    }
+}
+
+/// `PID_SERIAL_NUMBER` of the device object.
+fn serial_number_property() -> crate::PropertyAddress {
+    crate::PropertyAddress::indexed(0, crate::pid::SERIAL_NUMBER).expect("PID_SERIAL_NUMBER fits one octet")
+}
+
+/// The load task's callbacks for one device of the batch.
+struct DeviceCallbacks<'a, Observer> {
+    device: &'a ProjectDeviceId,
+    observer: &'a mut Observer,
+}
+
+impl<Observer: ProgrammingObserver> LoadCallbacks for DeviceCallbacks<'_, Observer> {
+    fn progress(&mut self, stage: LoadStage) {
+        self.observer.progress(self.device, stage);
+    }
+
+    async fn access_key(&mut self, level: u8) -> Option<u32> {
+        self.observer.access_key(self.device, level).await
+    }
+
+    async fn confirm_full_download(&mut self) -> bool {
+        self.observer.confirm_full_download(self.device).await
+    }
+
+    async fn confirm_replacement(&mut self, previous: [u8; 6], current: [u8; 6]) -> bool {
+        self.observer.confirm_replacement(self.device, previous, current).await
+    }
+
+    async fn awaiting_programming_mode(
+        &mut self,
+        address: IndividualAddress,
+        waited: std::time::Duration,
+    ) -> zweidraehte_download::ProgrammingModeWait {
+        self.observer.awaiting_programming_mode(self.device, address, waited).await
+    }
+
+    async fn unload_conflicting_device(&mut self, address: IndividualAddress) -> bool {
+        self.observer.unload_conflicting_device(self.device, address).await
     }
 }
 
@@ -546,159 +551,21 @@ pub(crate) struct ProjectProgrammingInputs<'a> {
     pub(crate) keyring: Option<&'a Keyring>,
 }
 
-#[cfg(test)]
-mod queue_tests {
-    use super::*;
-    use crate::commissioning::DownloadMode;
-    use crate::project::{BatchSelection, ProjectPlanner};
-
-    #[test]
-    fn generated_tool_key_provenance_matches_its_durable_project_scope() {
-        use zweidraehte_project::{KeyId, KeyKind, KeyMaterialSource, KeyOrigin, KeyScope};
-
-        let mut fixture = crate::project::tests::secure_fixture();
-        let receiver_keys = fixture.keyring.devices.remove(0).with_tool_key(None);
-        fixture.keyring.devices.insert(0, receiver_keys);
-        let directory = tempfile::tempdir().expect("project directory");
-        let path = directory.path().join("project.knx");
-        std::fs::write(&path, fixture.project.source()).expect("authored fixture");
-        let mut store = ProjectStore::open(path).expect("project opens");
-        store = store.initialize().expect("state initializes");
-        let receiver = ProjectDeviceId::new("receiver").expect("literal is an identifier");
-        let mut plan = ProjectPlanner::new(store.authored(), &fixture.products)
-            .with_state(store.state().expect("initialized state"))
-            .with_keyring(&fixture.keyring)
-            .with_master_data(&fixture.catalogs)
-            .plan_commissioning(
-                std::slice::from_ref(&receiver),
-                BatchSelection::Selected,
-                CommissioningIntent::Download(DownloadMode::Full),
-            )
-            .expect("imported FDSK permits key generation");
-        let session = ProjectCommissioningSession::begin(store).expect("project writer");
-
-        assert_eq!(session.materialize_tool_keys(&mut plan).expect("tool key persists"), 1);
-        let saved = session
-            .inspect(|store| {
-                store
-                    .keys()
-                    .expect("keys")
-                    .read(&KeyId { scope: KeyScope::Device(receiver.to_string()), kind: KeyKind::ToolKey }, None)
-            })
-            .expect("inspect saved key")
-            .expect("read saved key")
-            .expect("saved tool key");
-        let material = plan.device(&receiver).expect("receiver").device().key_material();
-        let provenance = material
-            .provenance()
-            .iter()
-            .find(|metadata| metadata.origin == KeyOrigin::Generated)
-            .expect("generation has provenance");
-        assert_eq!(provenance, &saved.metadata);
-        assert_eq!(material.tool_key(), Some(saved.value.key16_ref().expect("tool key width")));
-        assert!(!material.needs_tool_key_generation());
-        assert_eq!(session.materialize_tool_keys(&mut plan).expect("key stays stable"), 0);
-    }
-
-    #[test]
-    fn queued_receiver_replans_from_persisted_sender_evidence() {
-        let fixture = crate::project::tests::secure_fixture();
-        let directory = tempfile::tempdir().expect("project directory");
-        let path = directory.path().join("project.knx");
-        std::fs::write(&path, fixture.project.source()).expect("authored fixture");
-        let mut store = ProjectStore::open(path).expect("project opens");
-        store = store.initialize().expect("state initializes");
-        let receiver = ProjectDeviceId::new("receiver").expect("literal is an identifier");
-        let initial = ProjectPlanner::new(store.authored(), &fixture.products)
-            .with_state(store.state().expect("initialized state"))
-            .with_keyring(&fixture.keyring)
-            .with_master_data(&fixture.catalogs)
-            .plan_commissioning(
-                std::slice::from_ref(&receiver),
-                BatchSelection::Selected,
-                CommissioningIntent::Download(DownloadMode::Full),
-            )
-            .expect("initial receiver plan");
-        let original = initial.device(&receiver).expect("receiver");
-        let session = ProjectCommissioningSession::begin(store).expect("writer owns state");
-
-        // Earlier sender programming durably observes a newer outgoing epoch.
-        // The receiver must compile from that result, not its initial snapshot.
-        session.observe_device_outgoing("00FA:00000002".into(), 500).expect("persist sender observation");
-        let replanned = session
-            .replan_queued_device(
-                original,
-                &ProjectProgrammingInputs {
-                    products: &fixture.products,
-                    master_data: &fixture.catalogs,
-                    keyring: Some(&fixture.keyring),
-                },
-                Default::default(),
-            )
-            .expect("receiver replans");
-        let current = replanned.device(&receiver).expect("same receiver target");
-        assert_eq!(replanned.devices().len(), 1);
-        assert_eq!(current.device().key_material().application_security().expect("secure receiver").siat(), &[(
-            fixture.sender,
-            499
-        )]);
-        assert_eq!(
-            original.device().key_material().application_security().expect("initial secure receiver").siat(),
-            &[(fixture.sender, 0)]
-        );
-    }
-}
-
 fn project_batch_error(
     device: ProjectDeviceId,
     stage: ProjectBatchFailureStage,
-    physical_reports: Vec<ProjectDeviceCommissioningReport>,
+    reports: Vec<ProjectDeviceReport>,
     source: Error,
     state_errors: Vec<Error>,
 ) -> Error {
-    let mut failure = ProjectBatchFailure {
+    Error::ProjectBatch(Box::new(ProjectBatchFailure {
         device: Some(device),
         stage,
-        report: ProjectBatchReport::from_devices(physical_reports),
+        report: ProjectBatchReport { devices: reports, ..Default::default() },
         source: Some(Box::new(source)),
         state_errors,
         finalization: Vec::new(),
-    };
-    failure.capture_effects();
-    Error::ProjectBatch(Box::new(failure))
-}
-
-fn commissioning_credentials(allow_plaintext: bool) -> ManagementAccessOptions {
-    ManagementAccessOptions::new().allow_plaintext(allow_plaintext)
-}
-
-fn raise_siat_rows(
-    key_material: &mut ResolvedKeyMaterial,
-    remote_next_sequences: &BTreeMap<zweidraehte_proto::address::IndividualAddress, u64>,
-) {
-    let Some(security) = key_material.application_security_mut() else {
-        return;
-    };
-
-    let mut rows: BTreeMap<_, _> = security.siat().iter().copied().collect();
-    let mut changed = false;
-
-    for (address, last_valid) in &mut rows {
-        let Some(remote_next_sequence) = remote_next_sequences.get(address) else {
-            continue;
-        };
-
-        // The project image stores the raw `SeqNrremote` returned by Sync,
-        // whereas live receiver state is expressed as `SeqNrremote - 1`.
-        if *last_valid < *remote_next_sequence {
-            *last_valid = *remote_next_sequence;
-            changed = true;
-        }
-    }
-
-    if changed {
-        security.replace_siat(rows.into_iter().collect());
-    }
+    }))
 }
 
 /// Completed physical work retained when a later batch stage fails.
@@ -708,9 +575,9 @@ pub struct ProjectBatchFailure {
     /// Absent for project-wide setup/finalization failures.
     pub device: Option<ProjectDeviceId>,
     pub stage: crate::project::ProjectBatchFailureStage,
-    /// Successful physical reports survive post-execution journal errors.
-    /// Callers can therefore distinguish a retryable device failure from
-    /// a completed mutation whose project evidence needs recovery.
+    /// The devices programmed before the failure, and the failed device
+    /// itself when its operation ran. Callers can therefore tell a device
+    /// that failed from one programmed but not recorded.
     pub report: ProjectBatchReport,
     pub source: Option<Box<Error>>,
     pub state_errors: Vec<Error>,
@@ -720,25 +587,27 @@ pub struct ProjectBatchFailure {
 impl std::fmt::Display for ProjectBatchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "project batch {} failed", self.stage)?;
+
         if let Some(device) = &self.device {
             write!(f, " at `{device}`")?;
         }
+
         if let Some(source) = &self.source {
             write!(f, ": {source}")?;
         }
+
         if !self.report.devices.is_empty() {
-            write!(
-                f,
-                "; physically completed: {:?}",
-                self.report.devices.iter().map(|device| &device.id).collect::<Vec<_>>()
-            )?;
+            write!(f, "; programmed: {:?}", self.report.devices.iter().map(|device| &device.id).collect::<Vec<_>>())?;
         }
+
         for error in &self.state_errors {
             write!(f, "; inconsistent-state journal error: {error}")?;
         }
+
         for failure in &self.finalization {
             write!(f, "; {failure}")?;
         }
+
         Ok(())
     }
 }

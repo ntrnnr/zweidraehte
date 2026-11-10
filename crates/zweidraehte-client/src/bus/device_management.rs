@@ -1,0 +1,655 @@
+//! Bus implementation of the download interpreter's [`DeviceManagement`] services.
+//!
+//! [`BusDeviceManagement`] manages one device connection, splits transfers into
+//! frames, and maps bus failures to the errors used by load controls. The
+//! interpreter selects services, determines property element widths, and decides
+//! which writes to verify.
+
+use std::time::Duration;
+
+use zweidraehte_download::access::{
+    AccessError, AccessErrorKind, AccessResult, ConnectionFacts, Credential, DeviceManagement, MemorySpace as Space,
+    ObjectSelector, PropertyDescription as Description,
+};
+use zweidraehte_download::path::CommunicationPath;
+use zweidraehte_proto::address::IndividualAddress;
+use zweidraehte_proto::device::MaskFamily;
+use zweidraehte_proto::dpt::InterfaceObjectType;
+use zweidraehte_proto::messages::apdu::property_ext::PropertyReturnCode;
+use zweidraehte_proto::messages::apdu::restart::EraseCode;
+use zweidraehte_proto::messages::apdu::secure;
+use zweidraehte_proto::pid;
+
+use crate::bus::driver::LinkCredential;
+use crate::bus::{BusError, DeviceConnection, KnxBus, MemorySpace, PropertyAddress, WriteCheck};
+use crate::security::{DeviceSecurityMode, SecurityEntry};
+
+/// Standard-frame APDU size, supported by every device and coupler on the path.
+const SHORT_FRAME_APDU: u16 = 15;
+
+/// The longest APDU a device may claim in `PID_MAX_APDULENGTH`.
+const LONGEST_APDU: u16 = 254;
+
+/// Device control (device object PID 14) and its verify-mode bit.
+const DEVICE_CONTROL: u16 = 14;
+const VERIFY_MODE: u8 = 0x04;
+
+/// Current management link to the device.
+enum Link {
+    Closed,
+    /// A transport connection.
+    Connected(DeviceConnection),
+    /// A connectionless session: requests go out as individually addressed
+    /// telegrams without a transport connection, secured by the bus's
+    /// connectionless session where the credential is secure.
+    Connectionless,
+}
+
+/// One device's management services on a bus.
+///
+/// Holds at most one transport connection or connectionless session, opened
+/// by `connect` and closed by `disconnect`; [`close`](Self::close) ends one
+/// a procedure left open.
+pub struct BusDeviceManagement<'a> {
+    bus: &'a KnxBus,
+    address: IndividualAddress,
+    link: Link,
+    /// Whether a coupler lies between the interface and the device.
+    routed: bool,
+    /// The APDU length the open connection carries, which sizes every
+    /// transfer this layer splits into frames.
+    max_apdu: u16,
+    /// Whether the device echoes written bytes, according to the last verify-mode
+    /// setting written by the procedure.
+    verify_mode: bool,
+}
+
+impl<'a> BusDeviceManagement<'a> {
+    /// The services of the device at `address`, reached over `path`.
+    pub fn new(bus: &'a KnxBus, address: IndividualAddress, path: &CommunicationPath) -> Self {
+        Self {
+            bus,
+            address,
+            link: Link::Closed,
+            routed: !path.couplers.is_empty(),
+            max_apdu: SHORT_FRAME_APDU,
+            verify_mode: false,
+        }
+    }
+
+    /// The APDU length a fresh connection carries: the shortest of what the
+    /// interface sends, what the device takes and what the way between them
+    /// passes on. The device is asked only when the interface could send
+    /// more than a standard frame.
+    ///
+    /// On a secured connection the length is what remains inside the
+    /// Data Secure envelope.
+    ///
+    /// The device's limit is its device object's `PID_MAX_APDULENGTH`. A
+    /// device without property services has none, and one that refuses the
+    /// read or reports a length outside 15 to 254 is taken to carry standard
+    /// frames only.
+    // TODO: read the routing APDU length of each coupler on the way
+    // (router object PID 58, else the device object's PID 56) and bound the
+    // length by the shortest. Until then a routed connection stays at the
+    // length every coupler passes.
+    async fn negotiate_apdu(&self, connection: &mut DeviceConnection, descriptor: u16) -> u16 {
+        let interface = self.bus.max_apdu().min(LONGEST_APDU);
+        if interface <= SHORT_FRAME_APDU || self.routed {
+            return SHORT_FRAME_APDU;
+        }
+
+        if MaskFamily::from_mask_version(descriptor) == Some(MaskFamily::Bcu1) {
+            return SHORT_FRAME_APDU;
+        }
+
+        let Ok(property) = PropertyAddress::indexed(0, pid::device::MAX_APDU_LENGTH) else {
+            return SHORT_FRAME_APDU;
+        };
+
+        let device = match connection.property_read(property, 1, 1).await.as_deref() {
+            Ok([length]) => u16::from(*length),
+            Ok([high, low]) => u16::from_be_bytes([*high, *low]),
+            Ok(_) | Err(_) => SHORT_FRAME_APDU,
+        };
+        if !(SHORT_FRAME_APDU..=LONGEST_APDU).contains(&device) {
+            return SHORT_FRAME_APDU;
+        }
+
+        // A secured connection wraps every APDU in an authenticated
+        // envelope, and it is the wrapped APDU that has to fit the frame.
+        // The services above see what is left for them. A standard frame's
+        // worth always is: a device that takes secured frames at all takes
+        // them around a standard APDU.
+        let frame = interface.min(device);
+
+        let envelope = if connection.is_secure_management() { secure::OVERHEAD as u16 } else { 0 };
+
+        frame.saturating_sub(envelope).max(SHORT_FRAME_APDU)
+    }
+
+    /// Close a connection or connectionless session the procedure left open.
+    pub async fn close(mut self) -> Result<(), BusError> {
+        self.close_link().await
+    }
+
+    async fn close_link(&mut self) -> Result<(), BusError> {
+        match std::mem::replace(&mut self.link, Link::Closed) {
+            Link::Closed => Ok(()),
+            Link::Connected(connection) => connection.close().await,
+            Link::Connectionless => self.bus.network_management().close_session().await,
+        }
+    }
+
+    /// Return the transport connection for services that require connected
+    /// management.
+    fn connection(&mut self) -> AccessResult<&mut DeviceConnection> {
+        match &mut self.link {
+            Link::Connected(connection) => Ok(connection),
+            Link::Connectionless => {
+                Err(AccessError::new(AccessErrorKind::Failed, "the service needs a transport connection"))
+            }
+            Link::Closed => Err(AccessError::new(AccessErrorKind::Failed, "no management connection is open")),
+        }
+    }
+
+    fn is_connectionless(&self) -> bool {
+        matches!(self.link, Link::Connectionless)
+    }
+}
+
+/// Select link credentials for this connection or session. Trying a credential
+/// leaves the project's keyring entry, including its keys and serial number, intact.
+fn link_credential(credential: &Credential) -> AccessResult<LinkCredential> {
+    match credential {
+        Credential::Plain => Ok(LinkCredential::Plain),
+        Credential::Secure { key, serial } => {
+            let key = key
+                .key16()
+                .map_err(|_| AccessError::new(AccessErrorKind::Failed, "a Data Secure key has 16 octets"))?;
+            let entry = SecurityEntry::with_credentials(DeviceSecurityMode::Secure, Some(key), None, *serial)
+                .map_err(|error| AccessError::new(AccessErrorKind::Failed, error.to_string()))?;
+
+            Ok(LinkCredential::Entry(Box::new(entry)))
+        }
+    }
+}
+
+// ================================================================================
+// Mapping
+// ================================================================================
+
+/// The bus service family that reaches a memory space.
+///
+/// Extended memory services address all of memory; the line-coupler spaces
+/// are the legacy filter-table and router memory services.
+fn memory_space(space: Space, extended: bool) -> MemorySpace {
+    match space {
+        Space::Standard | Space::User if extended => MemorySpace::Extended,
+        Space::Standard => MemorySpace::Standard,
+        Space::User => MemorySpace::User,
+        Space::LcFilter => MemorySpace::FilterTable,
+        Space::LcSlave => MemorySpace::Router,
+    }
+}
+
+/// Convert an object selector and property ID to a bus property address. Type-based
+/// selectors use zero-based occurrences, while extended addressing uses one-based
+/// instances.
+fn property_address(object: ObjectSelector, pid: u16) -> AccessResult<PropertyAddress> {
+    let out_of_range =
+        || AccessError::new(AccessErrorKind::Failed, format!("property {pid} of {object:?} is not addressable"));
+
+    Ok(match object {
+        ObjectSelector::Index(index) => PropertyAddress::Indexed {
+            object_index: u8::try_from(index).map_err(|_| out_of_range())?,
+            property_id: u8::try_from(pid).map_err(|_| out_of_range())?,
+        },
+        ObjectSelector::Type { object_type, occurrence } => PropertyAddress::Extended {
+            object_type: InterfaceObjectType::from(object_type),
+            object_instance: occurrence.checked_add(1).ok_or_else(out_of_range)?,
+            property_id: pid,
+        },
+    })
+}
+
+/// Maximum number of whole property elements per request. Keep unknown-width
+/// transfers and individual elements intact.
+fn elements_per_frame(property: PropertyAddress, element_size: u16, count: u16, max_apdu: u16) -> u16 {
+    if element_size == 0 || count <= 1 {
+        return count;
+    }
+
+    let payload = DeviceConnection::property_payload(property, max_apdu);
+    let fitting = (payload / usize::from(element_size)).max(1);
+    let most = fitting.min(property.max_count());
+    u16::try_from(most).unwrap_or(u16::MAX).min(count)
+}
+
+/// Map a bus error to the download engine's access error.
+fn access_error(error: BusError) -> AccessError {
+    let kind = match &error {
+        BusError::PropertyValueUnavailable { .. } => AccessErrorKind::ResourceUnavailable,
+        BusError::VerifyMismatch { .. } => AccessErrorKind::VerificationMismatch,
+        // A device that does not hold the key leaves its sync unanswered.
+        BusError::SecuritySyncTimeout => AccessErrorKind::NoSecureResponse,
+        BusError::DeviceError(code) => match PropertyReturnCode::from(*code) {
+            PropertyReturnCode::AccessReadOnly | PropertyReturnCode::AccessDenied => AccessErrorKind::WriteProtected,
+            PropertyReturnCode::AddressVoid
+            | PropertyReturnCode::DataVoid
+            | PropertyReturnCode::TemporarilyNotAvailable => AccessErrorKind::ResourceUnavailable,
+            _ => AccessErrorKind::Failed,
+        },
+        _ => AccessErrorKind::Failed,
+    };
+
+    AccessError::new(kind, error.to_string())
+}
+
+// ================================================================================
+// Services
+// ================================================================================
+
+impl DeviceManagement for BusDeviceManagement<'_> {
+    async fn connect(&mut self, connectionless: bool, credential: &Credential) -> AccessResult<ConnectionFacts> {
+        let under = link_credential(credential)?;
+
+        if connectionless {
+            // A secured device is synchronized as the session opens, so a
+            // key it does not hold fails here, as a connection's would.
+            let network = self.bus.network_management();
+            network.open_session_under(self.address, under).await.map_err(access_error)?;
+
+            let descriptor = match network.device_descriptor_read(self.address, 0).await {
+                Ok(descriptor) => descriptor,
+                Err(error) => {
+                    let _ = network.close_session().await;
+
+                    return Err(access_error(error));
+                }
+            };
+
+            let [high, low, ..] = descriptor[..] else {
+                let _ = network.close_session().await;
+
+                return Err(AccessError::new(
+                    AccessErrorKind::Failed,
+                    "device descriptor 0 is shorter than two octets",
+                ));
+            };
+
+            self.link = Link::Connectionless;
+            self.max_apdu = SHORT_FRAME_APDU;
+
+            return Ok(ConnectionFacts { descriptor: u16::from_be_bytes([high, low]), max_apdu: self.max_apdu });
+        }
+
+        // A secured device's connection is synchronised as it opens.
+        let mut connection = self.bus.connect_device_under(self.address, under, false).await.map_err(access_error)?;
+        let descriptor = connection.device_descriptor_read(0).await.map_err(access_error)?;
+
+        let descriptor = match descriptor.as_slice() {
+            [high, low, ..] => u16::from_be_bytes([*high, *low]),
+            _ => {
+                return Err(AccessError::new(
+                    AccessErrorKind::Failed,
+                    "device descriptor 0 is shorter than two octets",
+                ));
+            }
+        };
+
+        self.max_apdu = self.negotiate_apdu(&mut connection, descriptor).await;
+        self.link = Link::Connected(connection);
+        self.verify_mode = false;
+
+        Ok(ConnectionFacts { descriptor, max_apdu: self.max_apdu })
+    }
+
+    async fn disconnect(&mut self) -> AccessResult<()> {
+        self.close_link().await.map_err(access_error)
+    }
+
+    fn is_connected(&self) -> bool {
+        !matches!(self.link, Link::Closed)
+    }
+
+    /// The bus synchronises a secured connection or connectionless session
+    /// when it opens it, so there is nothing left to do here.
+    async fn synchronize(&mut self) -> AccessResult<()> {
+        Ok(())
+    }
+
+    async fn read_memory(&mut self, space: Space, address: u32, count: u32, extended: bool) -> AccessResult<Vec<u8>> {
+        let space = memory_space(space, extended);
+        let chunk = DeviceConnection::memory_payload(space, self.max_apdu).max(1) as u32;
+        let connection = self.connection()?;
+
+        if space == MemorySpace::FilterTable {
+            // TODO: remember an open filter table per connection instead of
+            // opening it for every transfer.
+            connection.filter_table_open().await.map_err(access_error)?;
+        }
+
+        let mut data = Vec::with_capacity(count as usize);
+        let mut offset = 0;
+
+        while offset < count {
+            let length = chunk.min(count - offset);
+            let part = connection.memory_read(space, address + offset, length as u8).await.map_err(access_error)?;
+            data.extend_from_slice(&part);
+            offset += length;
+        }
+
+        Ok(data)
+    }
+
+    async fn write_memory(
+        &mut self,
+        space: Space,
+        address: u32,
+        data: &[u8],
+        verify: bool,
+        extended: bool,
+    ) -> AccessResult<()> {
+        let space = memory_space(space, extended);
+
+        // A device in verify mode answers each write with its bytes; others
+        // are read back. Extended writes confirm with a return code and
+        // have no echo.
+        let check = match (verify, self.verify_mode && space != MemorySpace::Extended) {
+            (false, _) => WriteCheck::Acknowledged,
+            (true, true) => WriteCheck::DeviceVerify,
+            (true, false) => WriteCheck::ReadBack,
+        };
+
+        let chunk = DeviceConnection::memory_payload(space, self.max_apdu).max(1);
+        let connection = self.connection()?;
+
+        if space == MemorySpace::FilterTable {
+            connection.filter_table_open().await.map_err(access_error)?;
+        }
+
+        for (index, part) in data.chunks(chunk).enumerate() {
+            let at = address + (index * chunk) as u32;
+            connection.memory_write(space, at, part, check).await.map_err(access_error)?;
+        }
+
+        Ok(())
+    }
+
+    async fn read_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        start: u16,
+        count: u16,
+        element_size: u16,
+    ) -> AccessResult<Vec<u8>> {
+        let property = property_address(object, pid)?;
+
+        // Connectionless reads are single requests.
+        // TODO: split connectionless reads as connected ones are split.
+        if self.is_connectionless() {
+            return self
+                .bus
+                .network_management()
+                .property_read(self.address, property, start, count)
+                .await
+                .map_err(access_error);
+        }
+
+        let per_frame = elements_per_frame(property, element_size, count, self.max_apdu).max(1);
+        let connection = self.connection()?;
+
+        let mut data = Vec::new();
+        let mut done = 0;
+
+        // The element count (`start` 0) is one read.
+        while done < count.max(1) {
+            let elements = if start == 0 { count } else { per_frame.min(count - done) };
+
+            let part = connection.property_read(property, start + done, elements).await.map_err(access_error)?;
+            data.extend_from_slice(&part);
+            done += elements.max(1);
+        }
+
+        Ok(data)
+    }
+
+    /// Use the device's write confirmation for verification. The `verify` flag
+    /// requires no additional read.
+    async fn write_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        start: u16,
+        count: u16,
+        data: &[u8],
+        _verify: bool,
+    ) -> AccessResult<()> {
+        let property = property_address(object, pid)?;
+
+        let element_size = match count {
+            0 => 0,
+            count => u16::try_from(data.len() / usize::from(count)).unwrap_or(0),
+        };
+
+        if self.is_connectionless() {
+            // TODO: split connectionless writes as connected ones are split.
+            self.bus
+                .network_management()
+                .property_write(self.address, property, start, count, data)
+                .await
+                .map_err(access_error)?;
+
+            return Ok(());
+        }
+
+        let per_frame =
+            if start == 0 { count } else { elements_per_frame(property, element_size, count, self.max_apdu).max(1) };
+
+        let connection = self.connection()?;
+        let width = usize::from(element_size.max(1));
+        let mut done = 0;
+
+        while done < count.max(1) {
+            let elements = per_frame.min(count - done).max(1);
+            let from = usize::from(done) * width;
+
+            let to = if start == 0 { data.len() } else { (from + usize::from(elements) * width).min(data.len()) };
+
+            connection.property_write(property, start + done, elements, &data[from..to]).await.map_err(access_error)?;
+            done += elements;
+        }
+
+        if object == ObjectSelector::Index(0) && pid == DEVICE_CONTROL && start == 1 {
+            self.verify_mode = data.first().is_some_and(|control| control & VERIFY_MODE != 0);
+        }
+
+        Ok(())
+    }
+
+    async fn describe_property(&mut self, object: ObjectSelector, pid: u16) -> AccessResult<Description> {
+        let property = property_address(object, pid)?;
+
+        let description = self.connection()?.property_description_read(property).await.map_err(access_error)?;
+        if description.is_absent() {
+            return Err(AccessError::new(
+                AccessErrorKind::ResourceNotFound,
+                format!("property {pid} of {object:?} is not described"),
+            ));
+        }
+
+        Ok(Description {
+            property_id: description.prop_id,
+            pdt: description.pdt,
+            max_elements: description.max_elements,
+            writable: description.write_enabled,
+        })
+    }
+
+    /// Return the new state from a standard control-property write. An extended
+    /// write returns a status code, so read the property separately to obtain its
+    /// state.
+    async fn control_property(&mut self, object: ObjectSelector, pid: u16, data: &[u8]) -> AccessResult<u8> {
+        let property = property_address(object, pid)?;
+        let connection = self.connection()?;
+        let mut answer = connection.property_write_answer(property, 1, 1, data).await.map_err(access_error)?;
+
+        if matches!(property, PropertyAddress::Extended { .. }) {
+            answer = connection.property_read(property, 1, 1).await.map_err(access_error)?;
+        }
+
+        answer
+            .first()
+            .copied()
+            .ok_or_else(|| AccessError::new(AccessErrorKind::Failed, "the control property answered no state"))
+    }
+
+    /// The reply leads with the device's return code, as the interpreter
+    /// expects.
+    async fn function_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        data: &[u8],
+        read: bool,
+    ) -> AccessResult<Vec<u8>> {
+        let property = property_address(object, pid)?;
+
+        if self.is_connectionless() {
+            let network = self.bus.network_management();
+            let result = if read {
+                network.function_property_state_read(self.address, property, data).await
+            } else {
+                network.function_property_command(self.address, property, data).await
+            }
+            .map_err(access_error)?;
+            let mut reply = vec![result.return_code];
+            reply.extend_from_slice(&result.data);
+
+            return Ok(reply);
+        }
+
+        let connection = self.connection()?;
+        let result = if read {
+            connection.function_property_state_read(property, data).await
+        } else {
+            connection.function_property_command(property, data).await
+        }
+        .map_err(access_error)?;
+        let mut reply = vec![result.return_code];
+        reply.extend_from_slice(&result.data);
+
+        Ok(reply)
+    }
+
+    async fn restart(&mut self) -> AccessResult<()> {
+        self.connection()?.restart().await.map_err(access_error)
+    }
+
+    async fn master_reset(&mut self, erase_code: u8, channel: u8) -> AccessResult<u16> {
+        let acknowledgement =
+            self.connection()?.master_reset(EraseCode::from(erase_code), channel).await.map_err(access_error)?;
+
+        Ok(u16::try_from(acknowledgement.process_time.as_secs()).unwrap_or(u16::MAX))
+    }
+
+    async fn authorize(&mut self, key: u32) -> AccessResult<u8> {
+        self.connection()?.authorize(&key.to_be_bytes()).await.map_err(access_error)
+    }
+
+    async fn write_tool_key(&mut self, key: [u8; 16]) -> AccessResult<()> {
+        if self.is_connectionless() {
+            return self.bus.network_management().write_tool_key(self.address, key).await.map_err(access_error);
+        }
+
+        self.connection()?.write_tool_key(key).await.map_err(access_error)
+    }
+
+    async fn write_key(&mut self, level: u8, key: u32) -> AccessResult<u8> {
+        let confirmed = self.connection()?.key_write(level, &key.to_be_bytes()).await.map_err(access_error)?;
+        if confirmed == 0xFF {
+            return Err(AccessError::new(
+                AccessErrorKind::WriteProtected,
+                format!("the device refused the key of level {level}"),
+            ));
+        }
+
+        Ok(confirmed)
+    }
+
+    async fn read_adc(&mut self, channel: u8, count: u8) -> AccessResult<u16> {
+        self.connection()?.adc_read(channel, count).await.map_err(access_error)
+    }
+
+    async fn delay(&mut self, milliseconds: u32) {
+        tokio::time::sleep(Duration::from_millis(u64::from(milliseconds))).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_carry_what_a_short_apdu_holds() {
+        assert_eq!(DeviceConnection::memory_payload(MemorySpace::Standard, 15), 12);
+        assert_eq!(DeviceConnection::memory_payload(MemorySpace::Extended, 15), 10);
+
+        let indexed = PropertyAddress::Indexed { object_index: 1, property_id: 23 };
+
+        assert_eq!(DeviceConnection::property_payload(indexed, 15), 10);
+
+        // Fourteen 2-octet elements go five to a frame; one element of any
+        // width and unknown widths stay whole.
+        assert_eq!(elements_per_frame(indexed, 2, 14, 15), 5);
+        assert_eq!(elements_per_frame(indexed, 10, 1, 15), 1);
+        assert_eq!(elements_per_frame(indexed, 0, 14, 15), 14);
+        assert_eq!(elements_per_frame(indexed, 30, 3, 15), 1);
+    }
+
+    #[test]
+    fn long_frames_carry_no_more_than_a_service_counts() {
+        // A 55-octet APDU carries 52 octets of standard memory.
+        assert_eq!(DeviceConnection::memory_payload(MemorySpace::Standard, 55), 52);
+
+        // The longest APDU still stops at each service's count field.
+        assert_eq!(DeviceConnection::memory_payload(MemorySpace::Standard, 254), 63);
+        assert_eq!(DeviceConnection::memory_payload(MemorySpace::User, 254), 15);
+
+        // An indexed property request names at most 15 elements.
+        let indexed = PropertyAddress::Indexed { object_index: 1, property_id: 23 };
+
+        assert_eq!(elements_per_frame(indexed, 2, 100, 254), 15);
+        assert_eq!(elements_per_frame(indexed, 2, 100, 55), 15);
+        assert_eq!(elements_per_frame(indexed, 10, 100, 55), 5);
+    }
+
+    #[test]
+    fn occurrences_count_from_zero_and_instances_from_one() {
+        let address = property_address(ObjectSelector::Type { object_type: 11, occurrence: 0 }, 92).unwrap();
+
+        assert_eq!(address, PropertyAddress::Extended {
+            object_type: InterfaceObjectType::from(11),
+            object_instance: 1,
+            property_id: 92
+        });
+        assert!(property_address(ObjectSelector::Index(300), 1).is_err());
+    }
+
+    #[test]
+    fn bus_failures_map_onto_load_control_causes() {
+        let kind = |error| access_error(error).kind;
+
+        assert_eq!(
+            kind(BusError::PropertyValueUnavailable { object_index: 1, property_id: 2 }),
+            AccessErrorKind::ResourceUnavailable
+        );
+        assert_eq!(kind(BusError::DeviceError(0xFB)), AccessErrorKind::WriteProtected);
+        assert_eq!(kind(BusError::DeviceError(0xFD)), AccessErrorKind::ResourceUnavailable);
+        assert_eq!(kind(BusError::VerifyMismatch { address: 0x4000 }), AccessErrorKind::VerificationMismatch);
+        assert_eq!(kind(BusError::SecuritySyncTimeout), AccessErrorKind::NoSecureResponse);
+        assert_eq!(kind(BusError::Timeout), AccessErrorKind::Failed);
+    }
+}

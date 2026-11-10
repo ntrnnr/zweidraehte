@@ -1,0 +1,711 @@
+//! Execute a built load procedure against a device.
+//!
+//! The interpreter walks the procedure's controls in order and turns each
+//! into management services on a [`DeviceManagement`]. Everything the
+//! builder leaves open is decided here, against the live device: property
+//! widths, element ranges, service variants, verification policy, write
+//! optimizations and load-state-machine handshakes.
+//!
+//! Errors follow load-control semantics. A control's own `OnError` entries
+//! are consulted first (the first entry whose cause matches); a control with
+//! entries never consults the legacy `MapError` list. An unhandled error ends
+//! the procedure; nothing is rolled back.
+
+mod compare;
+mod lsm;
+mod memory;
+mod property;
+
+use std::collections::HashMap;
+use std::fmt;
+
+use zweidraehte_ets_files::schema::{LoadControl, OnError};
+
+use crate::access::{
+    AccessError, AccessErrorKind, AccessResult, ConnectionFacts, Credential, DeviceManagement, ObjectSelector,
+};
+use crate::image::Image;
+use crate::procedure::{Control, InternalAction, Procedure, ToleranceScope};
+use crate::profile::DeviceProfile;
+
+// ================================================================================
+// Errors
+// ================================================================================
+
+/// Why a procedure stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutionErrorKind {
+    /// A management service failed.
+    Access(AccessErrorKind),
+    /// A comparison found other data than expected.
+    CompareMismatch,
+    /// A load state machine reached an unexpected state.
+    UnexpectedLoadState { expected: u8, actual: u8 },
+    /// The procedure asks for something the interpreter does not implement.
+    Unsupported,
+    /// The procedure or image is inconsistent.
+    Invalid,
+}
+
+impl ExecutionErrorKind {
+    /// The `OnError` cause this outcome matches, if any.
+    fn cause(&self) -> Option<&'static str> {
+        match self {
+            Self::Access(
+                AccessErrorKind::ResourceUnavailable
+                | AccessErrorKind::WriteProtected
+                | AccessErrorKind::ResourceNotFound,
+            ) => Some("ResourceNotFound"),
+            Self::Access(AccessErrorKind::VerificationMismatch) | Self::CompareMismatch => Some("CompareMismatch"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionError {
+    pub kind: ExecutionErrorKind,
+    /// Index of the failing control in the procedure.
+    pub control: usize,
+    pub message: String,
+}
+
+impl fmt::Display for ExecutionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "control {}: {}", self.control, self.message)
+    }
+}
+
+impl std::error::Error for ExecutionError {}
+
+/// An error before it is attributed to a control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Failure {
+    kind: ExecutionErrorKind,
+    message: String,
+}
+
+impl Failure {
+    pub(crate) fn new(kind: ExecutionErrorKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+
+    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
+        Self::new(ExecutionErrorKind::Unsupported, message)
+    }
+
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+        Self::new(ExecutionErrorKind::Invalid, message)
+    }
+}
+
+impl From<AccessError> for Failure {
+    fn from(error: AccessError) -> Self {
+        Self { kind: ExecutionErrorKind::Access(error.kind), message: error.message }
+    }
+}
+
+pub(crate) type Outcome<T = ()> = Result<T, Failure>;
+
+/// Decode a control's `InlineData`.
+pub(crate) fn inline(digits: &str) -> Outcome<Vec<u8>> {
+    crate::build::expand::hex(digits).ok_or_else(|| Failure::invalid(format!("inline data {digits} is not hex")))
+}
+
+// ================================================================================
+// Options and state
+// ================================================================================
+
+/// How a procedure is run.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExecutionOptions {
+    /// How the management connection is secured. Controls marked
+    /// secure-only are skipped on a plain connection.
+    pub credential: Credential,
+    /// A connection already open, identified ([`device_mask_id`]) and, when
+    /// secured, synchronised; the procedure's first connect reuses it.
+    pub connection: Option<ConnectionFacts>,
+}
+
+/// How a completed procedure left the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Executed {
+    /// Whether the management connection is still open: the procedure did
+    /// not end with a disconnect or restart.
+    pub connection_open: bool,
+}
+
+/// Device access, mask profile, Master Data property types and session state shared
+/// by the load stages and interpreter. Facts discovered by one stage are available
+/// to subsequent stages.
+pub struct Target<'a, D> {
+    pub(crate) device: &'a mut D,
+    pub(crate) profile: &'a DeviceProfile,
+    pub(crate) property_types: &'a PropertyTypes,
+    pub(crate) session: Session,
+}
+
+/// A stage outside a procedure reports its failures as the access error
+/// they stand for.
+fn access_error(failure: Failure) -> AccessError {
+    match failure.kind {
+        ExecutionErrorKind::Access(kind) => AccessError::new(kind, failure.message),
+        _ => AccessError::new(AccessErrorKind::Failed, failure.message),
+    }
+}
+
+impl<'a, D: DeviceManagement> Target<'a, D> {
+    pub fn new(
+        device: &'a mut D,
+        profile: &'a DeviceProfile,
+        property_types: &'a PropertyTypes,
+        session: Session,
+    ) -> Self {
+        Self { device, profile, property_types, session }
+    }
+
+    /// The index of the `occurrence`th object of `object_type`, found as
+    /// the procedure finds objects on the profile's mask.
+    pub async fn locate_object(&mut self, object_type: u16, occurrence: u16) -> AccessResult<u16> {
+        self.locate(object_type, occurrence).await.map_err(access_error)
+    }
+
+    /// The data type of property `pid` of `object`, found as the procedure
+    /// finds it: Master Data, cached descriptions, then the device's own
+    /// description.
+    pub async fn property_type(&mut self, object: ObjectSelector, pid: u16) -> AccessResult<u8> {
+        self.pdt(object, pid).await.map(|pdt| pdt.0).map_err(access_error)
+    }
+
+    /// Read `length` octets of a mask resource at `location`, finding
+    /// objects and property types as the procedure's own reads do: a
+    /// property's type is looked up once, then whole elements are read
+    /// through the extended service when it fits, else through the located
+    /// index.
+    // TODO: user, line-coupler and relative memory resources.
+    pub async fn read_resource(&mut self, location: &crate::ResourceLocation, length: u32) -> AccessResult<Vec<u8>> {
+        self.read_located(location, length).await.map_err(access_error)
+    }
+
+    async fn read_located(&mut self, location: &crate::ResourceLocation, length: u32) -> Outcome<Vec<u8>> {
+        use crate::AddressSpace;
+
+        let object = match location.space() {
+            AddressSpace::StandardMemory => {
+                return Ok(self
+                    .device
+                    .read_memory(crate::access::MemorySpace::Standard, location.start(), length, false)
+                    .await?);
+            }
+            AddressSpace::SystemProperty => ObjectSelector::Index(location.object()),
+            AddressSpace::AppProperty => {
+                ObjectSelector::Index(location.object() + u16::from(self.profile.first_app_object_index()))
+            }
+            AddressSpace::Property => {
+                ObjectSelector::Type { object_type: location.object(), occurrence: location.occurrence() }
+            }
+            other => return Err(Failure::unsupported(format!("reading a resource in {other:?}"))),
+        };
+
+        let pid = location.property_id();
+        let width = self.pdt(object, pid).await?.element_size(false).max(1);
+        let start = 1 + (location.start() / u32::from(width)) as u16;
+        let count = length.div_ceil(u32::from(width)).max(1) as u16;
+
+        let target = match object {
+            ObjectSelector::Type { .. } if !self.extended_property(object, width) => {
+                ObjectSelector::Index(self.indexed(object).await?)
+            }
+            object => object,
+        };
+
+        let mut data = self.device.read_property(target, pid, start, count, width).await?;
+
+        let skip = (location.start() % u32::from(width)) as usize;
+        data.drain(..skip.min(data.len()));
+        data.truncate(length as usize);
+
+        Ok(data)
+    }
+}
+
+/// The exact mask ID of the device a fresh connection reached.
+///
+/// Masks 0300 tell their variant by the device object's management
+/// descriptor (PID 72), which is read for that.
+pub async fn device_mask_id<D: DeviceManagement>(device: &mut D, facts: ConnectionFacts) -> AccessResult<String> {
+    let mask = format!("MV-{:04X}", facts.descriptor);
+
+    if facts.descriptor & 0x0FFF != 0x0300 {
+        return Ok(mask);
+    }
+
+    let descriptor = device.read_property(ObjectSelector::Index(0), MANAGEMENT_DESCRIPTOR, 1, 1, 10).await?;
+    let hex: String = descriptor.iter().map(|byte| format!("{byte:02X}")).collect();
+
+    Ok(format!("{mask}-{hex}"))
+}
+
+/// The interpreter's policy switches, which `LdCtrlSetControlVariable`
+/// changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Variables {
+    pub(crate) segment_write: bool,
+    pub(crate) optimistic_write: bool,
+    /// `None` uses the mask's default.
+    pub(crate) memory_auto_verify: Option<bool>,
+}
+
+impl Default for Variables {
+    fn default() -> Self {
+        Self { segment_write: true, optimistic_write: true, memory_auto_verify: None }
+    }
+}
+
+/// Master Data's property definitions: the data type of each property ID,
+/// per object type or for every object, in document order.
+#[derive(Debug, Clone, Default)]
+pub struct PropertyTypes {
+    /// `(object type, PID, data type)`; no data type when the definition
+    /// names alternatives (PID 7's two- or four-byte reference), which
+    /// leaves the choice to the device's own description.
+    definitions: Vec<(Option<u16>, u16, Option<u8>)>,
+}
+
+impl PropertyTypes {
+    pub fn from_master_data(master_data: &zweidraehte_ets_files::MasterData) -> Self {
+        let mut definitions = Vec::new();
+        for property in master_data.interface_object_properties() {
+            let object_type = match property.object_type.as_deref() {
+                None => None,
+                Some(reference) => match reference.strip_prefix("OT-").and_then(|number| number.parse().ok()) {
+                    Some(object_type) => Some(object_type),
+                    None => continue,
+                },
+            };
+
+            let mut alternatives = property.property_data_types.as_deref().unwrap_or_default().split_whitespace();
+
+            let pdt = match (alternatives.next(), alternatives.next()) {
+                (Some(name), None) => master_data.property_data_type_number(name),
+                _ => None,
+            };
+
+            definitions.push((object_type, property.number, pdt));
+        }
+
+        Self { definitions }
+    }
+
+    /// The type of `pid` on objects of `object_type`: the first definition
+    /// for that type or for every object.
+    pub fn by_type(&self, object_type: u16, pid: u16) -> Option<u8> {
+        self.definitions
+            .iter()
+            .find(|(defined_for, number, _)| *number == pid && defined_for.is_none_or(|ty| ty == object_type))
+            .and_then(|(_, _, pdt)| *pdt)
+    }
+
+    /// The type of `pid` on an object addressed by index. Properties up to
+    /// 50 are the common ones every object shares; beyond that the object's
+    /// type must be known.
+    pub fn by_index(&self, object_type: Option<u16>, pid: u16) -> Option<u8> {
+        if pid <= 50 {
+            return self
+                .definitions
+                .iter()
+                .find(|(defined_for, number, _)| *number == pid && defined_for.is_none())
+                .and_then(|(_, _, pdt)| *pdt);
+        }
+
+        self.by_type(object_type?, pid)
+    }
+}
+
+/// A property description known without asking the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Descriptor {
+    pub(crate) pdt: u8,
+}
+
+/// The device object's first management descriptor.
+const MANAGEMENT_DESCRIPTOR: u16 = 72;
+
+/// Interpreter state carried between controls in a single procedure run.
+pub(crate) struct Context<'a, 't, D: DeviceManagement> {
+    pub(crate) target: &'a mut Target<'t, D>,
+    pub(crate) image: &'a mut Image,
+    pub(crate) variables: Variables,
+    /// `(filter, original, mapped)` in registration order.
+    pub(crate) tolerances: Vec<Tolerance>,
+    /// Ranges the device filled with one byte value: relative segments
+    /// allocated with mode 1, a cleared filter table. Writes from the image
+    /// leave out runs of that value inside them.
+    pub(crate) fills: Vec<(crate::location::ImageRange, u8)>,
+}
+
+/// Device connection and cached management information shared by the load stages and
+/// interpreter. Disconnecting invalidates the session's discoveries except for
+/// property descriptions keyed by type.
+#[derive(Debug, Clone, Default)]
+pub struct Session {
+    pub(crate) connection: Option<ConnectionFacts>,
+    /// Declared or discovered property descriptions.
+    pub(crate) descriptors: HashMap<(ObjectSelector, u16), Descriptor>,
+    /// The object type each scanned index reported.
+    pub(crate) scanned_types: HashMap<u16, u16>,
+    /// The device's IO list once it was read.
+    pub(crate) io_list: Option<Vec<u16>>,
+    /// The base address each object's table reference (PID 7) points at.
+    pub(crate) relative_bases: HashMap<u16, u32>,
+    /// The device control byte (device object PID 14) once read, or `None`
+    /// after reading it failed and automatic verification is off.
+    pub(crate) device_control: Option<Option<u8>>,
+    /// How the session's connections are secured.
+    pub(crate) credential: Credential,
+    /// How long a restarting device needs before it accepts a connection.
+    pub(crate) restart_wait: Option<u32>,
+    /// Whether the open connection belongs to the caller, which adopted it
+    /// with [`Session::connected`]. A procedure only shares such a
+    /// connection: its `Disconnect` leaves it open for the caller's later
+    /// stages. A restart still ends it.
+    pub(crate) held: bool,
+}
+
+impl Session {
+    /// A session without a connection; its connections are secured with
+    /// `credential`.
+    pub fn new(credential: Credential) -> Self {
+        Self { credential, ..Self::default() }
+    }
+
+    /// Whether the session's connections are secured.
+    pub fn is_secure(&self) -> bool {
+        self.credential.is_secure()
+    }
+
+    /// Adopt a connection opened and prepared outside the interpreter.
+    pub fn connected(&mut self, facts: ConnectionFacts) {
+        self.connection = Some(facts);
+        self.held = true;
+    }
+
+    /// Whether the session holds an open connection.
+    pub fn is_connected(&self) -> bool {
+        self.connection.is_some()
+    }
+}
+
+impl<D: DeviceManagement> Target<'_, D> {
+    pub(crate) async fn connect(&mut self) -> Outcome<ConnectionFacts> {
+        if let Some(facts) = self.session.connection {
+            return Ok(facts);
+        }
+
+        if let Some(milliseconds) = self.session.restart_wait.take() {
+            self.device.delay(milliseconds).await;
+        }
+
+        let facts = self.device.connect(false, &self.session.credential).await?;
+        self.session.connection = Some(facts);
+        device_mask_id(self.device, facts).await?;
+
+        // A secured session agrees on its sequence number before any
+        // procedure service.
+        //
+        // The BCU 2 masks' `ManagementStyle` resource (memory 0115h, the
+        // user save routine pointer) is intentionally not read here: the
+        // image's management style is fixed when it is built, so nothing
+        // would use the value, and a device in Data Secure mode refuses a
+        // plain read of it anyway.
+        if self.session.is_secure() {
+            self.device.synchronize().await?;
+        }
+
+        Ok(facts)
+    }
+
+    /// Close the connection to a restarting device and wait `seconds`
+    /// before the next connect.
+    // TODO: count the time controls without device traffic take against
+    // the wait.
+    async fn restarting(&mut self, seconds: u32) -> Outcome {
+        self.session.held = false;
+        self.disconnect().await?;
+        self.session.restart_wait = Some(seconds * 1000);
+
+        Ok(())
+    }
+
+    /// Close the connection. What was learned about the device through it
+    /// is forgotten: object types, descriptions by index, the IO list,
+    /// relative bases and device control. Descriptions by type remain.
+    // TODO: authorize again on the next connect with the last key, for
+    // masks with access levels.
+    pub(crate) async fn disconnect(&mut self) -> Outcome {
+        self.session.held = false;
+
+        if self.session.connection.take().is_some() {
+            self.device.disconnect().await?;
+        }
+
+        self.session.scanned_types.clear();
+        self.session.io_list = None;
+        self.session.relative_bases.clear();
+        self.session.descriptors.retain(|(object, _), _| matches!(object, ObjectSelector::Type { .. }));
+        self.session.device_control = None;
+
+        Ok(())
+    }
+
+    pub(crate) fn max_apdu(&self) -> u16 {
+        self.session.connection.map_or(15, |facts| facts.max_apdu)
+    }
+}
+
+// ================================================================================
+// Execution
+// ================================================================================
+
+/// Run `procedure` against `device`, updating `image` with what the device
+/// reports.
+pub async fn execute<D: DeviceManagement>(
+    procedure: &Procedure,
+    image: &mut Image,
+    profile: &DeviceProfile,
+    property_types: &PropertyTypes,
+    device: &mut D,
+    options: ExecutionOptions,
+) -> Result<Executed, ExecutionError> {
+    let mut session = Session::new(options.credential);
+
+    if let Some(facts) = options.connection {
+        session.connected(facts);
+    }
+
+    let mut target = Target::new(device, profile, property_types, session);
+    target.execute(procedure, image, &mut |_, _| {}).await
+}
+
+impl<D: DeviceManagement> Target<'_, D> {
+    /// Run `procedure`, keeping what it learns about the device for
+    /// whatever follows. `progress` hears of each control before it runs:
+    /// its index and the procedure's length.
+    pub async fn execute(
+        &mut self,
+        procedure: &Procedure,
+        image: &mut Image,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<Executed, ExecutionError> {
+        let mut context =
+            Context { target: self, image, variables: Variables::default(), tolerances: Vec::new(), fills: Vec::new() };
+        let length = procedure.controls().len();
+
+        for (index, control) in procedure.controls().iter().enumerate() {
+            if control.secure_only() && !context.target.session.is_secure() {
+                continue;
+            }
+
+            progress(index, length);
+
+            let Err(failure) = run(&mut context, control).await else { continue };
+
+            let handlers = control.as_record().map(LoadControl::on_errors).unwrap_or_default();
+            if handled(&context, handlers, control, &failure) {
+                continue;
+            }
+
+            return Err(ExecutionError { kind: failure.kind, control: index, message: failure.message });
+        }
+
+        Ok(Executed { connection_open: context.target.session.connection.is_some() })
+    }
+}
+
+/// Whether the control's handlers or the legacy error map absorb `failure`.
+fn handled<D: DeviceManagement>(
+    context: &Context<'_, '_, D>,
+    handlers: &[OnError],
+    control: &Control,
+    failure: &Failure,
+) -> bool {
+    if !handlers.is_empty() {
+        let cause = failure.kind.cause();
+
+        return handlers
+            .iter()
+            .find(|handler| Some(handler.cause.as_str()) == cause)
+            .is_some_and(|handler| handler.ignore == Some(true));
+    }
+
+    // Without handlers, the procedure's declared tolerances decide: the
+    // first one that covers this control and names the failure.
+    let ExecutionErrorKind::Access(kind) = failure.kind else { return false };
+
+    let indexed_write = match control.as_record() {
+        Some(LoadControl::LdCtrlWriteProp(write)) if write.obj_type.is_none() => Some(write.verify),
+        _ => None,
+    };
+
+    let lookup = |kind: AccessErrorKind| {
+        context
+            .tolerances
+            .iter()
+            .find(|tolerance| {
+                tolerance.failure == kind
+                    && match tolerance.scope {
+                        ToleranceScope::EveryControl => true,
+                        ToleranceScope::UnverifiedIndexedPropertyWrites => indexed_write == Some(false),
+                    }
+            })
+            .map(|tolerance| tolerance.tolerated)
+    };
+
+    // An index-addressed property write finds a missing property before
+    // it writes. A procedure that tolerates the write being refused means
+    // that case as well.
+    let missing_property = indexed_write.is_some() && kind == AccessErrorKind::ResourceNotFound;
+    lookup(kind)
+        .or_else(|| missing_property.then(|| lookup(AccessErrorKind::WriteProtected)).flatten())
+        .unwrap_or(false)
+}
+
+/// A failure the procedure declared it tolerates, or one it declared to
+/// stay a failure, on the controls of `scope`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tolerance {
+    scope: ToleranceScope,
+    failure: AccessErrorKind,
+    tolerated: bool,
+}
+
+/// Declare how `failure` on the controls of `scope` is taken from here on:
+/// tolerated, a failure, or (`None`) as if never declared. A later
+/// declaration for the same scope and failure replaces the earlier one.
+fn declare(tolerances: &mut Vec<Tolerance>, scope: ToleranceScope, failure: AccessErrorKind, tolerated: Option<bool>) {
+    tolerances.retain(|known| !(known.scope == scope && known.failure == failure));
+
+    if let Some(tolerated) = tolerated {
+        tolerances.push(Tolerance { scope, failure, tolerated });
+    }
+}
+
+/// The number a `LdCtrlMapError` in Master Data's mask procedures names a
+/// refused write by: the procedures tolerate it around property writes a
+/// device may not accept.
+const REFUSED_WRITE: u32 = 3_221_498_632;
+
+/// The failure a `LdCtrlMapError` names by number.
+// TODO: other numbers. The value above is the only one Master Data and
+// the products seen so far carry; a map naming any other tolerates nothing.
+fn named_failure(number: u32) -> Option<AccessErrorKind> {
+    (number == REFUSED_WRITE).then_some(AccessErrorKind::WriteProtected)
+}
+
+async fn run<D: DeviceManagement>(context: &mut Context<'_, '_, D>, control: &Control) -> Outcome {
+    let Some(record) = control.as_record() else {
+        // Internal steps are tool bookkeeping without device traffic.
+        // TODO: register factory data after a master reset.
+        if let Some(InternalAction::Tolerate { failure, scope, tolerated }) = control.as_internal() {
+            declare(&mut context.tolerances, *scope, *failure, tolerated.then_some(true));
+        }
+
+        return Ok(());
+    };
+
+    // Every active control but the connection controls needs a connection.
+    if control.is_active() && !control.is_connect() && !control.is_disconnect() {
+        context.target.connect().await?;
+    }
+
+    match record {
+        LoadControl::LdCtrlConnect(_) => {
+            context.target.connect().await?;
+        }
+        // The caller's connection outlives the procedure's use of it.
+        LoadControl::LdCtrlDisconnect(_) if context.target.session.held => {}
+        LoadControl::LdCtrlDisconnect(_) => context.target.disconnect().await?,
+        // A restarting device drops its connection; the next control
+        // reconnects once the restart time has passed.
+        LoadControl::LdCtrlRestart(_) => {
+            context.target.device.restart().await?;
+            context.target.restarting((context.target.profile.restart_time() / 1000).max(3)).await?;
+        }
+        // TODO: products whose master reset is a function property of the
+        // first application object.
+        LoadControl::LdCtrlMasterReset(reset) => {
+            let seconds = context.target.device.master_reset(reset.erase_code, reset.channel_number).await?;
+            context.target.restarting(u32::from(seconds).max(3)).await?;
+        }
+        LoadControl::LdCtrlDelay(delay) => context.target.device.delay(u32::from(delay.milli_seconds)).await,
+        LoadControl::LdCtrlSetControlVariable(variable) => {
+            let value = variable.value;
+
+            match variable.name.as_str() {
+                "EnableSegmentWrite" => context.variables.segment_write = value,
+                // A known switch that no write path consults: setting it
+                // changes nothing.
+                "EnableVerifyOnWriteDirect" => {}
+                "EnableOptimisticWrite" => context.variables.optimistic_write = value,
+                "EnableMemoryAutoVerify" => context.variables.memory_auto_verify = Some(value),
+                other => return Err(Failure::unsupported(format!("control variable {other}"))),
+            }
+        }
+        // A map to zero tolerates the failure it names, a map to the same
+        // number withdraws an earlier map, and a map to another number
+        // keeps the failure one.
+        // TODO: `LdCtrlFilter`, which narrows a map to one kind of control;
+        // no procedure seen so far sets it, and a map that does is skipped.
+        LoadControl::LdCtrlMapError(map) => {
+            if let Some(failure) = named_failure(map.original_error)
+                && map.ld_ctrl_filter.unwrap_or(0) == 0
+            {
+                let tolerated = (map.mapped_error != map.original_error).then_some(map.mapped_error == 0);
+                declare(&mut context.tolerances, ToleranceScope::EveryControl, failure, tolerated);
+            }
+        }
+        LoadControl::LdCtrlDeclarePropDesc(declaration) => {
+            let object = property::selector(declaration.obj_idx, declaration.obj_type, declaration.occurrence)?;
+            let pdt = crate::PropertyDataType::from_name(&declaration.prop_type)
+                .ok_or_else(|| Failure::invalid(format!("unknown property type {}", declaration.prop_type)))?;
+            context.target.session.descriptors.insert((object, declaration.prop_id), Descriptor { pdt: pdt.0 });
+        }
+        LoadControl::LdCtrlClearCachedObjectTypes(_) => {
+            context.target.session.scanned_types.clear();
+            context.target.session.io_list = None;
+        }
+        LoadControl::LdCtrlProgressText(_) | LoadControl::LdCtrlMerge(_) => {}
+
+        LoadControl::LdCtrlUnload(_)
+        | LoadControl::LdCtrlLoad(_)
+        | LoadControl::LdCtrlLoadCompleted(_)
+        | LoadControl::LdCtrlAbsSegment(_)
+        | LoadControl::LdCtrlRelSegment(_)
+        | LoadControl::LdCtrlTaskSegment(_)
+        | LoadControl::LdCtrlTaskPtr(_)
+        | LoadControl::LdCtrlTaskCtrl1(_)
+        | LoadControl::LdCtrlTaskCtrl2(_)
+        | LoadControl::LdCtrlMaxLength(_) => lsm::run(context, control, record).await?,
+
+        LoadControl::LdCtrlWriteMem(write) => memory::write_mem(context, write).await?,
+        LoadControl::LdCtrlWriteRelMem(write) => memory::write_rel_mem(context, write).await?,
+        LoadControl::LdCtrlLoadImageMem(load) => memory::load_image_mem(context, load).await?,
+        LoadControl::LdCtrlLoadImageRelMem(load) => memory::load_image_rel_mem(context, load).await?,
+        LoadControl::LdCtrlCompareMem(comparison) => compare::compare_mem(context, comparison).await?,
+        LoadControl::LdCtrlCompareRelMem(comparison) => compare::compare_rel_mem(context, comparison).await?,
+
+        LoadControl::LdCtrlWriteProp(write) => property::write_prop(context, write).await?,
+        LoadControl::LdCtrlLoadImageProp(load) => property::load_image_prop(context, load).await?,
+        LoadControl::LdCtrlCompareProp(comparison) => compare::compare_prop(context, comparison).await?,
+        LoadControl::LdCtrlInvokeFunctionProp(invoke) => property::invoke_function(context, invoke).await?,
+        LoadControl::LdCtrlReadFunctionProp(read) => property::read_function(context, read).await?,
+        LoadControl::LdCtrlClearLCFilterTable(clear) => property::clear_filter_table(context, clear).await?,
+
+        LoadControl::Choose(_) => return Err(Failure::invalid("an unexpanded choose")),
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

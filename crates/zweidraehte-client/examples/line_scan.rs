@@ -51,9 +51,11 @@ fn parse_line(s: &str) -> Result<(u8, u8), String> {
     let (Ok(area), Ok(line)) = (area.parse::<u8>(), line.parse::<u8>()) else {
         return Err(format!("'{s}': expected two decimal numbers"));
     };
+
     if area > 15 || line > 15 {
         return Err(format!("'{s}': area and line are 4-bit"));
     }
+
     Ok((area, line))
 }
 
@@ -65,10 +67,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first > args.last {
         return Err(format!("--first {} exceeds --last {}", args.first, args.last).into());
     }
+
     let (area, line) = args.line;
     let window = Duration::from_millis(args.timeout_ms);
 
-    let bus = KnxBus::connect(&args.target.to_target()).await?;
+    let bus = KnxBus::connect(&args.target.to_target(None)?).await?;
     let own = bus.assigned_address();
     let nm = bus.network_management();
 
@@ -78,12 +81,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut found = Vec::new();
     for device in args.first..=args.last {
         let addr = IndividualAddress::new(area, line, device);
+
         // Our own tunnel address answers by construction; skip the
         // self-probe rather than reporting the client as a device.
         if addr == own {
             println!("  {addr}  (this client's own tunnel address, skipped)");
+
             continue;
         }
+
         if nm.is_device_present(addr, window).await? {
             // Present — enrich with the serial number (device object,
             // PID 11). Not every device answers a connectionless
@@ -93,6 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(serial) => println!("  {addr}  serial {}", format_serial(&serial)),
                 Err(_) => println!("  {addr}  (serial not readable)"),
             }
+
             found.push(addr);
         }
     }
@@ -100,5 +107,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{} device(s) present on {area}.{line} (of {total} probed).", found.len());
 
     bus.disconnect().await?;
+
     Ok(())
 }

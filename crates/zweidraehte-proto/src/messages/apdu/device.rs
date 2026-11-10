@@ -72,8 +72,10 @@ impl DeviceDescriptorResponse {
         if Self::descriptor_type(buf)? != 0 || buf.len() < Self::TYPE0_MSG_LEN {
             return None;
         }
+
         let mut mask = [0u8; 2];
         mask.copy_from_slice(&buf[offsets::MSG_APCI + 2..offsets::MSG_APCI + 4]);
+
         Some(mask)
     }
 
@@ -85,8 +87,10 @@ impl DeviceDescriptorResponse {
         if Self::descriptor_type(buf)? != 2 || buf.len() < Self::TYPE2_MSG_LEN {
             return None;
         }
+
         let mut dd2 = [0u8; 14];
         dd2.copy_from_slice(&buf[offsets::MSG_APCI + 2..offsets::MSG_APCI + 16]);
+
         Some(dd2)
     }
 
@@ -274,6 +278,108 @@ impl OpenMediumDomainAddress {
     }
 }
 
+/// The KNX/IP domain address of a KNXnet/IP device (03/08/03, the
+/// four- and 21-octet operands of `A_DomainAddressSerialNumber_Write`): its
+/// routing multicast address, alone, or for KNX IP Secure routing followed
+/// by the security version and the backbone key.
+///
+/// It is kept apart from [`OpenMediumDomainAddress`]: it is routing
+/// configuration, written only by serial number, and its secure form carries
+/// a secret that must never travel in a plain frame.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IpDomainAddress {
+    Plain([u8; 4]),
+    Secure { multicast: [u8; 4], version: u8, backbone_key: [u8; 16] },
+}
+
+impl IpDomainAddress {
+    pub const PLAIN_LENGTH: usize = 4;
+    pub const SECURE_LENGTH: usize = 21;
+
+    pub const fn encoded_len(self) -> usize {
+        match self {
+            Self::Plain(_) => Self::PLAIN_LENGTH,
+            Self::Secure { .. } => Self::SECURE_LENGTH,
+        }
+    }
+
+    /// Whether the address carries the backbone key.
+    pub const fn is_secret(self) -> bool {
+        matches!(self, Self::Secure { .. })
+    }
+
+    pub fn write(self, destination: &mut [u8]) {
+        assert_eq!(destination.len(), self.encoded_len(), "domain-address buffer has the KNX/IP width");
+
+        match self {
+            Self::Plain(multicast) => destination.copy_from_slice(&multicast),
+            Self::Secure { multicast, version, backbone_key } => {
+                destination[..4].copy_from_slice(&multicast);
+                destination[4] = version;
+                destination[5..].copy_from_slice(&backbone_key);
+            }
+        }
+    }
+}
+
+// The backbone key is a secret; logs show only that it is there.
+impl core::fmt::Debug for IpDomainAddress {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Plain(multicast) => formatter.debug_tuple("Plain").field(multicast).finish(),
+            Self::Secure { multicast, version, .. } => formatter
+                .debug_struct("Secure")
+                .field("multicast", multicast)
+                .field("version", version)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Any domain address `A_DomainAddressSerialNumber_Write` carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SerialDomainAddress {
+    OpenMedium(OpenMediumDomainAddress),
+    Ip(IpDomainAddress),
+}
+
+impl SerialDomainAddress {
+    pub const fn encoded_len(self) -> usize {
+        match self {
+            Self::OpenMedium(domain) => domain.encoded_len(),
+            Self::Ip(domain) => domain.encoded_len(),
+        }
+    }
+
+    /// Whether the address carries a secret, and so may only be sent
+    /// secured.
+    pub const fn is_secret(self) -> bool {
+        match self {
+            Self::OpenMedium(_) => false,
+            Self::Ip(domain) => domain.is_secret(),
+        }
+    }
+
+    pub fn write(self, destination: &mut [u8]) {
+        match self {
+            Self::OpenMedium(domain) => domain.write(destination),
+            Self::Ip(domain) => domain.write(destination),
+        }
+    }
+}
+
+impl From<OpenMediumDomainAddress> for SerialDomainAddress {
+    fn from(domain: OpenMediumDomainAddress) -> Self {
+        Self::OpenMedium(domain)
+    }
+}
+
+impl From<IpDomainAddress> for SerialDomainAddress {
+    fn from(domain: IpDomainAddress) -> Self {
+        Self::Ip(domain)
+    }
+}
+
 /// Parser for `A_DomainAddressSerialNumber_Read`.
 ///
 /// Wire format: APCI(2) + serial(6).
@@ -359,7 +465,7 @@ impl DomainAddressSerialNumberWrite {
     /// Minimum length: APCI(2) + serial(6) = 8 bytes past MSG_APCI.
     pub const MIN_MSG_LEN: usize = offsets::MSG_APCI + 8;
 
-    pub const fn msg_len(domain_address: OpenMediumDomainAddress) -> usize {
+    pub const fn msg_len(domain_address: SerialDomainAddress) -> usize {
         Self::MIN_MSG_LEN + domain_address.encoded_len()
     }
 
@@ -378,7 +484,7 @@ impl DomainAddressSerialNumberWrite {
         if buf.len() <= start { &[] } else { &buf[start..buf.len()] }
     }
 
-    pub fn write(buf: &mut [u8], serial: &[u8; 6], domain_address: OpenMediumDomainAddress) {
+    pub fn write(buf: &mut [u8], serial: &[u8; 6], domain_address: SerialDomainAddress) {
         buf[offsets::MSG_APCI + 2..offsets::MSG_APCI + 8].copy_from_slice(serial);
 
         let start = offsets::MSG_APCI + 8;
@@ -709,11 +815,12 @@ mod tests {
 
         let mut read = [0; DomainAddressSerialNumberRead::MSG_LEN];
         DomainAddressSerialNumberRead::write(&mut read, &serial);
+
         assert_eq!(DomainAddressSerialNumberRead::serial_number(&read), Some(serial.as_slice()));
 
         for domain in [OpenMediumDomainAddress::Pl(0x7F), OpenMediumDomainAddress::Rf([6, 5, 4, 3, 2, 1])] {
-            let mut write = vec![0; DomainAddressSerialNumberWrite::msg_len(domain)];
-            DomainAddressSerialNumberWrite::write(&mut write, &serial, domain);
+            let mut write = vec![0; DomainAddressSerialNumberWrite::msg_len(domain.into())];
+            DomainAddressSerialNumberWrite::write(&mut write, &serial, domain.into());
 
             assert_eq!(DomainAddressSerialNumberWrite::serial_number(&write), Some(serial.as_slice()));
             assert_eq!(
@@ -723,6 +830,7 @@ mod tests {
 
             let mut response = vec![0; DomainAddressSerialNumberResponse::MSG_LEN_NO_DOA + domain.encoded_len()];
             DomainAddressSerialNumberResponse::write_serial(&mut response, &serial);
+
             let start = offsets::MSG_APCI + 8;
             domain.write(&mut response[start..]);
 
@@ -731,6 +839,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn serial_domain_writes_carry_the_knx_ip_domain_plain_or_with_its_backbone_key() {
+        let serial = [0x00, 0x83, 0x01, 0x02, 0x03, 0x04];
+        let plain = SerialDomainAddress::Ip(IpDomainAddress::Plain([224, 0, 23, 12]));
+        let mut write = vec![0; DomainAddressSerialNumberWrite::msg_len(plain)];
+        DomainAddressSerialNumberWrite::write(&mut write, &serial, plain);
+
+        assert_eq!(DomainAddressSerialNumberWrite::domain_address(&write), [224, 0, 23, 12]);
+        assert!(!plain.is_secret());
+
+        let secure = SerialDomainAddress::Ip(IpDomainAddress::Secure {
+            multicast: [224, 0, 23, 12],
+            version: 1,
+            backbone_key: [0x55; 16],
+        });
+        let mut write = vec![0; DomainAddressSerialNumberWrite::msg_len(secure)];
+        DomainAddressSerialNumberWrite::write(&mut write, &serial, secure);
+
+        let mut expected = vec![224, 0, 23, 12, 1];
+        expected.extend([0x55; 16]);
+
+        assert_eq!(DomainAddressSerialNumberWrite::domain_address(&write), expected);
+        assert!(secure.is_secret());
+        assert!(!format!("{secure:?}").contains("85"), "the backbone key stays out of logs");
+    }
     #[test]
     fn open_medium_domain_parser_rejects_ip_widths() {
         assert_eq!(OpenMediumDomainAddress::parse(&[1, 0]), None);

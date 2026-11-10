@@ -99,6 +99,16 @@ pub enum DutMode {
     SystemB,
     /// `conformance-dut-systemb-secure` — System B family with Data Secure.
     SystemBSecure,
+    /// `conformance-dut-systemb-rf` — the System B KNX-RF light switch
+    /// (mask 27B0h), exchanging RF telegrams.
+    SystemBRf,
+    /// `conformance-dut-systemb-rf-secure` — the same light switch with
+    /// Data Secure.
+    SystemBRfSecure,
+    /// `conformance-dut-systemb-ip-data-secure` — the System B KNX/IP
+    /// light switch (mask 57B0h) with Data Secure and plain routing,
+    /// exchanging UDP datagrams.
+    SystemBIpDataSecure,
     /// `conformance-dut-system7` — System 7 family (mask 0705h).
     System7,
     /// `conformance-dut-system7-secure` — System 7 family with Data
@@ -127,6 +137,9 @@ impl DutMode {
             Self::Bcu1 => "conformance-dut-bcu1",
             Self::SystemB => "conformance-dut-systemb",
             Self::SystemBSecure => "conformance-dut-systemb-secure",
+            Self::SystemBRf => "conformance-dut-systemb-rf",
+            Self::SystemBRfSecure => "conformance-dut-systemb-rf-secure",
+            Self::SystemBIpDataSecure => "conformance-dut-systemb-ip-data-secure",
             Self::System7 => "conformance-dut-system7",
             Self::System7Secure => "conformance-dut-system7-secure",
             Self::Bcu2 => "conformance-dut-bcu2",
@@ -244,10 +257,12 @@ impl ChildLifecycle {
         if self.is_child_running() {
             return Ok(());
         }
+
         self.reap_any_child();
         self.spawn_child_binary(self.mode.binary_name()).await?;
         self.wait_for_ready().await?;
         self.wait_for_roi_complete().await?;
+
         Ok(())
     }
 
@@ -379,6 +394,7 @@ impl ChildLifecycle {
         if let Some(frame) = self.pop_unsolicited() {
             return Ok(Some(frame));
         }
+
         // If the child is dead (previous step's A_Restart), respawn
         // transparently and try reading from the fresh DUT. Post-
         // respawn ROI is discarded by default — use
@@ -386,20 +402,25 @@ impl ChildLifecycle {
         // ROI around for tests that want to observe it.
         if !self.is_child_running() {
             self.auto_respawn_if_dead(false).await?;
+
             if let Some(frame) = self.pop_unsolicited() {
                 return Ok(Some(frame));
             }
         }
+
         let deadline = Timer::after(timeout);
         let mut deadline = std::pin::pin!(deadline);
+
         loop {
             if let Some(frame) = self.pop_unsolicited() {
                 return Ok(Some(frame));
             }
+
             let socket = match self.state.socket() {
                 Some(s) => s,
                 None => return Ok(None),
             };
+
             match read_before(socket, deadline.as_mut()).await {
                 Some(Ok(Some(msg))) => {
                     if let Some(frame) = self.ingest_dut_message(msg) {
@@ -410,10 +431,12 @@ impl ChildLifecycle {
                 }
                 Some(Ok(None)) => {
                     self.mark_dead();
+
                     return Ok(None);
                 }
                 Some(Err(e)) => {
                     self.mark_dead();
+
                     return Err(e);
                 }
                 None => return Ok(None),
@@ -446,6 +469,7 @@ impl ChildLifecycle {
         if !matches!(self.state, LifecycleState::Dead) {
             return Ok(());
         }
+
         // Frames from the previous DUT instance are stale — the
         // new DUT shares no TL state / connection / seq counters
         // with the old one, so any buffered frame must be dropped.
@@ -453,6 +477,7 @@ impl ChildLifecycle {
         self.spawn_child_binary(self.mode.binary_name()).await?;
         self.wait_for_ready().await?;
         self.wait_for_roi_complete().await?;
+
         // Post-respawn ROI was appended during wait_for_roi_complete.
         // Drop it unless the caller explicitly opted in via
         // `preserve_roi=true` (the `TestStep::WaitForRestart` path
@@ -460,6 +485,7 @@ impl ChildLifecycle {
         if !preserve_roi {
             self.unsolicited_frames.clear();
         }
+
         Ok(())
     }
 
@@ -548,6 +574,7 @@ impl ChildLifecycle {
     async fn read_until_step_complete(&mut self, want_seq: u32) -> io::Result<usize> {
         let mut appended = 0;
         let mut got_step_complete = false;
+
         loop {
             let socket = match self.state.socket() {
                 Some(s) => s,
@@ -568,6 +595,7 @@ impl ChildLifecycle {
             let msg = if got_step_complete {
                 let deadline = Timer::after(Duration::from_millis(2));
                 let mut deadline = std::pin::pin!(deadline);
+
                 match read_before(socket, deadline.as_mut()).await {
                     Some(r) => r?,
                     None => return Ok(appended),
@@ -581,6 +609,7 @@ impl ChildLifecycle {
                     if seq != want_seq {
                         log::warn!("StepComplete seq mismatch: got {}, want {}", seq, want_seq);
                     }
+
                     let n = frames.len();
                     let source = FrameSource::StepReply(seq);
                     self.unsolicited_frames.extend(
@@ -617,6 +646,7 @@ impl ChildLifecycle {
                     self.transition_to_exiting(reason);
                     self.drain_to_eof().await;
                     self.mark_dead();
+
                     return Ok(appended);
                 }
                 None => {
@@ -626,9 +656,12 @@ impl ChildLifecycle {
                         // a plain-DUT crash or an old-style direct
                         // exit). Same policy as the `Exiting` arm.
                         self.mark_dead();
+
                         return Ok(appended);
                     }
+
                     self.mark_dead();
+
                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "DUT disconnected before StepComplete"));
                 }
             }

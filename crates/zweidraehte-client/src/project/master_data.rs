@@ -8,7 +8,7 @@ use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::master_data::MasterDataInstallation;
 use zweidraehte_ets_files::product::ProductData;
 
-use crate::commissioning::validate_for_live_commissioning;
+use crate::project::ErrorDetail;
 use crate::project::error::{Error, Result};
 
 /// The installation Master Data every product of a project compiles against.
@@ -60,26 +60,48 @@ impl ProjectMasterData {
         installation: Option<&Path>,
     ) -> Result<ProjectMasterData> {
         let products: Vec<_> = products.into_iter().filter(|product| product.master_data().is_none()).collect();
+
         if products.is_empty() {
             return Ok(Self::default());
         }
 
         let mut selected = MasterDataInstallation::load(installation)?;
+
         for product in products {
             selected.offer_product(product)?;
         }
 
         // Adoption never changes the installation's schema, so checking the
         // selected document also covers the installation's own document.
-        validate_for_live_commissioning(selected.document()).map_err(Error::Catalog)?;
+        validate_schema(selected.document())?;
+
         Ok(Self::with_installation(Arc::clone(selected.document())))
     }
 }
 
+/// A device is only written from a document that names a supported project
+/// schema; offline inspection tolerates others.
+fn validate_schema(master_data: &MasterData) -> Result<()> {
+    match master_data.schema_version() {
+        Some(10..=LATEST_SCHEMA) => Ok(()),
+        Some(version) => Err(Error::Unsupported(ErrorDetail::new(format!(
+            "Master Data uses unsupported project schema {version}; programming supports project-10 through \
+             project-{LATEST_SCHEMA}"
+        )))),
+        None => Err(Error::Unsupported(ErrorDetail::new(format!(
+            "Master Data has no unambiguous project-schema namespace ({:?}); programming requires a versioned \
+             project-10 through project-{LATEST_SCHEMA} catalog",
+            master_data.namespace()
+        )))),
+    }
+}
+
+/// The newest KNX project schema this library reads.
+const LATEST_SCHEMA: u16 = zweidraehte_ets_files::schema::KnxSchemaVersion::LATEST.as_u16();
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commissioning::ProfileErrorKind;
     use std::error::Error as _;
     use zweidraehte_ets_files::MasterDataError;
     use zweidraehte_ets_files::schema::KnxSchemaVersion;
@@ -105,6 +127,7 @@ mod tests {
         let error = ProjectMasterData::load([&product], Some(&path)).expect_err("missing explicit file");
         let cause =
             error.source().expect("loading cause").downcast_ref::<MasterDataError>().expect("typed loader error");
+
         assert!(matches!(cause, MasterDataError::Io {
             path: retained, source,
         } if retained == &path && source.kind() == std::io::ErrorKind::NotFound));
@@ -113,16 +136,17 @@ mod tests {
         // An explicit invalid file must fail in place, never fall back to a
         // downloaded/cached document.
         std::fs::write(&path, "<KNX><MasterData").expect("malformed fixture writes");
+
         assert!(matches!(
             ProjectMasterData::load([&product], Some(&path)),
             Err(Error::MasterDataLoad(MasterDataError::Xml(_)))
         ));
 
         std::fs::write(&path, xml(24, 1)).expect("unsupported fixture writes");
+
         assert!(matches!(
             ProjectMasterData::load([&product], Some(&path)),
-            Err(Error::Catalog(error))
-                if error.kind() == ProfileErrorKind::Unsupported && error.message().contains("schema 24")
+            Err(Error::Unsupported(detail)) if detail.to_string().contains("schema 24")
         ));
     }
 

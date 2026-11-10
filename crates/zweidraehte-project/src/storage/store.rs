@@ -288,21 +288,26 @@ impl ProjectWriter {
         if self.store.keys.is_some() || self.store.state.is_some() {
             return Err(ProjectStoreError::State("project is already partially or fully initialized".into()));
         }
+
         let state_id = generate_state_id()?;
         fs::create_dir_all(self.store.state_directory())?;
+
         let keys = ProjectKeyStore::create(self.store.root.join("keys.toml"), &state_id)?;
         self.store.keys = Some(keys);
         self.store.state_identity_matches = false;
+
         // The key file has been published. Report subsequent state failures as
         // partial initialization, and keep this writer from initializing again.
         (|| -> Result<(), ProjectStoreError> {
             let state = MutableProjectState::new(state_id);
             atomic_json(&self.store.snapshot_path(), &state)?;
+
             let journal = OpenOptions::new().create_new(true).write(true).open(self.store.journal_path())?;
             journal.sync_all()?;
             sync_directory(&self.store.state_directory())?;
             self.store.state = Some(state);
             self.store.state_identity_matches = true;
+
             Ok(())
         })()
         .map_err(|source| ProjectStoreError::EditAfterKeyCommit { source: Box::new(source) })
@@ -320,15 +325,20 @@ impl ProjectWriter {
     /// Open the journal after the caller has acquired and retained the lock.
     pub fn begin_mutation(&mut self) -> Result<(), ProjectStoreError> {
         self.refresh()?;
+
         let Some(state) = &self.store.state else { return Err(ProjectStoreError::NotInitialized) };
         let Some(keys) = &self.store.keys else { return Err(ProjectStoreError::NotInitialized) };
+
         if keys.state_id()? != state.state_id {
             return Err(ProjectStoreError::StateIdentityMismatch);
         }
+
         if state.recovery_required {
             return Err(ProjectStoreError::State("secure project state recovery has not completed".to_string()));
         }
+
         self.journal = Some(OpenOptions::new().create(true).append(true).open(self.store.journal_path())?);
+
         Ok(())
     }
 
@@ -365,11 +375,14 @@ impl ProjectWriter {
         if current.authored.source() != self.store.authored.source() {
             return Err(ProjectStoreError::AuthoredProjectChanged(self.store.project_path.clone()));
         }
+
         if let Some(keys) = &current.keys {
             keys.protect()?;
         }
+
         self.store = current;
         self.journal = None;
+
         Ok(())
     }
 
@@ -388,12 +401,15 @@ impl ProjectWriter {
                 "secure sending is blocked until project state recovery completes".to_string(),
             ));
         }
+
         let state = self.store.state.as_ref().ok_or(ProjectStoreError::NotInitialized)?;
         if state.client_next >= MAX_SEQUENCE {
             return Err(ProjectStoreError::SequenceExhausted);
         }
+
         let current = state.client_next;
         self.append(ProjectEvent::AdvanceClient { next: current + 1 })?;
+
         Ok(current)
     }
 
@@ -408,15 +424,19 @@ impl ProjectWriter {
         if !self.store.state_identity_matches || self.store.keys.is_none() {
             return Err(ProjectStoreError::StateIdentityMismatch);
         }
+
         let state = self.store.state.as_ref().ok_or(ProjectStoreError::NotInitialized)?;
         if !state.recovery_required {
             return self.reserve_client_sequence();
         }
+
         if state.client_next >= MAX_SEQUENCE {
             return Err(ProjectStoreError::SequenceExhausted);
         }
+
         let current = state.client_next;
         self.append(ProjectEvent::AdvanceClient { next: current + 1 })?;
+
         Ok(current)
     }
 
@@ -425,11 +445,14 @@ impl ProjectWriter {
         if remote_next > MAX_SEQUENCE {
             return Err(ProjectStoreError::SequenceExhausted);
         }
+
         let local = self.store.state.as_ref().ok_or(ProjectStoreError::NotInitialized)?.client_next;
         let next = local.max(remote_next);
+
         if next != local {
             self.append(ProjectEvent::AdvanceClient { next })?;
         }
+
         Ok(next)
     }
 
@@ -487,36 +510,36 @@ impl Drop for ProjectLock {
 fn load_state(root: &Path) -> Result<Option<MutableProjectState>, ProjectStoreError> {
     let state_directory = root.join(STATE_DIRECTORY);
     let snapshot_path = state_directory.join(SNAPSHOT_FILE);
+
     let journal_path = state_directory.join(JOURNAL_FILE);
     if !snapshot_path.exists() && !journal_path.exists() {
         return Ok(None);
     }
+
     if !snapshot_path.exists() {
         return Err(ProjectStoreError::State(format!("{} is missing", snapshot_path.display())));
     }
+
     let mut state: MutableProjectState = serde_json::from_reader(BufReader::new(File::open(&snapshot_path)?))
         .map_err(|error| ProjectStoreError::State(format!("{}: {error}", snapshot_path.display())))?;
+
     if state.version != 2 {
         return Err(ProjectStoreError::State(format!("unsupported state version {}", state.version)));
     }
-    for (device, evidence) in &state.deployments {
+
+    for (device, record) in &state.programming {
         state
-            .validate_event(&ProjectEvent::RecordCommissioningOutcome {
-                device: device.clone(),
-                outcome: crate::state::CommissioningOutcome::Programmed {
-                    established: evidence.manifest.clone(),
-                    commissioning: None,
-                    fully_verified: false,
-                },
-            })
+            .validate_event(&ProjectEvent::RecordProgrammingState { device: device.clone(), record: record.clone() })
             .map_err(ProjectStoreError::State)?;
     }
+
     if journal_path.exists() {
         for (index, line) in BufReader::new(File::open(&journal_path)?).lines().enumerate() {
             let line = line?;
             if line.trim().is_empty() {
                 continue;
             }
+
             let event = serde_json::from_str::<ProjectEvent>(&line).map_err(|error| {
                 ProjectStoreError::State(format!("{} line {}: {error}", journal_path.display(), index + 1))
             })?;
@@ -524,6 +547,7 @@ fn load_state(root: &Path) -> Result<Option<MutableProjectState>, ProjectStoreEr
             state.apply(&event);
         }
     }
+
     Ok(Some(state))
 }
 
@@ -586,11 +610,12 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_and_journal_only_migration_preserve_credentials_and_sequence_floors() {
+    fn legacy_deployment_evidence_is_ignored_and_sequence_state_kept() {
         for in_snapshot in [false, true] {
             let directory = tempfile::tempdir().expect("temporary directory");
             let state_directory = directory.path().join(STATE_DIRECTORY);
             fs::create_dir(&state_directory).expect("state directory");
+
             let mut state = MutableProjectState::new("existing-state".into());
             state.client_next = 500;
             state.sender_floors.insert(SenderIdentity::ManagedSerial("serial:one".into()), 400);
@@ -598,9 +623,12 @@ mod tests {
                 outgoing_next: 300,
                 siat_last_valid: BTreeMap::from([(SenderIdentity::UnmanagedAddress("1.1.1".into()), 200)]),
             });
+
             let mut snapshot = serde_json::to_value(&state).expect("snapshot serializes");
             let old = legacy_programmed(13);
+
             let mut journal = Vec::new();
+
             if in_snapshot {
                 snapshot["deployments"] = serde_json::json!({"button": {
                     "manifest": old["outcome"]["established"],
@@ -611,95 +639,25 @@ mod tests {
                     "outcome": {"kind": "unloaded", "preserve_network_configuration": true, "serial": null}}));
                 journal.push(old);
             }
-            journal.push(serde_json::json!({"event": "record_commissioning_outcome", "device": "button",
-                "outcome": {"kind": "indeterminate", "sections": ["group_communication"]}}));
+
             journal.push(serde_json::json!({"event": "advance_client", "next": 550}));
             fs::write(state_directory.join(SNAPSHOT_FILE), serde_json::to_vec(&snapshot).expect("snapshot bytes"))
                 .expect("snapshot writes");
+
             fs::write(
                 state_directory.join(JOURNAL_FILE),
                 journal.iter().map(|event| event.to_string()).collect::<Vec<_>>().join("\n"),
             )
             .expect("journal writes");
 
-            let migrated = load_state(directory.path()).expect("legacy state loads").expect("state exists");
-            assert_eq!(migrated.state_id, state.state_id);
-            assert_eq!(migrated.client_next, 550);
-            assert_eq!(migrated.sender_floors, state.sender_floors);
-            assert_eq!(migrated.devices, state.devices);
-            let deployed = &migrated.deployments["button"];
-            assert!(deployed.manifest.sections.is_empty());
-            assert!(deployed.commissioning.is_none());
-            assert!(!deployed.application_unloaded);
-            assert_eq!(deployed.manifest.credentials[0].commitment, [13; 32]);
-            assert_eq!(deployed.manifest.credentials[0].identity(), "group-key:group:floor:room:7");
+            let loaded = load_state(directory.path()).expect("legacy state loads").expect("state exists");
 
-            // Compaction persists the migrated proof rather than depending on
-            // the legacy journal surviving another successful full download.
-            atomic_json(&state_directory.join(SNAPSHOT_FILE), &migrated).expect("migration compacts");
-            fs::write(state_directory.join(JOURNAL_FILE), "").expect("journal clears");
-            assert_eq!(load_state(directory.path()).expect("current state loads"), Some(migrated));
+            assert_eq!(loaded.state_id, state.state_id);
+            assert_eq!(loaded.client_next, 550);
+            assert_eq!(loaded.sender_floors, state.sender_floors);
+            assert_eq!(loaded.devices, state.devices);
+            assert!(loaded.programming.is_empty());
         }
-    }
-
-    #[test]
-    fn conflicting_group_key_history_cannot_be_silently_overwritten() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let state_directory = directory.path().join(STATE_DIRECTORY);
-        fs::create_dir(&state_directory).expect("state directory");
-        atomic_json(&state_directory.join(SNAPSHOT_FILE), &MutableProjectState::new("state".into()))
-            .expect("snapshot writes");
-        let journal = format!("{}\n{}\n", legacy_programmed(1), legacy_programmed(2));
-        fs::write(state_directory.join(JOURNAL_FILE), journal).expect("journal writes");
-        let error = load_state(directory.path()).expect_err("conflicting evidence fails closed").to_string();
-        assert!(error.contains("conflicting deployed group-key"), "{error}");
-    }
-
-    #[test]
-    fn uncertain_key_exposure_survives_journal_replay_and_compaction() {
-        use crate::keys::{KeyId, KeyKind, KeyScope};
-        use crate::state::{CommissioningOutcome, CredentialCommitment, DeviceDeploymentEvidence, ProgrammingSection};
-
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let state_directory = directory.path().join(STATE_DIRECTORY);
-        fs::create_dir(&state_directory).expect("state directory");
-        let mut initial = MutableProjectState::new("state".into());
-        let mut deployment = DeviceDeploymentEvidence { application_unloaded: true, ..Default::default() };
-        deployment.manifest.insert(ProgrammingSection::GroupCommunication, [1; 32]);
-        deployment.manifest.insert(ProgrammingSection::Address, [2; 32]);
-        initial.deployments.insert("relay".into(), deployment);
-        atomic_json(&state_directory.join(SNAPSHOT_FILE), &initial).expect("snapshot writes");
-
-        let proof = CredentialCommitment {
-            id: KeyId { kind: KeyKind::GroupKey, scope: KeyScope::Group("floor:room".into()) },
-            epoch: None,
-            commitment: [7; 32],
-        };
-        let event = ProjectEvent::RecordCommissioningOutcome {
-            device: "relay".into(),
-            outcome: CommissioningOutcome::Indeterminate {
-                sections: vec![ProgrammingSection::GroupCommunication],
-                exposed_group_keys: vec![proof.clone()],
-            },
-        };
-        fs::write(state_directory.join(JOURNAL_FILE), serde_json::to_vec(&event).expect("event serializes"))
-            .expect("journal writes");
-        let replayed = load_state(directory.path()).expect("journal replays").expect("state exists");
-        let deployment = &replayed.deployments["relay"];
-        assert_eq!(deployment.manifest.credentials, vec![proof]);
-        assert!(!deployment.manifest.sections.contains_key(&ProgrammingSection::GroupCommunication));
-        assert_eq!(deployment.manifest.section(ProgrammingSection::Address), Some(&[2; 32]));
-        assert!(!deployment.application_unloaded, "uncertain programming retires the unload fact");
-
-        atomic_json(&state_directory.join(SNAPSHOT_FILE), &replayed).expect("snapshot compacts");
-        fs::write(state_directory.join(JOURNAL_FILE), "").expect("journal clears");
-        assert_eq!(load_state(directory.path()).expect("snapshot loads"), Some(replayed));
-
-        // A journal cannot bypass the validation used by a live writer.
-        let mut invalid = serde_json::to_value(event).expect("event serializes");
-        invalid["outcome"]["exposed_group_keys"][0]["id"]["kind"] = "tool_key".into();
-        fs::write(state_directory.join(JOURNAL_FILE), invalid.to_string()).expect("journal writes");
-        assert!(load_state(directory.path()).is_err());
     }
 
     const PROJECT: &str = concat!(

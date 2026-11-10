@@ -137,6 +137,11 @@ impl StackState for SecureConformanceState {
     fn identity(&self) -> &Self::Identity {
         self.inner.identity()
     }
+
+    fn manufacturer_id(&self) -> u16 {
+        self.inner.manufacturer_id()
+    }
+
     fn max_apdu_length(&self) -> u16 {
         device_info::MAX_APDU_LENGTH
     }
@@ -213,6 +218,7 @@ impl MemoryMap<SecureConformanceState> for ConformanceMemoryMap {
         {
             let offset = (address - ConformanceMemoryMap::LINEAR_MEMORY_BASE) as usize;
             data.copy_from_slice(&tables.linear_memory.borrow()[offset..offset + data.len()]);
+
             return Ok(data.len());
         }
 
@@ -235,8 +241,10 @@ impl MemoryMap<SecureConformanceState> for ConformanceMemoryMap {
             if !AccessPolicy::OPEN_OFF_TOOL_ON.can_read(&ctx, security_on) {
                 return Err(MemoryError::AccessDenied);
             }
+
             let offset = (address - ConformanceMemoryMap::LEVEL2_MEMORY_BASE) as usize;
             data.copy_from_slice(&tables.level2_memory.borrow()[offset..offset + data.len()]);
+
             return Ok(data.len());
         }
 
@@ -247,8 +255,10 @@ impl MemoryMap<SecureConformanceState> for ConformanceMemoryMap {
             if ctx.access_level > 2 {
                 return Err(MemoryError::AccessDenied);
             }
+
             let offset = (address - ConformanceMemoryMap::LEVEL2_MEMORY_BASE) as usize;
             data.copy_from_slice(&tables.level2_memory.borrow()[offset..offset + data.len()]);
+
             return Ok(data.len());
         }
 
@@ -259,8 +269,10 @@ impl MemoryMap<SecureConformanceState> for ConformanceMemoryMap {
             if ctx.access_level > 1 {
                 return Err(MemoryError::AccessDenied);
             }
+
             let offset = (address - ConformanceMemoryMap::LEVEL1_MEMORY_BASE) as usize;
             data.copy_from_slice(&tables.level1_memory.borrow()[offset..offset + data.len()]);
+
             return Ok(data.len());
         }
 
@@ -270,6 +282,7 @@ impl MemoryMap<SecureConformanceState> for ConformanceMemoryMap {
         {
             let offset = (address - ConformanceMemoryMap::USER_MEMORY_BASE) as usize;
             data.copy_from_slice(&tables.user_memory.borrow()[offset..offset + data.len()]);
+
             return Ok(data.len());
         }
 
@@ -280,9 +293,11 @@ impl MemoryMap<SecureConformanceState> for ConformanceMemoryMap {
             && end_address <= ConformanceMemoryMap::READONLY_MEMORY_BASE + ConformanceMemoryMap::READONLY_MEMORY_SIZE
         {
             let offset = (address - ConformanceMemoryMap::READONLY_MEMORY_BASE) as usize;
+
             for (i, byte) in data.iter_mut().enumerate() {
                 *byte = (offset + i) as u8;
             }
+
             return Ok(data.len());
         }
 
@@ -327,6 +342,7 @@ impl MemoryMap<SecureConformanceState> for ConformanceMemoryMap {
         {
             let offset = (address - ConformanceMemoryMap::LINEAR_MEMORY_BASE) as usize;
             tables.linear_memory.borrow_mut()[offset..offset + data.len()].copy_from_slice(data);
+
             return Ok(data.len());
         }
 
@@ -347,8 +363,10 @@ impl MemoryMap<SecureConformanceState> for ConformanceMemoryMap {
             if !AccessPolicy::OPEN_OFF_TOOL_ON.can_write(&ctx, security_on) {
                 return Err(MemoryError::AccessDenied);
             }
+
             let offset = (address - ConformanceMemoryMap::LEVEL2_MEMORY_BASE) as usize;
             tables.level2_memory.borrow_mut()[offset..offset + data.len()].copy_from_slice(data);
+
             return Ok(data.len());
         }
 
@@ -359,8 +377,10 @@ impl MemoryMap<SecureConformanceState> for ConformanceMemoryMap {
             if ctx.access_level > 2 {
                 return Err(MemoryError::AccessDenied);
             }
+
             let offset = (address - ConformanceMemoryMap::LEVEL2_MEMORY_BASE) as usize;
             tables.level2_memory.borrow_mut()[offset..offset + data.len()].copy_from_slice(data);
+
             return Ok(data.len());
         }
 
@@ -371,8 +391,10 @@ impl MemoryMap<SecureConformanceState> for ConformanceMemoryMap {
             if ctx.access_level > 1 {
                 return Err(MemoryError::AccessDenied);
             }
+
             let offset = (address - ConformanceMemoryMap::LEVEL1_MEMORY_BASE) as usize;
             tables.level1_memory.borrow_mut()[offset..offset + data.len()].copy_from_slice(data);
+
             return Ok(data.len());
         }
 
@@ -382,6 +404,7 @@ impl MemoryMap<SecureConformanceState> for ConformanceMemoryMap {
         {
             let offset = (address - ConformanceMemoryMap::USER_MEMORY_BASE) as usize;
             tables.user_memory.borrow_mut()[offset..offset + data.len()].copy_from_slice(data);
+
             return Ok(data.len());
         }
 

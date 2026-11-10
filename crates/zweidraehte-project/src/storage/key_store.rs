@@ -34,6 +34,12 @@ pub trait KeyMaterialStore: KeyMaterialSource {
 
 pub trait KeyMaterialTransaction {
     fn put(&mut self, record: KeyRecord) -> Result<(), KeyStoreError>;
+
+    /// Overwrite a device's access key. Only an access key may be replaced:
+    /// a device proves it by granting access, which no other key kind's
+    /// replacement is checked against.
+    fn replace_access_key(&mut self, record: KeyRecord) -> Result<(), KeyStoreError>;
+
     fn set_active_epoch(&mut self, id: &KeyId, epoch: KeyEpoch) -> Result<(), KeyStoreError>;
     fn retire(&mut self, id: &KeyId, epoch: KeyEpoch) -> Result<(), KeyStoreError>;
     fn remove(&mut self, id: &KeyId, epoch: KeyEpoch) -> Result<(), KeyStoreError>;
@@ -94,12 +100,19 @@ pub fn parse_key16(input: &str) -> Result<[u8; 16], KeyStoreError> {
     parse_hex_array::<16>(input.trim(), "128-bit key")
 }
 
+/// Parse an access key: eight hex digits, most significant first.
+pub fn parse_access_key(input: &str) -> Result<u32, KeyStoreError> {
+    Ok(u32::from_be_bytes(parse_hex_array::<4>(input.trim(), "access key")?))
+}
+
 pub fn parse_fdsk(input: &str) -> Result<DecodedFdsk, KeyStoreError> {
     let input = input.trim();
     if input.len() == 32 {
         return Ok(DecodedFdsk { serial: None, key: parse_key16(input)?.into(), encoding: KeyEncoding::Hex });
     }
+
     let decoded = decode_fdsk_label(input)?;
+
     Ok(DecodedFdsk {
         serial: Some(decoded[..6].try_into().expect("decoded FDSK serial has fixed width")),
         key: SecretBytes::new(decoded[6..22].to_vec()),
@@ -119,12 +132,21 @@ struct KeyFile {
     ip_backbone: IpBackboneKeys,
     #[serde(default)]
     ip_interface: BTreeMap<String, IpInterfaceKeys>,
+    #[serde(default)]
+    project: ProjectWideKeys,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct DeviceKeys {
     fdsk: Option<StoredKey>,
     tool_key: Option<StoredKey>,
+    access_key: Option<StoredKey>,
+}
+
+/// Keys every device of the project shares unless it has its own.
+#[derive(Debug, Default, Deserialize)]
+struct ProjectWideKeys {
+    access_key: Option<StoredKey>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -179,11 +201,13 @@ pub struct ProjectKeyStore {
 impl ProjectKeyStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, KeyStoreError> {
         let path = path.into();
+
         let metadata = fs::metadata(&path)
             .map_err(|error| KeyStoreError::Unavailable(format!("cannot inspect {}: {error}", path.display())))?;
         if !metadata.file_type().is_file() {
             return Err(KeyStoreError::Unavailable(format!("{} is not a regular key file", path.display())));
         }
+
         let original = fs::read_to_string(&path)
             .map_err(|error| KeyStoreError::Unavailable(format!("cannot read {}: {error}", path.display())))?;
         let document = original
@@ -191,6 +215,7 @@ impl ProjectKeyStore {
             .map_err(|error| KeyStoreError::Malformed(format!("{}: {error}", path.display())))?;
         let store = Self { path, original, document };
         store.decoded()?;
+
         Ok(store)
     }
 
@@ -199,11 +224,13 @@ impl ProjectKeyStore {
         if path.exists() {
             return Err(KeyStoreError::Persistence(format!("refusing to replace existing {}", path.display())));
         }
+
         let mut document = DocumentMut::new();
         document["version"] = value(1);
         document["state_id"] = value(state_id);
         let original = document.to_string();
         atomic_replace(&path, &original)?;
+
         Ok(Self { path, original, document })
     }
 
@@ -242,10 +269,13 @@ impl<'a> ProjectKeys<'a> {
         if self.read(&id, None)?.is_some() {
             return Err(KeyStoreError::Conflict(id));
         }
+
         let mut key = [0; 16];
         getrandom::fill(&mut key).map_err(|error| KeyStoreError::Unavailable(format!("OS random source: {error}")))?;
+
         let record = record(id, None, KeyOrigin::Generated, KeyEncoding::Hex, KeyState::Active, key);
         self.transaction(|transaction| transaction.put(record))?;
+
         Ok(key)
     }
 
@@ -263,6 +293,7 @@ impl<'a> ProjectKeys<'a> {
     {
         let groups = groups.into_iter().map(Into::into).collect::<std::collections::BTreeSet<_>>();
         let metadata = self.list()?;
+
         let mut generated = Vec::new();
 
         for group in groups {
@@ -280,26 +311,32 @@ impl<'a> ProjectKeys<'a> {
             let epoch = KeyEpoch(last_epoch.checked_add(1).ok_or_else(|| {
                 KeyStoreError::Malformed(format!("group `{group}` exhausted its key-epoch namespace"))
             })?);
+
             let mut key = [0; 16];
             getrandom::fill(&mut key)
                 .map_err(|error| KeyStoreError::Unavailable(format!("OS random source: {error}")))?;
+
             let record = record(id.clone(), Some(epoch), KeyOrigin::Generated, KeyEncoding::Hex, KeyState::Active, key);
             generated.push((id, epoch, record));
         }
 
         let count = generated.len();
+
         if generated.is_empty() {
             return Ok(0);
         }
+
         self.transaction(|transaction| {
             // Establish a valid group table before `put` re-parses the staged
             // document to perform its conflict check.
             for (id, epoch, _) in &generated {
                 transaction.set_active_epoch(id, *epoch)?;
             }
+
             for (_, _, record) in generated {
                 transaction.put(record)?;
             }
+
             Ok(())
         })?;
 
@@ -381,6 +418,32 @@ impl<'a> ProjectKeys<'a> {
         })
     }
 
+    /// Store the access key of one project device, or with `device` `None`
+    /// the key every device without its own shares. Replacing a different
+    /// stored key is a conflict, as for every other singleton key.
+    pub fn put_access_key(
+        &mut self,
+        device: Option<&str>,
+        encoded: &str,
+        origin: KeyOrigin,
+    ) -> Result<(), KeyStoreError> {
+        let record = access_key_record(device, parse_access_key(encoded)?, origin);
+        self.transaction(|transaction| transaction.put(record))
+    }
+
+    /// Store `key` as `device`'s access key, replacing a different stored
+    /// one. For a key the device has just granted access with: the device
+    /// refused any stored key it differs from.
+    pub fn replace_device_access_key(
+        &mut self,
+        device: &str,
+        key: u32,
+        origin: KeyOrigin,
+    ) -> Result<(), KeyStoreError> {
+        let record = access_key_record(Some(device), key, origin);
+        self.transaction(|transaction| transaction.replace_access_key(record))
+    }
+
     /// Store a pre-derived 16-byte Device Authentication Code for one
     /// project device. Plaintext passwords never enter the project model.
     pub fn put_ip_device_authentication_code(
@@ -432,12 +495,15 @@ impl ProjectKeyStore {
     fn decoded(&self) -> Result<KeyFile, KeyStoreError> {
         let decoded: KeyFile = toml_edit::de::from_str(&self.document.to_string())
             .map_err(|error| KeyStoreError::Malformed(format!("{}: {error}", self.path.display())))?;
+
         if decoded.version != 1 {
             return Err(KeyStoreError::Malformed(format!("unsupported keys.toml version {}", decoded.version)));
         }
+
         if decoded.state_id.trim().is_empty() {
             return Err(KeyStoreError::Malformed("keys.toml has an empty state_id".into()));
         }
+
         Ok(decoded)
     }
 
@@ -450,10 +516,12 @@ impl ProjectKeyStore {
                 self.path.display()
             )));
         }
+
         let rendered = document.to_string();
         atomic_replace(&self.path, &rendered)?;
         self.original = rendered;
         self.document = document;
+
         Ok(())
     }
 }
@@ -469,13 +537,31 @@ impl KeyMaterialSource for ProjectKeyStore {
                         .metadata,
                 );
             }
+
             if let Some(key) = keys.tool_key {
                 result.push(
-                    decode_record(KeyId { scope: KeyScope::Device(device), kind: KeyKind::ToolKey }, None, key)?
+                    decode_record(
+                        KeyId { scope: KeyScope::Device(device.clone()), kind: KeyKind::ToolKey },
+                        None,
+                        key,
+                    )?
+                    .metadata,
+                );
+            }
+
+            if let Some(key) = keys.access_key {
+                result.push(
+                    decode_record(KeyId { scope: KeyScope::Device(device), kind: KeyKind::AccessKey }, None, key)?
                         .metadata,
                 );
             }
         }
+
+        if let Some(key) = file.project.access_key {
+            result
+                .push(decode_record(KeyId { scope: KeyScope::Project, kind: KeyKind::AccessKey }, None, key)?.metadata);
+        }
+
         for (group, keys) in file.group {
             for (epoch, key) in keys.epochs {
                 let epoch = epoch
@@ -491,11 +577,13 @@ impl KeyMaterialSource for ProjectKeyStore {
                 );
             }
         }
+
         if let Some(key) = file.ip_backbone.backbone_key {
             result.push(
                 decode_record(KeyId { scope: KeyScope::IpBackbone, kind: KeyKind::BackboneKey }, None, key)?.metadata,
             );
         }
+
         for (interface, keys) in file.ip_interface {
             if let Some(key) = keys.device_authentication_code {
                 result.push(
@@ -510,6 +598,7 @@ impl KeyMaterialSource for ProjectKeyStore {
                     .metadata,
                 );
             }
+
             for (user_id, key) in keys.password_hash {
                 let user_id = parse_ip_user_id(&interface, &user_id)?;
                 result.push(
@@ -525,20 +614,28 @@ impl KeyMaterialSource for ProjectKeyStore {
                 );
             }
         }
+
         result.sort_by(|left, right| (&left.id, left.epoch).cmp(&(&right.id, right.epoch)));
+
         Ok(result)
     }
 
     fn read(&self, id: &KeyId, epoch: Option<KeyEpoch>) -> Result<Option<KeyRecord>, KeyStoreError> {
         let file = self.decoded()?;
         let mut resolved_epoch = epoch;
+
         let stored = match (&id.scope, id.kind) {
             (KeyScope::Device(device), KeyKind::Fdsk) => file.device.get(device).and_then(|keys| keys.fdsk.as_ref()),
             (KeyScope::Device(device), KeyKind::ToolKey) => {
                 file.device.get(device).and_then(|keys| keys.tool_key.as_ref())
             }
+            (KeyScope::Device(device), KeyKind::AccessKey) => {
+                file.device.get(device).and_then(|keys| keys.access_key.as_ref())
+            }
+            (KeyScope::Project, KeyKind::AccessKey) => file.project.access_key.as_ref(),
             (KeyScope::Group(group), KeyKind::GroupKey) => {
                 let Some(keys) = file.group.get(group) else { return Ok(None) };
+
                 let selected = epoch.unwrap_or(KeyEpoch(keys.active_epoch));
                 resolved_epoch = Some(selected);
                 keys.epochs.get(&selected.0.to_string())
@@ -552,6 +649,7 @@ impl KeyMaterialSource for ProjectKeyStore {
             }
             _ => return Ok(None),
         };
+
         let record = stored.cloned().map(|stored| decode_record(id.clone(), resolved_epoch, stored)).transpose()?;
         if epoch.is_none()
             && (matches!(&id.scope, KeyScope::Group(_)) || is_singleton_key(id))
@@ -559,6 +657,7 @@ impl KeyMaterialSource for ProjectKeyStore {
         {
             return Err(KeyStoreError::Malformed(format!("default key for {:?} does not name an active key", id)));
         }
+
         Ok(record)
     }
 }
@@ -590,32 +689,53 @@ struct DocumentTransaction<'a> {
     document: &'a mut DocumentMut,
 }
 
+impl DocumentTransaction<'_> {
+    fn write(&mut self, record: &KeyRecord) -> Result<(), KeyStoreError> {
+        let table = key_table_mut(self.document, &record.metadata.id, record.metadata.epoch)?;
+        let (encoding, encoded) = encode_record(record)?;
+
+        table["kind"] = value(kind_name(record.metadata.id.kind));
+        table["encoding"] = value(encoding_name(encoding));
+        table["value"] = value(encoded);
+        table["origin"] = value(origin_name(record.metadata.origin));
+        table["state"] = value(state_name(record.metadata.state));
+
+        Ok(())
+    }
+}
+
 impl KeyMaterialTransaction for DocumentTransaction<'_> {
     fn put(&mut self, record: KeyRecord) -> Result<(), KeyStoreError> {
         if let Some(existing) = read_document_record(self.document, &record.metadata.id, record.metadata.epoch)? {
             if existing.value != record.value {
                 return Err(KeyStoreError::Conflict(record.metadata.id));
             }
+
             return Ok(());
         }
-        let table = key_table_mut(self.document, &record.metadata.id, record.metadata.epoch)?;
-        let (encoding, encoded) = encode_record(&record)?;
-        table["kind"] = value(kind_name(record.metadata.id.kind));
-        table["encoding"] = value(encoding_name(encoding));
-        table["value"] = value(encoded);
-        table["origin"] = value(origin_name(record.metadata.origin));
-        table["state"] = value(state_name(record.metadata.state));
-        Ok(())
+
+        self.write(&record)
+    }
+
+    fn replace_access_key(&mut self, record: KeyRecord) -> Result<(), KeyStoreError> {
+        if !matches!(record.metadata.id, KeyId { scope: KeyScope::Device(_), kind: KeyKind::AccessKey }) {
+            return Err(KeyStoreError::Malformed("only a device access key may be replaced".into()));
+        }
+
+        self.write(&record)
     }
 
     fn set_active_epoch(&mut self, id: &KeyId, epoch: KeyEpoch) -> Result<(), KeyStoreError> {
         let KeyScope::Group(group) = &id.scope else {
             return Err(KeyStoreError::Malformed("only group keys have active epochs".into()));
         };
+
         if id.kind != KeyKind::GroupKey {
             return Err(KeyStoreError::Malformed("only group keys have active epochs".into()));
         }
+
         group_table_mut(self.document, group)?["active_epoch"] = value(i64::from(epoch.0));
+
         Ok(())
     }
 
@@ -643,13 +763,19 @@ fn read_document_record(
 ) -> Result<Option<KeyRecord>, KeyStoreError> {
     let file: KeyFile = toml_edit::de::from_str(&document.to_string())
         .map_err(|error| KeyStoreError::Malformed(format!("keys.toml transaction: {error}")))?;
+
     let stored = match (&id.scope, id.kind) {
         (KeyScope::Device(device), KeyKind::Fdsk) => file.device.get(device).and_then(|keys| keys.fdsk.as_ref()),
         (KeyScope::Device(device), KeyKind::ToolKey) => file.device.get(device).and_then(|keys| keys.tool_key.as_ref()),
+        (KeyScope::Device(device), KeyKind::AccessKey) => {
+            file.device.get(device).and_then(|keys| keys.access_key.as_ref())
+        }
+        (KeyScope::Project, KeyKind::AccessKey) => file.project.access_key.as_ref(),
         (KeyScope::Group(group), KeyKind::GroupKey) => {
             let Some(epoch) = epoch else {
                 return Err(KeyStoreError::Malformed("a group-key record needs an epoch".into()));
             };
+
             file.group.get(group).and_then(|keys| keys.epochs.get(&epoch.0.to_string()))
         }
         (KeyScope::IpBackbone, KeyKind::BackboneKey) => file.ip_backbone.backbone_key.as_ref(),
@@ -661,6 +787,7 @@ fn read_document_record(
         }
         _ => return Ok(None),
     };
+
     stored.cloned().map(|stored| decode_record(id.clone(), epoch, stored)).transpose()
 }
 
@@ -672,18 +799,28 @@ fn key_table_mut<'a>(
     match (&id.scope, id.kind) {
         (KeyScope::Device(device), KeyKind::Fdsk) => device_key_table_mut(document, device, "fdsk"),
         (KeyScope::Device(device), KeyKind::ToolKey) => device_key_table_mut(document, device, "tool_key"),
+        (KeyScope::Device(device), KeyKind::AccessKey) => device_key_table_mut(document, device, "access_key"),
+        (KeyScope::Project, KeyKind::AccessKey) => {
+            let project = explicit_table(&mut document["project"])?;
+            let item = project.entry("access_key").or_insert(Item::Table(Table::new()));
+            explicit_table(item)?;
+
+            Ok(item)
+        }
         (KeyScope::Group(group), KeyKind::GroupKey) => {
             let epoch = epoch.ok_or_else(|| KeyStoreError::Malformed("a group-key record needs an epoch".into()))?;
             let group = group_table_mut(document, group)?;
             let epochs = explicit_table(&mut group["epochs"])?;
             let item = epochs.entry(&epoch.0.to_string()).or_insert(Item::Table(Table::new()));
             explicit_table(item)?;
+
             Ok(item)
         }
         (KeyScope::IpBackbone, KeyKind::BackboneKey) => {
             let backbone = explicit_table(&mut document["ip_backbone"])?;
             let item = backbone.entry("backbone_key").or_insert(Item::Table(Table::new()));
             explicit_table(item)?;
+
             Ok(item)
         }
         (KeyScope::IpInterface(interface), KeyKind::DeviceAuthenticationCode) => {
@@ -697,6 +834,7 @@ fn key_table_mut<'a>(
             let hashes = explicit_table(hashes)?;
             let item = hashes.entry(&user_id.get().to_string()).or_insert(Item::Table(Table::new()));
             explicit_table(item)?;
+
             Ok(item)
         }
         _ => Err(KeyStoreError::Malformed("this key kind is reserved but not implemented".into())),
@@ -742,10 +880,29 @@ fn explicit_table(item: &mut Item) -> Result<&mut Table, KeyStoreError> {
     item.as_table_mut().ok_or_else(|| KeyStoreError::Malformed("expected a table in keys.toml".into()))
 }
 
+fn access_key_record(device: Option<&str>, key: u32, origin: KeyOrigin) -> KeyRecord {
+    let value = SecretBytes::new(key.to_be_bytes());
+    let scope = device.map_or(KeyScope::Project, |device| KeyScope::Device(device.to_string()));
+
+    KeyRecord {
+        metadata: KeyMetadata {
+            id: KeyId { scope, kind: KeyKind::AccessKey },
+            epoch: None,
+            origin,
+            encoding: KeyEncoding::Hex,
+            state: KeyState::Active,
+            fingerprint: value.fingerprint(),
+        },
+        value,
+        embedded_serial: None,
+    }
+}
+
 fn decode_record(id: KeyId, epoch: Option<KeyEpoch>, stored: StoredKey) -> Result<KeyRecord, KeyStoreError> {
     if stored.kind != kind_name(id.kind) {
         return Err(KeyStoreError::Malformed(format!("key {:?} declares kind `{}`", id, stored.kind)));
     }
+
     let (bytes, embedded_serial) = match stored.encoding {
         KeyEncoding::Hex => (decode_hex(&stored.value)?, None),
         KeyEncoding::KnxFdsk => {
@@ -756,11 +913,16 @@ fn decode_record(id: KeyId, epoch: Option<KeyEpoch>, stored: StoredKey) -> Resul
             return Err(KeyStoreError::Malformed("binary key encoding is not valid in plaintext TOML".into()));
         }
     };
+
     let value = SecretBytes::new(bytes);
-    if value.as_slice().len() != 16 {
-        return Err(KeyStoreError::InvalidLength { expected: 16, actual: value.as_slice().len() });
+
+    let expected = if id.kind == KeyKind::AccessKey { 4 } else { 16 };
+    if value.as_slice().len() != expected {
+        return Err(KeyStoreError::InvalidLength { expected, actual: value.as_slice().len() });
     }
+
     let fingerprint = value.fingerprint();
+
     Ok(KeyRecord {
         metadata: KeyMetadata {
             id,
@@ -807,6 +969,7 @@ fn kind_name(kind: KeyKind) -> &'static str {
         KeyKind::BackboneKey => "backbone_key",
         KeyKind::IpPasswordHash => "ip_password_hash",
         KeyKind::TunnellingKey => "tunnelling_key",
+        KeyKind::AccessKey => "access_key",
     }
 }
 
@@ -872,8 +1035,11 @@ fn decode_fdsk_label(input: &str) -> Result<[u8; 23], KeyStoreError> {
     {
         return Err(KeyStoreError::Malformed("FDSK must be 32 hex digits or a 41-character KNX label".into()));
     }
+
     let symbols: Vec<u8> = input.bytes().filter(|byte| *byte != b'-').map(decode_base32).collect::<Result<_, _>>()?;
+
     let mut decoded = [0; 23];
+
     for (symbol_index, symbol) in symbols.into_iter().enumerate() {
         for bit in 0..5 {
             if symbol & (1 << (4 - bit)) != 0 {
@@ -882,9 +1048,11 @@ fn decode_fdsk_label(input: &str) -> Result<[u8; 23], KeyStoreError> {
             }
         }
     }
+
     if fdsk_crc4(&decoded[..22]) != decoded[22] >> 4 {
         return Err(KeyStoreError::Malformed("FDSK label check digit does not match".into()));
     }
+
     Ok(decoded)
 }
 
@@ -900,11 +1068,14 @@ fn parse_hex_array<const N: usize>(input: &str, what: &str) -> Result<[u8; N], K
     if input.len() != N * 2 || !input.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(KeyStoreError::Malformed(format!("{what} must contain exactly {} hex digits", N * 2)));
     }
+
     let mut output = [0; N];
+
     for (index, byte) in output.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&input[index * 2..index * 2 + 2], 16)
             .map_err(|_| KeyStoreError::Malformed(format!("{what} contains invalid hex")))?;
     }
+
     Ok(output)
 }
 
@@ -938,7 +1109,8 @@ fn atomic_replace(path: &Path, contents: &str) -> Result<(), KeyStoreError> {
 fn is_singleton_key(id: &KeyId) -> bool {
     matches!(
         (&id.scope, id.kind),
-        (KeyScope::Device(_), KeyKind::Fdsk | KeyKind::ToolKey)
+        (KeyScope::Device(_), KeyKind::Fdsk | KeyKind::ToolKey | KeyKind::AccessKey)
+            | (KeyScope::Project, KeyKind::AccessKey)
             | (KeyScope::IpBackbone, KeyKind::BackboneKey)
             | (KeyScope::IpInterface(_), KeyKind::DeviceAuthenticationCode)
             | (KeyScope::IpUser { .. }, KeyKind::IpPasswordHash)
@@ -952,12 +1124,15 @@ fn enforce_private_permissions(path: &Path) -> Result<(), KeyStoreError> {
     if !metadata.file_type().is_file() {
         return Err(KeyStoreError::Unavailable(format!("{} is not a regular key file", path.display())));
     }
+
     let mut permissions = metadata.permissions();
+
     if permissions.mode() & 0o777 != 0o600 {
         permissions.set_mode(0o600);
         fs::set_permissions(path, permissions)
             .map_err(|error| KeyStoreError::Persistence(format!("cannot protect {}: {error}", path.display())))?;
     }
+
     Ok(())
 }
 
@@ -1039,6 +1214,41 @@ mod tests {
         assert!(
             !format!("{store:?}").contains(&generated.iter().map(|byte| format!("{byte:02X}")).collect::<String>())
         );
+    }
+
+    #[test]
+    fn access_keys_are_four_bytes_per_device_or_for_the_project() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("keys.toml");
+        fs::write(&path, "version = 1\nstate_id = \"state\"\n").expect("fixture writes");
+
+        let mut document = ProjectKeyStore::open(&path).expect("key store opens");
+        let mut store = ProjectKeys::new(&mut document);
+        store.put_access_key(Some("button"), "0000BEEF", KeyOrigin::Manual).expect("device key persists");
+        store.put_access_key(None, "12345678", KeyOrigin::Manual).expect("project key persists");
+
+        assert!(matches!(
+            store.put_access_key(Some("button"), "0000BEEE", KeyOrigin::Manual),
+            Err(KeyStoreError::Conflict(_))
+        ));
+        assert!(store.put_access_key(Some("relay"), "00112233445566778899AABBCCDDEEFF", KeyOrigin::Manual).is_err());
+
+        store.replace_device_access_key("button", 0x0000_BEEE, KeyOrigin::Manual).expect("a granted key replaces");
+
+        let reopened = ProjectKeyStore::open(&path).expect("written key store reopens");
+
+        let device = KeyId { scope: KeyScope::Device("button".into()), kind: KeyKind::AccessKey };
+        let project = KeyId { scope: KeyScope::Project, kind: KeyKind::AccessKey };
+        let read = |id: &KeyId| reopened.read(id, None).expect("key reads").expect("key exists").value;
+        assert_eq!(read(&device).as_slice(), [0x00, 0x00, 0xBE, 0xEE]);
+        assert_eq!(read(&project).as_slice(), [0x12, 0x34, 0x56, 0x78]);
+
+        let listed: Vec<_> = reopened.list().expect("keys list").into_iter().map(|key| key.id).collect();
+
+        assert!(listed.contains(&device) && listed.contains(&project));
+
+        let rendered = fs::read_to_string(path).expect("key file reads");
+        assert!(rendered.contains("[device.button.access_key]") && rendered.contains("[project.access_key]"));
     }
 
     #[test]

@@ -1,5 +1,4 @@
 use super::*;
-use crate::commissioning::catalog_testing::*;
 use crate::project::tests::secure_fixture;
 use std::path::PathBuf;
 use zweidraehte_project::{KeyOrigin, MutableProjectState};
@@ -36,26 +35,25 @@ fn partial_scopes_merge_only_with_the_same_complete_input_revision() {
 }
 
 #[test]
-fn snapshot_retains_the_catalog_resolution_diagnostic() {
-    use crate::commissioning::{ProfileError, ProfileErrorKind};
-    use std::error::Error as _;
-
+fn snapshot_retains_the_catalog_resolution_diagnostic_of_each_device() {
     let fixture = secure_fixture();
-    let catalog = parse_master_data(r#"<KNX xmlns="http://knx.org/xml/project/23"><MasterData Version="1" /></KNX>"#)
-        .expect("inspectable empty catalog");
-    let catalogs = ProjectMasterData::with_installation(catalog);
+    let catalog: zweidraehte_ets_files::MasterData =
+        r#"<KNX xmlns="http://knx.org/xml/project/23"><MasterData Version="1" /></KNX>"#
+            .parse()
+            .expect("inspectable empty catalog");
+    let catalogs = ProjectMasterData::with_installation(std::sync::Arc::new(catalog));
     let scope = fixture.project.devices.keys().cloned().collect();
-    let error = ProjectPlanner::new(&fixture.project, &fixture.products)
+    let snapshot = ProjectPlanner::new(&fixture.project, &fixture.products)
         .with_keyring(&fixture.keyring)
         .with_master_data(&catalogs)
         .programming_snapshot_for(&scope)
-        .expect_err("catalog cannot resolve the device mask");
+        .expect("an unbuildable device still has a status");
 
-    assert!(matches!(error, Error::Catalog(_)));
-    let cause =
-        error.source().expect("catalog diagnostic").downcast_ref::<ProfileError>().expect("typed profile diagnostic");
-    assert_eq!(cause.kind(), ProfileErrorKind::Unsupported);
-    assert!(cause.message().contains("DD0 0705"));
+    // A device the catalog cannot build has nothing current, and says why.
+    for id in &scope {
+        assert_eq!(snapshot.view().statuses[id], zweidraehte_project::DeviceProgrammingStatus::NONE);
+        assert!(snapshot.view().unbuildable[id].contains("MV-0705"), "{}", snapshot.view().unbuildable[id]);
+    }
 }
 
 #[test]
@@ -72,15 +70,21 @@ fn revision_tracks_drafts_catalog_bytes_and_redacted_keyring_credentials() {
     let original = snapshot(&fixture.project, &fixture.catalogs, &fixture.keyring);
     let mut draft = fixture.project.clone();
     draft.language = Some("de-DE".into());
+
     assert_eq!(draft.source(), fixture.project.source(), "model edits need not change source text");
     assert_ne!(original.revision(), snapshot(&draft, &fixture.catalogs, &fixture.keyring).revision());
-    let changed_catalog = parse_master_data(
-        &std::sync::Arc::clone(&fixture.catalog).source_xml().replace("Version=\"1\"", "Version=\"2\""),
-    )
-    .expect("another catalog revision");
-    let changed_catalogs = ProjectMasterData::with_installation(changed_catalog);
+
+    let changed_catalog: zweidraehte_ets_files::MasterData = std::sync::Arc::clone(&fixture.catalog)
+        .source_xml()
+        .replace("Version=\"1\"", "Version=\"2\"")
+        .parse()
+        .expect("another catalog revision");
+
+    let changed_catalogs = ProjectMasterData::with_installation(std::sync::Arc::new(changed_catalog));
     assert_ne!(original.revision(), snapshot(&fixture.project, &changed_catalogs, &fixture.keyring).revision());
+
     fixture.keyring.devices[0] = fixture.keyring.devices[0].clone().with_tool_key(Some([0x55; 16]));
+
     let changed = snapshot(&fixture.project, &fixture.catalogs, &fixture.keyring);
     assert_ne!(original.revision(), changed.revision());
     assert!(!format!("{changed:?}").contains("5555555555555555"));

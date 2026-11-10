@@ -143,7 +143,13 @@ pub struct ProjectOverview {
 pub enum EditableKey {
     DeviceFdsk(ProjectDeviceId),
     DeviceToolKey(ProjectDeviceId),
-    GroupKey { net: NetId, epoch: KeyEpoch },
+    /// A device's access key; `None` is the key every device without its
+    /// own shares.
+    AccessKey(Option<ProjectDeviceId>),
+    GroupKey {
+        net: NetId,
+        epoch: KeyEpoch,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,27 +170,38 @@ impl ProjectKeyEditor {
     pub fn load(store: &ProjectStore) -> Result<Self, String> {
         let keys = store.keys().ok_or_else(|| "project keys are not initialized".to_string())?;
         let metadata = keys.list().map_err(|error| error.to_string())?;
+
         let mut by_id = BTreeMap::new();
         for key in metadata {
             by_id.insert((key.id.clone(), key.epoch), key);
         }
 
         let mut entries = Vec::new();
+        let project_access_key = KeyId { scope: KeyScope::Project, kind: KeyKind::AccessKey };
+        entries.push(KeyEditorEntry {
+            target: EditableKey::AccessKey(None),
+            label: "project access key".into(),
+            status: masked_status(by_id.get(&(project_access_key, None))),
+        });
+
         for device in store.authored().devices.keys() {
-            for (kind, suffix) in [(KeyKind::Fdsk, "FDSK"), (KeyKind::ToolKey, "tool key")] {
+            for (kind, suffix) in
+                [(KeyKind::Fdsk, "FDSK"), (KeyKind::ToolKey, "tool key"), (KeyKind::AccessKey, "access key")]
+            {
                 let id = KeyId { scope: KeyScope::Device(device.to_string()), kind };
                 let key = by_id.get(&(id, None));
                 entries.push(KeyEditorEntry {
-                    target: if kind == KeyKind::Fdsk {
-                        EditableKey::DeviceFdsk(device.clone())
-                    } else {
-                        EditableKey::DeviceToolKey(device.clone())
+                    target: match kind {
+                        KeyKind::Fdsk => EditableKey::DeviceFdsk(device.clone()),
+                        KeyKind::ToolKey => EditableKey::DeviceToolKey(device.clone()),
+                        _ => EditableKey::AccessKey(Some(device.clone())),
                     },
                     label: format!("device {device} {suffix}"),
                     status: masked_status(key),
                 });
             }
         }
+
         for net in store.authored().nets.keys() {
             let id = KeyId { scope: KeyScope::Group(net.0.clone()), kind: KeyKind::GroupKey };
             let active = keys.read(&id, None).map_err(|error| error.to_string())?;
@@ -195,6 +212,7 @@ impl ProjectKeyEditor {
                 status: active.as_ref().map_or_else(|| "unset".into(), |record| masked_record(&record.metadata)),
             });
         }
+
         Ok(Self { entries, selected: 0, input: None })
     }
 
@@ -233,15 +251,16 @@ impl ProjectOverview {
                 // Exact programming status needs product, key and compiler
                 // inputs and is rendered by the topology view. This overview
                 // reports only the physical evidence available in the store.
-                let programming = store.state().map_or("no deployment evidence", |state| {
+                let programming = store.state().map_or("never programmed", |state| {
                     if state.inconsistent_devices.iter().any(|inconsistent| inconsistent == device.id.as_str()) {
-                        "deployment inconsistent"
-                    } else if state.deployments.contains_key(device.id.as_str()) {
-                        "deployment evidence recorded"
+                        "programming inconsistent"
+                    } else if state.programming.contains_key(device.id.as_str()) {
+                        "programming recorded"
                     } else {
-                        "no deployment evidence"
+                        "never programmed"
                     }
                 });
+
                 format!(
                     "{}  {}  {}  Data Secure {}  {}",
                     device.id,
@@ -271,11 +290,13 @@ impl ProjectOverview {
                                     MembershipRole::Primary => "primary",
                                     MembershipRole::Additional => "additional",
                                 };
+
                                 members.push(format!("{}:O{}:{role}", device.id, object.com_object));
                             }
                         }
                     }
                 }
+
                 for sender in store.authored().external_senders.values() {
                     if sender.nets.contains(&net.id) {
                         members.push(format!(
@@ -286,7 +307,9 @@ impl ProjectOverview {
                         ));
                     }
                 }
+
                 members.sort();
+
                 let identity =
                     net.name.as_ref().map_or_else(|| net.id.to_string(), |name| format!("{name} [{}]", net.id));
                 format!("{identity}  {}  {}  {:?}  [{}]", net.address, net.dpt, net.security, members.join(", "))
@@ -322,6 +345,7 @@ impl ProjectOverview {
             ],
             None => vec!["not initialized".into()],
         };
+
         Ok(Self { devices, nets, keys, state })
     }
 
@@ -398,6 +422,7 @@ mod tests {
             "ga n = 1/0/1\nnet n : 1.001 { security automatic }\narea 1 a { line 1 l { medium tp1 device d { product package:\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" catalog_item \"d\" address 1.1.1 object 0 { on n } } } }\n",
         )
         .expect("project writes");
+
         let mut store = ProjectStore::open(&path).expect("project opens");
         store = store.initialize().expect("store initializes");
         let mut writer = store.into_writer().expect("key writer");
@@ -409,7 +434,9 @@ mod tests {
 
         let store = writer.into_store();
         let editor = ProjectKeyEditor::load(&store).expect("key editor loads");
-        assert_eq!(editor.entries.len(), 3);
+
+        // The project access key, three device keys and the net's group key.
+        assert_eq!(editor.entries.len(), 5);
         assert!(editor.entries.iter().any(|entry| entry.label == "device d tool key" && entry.status.contains("set")));
         assert!(!format!("{editor:?}").contains("00112233445566778899AABBCCDDEEFF"));
     }

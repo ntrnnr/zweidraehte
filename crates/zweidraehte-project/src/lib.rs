@@ -1,6 +1,6 @@
 //! Host-side representation of a KNX installation.
 //!
-//! Installation values, key metadata and commissioning evidence are available
+//! Installation values, key metadata and programming records are available
 //! without parsing or persistence. They keep one shared identity and encoding
 //! across the compiler, project storage and frontends.
 //!
@@ -38,21 +38,19 @@ pub use model::{
     CouplerRole, CouplerRoutingPolicy, DataSecureMode, Diagnostic, DiagnosticLevel, DomainAddress, ExternalSender,
     InvalidDeviceId, IpAssignment, IpDeviceConfiguration, IpLineConfiguration, IpSecurityIntent, IpServiceSecurity,
     IpTunnellingUserBinding, LineTopology, Medium, MembershipRole, Net, NetId, NetSecurityPolicy, ObjectFlagOverrides,
-    ObjectMembership, ObjectPriority, ParamValue, ParameterAssignment, ProductReference, ProjectDevice,
+    ObjectMembership, ObjectPriority, ParamValue, ParameterAssignment, PathHop, ProductReference, ProjectDevice,
     ProjectDeviceId, ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId, ProjectPackageIdError,
-    RfDeviceMode, SourceSpan, TopologyError,
+    RfDeviceMode, RouterRole, SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, TopologyError,
 };
 pub use state::{
-    COMMISSIONING_DEPLOYMENT_RECORD_VERSION, CommissioningAssociationEntrySize, CommissioningDeploymentRecord,
-    CommissioningImageSegment, CommissioningOutcome, CommissioningProfileVariant, CredentialCommitment,
-    DesiredProgrammingManifest, DeviceDeploymentEvidence, DeviceProgrammingStatus, DeviceSequenceObservation,
-    DeviceStamp, ImageSpace, MaskIdentity, MutableProjectState, ObjectSelector, ObservedPropertyType, Occurrence,
-    ProgrammingManifest, ProgrammingSection, ProjectEvent, ResourceId, SenderIdentity, semantic_fingerprint,
+    CredentialCommitment, DeviceProgrammingRecord, DeviceProgrammingStatus, DeviceSequenceObservation, LoadedKeyRecord,
+    LoadedPart, MutableProjectState, ProjectEvent, SenderIdentity, semantic_fingerprint,
 };
 #[cfg(feature = "storage")]
 pub use storage::{
     DecodedFdsk, KeyMaterialSource, KeyMaterialStore, KeyMaterialTransaction, KeyStoreError, ProjectKeyStore,
-    ProjectKeys, ProjectStore, ProjectStoreError, ProjectWriter, parse_fdsk, parse_key16, parse_serial,
+    ProjectKeys, ProjectStore, ProjectStoreError, ProjectWriter, parse_access_key, parse_fdsk, parse_key16,
+    parse_serial,
 };
 #[cfg(feature = "syntax")]
 pub use syntax::{

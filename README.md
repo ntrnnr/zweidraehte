@@ -458,8 +458,6 @@ comparison.
 
 - [`CLIENT.md`](CLIENT.md) — client ownership, evaluated configuration,
   compilation, execution, project operations and build boundaries.
-- [`docs/COMMISSIONING_ENGINE.md`](docs/COMMISSIONING_ENGINE.md) — exact
-  profile selection, images, procedures, preparation and execution contracts.
 - [`docs/STACK_ARCHITECTURE.md`](docs/STACK_ARCHITECTURE.md) — design
   philosophy, core components, context traits, extensions/augments,
   storage. Read this first when touching stack internals.
@@ -473,8 +471,6 @@ comparison.
 - [`docs/DEVICE_PROGRAMMING.md`](docs/DEVICE_PROGRAMMING.md) —
   configuring real devices with project/key/state stores, affected batches,
   addressing, sequence recovery, the TUI, and loader.
-- [`docs/ETS_COMPATIBILITY_MISSION.md`](docs/ETS_COMPATIBILITY_MISSION.md) —
-  the external compatibility lab, oracle inputs and limits of parity evidence.
 
 ## FAQ
 

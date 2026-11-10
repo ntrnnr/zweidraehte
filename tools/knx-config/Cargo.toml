@@ -28,6 +28,7 @@ zweidraehte-project = { version = "0.1.0", path = "../../crates/zweidraehte-proj
 dialoguer = { version = "0.12", default-features = false }
 time = { version = "0.3.47", features = ["formatting"] }
 zweidraehte-ets-files = { version = "0.1.0", path = "../../crates/zweidraehte-ets-files", features = ["signing"] }
+zweidraehte-download = { version = "0.1.0", path = "../../crates/zweidraehte-download" }
 
 [dev-dependencies]
 insta = "1.48.0"

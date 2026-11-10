@@ -22,13 +22,15 @@
 
 use std::net::SocketAddrV4;
 use std::time::Duration;
-use zweidraehte_client::{AddressTarget, MemorySpace, PropertyAddress};
+use zweidraehte_client::{AddressTarget, BusDeviceManagement, PropertyAddress};
 
-use zweidraehte_client::commissioning::{ImageLocation, ImageSpace, ProfileSelection, ResolvedProfile};
 use zweidraehte_client::security::Keyring;
 use zweidraehte_client::{
     BusTarget, GroupAddress, GroupValueEncoding, IndividualAddress, KnxBus, SecurityEntry, SecurityStore,
 };
+use zweidraehte_download::access::{DeviceManagement, MemorySpace as Space};
+use zweidraehte_download::profile::ResourceName;
+use zweidraehte_download::{AddressSpace, DeviceProfile};
 use zweidraehte_ets_files::master_data::MasterDataLoadRequest;
 
 /// PID_SERIAL_NUMBER on the Device Object.
@@ -133,20 +135,27 @@ async fn device_management_reads() {
 async fn secure_connect_and_read() {
     let Some(addr) = tunnel_addr() else {
         eprintln!("skipped: KNX_TUNNEL_ADDR not set");
+
         return;
     };
     let Some(target) = target_ia() else {
         eprintln!("skipped: KNX_TARGET_IA not set");
+
         return;
     };
+
     let tool_key = env_hex::<16>("KNX_TOOL_KEY");
+
     let fdsk = env_hex::<16>("KNX_FDSK");
     if tool_key.is_none() && fdsk.is_none() {
         eprintln!("skipped: neither KNX_TOOL_KEY nor KNX_FDSK set");
+
         return;
     }
+
     let Some(serial) = env_hex::<6>("KNX_DEVICE_SERIAL") else {
         eprintln!("skipped: KNX_DEVICE_SERIAL not set");
+
         return;
     };
 
@@ -156,6 +165,7 @@ async fn secure_connect_and_read() {
         SecurityEntry::with_credentials(zweidraehte_client::DeviceSecurityMode::Secure, tool_key, fdsk, Some(serial))
             .expect("live secure test provides a key"),
     );
+
     let bus = KnxBus::builder().with_security(security).connect(&BusTarget::Ip(addr)).await.expect("tunnel connects");
 
     let mut device = bus.connect_device(target).await.expect("secure T_Connect incl. S-A_Sync");
@@ -163,7 +173,9 @@ async fn secure_connect_and_read() {
         .property_read(PropertyAddress::indexed(0, PID_SERIAL_NUMBER).expect("PID fits one octet"), 1, 1)
         .await
         .expect("wrapped serial read");
+
     assert_eq!(read_serial, serial, "device serial matches KNX_DEVICE_SERIAL");
+
     let descriptor = device.device_descriptor_read(0).await.expect("wrapped descriptor read");
     eprintln!("secure device {} mask: {:02X?}", target, descriptor);
     device.close().await.expect("T_Disconnect");
@@ -271,84 +283,91 @@ async fn secure_group_write_live() {
 // Configuration download
 // ============================================================================
 
-/// Reads back a live System 7 device's load states and table blobs
-/// through the download engine's resource map — the read-only half of
-/// the configuration path, safe against a commissioned installation.
+/// Reads back a live System 7 device's load states and address-table head
+/// through the download engine's profile and the interpreter's device
+/// management on the bus — the read-only half of the download path, safe
+/// against a commissioned installation.
 ///
 /// ```bash
-/// KNX_TUNNEL_ADDR=... KNX_TARGET_IA=1.1.42 cargo test -p zweidraehte-client --test live_tunnel
+/// KNX_TUNNEL_ADDR=... KNX_TARGET_IA=1.1.42 cargo test -p zweidraehte-client --features commissioning,keyring --test live_tunnel
 /// ```
 #[tokio::test]
 async fn system7_load_states_readable() {
     let Some(addr) = tunnel_addr() else {
         eprintln!("skipped: KNX_TUNNEL_ADDR not set");
+
         return;
     };
     let Some(target) = target_ia() else {
         eprintln!("skipped: KNX_TARGET_IA not set");
+
         return;
     };
 
     // This protocol-only test has no product; select its catalog explicitly.
     let Ok(master_data) = MasterDataLoadRequest::Version(23).load() else {
         eprintln!("skipped: no project-23 Master Data (enable master-data-download)");
+
         return;
     };
-    let selection = ProfileSelection::discovered(zweidraehte_client::MaskVersion::System7Tp1.as_u16());
-    let profile = ResolvedProfile::resolve(&master_data, &selection).expect("the exact MV-0705 profile resolves");
+
+    let profile = DeviceProfile::from_master_data(&master_data, "MV-0705", 0, Vec::new())
+        .expect("the exact MV-0705 profile resolves");
 
     let status_addresses = [
-        "GroupAddressTableLoadStatus",
-        "GroupAssociationTableLoadStatus",
-        "ApplicationLoadStatus",
-        "PeiprogLoadStatus",
+        ResourceName::GroupAddressTableLoadStatus,
+        ResourceName::GroupAssociationTableLoadStatus,
+        ResourceName::ApplicationLoadStatus,
+        ResourceName::PeiprogLoadStatus,
     ]
     .map(|name| standard_memory_resource(&profile, name));
+
     assert_eq!(
         status_addresses,
         [status_addresses[0], status_addresses[0] + 1, status_addresses[0] + 2, status_addresses[0] + 3,],
         "MV-0705 load-state resources form one contiguous block",
     );
-    let address_table = standard_memory_resource(&profile, "GroupAddressTable");
+
+    let address_table = standard_memory_resource(&profile, ResourceName::GroupAddressTable);
 
     let bus = KnxBus::connect_ip(addr).await.expect("tunnel connects");
-    let mut device = bus.connect_device(target).await.expect("device connection opens");
+    let mut device = BusDeviceManagement::new(&bus, target, &zweidraehte_download::path::CommunicationPath::direct());
 
-    let descriptor = device.device_descriptor_read(0).await.expect("device descriptor read");
-    assert_eq!(descriptor.len(), 2, "descriptor type 0 is two octets");
-    if descriptor != [0x07, 0x05] {
-        eprintln!("skipped: {target} is mask {descriptor:02X?}, not System 7 (0705)");
-        device.close().await.expect("connection closes");
+    let facts =
+        device.connect(false, &zweidraehte_download::access::Credential::Plain).await.expect("device connection opens");
+    if facts.descriptor != 0x0705 {
+        eprintln!("skipped: {target} is mask {:04X}, not System 7 (0705)", facts.descriptor);
+        device.disconnect().await.expect("connection closes");
         bus.disconnect().await.expect("tunnel disconnects");
+
         return;
     }
 
     // The four load-state bytes at B6EAh (ADT, AST, APP, PEI) — a
     // commissioned device answers Loaded (01) on the first three.
-    let load_status = u16::try_from(status_addresses[0]).expect("MV-0705 load-state memory fits the classic service");
-    let states = device.memory_read(MemorySpace::Standard, u32::from(load_status), 4).await.expect("load states read");
+    let states = device.read_memory(Space::Standard, status_addresses[0], 4, false).await.expect("load states read");
     eprintln!("load states ADT/AST/APP/PEI: {states:02X?}");
+
     assert_eq!(states.len(), 4);
 
     // The RT8 table head: IA-inclusive length, then the IA —
     // which must be the address we are talking to.
-    let address_table = u16::try_from(address_table).expect("MV-0705 address-table memory fits the classic service");
-    let adt_head =
-        device.memory_read(MemorySpace::Standard, u32::from(address_table), 3).await.expect("address table read");
+    let adt_head = device.read_memory(Space::Standard, address_table, 3, false).await.expect("address table read");
     eprintln!("address table: length {}, IA {:02X?}", adt_head[0], &adt_head[1..3]);
+
     assert_eq!(&adt_head[1..3], target.as_bytes(), "the address table holds the device's own IA");
 
-    device.close().await.expect("connection closes");
+    device.disconnect().await.expect("connection closes");
     bus.disconnect().await.expect("tunnel disconnects");
 }
 
-fn standard_memory_resource(profile: &ResolvedProfile, name: &str) -> u32 {
-    let resource = profile
-        .resource(name)
-        .expect("exact resource selection is unambiguous")
-        .unwrap_or_else(|| panic!("MV-0705 has a {name} resource"));
-    match resource.image_location().expect("resource location resolves") {
-        Some(ImageLocation { space: ImageSpace::StandardMemory, offset }) => offset,
-        location => panic!("MV-0705 {name} is standard memory, not {location:?}"),
-    }
+fn standard_memory_resource(profile: &DeviceProfile, name: ResourceName) -> u32 {
+    let location = profile
+        .remote_resource(name)
+        .and_then(|resource| resource.location)
+        .unwrap_or_else(|| panic!("MV-0705 has a {name:?} resource"));
+
+    assert_eq!(location.space(), AddressSpace::StandardMemory, "MV-0705 {name:?} is standard memory");
+
+    location.start()
 }

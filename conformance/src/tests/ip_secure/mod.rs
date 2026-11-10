@@ -37,6 +37,7 @@ use crate::ipc::ip_secure::{
     PORT_ENV, SECURE_ROUTING_ENV,
 };
 
+mod client;
 pub mod multicast;
 
 // ============================================================================
@@ -361,6 +362,7 @@ pub struct IpSecureTest {
 
 pub fn tests() -> Vec<IpSecureTest> {
     use DutMode::SecureUnicast;
+
     let mut all = vec![
         IpSecureTest { name: "ip_secure_2_2_session_handshake", run: test_session_handshake, mode: SecureUnicast },
         IpSecureTest {
@@ -431,6 +433,8 @@ pub fn tests() -> Vec<IpSecureTest> {
         },
     ];
     all.extend(multicast::tests());
+    all.extend(client::tests());
+
     all
 }
 
@@ -438,10 +442,13 @@ pub fn tests() -> Vec<IpSecureTest> {
 fn test_session_handshake(harness: &IpSecureHarness) -> Result<(), String> {
     let mut client = harness.connect()?;
     client.session_request(&DUT_DEVICE_AUTH_CODE)?;
+
     if client.session_id == 0 {
         return Err("server assigned reserved session id 0".into());
     }
+
     client.send_authenticate(1, &DUT_USER1_PASSWORD_HASH)?;
+
     match client.recv_status(RECV_TIMEOUT)? {
         SessionStatusCode::AuthenticationSuccess => Ok(()),
         other => Err(format!("expected AuthenticationSuccess, got {other:?}")),
@@ -632,13 +639,16 @@ fn test_plain_connect_rejected(harness: &IpSecureHarness) -> Result<(), String> 
 fn test_secure_tunnel_connect(harness: &IpSecureHarness) -> Result<(), String> {
     let mut client = harness.connect()?;
     client.establish_session()?;
+
     let response = client.connect_wrapped(&tunnel_connect_request())?;
     if response.status != ConnectionStatus::NoError {
         return Err(format!("CONNECT_RESPONSE status {:?}", response.status));
     }
+
     if response.communication_channel_id == 0 {
         return Err("channel id 0 assigned".into());
     }
+
     Ok(())
 }
 
@@ -659,10 +669,12 @@ fn expect_connect_status(
 ) -> Result<ConnectResponse, String> {
     let mut client = harness.connect()?;
     client.establish_session_as(user_id, password_hash)?;
+
     let response = client.connect_wrapped(request)?;
     if response.status != expected {
         return Err(format!("user {user_id}: CONNECT_RESPONSE {:?}, expected {expected:?}", response.status));
     }
+
     Ok(response)
 }
 
@@ -724,10 +736,12 @@ fn test_user2_tunnel_basic_gets_linked_address(harness: &IpSecureHarness) -> Res
 fn test_user2_tunnel_second_basic_no_more(harness: &IpSecureHarness) -> Result<(), String> {
     let mut first = harness.connect()?;
     first.establish_session_as(2, &DUT_USER2_PASSWORD_HASH)?;
+
     let response = first.connect_wrapped(&tunnel_connect_request())?;
     if response.status != ConnectionStatus::NoError {
         return Err(format!("first connect: {:?}", response.status));
     }
+
     expect_connect_status(
         harness,
         2,

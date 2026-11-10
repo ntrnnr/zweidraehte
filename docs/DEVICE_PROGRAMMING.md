@@ -1,8 +1,9 @@
 # Programming Real Devices
 
-The generic compilation and execution pipeline is documented in
-[`COMMISSIONING_ENGINE.md`](COMMISSIONING_ENGINE.md). This page focuses on
-project authoring, credentials, persistence, and operator-facing workflows.
+The download itself (provider normalization, builds, procedures and the load
+and unload tasks) lives in `zweidraehte-download`; [`CLIENT.md`](../CLIENT.md)
+describes how the client drives it. This page focuses on project authoring,
+credentials, persistence, and operator-facing workflows.
 
 The host tools compile and commission supported BCU1, BCU2, System 7, and
 System B profiles on authored TP, RF, and IP topology from a human-editable
@@ -23,11 +24,11 @@ flowchart LR
     State["journal + snapshot"] --> Resolve
     Lower --> ProjectPlan["ProjectPlanner: borrowed snapshot"]
     Resolve --> ProjectPlan
-    ProjectPlan --> Batch["ProgrammingBatchPlan: prepare"]
+    ProjectPlan --> Batch["ProgrammingBatchPlan"]
     Batch --> Session["ProjectCommissioningSession: execute / persist"]
-    Session --> Commissioner["Commissioner: prepare / execute"]
-    Commissioner --> Network["NetworkManagement"]
-    Commissioner --> Device["ExecutionSession"]
+    Session --> Task["load_device / unload_device"]
+    Task --> Network["BusNetworkConfiguration"]
+    Task --> Device["BusDeviceManagement"]
     Device --> Connection["DeviceConnection"]
     Network --> Bus["KNX bus"]
     Connection --> Bus
@@ -38,18 +39,20 @@ stack. `ProjectPlanner` borrows a project snapshot and evaluates each requested
 device and required secure peer once. Status, preview and batch planning use
 that same configuration, selector values, credentials, SIAT and catalog binding.
 The peer scope supplies image inputs without expanding the physical target set.
-`ProgrammingBatchPlan` materializes keys and prepares devices;
+`ProgrammingBatchPlan` holds each planned device and its download options;
 `ProjectCommissioningSession` owns execution and journal updates. It delegates
-every physical device operation to the same
-`Commissioner` used by library callers. The commissioner reuses the existing
-`NetworkManagement`, `DeviceConnection`, and `ExecutionSession` wire
-implementations rather than defining a second management stack.
+every physical device operation to the download crate's load and unload tasks,
+which reach the device through `BusDeviceManagement` and
+`BusNetworkConfiguration` over the existing `DeviceConnection` and
+`NetworkManagement` wire implementations rather than a second management
+stack.
 
 `project.knx` is the custom `zweidraehte-project` commissioning format, not an
 ETS `.knxproj` archive. Generic ETS XML, `.knxprod`, `.knxproj`, `.knxkeys`,
 master-data, and signing support live in `zweidraehte-ets-files`; see
-[`ETS_FILES.md`](ETS_FILES.md). The client owns only mask interpretation,
-configuration lowering, procedure compilation, and bus execution.
+[`ETS_FILES.md`](ETS_FILES.md). The download crate owns mask
+interpretation, builds and the tasks; the client owns configuration lowering,
+project planning and bus access.
 
 > Hardware coverage includes BCU1, plain and secure BCU2, and plain and secure
 > micro System 7 targets. The micro System 7 secure light switch has also been
@@ -329,13 +332,11 @@ resolved profile decides whether the field is required: `MV-2705` and
 without that resource needs no write; asking such a profile for Multi is an
 error.
 
-The current bus connectors cannot yet perform PID 51's required
-connectionless Ready/Multi transition. `check` and offline compilation retain
-the desired per-device value, but live preparation of a download containing
-the Configuration section fails before mutation for a profile which exposes
-`RfDeviceMode`. RF domain and IA assignment are a separate supported path,
-subject to the system-broadcast contract below; this does not make complete
-initial RF Multi commissioning available yet.
+The download builder announces the RF device type on a full load and writes
+the domain address with the medium configuration, but it does not build RF
+Multi tables yet, and the load task does not program domain addresses. `check`
+and offline builds retain the desired per-device value; complete initial RF
+Multi commissioning is not available yet.
 
 An individual address ending in `.0` denotes a topology coupler. A nonzero
 line selects a line coupler; `area.0.0` selects a backbone coupler. Such a
@@ -352,18 +353,12 @@ Legacy `Lc_10`/`Lc_11` and modern `Lc_12` selector/table layouts are compiled
 from the exact Master Data resource flavours. `MV-2920` is different: its
 standard PID 67 only enables use of the filter table and does not encode
 Filter/Route All/Block All. Programming it therefore requires a typed
-`knx.coupler-model-2-routing` product extension; without one preparation fails
-instead of guessing a product parameter.
+`knx.coupler-model-2-routing` product extension; without one it cannot be
+programmed, rather than guessing a product parameter.
 
-Remote RF domain assignment also has an explicit library-caller contract.
-`CommissionerOptions::caller_manages_open_medium_path` defaults to false. A
-caller may enable it only after configuring the direct RF interface or an
-intervening router to carry the required system broadcasts and RF mode, and
-must establish and restore that temporary path around each preparation and
-execution call. The commissioner cannot infer or modify router state from a
-tunnelling connection. The CLI and TUI currently leave this option false, so
-they reject RF domain-changing operations during preflight rather than
-assuming the installation path is suitable.
+Remote RF domain assignment is not implemented: the load task refuses a
+download that includes the domain address, so RF domain-changing operations
+fail as unsupported rather than assuming the installation path is suitable.
 
 The catalog keeps the exact PL masks `MV-1011` (`1011h`), `MV-1012`
 (`1012h`), `MV-1013` (`1013h`), `MV-17B0` (`17B0h`), and `MV-1900`
@@ -451,6 +446,18 @@ encoding = "hex"
 value = "00112233445566778899AABBCCDDEEFF"
 origin = "generated"
 
+[device.button.access_key]
+kind = "access_key"
+encoding = "hex"
+value = "0000BEEF"
+origin = "manual"
+
+[project.access_key]
+kind = "access_key"
+encoding = "hex"
+value = "12345678"
+origin = "manual"
+
 [group.kitchen_switch]
 active_epoch = 1
 
@@ -485,7 +492,8 @@ origin = "manual"
 
 FDSKs accept 32 hexadecimal digits or a CRC-checked KNX label. Labels also
 carry a serial number; disagreement with `project.knx` or an ETS keyring is an
-error. Tool and group keys contain 32 hexadecimal digits. Equal project and
+error. Tool and group keys contain 32 hexadecimal digits. Access keys
+contain 8; a device's own access key wins over the project's. Equal project and
 keyring values merge; conflicts fail before bus access. Merely supplying a
 keyring never copies its secrets into `keys.toml`; `import-keyring` is the
 explicit operation for making matching device and group credentials part of
@@ -573,16 +581,16 @@ only move floors forward.
 A secure management connection performs point-to-point S-A_Sync before it is
 exposed to the caller. The only exception is an immediately preceding sync of
 the same serial number and key in the same bus session; that result is reused
-for two seconds so a SIAT query followed by preparation, or preparation
-followed by execution, does not violate the device's one-second sync-response
+for two seconds so a SIAT query followed by the download's own connection
+does not violate the device's one-second sync-response
 rate limit. Persisted counters initialize the channel but do not suppress this
 first live agreement. `knx-loader sync` and `recover-state` deliberately force
 a new synchronization even when the short-lived cache is fresh. A `T_ACK`
 alone proves transport delivery, not secure acceptance.
 
-Batch preflight applies this decision independently per credential. It neither
+A batch applies this decision independently per credential. It neither
 inserts a project-wide delay nor forces a second sync after querying the same
-sender: the immediately following Commissioner connection reuses the exact
+sender: the immediately following load connection reuses the exact
 credential's fresh result.
 
 Managed sender observations are keyed by serial; unmanaged senders are keyed
@@ -725,13 +733,10 @@ recorded serial so the next commissioning uses physical programming mode. It
 also marks every active SIAT consumer `Grp`-stale because recommissioning the
 sender establishes a new security sequence base.
 
-Before mutating any application, a load/program batch resolves all relevant
-keys, reads live DD0, selects the real mask, reads live SIAT where needed, and
-compiles every explicitly selected member. Address-only commissioning
-preflights identity, mask compatibility, and management credentials but
-intentionally does not depend on group keys or application compilation.
-Partial failures record successful devices and mark the batch visibly
-inconsistent.
+A batch programs one device at a time. Each device is replanned from the
+latest persisted state right before it runs, so a failure leaves the devices
+before it programmed and recorded; the batch is marked visibly inconsistent.
+Address-only loads do not depend on group keys or the application build.
 
 AP2 presence is product-package metadata, not something programming discovers
 from the bus or infers from the primary application procedure. `Hardware.xml`
@@ -755,94 +760,39 @@ programming, and a loose `PeiProgram` therefore fail before any bus I/O. A
 package-bound one-reference product is authoritatively AP1-only and remains
 supported. Reading the fixed Peiprog object cannot fill this metadata gap.
 
-Semantic partials have a separate installed-application precondition. After
-the exact procedure is selected, an AP1, AP2, parameter, or group partial must
-read a unique `ApplicationLoadStatus`/`ApplicationId`, require `Loaded`, and
-match the product's exact 4- or 5-byte identity encoding. A fixed Peiprog
-object alone is not AP2 evidence. Once two-program compilation is implemented,
-an authoritatively bound AP2 selection must also require
-`PeiprogLoadStatus`/`PeiprogId` to be readable, correctly sized, loaded, and
-identity-matched. The legacy AP2 mismatch option waives only that last
-identity comparison. For now the unsupported-product preflight prevents an
-AP2 product from reaching this read. Configuration-only partials skip this
-gate because they do not reuse application memory. Preparation binds the
-values and execution re-reads them before its first write. This check is
-required even when differential programming is disabled.
-
-At the device API boundary, `Commissioner::prepare` returns an owned immutable
-`PreparedProgram`; preparation performs discovery and complete plan
-compilation but no device writes. `Commissioner::execute` consumes it,
-revalidates the bound physical target, and performs no second compilation.
-Download-stamp candidates are derived from the compiled product and image, not
-from every generic mask resource. In particular, an AP1-only product excludes
-`PeiprogStamp` only when the authoritative hardware binding says AP2 is absent.
-An unknown standalone AP1 fails instead of taking that path. Peiprog can
-participate only after an authoritative second-program binding and a supported
-two-program compilation; consequently no successful current plan includes
-`PeiprogStamp`.
-
-The differential decision first uses only offline evidence. Disabled
-differential operation, no application procedure, missing deployment history,
-or structurally invalid history reaches `Undifferenced`, the configured fallback,
-or a required-verification error without reading live stamp values. This is
-also required by PID 27 semantics: its MCB CRC is valid only while the owning
-load machine is `Loaded`, not on a factory or unloaded object.
-
-Only a structurally eligible verified decision makes preparation probe the
-product-relevant candidates. It binds every required plus actually present
-optional resource and its value; only an optional read with the exact typed
-`ResourceNotFound` cause counts as absence. Execute repeats that exact probe
-only for `VerifiedDifference` and `VerifiedUndifferenced`, requiring the same
-set and bytes before mutation. The latter retains the exact verified base when
-masking would not save traffic; it keeps the selected semantic procedure and
-is not an unverified fallback. `RequireVerified` instead rejects that
-`NoUsefulDifference` result. Changed presence or values abort execution and
-require new preparation; execute never widens the immutable plan. Partial
-project persistence requires the exact previous-image fingerprint carried by
-either verified state.
-
-Do not interpret a classic `A_PropertyValue_Response` with element count zero
-as `ResourceNotFound` or as return code zero. The response has no return-code
-field and may mean a missing object/property, insufficient response space, or
-denied access. The client reports `PropertyValueUnavailable`; when it occurs
-for a relevant stamp candidate, preflight fails. The AP1-only case is handled
-by an authoritative hardware binding which excludes `PeiprogStamp` before
-I/O, not by treating this ambiguous negative response as optional absence. A
-standalone AP1 remains unknown after this response.
-
-Final capture occurs after successful load completion, when the new PID 27
-values are valid. Verified decisions capture the exact prepared set again.
-`Undifferenced` and `FellBackToUndifferenced` instead derive the same product-relevant
-candidates after the load, presence-probe them, and persist every required plus
-present optional stamp for the next download.
+A partial download (parameters or group communication) reuses the
+application the device already holds. The load task checks the device's
+application identity first; when the device does not hold the configured
+program, it asks the caller whether a full download may replace the partial
+one. The CLI and TUI allow it.
 
 Construct each planner from a short-lived snapshot; queued devices are
 replanned after preceding results are persisted. A
 `ProjectCommissioningSession` owns the project store and lock through journal
 updates and final compaction, so a frontend cannot release the lock early.
 CLI and TUI use `ProjectProgramming::execute`: it replans each stable target
-from the latest persisted state, prepares it, lets the observer approve it,
-executes it, and records its result before proceeding. Retained writable
-security adapters keep the same lock alive after the session is finished or dropped.
-The journal fsyncs and applies one factual `RecordCommissioningOutcome` per
-physical result. If persisting that outcome fails, the batch retains the
-successful report and labels the failure `SuccessPersistence`; the client then
-attempts to mark the physically selected device inconsistent under the same
-store guard. There are no dependency-invalidation events: the next compiled
-manifest comparison exposes downstream SIAT changes directly. Do not blindly
-repeat a physically completed device; reconcile live state first.
+from the latest persisted state, runs its load or unload task, and records the
+result before proceeding. Retained writable security adapters keep the same
+lock alive after the session is finished or dropped. The journal fsyncs and
+applies one `RecordProgrammingState` per device: the parts the task reports
+loaded, the device's address, serial, association row width and loaded key,
+each loaded part's build digest and the credentials it carried. A failed load
+records what it established before failing. If persisting the record fails,
+the batch retains the report and labels the failure `SuccessPersistence`; the
+client then attempts to mark the device inconsistent under the same store
+guard. There are no dependency-invalidation events: the next status
+comparison exposes downstream SIAT changes directly. Do not blindly repeat a
+physically completed device; reconcile live state first.
 
-Deployment evidence uses version 3 and the explicit
-[semantic product fingerprint](PRODUCT_FINGERPRINT.md). Older image baselines
-become unknown on reopening: Automatic selects a full download, while explicit
-partial and verified-differential requests need a new baseline. Independent
-section evidence, credential commitments, and secure sequence counters remain.
+A part is current while the digest of its offline build matches the digest
+recorded when it was last loaded. Journals and snapshots written by the
+legacy commissioner still load; their deployment evidence is ignored, so every
+device starts unknown, while credentials and secure sequence counters remain.
 
-Project `check`, dry-run, and TUI previews resolve IP Secure material inside
-`ProjectPlanner`/`PlannedProjectDevice` and place it in the plan's image, as
-preparation does. `ProgrammingInput::compile` accepts the same explicit input
-and key material and returns the same plan. Neither offline path is executable;
-only live commissioner preparation can create the bus- and target-bound value.
+Project `check`, dry-run, and TUI previews build offline from
+`ProjectPlanner`/`PlannedProjectDevice`, with the same key material a load
+uses. An offline build is never executed; only the load task builds what it
+writes, after reading the live device.
 
 ## TUI
 
@@ -879,25 +829,22 @@ object, topology, and group-address lists keep the selection in view.
 Every active device row includes the `Adr Prg Par Grp Cfg` indicators. Opening
 the project displays a read-only progress dialog while a worker loads each
 unique selected product once and compiles exact status for every active
-device. The complete view is installed atomically after comparing desired
-manifests with durable programming evidence; startup never touches the bus.
+device. The complete view is installed atomically after comparing each part's
+build digest with the device's programming record; startup never touches the bus.
 Opening another device, opening the programming selector, programming, and
 saving refresh the exact product- and key-aware comparison for the required
 dependency closure. Parameter, group-link, object-flag, net-security, and Data
 Secure edits regenerate the union of the dependency closure before and after
-the edit. The compiler compares every section in that closure with durable
-evidence, so only actually changed sections become gray; unrelated device
-rows retain their existing exact status. If regeneration fails, only that
-closure becomes unknown and the full error is reported. Image ownership comes
-from each producer's declared write mask, not from which bits differ from the
-product seed; a parameter bit remains `Par`-owned even when its value happens
-to equal the corresponding application byte.
+the edit. Every part in that closure is built and compared with the device's
+record, so only actually changed parts become gray; unrelated device rows
+retain their existing exact status. If regeneration fails, only that closure
+becomes unknown and the full error is reported.
 
-Some desired images require device facts which the product archive does not
-declare, such as the System B association-row width or current Data Secure
-mode. Until those observations are available, the TUI displays the pending
-reason and `Prg? Par? Grp? Cfg?`; separately evidenced `Adr` status remains
-known. Missing image evidence never counts as a synchronized empty image.
+Some builds need a device fact which the product archive does not declare,
+such as the System B association-row width. Until a load has recorded it, the
+TUI displays the reason and `Prg? Par? Grp? Cfg?`; separately evidenced `Adr`
+status remains known. A missing record never counts as a synchronized empty
+image.
 The memory preview preserves native allocation boundaries, reserved holes,
 per-bit ownership masks, and complete property object selectors, including
 their occurrences.
@@ -949,74 +896,43 @@ configuration changes, secure SIAT consumers are instead marked `Grp` stale.
 
 ## What the download does
 
-`Commissioner` reads DD0 before address mutation, reads PID 72 when DD0 is
-ambiguous, resolves the exact Master Data variant, negotiates APDU size,
-selects Tool-Key/FDSK/plain management access, and compiles the complete plan.
-It then orders network configuration, security bootstrap, and the application
-procedure and verifies IA, DD0, completed load-state machines, Security Mode,
-and readable security-table structure. The network phase uses the existing
-`NetworkManagement` services. The normalized load procedure runs through
-`ExecutionSession`, which executes bound service operands and delegates ordinary
-point-to-point traffic to `DeviceConnection`.
+The load task (`zweidraehte_download::load_device`) runs in this order:
 
-The Data Secure phase addresses Security Interface Object type 17 (`0011h`),
-Master-Data occurrence zero. On the AN163 wire this is one-based instance 1;
-PID 5 carries ten-octet load-control writes and one-octet load-state reads via
-extended property services. This is the sole typed fallback when a classic
-mask omits that standard profile-module resource from its own resource list.
-Security IO follows the reference download's own insertion cursors. It
-unloads right after the last authored unload. Its load block (StartLoading,
-the PID 54 count reset and rows, the PID 53 key rows, the PID 61 flags and
-CompleteLoading) goes before the first ordinary LoadCompleted; without one it
-goes before the last restart, erase-code-one master reset or disconnect, in
-that order. Every table write is verified. Enabling and disabling Data Secure
-use the same block; only the tables differ.
+1. With a network option, it gives the device its individual address: by the
+   serial number the project knows, or by the programming button, after
+   checking no other device answers at the address. While it waits for the
+   button it asks the caller about once a second whether to go on, switch to
+   the known serial number, give up or cancel; the default gives up after
+   120 s.
+2. For a secure-capable device it reconciles Data Secure: it finds a key the
+   device answers to (the last loaded key, the FDSK, the project's Tool Key),
+   reads Security Mode and switches mode and key to what the project wants.
+   Switching security off resets the device, so a partial download becomes a
+   full one.
+3. It connects, identifies the exact mask, authorizes, reads the serial number
+   and, where the mask leaves it to the device, the association-table row
+   width. Authorization tries the project's access key, then the unprotected
+   key, then asks the frontend for one (`knx-loader --access-key`, or a prompt
+   in the TUI). A key the frontend supplies that grants access locks the
+   device and is stored in `keys.toml` as the device's access key, replacing a
+   stored key the device refused.
+4. It runs the pre-download checks: the device's manufacturer must be the
+   program's, and a partial download needs the configured application.
+5. It builds the image and procedure for the device's live profile and runs
+   the procedure, then records the device's programming state.
 
-Loading the tables does not change Security Mode. Before an application
-download that enables Data Secure, commissioning opens a session of its own,
-reads Security Mode (Object Type 17, PID 51) and enables it only if it is
-off. The download then follows. A device observed with the mode already on
-receives no such session. This step is separate from the FDSK bootstrap,
-Tool-Key rotation, PID 59 advance and reconnect.
+The unload task (`unload_device`) reaches the device under the credential it
+was last left with, runs the builder's unload procedure and, when the network
+configuration is unloaded too, returns the device to its mask's unloaded
+address: by serial number where the device reports a usable one, otherwise in
+programming mode.
 
-An installed Tool Key establishes live sequence agreement before management
-traffic, reusing only a fresh same-credential sync as described above. Initial
-FDSK access instead uses the serial-addressed system-broadcast sync required by
-Configuration Procedures §1.5.4.3.1; it then enables Security Mode under the
-FDSK, replaces the FDSK with the persisted Tool Key, and establishes PID 59. A
-confirmed restart commits that network configuration; the commissioner waits
-for the reported processing time and reconnects under the Tool Key before an
-optional application download.
-
-Management and application security remain independent. A Data Secure-capable
-application with `data_secure disabled` may be downloaded over secure
-management without receiving Security IO tables. An enabled application always
-receives a Security IO phase, even with no secured group objects. During
-network configuration PID 59 is advanced to the maximum of the live device
-value, stored observation, and KNX-epoch millisecond floor; its confirmation
-is authenticated with the newly written number. Application-only downloads do
-not rewrite PID 59.
-
-BCU1 uses direct diffed memory writes. BCU2 and System 7 use their mask/product
-load-state procedures and table layouts. On secure BCU2, the confirmed
-extended-memory service is sufficient verification; read-before-write diffing
-is restricted to segments declared as EEPROM because volatile segments need
-not implement extended reads. System B uses property-addressed,
-device-allocated tables. Primary memberships lower first, preserving the
-sending-address convention in every association-table coding.
-
-For Tool-managed `MV-5705` and `MV-57B0`, the final management session uses
-Object Type 11 occurrence zero. It first reads PID 64 scratch, then writes the
-basic PIDs in order 51, 53 when the product has capacity, 55, fixed-only
-60/61/62, 66, 67, and 76. On an IP Secure product it then configures routing,
-device management, and tunnelling in that order through PIDs 91–97 and PID 94
-family calls 5, 3, and 4. Every secure-family operation is restricted to
-secure device management, including selecting a plain family version.
-Confirmed secret writes produce non-secret transition receipts in the
-procedure report; partial-failure errors carry the same confirmed prefix, so
-credential persistence/recovery code never has to infer success from a sent
-request. See [`COMMISSIONING_ENGINE.md`](COMMISSIONING_ENGINE.md#classic-knxip-tool-configuration)
-for the exact property shapes and error mapping.
+BCU2, System 7 and System B use their mask and product load-state procedures
+and table layouts; System B uses property-addressed, device-allocated tables.
+Primary memberships lower first, preserving the sending-address convention in
+every association-table coding. Products the builder cannot program (no
+management model, manufacturer or system plug-ins, external software, and
+known product defects) are refused before any device write.
 
 ## Troubleshooting
 
@@ -1026,8 +942,8 @@ for the exact property shapes and error mapping.
   sending is deliberately disabled; run `recover-state`.
 - A selected-device operation touches only that physical device. When its
   network/security configuration changes, SIAT consumers become `Grp` stale.
-  `program --affected` compares every desired deployment fingerprint with the
-  last successful deployment and explicitly repairs the global stale set.
+  `program --affected` compares every part's build digest with the device's
+  programming record and explicitly repairs the global stale set.
   `status` reports the changed components, including SIAT-only changes.
 - `parameter ... is not visible` means another product selection owns that
   field or union member.

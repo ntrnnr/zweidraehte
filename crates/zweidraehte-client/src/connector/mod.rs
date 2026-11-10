@@ -1,26 +1,34 @@
 //! Pluggable bus connectors.
 //!
 //! A connector is the client's access path onto a KNX network: KNX/IP
-//! tunneling and optional USB, with routing/TPUART/secure variants later. It
+//! tunneling, KNXnet/IP routing and optional USB, with TPUART/secure
+//! variants later. It
 //! transports **raw cEMI frames** in both directions — all transport
 //! framing (TunnelingRequest wrapping and acknowledgement, USB HID
 //! transfer frames and fragmentation) is internal to the connector, as is
 //! any local device management needed to bring the interface up (EMI-type
 //! negotiation on USB, the MAX_APDU feature query on tunneling).
 //!
-//! A future IP Secure connector wraps the plain tunneling connector and
-//! adds the session handshake + `SecureWrapper` around every packet —
-//! same trait, same driver.
+//! The IP Secure connector runs the same tunnelling state machine over TCP
+//! inside a secure session — same trait, same driver.
 
 use zweidraehte_proto::address::IndividualAddress;
 
 use crate::bus::BusResult as Result;
 
+mod ip_routing;
+mod ip_secure;
 mod ip_tunnel;
 mod target;
 #[cfg(feature = "usb")]
 mod usb;
 
+#[cfg(feature = "keyring")]
+pub use ip_routing::KeyringRoutingError;
+pub use ip_routing::{IpRoutingConnector, RoutingSecurity, RoutingTarget};
+#[cfg(feature = "keyring")]
+pub use ip_secure::KeyringTunnelError;
+pub use ip_secure::{IpSecureTunnelConnector, SecureCredentials, SecureError, SecureTunnelTarget};
 pub use ip_tunnel::IpTunnelConnector;
 pub use target::BusTarget;
 #[cfg(feature = "usb")]
@@ -36,11 +44,52 @@ pub struct ConnectorInfo {
     /// The interface-side maximum APDU length. The effective limit towards
     /// a target device is `min(this, device max APDU from PID 56)`.
     pub max_apdu: u16,
+    /// The medium of the bus the interface connects to; `None` where the
+    /// interface does not say.
+    pub medium: Option<BusMedium>,
+    /// Whether the bus is reached through KNXnet/IP routing rather than
+    /// through an interface.
+    pub routing: bool,
 }
 
 impl ConnectorInfo {
     pub fn new(assigned_address: IndividualAddress, max_apdu: u16) -> Self {
-        Self { assigned_address, max_apdu }
+        Self { assigned_address, max_apdu, medium: None, routing: false }
+    }
+
+    pub fn with_medium(mut self, medium: Option<BusMedium>) -> Self {
+        self.medium = medium;
+        self
+    }
+
+    pub fn with_routing(mut self, routing: bool) -> Self {
+        self.routing = routing;
+        self
+    }
+}
+
+/// The medium of the bus an interface connects to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BusMedium {
+    Tp1,
+    Pl110,
+    Rf,
+    Ip,
+}
+
+impl BusMedium {
+    /// The medium type in the top nibble of a device descriptor type 0
+    /// (the mask version), as USB and tunnelling interfaces report it for
+    /// their bus side. Obsolete and unknown media are `None`.
+    pub fn from_mask_version(mask_version: u16) -> Option<Self> {
+        match mask_version >> 12 {
+            0 => Some(Self::Tp1),
+            1 => Some(Self::Pl110),
+            2 => Some(Self::Rf),
+            5 => Some(Self::Ip),
+            _ => None,
+        }
     }
 }
 

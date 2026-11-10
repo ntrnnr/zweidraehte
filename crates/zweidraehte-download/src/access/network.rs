@@ -1,0 +1,147 @@
+//! Network configuration: the broadcast services that find a device and give
+//! it its individual address, before any connection to it exists, and the
+//! services that reach devices other than the one being loaded.
+//!
+//! The telegram sequences, retries and medium specifics stay behind this
+//! trait; the load task only decides which device gets which address.
+
+use zweidraehte_proto::address::IndividualAddress;
+use zweidraehte_proto::messages::apdu::device::{OpenMediumDomainAddress, SerialDomainAddress};
+
+use super::AccessResult;
+use crate::path::{BroadcastForm, OpenedPath};
+
+/// Additional device information requested by a programming-mode scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgrammingModeScan {
+    Address,
+    /// Its PL110 or RF domain address.
+    Domain,
+    /// Its serial number.
+    Serial,
+}
+
+/// A device that answered a scan for devices in programming mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgrammingModeDevice {
+    pub address: IndividualAddress,
+    /// Reported to a [`ProgrammingModeScan::Serial`] scan.
+    pub serial: Option<[u8; 6]>,
+    /// Reported to a [`ProgrammingModeScan::Domain`] scan, by a device
+    /// that has a domain.
+    pub domain: Option<OpenMediumDomainAddress>,
+}
+
+impl ProgrammingModeDevice {
+    /// A device that reported its address alone.
+    pub fn at(address: IndividualAddress) -> Self {
+        Self { address, serial: None, domain: None }
+    }
+}
+
+/// Broadcast address services on the bus the device is on, the couplers
+/// between the tool and that bus, and services on the device's secure
+/// peers.
+#[allow(async_fn_in_trait)]
+pub trait NetworkConfiguration {
+    /// Open each coupler of `path` that has an action for it, and keep it
+    /// open until [`close_path`]: a coupler switches the forwarding off by
+    /// itself after ten minutes, so the enable is repeated while the path
+    /// is open. Called only for a path that opens a coupler.
+    ///
+    /// [`close_path`]: Self::close_path
+    async fn open_path(&mut self, path: &OpenedPath) -> AccessResult<()>;
+
+    /// Disable system-broadcast forwarding at `coupler`. Preserve ordinary broadcast
+    /// forwarding if the path also requires it.
+    async fn close_for_system_broadcast(&mut self, coupler: IndividualAddress) -> AccessResult<()>;
+
+    /// Disable forwarding on the couplers enabled by [`open_path`].
+    ///
+    /// [`open_path`]: Self::open_path
+    async fn close_path(&mut self) -> AccessResult<()>;
+
+    /// Scan for devices in programming mode, waiting up to `wait_ms` for a response.
+    /// Each result includes the information requested by `scan`.
+    ///
+    /// The serial-number read and the domain read are sent as `form`; the
+    /// address read is always an ordinary broadcast. A domain scan reads
+    /// addresses too: a device that answers with its address alone has no
+    /// domain.
+    async fn programming_mode_devices(
+        &mut self,
+        scan: ProgrammingModeScan,
+        wait_ms: u32,
+        form: BroadcastForm,
+    ) -> AccessResult<Vec<ProgrammingModeDevice>>;
+
+    /// Set the PL110 or RF domain address on devices in programming mode using a
+    /// system broadcast.
+    async fn write_domain(&mut self, domain: OpenMediumDomainAddress) -> AccessResult<()>;
+
+    /// Whether a device other than the tool's own interface answers at
+    /// `address`.
+    async fn is_present(&mut self, address: IndividualAddress) -> AccessResult<bool>;
+
+    /// The address of the device with `serial`, when it answers.
+    async fn address_of_serial(&mut self, serial: [u8; 6]) -> AccessResult<Option<IndividualAddress>>;
+
+    /// Assign `address` to the device selected by programming mode.
+    async fn write_address(&mut self, address: IndividualAddress) -> AccessResult<()>;
+
+    /// Synchronise with the device with `serial`, which answers at
+    /// `current`, by a serial-addressed broadcast under `key`
+    /// (DM_SecureSync). `system_broadcast` sets the request's SBC flag, which
+    /// a device that is reached only by system broadcasts needs; `form` is
+    /// the frame's form on the tool's medium. A device that does not hold
+    /// the key leaves the request unanswered: [`NoSecureResponse`].
+    ///
+    /// [`NoSecureResponse`]: super::AccessErrorKind::NoSecureResponse
+    async fn synchronize_by_serial(
+        &mut self,
+        serial: [u8; 6],
+        current: IndividualAddress,
+        key: [u8; 16],
+        system_broadcast: bool,
+        form: BroadcastForm,
+    ) -> AccessResult<()>;
+
+    /// Assign `address` by serial number using an ordinary broadcast. If supplied,
+    /// use the key verified by [`synchronize_by_serial`].
+    ///
+    /// [`synchronize_by_serial`]: Self::synchronize_by_serial
+    async fn write_address_by_serial(
+        &mut self,
+        serial: [u8; 6],
+        address: IndividualAddress,
+        key: Option<[u8; 16]>,
+    ) -> AccessResult<()>;
+
+    /// Write `domain` to the device identified by `serial` using broadcast `form`.
+    /// When a key is supplied, use the preceding [`synchronize_by_serial`] result
+    /// for this write and the following address write. A domain containing a KNX/IP
+    /// backbone key requires secured delivery.
+    ///
+    /// [`synchronize_by_serial`]: Self::synchronize_by_serial
+    async fn write_domain_by_serial(
+        &mut self,
+        serial: [u8; 6],
+        domain: SerialDomainAddress,
+        key: Option<[u8; 16]>,
+        form: BroadcastForm,
+    ) -> AccessResult<()>;
+
+    /// Restart the device at `address` over a connection of its own, which
+    /// the restart ends.
+    async fn restart_device(&mut self, address: IndividualAddress) -> AccessResult<()>;
+
+    /// The next sending sequence number of the secure device at `peer`,
+    /// from a Data Secure synchronisation under its tool `key`. The serial
+    /// number binds the sequence counters where it is known.
+    async fn read_sequence_number(
+        &mut self,
+        peer: IndividualAddress,
+        key: [u8; 16],
+        serial: Option<[u8; 6]>,
+    ) -> AccessResult<u64>;
+}

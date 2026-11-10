@@ -127,8 +127,10 @@ impl PropertyDescription {
         if buf.len() < offsets::MSG_APCI + 9 {
             return None;
         }
+
         let base = offsets::MSG_APCI;
         let type_byte = buf[base + 5];
+
         Some(Self {
             prop_id: buf[base + 3] as u16,
             prop_idx: u16::from(buf[base + 4]),
@@ -168,6 +170,7 @@ pub fn expected_response_apci(request: ApciCode) -> Option<ApciCode> {
         ApciCode::FilterTableRead => Some(ApciCode::FilterTableResponse),
         ApciCode::RouterMemoryRead => Some(ApciCode::RouterMemoryResponse),
         ApciCode::AuthorizeRequest => Some(ApciCode::AuthorizeResponse),
+        ApciCode::KeyWrite => Some(ApciCode::KeyResponse),
         ApciCode::IndividualAddressRead => Some(ApciCode::IndividualAddressResponse),
         ApciCode::IndividualAddressSerialNumberRead => Some(ApciCode::IndividualAddressSerialNumberResponse),
         _ => None,
@@ -196,6 +199,7 @@ impl ResponseMatcher {
         if internal.len() < offsets::MSG_APCI + 1 {
             return false;
         }
+
         if let Some(expected) = self.source {
             let source =
                 IndividualAddress::from_bytes(&internal[offsets::MSG_SOURCE_ADDR..offsets::MSG_SOURCE_ADDR + 2]);
@@ -203,11 +207,13 @@ impl ResponseMatcher {
                 return false;
             }
         }
+
         if let Some(expected) = self.apci
             && decode_apci_code(internal) != Some(expected)
         {
             return false;
         }
+
         true
     }
 }
@@ -219,6 +225,7 @@ impl FunctionPropertyResult {
         if (response.object_idx, response.prop_id) != (object, property) {
             return Err(Error::UnexpectedResponse);
         }
+
         Ok(Self { return_code: response.return_code, data: response.data(buf).to_vec() })
     }
 
@@ -233,22 +240,26 @@ impl FunctionPropertyResult {
         if (header.object_type, header.object_instance, header.prop_id) != (object_type, instance, property) {
             return Err(crate::bus::BusError::UnexpectedResponse);
         }
+
         let (return_code, data) = header
             .data(buf)
             .split_first()
             .ok_or(crate::bus::BusError::Parse("FunctionPropertyExtStateResponse has no return code"))?;
+
         Ok(Self { return_code: *return_code, data: data.to_vec() })
     }
 }
 
 pub(crate) fn validate_apdu_length(message_length: usize, secure: bool) -> Result<()> {
     use zweidraehte_proto::messages::apdu::secure::OVERHEAD;
+
     // cEMI's length field counts octets after the first TPCI octet. Enforce
     // that representation here; negotiated transfer limits belong to callers.
     let budget = usize::from(u8::MAX) - if secure { OVERHEAD } else { 0 };
     if message_length.saturating_sub(offsets::MSG_TPCI + 1) > budget {
         return Err(Error::Parse("management request exceeds the wire length field"));
     }
+
     Ok(())
 }
 

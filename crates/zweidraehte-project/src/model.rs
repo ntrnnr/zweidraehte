@@ -37,6 +37,7 @@ impl ProjectDeviceId {
         let id = id.into();
         let mut characters = id.chars();
         let starts = characters.next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_');
+
         if starts && characters.all(|next| next.is_ascii_alphanumeric() || matches!(next, '_' | '-')) {
             Ok(Self(id))
         } else {
@@ -93,17 +94,21 @@ impl std::fmt::Display for NetId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Medium {
     Tp1,
+    Pl110,
     Rf,
     Ip,
 }
 
-/// Open-medium or routing domain shared by one authored line.
+/// Open-medium or routing domain shared by one authored segment.
 ///
 /// Keeping the medium in the type prevents the commissioning compiler from
-/// confusing the six-octet RF domain with the four-octet KNX/IP multicast
-/// address.
+/// confusing the PL110 domain number, the six-octet RF domain and the
+/// four-octet KNX/IP multicast address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DomainAddress {
+    /// The PL110 domain number: the 8-bit address space of 03/02/03 §4.2.2,
+    /// sent as two octets `[0, number]`.
+    Pl(u8),
     Rf([u8; 6]),
     /// KNX/IP routing multicast address (the four-octet IP domain).
     Ip([u8; 4]),
@@ -112,13 +117,16 @@ pub enum DomainAddress {
 impl std::fmt::Display for DomainAddress {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Pl(value) => write!(formatter, "{value:02X}"),
             Self::Rf(value) => {
                 for (index, byte) in value.iter().enumerate() {
                     if index != 0 {
                         formatter.write_char(':')?;
                     }
+
                     write!(formatter, "{byte:02X}")?;
                 }
+
                 Ok(())
             }
             Self::Ip(value) => write!(formatter, "{}.{}.{}.{}", value[0], value[1], value[2], value[3]),
@@ -235,7 +243,7 @@ pub enum CouplerRole {
     Backbone,
 }
 
-/// Public, span-free view of one authored topology line.
+/// Public, span-free view of one authored topology line: its main segment.
 ///
 /// Parser spans remain private editor state. Commissioning consumers receive
 /// only the values which can affect a device image or procedure.
@@ -246,6 +254,81 @@ pub struct LineTopology {
     pub medium: Medium,
     pub domain: Option<DomainAddress>,
     pub ip: Option<IpLineConfiguration>,
+}
+
+/// One segment of the installation: a line's main segment (number 0) or a
+/// sub-segment behind a segment coupler.
+///
+/// The backbone is area 0, line 0; an area's main line is line 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SegmentRef {
+    pub area: u8,
+    pub line: u8,
+    pub segment: u8,
+}
+
+impl SegmentRef {
+    pub const BACKBONE: Self = Self { area: 0, line: 0, segment: 0 };
+
+    pub fn main(area: u8, line: u8) -> Self {
+        Self { area, line, segment: 0 }
+    }
+
+    pub fn is_main(&self) -> bool {
+        self.segment == 0
+    }
+}
+
+impl std::fmt::Display for SegmentRef {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}.{}/{}", self.area, self.line, self.segment)
+    }
+}
+
+/// Public, span-free view of one authored segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentTopology {
+    pub at: SegmentRef,
+    pub medium: Medium,
+    pub domain: Option<DomainAddress>,
+    /// The coupler connecting this segment to its parent: the line or
+    /// backbone coupler (x.y.0) of a main segment, the declared coupler of a
+    /// sub-segment. `None` for the backbone, and for a main segment whose
+    /// coupler the project does not contain.
+    pub router: Option<ProjectDeviceId>,
+    /// IP line values, on a main segment only.
+    pub ip: Option<IpLineConfiguration>,
+}
+
+/// What a coupler on the way connects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouterRole {
+    /// An area's main line to the backbone (x.0.0).
+    Backbone,
+    /// A line to its area's main line (x.y.0).
+    Line,
+    /// A sub-segment to its line's main segment.
+    Segment,
+}
+
+/// One coupler between two segments, and the direction in which a frame
+/// from the tool to the target passes it: `downwards` from its primary
+/// (parent) side to the segment it serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathHop {
+    pub router: ProjectDeviceId,
+    pub role: RouterRole,
+    /// The segment the router serves (its secondary side).
+    pub segment: SegmentRef,
+    pub downwards: bool,
+}
+
+/// The segments an individual address may be in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentLookup {
+    /// A project device has the address; `candidates` is its segment.
+    pub found: bool,
+    pub candidates: Vec<SegmentRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -419,6 +502,9 @@ pub struct ProjectDevice {
     pub active: bool,
     pub area: u8,
     pub line: u8,
+    /// The segment of the line the device is on; 0 for its main segment.
+    pub segment: u8,
+    /// The medium of the device's segment.
     pub medium: Medium,
     pub product: ProductReference,
     pub address: IndividualAddress,
@@ -480,6 +566,10 @@ pub struct ExternalSender {
 }
 
 impl ProjectDevice {
+    pub fn segment_ref(&self) -> SegmentRef {
+        SegmentRef { area: self.area, line: self.line, segment: self.segment }
+    }
+
     /// Topology role implied by the standardized address-zero convention.
     pub fn coupler_role(&self) -> Option<CouplerRole> {
         if self.address.device() != 0 {

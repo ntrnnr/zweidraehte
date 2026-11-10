@@ -175,6 +175,7 @@ fn parse_timer_notify(frame: &[u8]) -> Option<TimerNotify> {
     if peek_service_type(frame) != Ok(KNXnetIPServiceType::TimerNotify) {
         return None;
     }
+
     let mut buf = frame;
     let notify: TimerNotify = buf.parse().ok()?;
     ip_secure_ccm::verify_timer_notify_mac(
@@ -185,6 +186,7 @@ fn parse_timer_notify(frame: &[u8]) -> Option<TimerNotify> {
         &notify.mac,
     )
     .ok()?;
+
     Some(notify)
 }
 
@@ -194,14 +196,18 @@ fn unwrap_mc(frame: &[u8]) -> Result<(u64, Vec<u8>), String> {
     if peek_service_type(frame) != Ok(KNXnetIPServiceType::SecureWrapper) {
         return Err(format!("expected SECURE_WRAPPER, got {:?}", peek_service_type(frame)));
     }
+
     let mut buf = frame;
     let wrapper: SecureWrapper = buf.parse().map_err(|e| format!("parse SECURE_WRAPPER: {e:?}"))?;
+
     if wrapper.session_id != 0 {
         return Err(format!("multicast wrapper carries session id {}", wrapper.session_id));
     }
+
     let mut payload = buf[..wrapper.payload_len].to_vec();
     let mac: [u8; 16] = buf[wrapper.payload_len..wrapper.payload_len + 16].try_into().expect("MAC");
     let assoc = SecureWrapper::associated_data(0, wrapper.payload_len);
+
     let nonce = IpSecureNonce {
         seq_info: wrapper.seq_info,
         serial_number: wrapper.serial_number,
@@ -209,6 +215,7 @@ fn unwrap_mc(frame: &[u8]) -> Result<(u64, Vec<u8>), String> {
     };
     ip_secure_ccm::unwrap_secure(&DUT_BACKBONE_KEY, &nonce, &assoc, &mut payload, &mac)
         .map_err(|_| "multicast wrapper failed backbone-key authentication".to_string())?;
+
     Ok((seq_to_u64(&wrapper.seq_info), payload))
 }
 
@@ -252,7 +259,7 @@ fn cemi_device_descriptor_read() -> Vec<u8> {
 
 /// Tracks the DUT's mc_timer from an observed frame so later
 /// injections can stamp current values.
-struct DutClock {
+pub(super) struct DutClock {
     base: u64,
     at: Instant,
 }
@@ -269,9 +276,11 @@ impl DutClock {
 /// Wait for a (MAC-valid) TIMER_NOTIFY from the DUT.
 fn wait_timer_notify(net: &McastNet, timeout: Duration) -> Result<TimerNotify, String> {
     let deadline = Instant::now() + timeout;
+
     loop {
         let remaining =
             deadline.checked_duration_since(Instant::now()).ok_or("no TIMER_NOTIFY from DUT within window")?;
+
         let frame = net.recv_from_dut(remaining).ok_or("no TIMER_NOTIFY from DUT within window")?;
         if let Some(notify) = parse_timer_notify(&frame) {
             return Ok(notify);
@@ -282,15 +291,18 @@ fn wait_timer_notify(net: &McastNet, timeout: Duration) -> Result<TimerNotify, S
 /// Complete the DUT's §2.2.2.3.2.8 authenticity acquisition: wait for
 /// its initial TIMER_NOTIFY and echo it back (same serial + tag), which
 /// proves an authentic group timer and opens the DUT's data path.
-fn make_authentic(net: &McastNet) -> Result<DutClock, String> {
+pub(super) fn make_authentic(net: &McastNet) -> Result<DutClock, String> {
     let notify = wait_timer_notify(net, MAX_INITIAL_NOTIFY)?;
     if notify.serial_number != IP_SECURE_SERIAL_NUMBER {
         return Err(format!("initial TIMER_NOTIFY carries foreign serial {:02x?}", notify.serial_number));
     }
+
     let timer = seq_to_u64(&notify.timer_value);
     net.send_frame(&build_timer_notify(timer, notify.serial_number, notify.message_tag))?;
+
     // Give the DUT a moment to process the echo.
     std::thread::sleep(Duration::from_millis(50));
+
     Ok(DutClock::from_observation(timer))
 }
 
@@ -298,10 +310,11 @@ fn make_authentic(net: &McastNet) -> Result<DutClock, String> {
 /// boot the timer sits near 0, where *any* stale stamp still falls
 /// inside `latencyTolerance` of 0 — replay scenarios first need a
 /// timer comfortably above the tolerance window.
-fn advance_dut_clock(net: &McastNet, clock: &DutClock, jump: u64) -> Result<DutClock, String> {
+pub(super) fn advance_dut_clock(net: &McastNet, clock: &DutClock, jump: u64) -> Result<DutClock, String> {
     let target = clock.now() + jump;
     net.send_frame(&build_timer_notify(target, HARNESS_SERIAL, [0x77, 0x77]))?;
     std::thread::sleep(Duration::from_millis(50));
+
     Ok(DutClock::from_observation(target + 50))
 }
 
@@ -309,8 +322,10 @@ fn advance_dut_clock(net: &McastNet, clock: &DutClock, jump: u64) -> Result<DutC
 /// TIMER_NOTIFY chatter), or `None` on timeout.
 fn recv_wrapper(net: &McastNet, timeout: Duration) -> Option<Vec<u8>> {
     let deadline = Instant::now() + timeout;
+
     loop {
         let remaining = deadline.checked_duration_since(Instant::now())?;
+
         let frame = net.recv_from_dut(remaining)?;
         if peek_service_type(&frame) == Ok(KNXnetIPServiceType::SecureWrapper) {
             return Some(frame);
@@ -372,10 +387,12 @@ pub fn tests() -> Vec<IpSecureTest> {
 /// backbone key and carry the DUT's serial number.
 fn test_initial_timer_notify(harness: &IpSecureHarness) -> Result<(), String> {
     let net = McastNet::open(harness.mcast_group)?;
+
     let notify = wait_timer_notify(&net, MAX_INITIAL_NOTIFY)?;
     if notify.serial_number != IP_SECURE_SERIAL_NUMBER {
         return Err(format!("TIMER_NOTIFY serial {:02x?} is not the DUT's", notify.serial_number));
     }
+
     Ok(())
 }
 
@@ -394,30 +411,38 @@ fn test_rx_and_tx_wrapped(harness: &IpSecureHarness) -> Result<(), String> {
     let mut seen = 0u32;
     let mut last_seq = 0u64;
     let deadline = Instant::now() + MC_RECV;
+
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         let Some(frame) = recv_wrapper(&net, remaining) else { break };
+
         let (seq, inner) = unwrap_mc(&frame)?;
         if peek_service_type(&inner) != Ok(KNXnetIPServiceType::RoutingIndication) {
             return Err(format!("wrapped response is not Routing.ind: {:?}", peek_service_type(&inner)));
         }
+
         // The DUT synced to our clock — its timer values must be fresh
         // (within the sync tolerance) and non-decreasing.
         let now = clock.now();
         if seq + SYNC_TOLERANCE_MS < now.saturating_sub(SYNC_TOLERANCE_MS) {
             return Err(format!("response timer value {seq} is stale against {now}"));
         }
+
         if seq < last_seq {
             return Err(format!("response timer values not monotonic: {seq} after {last_seq}"));
         }
+
         last_seq = seq;
         seen += 1;
+
         if seen >= 2 {
             break;
         }
     }
+
     if seen == 0 {
         return Err("no wrapped Routing.ind response from DUT".into());
     }
+
     Ok(())
 }
 
@@ -489,11 +514,14 @@ fn test_timer_notify_advances(harness: &IpSecureHarness) -> Result<(), String> {
     // sequence information at (or beyond) the adopted value.
     let advanced = DutClock::from_observation(jumped + 50);
     send_descriptor_request(&net, &advanced)?;
+
     let frame = recv_wrapper(&net, MC_RECV).ok_or("no response after timer adoption")?;
+
     let (seq, _) = unwrap_mc(&frame)?;
     if seq + SYNC_TOLERANCE_MS < jumped {
         return Err(format!("response timer {seq} below the adopted value {jumped} — DUT did not sync forward"));
     }
+
     Ok(())
 }
 
@@ -505,25 +533,31 @@ fn test_update_notify_echo(harness: &IpSecureHarness) -> Result<(), String> {
     let clock = make_authentic(&net)?;
 
     let clock = advance_dut_clock(&net, &clock, 100_000)?;
+
     let outdated_serial: [u8; 6] = [0x00, 0xFC, 0xDE, 0xAD, 0xBE, 0xEF];
     let outdated_tag: [u8; 2] = [0x55, 0x66];
     let stale = clock.now() - 10_000;
     net.send_frame(&build_mc_wrapper(stale, outdated_serial, outdated_tag, &routing_indication(&cemi_t_connect())))?;
 
     let deadline = Instant::now() + MAX_FOLLOWER_UPDATE;
+
     loop {
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .ok_or("no update TIMER_NOTIFY within maxDelayTimeFollowerUpdateNotify")?;
+
         let Some(frame) = net.recv_from_dut(remaining) else { continue };
         let Some(notify) = parse_timer_notify(&frame) else { continue };
+
         if notify.serial_number == outdated_serial && notify.message_tag == outdated_tag {
             // A6: the echoed notify carries the DUT's *current* timer.
             let value = seq_to_u64(&notify.timer_value);
+
             let now = clock.now();
             if value + 2 * SYNC_TOLERANCE_MS < now {
                 return Err(format!("update notify timer {value} is stale against {now}"));
             }
+
             return Ok(());
         }
         // Other notifies (e.g. periodic with own serial) — keep waiting.
@@ -540,6 +574,7 @@ fn test_periodic_notify(harness: &IpSecureHarness) -> Result<(), String> {
     if notify.serial_number != IP_SECURE_SERIAL_NUMBER {
         return Err(format!("periodic TIMER_NOTIFY serial {:02x?} is not the DUT's", notify.serial_number));
     }
+
     Ok(())
 }
 

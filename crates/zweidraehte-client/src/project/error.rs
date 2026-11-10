@@ -1,6 +1,6 @@
 //! Project-operation errors, including adaptation from bus and product lowering.
 
-use crate::configuration::ErrorDetail;
+use crate::project::ErrorDetail;
 use zweidraehte_ets_files::archive::ProductLoadError;
 use zweidraehte_ets_files::product::ProductError;
 use zweidraehte_project::{NetId, ProjectDeviceId};
@@ -54,19 +54,16 @@ pub enum Error {
     #[error("unsupported: {0}")]
     Unsupported(ErrorDetail),
 
-    /// The status preview of one device does not compile.
-    #[error("could not compile `{device}` status")]
-    StatusPreview {
+    /// The download builder cannot build one device's download.
+    #[error("could not build the download of `{device}`")]
+    DownloadBuild {
         device: ProjectDeviceId,
         #[source]
-        source: crate::commissioning::CompileError,
+        source: super::DownloadBuildError,
     },
 
     #[error(transparent)]
     ProductConfiguration(#[from] zweidraehte_ets_files::runtime::configuration::ConfigurationError),
-
-    #[error("managed SIAT sender `{device}` at {address} needs loaded product and serial input before planning")]
-    MissingSenderInput { device: ProjectDeviceId, address: crate::IndividualAddress },
 
     #[error("product `{product}` has no selected installation Master Data")]
     MissingCatalog { product: String },
@@ -92,12 +89,13 @@ pub enum Error {
     #[error(transparent)]
     ProductFormat(#[from] ProductError),
 
+    /// A device's load or unload failed.
     #[error(transparent)]
-    Commissioning(#[from] crate::commissioning::CommissioningError),
+    Load(#[from] zweidraehte_download::LoadError),
 
-    /// The observer refused a prepared device before its first write.
-    #[error("the prepared program was not approved: {0}")]
-    Vetoed(crate::commissioning::CommissioningVeto),
+    /// The batch was cancelled before a device's operation.
+    #[error("programming was cancelled")]
+    Cancelled,
 
     #[error("the shared project store lock is poisoned")]
     ProjectStorePoisoned,
@@ -138,7 +136,7 @@ pub enum Error {
     MasterDataLoad(#[from] zweidraehte_ets_files::MasterDataError),
 
     #[error("cannot use Master Data for programming")]
-    Catalog(#[source] crate::commissioning::ProfileError),
+    Catalog(#[source] zweidraehte_download::ProfileError),
 
     #[error("product data: {0}")]
     ProductData(ErrorDetail),
@@ -148,9 +146,10 @@ pub type Result<T> = core::result::Result<T, Error>;
 
 // Preserve the established project error classification while lowering remains
 // usable without the project's storage and orchestration dependencies.
-impl From<crate::configuration::ConfigurationError> for Error {
-    fn from(error: crate::configuration::ConfigurationError) -> Self {
-        use crate::configuration::ConfigurationError;
+impl From<crate::project::ConfigurationError> for Error {
+    fn from(error: crate::project::ConfigurationError) -> Self {
+        use crate::project::ConfigurationError;
+
         match error {
             ConfigurationError::ProductData(detail) => Self::ProductData(detail),
         }

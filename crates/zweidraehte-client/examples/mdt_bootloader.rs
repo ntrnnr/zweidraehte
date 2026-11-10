@@ -233,6 +233,7 @@ async fn bsl_read_multipart(
         if seq >= max_seq {
             break;
         }
+
         seq += 1;
     }
 
@@ -276,6 +277,7 @@ fn parse_app_info(data: &[u8]) -> Result<AppInfo, Box<dyn std::error::Error>> {
 
     let num_blocks = data[19] as usize;
     let blocks_start = 20;
+
     let expected_len = blocks_start + num_blocks * 12;
 
     if data.len() < expected_len {
@@ -412,7 +414,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::parse();
 
     // Connect to the bus.
-    let bus = KnxBus::connect(&config.target.to_target()).await?;
+    let bus = KnxBus::connect(&config.target.to_target(None)?).await?;
     println!("Connected. Assigned address: {}, interface max APDU: {}", bus.assigned_address(), bus.max_apdu());
 
     // Dispatch the requested command.
@@ -435,6 +437,7 @@ async fn run_command(
             if data.is_empty() {
                 return Err("Empty state response".into());
             }
+
             let state = BslState::from_byte(data[0]);
             println!("Device state: {}", state);
         }
@@ -443,6 +446,7 @@ async fn run_command(
             let data = bsl_read_multipart(client, device, BslCmd::ReadBslInfo as u8).await?;
             print_hex_dump("BSL Info (raw)", &data);
             println!();
+
             match parse_bsl_info(&data) {
                 Ok(info) => print_bsl_info(&info),
                 Err(e) => eprintln!("Failed to parse BSL info: {}", e),
@@ -458,6 +462,7 @@ async fn run_command(
             let data = bsl_read_multipart(client, device, BslCmd::ReadAppInfo as u8).await?;
             print_hex_dump("App Info (raw)", &data);
             println!();
+
             match parse_app_info(&data) {
                 Ok(info) => print_app_info(&info),
                 Err(e) => eprintln!("Failed to parse app info: {}", e),
@@ -473,6 +478,7 @@ async fn run_command(
             // SwitchToBt only needs [0x00, 0x01] — no sequence number.
             let data = bsl_command(client, device, BslCmd::SwitchToBt as u8, 0, &[]).await?;
             println!("Switch to bootloader: OK");
+
             if !data.is_empty() {
                 println!("  Response data: {}", hex_bytes(&data));
             }
@@ -481,6 +487,7 @@ async fn run_command(
         Command::SwitchApp => {
             let data = bsl_command(client, device, BslCmd::SwitchToApp as u8, 0, &[]).await?;
             println!("Switch to application: OK");
+
             if !data.is_empty() {
                 println!("  Response data: {}", hex_bytes(&data));
             }

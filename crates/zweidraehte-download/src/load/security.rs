@@ -1,0 +1,536 @@
+//! Security reconciliation: bring a secure-capable device's Data Secure
+//! mode and tool key to what the project wants, before the download.
+//!
+//! Product support, the security the project wants and the security of the
+//! connection are three separate things. A secure-capable device may run
+//! with its mode off; then it is managed plainly and the build's secure-only
+//! controls are skipped. Reconciliation finds a key the device answers to,
+//! reads its mode and switches mode and key as needed:
+//!
+//! ```text
+//! connectionless identification (serial, replacement) -> already off? done
+//!   -> key trials: last loaded key, FDSK, project tool key
+//!   -> read mode -> off->on: enable, write tool key
+//!                   on->off: factory reset (erase 7), reconnect under the
+//!                            FDSK, IP Secure reset, mode off, FDSK as tool
+//!                            key
+//! ```
+//!
+//! Secrets are written only over the secured connection they are meant for;
+//! the interpreter keeps its own guard for secure-only controls.
+
+use zweidraehte_util::secret::SecretBytes;
+
+use super::{LoadCallbacks, LoadError, LoadRequest, read_serial};
+use crate::access::{AccessErrorKind, Credential, DeviceManagement, ObjectSelector};
+use crate::state::{DeviceProgrammingState, LoadedKey};
+
+/// The security interface object and its mode function property.
+const SECURITY_OBJECT: ObjectSelector = ObjectSelector::Type { object_type: 17, occurrence: 0 };
+const SECURITY_MODE: u16 = 51;
+/// `PID_SEQUENCE_NUMBER_SENDING`: the next sequence number the device
+/// sends with, six octets.
+const SEQUENCE_NUMBER_SENDING: u16 = 59;
+/// A device answers synchronisation requests at most this often.
+const SYNC_SPACING_MS: u32 = 1200;
+/// Factory reset keeping the individual address.
+const FACTORY_RESET_KEEP_ADDRESS: u8 = 7;
+/// The KNXnet/IP parameter object and its IP Secure properties: the
+/// service-family security function, the device authentication code, the
+/// password hashes and the tunnelling users.
+const IP_OBJECT: ObjectSelector = ObjectSelector::Type { object_type: 11, occurrence: 0 };
+const SECURED_SERVICE_FAMILIES: u16 = 94;
+const DEVICE_AUTHENTICATION_CODE: u16 = 92;
+const PASSWORD_HASHES: u16 = 93;
+const TUNNELLING_USERS: u16 = 97;
+/// The service families IP Secure can secure: device management (3),
+/// tunnelling (4) and routing (5).
+const IP_SECURE_FAMILIES: [u8; 3] = [3, 4, 5];
+/// The hash of the empty password, every password hash's factory value:
+/// `PBKDF2(HMAC-SHA256, "", "user-password.1.secure.ip.knx.org", 65536, 128)`.
+const EMPTY_PASSWORD_HASH: [u8; 16] =
+    [0xE9, 0xC3, 0x04, 0xB9, 0x14, 0xA3, 0x51, 0x75, 0xFD, 0x7D, 0x1C, 0x67, 0x3A, 0xB5, 0x2F, 0xE1];
+
+/// How the rest of the load connects, and whether erased data must be
+/// downloaded in full again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Reconciled {
+    pub credential: Credential,
+    pub reload_in_full: bool,
+}
+
+const PLAIN: Reconciled = Reconciled { credential: Credential::Plain, reload_in_full: false };
+
+/// Requested security configuration for the device.
+#[derive(Clone, Copy)]
+struct Wanted {
+    /// Whether the device is to run in secure mode. KNX IP Secure runs
+    /// over Data Secure management, so it needs the mode as much as
+    /// application security does.
+    secure: bool,
+    /// The tool key the project holds for the device.
+    tool_key: Option<[u8; 16]>,
+}
+
+/// The credential a device answered its identification under, and the key
+/// in it.
+struct Identified {
+    key: Option<[u8; 16]>,
+    credential: Credential,
+}
+
+/// Reconcile the device's security with the project's, leaving the
+/// connection closed, and say how the download connects.
+///
+/// Four phases, each of which may end the reconciliation: identify the
+/// device, settle one that already is as wanted, find the key another one
+/// answers to, and switch its mode and key.
+// TODO: network downloads' own initialization order, IP Secure, access
+// keys on secured connections, and the unexpected-key callback.
+pub(super) async fn reconcile<D: DeviceManagement, C: LoadCallbacks>(
+    device: &mut D,
+    request: LoadRequest<'_>,
+    state: &mut DeviceProgrammingState,
+    callbacks: &mut C,
+) -> Result<Reconciled, LoadError> {
+    if !secure_capable(request.device) {
+        return Ok(PLAIN);
+    }
+
+    let keys = &request.device.keys;
+    let wanted = Wanted {
+        secure: keys.application_security().is_some() || keys.ip_secure().is_some(),
+        tool_key: keys.tool_key().copied(),
+    };
+
+    let identified = identify(device, state, callbacks).await?;
+    if let Some(settled) = settle(device, state, &identified, wanted).await? {
+        return Ok(settled);
+    }
+
+    let Some(key) = find_key(device, request, state).await? else {
+        // A device that should run plainly, without an FDSK to reset it
+        // with, may simply answer plainly.
+        if !wanted.secure && keys.fdsk().is_none() {
+            device.connect(false, &Credential::Plain).await?;
+
+            device.disconnect().await?;
+            state.loaded_key = LoadedKey::None;
+
+            return Ok(PLAIN);
+        }
+
+        return Err(LoadError::KeyDidNotWork);
+    };
+
+    let reconciled = switch(device, request, state, key, wanted).await?;
+
+    // Later connections synchronise again; give the device its spacing.
+    device.delay(SYNC_SPACING_MS).await;
+
+    Ok(reconciled)
+}
+
+/// Phase 1: identify the device connectionlessly.
+///
+/// Under the key it was left with, where the project knows one, since a
+/// device in secure mode answers only under its key; otherwise, or when
+/// that key gets no answer, plainly. A device answering with another
+/// serial number than the one programmed before is a replacement; its
+/// predecessor's key is forgotten.
+async fn identify<D: DeviceManagement, C: LoadCallbacks>(
+    device: &mut D,
+    state: &mut DeviceProgrammingState,
+    callbacks: &mut C,
+) -> Result<Identified, LoadError> {
+    let mut identified = None;
+
+    if let Some(key) = state.loaded_key.key().copied() {
+        let credential = Credential::secure(key, state.serial_number);
+
+        match device.connect(true, &credential).await {
+            Ok(_) => identified = Some((Some(key), credential, read_serial(device).await.ok().flatten())),
+            Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {}
+            Err(error) => return Err(error.into()),
+        }
+
+        device.disconnect().await?;
+    }
+
+    let (key, credential, serial) = match identified {
+        Some(identified) => identified,
+        None => {
+            device.connect(true, &Credential::Plain).await?;
+
+            let serial = read_serial(device).await.ok().flatten();
+
+            device.disconnect().await?;
+            (None, Credential::Plain, serial)
+        }
+    };
+
+    let serial = serial.filter(|serial| *serial != [0; 6]);
+
+    if let (Some(previous), Some(current)) = (state.serial_number, serial)
+        && previous != current
+    {
+        if !callbacks.confirm_replacement(previous, current).await {
+            return Err(LoadError::ReplacementDeclined { previous, current });
+        }
+
+        state.loaded_key = LoadedKey::Unknown;
+        // TODO: forget the previous device's FDSK too, once the project
+        // keys FDSKs by serial number.
+    }
+
+    if serial.is_some() {
+        state.serial_number = serial;
+    }
+
+    Ok(Identified { key, credential })
+}
+
+/// Phase 2: settle a device the credential that identified it reaches as
+/// wanted. `None` when the device needs a key found or more than its mode
+/// switched.
+///
+/// Such a device needs at most its mode switched on: it runs plainly when
+/// it should, or is secured under the wanted tool key, the mode switched
+/// on over the same connection.
+async fn settle<D: DeviceManagement>(
+    device: &mut D,
+    state: &mut DeviceProgrammingState,
+    identified: &Identified,
+    wanted: Wanted,
+) -> Result<Option<Reconciled>, LoadError> {
+    if identified.key.is_none() && wanted.secure {
+        return Ok(None);
+    }
+
+    device.connect(true, &identified.credential).await?;
+
+    let mode = security_mode(device).await;
+
+    let settled = match (mode, identified.key) {
+        (Ok(false), _) if !wanted.secure => Some(None),
+        (Ok(on), Some(key)) if wanted.secure && wanted.tool_key.is_none_or(|wanted_key| wanted_key == key) => {
+            if !on {
+                set_security_mode(device, true).await?;
+            }
+
+            Some(Some(key))
+        }
+        _ => None,
+    };
+
+    device.disconnect().await?;
+
+    Ok(match settled {
+        Some(None) => {
+            state.loaded_key = LoadedKey::None;
+            Some(PLAIN)
+        }
+        Some(Some(key)) => {
+            state.loaded_key = LoadedKey::Key(SecretBytes::from(key));
+            device.delay(SYNC_SPACING_MS).await;
+
+            Some(Reconciled { credential: identified.credential.clone(), reload_in_full: false })
+        }
+        None => None,
+    })
+}
+
+/// Phase 3: find the key the device answers to, leaving the connection
+/// under it open. The candidates are the key the device was left with, its
+/// FDSK, then the project's tool key.
+///
+/// Each key is tried connectionlessly. With an access key to grant the
+/// switch, the device is then reached again connection-oriented, after the
+/// sync spacing; without one, the connectionless connection that found the
+/// key also switches the mode.
+async fn find_key<D: DeviceManagement>(
+    device: &mut D,
+    request: LoadRequest<'_>,
+    state: &DeviceProgrammingState,
+) -> Result<Option<[u8; 16]>, LoadError> {
+    for key in key_candidates(state, &request.device.keys) {
+        let credential = Credential::secure(key, state.serial_number);
+
+        match device.connect(true, &credential).await {
+            Ok(_) => {
+                if request.access_key.is_some() {
+                    device.disconnect().await?;
+                    device.delay(SYNC_SPACING_MS).await;
+                    device.connect(false, &credential).await?;
+                }
+
+                return Ok(Some(key));
+            }
+            Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {
+                let _ = device.disconnect().await;
+                device.delay(SYNC_SPACING_MS).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    Ok(None)
+}
+
+/// Phase 4: read the mode on the connection secured under `key` and
+/// switch mode and tool key to what is wanted, closing the connection.
+async fn switch<D: DeviceManagement>(
+    device: &mut D,
+    request: LoadRequest<'_>,
+    state: &mut DeviceProgrammingState,
+    key: [u8; 16],
+    wanted: Wanted,
+) -> Result<Reconciled, LoadError> {
+    let serial = state.serial_number;
+    let on = security_mode(device).await?;
+    let mut reconciled = PLAIN;
+
+    if wanted.secure {
+        if !on {
+            set_security_mode(device, true).await?;
+        }
+
+        let mut current = key;
+
+        if let Some(desired) = wanted.tool_key
+            && desired != key
+        {
+            device.write_tool_key(desired).await?;
+            current = desired;
+        }
+
+        // The sending sequence number is left alone: it is set only in the
+        // address load (`initialise`), never in a load of a device already
+        // at its address.
+        device.disconnect().await?;
+        state.loaded_key = LoadedKey::Key(SecretBytes::from(current));
+        reconciled.credential = Credential::secure(current, serial);
+    } else if on {
+        // Switching off erases the device: reset it to its FDSK, which
+        // then is the only key it answers to, switch the mode off and keep
+        // the FDSK as tool key. Everything erased is downloaded again.
+        let fdsk = request.device.keys.fdsk().copied().ok_or(LoadError::KeyDidNotWork)?;
+        let seconds = device.master_reset(FACTORY_RESET_KEEP_ADDRESS, 0).await?;
+
+        device.disconnect().await?;
+        device.delay(u32::from(seconds).max(3) * 1000).await;
+        device.connect(false, &Credential::secure(fdsk, serial)).await?;
+
+        if ip_secure_capable(request.device) {
+            disable_ip_security(device, Some(fdsk)).await;
+        }
+
+        set_security_mode(device, false).await?;
+        device.write_tool_key(fdsk).await?;
+
+        device.disconnect().await?;
+        state.loaded_key = LoadedKey::None;
+        reconciled.reload_in_full = true;
+    } else {
+        device.disconnect().await?;
+        state.loaded_key = LoadedKey::None;
+    }
+
+    Ok(reconciled)
+}
+
+/// Initialise the device's security on the connection that follows its
+/// address: unconditionally, not only where the device differs from the
+/// project.
+///
+/// `key` is the key the device synchronised under before it got its
+/// address; the connection is secured with it. Returns how the rest of the
+/// load connects.
+///
+/// - Without a key that worked, a device whose mode is off is plain and
+///   any recorded key is forgotten.
+/// - A project without a tool key switches the mode off: the FDSK becomes
+///   the tool key again and a factory reset (erase code 7) erases what the
+///   secured device held.
+/// - Otherwise the mode goes on, the project's tool key is written and the
+///   sending sequence number is raised to the default for `now`.
+// TODO: first try the FDSK on a connection of its own when no key
+// synchronised by system broadcast.
+pub(super) async fn initialise<D: DeviceManagement>(
+    device: &mut D,
+    request: LoadRequest<'_>,
+    state: &mut DeviceProgrammingState,
+    key: Option<[u8; 16]>,
+    found_by_serial: bool,
+    now: std::time::SystemTime,
+) -> Result<Credential, LoadError> {
+    let keys = &request.device.keys;
+    let serial = state.serial_number;
+
+    // A device found by its serial number that the project does not secure
+    // has its mode read first: the mode decides whether its FDSK is worth
+    // trying, and a failed read is ignored.
+    let wanted = keys.application_security().is_some() || keys.ip_secure().is_some();
+
+    if found_by_serial && !wanted {
+        let _ = security_mode(device).await;
+    }
+
+    if key.is_none() {
+        // Access denied to the mode means the device is secured under a key
+        // the project does not have; that is ignored here.
+        match security_mode(device).await {
+            Ok(false) => state.loaded_key = LoadedKey::None,
+            Ok(true) => {}
+            Err(LoadError::Access(error)) if error.kind == AccessErrorKind::WriteProtected => {}
+            Err(error) => return Err(error),
+        }
+
+        return Ok(Credential::Plain);
+    }
+
+    let Some(wanted) = keys.tool_key().copied() else {
+        if security_mode(device).await? {
+            if ip_secure_capable(request.device) {
+                disable_ip_security(device, keys.fdsk().copied()).await;
+            }
+
+            set_security_mode(device, false).await?;
+
+            if let Some(fdsk) = keys.fdsk().copied() {
+                device.write_tool_key(fdsk).await?;
+            }
+
+            let seconds = device.master_reset(FACTORY_RESET_KEEP_ADDRESS, 0).await?;
+            device.delay((u32::from(seconds) * 1000 / 2).max(5000)).await;
+        }
+
+        // The device is left without an active tool key; what follows
+        // reaches it plainly.
+        state.loaded_key = LoadedKey::None;
+
+        return Ok(Credential::Plain);
+    };
+
+    set_security_mode(device, true).await?;
+    device.write_tool_key(wanted).await?;
+    state.loaded_key = LoadedKey::Key(SecretBytes::from(wanted));
+
+    // Commissioning security restarts the device's sending sequence number
+    // where a factory reset left it, below what its receivers may have seen
+    // before. Raise it to the time-based default unless the device is known
+    // to have sent beyond that already.
+    let next = default_sending_sequence(now)?;
+
+    if next > state.last_valid_sequence.unwrap_or(0) + 1 {
+        device.write_property(SECURITY_OBJECT, SEQUENCE_NUMBER_SENDING, 1, 1, &next.to_be_bytes()[2..], true).await?;
+        state.last_valid_sequence = Some(next - 1);
+    }
+
+    Ok(Credential::secure(wanted, serial))
+}
+
+/// The default sending sequence number at `now`: the milliseconds since
+/// 2018-01-05 UTC. A clock outside 2^37 to 0xA0_0000_0000 milliseconds
+/// (mid 2022 to 2039) is refused rather than trusted.
+fn default_sending_sequence(now: std::time::SystemTime) -> Result<u64, LoadError> {
+    /// 2018-01-05T00:00:00Z as seconds since the Unix epoch.
+    const EPOCH_SECONDS: u64 = 1_515_110_400;
+
+    let milliseconds = now
+        .duration_since(std::time::UNIX_EPOCH + std::time::Duration::from_secs(EPOCH_SECONDS))
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+    if !(1 << 37..=0xA0_0000_0000).contains(&milliseconds) {
+        return Err(LoadError::Security(format!(
+            "the clock gives sending sequence number {milliseconds}, outside the plausible range"
+        )));
+    }
+
+    Ok(milliseconds)
+}
+
+/// Whether the device can run IP Secure: a secure-capable product whose IP
+/// configuration the tool manages.
+pub(super) fn ip_secure_capable(device: &crate::provider::Device) -> bool {
+    secure_capable(device) && super::tool_managed_ip_configuration(device)
+}
+
+/// Return a device's IP Secure to its factory state before its security
+/// mode goes off: every service family plain, the FDSK as device
+/// authentication code, no tunnelling users, and one password hash, that of
+/// the empty password. Each step is attempted on its own and a failure only
+/// skips it, since a device need not have every family or table.
+async fn disable_ip_security<D: DeviceManagement>(device: &mut D, fdsk: Option<[u8; 16]>) {
+    for family in IP_SECURE_FAMILIES {
+        let _ = device.function_property(IP_OBJECT, SECURED_SERVICE_FAMILIES, &[0, 0, family, 0], false).await;
+    }
+
+    // TODO: tell the caller when the FDSK is missing.
+    if let Some(fdsk) = fdsk {
+        let _ = device.write_property(IP_OBJECT, DEVICE_AUTHENTICATION_CODE, 1, 1, &fdsk, true).await;
+    }
+
+    let _ = device.write_property(IP_OBJECT, TUNNELLING_USERS, 0, 1, &[0, 0], true).await;
+
+    if device.write_property(IP_OBJECT, PASSWORD_HASHES, 0, 1, &[0, 1], true).await.is_ok() {
+        let _ = device.write_property(IP_OBJECT, PASSWORD_HASHES, 1, 1, &EMPTY_PASSWORD_HASH, true).await;
+    }
+}
+
+/// The keys a device may answer to, each once, in the order they are
+/// tried: the one it was left with, its FDSK, then the project's tool key.
+pub(super) fn key_candidates(
+    state: &DeviceProgrammingState,
+    keys: &crate::provider::ResolvedKeyMaterial,
+) -> Vec<[u8; 16]> {
+    let mut candidates = Vec::new();
+    for key in [state.loaded_key.key(), keys.fdsk(), keys.tool_key()].into_iter().flatten() {
+        if !candidates.contains(key) {
+            candidates.push(*key);
+        }
+    }
+
+    candidates
+}
+
+/// Whether the device's product supports Data Secure at all.
+pub(super) fn secure_capable(device: &crate::provider::Device) -> bool {
+    device.applications.first().is_some_and(|first| first.options.is_secure_enabled().value)
+}
+
+/// Whether the device's security mode is on: the mode function's state,
+/// return code 0 and a two-octet body whose second octet is the mode.
+async fn security_mode<D: DeviceManagement>(device: &mut D) -> Result<bool, LoadError> {
+    let reply = device.function_property(SECURITY_OBJECT, SECURITY_MODE, &[0, 0], true).await?;
+
+    match reply[..] {
+        [0, _, mode] => Ok(mode != 0),
+        _ => Err(LoadError::Security(format!("the security mode state is {reply:02X?}"))),
+    }
+}
+
+async fn set_security_mode<D: DeviceManagement>(device: &mut D, on: bool) -> Result<(), LoadError> {
+    let reply = device.function_property(SECURITY_OBJECT, SECURITY_MODE, &[0, 0, u8::from(on)], false).await?;
+    if reply.first() != Some(&0) {
+        return Err(LoadError::Security(format!("switching the security mode answered {reply:02X?}")));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn the_default_sending_sequence_counts_milliseconds_since_2018_01_05() {
+        let at = |seconds: u64| UNIX_EPOCH + Duration::from_secs(1_515_110_400 + seconds);
+
+        assert_eq!(default_sending_sequence(at(140_000_000)).expect("2022"), 140_000_000_000);
+
+        // Before mid 2022 or after 2039 the clock is not trusted.
+        assert!(default_sending_sequence(at(1)).is_err());
+        assert!(default_sending_sequence(at(700_000_000)).is_err());
+    }
+}

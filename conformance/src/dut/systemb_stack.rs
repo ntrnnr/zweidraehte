@@ -813,7 +813,9 @@ impl TestMemorySections<'_> {
             if offset != 0 || bytes.len() != region.len() {
                 return Err(SectionError::Malformed);
             }
+
             region.copy_from_slice(bytes);
+
             Ok(())
         })
     }
@@ -910,6 +912,10 @@ impl StackState for ConformanceState {
 
     fn identity(&self) -> &Self::Identity {
         self.inner.identity()
+    }
+
+    fn manufacturer_id(&self) -> u16 {
+        self.inner.manufacturer_id()
     }
 
     fn max_apdu_length(&self) -> u16 {

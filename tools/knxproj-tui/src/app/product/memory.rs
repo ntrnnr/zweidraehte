@@ -1,16 +1,16 @@
-//! Project checked parameter locations into the compiler's native address spaces.
-//! The editor owns labels and clipping; ETS evaluation owns parameter geometry.
+//! Show the download builder's image of the edited device, with parameter
+//! labels projected onto it. The editor owns labels and clipping; ETS
+//! evaluation owns parameter geometry, and the builder owns placement.
 
 use super::ProductEditor;
 use crate::app::ProjectContext;
-use zweidraehte_client::commissioning::{
-    ImageLocation, ImageRequirement, ImageSpace, NativeImageRegion, ObjectSelector, Occurrence, ProgramImage,
+use zweidraehte_client::project::{DownloadBuild, MaterializedDevice, product_object_flags};
+use zweidraehte_download::provider::ProgramSegment;
+use zweidraehte_download::provider::{
+    InstallationConfiguration, MembershipRole as ClientMembershipRole, ObjectMembership as ClientObjectMembership,
+    ResolvedKeyMaterial,
 };
-use zweidraehte_client::configuration::{
-    InstallationConfiguration, MaterializedDevice, MembershipRole as ClientMembershipRole,
-    ObjectMembership as ClientObjectMembership, ResolvedKeyMaterial,
-};
-use zweidraehte_client::project::product_object_flags;
+use zweidraehte_download::{AddressSpace, ResourceLocation};
 use zweidraehte_ets_files::product::ParameterLocation;
 use zweidraehte_ets_files::runtime::configuration::ObjectSetting;
 use zweidraehte_ets_files::schema::ModuleDef;
@@ -20,13 +20,12 @@ use zweidraehte_project::{MutableProjectState, ProjectDeviceId};
 pub(in crate::app) struct PreviewTarget {
     pub(in crate::app) device: MaterializedDevice,
     pub(in crate::app) id: ProjectDeviceId,
-    pub(in crate::app) address: zweidraehte_proto::address::IndividualAddress,
     pub(in crate::app) state: Option<MutableProjectState>,
 }
 
 #[derive(Debug)]
 pub(in crate::app) struct ConfigurationPreview {
-    image: ProgramImage,
+    build: DownloadBuild,
     annotations: ParameterAnnotations,
 }
 
@@ -35,8 +34,8 @@ pub(in crate::app) struct ConfigurationPreview {
 pub struct MemorySegment {
     /// Segment ID from XML
     pub id: String,
-    /// Native compiler address space, retaining every object selector.
-    pub placement: ImageSpace,
+    /// Where the segment starts; its `start` is [`Self::address`].
+    pub placement: ResourceLocation,
     /// Start address (for absolute) or offset (for relative)
     pub address: u32,
     /// Size in bytes (declared size)
@@ -64,45 +63,30 @@ impl MemorySegment {
     }
 }
 
-/// Human-readable name of a native compiler address space.
-pub(in crate::app) fn image_space_label(space: &ImageSpace) -> String {
-    let object_label = |object: &ObjectSelector| match object {
-        ObjectSelector::Index { index } => format!("object index {index}"),
-        ObjectSelector::Type { object_type, occurrence } => {
-            let occurrence = match occurrence {
-                Occurrence::Absent => "unspecified occurrence".to_owned(),
-                Occurrence::Zero => "occurrence 0".to_owned(),
-                Occurrence::Positive { value } => format!("occurrence {value}"),
-            };
-            format!("object type {object_type}, {occurrence}")
-        }
-    };
-    match space {
-        ImageSpace::StandardMemory => "memory".to_owned(),
-        ImageSpace::UserMemory => "user memory".to_owned(),
-        ImageSpace::RelativeMemory { object } => format!("relative to {}", object_label(object)),
-        ImageSpace::Property { object, property_id } => {
-            format!("{}, PID {property_id}", object_label(object))
-        }
-        ImageSpace::PropertyCount { object, property_id } => {
-            format!("{}, PID {property_id} array count", object_label(object))
-        }
-        ImageSpace::Pointer { resource_id } => format!("pointer {resource_id}"),
-        ImageSpace::LineCouplerFilter => "coupler filter".to_owned(),
-        ImageSpace::LineCouplerSlave => "coupler slave".to_owned(),
-    }
-}
+/// Human-readable name of the address space `location` lies in.
+pub(in crate::app) fn image_space_label(location: &ResourceLocation) -> String {
+    let object = location.object();
+    let property = location.property_id();
 
-pub fn image_requirements_label(requirements: &[ImageRequirement]) -> String {
-    requirements
-        .iter()
-        .map(|requirement| match requirement {
-            ImageRequirement::AssociationTableEntrySize { .. } => "association table row size".to_owned(),
-            ImageRequirement::DataSecurityMode => "current Data Secure mode".to_owned(),
-            _ => "device-specific live fact".to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    match location.space() {
+        AddressSpace::None => "no location".to_owned(),
+        AddressSpace::StandardMemory => "memory".to_owned(),
+        AddressSpace::UserMemory => "user memory".to_owned(),
+        AddressSpace::SystemProperty => format!("object index {object}, PID {property}"),
+        AddressSpace::AppProperty => format!("application object {object}, PID {property}"),
+        AddressSpace::Property => {
+            format!("object type {object}, occurrence {}, PID {property}", location.occurrence())
+        }
+        AddressSpace::RelativeMemory => format!("relative to load state machine {object}"),
+        AddressSpace::RelativeMemoryByObjectType => {
+            format!("relative to object type {object}, occurrence {}", location.occurrence())
+        }
+        AddressSpace::Pointer => format!("pointer {}", location.pointer_resource()),
+        AddressSpace::LcSlaveMemory => "coupler slave".to_owned(),
+        AddressSpace::LcFilterMemory => "coupler filter".to_owned(),
+        AddressSpace::Adc => "ADC".to_owned(),
+        AddressSpace::Constant => "constant".to_owned(),
+    }
 }
 
 /// Annotation for a memory region occupied by a parameter.
@@ -122,23 +106,24 @@ pub struct MemoryAnnotation {
 }
 
 #[derive(Debug)]
-pub(super) struct ParameterAnnotations(Vec<(ImageLocation, MemoryAnnotation)>);
+pub(super) struct ParameterAnnotations(Vec<(ResourceLocation, MemoryAnnotation)>);
 
 impl ParameterAnnotations {
-    pub(in crate::app) fn new(parameters: &[(ParameterLocation, String)], regions: &[NativeImageRegion]) -> Self {
+    pub(in crate::app) fn new(parameters: &[(ParameterLocation, String)], segments: &[ProgramSegment]) -> Self {
         Self(
             parameters
                 .iter()
                 .filter_map(|(parameter, name)| {
-                    // Parameters without a known width or a compiled segment have no
+                    // Parameters without a known width or a program segment have no
                     // memory span to display. Inventing a byte would mislabel the image.
                     if parameter.size_bits == 0 {
                         return None;
                     }
-                    let region =
-                        regions.iter().find(|region| region.source_id.as_deref() == Some(&parameter.code_segment))?;
-                    let offset = region.location.offset.checked_add(parameter.offset)?;
-                    Some((ImageLocation { space: region.location.space.clone(), offset }, MemoryAnnotation {
+
+                    let segment = segments.iter().find(|segment| segment.id == parameter.code_segment)?;
+                    let start = segment.location.start().checked_add(parameter.offset)?;
+
+                    Some((segment.location.with_start(start), MemoryAnnotation {
                         offset: 0,
                         bit_offset: parameter.bit_offset,
                         size_bits: parameter.size_bits,
@@ -150,24 +135,28 @@ impl ParameterAnnotations {
         )
     }
 
-    pub(in crate::app) fn for_region(&self, location: &ImageLocation, length: u32) -> Vec<MemoryAnnotation> {
-        let start = u64::from(location.offset) * 8;
+    pub(in crate::app) fn for_region(&self, location: &ResourceLocation, length: u32) -> Vec<MemoryAnnotation> {
+        let start = u64::from(location.start()) * 8;
         let end = start + u64::from(length) * 8;
         let mut annotations: Vec<_> = self
             .0
             .iter()
             .filter_map(|(source, annotation)| {
-                if source.space != location.space {
+                if !source.same_address_space(location) {
                     return None;
                 }
-                let source_start = u64::from(source.offset) * 8 + u64::from(annotation.bit_offset);
+
+                let source_start = u64::from(source.start()) * 8 + u64::from(annotation.bit_offset);
                 let source_end = source_start + u64::from(annotation.size_bits);
                 let overlap_start = start.max(source_start);
+
                 let overlap_end = end.min(source_end);
                 if overlap_start >= overlap_end {
                     return None;
                 }
+
                 let relative = overlap_start - start;
+
                 Some(MemoryAnnotation {
                     offset: (relative / 8) as u32,
                     bit_offset: (relative % 8) as u8,
@@ -177,6 +166,7 @@ impl ParameterAnnotations {
             })
             .collect();
         annotations.sort_by_key(|annotation| (annotation.offset, annotation.bit_offset));
+
         annotations
     }
 }
@@ -198,72 +188,55 @@ impl MemorySegment {
 }
 
 impl ProductEditor {
-    /// Rebuild memory segments from the Code section in the ApplicationProgram.
+    /// Rebuild memory segments from the builder's full-download image.
     pub(in crate::app) fn rebuild_memory_segments(&mut self, context: Option<&ProjectContext>) -> Option<String> {
         self.memory_dirty = false;
         self.view.memory_segments.clear();
-        self.view.memory_requirements.clear();
+        self.view.memory_message = None;
+
         let preview = match self.configuration_preview(context) {
             Ok(preview) => preview,
             Err(error) => {
-                return Some(format!("Cannot build configuration preview: {error}"));
+                let message = format!("Cannot build configuration preview: {error}");
+                self.view.memory_message = Some(message.clone());
+
+                return Some(message);
             }
         };
-        self.view.memory_requirements = preview.image.requirements().to_vec();
-        let message = if !self.view.memory_requirements.is_empty() {
-            Some(format!(
-                "Preview needs target observations: {}",
-                image_requirements_label(&self.view.memory_requirements)
-            ))
-        } else {
-            None
-        };
-        for (region, bytes) in preview.image.projected_regions() {
-            let id = region.display_id().into_owned();
-            let annotations = preview.annotations.for_region(&region.location, region.length);
+
+        // TODO: label the group tables, as the builder places them; the
+        // build exposes only the merged image.
+        for segment in preview.build.build.image.iter().flat_map(|image| image.segments()) {
+            let location = *segment.location();
+            let size = segment.size();
+            let program = preview
+                .build
+                .device
+                .applications
+                .iter()
+                .flat_map(|application| &application.segments)
+                .find(|program| program.location == location);
             self.view.memory_segments.push(MemorySegment {
-                id,
-                placement: region.location.space.clone(),
-                address: region.location.offset,
-                size: region.length,
-                memory_type: region.memory_type.clone(),
-                data: bytes.data().to_vec(),
-                mask: bytes.mask().to_vec(),
-                annotations,
+                id: program.map_or_else(|| image_space_label(&location), |program| program.id.clone()),
+                placement: location,
+                address: location.start(),
+                size,
+                memory_type: program.and_then(|program| program.memory_type.clone()),
+                data: segment.data().to_vec(),
+                // An unmasked segment defines every bit.
+                mask: segment.mask().map_or_else(|| vec![0xFF; segment.data().len()], <[u8]>::to_vec),
+                annotations: preview.annotations.for_region(&location, size),
                 annotation_index: Vec::new(),
             });
         }
 
-        for table in preview.image.table_spans() {
-            let target = self.view.memory_segments.iter_mut().find(|segment| {
-                segment.placement == table.location.space
-                    && table.location.offset >= segment.address
-                    && table.location.offset < segment.address.saturating_add(segment.data.len() as u32)
-            });
-            let Some(segment) = target else { continue };
-            let offset = table.location.offset.saturating_sub(segment.address);
-            segment.annotations.push(MemoryAnnotation {
-                offset,
-                bit_offset: 0,
-                name: format!("{:?} table", table.kind),
-                size_bits: u16::try_from(table.len.saturating_mul(8)).unwrap_or(u16::MAX),
-                param_id: String::new(),
-            });
-        }
+        self.view.memory_segments.sort_by_key(|segment| segment.placement);
 
-        self.view
-            .memory_segments
-            .sort_by(|left, right| (&left.placement, left.address).cmp(&(&right.placement, right.address)));
-
-        // Build the per-byte annotation lookup last: the synthetic table
-        // generators above may still extend a code segment's annotation
-        // list after the segment was pushed. First annotation in list
-        // order wins, matching the scan this index replaces (bit fields
-        // sharing a byte resolve to the lowest (offset, bit_offset)).
         for segment in &mut self.view.memory_segments {
             segment.rebuild_annotation_index();
         }
-        message
+
+        None
     }
 
     /// Materialize the editor's device as a download from its project would,
@@ -297,15 +270,19 @@ impl ProductEditor {
                 })
             })
             .collect();
+
         let mut base = InstallationConfiguration::new(address);
         base.object_memberships = object_memberships;
         base.max_apdu = authored_device.and_then(|device| device.max_apdu);
+
         // Project keys are intentionally absent from UI memory. The preview
         // redacts Security IO key spans when a caller supplies them; this
         // product view compiles the ordinary application image.
         base.security.serial_number = serial_number;
+
         let evaluated = self.view.device.evaluate(&object_settings).map_err(|error| error.to_string())?;
         let resolved = MaterializedDevice::from_evaluated(evaluated, base).map_err(|error| error.to_string())?;
+
         // The editor bound its product to the selected Master Data when it
         // was prepared, so the resolved device already carries that document.
         let keys = serial_number.map_or_else(ResolvedKeyMaterial::default, |serial| {
@@ -325,18 +302,20 @@ impl ProductEditor {
                 .cloned(),
             None => None,
         };
+
         let id = context.map_or_else(
             || ProjectDeviceId::new("standalone-product").expect("literal is an identifier"),
             |context| context.device.clone(),
         );
-        Ok(PreviewTarget { device, id, address, state })
+
+        Ok(PreviewTarget { device, id, state })
     }
 
     pub(in crate::app) fn configuration_preview(
         &self,
         context: Option<&ProjectContext>,
     ) -> Result<ConfigurationPreview, String> {
-        let PreviewTarget { device, id, address, state } = self.preview_target(context)?;
+        let PreviewTarget { device, id, state } = self.preview_target(context)?;
         let parameters = device
             .product()
             .parameters()
@@ -362,10 +341,13 @@ impl ProductEditor {
                 (location.clone(), name)
             })
             .collect::<Vec<(ParameterLocation, String)>>();
-        let image =
-            device.project_preview(&id, address, state.as_ref()).map_err(|error| crate::error_message(&error))?;
-        let annotations = ParameterAnnotations::new(&parameters, image.regions());
-        Ok(ConfigurationPreview { image, annotations })
+        let build = device.download_build(&id, state.as_ref()).map_err(|error| crate::error_message(&error))?;
+        let segments: Vec<ProgramSegment> =
+            build.device.applications.iter().flat_map(|application| application.segments.clone()).collect();
+
+        let annotations = ParameterAnnotations::new(&parameters, &segments);
+
+        Ok(ConfigurationPreview { build, annotations })
     }
 
     /// Build a display label for a module instance.
@@ -409,7 +391,6 @@ impl ProductEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zweidraehte_client::commissioning::ImageSpace;
 
     #[test]
     fn annotations_follow_native_placement_and_clip_across_region_boundaries() {
@@ -426,31 +407,32 @@ mod tests {
             },
             "[Kanal 1] Helligkeit".into(),
         )];
-        let native = NativeImageRegion {
-            source_id: Some("parameters".into()),
-            memory_type: None,
-            seed: vec![],
-            location: ImageLocation::standard_memory(0x1000),
-            length: 16,
-        };
-        let annotations = ParameterAnnotations::new(&locations, &[native]);
 
-        let whole = annotations.for_region(&ImageLocation::standard_memory(0x1000), 16);
+        let program = ProgramSegment {
+            id: "parameters".into(),
+            location: ResourceLocation::standard_memory(0x1000),
+            data: vec![0; 16],
+            mask: vec![0xFF; 16],
+            memory_type: None,
+        };
+        let annotations = ParameterAnnotations::new(&locations, &[program]);
+
+        let whole = annotations.for_region(&ResourceLocation::standard_memory(0x1000), 16);
         assert_eq!((whole[0].offset, whole[0].bit_offset, whole[0].size_bits), (2, 6, 12));
         assert_eq!(whole[0].name, "[Kanal 1] Helligkeit");
         assert_eq!(whole[0].param_id, "channel::level");
-        let left = annotations.for_region(&ImageLocation::standard_memory(0x1000), 3);
+
+        let left = annotations.for_region(&ResourceLocation::standard_memory(0x1000), 3);
         assert_eq!((left[0].offset, left[0].bit_offset, left[0].size_bits), (2, 6, 2));
-        let right = annotations.for_region(&ImageLocation::standard_memory(0x1003), 2);
+
+        let right = annotations.for_region(&ResourceLocation::standard_memory(0x1003), 2);
         assert_eq!((right[0].offset, right[0].bit_offset, right[0].size_bits), (0, 0, 10));
-        assert!(
-            annotations.for_region(&ImageLocation { space: ImageSpace::UserMemory, offset: 0x1000 }, 16).is_empty()
-        );
-        assert!(annotations.for_region(&ImageLocation::standard_memory(0x1005), 1).is_empty());
+        assert!(annotations.for_region(&ResourceLocation::memory(AddressSpace::UserMemory, 0x1000), 16).is_empty());
+        assert!(annotations.for_region(&ResourceLocation::standard_memory(0x1005), 1).is_empty());
 
         let mut segment = MemorySegment {
             id: "parameters".into(),
-            placement: ImageSpace::StandardMemory,
+            placement: ResourceLocation::standard_memory(0x1000),
             address: 0x1000,
             size: 16,
             memory_type: None,
@@ -460,6 +442,7 @@ mod tests {
             annotation_index: vec![],
         };
         segment.rebuild_annotation_index();
+
         assert_eq!(&segment.annotation_index[..6], &[u32::MAX, u32::MAX, 0, 0, 0, u32::MAX]);
     }
 }

@@ -218,19 +218,21 @@ pub fn build_sync_req_frame(
     msg.into_inner()
 }
 
-/// Build the serial-addressed system-broadcast S-A_Sync request used for
-/// initial commissioning with an FDSK.
+/// Build the serial-addressed broadcast S-A_Sync request used for initial
+/// commissioning with an FDSK.
 ///
 /// A factory device does not yet have a usable individual-address security
 /// context. Configuration Procedures §1.5.4.3.1 therefore selects it by
-/// serial number on system broadcast before enabling Security Mode and
-/// replacing the FDSK with the Tool Key.
-pub fn build_system_broadcast_sync_req_frame(
+/// serial number on a broadcast before enabling Security Mode and replacing
+/// the FDSK with the Tool Key. `sync` sets the SCF's SBC flag and whether the
+/// frame is a system broadcast.
+pub fn build_serial_sync_req_frame(
     source: IndividualAddress,
     serial: &[u8; 6],
     key: &[u8; 16],
     seq_nr_local: &[u8; 6],
     challenge: &[u8; 6],
+    sync: crate::security::SerialSync,
 ) -> Vec<u8> {
     use zweidraehte_proto::crypto::ccm;
     use zweidraehte_proto::crypto::scf::{SecureServiceType, SecurityControlField};
@@ -238,12 +240,18 @@ pub fn build_system_broadcast_sync_req_frame(
 
     let mut msg = new_frame(sync::FRAME_LEN, Priority::System);
     msg.set_source_addr(source);
-    msg.set_dest_addr(DestinationAddress::SystemBroadcast);
-    msg.set_tpci(Tpci::DataSystemBroadcast);
+
+    if sync.system_broadcast_frame {
+        msg.set_dest_addr(DestinationAddress::SystemBroadcast);
+        msg.set_tpci(Tpci::DataSystemBroadcast);
+    } else {
+        msg.set_dest_addr(DestinationAddress::Broadcast);
+        msg.set_tpci(Tpci::DataBroadcast);
+    }
 
     let scf_byte = SecurityControlField {
         service: SecureServiceType::SyncRequest,
-        system_broadcast: true,
+        system_broadcast: sync.sbc,
         confidentiality: true,
         tool_access: true,
     }
@@ -278,6 +286,35 @@ pub fn set_connected_seq(internal: &mut [u8], seq: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_serial_sync_request_takes_its_sbc_flag_and_frame_form_separately() {
+        use zweidraehte_proto::crypto::scf::SecurityControlField;
+        use zweidraehte_proto::messages::apdu::secure;
+
+        let build = |sbc, system_broadcast_frame| {
+            build_serial_sync_req_frame(
+                IndividualAddress::new(15, 15, 250),
+                &[0x00, 0xFA, 0, 0, 0, 1],
+                &[0x11; 16],
+                &[0, 0, 0, 0, 0, 1],
+                &[0x22; 6],
+                crate::security::SerialSync { sbc, system_broadcast_frame },
+            )
+        };
+
+        // A device reached only by system broadcasts, behind a coupler that
+        // converts: SBC set, ordinary broadcast frame.
+        let frame = build(true, false);
+        let message = KnxMessageBuffer::from_buffer(frame.as_slice());
+        assert_eq!(message.get_dest_addr(), DestinationAddress::Broadcast);
+        assert!(SecurityControlField::parse(frame[secure::SCF]).expect("SCF parses").system_broadcast);
+
+        let frame = build(false, true);
+        let message = KnxMessageBuffer::from_buffer(frame.as_slice());
+        assert_eq!(message.get_dest_addr(), DestinationAddress::SystemBroadcast);
+        assert!(!SecurityControlField::parse(frame[secure::SCF]).expect("SCF parses").system_broadcast);
+    }
 
     #[test]
     fn connected_seq_stamp_roundtrips() {

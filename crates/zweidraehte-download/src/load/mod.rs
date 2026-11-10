@@ -1,0 +1,1183 @@
+//! The load task: everything a download does around building and executing
+//! the procedure.
+//!
+//! ```text
+//! connect -> identify the exact mask -> authorize -> read serial and
+//! association width -> pre-download checks -> build -> execute -> record
+//! ```
+//!
+//! The builder alone works offline from explicit inputs. The load task owns
+//! what only a live device tells: its exact mask, its access level, the
+//! facts the builder's checks compare, and the programming state the device
+//! ends up in. State updates are staged by operation: a failure after the
+//! connection still returns what was learned up to it.
+//!
+//! TODO: APDU path negotiation and the differential stamp.
+
+use std::time::Duration;
+use zweidraehte_ets_files::MasterData;
+use zweidraehte_ets_files::schema::LoadControl;
+use zweidraehte_proto::address::IndividualAddress;
+
+use crate::access::{
+    AccessError, AccessErrorKind, AccessResult, Credential, DeviceManagement, MemorySpace, NetworkConfiguration,
+    ObjectSelector,
+};
+use crate::build::{BuildError, BuildInput, OnlineFacts};
+use crate::interp::{ExecutionError, PropertyTypes, Session, Target};
+use crate::location::AddressSpace;
+use crate::options::DownloadOptions;
+use crate::path::{CommunicationPath, Domain};
+use crate::pdt::PropertyDataType;
+use crate::profile::{DeviceAccess, DeviceProfile, ProfileError, ResourceFlavour, ResourceName};
+use crate::provider::Device;
+use crate::state::DeviceProgrammingState;
+
+mod coupler;
+mod network;
+mod partial;
+mod security;
+mod unload;
+pub use unload::{UnloadRequest, unload_device};
+#[cfg(test)]
+mod tests;
+
+/// The device object's serial number property.
+const SERIAL_NUMBER: u16 = 11;
+/// The key that grants an unprotected device's access level.
+const NO_KEY: u32 = 0xFFFF_FFFF;
+/// The worst access level a download may run at.
+const DOWNLOAD_LEVEL: u8 = 2;
+
+// ================================================================================
+// Inputs and outcome
+// ================================================================================
+
+/// What to load into which device.
+#[derive(Debug, Clone, Copy)]
+pub struct LoadRequest<'a> {
+    /// The configured device, from the provider.
+    pub device: &'a Device,
+    /// The Master Data the device's mask is looked up in.
+    pub master_data: &'a MasterData,
+    pub options: DownloadOptions,
+    /// The device's access key, where the project knows it: tried before
+    /// the unprotected key, and the key a locking download sets.
+    pub access_key: Option<u32>,
+    /// The domain of the interface the load reaches the bus through.
+    pub local: Domain,
+    /// The couplers between that interface and the device.
+    pub path: &'a CommunicationPath,
+    /// Whether the load reaches the bus by KNXnet/IP routing rather than
+    /// through an interface: changing the IP Secure configuration of a
+    /// device then changes the connection the load itself uses.
+    pub ip_routing: bool,
+}
+
+/// Current load or unload stage for progress reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LoadStage {
+    /// Giving the device its individual address.
+    Addressing,
+    /// Bringing the device's Data Secure state to the project's.
+    Security,
+    /// Connecting to the device and identifying its mask.
+    Connecting,
+    /// Authorizing and checking that the device can take the download.
+    Checking,
+    Building,
+    /// Running control `control` (from 0) of the procedure's `of`.
+    Executing {
+        control: usize,
+        of: usize,
+    },
+    /// Returning an unloaded device to its unloaded individual address.
+    ResettingAddress,
+}
+
+/// Progress notifications and operator decisions used during a load.
+#[allow(async_fn_in_trait)]
+pub trait LoadCallbacks {
+    /// The load reached `stage`. The default ignores it.
+    fn progress(&mut self, _stage: LoadStage) {}
+
+    /// The current time, from which a newly secured device's sending
+    /// sequence number is derived. The default reads the system clock; a
+    /// caller that must reproduce a load pins it.
+    fn now(&mut self) -> std::time::SystemTime {
+        std::time::SystemTime::now()
+    }
+
+    /// An access key for a device whose authorization without one grants
+    /// only `level`; `None` gives up.
+    async fn access_key(&mut self, level: u8) -> Option<u32>;
+
+    /// Whether a full download may replace the partial download a product
+    /// prefers, now that the device does not hold the configured program;
+    /// `false` cancels.
+    async fn confirm_full_download(&mut self) -> bool;
+
+    /// Whether the device answering with serial number `current` may be
+    /// programmed in place of the device `previous` that was programmed
+    /// before; `false` stops the load.
+    async fn confirm_replacement(&mut self, previous: [u8; 6], current: [u8; 6]) -> bool;
+
+    /// The load waits for the device's programming button, to give it
+    /// `address`, and has waited `waited` so far. Asked before every scan,
+    /// about once a second, starting at zero. The default waits
+    /// [`PROGRAMMING_MODE_WAIT`] and then stops.
+    async fn awaiting_programming_mode(
+        &mut self,
+        _address: IndividualAddress,
+        waited: Duration,
+    ) -> ProgrammingModeWait {
+        ProgrammingModeWait::until(waited, PROGRAMMING_MODE_WAIT)
+    }
+
+    /// Whether the device already answering at `address` may be unloaded
+    /// to free it; `false` stops the load.
+    async fn unload_conflicting_device(&mut self, address: IndividualAddress) -> bool;
+}
+
+/// How long the default [`LoadCallbacks::awaiting_programming_mode`] waits
+/// for the programming button.
+pub const PROGRAMMING_MODE_WAIT: Duration = Duration::from_secs(120);
+
+/// Whether a load waiting for a programming button goes on waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgrammingModeWait {
+    Continue,
+    /// Find the device by its known serial number instead. A device
+    /// without one fails as unsupported.
+    UseSerialNumber,
+    /// Give up; the load fails with [`LoadError::NoDeviceInProgrammingMode`].
+    Stop,
+    /// The user cancelled the wait; the load fails with
+    /// [`LoadError::ProgrammingModeWaitCancelled`].
+    Cancel,
+}
+
+impl ProgrammingModeWait {
+    /// Continue until `waited` reaches `limit`, then stop.
+    pub fn until(waited: Duration, limit: Duration) -> Self {
+        if waited < limit { Self::Continue } else { Self::Stop }
+    }
+}
+
+/// Callbacks that decline every decision.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoCallbacks;
+
+impl LoadCallbacks for NoCallbacks {
+    async fn access_key(&mut self, _level: u8) -> Option<u32> {
+        None
+    }
+
+    async fn confirm_full_download(&mut self) -> bool {
+        false
+    }
+
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
+        false
+    }
+
+    async fn unload_conflicting_device(&mut self, _address: IndividualAddress) -> bool {
+        false
+    }
+}
+
+/// No network access: every address service fails. For devices already at
+/// their address.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoNetwork;
+
+fn no_network<T>() -> AccessResult<T> {
+    Err(AccessError::new(AccessErrorKind::Failed, "no network access"))
+}
+
+impl NetworkConfiguration for NoNetwork {
+    async fn open_path(&mut self, _path: &crate::path::OpenedPath) -> AccessResult<()> {
+        no_network()
+    }
+
+    async fn close_for_system_broadcast(&mut self, _coupler: IndividualAddress) -> AccessResult<()> {
+        no_network()
+    }
+
+    async fn close_path(&mut self) -> AccessResult<()> {
+        no_network()
+    }
+
+    async fn programming_mode_devices(
+        &mut self,
+        _scan: crate::access::ProgrammingModeScan,
+        _wait_ms: u32,
+        _form: crate::path::BroadcastForm,
+    ) -> AccessResult<Vec<crate::access::ProgrammingModeDevice>> {
+        no_network()
+    }
+
+    async fn is_present(&mut self, _address: IndividualAddress) -> AccessResult<bool> {
+        no_network()
+    }
+
+    async fn address_of_serial(&mut self, _serial: [u8; 6]) -> AccessResult<Option<IndividualAddress>> {
+        no_network()
+    }
+
+    async fn write_address(&mut self, _address: IndividualAddress) -> AccessResult<()> {
+        no_network()
+    }
+
+    async fn write_domain(&mut self, _domain: crate::access::OpenMediumDomainAddress) -> AccessResult<()> {
+        no_network()
+    }
+
+    async fn synchronize_by_serial(
+        &mut self,
+        _serial: [u8; 6],
+        _current: IndividualAddress,
+        _key: [u8; 16],
+        _system_broadcast: bool,
+        _form: crate::path::BroadcastForm,
+    ) -> AccessResult<()> {
+        no_network()
+    }
+
+    async fn write_address_by_serial(
+        &mut self,
+        _serial: [u8; 6],
+        _address: IndividualAddress,
+        _key: Option<[u8; 16]>,
+    ) -> AccessResult<()> {
+        no_network()
+    }
+
+    async fn write_domain_by_serial(
+        &mut self,
+        _serial: [u8; 6],
+        _domain: crate::access::SerialDomainAddress,
+        _key: Option<[u8; 16]>,
+        _form: crate::path::BroadcastForm,
+    ) -> AccessResult<()> {
+        no_network()
+    }
+
+    async fn restart_device(&mut self, _address: IndividualAddress) -> AccessResult<()> {
+        no_network()
+    }
+
+    async fn read_sequence_number(
+        &mut self,
+        _peer: IndividualAddress,
+        _key: [u8; 16],
+        _serial: Option<[u8; 6]>,
+    ) -> AccessResult<u64> {
+        no_network()
+    }
+}
+
+/// Nonfatal condition encountered during a load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LoadWarning {
+    /// The device has a second application loaded although none is
+    /// configured.
+    UnassignedSecondApplicationLoaded,
+    /// The unassigned second application slot is in another load `state`
+    /// but identifies no program.
+    UnassignedSecondApplicationState { state: u8 },
+    /// Setting the access key of `level` failed; the device stays unlocked
+    /// at that level.
+    LockingFailed { level: u8 },
+}
+
+/// Why a load stopped.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum LoadError {
+    /// A management service failed outside the procedure.
+    #[error(transparent)]
+    Access(#[from] AccessError),
+    /// The device's mask has no usable profile.
+    #[error("profile of mask {mask}: {source}")]
+    Profile { mask: String, source: ProfileError },
+    /// The device reports another manufacturer than the program's.
+    #[error("the device's manufacturer {device:04X} is not the program's {program:04X}")]
+    IncompatibleManufacturer { device: u16, program: u16 },
+    /// No key grants an access level a download may use.
+    #[error("the device grants access level {level}; downloads need {DOWNLOAD_LEVEL} or better")]
+    AccessDenied { level: u8 },
+    /// A partial download found another program than the configured one.
+    #[error("the device does not hold the configured program: {reason}")]
+    DifferentApplicationLoaded { reason: String },
+    /// The device's KNX/IP domain address carries the backbone key, and no
+    /// key secures the system broadcast that would send it.
+    #[error("the KNX/IP domain address holds the backbone key and would be sent plainly")]
+    SecretOverPlainConnection,
+    /// No key opened a secured connection to a device that needs one.
+    #[error("no key opened a secured connection to the device")]
+    KeyDidNotWork,
+    /// The caller declined programming a replacement device.
+    #[error("the device {current:02X?} replaces {previous:02X?}, which the caller declined")]
+    ReplacementDeclined { previous: [u8; 6], current: [u8; 6] },
+    /// The device's security function answered unexpectedly.
+    #[error("security: {0}")]
+    Security(String),
+    /// No device was in programming mode to take the address.
+    #[error("no device is in programming mode")]
+    NoDeviceInProgrammingMode,
+    /// The caller cancelled the wait for the programming button.
+    #[error("waiting for the programming button was cancelled")]
+    ProgrammingModeWaitCancelled,
+    #[error("{count} devices are in programming mode; only one may be")]
+    MultipleDevicesInProgrammingMode { count: usize },
+    /// Another device answers at the address the configured one should get.
+    #[error("another device answers at {address}")]
+    AddressOccupied { address: IndividualAddress },
+    /// The device did not report the address written to it.
+    #[error("the device did not take address {address}")]
+    AddressNotAccepted { address: IndividualAddress },
+    /// The device restarted after it got its address and did not answer
+    /// at it again.
+    #[error("the device did not answer at {address} after its restart")]
+    DeviceGoneAfterRestart { address: IndividualAddress },
+    /// The device readdressed in programming mode still answers in it at
+    /// `address` after its restart.
+    #[error("the device at {address} did not leave programming mode")]
+    ProgrammingModeNotLeft { address: IndividualAddress },
+    /// No device answered with the stored serial number.
+    #[error("no device answers with serial number {serial:02X?}")]
+    DeviceNotFound { serial: [u8; 6] },
+    /// The load needs something not implemented.
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    /// The caller declined the full download that replaces a preferred
+    /// partial one.
+    #[error("the full download was declined")]
+    Cancelled,
+    #[error(transparent)]
+    Build(#[from] BuildError),
+    #[error(transparent)]
+    Execution(#[from] ExecutionError),
+}
+
+/// The state a load leaves, with how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadOutcome {
+    pub state: DeviceProgrammingState,
+    pub warnings: Vec<LoadWarning>,
+    /// The access key the caller supplied through
+    /// [`LoadCallbacks::access_key`] that authorized the device. A load
+    /// locks the device with it, so the caller keeps it.
+    pub supplied_access_key: Option<u32>,
+    pub result: Result<(), LoadError>,
+}
+
+// ================================================================================
+// The task
+// ================================================================================
+
+/// Load `request` into the device behind `device`, starting from `state`.
+pub async fn load_device<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
+    device: &mut D,
+    network: &mut N,
+    request: LoadRequest<'_>,
+    mut state: DeviceProgrammingState,
+    callbacks: &mut C,
+) -> LoadOutcome {
+    // A request without any option does nothing.
+    let mut warnings = Vec::new();
+
+    if request.options.is_empty() {
+        return LoadOutcome { state, warnings, supplied_access_key: None, result: Ok(()) };
+    }
+
+    // A failed load leaves the device's connection closed, as a completed
+    // one does.
+    let mut supplied_access_key = None;
+    let result = load(device, network, request, &mut state, &mut warnings, &mut supplied_access_key, callbacks).await;
+
+    if result.is_err() && device.is_connected() {
+        let _ = device.disconnect().await;
+    }
+
+    LoadOutcome { state, warnings, supplied_access_key, result }
+}
+
+async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
+    device: &mut D,
+    network: &mut N,
+    mut request: LoadRequest<'_>,
+    state: &mut DeviceProgrammingState,
+    warnings: &mut Vec<LoadWarning>,
+    supplied_access_key: &mut Option<u32>,
+    callbacks: &mut C,
+) -> Result<(), LoadError> {
+    // The stages below widen or narrow what is loaded as they learn about
+    // the device; `request.options` is always what is still to be done.
+    //
+    // A network download first gives the device its address, then runs
+    // the address session: security initialisation, identity
+    // and a restart that ends programming mode. That session settles the
+    // device's security, and loads an IP configuration the tool manages, so
+    // the application stage neither reconciles the one nor reloads the other.
+    // Over KNXnet/IP routing, a download that changes the IP configuration
+    // of an IP Secure device runs as a network download of the device at
+    // its address: the address session's sequence keeps the routing
+    // connection the configuration changes usable. The
+    // device is known to answer there, so its address is not checked.
+    let forced = request.ip_routing
+        && request.options.contains(DownloadOptions::IP_CONFIGURATION)
+        && request.options != DownloadOptions::APPLICATION
+        && !request.options.intersects(DownloadOptions::NETWORK_CONFIGURATION)
+        && security::ip_secure_capable(request.device);
+
+    if forced {
+        request.options |= DownloadOptions::NETWORK_CONFIGURATION;
+
+        if state.serial_number.is_some_and(|serial| serial != [0; 6]) {
+            request.options |= DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID;
+        }
+    }
+
+    let addressed = if request.options.intersects(DownloadOptions::NETWORK_CONFIGURATION) {
+        callbacks.progress(LoadStage::Addressing);
+
+        // The couplers on the way stay open while the device is found and
+        // addressed and through the address session that follows; they are
+        // closed whether that succeeds or not. A close that fails is not the
+        // load's failure: the couplers switch off by themselves after ten
+        // minutes.
+        let broadcasts = network::broadcasts(&request);
+        let opened = broadcasts.path.opens_any();
+
+        if opened {
+            network.open_path(&broadcasts.path).await?;
+        }
+
+        let session = async {
+            let addressed =
+                network::program_address(device, network, request, &broadcasts, state, !forced, callbacks).await?;
+            address_session(device, request, state, addressed, callbacks.now()).await
+        }
+        .await;
+
+        if opened {
+            let _ = network.close_path().await;
+        }
+
+        Some(session?)
+    } else {
+        None
+    };
+
+    if addressed.as_ref().is_some_and(|session| session.ip_configuration_loaded) {
+        request.options = request.options.without(DownloadOptions::IP_CONFIGURATION);
+    }
+
+    let application = DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION;
+    if !request.options.intersects(application) {
+        return Ok(());
+    }
+
+    // Bring the device's security to the project's first; it decides how
+    // every later connection is secured. Switching security off erases the
+    // device, so a partial download becomes a full one.
+    callbacks.progress(LoadStage::Security);
+
+    let reconciled = match &addressed {
+        Some(session) => security::Reconciled { credential: session.credential.clone(), reload_in_full: false },
+        None => security::reconcile(device, request, state, callbacks).await?,
+    };
+
+    let credential = reconciled.credential;
+
+    if reconciled.reload_in_full {
+        request.options |= application;
+    }
+
+    // A coupler running as another coupler type than configured is reset;
+    // an application download then loads in full.
+    let reset = coupler::verify_coupler_type(device, request, &credential).await;
+
+    if reset && request.options.intersects(DownloadOptions::PARAMETERS | DownloadOptions::GROUP_COMMUNICATION) {
+        request.options |= application;
+    }
+
+    // A device restarted by the address session is awaited only now, after
+    // the coupler check.
+    if let Some(session) = &addressed {
+        await_restart(device, network, request.device.individual_address, session).await?;
+    }
+
+    // Connect and identify the exact mask; the device answering at its
+    // address shows the address is loaded. From here on every stage and the
+    // procedure share one session, so what discovery finds is found once.
+    callbacks.progress(LoadStage::Connecting);
+
+    let facts = device.connect(false, &credential).await?;
+
+    state.individual_address_loaded = true;
+    state.used_max_apdu = Some(facts.max_apdu);
+
+    let mask = crate::interp::device_mask_id(device, facts).await?;
+    let profile = crate::build::device_profile(request.master_data, &mask, request.device)
+        .map_err(|source| LoadError::Profile { mask: mask.clone(), source })?;
+
+    if credential.is_secure() {
+        device.synchronize().await?;
+    }
+
+    let mut session = Session::new(credential);
+    session.connected(facts);
+
+    let property_types = PropertyTypes::from_master_data(request.master_data);
+    let mut target = Target::new(device, &profile, &property_types, session);
+
+    callbacks.progress(LoadStage::Checking);
+
+    let access = authorize(target.device, target.profile, request.access_key, callbacks).await?;
+    *supplied_access_key = access.and_then(|access| access.supplied_key());
+
+    let association_entry_size = association_entry_size(&mut target).await?;
+
+    if association_entry_size.is_some() {
+        state.association_entry_size = association_entry_size;
+    }
+
+    read_serial_number(&mut target, request.device, state).await?;
+    read_routing_apdu_length(&mut target, facts.descriptor).await?;
+
+    let options = choose_options(&mut target, request, warnings, callbacks).await?;
+
+    let online = OnlineFacts {
+        association_entry_size,
+        local_medium: Some(request.local.medium),
+        ..pre_download_checks(&mut target, request.device).await?
+    };
+
+    // TODO: validate the stored differential stamp here.
+    if let Some(Access { level, key: Some(key) }) = access
+        && (options.contains(DownloadOptions::LOCK_DEVICE) || key.supplied)
+    {
+        lock(target.device, level, key.value, warnings).await;
+    }
+
+    let peered = read_peer_sequences(network, request.device).await;
+    callbacks.progress(LoadStage::Building);
+
+    let built = crate::build(&BuildInput {
+        device: peered.as_ref().unwrap_or(request.device),
+        profile: target.profile,
+        options,
+        access: DeviceAccess::Remote,
+        online: &online,
+    })?;
+    let mut image = built.image.unwrap_or_default();
+
+    if let Some(procedure) = &built.procedure {
+        target
+            .execute(procedure, &mut image, &mut |control, of| callbacks.progress(LoadStage::Executing { control, of }))
+            .await?;
+    }
+
+    if target.session.is_connected() {
+        target.device.disconnect().await?;
+    }
+
+    record_success(state, options);
+
+    Ok(())
+}
+
+/// The options a download runs with after partial eligibility.
+///
+/// An explicit partial download needs a device holding the configured
+/// program. A full download of a product that prefers partial downloads
+/// runs as one when the device holds the program; otherwise it stays full,
+/// after the caller confirms where the product asks for that.
+// TODO: products that forbid partial downloads (`LegacyNoPartialDownload`).
+async fn choose_options<D: DeviceManagement, C: LoadCallbacks>(
+    target: &mut Target<'_, D>,
+    request: LoadRequest<'_>,
+    warnings: &mut Vec<LoadWarning>,
+    callbacks: &mut C,
+) -> Result<DownloadOptions, LoadError> {
+    let options = request.options;
+    let partial = DownloadOptions::PARAMETERS | DownloadOptions::GROUP_COMMUNICATION;
+    let full = options.contains(DownloadOptions::FULL_APPLICATION);
+
+    let Some(first) = request.device.applications.first() else { return Ok(options) };
+
+    let prefers_partial = full && first.options.prefer_partial_download_if_application_loaded().value;
+    if !(prefers_partial || (!full && options.intersects(partial))) {
+        return Ok(options);
+    }
+
+    match partial::eligibility(target, request.device).await? {
+        Ok(accepted) => {
+            warnings.extend(accepted);
+            Ok(if full { options.without(DownloadOptions::FULL_APPLICATION) } else { options })
+        }
+        Err(reason) if !full => Err(LoadError::DifferentApplicationLoaded { reason }),
+        Err(_) => {
+            if first.options.prompt_before_full_download().value && !callbacks.confirm_full_download().await {
+                return Err(LoadError::Cancelled);
+            }
+
+            Ok(options)
+        }
+    }
+}
+
+/// What a completed application download proves the device now holds.
+fn record_success(state: &mut DeviceProgrammingState, options: DownloadOptions) {
+    state.medium_config_loaded = true;
+
+    if options.intersects(
+        DownloadOptions::FULL_APPLICATION | DownloadOptions::PARAMETERS | DownloadOptions::GROUP_COMMUNICATION,
+    ) {
+        state.application_program_loaded = true;
+    }
+
+    if options.contains(DownloadOptions::PARAMETERS) {
+        state.parameters_loaded = true;
+    }
+
+    if options.contains(DownloadOptions::GROUP_COMMUNICATION) {
+        state.communication_part_loaded = true;
+    }
+}
+
+// ================================================================================
+// Stages
+// ================================================================================
+
+/// Access key and its source.
+#[derive(Debug, Clone, Copy)]
+struct Key {
+    value: u32,
+    /// Whether the caller supplied it during this load; such a key also
+    /// locks the device.
+    supplied: bool,
+}
+
+/// The access level a download runs at, with the device's access key when
+/// one is known; the unprotected key is none.
+#[derive(Debug, Clone, Copy)]
+struct Access {
+    level: u8,
+    key: Option<Key>,
+}
+
+impl Access {
+    fn supplied_key(self) -> Option<u32> {
+        self.key.filter(|key| key.supplied).map(|key| key.value)
+    }
+}
+
+/// Masks with access levels need level 2 or better. The project's key is
+/// tried first, then the unprotected key, then one the caller supplies.
+async fn authorize<D: DeviceManagement, C: LoadCallbacks>(
+    device: &mut D,
+    profile: &DeviceProfile,
+    project_key: Option<u32>,
+    callbacks: &mut C,
+) -> Result<Option<Access>, LoadError> {
+    if profile.authorize_levels() == 0 {
+        return Ok(None);
+    }
+
+    let mut best = None::<u8>;
+
+    for value in project_key.into_iter().chain((project_key != Some(NO_KEY)).then_some(NO_KEY)) {
+        let level = device.authorize(value).await?;
+        best = Some(best.map_or(level, |best| best.min(level)));
+
+        if level <= DOWNLOAD_LEVEL {
+            let key = project_key.map(|value| Key { value, supplied: false });
+
+            return Ok(Some(Access { level, key }));
+        }
+    }
+
+    let level = best.expect("the unprotected key is always tried");
+    if let Some(value) = callbacks.access_key(level).await {
+        let level = device.authorize(value).await?;
+        if level <= DOWNLOAD_LEVEL {
+            return Ok(Some(Access { level, key: Some(Key { value, supplied: true }) }));
+        }
+
+        return Err(LoadError::AccessDenied { level });
+    }
+
+    Err(LoadError::AccessDenied { level })
+}
+
+/// Set the access key of every level from the granted one to the download
+/// level, so the device is protected after the download. A failed key
+/// write is reported and the download continues.
+async fn lock<D: DeviceManagement>(device: &mut D, granted: u8, key: u32, warnings: &mut Vec<LoadWarning>) {
+    for level in granted..=DOWNLOAD_LEVEL {
+        if device.write_key(level, key).await.is_err() {
+            warnings.push(LoadWarning::LockingFailed { level });
+        }
+    }
+}
+
+/// Address-session results needed by the application stage.
+#[derive(Debug, Clone)]
+struct AddressSession {
+    /// How the rest of the load connects.
+    credential: Credential,
+    /// The restart time a master reset announced; `None` after a plain
+    /// restart.
+    restart_seconds: Option<u16>,
+    /// Whether the session loaded the IP configuration the tool manages,
+    /// which the application stage then leaves out.
+    ip_configuration_loaded: bool,
+}
+
+/// The connection that follows the address in a network load: secured by
+/// the key that synchronised, if any, it
+/// initialises a secure-capable device's security, reads the device's
+/// identity and restarts the device, which ends programming mode.
+async fn address_session<D: DeviceManagement>(
+    device: &mut D,
+    request: LoadRequest<'_>,
+    state: &mut DeviceProgrammingState,
+    addressed: network::Addressed,
+    now: std::time::SystemTime,
+) -> Result<AddressSession, LoadError> {
+    let capable = security::secure_capable(request.device);
+    let opening = addressed.key.map_or(Credential::Plain, |key| Credential::secure(key, addressed.serial));
+    let facts = device.connect(false, &opening).await?;
+
+    if opening.is_secure() {
+        device.synchronize().await?;
+    }
+
+    let credential = if capable {
+        security::initialise(device, request, state, addressed.key, addressed.serial.is_some(), now).await?
+    } else {
+        Credential::Plain
+    };
+
+    let mask = crate::interp::device_mask_id(device, facts).await?;
+    let profile = crate::build::device_profile(request.master_data, &mask, request.device)
+        .map_err(|source| LoadError::Profile { mask: mask.clone(), source })?;
+
+    let mut session = Session::new(credential.clone());
+    session.connected(facts);
+
+    let property_types = PropertyTypes::from_master_data(request.master_data);
+    let mut target = Target::new(device, &profile, &property_types, session);
+    read_serial_number(&mut target, request.device, state).await?;
+
+    // An IP device, and any whose IP configuration the tool manages,
+    // reports its MAC address (the IP object's PID 64).
+    let tool_managed_ip = tool_managed_ip_configuration(request.device);
+
+    if facts.descriptor >> 12 == IP_MASK_FAMILY || tool_managed_ip {
+        target.read_resource(&crate::ResourceLocation::property(IP_OBJECT, 0, MAC_ADDRESS, 0), 6).await?;
+    }
+
+    read_routing_apdu_length(&mut target, facts.descriptor).await?;
+
+    if request.options.contains(DownloadOptions::PL_REPEATER_CONFIGURATION) {
+        load_pl_repeater_configuration(&mut target, &request.device.topology).await?;
+    }
+
+    // The IP configuration the tool manages is loaded on this connection,
+    // before the restart that applies it: the IP-configuration-only build
+    // without its own restart, reset or disconnect, and without the
+    // pre-download checks of an application download.
+    if tool_managed_ip {
+        let built = crate::build(&BuildInput {
+            device: request.device,
+            profile: target.profile,
+            options: DownloadOptions::IP_CONFIGURATION,
+            access: DeviceAccess::Remote,
+            online: &OnlineFacts { local_medium: Some(request.local.medium), ..Default::default() },
+        })?;
+
+        if let Some(mut procedure) = built.procedure {
+            procedure.retain(|control| {
+                !matches!(
+                    control.as_record(),
+                    Some(
+                        LoadControl::LdCtrlRestart(_)
+                            | LoadControl::LdCtrlMasterReset(_)
+                            | LoadControl::LdCtrlDisconnect(_)
+                    )
+                )
+            });
+
+            let mut image = built.image.unwrap_or_default();
+            target.execute(&procedure, &mut image, &mut |_, _| {}).await?;
+        }
+    }
+
+    // A secure-capable product, or a mask that confirms its restart, is
+    // restarted by a master reset that erases nothing (erase code 1).
+    let restart_seconds = if capable || target.profile.supports_confirmed_restart() {
+        Some(target.device.master_reset(1, 0).await?)
+    } else {
+        target.device.restart().await?;
+        None
+    };
+
+    target.device.disconnect().await?;
+
+    Ok(AddressSession { credential, restart_seconds, ip_configuration_loaded: tool_managed_ip })
+}
+
+/// Whether the tool manages the device's IP configuration: an IP-enabled
+/// program whose configuration is the tool's, with one in the project.
+pub(super) fn tool_managed_ip_configuration(device: &Device) -> bool {
+    device.topology.ip.is_some()
+        && device.applications.first().is_some_and(|first| {
+            first.options.ip_configuration().value == zweidraehte_ets_files::product::IpConfigurationMode::Tool
+        })
+}
+
+/// Wait for a restarted device at `address`: not pinged for 1.2 s, then
+/// until it answers, for at least 20 s or twice the restart time it
+/// announced, and at least 70 s for a device that restarts into a new IP
+/// configuration.
+async fn await_restart<D: DeviceManagement, N: NetworkConfiguration>(
+    device: &mut D,
+    network: &mut N,
+    address: IndividualAddress,
+    session: &AddressSession,
+) -> Result<(), LoadError> {
+    let floor_ms = if session.ip_configuration_loaded { 70_000 } else { 20_000 };
+
+    let limit_ms =
+        session.restart_seconds.map_or(floor_ms, |seconds| (2 * (u32::from(seconds) + 1) * 1000).max(floor_ms));
+    let mut waited_ms = RESTART_PING_DELAY_MS;
+    device.delay(RESTART_PING_DELAY_MS).await;
+
+    while !network.is_present(address).await? {
+        if waited_ms >= limit_ms {
+            return Err(LoadError::DeviceGoneAfterRestart { address });
+        }
+
+        device.delay(RESTART_PING_INTERVAL_MS).await;
+        waited_ms += RESTART_PING_INTERVAL_MS;
+    }
+
+    Ok(())
+}
+
+/// Application programs whose devices' serial number is never read during
+/// a load.
+const NEVER_READ_SERIAL_NUMBER: &[&str] = &[
+    "M-004E_A-0002-11",
+    "M-004E_A-0003-10",
+    "M-004E_A-0003-20",
+    "M-004E_A-0020-10",
+    "M-004E_A-0020-20",
+    "M-004E_A-0030-10",
+    "M-004E_A-0101-13",
+    "M-004E_A-1001-20",
+];
+
+/// Record the serial number the device reports, where the mask has one and
+/// the product allows reading it.
+async fn read_serial_number<D: DeviceManagement>(
+    target: &mut Target<'_, D>,
+    configured: &Device,
+    state: &mut DeviceProgrammingState,
+) -> Result<(), LoadError> {
+    if reads_serial_number(configured)
+        && let Some(serial) = read_resource(target, ResourceName::DeviceSerialNumber, true)
+            .await?
+            .and_then(|bytes| <[u8; 6]>::try_from(bytes).ok())
+    {
+        state.serial_number = Some(serial);
+    }
+
+    Ok(())
+}
+
+/// Read how long a frame the device passes on, where its mask reports it.
+/// The TP1 line-coupler masks 0900, 0910, 0911 and 1900 are never asked.
+// TODO: bound the APDU length by it and the path's other routers.
+async fn read_routing_apdu_length<D: DeviceManagement>(
+    target: &mut Target<'_, D>,
+    descriptor: u16,
+) -> Result<(), LoadError> {
+    if !matches!(descriptor, 0x0900 | 0x0910 | 0x0911 | 0x1900) {
+        read_resource(target, ResourceName::MaxRoutingApduLength, true).await?;
+    }
+
+    Ok(())
+}
+
+/// Whether the device's serial number may be read at all.
+fn reads_serial_number(device: &Device) -> bool {
+    device
+        .applications
+        .first()
+        .is_none_or(|first| !NEVER_READ_SERIAL_NUMBER.iter().any(|prefix| first.id.starts_with(prefix)))
+}
+
+/// The medium nibble of a KNX/IP mask (5xxx).
+const IP_MASK_FAMILY: u16 = 5;
+
+/// The KNXnet/IP parameter object and its MAC address property.
+const IP_OBJECT: u16 = 11;
+const MAC_ADDRESS: u16 = 64;
+
+/// How long a restarted device is left alone before it is pinged, and how
+/// often it is pinged then.
+const RESTART_PING_DELAY_MS: u32 = 1200;
+const RESTART_PING_INTERVAL_MS: u32 = 1000;
+
+/// Switch the device's programming mode off. A memory byte is the BCU
+/// system status: only its programming-mode bit changes, and bit 7 keeps
+/// the byte's even parity. A property holds the mode alone.
+async fn leave_programming_mode<D: DeviceManagement>(target: &mut Target<'_, D>) -> Result<(), LoadError> {
+    let Some(location) =
+        target.profile.remote_resource(ResourceName::ProgrammingMode).and_then(|resource| resource.location)
+    else {
+        return Ok(());
+    };
+
+    match location.space() {
+        AddressSpace::StandardMemory => {
+            let status = target.device.read_memory(MemorySpace::Standard, location.start(), 1, false).await?;
+            let mut value = status.first().copied().unwrap_or(0) & !(0x80 | 0x01);
+
+            if !value.count_ones().is_multiple_of(2) {
+                value |= 0x80;
+            }
+
+            if status.first() != Some(&value) {
+                target.device.write_memory(MemorySpace::Standard, location.start(), &[value], true, false).await?;
+            }
+        }
+        space => {
+            if let Some(object) = property_selector(space, location.object(), location.occurrence()) {
+                target.device.write_property(object, location.property_id(), 1, 1, &[0], true).await?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Patch the power-line configuration byte of a BCU1 PL device during the
+/// address session (`build::pl::pl_repeater_patch`); the other bits stay as
+/// the device has them. The byte is written, and verified, even when it
+/// does not change.
+async fn load_pl_repeater_configuration<D: DeviceManagement>(
+    target: &mut Target<'_, D>,
+    topology: &crate::provider::TopologyConfiguration,
+) -> Result<(), LoadError> {
+    let Some(resource) = target.profile.remote_resource(ResourceName::ReConfig) else { return Ok(()) };
+    let Some(location) = resource.location else { return Ok(()) };
+
+    if resource.flavour != Some(ResourceFlavour::ReConfigBcu1Pl) {
+        return Ok(());
+    }
+
+    let current = target.read_resource(&location, 1).await?;
+    let value = crate::build::pl::pl_repeater_patch(current.first().copied().unwrap_or(0), topology);
+
+    match location.space() {
+        AddressSpace::StandardMemory => {
+            target.device.write_memory(MemorySpace::Standard, location.start(), &[value], true, false).await?;
+        }
+        space => match property_selector(space, location.object(), location.occurrence()) {
+            Some(object) => {
+                let start = 1 + u16::try_from(location.start()).expect("a property element index fits 16 bits");
+                target.device.write_property(object, location.property_id(), start, 1, &[value], true).await?;
+            }
+            None => {
+                return Err(LoadError::Unsupported(format!("writing the power-line configuration in {space:?}")));
+            }
+        },
+    }
+
+    Ok(())
+}
+
+/// The device object's serial number, where the device has one. Security
+/// reconciliation reads it before the mask is known; later stages read the
+/// mask's serial-number resource.
+pub(super) async fn read_serial<D: DeviceManagement>(device: &mut D) -> Result<Option<[u8; 6]>, LoadError> {
+    match device.read_property(ObjectSelector::Index(0), SERIAL_NUMBER, 1, 1, 6).await {
+        Ok(bytes) => Ok(bytes.try_into().ok()),
+        Err(error) if error.kind == AccessErrorKind::ResourceUnavailable => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The configured device with the current sending sequence number of each
+/// secure peer that answers in its SIAT; `None` when it has no peers.
+///
+/// A peer that does not answer keeps the sequence number the project
+/// recorded, so an absent peer never stops the load.
+async fn read_peer_sequences<N: NetworkConfiguration>(network: &mut N, configured: &Device) -> Option<Device> {
+    configured.keys.application_security()?;
+
+    if configured.keys.secure_peers().is_empty() {
+        return None;
+    }
+
+    let mut device = configured.clone();
+
+    for peer in configured.keys.secure_peers() {
+        let Ok(key) = peer.tool_key.key16() else { continue };
+        let Ok(next) = network.read_sequence_number(peer.address, key, peer.serial_number).await else { continue };
+
+        // The SIAT holds the last valid number, one below the next one the
+        // peer sends.
+        // TODO: confirm against a peer that answers; such a read has only
+        // been seen failing.
+        if let Some(security) = device.keys.application_security_mut() {
+            security.set_last_valid_sequence(peer.address, next.saturating_sub(1));
+        }
+    }
+
+    Some(device)
+}
+
+/// The width of one association table entry, for masks whose table may
+/// have two- or four-octet entries (System B): the type of the table
+/// object's table property (`PID_TABLE`), `PDT_GENERIC_02` or
+/// `PDT_GENERIC_04`. Other masks have a fixed row format.
+async fn association_entry_size<D: DeviceManagement>(target: &mut Target<'_, D>) -> Result<Option<u8>, LoadError> {
+    const TABLE: u16 = 23;
+
+    if !target.profile.may_have_4_byte_association_entries() {
+        return Ok(None);
+    }
+
+    let Some(location) =
+        target.profile.remote_resource(ResourceName::GroupAssociationTable).and_then(|resource| resource.location)
+    else {
+        return Ok(None);
+    };
+
+    let object = match location.space() {
+        AddressSpace::RelativeMemory | AddressSpace::SystemProperty => ObjectSelector::Index(location.object()),
+        AddressSpace::RelativeMemoryByObjectType | AddressSpace::Property => {
+            ObjectSelector::Type { object_type: location.object(), occurrence: location.occurrence() }
+        }
+        _ => return Ok(None),
+    };
+
+    let pdt = target.property_type(object, TABLE).await?;
+
+    Ok(match PropertyDataType(pdt) {
+        PropertyDataType::GENERIC_02 => Some(2),
+        PropertyDataType::GENERIC_04 => Some(4),
+        _ => None,
+    })
+}
+
+/// The selector of a property-located resource, `None` for memory.
+fn property_selector(space: AddressSpace, object: u16, occurrence: u16) -> Option<ObjectSelector> {
+    match space {
+        AddressSpace::SystemProperty => Some(ObjectSelector::Index(object)),
+        AddressSpace::Property => Some(ObjectSelector::Type { object_type: object, occurrence }),
+        _ => None,
+    }
+}
+
+/// The pre-download checks' reads, in order: the manufacturer, the current
+/// application identifier for products that patch it, and the hardware
+/// configuration the build compares.
+async fn pre_download_checks<D: DeviceManagement>(
+    target: &mut Target<'_, D>,
+    configured: &Device,
+) -> Result<OnlineFacts, LoadError> {
+    let mut online = OnlineFacts::default();
+
+    let Some(first) = configured.applications.first() else { return Ok(online) };
+
+    // The device's manufacturer must be the program's. Two legacy
+    // manufacturer IDs stand for the plain ones.
+    // TODO: manufacturers of one Master Data compatibility group.
+    if !first.options.legacy_do_not_check_manufacturer_id().value
+        && let Some(reported) = read_resource(target, ResourceName::DeviceManufacturerId, true).await?
+        && !reported.is_empty()
+    {
+        // A one-octet resource (BCU 1) holds the identifier's low octet.
+        let id = first.identity.application_id;
+
+        let (device_id, program) = match reported[..] {
+            [low] => (u16::from(low), u16::from(id[1])),
+            [high, low, ..] => (u16::from_be_bytes([high, low]), u16::from_be_bytes([id[0], id[1]])),
+            [] => unreachable!("checked non-empty"),
+        };
+
+        let device_id = match device_id {
+            0xABB2 => 0x0002,
+            0xABB7 => 0x0007,
+            other => other,
+        };
+        if device_id != program {
+            return Err(LoadError::IncompatibleManufacturer { device: device_id, program });
+        }
+    }
+
+    // Products that announce the device's manufacturer in their task
+    // segment need its current application identifier.
+    // TODO: the original-manufacturer acceptance of a five-byte identifier.
+    if first.options.legacy_patch_manufacturer_id_in_task_segment().value {
+        online.application_id = read_resource(target, ResourceName::ApplicationId, true).await?;
+    }
+
+    for (slot, name) in online.hardware_config.iter_mut().zip([
+        ResourceName::HardwareConfig1,
+        ResourceName::HardwareConfig2,
+        ResourceName::HardwareConfig3,
+        ResourceName::HardwareConfig4,
+    ]) {
+        *slot = read_resource(target, name, true).await?;
+    }
+
+    Ok(online)
+}
+
+/// Read a mask resource; `None` when the mask has none, or when the device
+/// does not have it and the resource is `optional`.
+// TODO: resources in other spaces (user memory, relative memory,
+// application properties); the pre-download checks read none there.
+async fn read_resource<D: DeviceManagement>(
+    target: &mut Target<'_, D>,
+    name: ResourceName,
+    optional: bool,
+) -> Result<Option<Vec<u8>>, LoadError> {
+    let Some(resource) = target.profile.remote_resource(name) else { return Ok(None) };
+    let Some(location) = resource.location else { return Ok(None) };
+
+    if !matches!(
+        location.space(),
+        AddressSpace::StandardMemory
+            | AddressSpace::SystemProperty
+            | AddressSpace::AppProperty
+            | AddressSpace::Property
+    ) {
+        return Ok(None);
+    }
+
+    let read = target.read_resource(&location, resource.length).await;
+
+    match read {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error)
+            if optional
+                && matches!(error.kind, AccessErrorKind::ResourceUnavailable | AccessErrorKind::ResourceNotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}

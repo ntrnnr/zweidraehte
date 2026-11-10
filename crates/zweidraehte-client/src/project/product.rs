@@ -1,15 +1,16 @@
 //! Product loading and evaluation of authored project devices.
 
 use super::product_configuration;
-use crate::configuration::ErrorDetail;
-use crate::configuration::{
-    GroupFilterConfiguration, InstallationConfiguration, MaterializedDevice, MembershipRole, NetSecurityPolicy,
-    ObjectMembership, SecurityIntent, ToolManagedIpConfiguration, TopologyConfiguration, Unkeyed,
-};
+use crate::project::ErrorDetail;
 use crate::project::error::{Error, Result};
+use crate::project::{MaterializedDevice, Unkeyed};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use zweidraehte_download::provider::{
+    GroupFilterConfiguration, InstallationConfiguration, MembershipRole, NetSecurityPolicy, ObjectMembership,
+    SecurityIntent, ToolManagedIpConfiguration, TopologyConfiguration,
+};
 use zweidraehte_ets_files::archive::{PackageCatalogSelector, PackageDigest, PackageStore};
 use zweidraehte_ets_files::product::IpConfigurationMode;
 use zweidraehte_ets_files::product::{ProductData, SelectedProduct};
@@ -115,29 +116,37 @@ impl ProductCache {
         mut progress: impl FnMut(&ProjectDeviceId, usize, usize),
     ) -> Result<BTreeMap<ProjectDeviceId, ProjectProduct>> {
         let ids: Vec<_> = ids.into_iter().collect();
+
         if ids.is_empty() {
             return Ok(BTreeMap::new());
         }
+
         let directory = project.package_store_directory().ok_or_else(|| Error::NoPackageStore)?;
         let package_store = PackageStore::new(&directory);
         let mut products = BTreeMap::new();
+
         for (index, id) in ids.iter().copied().enumerate() {
             progress(id, index, ids.len());
+
             let device = project.devices.get(id).ok_or_else(|| Error::UnknownDevice(id.clone()))?;
             let ProductReference::Package { package, catalog_item } = &device.product;
+
             let selector = PackageCatalogSelector {
                 package: PackageDigest::from_bytes(*package.as_bytes()),
                 catalog_item_id: catalog_item.clone(),
             };
             let key = (directory.clone(), selector);
+
             let product = match self.0.get(&key) {
                 Some(product) => product.clone(),
                 None => {
                     let product = ProjectProduct::load(&package_store, &key.1)?;
                     self.0.insert(key, product.clone());
+
                     product
                 }
             };
+
             products.insert(id.clone(), product);
         }
 
@@ -166,18 +175,25 @@ impl ProjectProduct {
 /// Apply project parameter/object overrides over product and visible-ref
 /// values, then produce the existing format-neutral download model.
 impl ProjectProduct {
+    ///
+    /// `pl_repeater_in_domain` says whether a PL110 repeater is among the
+    /// devices in the device's domain; [`pl_repeater_in_domain`] finds it
+    /// from the project's products.
     pub fn evaluate(
         &self,
         project: &AuthoredProject,
         project_device: &ProjectDevice,
+        pl_repeater_in_domain: bool,
     ) -> Result<EvaluatedProjectDevice> {
         let product = self.product();
         validate_data_secure_capability(project_device, product)?;
-        let topology = topology_configuration(project, project_device, product)?;
+
+        let topology = topology_configuration(project, project_device, product, pl_repeater_in_domain)?;
 
         let mut object_memberships = Vec::new();
         let mut net_security = BTreeMap::new();
         let mut net_ids = BTreeMap::new();
+
         for object in project_device.objects.values() {
             for membership in &object.memberships {
                 let net = project.nets.get(&membership.net).ok_or_else(|| Error::UnknownNet(membership.net.clone()))?;
@@ -189,6 +205,7 @@ impl ProjectProduct {
                         ProjectMembershipRole::Additional => MembershipRole::Additional,
                     },
                 });
+
                 let effective_security =
                     project.effective_net_security(&net.id).expect("the membership net was found in this project");
                 net_security.insert(net.address, match effective_security {
@@ -204,15 +221,17 @@ impl ProjectProduct {
                 net_ids.insert(net.address, membership.net.0.clone());
             }
         }
+
         let settings = product_configuration(project_device);
 
         // Translated `InitialValue`s are the defaults of untouched references,
         // so the project's language selects stored text such as weekday names.
-        // TODO: record initial values in the project when a device is added,
-        // as the reference tool does; a later language change then would not
+        // TODO: record initial values in the project when a device is added;
+        // a later language change then would not
         // alter an existing device's untouched texts.
         let mut device = Device::from_product(self.selected.clone(), None, project.language.as_deref());
         apply_configuration(&mut device, &settings)?;
+
         let configuration = InstallationConfiguration {
             individual_address: project_device.address,
             object_memberships,
@@ -229,10 +248,12 @@ impl ProjectProduct {
         let mut warnings = Vec::new();
         for object in resolved.com_objects() {
             let flags = object.flags;
+
             // Product objects omitted from the project have no authored links or
             // overrides. Their default T/R/I flags do not create a half-defined
             // association; they simply remain unlinked in the generated tables.
             let Some(authored) = project_device.objects.get(&object.number) else { continue };
+
             let primary_count = {
                 authored
                     .memberships
@@ -246,12 +267,14 @@ impl ProjectProduct {
                     project_device.id, object.number
                 ))));
             }
+
             if flags.read_on_init() && !flags.update_enable() {
                 warnings.push(format!(
                     "device `{}`, object {} enables read-on-init without update and cannot consume the response",
                     project_device.id, object.number
                 ));
             }
+
             if !flags.communication_enable()
                 && (flags.read_enable()
                     || flags.write_enable()
@@ -280,10 +303,34 @@ impl ProjectProduct {
     }
 }
 
+/// Whether a PL110 repeater is in `device`'s domain: a project device on a
+/// PL110 segment with the same domain address whose hardware repeats,
+/// `device` itself included. Devices without a loaded product count as no
+/// repeater.
+pub fn pl_repeater_in_domain(
+    project: &AuthoredProject,
+    products: &BTreeMap<ProjectDeviceId, ProjectProduct>,
+    device: &ProjectDevice,
+) -> bool {
+    let pl_domain = |candidate: &ProjectDevice| {
+        project
+            .segment(candidate.segment_ref())
+            .filter(|segment| segment.medium == zweidraehte_project::Medium::Pl110)
+            .map(|segment| segment.domain)
+    };
+
+    let Some(domain) = pl_domain(device) else { return false };
+
+    project.devices.values().filter(|candidate| pl_domain(candidate) == Some(domain)).any(|candidate| {
+        products.get(&candidate.id).and_then(|product| product.product().hardware_power_line_repeater()) == Some(true)
+    })
+}
+
 fn topology_configuration(
     project: &AuthoredProject,
     project_device: &ProjectDevice,
     product: &ProductData,
+    pl_repeater_in_domain: bool,
 ) -> Result<TopologyConfiguration> {
     let line = project.line_topology(project_device.area, project_device.line).ok_or_else(|| {
         Error::InvalidProject(ErrorDetail::new(format!(
@@ -329,13 +376,41 @@ fn topology_configuration(
         }
     };
 
-    // RF uses an open-medium network-management phase. KNX/IP's routing
-    // multicast address instead belongs to the standard Parameter Object
-    // overlay and must never be sent through the RF domain-address services.
-    let domain_address = match line.domain {
-        Some(zweidraehte_project::DomainAddress::Rf(domain)) => Some(zweidraehte_project::DomainAddress::Rf(domain)),
+    // PL110 and RF use an open-medium network-management phase. KNX/IP's
+    // routing multicast address instead belongs to the standard Parameter
+    // Object overlay and must never be sent through the open-medium
+    // domain-address services.
+    // The domain is the device's segment's: a sub-segment has its own.
+    let segment = project.segment(project_device.segment_ref()).ok_or_else(|| {
+        Error::InvalidProject(ErrorDetail::new(format!(
+            "device `{}` is on no unique authored segment {}",
+            project_device.id,
+            project_device.segment_ref()
+        )))
+    })?;
+
+    // The coupler a sub-segment declares passes the individual addresses
+    // of the devices on it, its own included.
+    // TODO: the devices' additional addresses too, once the project model
+    // has them.
+    let segment_coupler = (!segment.at.is_main() && segment.router.as_ref() == Some(&project_device.id)).then(|| {
+        let addresses = project
+            .devices
+            .values()
+            .filter(|device| device.segment_ref() == segment.at)
+            .map(|device| device.address.device())
+            .collect();
+
+        zweidraehte_download::provider::SegmentCouplerConfiguration { addresses }
+    });
+
+    let domain_address = match segment.domain {
+        Some(domain @ (zweidraehte_project::DomainAddress::Pl(_) | zweidraehte_project::DomainAddress::Rf(_))) => {
+            Some(domain)
+        }
         Some(zweidraehte_project::DomainAddress::Ip(_)) | None => None,
     };
+
     let authored_ip = match (line.domain, line.ip, project_device.ip.as_ref()) {
         (Some(zweidraehte_project::DomainAddress::Ip(routing_multicast_address)), Some(line), Some(device)) => {
             Some(ToolManagedIpConfiguration {
@@ -385,7 +460,15 @@ fn topology_configuration(
         None
     };
 
-    Ok(TopologyConfiguration { domain_address, rf_device_mode: project_device.rf_mode, group_filter, ip })
+    Ok(TopologyConfiguration {
+        domain_address,
+        rf_device_mode: project_device.rf_mode,
+        group_filter,
+        ip,
+        pl_repeater_in_domain,
+        pl_repeater: product.hardware_power_line_repeater().unwrap_or(false),
+        segment_coupler,
+    })
 }
 
 fn validate_data_secure_capability(project_device: &ProjectDevice, product: &ProductData) -> Result<()> {
@@ -405,6 +488,7 @@ pub(super) fn check_dpt(
     object_type: ComObjectType,
 ) -> core::result::Result<(), String> {
     let net = canonical_dpt(net).ok_or_else(|| format!("invalid net DPT `{net}`"))?;
+
     if let Some(product) = product {
         let references =
             ProductDptReferences::parse(product).ok_or_else(|| format!("unknown product DPT `{product}`"))?;
@@ -412,8 +496,10 @@ pub(super) fn check_dpt(
             return Err(format!("net DPT main type is incompatible with effective product DPT `{product}`"));
         }
     }
+
     let expected_bits =
         dpt_payload_bits(net.0).ok_or_else(|| format!("payload size for DPT main type {} is not known", net.0))?;
+
     let actual_bits = match object_type {
         ComObjectType::Uint1 => 1,
         ComObjectType::Uint2 => 2,
@@ -427,6 +513,7 @@ pub(super) fn check_dpt(
     if expected_bits != actual_bits {
         return Err(format!("DPT needs {expected_bits} bits but the effective object has {actual_bits}"));
     }
+
     Ok(())
 }
 

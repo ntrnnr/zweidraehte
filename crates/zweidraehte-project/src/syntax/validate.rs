@@ -85,52 +85,43 @@ impl AuthoredProject {
                     );
                 }
 
-                match (line.medium, line.domain) {
-                    (Medium::Rf, Some(DomainAddress::Rf(domain))) if domain != [0; 6] && domain != [0xff; 6] => {}
-                    (Medium::Rf, Some(DomainAddress::Rf(_))) => error(
-                        &mut diagnostics,
-                        line.domain_span.unwrap_or(line.span),
-                        format!(
-                            "RF area {}, line {} uses an uncommissioned all-zero or all-FF domain address",
-                            area.number, line.number
-                        ),
-                    ),
-                    (Medium::Rf, Some(DomainAddress::Ip(_))) => error(
-                        &mut diagnostics,
-                        line.domain_span.unwrap_or(line.span),
-                        format!("RF area {}, line {} declares an IP domain address", area.number, line.number),
-                    ),
-                    (Medium::Rf, None) => error(
-                        &mut diagnostics,
-                        line.span,
-                        format!("RF area {}, line {} is missing its 6-byte `domain`", area.number, line.number),
-                    ),
-                    (Medium::Ip, Some(DomainAddress::Ip(address))) if address[0] & 0xf0 == 0xe0 => {}
-                    (Medium::Ip, Some(DomainAddress::Ip(_))) => error(
-                        &mut diagnostics,
-                        line.domain_span.unwrap_or(line.span),
-                        format!("IP area {}, line {} needs a multicast routing domain", area.number, line.number),
-                    ),
-                    (Medium::Ip, Some(DomainAddress::Rf(_))) => error(
-                        &mut diagnostics,
-                        line.domain_span.unwrap_or(line.span),
-                        format!("IP area {}, line {} declares an RF domain address", area.number, line.number),
-                    ),
-                    (Medium::Ip, None) => error(
-                        &mut diagnostics,
-                        line.span,
-                        format!(
-                            "IP area {}, line {} is missing its routing-multicast `domain`",
-                            area.number, line.number
-                        ),
-                    ),
-                    (Medium::Tp1, Some(_)) => error(
-                        &mut diagnostics,
-                        line.domain_span.unwrap_or(line.span),
-                        format!("TP1 area {}, line {} cannot declare a domain address", area.number, line.number),
-                    ),
-                    (Medium::Tp1, None) => {}
+                let place = format!("area {}, line {}", area.number, line.number);
+
+                if let Some(problem) = domain_problem(line.medium, line.domain) {
+                    error(&mut diagnostics, line.domain_span.unwrap_or(line.span), format!("{place}: {problem}"));
                 }
+
+                let mut numbers = BTreeSet::new();
+                for segment in &line.segments {
+                    let place = format!("{place}, segment {}", segment.number);
+
+                    if !numbers.insert(segment.number) {
+                        error(&mut diagnostics, segment.span, format!("{place} is declared more than once"));
+                    }
+
+                    if segment.medium == Medium::Ip {
+                        error(&mut diagnostics, segment.span, format!("{place}: a sub-segment cannot be KNX/IP"));
+                    }
+
+                    if let Some(problem) = domain_problem(segment.medium, segment.domain) {
+                        error(
+                            &mut diagnostics,
+                            segment.domain_span.unwrap_or(segment.span),
+                            format!("{place}: {problem}"),
+                        );
+                    }
+
+                    if let Some(coupler) = self.devices.get(&segment.coupler)
+                        && (coupler.address.area() != area.number || coupler.address.line() != line.number)
+                    {
+                        error(
+                            &mut diagnostics,
+                            coupler.address_decl_span,
+                            format!("{place}: its coupler {} is not on the line", coupler.address),
+                        );
+                    }
+                }
+
                 match (line.medium, line.ip) {
                     (Medium::Ip, Some(_)) => {}
                     (Medium::Ip, None) => error(
@@ -555,6 +546,25 @@ fn is_full_mtxml_parameter_id(id: &str) -> bool {
     } else {
         base(id) || reference(id)
     }
+}
+
+/// What is wrong with a segment's domain address for its medium, if anything.
+fn domain_problem(medium: Medium, domain: Option<DomainAddress>) -> Option<String> {
+    let problem = match (medium, domain) {
+        (Medium::Pl110, Some(DomainAddress::Pl(_))) => return None,
+        (Medium::Pl110, None) => "PL110 is missing its domain number `domain`",
+        (Medium::Rf, Some(DomainAddress::Rf(domain))) if domain != [0; 6] && domain != [0xff; 6] => return None,
+        (Medium::Rf, Some(DomainAddress::Rf(_))) => "RF uses an uncommissioned all-zero or all-FF domain address",
+        (Medium::Rf, None) => "RF is missing its 6-byte `domain`",
+        (Medium::Ip, Some(DomainAddress::Ip(address))) if address[0] & 0xf0 == 0xe0 => return None,
+        (Medium::Ip, Some(DomainAddress::Ip(_))) => "KNX/IP needs a multicast routing domain",
+        (Medium::Ip, None) => "KNX/IP is missing its routing-multicast `domain`",
+        (Medium::Tp1, None) => return None,
+        (Medium::Tp1, Some(_)) => "TP1 cannot declare a domain address",
+        (_, Some(_)) => "the domain address does not fit the medium",
+    };
+
+    Some(problem.to_owned())
 }
 
 fn error(diagnostics: &mut Vec<Diagnostic>, span: SourceSpan, message: String) {

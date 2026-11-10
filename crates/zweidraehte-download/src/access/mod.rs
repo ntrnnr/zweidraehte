@@ -1,0 +1,238 @@
+//! Device management services, at the level a load procedure is executed
+//! against.
+//!
+//! [`DeviceManagement`] is one call per management service: memory and
+//! property access with explicit element ranges, load-state control,
+//! function properties and restarts. Above it, the interpreter
+//! decides service selection, widths, verification policy and write
+//! optimizations; below it, an implementation turns each call into
+//! telegrams (the client's bus) or answers it in memory (tests, a
+//! simulated device).
+//!
+//! The trait is async without requiring `Send`, so the crate needs no
+//! runtime; an implementation may block inside its futures.
+
+use std::fmt;
+
+mod network;
+
+pub use network::{NetworkConfiguration, ProgrammingModeDevice, ProgrammingModeScan};
+/// The domain address types [`NetworkConfiguration`] writes, so that an
+/// implementation needs no dependency of its own on the protocol crate.
+pub use zweidraehte_proto::messages::apdu::device::{IpDomainAddress, OpenMediumDomainAddress, SerialDomainAddress};
+
+/// An absolute memory space a memory service addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemorySpace {
+    Standard,
+    User,
+    /// Line-coupler slave memory.
+    LcSlave,
+    /// Line-coupler filter-table memory.
+    LcFilter,
+}
+
+/// An interface object, by index or by type and occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ObjectSelector {
+    Index(u16),
+    Type { object_type: u16, occurrence: u16 },
+}
+
+/// Device capabilities reported when a management connection opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionFacts {
+    /// Device descriptor type 0, the mask version.
+    pub descriptor: u16,
+    /// The largest APDU the connection carries.
+    pub max_apdu: u16,
+}
+
+/// A property description as the device reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PropertyDescription {
+    pub property_id: u16,
+    pub pdt: u8,
+    pub max_elements: u16,
+    pub writable: bool,
+}
+
+/// Why a management service failed.
+///
+/// The kinds are the outcome categories load controls distinguish in their
+/// error handlers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AccessErrorKind {
+    /// The device denied access to the resource.
+    ResourceUnavailable,
+    /// The resource is write protected.
+    WriteProtected,
+    /// Read-back after a verified write differs.
+    VerificationMismatch,
+    /// The function or control did not succeed.
+    ControlFailed,
+    /// The device has no such object or property. Raised by the lookup that
+    /// precedes a service, never by the service itself.
+    ResourceNotFound,
+    /// A secured connection got no answer to its synchronisation: the key
+    /// is not the device's, or the device is not reachable.
+    NoSecureResponse,
+    /// Any other negative response or transport failure.
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessError {
+    pub kind: AccessErrorKind,
+    pub message: String,
+}
+
+impl AccessError {
+    pub fn new(kind: AccessErrorKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+}
+
+impl fmt::Display for AccessError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AccessError {}
+
+pub type AccessResult<T> = Result<T, AccessError>;
+
+/// How a connection to the device is secured.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum Credential {
+    /// Plain management.
+    #[default]
+    Plain,
+    /// Data Secure management using a tool key or FDSK. When supplied, the serial
+    /// number identifies the device's sequence counters.
+    Secure { key: zweidraehte_util::secret::SecretBytes, serial: Option<[u8; 6]> },
+}
+
+impl Credential {
+    /// Data Secure management under `key`.
+    pub fn secure(key: [u8; 16], serial: Option<[u8; 6]>) -> Self {
+        Self::Secure { key: zweidraehte_util::secret::SecretBytes::from(key), serial }
+    }
+
+    pub fn is_secure(&self) -> bool {
+        matches!(self, Self::Secure { .. })
+    }
+}
+
+impl fmt::Debug for Credential {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain => formatter.write_str("Plain"),
+            Self::Secure { serial, .. } => {
+                formatter.debug_struct("Secure").field("key", &"[REDACTED]").field("serial", serial).finish()
+            }
+        }
+    }
+}
+
+/// The management services of one device.
+///
+/// Memory services name whether they use the extended (32-bit address)
+/// variant; a type-addressed property service is the extended property
+/// service by definition. Transfers larger than one frame are split by the
+/// implementation, which knows the connection's frame size.
+///
+/// Objects are found by the interpreter itself (IO list, then a scan of
+/// object types), so there is no discovery service.
+#[allow(async_fn_in_trait)]
+pub trait DeviceManagement {
+    /// Open a connection secured with `credential`. A device that does not
+    /// hold a secure credential's key leaves the connection unanswered:
+    /// [`AccessErrorKind::NoSecureResponse`].
+    async fn connect(&mut self, connectionless: bool, credential: &Credential) -> AccessResult<ConnectionFacts>;
+
+    async fn disconnect(&mut self) -> AccessResult<()>;
+
+    /// Return whether a link is open after [`connect`](Self::connect) and before
+    /// [`disconnect`](Self::disconnect). Tasks use this to close an outstanding link
+    /// during error cleanup.
+    fn is_connected(&self) -> bool;
+
+    /// Agree on the sequence number of a secured session.
+    async fn synchronize(&mut self) -> AccessResult<()>;
+
+    async fn read_memory(
+        &mut self,
+        space: MemorySpace,
+        address: u32,
+        count: u32,
+        extended: bool,
+    ) -> AccessResult<Vec<u8>>;
+
+    async fn write_memory(
+        &mut self,
+        space: MemorySpace,
+        address: u32,
+        data: &[u8],
+        verify: bool,
+        extended: bool,
+    ) -> AccessResult<()>;
+
+    /// Read elements `start..start + count`; element 0 is the element count.
+    /// `element_size` is the width of one element in octets, 0 when the
+    /// caller does not know it; an implementation splits a read that does
+    /// not fit one frame by it. A read of one element is never split.
+    async fn read_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        start: u16,
+        count: u16,
+        element_size: u16,
+    ) -> AccessResult<Vec<u8>>;
+
+    async fn write_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        start: u16,
+        count: u16,
+        data: &[u8],
+        verify: bool,
+    ) -> AccessResult<()>;
+
+    async fn describe_property(&mut self, object: ObjectSelector, pid: u16) -> AccessResult<PropertyDescription>;
+
+    /// Write a control property (load state control); returns its state.
+    async fn control_property(&mut self, object: ObjectSelector, pid: u16, data: &[u8]) -> AccessResult<u8>;
+
+    /// Invoke (`read == false`) or read a function property.
+    async fn function_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        data: &[u8],
+        read: bool,
+    ) -> AccessResult<Vec<u8>>;
+
+    async fn restart(&mut self) -> AccessResult<()>;
+
+    /// Returns the restart time in seconds the device reports.
+    async fn master_reset(&mut self, erase_code: u8, channel: u8) -> AccessResult<u16>;
+
+    async fn authorize(&mut self, key: u32) -> AccessResult<u8>;
+
+    /// Replace the device's tool key on the active secure connection. Continue using
+    /// the new key on this connection and supply it when opening subsequent links.
+    async fn write_tool_key(&mut self, key: [u8; 16]) -> AccessResult<()>;
+
+    /// Set the access key of `level`; returns the level the device
+    /// confirms.
+    async fn write_key(&mut self, level: u8, key: u32) -> AccessResult<u8>;
+
+    async fn read_adc(&mut self, channel: u8, count: u8) -> AccessResult<u16>;
+
+    /// Wait without addressing the device.
+    async fn delay(&mut self, milliseconds: u32);
+}

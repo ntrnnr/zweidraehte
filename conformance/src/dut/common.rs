@@ -139,18 +139,23 @@ impl log::Log for IpcLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
+
         let msg = DutMessage::Log {
             level: record.level() as u8,
             target: record.target().to_string(),
             message: format!("{}", record.args()),
         };
+
         let Ok(mut queue) = LOG_QUEUE.lock() else { return };
+
         if queue.len() >= LOG_QUEUE_CAPACITY {
             queue.pop_front();
+
             if let Ok(mut dropped) = LOG_DROPPED.lock() {
                 *dropped += 1;
             }
         }
+
         queue.push_back(msg);
     }
 
@@ -240,6 +245,7 @@ where
     if let Some(snapshot) = shm.read_state::<T>().expect("read shared memory") {
         return (snapshot, false);
     }
+
     let snapshot = factory();
     shm.write_state(&snapshot).expect("seed shared memory with the factory snapshot");
     (snapshot, true)
@@ -276,7 +282,7 @@ impl ShmCell {
 
 /// Final exit sequence shared by all lifecycle-terminating paths.
 ///
-/// 1. Mark a pending exit so the IpcLinkLayer cuts any in-progress
+/// 1. Mark a pending exit so the IPC endpoint cuts any in-progress
 ///    drain short and flushes its `StepComplete` immediately.
 /// 2. Await until the barrier signals "step settled" (or a safety
 ///    timeout fires).

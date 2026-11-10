@@ -60,8 +60,8 @@ The borrow prevents edits from invalidating an evaluation still in use. Raw
 `Device::new` remains useful for schema inspection but cannot publish an evaluation.
 The client lowers that evaluation with installation choices; callers cannot pair
 an editor with independently supplied product facts through that checked route.
-Its `configuration::MaterializedDevice::from_parts` also accepts expert-supplied
-encoded values without running this evaluator; compiler validation cannot
+Its `project::MaterializedDevice::from_parts` also accepts expert-supplied
+encoded values without running this evaluator; builder validation cannot
 certify their dynamic evaluation. `parameter_description` exposes effective values, defaults, access
 and types to presentation consumers.
 
