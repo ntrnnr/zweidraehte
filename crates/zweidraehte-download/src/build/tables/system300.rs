@@ -1,0 +1,94 @@
+//! Property-based (System 300) tables: plain property arrays without counts.
+//!
+//! ```text
+//! OT 1 PID 23  A × address:u16
+//! OT 2 PID 23  R × (address index + 1, object) as u8 or u16 pairs
+//! OT 9 PID 51  per object 1 … N-1: six bytes; only byte 1 (flags without
+//!              read-on-init) comes from the tables, the rest from parameters
+//! ```
+//!
+//! The first type-based write of each property takes the row count, or is
+//! removed when there are no rows.
+
+use zweidraehte_ets_files::schema::LoadControl;
+
+use super::{READ_ON_INIT, Tables, existing_mask, write};
+use crate::build::{BuildError, Context};
+use crate::location::ResourceLocation;
+
+pub(super) fn format(context: &mut Context<'_>, tables: &Tables) -> Result<(), BuildError> {
+    let addresses: Vec<u8> = tables.addresses.iter().flat_map(|address| address.to_be_bytes()).collect();
+
+    write(context, ResourceLocation::property(1, 0, 23, 0), &addresses)?;
+    set_count(context, 1, 23, tables.addresses.len());
+
+    // TODO: take the width from the device descriptor; every compared
+    // property-based device uses two-byte rows.
+    let wide = context.input.online.association_entry_size == Some(4);
+
+    let mut associations = Vec::new();
+
+    for association in &tables.associations {
+        let address = association.address + 1;
+
+        if wide {
+            associations.extend_from_slice(&(address as u16).to_be_bytes());
+            associations.extend_from_slice(&(association.object as u16).to_be_bytes());
+        } else {
+            associations.extend_from_slice(&[address as u8, association.object as u8]);
+        }
+    }
+
+    write(context, ResourceLocation::property(2, 0, 23, 0), &associations)?;
+    set_count(context, 2, 23, tables.associations.len());
+
+    // Object rows. A parameter download also defines the parameter bytes of
+    // every row, as zero where no parameter set them.
+    let parameters = context.parameters();
+    let rows = tables.objects.len().saturating_sub(1);
+
+    for (index, object) in tables.objects.iter().enumerate().skip(1) {
+        let row = ResourceLocation::property(9, 0, 51, 6 * (index as u32 - 1));
+
+        if parameters {
+            for byte in [0, 2, 3, 4, 5] {
+                let location = row.offset(byte);
+
+                if existing_mask(context, location) == 0 {
+                    write(context, location, &[0])?;
+                }
+            }
+        }
+
+        write(context, row.offset(1), &[object.flags & !READ_ON_INIT])?;
+    }
+
+    set_count(context, 9, 51, rows);
+
+    if parameters && rows > 0 {
+        set_count(context, 9, 52, rows);
+    } else {
+        set_count(context, 9, 52, 0);
+    }
+
+    Ok(())
+}
+
+/// Set the first type-based write of `property_id` on `object_type` to
+/// `count` elements, or remove it for none.
+fn set_count(context: &mut Context<'_>, object_type: u16, property_id: u16, count: usize) {
+    let Some(procedure) = context.procedure.as_mut() else { return };
+    let Some(cursor) = procedure.find_first(|control| {
+        matches!(control.as_record(), Some(LoadControl::LdCtrlWriteProp(write))
+            if write.obj_idx.is_none() && write.obj_type == Some(object_type) && write.prop_id == property_id)
+    }) else {
+        return;
+    };
+
+    if count == 0 {
+        procedure.remove(cursor);
+    } else if let Some(LoadControl::LdCtrlWriteProp(write)) = procedure.get_mut(cursor).and_then(|c| c.as_record_mut())
+    {
+        write.count = Some(count as u16);
+    }
+}

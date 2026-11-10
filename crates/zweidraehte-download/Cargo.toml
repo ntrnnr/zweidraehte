@@ -1,0 +1,27 @@
+[package]
+name = "zweidraehte-download"
+version = "0.1.0"
+description = "Device image and load-procedure builder, interpreter and download task"
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# The communication path from an authored project's topology.
+topology = ["zweidraehte-project/syntax"]
+
+[dependencies]
+base64.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zweidraehte-ets-files = { version = "0.1.0", path = "../zweidraehte-ets-files", default-features = false }
+zweidraehte-project = { version = "0.1.0", path = "../zweidraehte-project", default-features = false }
+zweidraehte-proto = { version = "0.1.0", path = "../zweidraehte-proto", features = ["std"] }
+zweidraehte-util = { version = "0.1.0", path = "../zweidraehte-util", default-features = false, features = ["secrets"] }
+
+[dev-dependencies]
+insta = "1.48.0"
+zweidraehte-ets-files = { path = "../zweidraehte-ets-files", default-features = false, features = ["test-fixtures"] }

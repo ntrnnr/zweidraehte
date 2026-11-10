@@ -1,0 +1,327 @@
+//! Tasks 15 and 16, and the final image.
+
+use zweidraehte_ets_files::schema::{LdCtrlMasterReset, LdCtrlWriteMem, LoadControl};
+
+use super::{BuildError, Context, control};
+use crate::AppliesTo;
+use crate::location::{ImageRange, ResourceLocation};
+use crate::procedure::{Control, Procedure};
+use crate::profile::{ResourceFlavour, ResourceName};
+
+/// Task 15: adapt the procedure to a partial download and normalize it.
+pub(super) fn finalize_procedure(context: &mut Context<'_>) -> Result<(), BuildError> {
+    let full = context.full();
+    let parameters = context.parameters();
+    let group = context.group_communication();
+    let has_second = context.second().is_some();
+    let mask = context.mask();
+    let profile = context.profile();
+    let confirmed_restart = profile.supports_confirmed_restart();
+
+    // Step 2 reads the image before the procedure is borrowed.
+    let group_parameters_write = if group && !parameters {
+        context.procedure.as_ref().and_then(|procedure| {
+            procedure.find_first(|control| {
+                matches!(control.as_record(), Some(LoadControl::LdCtrlWriteProp(write))
+                    if write.obj_idx.is_none() && write.obj_type == Some(9) && write.prop_id == 52)
+            })
+        })
+    } else {
+        None
+    };
+
+    let removable_group_write = group_parameters_write.filter(|cursor| {
+        let procedure = context.procedure.as_ref().expect("a cursor implies a procedure");
+
+        let Some(LoadControl::LdCtrlWriteProp(write)) = procedure.get(*cursor).and_then(Control::as_record) else {
+            return false;
+        };
+
+        let location = ResourceLocation::property(9, write.occurrence.unwrap_or(0), 52, 0);
+
+        match context.image.find(&location).and_then(|index| context.image.get(index)) {
+            None => true,
+            Some(segment) => segment.is_empty() || segment.mask().is_none_or(|mask| mask.iter().all(|byte| *byte == 0)),
+        }
+    });
+
+    let Some(procedure) = context.procedure.as_mut() else { return Ok(()) };
+
+    // 1. Partial downloads convert `auto` controls.
+    if !full {
+        convert_auto_controls(procedure, profile, parameters, group, has_second);
+    }
+
+    // 2. A group-only download drops the application's group parameter
+    // write when there is nothing to write.
+    if let Some(cursor) = removable_group_write {
+        procedure.remove(cursor);
+    }
+
+    // 3. A System B parameter download without a second application leaves
+    // the controls of object 5 out.
+    if parameters && !full && mask & 0x0FF0 == 0x07B0 && !has_second {
+        procedure.retain(|control| !addresses_object_5(control));
+    }
+
+    // TODO: 4. register a factory image after a master reset, once factory
+    // images are an input.
+
+    // 5. Connection bracketing.
+    procedure.correct_anomalies()?;
+
+    // 6. Devices that confirm restarts restart through a master reset.
+    if confirmed_restart {
+        for control in procedure.controls_mut() {
+            if control.is_restart() {
+                *control = super::control(master_reset());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn master_reset() -> LoadControl {
+    LoadControl::LdCtrlMasterReset(LdCtrlMasterReset { erase_code: 1, channel_number: 0, ..Default::default() })
+}
+
+fn addresses_object_5(control: &Control) -> bool {
+    match control.as_record() {
+        Some(LoadControl::LdCtrlLoadImageProp(value)) => value.obj_idx == Some(5),
+        Some(LoadControl::LdCtrlCompareProp(value)) => value.obj_idx == Some(5),
+        Some(LoadControl::LdCtrlWriteProp(value)) => value.obj_idx == Some(5),
+        Some(LoadControl::LdCtrlUnload(value)) => value.lsm_idx == Some(5),
+        Some(LoadControl::LdCtrlLoad(value)) => value.lsm_idx == Some(5),
+        Some(LoadControl::LdCtrlLoadCompleted(value)) => value.lsm_idx == Some(5),
+        _ => false,
+    }
+}
+
+// --------------------------------------------------------------------------
+// Partial `auto` conversion
+// --------------------------------------------------------------------------
+
+// Only controls whose scope is `auto` take part. The object a control
+// addresses decides: address/association/object tables (types 1, 2, 9)
+// belong to group communication, type 4 to the second application, and
+// application code (type 3) is not sent again. A control whose object type
+// is unknown stays.
+
+enum Decision {
+    Keep,
+    Remove,
+    Replace(Box<LoadControl>),
+}
+
+fn convert_auto_controls(
+    procedure: &mut Procedure,
+    profile: &crate::DeviceProfile,
+    parameters: bool,
+    group: bool,
+    has_second: bool,
+) {
+    let mut segment_write = true;
+    let mut index = 0;
+
+    while index < procedure.len() {
+        let cursor = crate::procedure::Cursor::at(index);
+        let control = procedure.get(cursor).expect("index is in range");
+
+        if let Some(LoadControl::LdCtrlSetControlVariable(variable)) = control.as_record()
+            && variable.name == "EnableSegmentWrite"
+        {
+            segment_write = variable.value;
+        }
+
+        if control.applies_to() != AppliesTo::Auto {
+            index += 1;
+
+            continue;
+        }
+
+        let decision = decide(control, profile, parameters, group, has_second, segment_write);
+
+        match decision {
+            Decision::Keep => index += 1,
+            Decision::Remove => {
+                procedure.remove(cursor);
+            }
+            Decision::Replace(record) => {
+                let original = procedure.get(cursor).and_then(Control::as_record).cloned();
+                let mut replacement = Control::record(*record).expect("builder records use schema values");
+                replacement.set_applies_to(AppliesTo::Auto);
+                replacement.set_transformed_from(original);
+                *procedure.get_mut(cursor).expect("index is in range") = replacement;
+                index += 1;
+            }
+        }
+    }
+}
+
+fn decide(
+    control: &Control,
+    profile: &crate::DeviceProfile,
+    parameters: bool,
+    group: bool,
+    has_second: bool,
+    segment_write: bool,
+) -> Decision {
+    let object_type = |index: Option<u8>, object_type: Option<u16>| {
+        object_type.or_else(|| index.and_then(|index| profile.object_type_from_index(index)))
+    };
+    let group_table = |object_type: u16| matches!(object_type, 1 | 2 | 9);
+    let keep_if = |condition: bool| if condition { Decision::Keep } else { Decision::Remove };
+
+    let Some(record) = control.as_record() else { return Decision::Keep };
+
+    macro_rules! state_machine {
+        ($value:expr) => {
+            object_type($value.lsm_idx, $value.obj_type)
+        };
+    }
+
+    match record {
+        LoadControl::LdCtrlLoad(value) => match state_machine!(value) {
+            Some(t) if group_table(t) => keep_if(group),
+            Some(4) => keep_if(has_second && parameters),
+            _ => Decision::Keep,
+        },
+        LoadControl::LdCtrlLoadCompleted(value) => match state_machine!(value) {
+            Some(t) if group_table(t) => keep_if(group),
+            Some(4) => keep_if(has_second && parameters),
+            _ => Decision::Keep,
+        },
+        LoadControl::LdCtrlUnload(value) => match state_machine!(value) {
+            Some(1 | 2) => keep_if(group),
+            Some(3 | 4 | 9) => Decision::Remove,
+            _ => Decision::Keep,
+        },
+        LoadControl::LdCtrlAbsSegment(value) => match state_machine!(value) {
+            Some(t) if group_table(t) => keep_if(group),
+            Some(t @ (3 | 4)) => {
+                if t == 4 && !(has_second && parameters) {
+                    Decision::Remove
+                } else if segment_write && value.mem_type & 3 == 3 {
+                    Decision::Replace(Box::new(LoadControl::LdCtrlWriteMem(LdCtrlWriteMem {
+                        address: u32::from(value.address),
+                        size: u32::from(value.size),
+                        verify: true,
+                        ..Default::default()
+                    })))
+                } else {
+                    Decision::Remove
+                }
+            }
+            _ => Decision::Keep,
+        },
+        LoadControl::LdCtrlRelSegment(value) => match state_machine!(value) {
+            Some(t) if group_table(t) => keep_if(group),
+            Some(4) => keep_if(has_second),
+            _ => Decision::Keep,
+        },
+        LoadControl::LdCtrlTaskSegment(value) => match state_machine!(value) {
+            Some(t) if group_table(t) => keep_if(group),
+            Some(3 | 4) => Decision::Remove,
+            _ => Decision::Keep,
+        },
+        LoadControl::LdCtrlTaskPtr(_) | LoadControl::LdCtrlTaskCtrl1(_) | LoadControl::LdCtrlTaskCtrl2(_) => {
+            Decision::Remove
+        }
+        LoadControl::LdCtrlWriteProp(value) => match (object_type(value.obj_idx, value.obj_type), value.prop_id) {
+            (Some(1 | 2), 23) | (Some(9), 51 | 52) => keep_if(group),
+            _ => Decision::Keep,
+        },
+        _ => Decision::Keep,
+    }
+}
+
+// --------------------------------------------------------------------------
+// Task 16
+// --------------------------------------------------------------------------
+
+const HARDWARE_CONFIGURATIONS: [ResourceName; 4] = [
+    ResourceName::HardwareConfig1,
+    ResourceName::HardwareConfig2,
+    ResourceName::HardwareConfig3,
+    ResourceName::HardwareConfig4,
+];
+
+/// Task 16: the hardware configuration read from the device must agree with
+/// the finished image.
+pub(super) fn verify_additional_resources(context: &Context<'_>) -> Result<(), BuildError> {
+    if !context.application() {
+        return Ok(());
+    }
+
+    for (number, (name, device)) in
+        HARDWARE_CONFIGURATIONS.iter().zip(&context.input.online.hardware_config).enumerate()
+    {
+        let (Some(resource), Some(device)) = (context.resource(*name), device) else { continue };
+        let Some(location) = resource.image_or_access_location() else { continue };
+
+        let location = context.image_location(location);
+
+        // TODO: the product's hardware type as expected PID 78 bytes when the
+        // image has none.
+        let Some(segment) = context
+            .image
+            .find_covering(&ImageRange::new(location, resource.length))
+            .and_then(|index| context.image.get(index))
+        else {
+            continue;
+        };
+
+        let offset = (location.start() - segment.location().start()) as usize;
+        let length = resource.length as usize;
+        let image = &segment.data()[offset..offset + length];
+        let mask = segment.mask().map_or(vec![0xFF; length], |mask| mask[offset..offset + length].to_vec());
+
+        if device.len() < length {
+            continue;
+        }
+
+        let compatible = if resource.flavour == Some(ResourceFlavour::HardwareConfigVersion) && length >= 2 {
+            let major = |bytes: &[u8]| bytes[0] >> 3;
+            let minor = |bytes: &[u8]| ((bytes[0] & 7) << 2) | (bytes[1] >> 6);
+            let major_mask = mask[0] & 0xF8;
+            let minor_mask = ((mask[0] & 7) << 2) | (mask[1] >> 6);
+            (major(device) & (major_mask >> 3)) == (major(image) & (major_mask >> 3))
+                && (minor(device) & minor_mask) >= (minor(image) & minor_mask)
+        } else {
+            device.iter().zip(image).zip(&mask).all(|((device, image), mask)| device & mask == image & mask)
+        };
+        if !compatible {
+            return Err(BuildError::IncompatibleHardware { index: number as u8 + 1 });
+        }
+    }
+
+    Ok(())
+}
+
+/// Join adjacent segments and add the restart a task asked for.
+pub(super) fn finalize(context: &mut Context<'_>) {
+    context.image.combine_adjacent();
+
+    let confirmed = context.profile().supports_confirmed_restart();
+
+    if !context.require_restart {
+        return;
+    }
+
+    let Some(procedure) = context.procedure.as_mut() else { return };
+
+    let restarts = procedure.controls().iter().any(|control| {
+        control.is_restart()
+            || matches!(control.as_record(), Some(LoadControl::LdCtrlMasterReset(reset)) if reset.erase_code == 1)
+    });
+    if restarts {
+        return;
+    }
+
+    let mut cursor = procedure.find_last(Control::is_disconnect).unwrap_or_else(|| procedure.end());
+
+    let restart = if confirmed { master_reset() } else { LoadControl::LdCtrlRestart(Default::default()) };
+
+    procedure.insert(&mut cursor, control(restart));
+}
