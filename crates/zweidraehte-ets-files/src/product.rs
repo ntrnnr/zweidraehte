@@ -992,6 +992,9 @@ pub struct ProductData {
     /// `Hardware/@HasIndividualAddress` of the bound relation. `None` until a
     /// relation is bound: loose application XML names no hardware.
     hardware_individual_address: Option<bool>,
+    /// `Hardware/@IsPowerLineRepeater` of the bound relation. `None` until a
+    /// relation is bound.
+    hardware_power_line_repeater: Option<bool>,
     /// Whether the product supplies a whole procedure (System 7) or
     /// fragments the mask template merges (System B).
     load_procedure_style: LoadProcedureStyle,
@@ -1319,6 +1322,18 @@ impl ProductData {
         self.hardware_individual_address
     }
 
+    /// Whether the bound hardware is a PL110 repeater. `None` means no
+    /// hardware relation is bound.
+    pub fn hardware_power_line_repeater(&self) -> Option<bool> {
+        self.hardware_power_line_repeater
+    }
+
+    /// Bind the selected hardware's `IsPowerLineRepeater`.
+    pub fn bind_hardware_power_line_repeater(mut self, is_power_line_repeater: bool) -> Self {
+        self.hardware_power_line_repeater = Some(is_power_line_repeater);
+        self
+    }
+
     /// Bind the selected hardware's `HasIndividualAddress`.
     ///
     /// Product selection binds it with the AP2 relation, from the same
@@ -1352,22 +1367,27 @@ impl ProductData {
                 actual: secondary.id.clone(),
             });
         }
+
         let unsupported = |reason: &str| ProductError::UnsupportedSecondaryApplication {
             application_program_id: secondary.id.clone(),
             reason: reason.to_owned(),
         };
+
         if secondary.programming_profile_id() != self.programming_profile_id() {
             return Err(unsupported("it targets another mask version"));
         }
+
         if !secondary.parameters.is_empty()
             || !secondary.property_parameters.is_empty()
             || !secondary.com_objects.is_empty()
         {
             return Err(unsupported("it declares parameters or communication objects"));
         }
+
         if let Some(document) = &self.master_data {
             secondary = secondary.bind_master_data(document.clone())?;
         }
+
         if let Some(current) = &self.secondary_application
             && current.id != secondary.id
         {
@@ -1376,7 +1396,9 @@ impl ProductData {
                 actual: secondary.id,
             });
         }
+
         self.secondary_application = Some(std::sync::Arc::new(secondary));
+
         Ok(self)
     }
 
@@ -1607,20 +1629,24 @@ impl ProductData {
         resolved.parameters.retain(|parameter| !self.resolved_module_parameter_ids.contains(&parameter.id));
         resolved.property_parameters.retain(|parameter| !self.resolved_module_parameter_ids.contains(&parameter.id));
         resolved.resolved_module_parameter_ids.clear();
+
         let mut modules = modules.to_vec();
         modules.sort_by(|left, right| left.instance_id.cmp(&right.instance_id));
+
         let mut instances = BTreeSet::new();
 
         for module in &modules {
             if !instances.insert(&module.instance_id) {
                 return Err(ProductError::DuplicateModuleInstance(module.instance_id.clone()));
             }
+
             let definition = self.module_definitions.get(&module.definition_id).ok_or_else(|| {
                 ProductError::UnknownModuleDefinition {
                     module_id: module.instance_id.clone(),
                     definition_id: module.definition_id.clone(),
                 }
             })?;
+
             let mut parameters = Vec::new();
             let mut property_parameters = Vec::new();
 
@@ -1635,6 +1661,7 @@ impl ProductData {
                     &mut property_parameters,
                 )?;
             }
+
             resolved.resolved_module_parameter_ids.extend(parameters.iter().map(|parameter| parameter.id.clone()));
             resolved
                 .resolved_module_parameter_ids
@@ -1644,6 +1671,7 @@ impl ProductData {
         }
 
         resolved.resolved_modules = modules;
+
         Ok(resolved)
     }
 
@@ -1670,6 +1698,7 @@ impl ProductData {
         let mut com_object_numbers: Vec<u16> = com_objects.iter().map(|o| o.number).collect();
         com_object_numbers.sort_unstable();
         com_object_numbers.dedup();
+
         let (parameters, property_parameters) = extract_parameters(program)?;
         let programming_options = ProductProgrammingOptions::from_program(program, &schema_provenance);
 
@@ -1684,6 +1713,7 @@ impl ProductData {
             application_program_2: ApplicationProgram2Binding::Unbound,
             secondary_application: None,
             hardware_individual_address: None,
+            hardware_power_line_repeater: None,
             load_procedure_style: LoadProcedureStyle::from_mtxml(&program.load_procedure_style)?,
             application_identity: extract_application_identity(program),
             supports_data_secure: program.is_secure_enabled.unwrap_or(false),
@@ -2022,6 +2052,7 @@ fn extract_segment_content(
     mask: Option<&str>,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     let data = decode_base64(segment_id, "Data", data)?;
+
     let mask = mask.map(|mask| decode_base64(segment_id, "Mask", Some(mask))).transpose()?;
 
     if let Some(mask) = &mask

@@ -173,22 +173,27 @@ pub(crate) fn validate_configuration(
         if device.is_calculation_parameter(&param.id) {
             continue;
         }
+
         if param.id.contains("::") {
             if !device.configuration_parameter_is_visible(&param.id) {
                 return Err(ConfigurationError::NotVisible(param.id.clone()));
             }
+
             continue;
         }
+
         // Small BCU-era product files may expose the base parameter table
         // directly and have no reference/dynamic layer at all. In that shape
         // the base parameter is the visible configuration surface.
         if !has_parameter_references(device) {
             continue;
         }
+
         let root_ref = device.get_parameter_ref(&param.id);
         let base_id = device.root_parameter_id(&param.id).unwrap_or(&param.id);
         let mut visibly_referenced = false;
         let mut writable = false;
+
         for r in device
             .visible_param_refs()
             .filter(|r| root_ref.map_or_else(|| r.ref_id == base_id, |configured_ref| r.id == configured_ref.id))
@@ -202,15 +207,18 @@ pub(crate) fn validate_configuration(
                 }
             }
         }
+
         if !visibly_referenced {
             return Err(ConfigurationError::NotVisible(param.id.clone()));
         }
+
         if !writable {
             return Err(ConfigurationError::NotConfigurable(param.id.clone()));
         }
     }
 
     let visible_objects = visible_object_numbers(device);
+
     for object in &configuration.objects {
         if !visible_objects.contains(&object.com_object) {
             return Err(if object_exists(device, object.com_object) {
@@ -242,12 +250,12 @@ pub(crate) fn validate_stored_setting(
 
 /// Check a value a user edits.
 pub(crate) fn validate_setting(device: &Device, id: &str, value: &ParameterValue) -> Result<(), ConfigurationError> {
-    let info = device
-        .get_configuration_parameter_info(id)
-        .ok_or_else(|| ConfigurationError::UnknownParameter(id.to_owned()))?;
-    if info.hidden || info.read_only || !device.configuration_parameter_is_writable(id) {
+    device.get_configuration_parameter_info(id).ok_or_else(|| ConfigurationError::UnknownParameter(id.to_owned()))?;
+
+    if !device.configuration_parameter_is_writable(id) {
         return Err(ConfigurationError::NotConfigurable(id.to_owned()));
     }
+
     validate_value(device, id, value)
 }
 
@@ -376,6 +384,7 @@ pub fn effective_default(device: &Device, param_id: &str) -> Option<ParameterVal
     if param_id.contains("::") {
         return device.module_parameter_default(param_id);
     }
+
     let base_id = device.root_parameter_id(param_id)?;
     let reference = device
         .get_parameter_ref(param_id)
@@ -389,6 +398,7 @@ pub fn effective_default(device: &Device, param_id: &str) -> Option<ParameterVal
 pub fn configuration_from_device(device: &Device) -> ProductConfiguration {
     let mut parameters = Vec::new();
     let mut seen = std::collections::HashSet::new();
+
     let visible_ids: Vec<&str> = if has_parameter_references(device) {
         device.visible_param_refs().map(|param_ref| param_ref.id.as_str()).collect()
     } else {
@@ -397,19 +407,24 @@ pub fn configuration_from_device(device: &Device) -> ProductConfiguration {
         // `apply_configuration`, and untouched internal defaults are omitted.
         device.parameter_infos().filter(|info| !info.hidden && !info.read_only).map(|info| info.id.as_str()).collect()
     };
+
     for id in visible_ids {
         let touched = device.is_parameter_touched(id)
             || device.root_parameter_id(id).is_some_and(|base_id| device.is_parameter_touched(base_id));
         if !seen.insert(id) || !touched {
             continue;
         }
+
         let Some(current) = device.get_parameter_value(id) else { continue };
+
         if effective_default(device, id).as_ref() != Some(current) {
             parameters.push(ParameterSetting { id: id.to_string(), value: current.clone() });
         }
     }
+
     for (id, current) in device.touched_module_parameter_values() {
         let surfaced = device.configuration_parameter_is_visible(id) || device.is_calculation_parameter(id);
+
         if surfaced && effective_default(device, id).as_ref() != Some(current) {
             parameters.push(ParameterSetting { id: id.to_string(), value: current.clone() });
         }
@@ -421,12 +436,16 @@ pub fn configuration_from_device(device: &Device) -> ProductConfiguration {
         if id.contains("::") || seen.contains(id.as_str()) || !device.is_calculation_parameter(&id) {
             continue;
         }
+
         let Some(current) = device.get_parameter_value(&id) else { continue };
+
         if effective_default(device, &id).as_ref() != Some(current) {
             parameters.push(ParameterSetting { id: id.clone(), value: current.clone() });
         }
     }
+
     parameters.sort_by(|a, b| a.id.cmp(&b.id));
+
     ProductConfiguration { parameters, objects: Vec::new() }
 }
 
@@ -505,12 +524,16 @@ impl ProductDptReferences {
 fn parse_product_dpt_reference(value: &str) -> Option<ProductDptReference> {
     if let Some(value) = value.strip_prefix("DPST-") {
         let (main, subtype) = value.split_once('-')?;
+
         return Some(ProductDptReference { main: main.parse().ok()?, subtype: Some(subtype.parse().ok()?) });
     }
+
     if let Some(main) = value.strip_prefix("DPT-") {
         return Some(ProductDptReference { main: main.parse().ok()?, subtype: None });
     }
+
     let (main, subtype) = value.split_once('.')?;
+
     Some(ProductDptReference { main: main.parse().ok()?, subtype: Some(subtype.parse().ok()?) })
 }
 

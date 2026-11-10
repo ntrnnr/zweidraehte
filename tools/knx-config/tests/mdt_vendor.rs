@@ -68,9 +68,11 @@ const BCU2_VENDOR_XML: &str = concat!(
 #[test]
 fn vendor_program_compiles_to_a_stable_download() {
     let path = Path::new(VENDOR_XML);
+
     let master_data = Path::new(VENDOR_MASTER_DATA);
     if !path.exists() || !master_data.exists() {
         eprintln!("skipping: the licensed vendor XML is not on this machine");
+
         return;
     }
 
@@ -83,6 +85,7 @@ fn vendor_program_compiles_to_a_stable_download() {
     let selected = selected.bind_master_data(Arc::clone(&catalog)).expect("fixture document binds");
 
     let mut device = Device::from_product(Arc::new(selected), None, None);
+
     let settings = ProductConfiguration {
         parameters: vec![
             ParameterSetting { id: "M-0083_A-009B-14-E59D_P-4".into(), value: ParameterValue::Integer(1) },
@@ -95,12 +98,14 @@ fn vendor_program_compiles_to_a_stable_download() {
     let primary = GroupAddress::from_three_level(5, 1, 1);
     let additional = GroupAddress::from_three_level(5, 1, 3);
     let second = GroupAddress::from_three_level(5, 1, 2);
+
     let mut configuration = InstallationConfiguration::new(IndividualAddress::new(1, 1, 60));
     configuration.object_memberships = vec![
         ObjectMembership { group_address: primary, com_object: 0, role: MembershipRole::Primary },
         ObjectMembership { group_address: additional, com_object: 0, role: MembershipRole::Additional },
         ObjectMembership { group_address: second, com_object: 1, role: MembershipRole::Primary },
     ];
+
     let resolved = MaterializedDevice::from_evaluated(
         device.evaluate(&settings.objects).expect("checked vendor settings"),
         configuration,
@@ -108,7 +113,9 @@ fn vendor_program_compiles_to_a_stable_download() {
     .expect("the configuration resolves");
 
     let resolved = resolved.into_keyed(ResolvedKeyMaterial::default());
+
     let Some(profile) = fixture_profile(&catalog, resolved.product()) else { return };
+
     let full = compile_plan(&profile, &resolved, CommissioningIntent::Download(DownloadMode::Full), None);
 
     // The sparse data/mask pairs and normalized controls are the complete
@@ -119,11 +126,14 @@ fn vendor_program_compiles_to_a_stable_download() {
     let _ = writeln!(report, "parameters patched: {}", resolved.parameters().len());
     let _ = writeln!(report, "links: {}", resolved.object_memberships().len());
     append_plan(&mut report, &full);
+
     insta::assert_snapshot!("mdt_full_download", report);
 
     let unload = compile_plan(&profile, &resolved, CommissioningIntent::Unload(UnloadMode::AllConfiguration), None);
+
     let mut unload_report = String::new();
     append_plan(&mut unload_report, &unload);
+
     insta::assert_snapshot!("mdt_unload_all", unload_report);
 }
 
@@ -166,20 +176,26 @@ fn published_partial_procedures_compile_for_real_bcu2_and_system_b_products() {
                 application_program_id,
                 application_program_2: HardwareApplicationProgram2::Absent,
                 has_individual_address: true,
+                is_power_line_repeater: false,
             },
         };
         let selected = SelectedProduct::from_document(document, Some(relation), None)
             .expect("the compiler-only fixture binds its missing hardware relation");
+
         let Ok(loaded) = load::load_master_data(selected.product(), explicit_master_data) else {
             eprintln!("skipping {}: exact versioned Master Data is unavailable", path.display());
+
             continue;
         };
+
         let catalog = &loaded;
         let selected = selected.bind_master_data(Arc::clone(catalog)).expect("fixture document binds");
 
         let mut device = Device::from_product(Arc::new(selected), None, None);
+
         let settings = ProductConfiguration { parameters: Vec::new(), objects: Vec::new() };
         apply_configuration(&mut device, &settings).expect("the default product configuration applies");
+
         let resolved = MaterializedDevice::from_evaluated(
             device.evaluate(&settings.objects).expect("checked vendor defaults"),
             InstallationConfiguration::new(IndividualAddress::new(1, 1, 42)),
@@ -201,6 +217,7 @@ fn published_partial_procedures_compile_for_real_bcu2_and_system_b_products() {
         assert_eq!(parameters.program_sections(), Some(expected_parameters), "{}", path.display());
 
         let full = compile_plan(&profile, &resolved, CommissioningIntent::Download(DownloadMode::Full), None);
+
         if path == Path::new(BCU2_VENDOR_XML) {
             assert!(parameters.is_full_program_scope());
             assert_eq!(procedure_len(&parameters), procedure_len(&full));

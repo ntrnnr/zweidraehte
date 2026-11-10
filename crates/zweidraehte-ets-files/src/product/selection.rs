@@ -82,12 +82,16 @@ impl SelectedProduct {
         if let Some(definition) = definitions.get(language) {
             return definition.clone();
         }
+
         let mut program = self.program().clone();
+
         let definition = match crate::runtime::Translations::from_knx(&self.document).apply(&mut program, language) {
             Some(_) => Arc::new(DeviceDefinition::new(program)),
             None => self.runtime_definition().clone(),
         };
+
         definitions.insert(language.to_owned(), definition.clone());
+
         definition
     }
 
@@ -120,17 +124,21 @@ impl SelectedProduct {
     /// application; it contributes no editable configuration.
     pub fn with_secondary_document(mut self, document: Knx) -> Result<Self, ProductError> {
         let programs = &document.manufacturer_data.manufacturer.application_programs.programs;
+
         let [program] = programs.as_slice() else {
             return Err(ProductError::AmbiguousApplicationProgram { count: programs.len() });
         };
+
         if program.program_type != "PeiProgram" {
             return Err(ProductError::UnsupportedSecondaryApplication {
                 application_program_id: program.id.clone(),
                 reason: format!("ProgramType {:?} is not PeiProgram", program.program_type),
             });
         }
+
         let secondary = ProductData::from_knx(&document)?;
         self.product = self.product.bind_secondary_application(secondary)?;
+
         Ok(self)
     }
 
@@ -145,14 +153,20 @@ pub(crate) fn extract_product(
     master_data_xml: Option<&str>,
 ) -> Result<ProductData, ProductError> {
     let mut product = ProductData::from_knx(document)?;
+
     if let Some(relation) = relation {
         let has_individual_address = relation.hardware.has_individual_address;
+        let is_power_line_repeater = relation.hardware.is_power_line_repeater;
+
         product = product.bind_application_program_2(relation.into())?;
         product = product.bind_hardware_individual_address(has_individual_address);
+        product = product.bind_hardware_power_line_repeater(is_power_line_repeater);
     }
+
     if let Some(xml) = master_data_xml {
         product = product.with_package_master_data(std::sync::Arc::new(xml.parse()?));
     }
+
     Ok(product)
 }
 
@@ -222,6 +236,7 @@ mod tests {
                 .hardware_has_individual_address(),
             None
         );
+
         for has_individual_address in [true, false] {
             let relation = ApplicationProgramRelation {
                 catalog_item_id: None,
@@ -232,9 +247,11 @@ mod tests {
                     application_program_id: "M-00FA_A-0001-01-0000".into(),
                     application_program_2: HardwareApplicationProgram2::Absent,
                     has_individual_address,
+                    is_power_line_repeater: false,
                 },
             };
             let selected = SelectedProduct::from_document(document(), Some(relation), None).expect("relation binds");
+
             assert_eq!(selected.product().hardware_has_individual_address(), Some(has_individual_address));
         }
     }
@@ -250,8 +267,10 @@ mod tests {
                 application_program_id: "M-00FA_A-0002-01-0000".into(),
                 application_program_2: HardwareApplicationProgram2::Absent,
                 has_individual_address: true,
+                is_power_line_repeater: false,
             },
         };
+
         assert!(matches!(
             SelectedProduct::from_document(document(), Some(relation), None),
             Err(ProductError::ApplicationProgramRelationMismatch { .. })
@@ -271,6 +290,7 @@ mod tests {
                     application_program_id: "M-00FA_A-0002-01-0000".into(),
                 },
                 has_individual_address: true,
+                is_power_line_repeater: false,
             },
         };
         let xml = r#"<KNX xmlns="http://knx.org/xml/project/23"><MasterData Id="bundled" Version="1"/></KNX>"#;
@@ -289,6 +309,7 @@ mod tests {
         let selected = selected
             .bind_master_data(std::sync::Arc::new(installed.parse().expect("master data")))
             .expect("same catalogue is idempotent");
+
         assert_eq!(selected.relation(), Some(&relation));
         assert_eq!(selected.product().application_program_2(), &relation.into());
         assert!(matches!(

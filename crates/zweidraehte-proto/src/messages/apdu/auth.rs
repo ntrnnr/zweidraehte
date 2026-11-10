@@ -90,6 +90,12 @@ pub struct KeyWrite {
 impl KeyWrite {
     pub const MIN_MSG_LEN: usize = offsets::MSG_APCI + 7;
 
+    /// Write a key-write request (client side).
+    pub fn write(buf: &mut [u8], level: u8, key: &[u8; 4]) {
+        buf[offsets::MSG_APCI + 2] = level;
+        buf[offsets::MSG_APCI + 3..offsets::MSG_APCI + 7].copy_from_slice(key);
+    }
+
     pub fn parse(buf: &[u8]) -> Option<Self> {
         if buf.len() < Self::MIN_MSG_LEN {
             return None;
@@ -115,6 +121,15 @@ impl KeyResponse {
 
     pub fn write(buf: &mut [u8], result_level: u8) {
         buf[offsets::MSG_APCI + 2] = result_level;
+    }
+
+    /// Parse the level a key write set (client side); FFh refuses it.
+    pub fn parse(buf: &[u8]) -> Option<u8> {
+        if buf.len() < Self::MSG_LEN {
+            return None;
+        }
+
+        Some(buf[offsets::MSG_APCI + 2])
     }
 }
 

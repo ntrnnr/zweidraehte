@@ -318,9 +318,11 @@ impl MasterData {
         let types = &self.root.master_data.property_data_types.as_ref()?.types;
         let mut matches = types.iter().filter(|data_type| data_type.number == Some(number));
         let selected = matches.next()?;
+
         if matches.next().is_some() {
             return None;
         }
+
         Some(selected.id.as_str())
     }
 
@@ -335,9 +337,11 @@ impl MasterData {
                     .is_some_and(|subtypes| subtypes.types.iter().any(|subtype| subtype.id == token))
         });
         let selected = matches.next()?;
+
         if matches.next().is_some() {
             return None;
         }
+
         selected.property_data_type.as_deref()
     }
 
@@ -349,6 +353,12 @@ impl MasterData {
             .as_ref()
             .map(|properties| properties.properties.as_slice())
             .unwrap_or_default()
+    }
+
+    /// The number of the property data type `token` (its `Id`, such as
+    /// `PDT-22`, or its name) refers to.
+    pub fn property_data_type_number(&self, token: &str) -> Option<u8> {
+        self.property_data_type(token)?.number.and_then(|number| u8::try_from(number).ok())
     }
 
     fn property_data_type(&self, token: &str) -> Option<&PropertyDataType> {
@@ -603,6 +613,18 @@ pub struct DownwardCompatibleMask {
 }
 
 impl MaskVersion {
+    /// The raw `RefId`s of the masks this mask is downward compatible with,
+    /// in document order. Compatibility checks compare these identifiers
+    /// verbatim, including any descriptor suffix.
+    pub fn downward_compatible_mask_ids(&self) -> impl Iterator<Item = &str> + '_ {
+        self.downward_compatible_masks.iter().flat_map(|dcm| &dcm.masks).map(|mask| mask.ref_id.as_str())
+    }
+
+    /// The mask's OS entry points in document order.
+    pub fn mask_entries(&self) -> impl Iterator<Item = &MaskEntry> + '_ {
+        self.mask_entries.iter().flat_map(|entries| &entries.entries)
+    }
+
     /// The mask codes this mask is downward compatible with — whose
     /// application programs it runs (empty for most masks).
     ///

@@ -288,6 +288,10 @@ pub struct PackageCatalogLeaf {
     /// existed lack it; they read as addressable, the attribute's usual value.
     #[serde(default = "addressable")]
     pub has_individual_address: bool,
+    /// `Hardware/@IsPowerLineRepeater`. Indexes written before this field
+    /// existed lack it and read as no repeater until they are rebuilt.
+    #[serde(default)]
+    pub is_power_line_repeater: bool,
     /// Digest of the source-package identity, exact Catalog/Hardware documents,
     /// and selected IDs. Application bodies stay covered transitively by the
     /// source package digest without being inflated while indexing.
@@ -675,6 +679,7 @@ impl StoredPackage {
                 reason: leaf.instantiation,
             });
         }
+
         load_selected_product(&mut self.open_source_zip()?, &self.application_programs, leaf)
     }
 
@@ -962,6 +967,7 @@ fn build_package_index_with_size_limit(
     // single payload is inflated. The second pass records names and reads only
     // the two small relation documents needed for catalogue selection.
     preflight_archive_with_size_limit(bytes, max_expanded_bytes)?;
+
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(ArchiveError::from)?;
     let mut application_programs = BTreeMap::new();
     let mut catalog_paths = Vec::new();
@@ -973,7 +979,9 @@ fn build_package_index_with_size_limit(
         if member.is_dir() {
             continue;
         }
+
         let path = member.name().to_owned();
+
         if let Some(application) = application_program_id(&path) {
             if let Some(previous) = application_programs.insert(application.clone(), path.clone()) {
                 return Err(PackageStoreError::InvalidApplicationProgram {
@@ -1018,20 +1026,26 @@ fn build_package_index_with_size_limit(
         .flat_map(|manufacturer| section_leaves(&manufacturer.sections))
         .filter_map(|leaf| leaf.application_program_id().map(str::to_owned))
         .collect::<BTreeSet<_>>();
+
     let mut headers = BTreeMap::new();
     for id in referenced_programs {
         let path = application_programs.get(&id).expect("catalogue derivation accepts only indexed application IDs");
         headers.insert(id.clone(), read_application_header(&mut archive, path, &id)?);
     }
+
     apply_application_headers(&mut catalog, &headers);
+
     let mut master_data_names = Vec::new();
     for path in master_data_paths {
         master_data_names.push(read_master_data_names(&mut archive, &path)?);
     }
+
     apply_master_data_names(&mut catalog, &master_data_names);
+
     let index =
         PersistedPackageIndex { version: PACKAGE_INDEX_VERSION, package: digest, catalog, application_programs };
     validate_package_index(&index, Path::new("<new package index>"), digest)?;
+
     Ok(index)
 }
 
@@ -1050,7 +1064,9 @@ fn inspect_package_signatures(bytes: &[u8]) -> Result<Vec<PackageImportNotice>, 
         if member.is_dir() {
             continue;
         }
+
         let path = member.name().to_owned();
+
         if let Some(id) = application_program_id(&path) {
             application_paths.push((id, path));
         } else if path == "Hardware.xml" || path.ends_with("/Hardware.xml") {
@@ -1204,12 +1220,15 @@ fn read_application_header<R: Read + Seek>(
     // Static and Dynamic bodies from being inflated during package import.
     let mut reader = Reader::from_reader(BufReader::with_capacity(8 * 1024, member));
     reader.config_mut().trim_text(true);
+
     let mut ancestors = Vec::<Vec<u8>>::new();
     let mut buffer = Vec::new();
+
     loop {
         let event = reader
             .read_event_into(&mut buffer)
             .map_err(|source| PackageStoreError::XmlRead { path: path.to_owned(), source })?;
+
         let element = match &event {
             Event::Start(element) | Event::Empty(element) => Some(element),
             _ => None,
@@ -1219,6 +1238,7 @@ fn read_application_header<R: Read + Seek>(
             && application_header_parent(&ancestors)
         {
             let attributes = xml_attributes(path, element)?;
+
             let id = attributes.get("Id").cloned().ok_or_else(|| PackageStoreError::InvalidApplicationProgram {
                 path: path.to_owned(),
                 reason: "ApplicationProgram/@Id is missing".to_owned(),
@@ -1229,6 +1249,7 @@ fn read_application_header<R: Read + Seek>(
                     reason: format!("ZIP member names {expected_id:?}, but XML contains {id:?}"),
                 });
             }
+
             let mask_version =
                 attributes.get("MaskVersion").cloned().ok_or_else(|| PackageStoreError::InvalidApplicationProgram {
                     path: path.to_owned(),
@@ -1241,6 +1262,7 @@ fn read_application_header<R: Read + Seek>(
                 .unwrap_or(false);
             #[cfg(feature = "signing")]
             let declared_hash = attributes.get("Hash").cloned();
+
             return Ok(ApplicationHeader {
                 name: attributes.get("Name").cloned().unwrap_or_default(),
                 program_type: attributes.get("ProgramType").cloned().unwrap_or_else(|| "ApplicationProgram".to_owned()),
@@ -1264,6 +1286,7 @@ fn read_application_header<R: Read + Seek>(
             }
             _ => {}
         }
+
         buffer.clear();
     }
 }
@@ -1303,22 +1326,27 @@ fn read_master_data_names<R: Read + Seek>(
 ) -> Result<MasterDataNames, PackageStoreError> {
     let member = archive.by_name(path).map_err(ArchiveError::from)?;
     validate_member_resource_limits(path, member.size(), member.compressed_size())?;
+
     let mut reader = Reader::from_reader(BufReader::with_capacity(16 * 1024, member));
     reader.config_mut().trim_text(true);
+
     let mut buffer = Vec::new();
     let mut ancestors = Vec::<Vec<u8>>::new();
     let mut schema_version = None;
     let mut master_version = None;
+
     let mut manufacturers = BTreeMap::new();
 
     loop {
         let event = reader
             .read_event_into(&mut buffer)
             .map_err(|source| PackageStoreError::XmlRead { path: path.to_owned(), source })?;
+
         let element = match &event {
             Event::Start(element) | Event::Empty(element) => Some(element),
             _ => None,
         };
+
         if let Some(element) = element {
             match element.local_name().as_ref() {
                 b"KNX" if ancestors.is_empty() => {
@@ -1348,6 +1376,7 @@ fn read_master_data_names<R: Read + Seek>(
                             path: path.to_owned(),
                             reason: "Manufacturer/@Id is missing".to_owned(),
                         })?;
+
                     let name =
                         xml_attribute(path, element, b"Name")?.ok_or_else(|| PackageStoreError::InvalidMasterData {
                             path: path.to_owned(),
@@ -1381,6 +1410,7 @@ fn read_master_data_names<R: Read + Seek>(
             Event::Eof => break,
             _ => {}
         }
+
         buffer.clear();
     }
 
@@ -1392,6 +1422,7 @@ fn read_master_data_names<R: Read + Seek>(
         path: path.to_owned(),
         reason: "document has no direct MasterData element".to_owned(),
     })?;
+
     Ok(MasterDataNames { schema_version, master_version, manufacturers })
 }
 
@@ -1485,6 +1516,7 @@ fn record_declared_registration(
             reason: "RegistrationInfo is not nested in Product or Hardware2Program".to_owned(),
         });
     };
+
     if registration_depth != parent_depth + 1 {
         return Err(invalid_declared_registration(
             path,
@@ -1492,8 +1524,10 @@ fn record_declared_registration(
             "RegistrationInfo must be a direct child of its parent",
         ));
     }
+
     let status = required_xml_attribute(path, element, b"RegistrationStatus")?;
     let status = parse_declared_registration_status(path, parent, &status)?;
+
     let registration = PackageRegistration {
         status,
         registration_number: xml_attribute(path, element, b"RegistrationNumber")?,
@@ -1502,6 +1536,7 @@ fn record_declared_registration(
     if registrations.insert(parent.clone(), registration).is_some() {
         return Err(invalid_declared_registration(path, parent, "expected at most one RegistrationInfo"));
     }
+
     Ok(())
 }
 
@@ -1518,6 +1553,7 @@ fn validate_declared_registration_parents(
                 return Err(invalid_declared_registration(path, &parent, "parent ID occurs more than once"));
             }
         }
+
         for relation in &definition.hardware2programs.hardware2programs {
             let parent = DeclaredRegistrationParent::Hardware2Program(relation.id.clone());
             if !parents.insert(parent.clone()) {
@@ -1525,6 +1561,7 @@ fn validate_declared_registration_parents(
             }
         }
     }
+
     if let Some(parent) = registrations.keys().find(|parent| !parents.contains(*parent)) {
         return Err(invalid_declared_registration(
             path,
@@ -1532,6 +1569,7 @@ fn validate_declared_registration_parents(
             "registration parent is absent from parsed Hardware.xml",
         ));
     }
+
     Ok(())
 }
 
@@ -1637,6 +1675,7 @@ fn validate_package_index(
             supported: PACKAGE_INDEX_VERSION,
         });
     }
+
     if index.package != digest {
         return Err(PackageStoreError::IndexDigestMismatch {
             path: path.to_owned(),
@@ -1662,6 +1701,7 @@ fn validate_package_index(
         let complete_name_source = manufacturer.name.is_some()
             && manufacturer.name_source_schema_version.is_some()
             && manufacturer.name_source_version.is_some();
+
         let absent_name_source = manufacturer.name.is_none()
             && manufacturer.name_source_schema_version.is_none()
             && manufacturer.name_source_version.is_none();
@@ -1671,6 +1711,7 @@ fn validate_package_index(
                 reason: format!("manufacturer {:?} has incomplete Master Data name provenance", manufacturer.id),
             });
         }
+
         validate_index_sections(&manufacturer.sections, digest, path, &mut section_ids)?;
         for leaf in section_leaves(&manufacturer.sections) {
             if leaf.selector.package != digest {
@@ -1682,12 +1723,14 @@ fn validate_package_index(
                     ),
                 });
             }
+
             if !catalog_items.insert(leaf.selector.catalog_item_id.clone()) {
                 return Err(PackageStoreError::InvalidIndex {
                     path: path.to_owned(),
                     reason: format!("CatalogItem {:?} occurs more than once", leaf.selector.catalog_item_id),
                 });
             }
+
             if leaf.manufacturer_id != manufacturer.id {
                 return Err(PackageStoreError::InvalidIndex {
                     path: path.to_owned(),
@@ -1697,6 +1740,7 @@ fn validate_package_index(
                     ),
                 });
             }
+
             let effective =
                 effective_declared_registration(&leaf.product_registration, &leaf.hardware2program_registration);
             if leaf.effective_registration != effective {
@@ -1708,6 +1752,7 @@ fn validate_package_index(
                     ),
                 });
             }
+
             for application in leaf.application_program_ids() {
                 if !index.application_programs.contains_key(application) {
                     return Err(PackageStoreError::InvalidIndex {
@@ -1718,7 +1763,9 @@ fn validate_package_index(
                         ),
                     });
                 }
+
                 let member = &index.application_programs[application];
+
                 let directory = member.rsplit_once('/').map_or("", |(directory, _)| directory);
                 if !directory.is_empty() && directory != manufacturer.id {
                     return Err(PackageStoreError::InvalidIndex {
@@ -1730,6 +1777,7 @@ fn validate_package_index(
                     });
                 }
             }
+
             let expected_instantiation = match &leaf.programs {
                 PackageProgramBinding::None => {
                     if leaf.mask_version.is_some() || leaf.supports_data_secure.is_some() {
@@ -1791,14 +1839,17 @@ fn validate_index_sections(
                 reason: format!("CatalogSection {:?} occurs more than once", section.id),
             });
         }
+
         if section.packages.as_slice() != [digest] {
             return Err(PackageStoreError::InvalidIndex {
                 path: path.to_owned(),
                 reason: format!("CatalogSection {:?} has inconsistent package provenance", section.id),
             });
         }
+
         validate_index_sections(&section.subsections, digest, path, section_ids)?;
     }
+
     Ok(())
 }
 
@@ -1809,6 +1860,7 @@ fn preflight_archive(bytes: &[u8]) -> Result<(), PackageStoreError> {
 
 fn preflight_archive_with_size_limit(bytes: &[u8], max_expanded_bytes: u64) -> Result<(), PackageStoreError> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(ArchiveError::from)?;
+
     let declared_entries = central_directory_entry_count(bytes).ok_or_else(|| {
         PackageStoreError::Archive(ArchiveError::Zip(zip::result::ZipError::InvalidArchive(
             "cannot locate a consistent ZIP central directory",
@@ -1820,6 +1872,7 @@ fn preflight_archive_with_size_limit(bytes: &[u8], max_expanded_bytes: u64) -> R
             indexed: archive.len(),
         });
     }
+
     if declared_entries > MAX_ARCHIVE_ENTRIES as u64 {
         return Err(PackageStoreError::ArchiveEntryLimit {
             actual: usize::try_from(declared_entries).unwrap_or(usize::MAX),
@@ -1828,11 +1881,14 @@ fn preflight_archive_with_size_limit(bytes: &[u8], max_expanded_bytes: u64) -> R
     }
 
     let mut total = 0_u64;
+
     let mut kinds = BTreeMap::new();
     let mut portable_paths = BTreeMap::<String, String>::new();
     let mut aliases = Vec::new();
+
     for index in 0..archive.len() {
         let member = archive.by_index_raw(index).map_err(ArchiveError::from)?;
+
         let name = validate_member_path(member.name(), member.is_dir())?;
         if kinds.insert(name.clone(), member.is_dir()).is_some() {
             return Err(PackageStoreError::DuplicateEntry(name));
@@ -1844,6 +1900,7 @@ fn preflight_archive_with_size_limit(bytes: &[u8], max_expanded_bytes: u64) -> R
         // That is harmless only when both members hold the same bytes, which
         // is checked below once every member's resource limits are known.
         let portable = portable_path_key(&name);
+
         if let Some(existing) = portable_paths.insert(portable, name.clone())
             && existing != name
         {
@@ -1853,10 +1910,13 @@ fn preflight_archive_with_size_limit(bytes: &[u8], max_expanded_bytes: u64) -> R
                     reason: "path aliases another member on a case-insensitive filesystem",
                 });
             }
+
             aliases.push((existing, name.clone()));
         }
+
         if let Some(mode) = member.unix_mode() {
             let file_type = mode & 0o170000;
+
             let allowed = file_type == 0
                 || (!member.is_dir() && file_type == 0o100000)
                 || (member.is_dir() && file_type == 0o040000);
@@ -1870,6 +1930,7 @@ fn preflight_archive_with_size_limit(bytes: &[u8], max_expanded_bytes: u64) -> R
 
         let uncompressed = member.size();
         validate_member_resource_limits(&name, uncompressed, member.compressed_size())?;
+
         total = total
             .checked_add(uncompressed)
             .ok_or(PackageStoreError::ArchiveTotalSizeLimit { limit: max_expanded_bytes })?;
@@ -1884,7 +1945,9 @@ fn preflight_archive_with_size_limit(bytes: &[u8], max_expanded_bytes: u64) -> R
             if !prefix.is_empty() {
                 prefix.push('/');
             }
+
             prefix.push_str(component);
+
             if kinds.get(&prefix).is_some_and(|directory| !directory) {
                 return Err(PackageStoreError::EntryKindConflict { path: path.clone(), ancestor: prefix });
             }
@@ -1903,6 +1966,7 @@ fn preflight_archive_with_size_limit(bytes: &[u8], max_expanded_bytes: u64) -> R
             });
         }
     }
+
     Ok(())
 }
 
@@ -1914,11 +1978,13 @@ fn validate_member_resource_limits(path: &str, uncompressed: u64, compressed: u6
             limit: MAX_ENTRY_UNCOMPRESSED_BYTES,
         });
     }
+
     if uncompressed >= COMPRESSION_RATIO_FLOOR_BYTES
         && (compressed == 0 || uncompressed / compressed.max(1) > MAX_COMPRESSION_RATIO)
     {
         return Err(PackageStoreError::ArchiveCompressionRatio { path: path.to_owned(), uncompressed, compressed });
     }
+
     Ok(())
 }
 
@@ -1934,11 +2000,14 @@ fn central_directory_entry_count(bytes: &[u8]) -> Option<u64> {
             && read_u16(bytes, offset + 20).is_some_and(|comment| offset + 22 + usize::from(comment) == bytes.len())
     })?;
     let disk = read_u16(bytes, end_offset + 4)?;
+
     let central_disk = read_u16(bytes, end_offset + 6)?;
     if disk != 0 || central_disk != 0 {
         return None;
     }
+
     let entries_on_disk = read_u16(bytes, end_offset + 8)?;
+
     let entries = read_u16(bytes, end_offset + 10)?;
     if entries != u16::MAX {
         return (entries == entries_on_disk).then_some(u64::from(entries));
@@ -1948,16 +2017,20 @@ fn central_directory_entry_count(bytes: &[u8]) -> Option<u64> {
     if bytes.get(locator_offset..locator_offset + 4) != Some(ZIP64_LOCATOR_SIGNATURE) {
         return None;
     }
+
     if read_u32(bytes, locator_offset + 4)? != 0 || read_u32(bytes, locator_offset + 16)? != 1 {
         return None;
     }
+
     let zip64_offset = usize::try_from(read_u64(bytes, locator_offset + 8)?).ok()?;
     if bytes.get(zip64_offset..zip64_offset + 4) != Some(ZIP64_END_SIGNATURE) {
         return None;
     }
+
     if read_u32(bytes, zip64_offset + 16)? != 0 || read_u32(bytes, zip64_offset + 20)? != 0 {
         return None;
     }
+
     let entries_on_disk = read_u64(bytes, zip64_offset + 24)?;
     let entries = read_u64(bytes, zip64_offset + 32)?;
     (entries == entries_on_disk).then_some(entries)
@@ -2010,20 +2083,25 @@ fn validate_member_path(path: &str, directory: bool) -> Result<String, PackageSt
             reason: "absolute or platform-specific path",
         });
     }
+
     let path = if directory { path.strip_suffix('/').unwrap_or(path) } else { path };
     if path.is_empty() {
         return Err(PackageStoreError::UnsafeEntry { path: path.to_owned(), reason: "empty path" });
     }
+
     let mut components = path.split('/');
     let first = components.next().expect("a non-empty path has one component");
+
     let drive_prefix =
         first.as_bytes().len() == 2 && first.as_bytes()[0].is_ascii_alphabetic() && first.as_bytes()[1] == b':';
     if drive_prefix || first.is_empty() || first == "." || first == ".." {
         return Err(PackageStoreError::UnsafeEntry { path: path.to_owned(), reason: "absolute or traversing path" });
     }
+
     if components.clone().any(|component| component.is_empty() || component == "." || component == "..") {
         return Err(PackageStoreError::UnsafeEntry { path: path.to_owned(), reason: "empty or traversing component" });
     }
+
     for component in path.split('/') {
         if component.ends_with('.')
             || component.ends_with(' ')
@@ -2038,6 +2116,7 @@ fn validate_member_path(path: &str, directory: bool) -> Result<String, PackageSt
             });
         }
     }
+
     Ok(path.to_owned())
 }
 
@@ -2061,6 +2140,7 @@ fn baggage_relative_path(target_path: &str, name: &str) -> Result<String, Packag
             reason: "baggage Name must be one portable file name",
         });
     }
+
     let path = if target_path.is_empty() {
         format!("Baggages/{name}")
     } else {
@@ -2070,8 +2150,10 @@ fn baggage_relative_path(target_path: &str, name: &str) -> Result<String, Packag
                 reason: "baggage TargetPath must use ZIP path separators",
             });
         }
+
         format!("Baggages/{target_path}/{name}")
     };
+
     validate_member_path(&path, false)
 }
 
@@ -2183,12 +2265,15 @@ fn derive_package_catalog(
     let mut manufacturers = Vec::new();
     let mut package_section_ids = BTreeSet::new();
     let mut package_item_ids = BTreeSet::new();
+
     for indexed_catalog in catalogs {
         let catalog_path = indexed_catalog.path.as_str();
         let catalog = &indexed_catalog.document;
         let directory = catalog_path.rsplit_once('/').map_or("", |(directory, _)| directory);
+
         let hardware_path =
             if directory.is_empty() { "Hardware.xml".to_owned() } else { format!("{directory}/Hardware.xml") };
+
         let indexed_hardware =
             hardware_documents.get(&hardware_path).ok_or_else(|| PackageStoreError::BrokenCatalogRelation {
                 path: catalog_path.to_owned(),
@@ -2203,6 +2288,7 @@ fn derive_package_catalog(
             &mut package_section_ids,
             &mut package_item_ids,
         )?;
+
         if hardware.manufacturer_data.manufacturer.ref_id != manufacturer_id {
             return Err(PackageStoreError::BrokenCatalogRelation {
                 path: catalog_path.to_owned(),
@@ -2210,6 +2296,7 @@ fn derive_package_catalog(
                 reason: "Catalog.xml and Hardware.xml name different manufacturers".to_owned(),
             });
         }
+
         if catalog.xmlns.trim_end_matches('/') != hardware.xmlns.trim_end_matches('/') {
             return Err(PackageStoreError::BrokenCatalogRelation {
                 path: catalog_path.to_owned(),
@@ -2220,6 +2307,7 @@ fn derive_package_catalog(
                 ),
             });
         }
+
         if schema_version_from_namespace(&catalog.xmlns).is_none() {
             return Err(PackageStoreError::BrokenCatalogRelation {
                 path: catalog_path.to_owned(),
@@ -2227,6 +2315,7 @@ fn derive_package_catalog(
                 reason: format!("package uses non-canonical KNX project namespace {:?}", catalog.xmlns),
             });
         }
+
         if !directory.is_empty() && directory != manufacturer_id {
             return Err(PackageStoreError::BrokenCatalogRelation {
                 path: catalog_path.to_owned(),
@@ -2234,6 +2323,7 @@ fn derive_package_catalog(
                 reason: format!("manufacturer {manufacturer_id:?} is stored in directory {directory:?}"),
             });
         }
+
         let sections = catalog
             .manufacturer_data
             .manufacturer
@@ -2262,6 +2352,7 @@ fn derive_package_catalog(
             sections,
         });
     }
+
     Ok(manufacturers)
 }
 
@@ -2285,6 +2376,7 @@ fn validate_catalogue_ids(
                     reason: format!("CatalogSection ID {:?} occurs more than once", section.id),
                 });
             }
+
             for item in &section.catalog_items {
                 if !item_ids.insert(item.id.clone()) {
                     return Err(PackageStoreError::BrokenCatalogRelation {
@@ -2294,8 +2386,10 @@ fn validate_catalogue_ids(
                     });
                 }
             }
+
             visit(path, &section.subsections, section_ids, item_ids)?;
         }
+
         Ok(())
     }
 
@@ -2373,6 +2467,7 @@ fn derive_catalog_leaf(
 ) -> Result<PackageCatalogLeaf, PackageStoreError> {
     let candidates =
         hardware_document.product_relations(&item.product_ref_id, &item.hardware2program_ref_id).collect::<Vec<_>>();
+
     let [(hardware, product, relation)] = candidates.as_slice() else {
         return Err(broken_catalog(
             catalog_path,
@@ -2393,6 +2488,7 @@ fn derive_catalog_leaf(
             &primary_reference.ref_id,
             application_programs,
         )?;
+
         let secondary = relation
             .application_program_refs
             .get(1)
@@ -2404,6 +2500,7 @@ fn derive_catalog_leaf(
                     &reference.ref_id,
                     application_programs,
                 )?;
+
                 Ok::<_, PackageStoreError>(reference.ref_id.clone())
             })
             .transpose()?;
@@ -2424,6 +2521,7 @@ fn derive_catalog_leaf(
         .cloned()
         .unwrap_or_else(PackageRegistration::unsigned);
     let effective_registration = effective_declared_registration(&product_registration, &hardware2program_registration);
+
     let instantiation = if matches!(programs, PackageProgramBinding::None) {
         PackageInstantiation::CatalogOnly(PackageCatalogOnlyReason::NoApplicationProgram)
     } else if !effective_registration.status.is_instantiable() {
@@ -2431,6 +2529,7 @@ fn derive_catalog_leaf(
     } else {
         PackageInstantiation::Programmable
     };
+
     let instantiable = instantiation == PackageInstantiation::Programmable;
 
     let mut chain_hasher = Sha256::new();
@@ -2442,9 +2541,11 @@ fn derive_catalog_leaf(
     hash_part(&mut chain_hasher, relation.id.as_bytes());
     hash_part(&mut chain_hasher, catalog_bytes);
     hash_part(&mut chain_hasher, hardware_bytes);
+
     for id in programs.ids() {
         hash_part(&mut chain_hasher, id.as_bytes());
     }
+
     let chain_digest = {
         let mut bytes = [0; SHA256_BYTES];
         bytes.copy_from_slice(&chain_hasher.finalize());
@@ -2474,6 +2575,7 @@ fn derive_catalog_leaf(
         instantiation,
         instantiable,
         has_individual_address: hardware.has_individual_address,
+        is_power_line_repeater: hardware.is_power_line_repeater.unwrap_or(false),
         chain_digest,
     })
 }
@@ -2492,6 +2594,7 @@ fn require_application_member(
     let path = application_programs
         .get(application)
         .ok_or_else(|| broken_catalog(catalog_path, item, format!("application program {application:?} is missing")))?;
+
     if !application.starts_with(&format!("{manufacturer_id}_A-")) {
         return Err(broken_catalog(
             catalog_path,
@@ -2499,7 +2602,9 @@ fn require_application_member(
             format!("application {application:?} belongs to another manufacturer"),
         ));
     }
+
     let directory = catalog_path.rsplit_once('/').map_or("", |(directory, _)| directory);
+
     let expected =
         if directory.is_empty() { format!("{application}.xml") } else { format!("{directory}/{application}.xml") };
     if path != &expected {
@@ -2509,6 +2614,7 @@ fn require_application_member(
             format!("application {application:?} is stored at {path:?}, not canonical sibling path {expected:?}"),
         ));
     }
+
     Ok(())
 }
 
@@ -2647,22 +2753,26 @@ fn materialize_baggages<R: Read + Seek>(
             path: application_path.clone(),
             reason: format!("document does not declare indexed application {application_id:?}"),
         })?;
+
     let baggage_ids = referenced_application_baggages(program);
     if baggage_ids.is_empty() {
         return Ok(None);
     }
 
     let manufacturer_directory = application_path.rsplit_once('/').map(|(directory, _)| directory).unwrap_or("");
+
     let manifest_path = if manufacturer_directory.is_empty() {
         "Baggages.xml".to_owned()
     } else {
         format!("{manufacturer_directory}/Baggages.xml")
     };
+
     let manifest_bytes = read_zip_member(archive, &manifest_path)?;
     let manifest_xml = std::str::from_utf8(&manifest_bytes)
         .map_err(|source| ArchiveError::Utf8 { path: manifest_path.clone(), source })?;
     let manifest: BaggagesKnx = quick_xml::de::from_str(manifest_xml.trim_start_matches('\u{feff}'))
         .map_err(|source| PackageStoreError::Xml { path: manifest_path.clone(), source })?;
+
     if manifest.manufacturer_data.manufacturer.ref_id != manufacturer_id {
         return Err(PackageStoreError::InvalidBaggageManifest {
             path: manifest_path,
@@ -2674,6 +2784,7 @@ fn materialize_baggages<R: Read + Seek>(
     }
 
     let mut entries = BTreeMap::new();
+
     if let Some(baggages) = manifest.manufacturer_data.manufacturer.baggages {
         for baggage in baggages.items {
             if entries.insert(baggage.id.clone(), baggage).is_some() {
@@ -2692,15 +2803,18 @@ fn materialize_baggages<R: Read + Seek>(
             reason: format!("application references missing baggage {id:?}"),
         })?;
         let relative_path = baggage_relative_path(&entry.target_path, &entry.name)?;
+
         let member_path = if manufacturer_directory.is_empty() {
             relative_path.clone()
         } else {
             format!("{manufacturer_directory}/{relative_path}")
         };
+
         requested_entries.push((relative_path, member_path));
     }
 
     ensure_plain_cache_directory(&cache_root)?;
+
     let destination =
         cache_root.join(format!("{}-baggage-v{MATERIALIZED_BAGGAGE_VERSION}", cache_key.directory_name()));
     if let Some(root) = existing_materialized_root(&destination, manufacturer_id)? {
@@ -2723,19 +2837,25 @@ fn materialize_baggages<R: Read + Seek>(
     ));
     fs::create_dir(&temporary)
         .map_err(|source| PackageStoreError::CreateTemporary { path: temporary.clone(), source })?;
+
     let mut temporary_guard = TemporaryDirectoryGuard::new(temporary.clone());
     let manufacturer_root = temporary.join(manufacturer_id);
     fs::create_dir(&manufacturer_root)
         .map_err(|source| PackageStoreError::CreateTemporary { path: manufacturer_root.clone(), source })?;
+
     write_synced_file(&manufacturer_root.join("Baggages.xml"), &manifest_bytes)?;
+
     for (relative_path, bytes) in payloads {
         let target = manufacturer_root.join(&relative_path);
+
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)
                 .map_err(|source| PackageStoreError::WriteStoredFile { path: parent.to_owned(), source })?;
         }
+
         write_synced_file(&target, &bytes)?;
     }
+
     sync_directory_tree(&temporary)?;
 
     match fs::rename(&temporary, &destination) {
@@ -2743,10 +2863,13 @@ fn materialize_baggages<R: Read + Seek>(
         Err(source) if fs::symlink_metadata(&destination).is_ok() => drop(source),
         Err(source) => return Err(PackageStoreError::InstallPackage { path: destination.clone(), source }),
     }
+
     sync_directory(&cache_root)?;
+
     let root = existing_materialized_root(&destination, manufacturer_id)?.ok_or_else(|| {
         PackageStoreError::UnsafeStoreNode { path: destination.clone(), expected: "complete baggage directory" }
     })?;
+
     Ok(Some(root))
 }
 
@@ -2771,6 +2894,7 @@ fn load_selected_product<R: Read + Seek>(
         reason: leaf.instantiation,
     })?;
     let document = read_application_document(archive, applications, id)?;
+
     let relation = ApplicationProgramRelation {
         catalog_item_id: Some(leaf.selector.catalog_item_id.clone()),
         product_id: Some(leaf.product_id.clone()),
@@ -2783,8 +2907,10 @@ fn load_selected_product<R: Read + Seek>(
                 None => HardwareApplicationProgram2::Absent,
             },
             has_individual_address: leaf.has_individual_address,
+            is_power_line_repeater: leaf.is_power_line_repeater,
         },
     };
+
     let master = read_master_data_xml(archive)?;
     let selected = SelectedProduct::from_document(document, Some(relation), master.as_deref())?;
     bind_secondary_application(archive, applications, selected)
@@ -2803,10 +2929,13 @@ fn bind_secondary_application<R: Read + Seek>(
     else {
         return Ok(selected);
     };
+
     if !applications.contains_key(application_program_id) {
         return Ok(selected);
     }
+
     let document = read_application_document(archive, applications, &application_program_id.clone())?;
+
     Ok(selected.with_secondary_document(document)?)
 }
 
@@ -2820,6 +2949,7 @@ fn read_application_document<R: Read + Seek>(
     let xml = std::str::from_utf8(&bytes).map_err(|source| ArchiveError::Utf8 { path: path.clone(), source })?;
     let document = parse_application_program(xml)
         .map_err(|source| PackageStoreError::ApplicationParse { application: id.to_owned(), source })?;
+
     let programs = &document.manufacturer_data.manufacturer.application_programs.programs;
     if !matches!(programs.as_slice(), [program] if program.id == id) {
         return Err(PackageStoreError::InvalidApplicationProgram {
@@ -2827,6 +2957,7 @@ fn read_application_document<R: Read + Seek>(
             reason: format!("document must contain exactly the indexed application {id:?}"),
         });
     }
+
     Ok(document)
 }
 
@@ -2972,8 +3103,10 @@ impl PackageArchive {
     pub fn importable_devices(&self) -> Result<Vec<KnxprodDevice>, PackageStoreError> {
         let mut devices = Vec::new();
         let mut represented = BTreeSet::new();
+
         for leaf in self.leaves() {
             represented.extend(leaf.application_program_ids().map(str::to_owned));
+
             if let Some(application) = leaf.application_program_id() {
                 devices.push(KnxprodDevice {
                     catalog_item_id: Some(leaf.selector.catalog_item_id.clone()),
@@ -2987,17 +3120,21 @@ impl PackageArchive {
                 });
             }
         }
+
         // Incomplete/generated archives may have no catalogue. Retain those
         // choices using headers too, and never expose an already-bound AP2 as AP1.
         let mut archive = self.open_zip()?;
+
         for (id, path) in &self.index.application_programs {
             if represented.contains(id) {
                 continue;
             }
+
             let header = read_application_header(&mut archive, path, id)?;
             if header.program_type != "ApplicationProgram" {
                 continue;
             }
+
             devices.push(KnxprodDevice {
                 catalog_item_id: None,
                 product_id: None,
@@ -3009,6 +3146,7 @@ impl PackageArchive {
                 supports_data_secure: header.is_secure_enabled,
             });
         }
+
         devices.sort_by(|a, b| {
             (&a.name, &a.order_number, &a.application_program_id, &a.catalog_item_id).cmp(&(
                 &b.name,
@@ -3017,6 +3155,7 @@ impl PackageArchive {
                 &b.catalog_item_id,
             ))
         });
+
         Ok(devices)
     }
 
@@ -3160,12 +3299,16 @@ mod index_tests {
             ]);
             let legacy = KnxprodArchive::from_bytes(&bytes).expect("archive bytes are valid");
             let pairing = legacy.application_program_pairing(AP1);
+
             let indexed = PackageArchive::from_bytes(bytes);
+
             assert_eq!(pairing.is_ok(), valid, "legacy: AP1={has_ap1}, AP2={has_ap2}, refs={references}");
             assert_eq!(indexed.is_ok(), valid, "indexed: AP1={has_ap1}, AP2={has_ap2}, refs={references}");
+
             if valid {
                 let indexed = indexed.expect("valid indexed relation");
                 let leaf = indexed.leaves().next().expect("catalogue leaf");
+
                 if references == 0 {
                     assert_eq!(pairing.expect("valid empty relation"), None);
                     assert_eq!(leaf.programs, PackageProgramBinding::None);
@@ -3174,7 +3317,9 @@ mod index_tests {
                         .application_program_relation(AP1, Some(PRODUCT))
                         .expect("exact legacy selection")
                         .expect("selected relation");
+
                     let selected = indexed.load_product(ITEM).expect("exact indexed selection");
+
                     assert_eq!(selected.relation(), Some(&relation));
                 }
             } else {
@@ -3341,14 +3486,17 @@ mod index_tests {
                 (format!("{MANUFACTURER}/Catalog.xml"), catalog(ITEM).into_bytes()),
                 (format!("{MANUFACTURER}/knx_master.xml"), master.as_bytes().to_vec()),
             ];
+
             if ambiguous {
                 entries.push(("knx_master.xml".to_owned(), master.as_bytes().to_vec()));
             }
+
             let bytes = archive(entries);
             let reader =
                 PackageArchive::from_bytes(bytes.clone()).expect("catalogue may inspect multiple name sources");
             let (_temporary, store) = store();
             let imported = store.import_bytes(&bytes).expect("package import");
+
             if ambiguous {
                 assert!(matches!(KnxprodArchive::from_bytes(&bytes), Err(ArchiveError::AmbiguousMasterData(_))));
                 assert!(matches!(
@@ -3604,14 +3752,17 @@ mod index_tests {
             let index_path = imported.package.directory().join(PACKAGE_INDEX);
             let mut index: PersistedPackageIndex =
                 serde_json::from_slice(&fs::read(&index_path).expect("index reads")).expect("index parses");
+
             if mutation == "unsafe path" {
                 index.application_programs.insert(AP1.to_owned(), "../escape.xml".to_owned());
             } else {
                 index.version = PACKAGE_INDEX_VERSION + 1;
             }
+
             write_package_index(&index_path, &index).expect("mutated index writes");
 
             let error = store.open(imported.package.digest()).expect_err("invalid index is rejected");
+
             if mutation == "unsafe path" {
                 assert!(matches!(error, PackageStoreError::UnsafeEntry { .. }));
             } else {

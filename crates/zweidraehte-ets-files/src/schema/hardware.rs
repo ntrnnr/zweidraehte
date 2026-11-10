@@ -92,6 +92,10 @@ pub struct Hardware {
     /// retransmitter (repeater) on the KNX-RF medium. Registration-relevant.
     #[serde(rename = "@IsRFRetransmitter", skip_serializing_if = "Option::is_none")]
     pub is_rf_retransmitter: Option<bool>,
+    /// `Hardware/@IsPowerLineRepeater` — whether this PL110 device repeats
+    /// telegrams in its domain. Registration-relevant.
+    #[serde(rename = "@IsPowerLineRepeater", skip_serializing_if = "Option::is_none")]
+    pub is_power_line_repeater: Option<bool>,
     /// `Hardware/@RFRxCapabilities` — RF receive capability class
     /// (`Ready` / `ReadyFast` / `Slow`). Registration-relevant.
     #[serde(rename = "@RFRxCapabilities", skip_serializing_if = "Option::is_none")]
@@ -119,6 +123,7 @@ impl Default for Hardware {
             has_application_program_2: false,
             is_ip_enabled: None,
             is_rf_retransmitter: None,
+            is_power_line_repeater: None,
             rf_rx_capabilities: None,
             rf_tx_capabilities: None,
             products: Products::default(),
@@ -244,6 +249,8 @@ pub struct HardwareApplicationProgramPairing {
     /// `Hardware/@HasIndividualAddress`. Hardware without one (passive power
     /// supplies, chokes) cannot be addressed on the bus at all.
     pub has_individual_address: bool,
+    /// `Hardware/@IsPowerLineRepeater`, absent read as `false`.
+    pub is_power_line_repeater: bool,
 }
 
 /// Contradictions in the AP1/AP2 metadata owned by `Hardware.xml`.
@@ -396,9 +403,11 @@ impl HardwareKnx {
 
         for (hardware, relation) in relations {
             hardware.validate_application_program_relation(relation)?;
+
             let [primary, rest @ ..] = relation.application_program_refs.as_slice() else {
                 continue;
             };
+
             if primary.ref_id == application_program_id {
                 let application_program_2 = match rest {
                     [] => HardwareApplicationProgram2::Absent,
@@ -407,12 +416,14 @@ impl HardwareKnx {
                     }
                     _ => unreachable!("more than two references return above"),
                 };
+
                 matches.push(HardwareApplicationProgramPairing {
                     hardware_id: hardware.id.clone(),
                     hardware2program_id: relation.id.clone(),
                     application_program_id: primary.ref_id.clone(),
                     application_program_2,
                     has_individual_address: hardware.has_individual_address,
+                    is_power_line_repeater: hardware.is_power_line_repeater.unwrap_or(false),
                 });
             } else if rest.iter().any(|reference| reference.ref_id == application_program_id) {
                 secondary_match = Some((hardware.id.clone(), relation.id.clone()));
@@ -428,6 +439,7 @@ impl HardwareKnx {
                         hardware2program_id,
                     });
                 }
+
                 return Ok(None);
             }
             1 => matches.pop().expect("one matching relation remains"),

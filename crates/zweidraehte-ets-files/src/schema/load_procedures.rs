@@ -74,6 +74,107 @@ pub enum LoadControl {
     Choose(LdCtrlChoose),
 }
 
+/// Apply `$body` to the record of every element except `choose`, which has
+/// neither `AppliesTo` nor error handlers.
+macro_rules! with_control_record {
+    ($control:expr, $record:ident => $body:expr, choose => $choose:expr) => {
+        match $control {
+            LoadControl::LdCtrlUnload($record) => $body,
+            LoadControl::LdCtrlLoad($record) => $body,
+            LoadControl::LdCtrlMaxLength($record) => $body,
+            LoadControl::LdCtrlClearCachedObjectTypes($record) => $body,
+            LoadControl::LdCtrlLoadCompleted($record) => $body,
+            LoadControl::LdCtrlAbsSegment($record) => $body,
+            LoadControl::LdCtrlRelSegment($record) => $body,
+            LoadControl::LdCtrlTaskSegment($record) => $body,
+            LoadControl::LdCtrlTaskPtr($record) => $body,
+            LoadControl::LdCtrlTaskCtrl1($record) => $body,
+            LoadControl::LdCtrlTaskCtrl2($record) => $body,
+            LoadControl::LdCtrlWriteProp($record) => $body,
+            LoadControl::LdCtrlCompareProp($record) => $body,
+            LoadControl::LdCtrlLoadImageProp($record) => $body,
+            LoadControl::LdCtrlInvokeFunctionProp($record) => $body,
+            LoadControl::LdCtrlReadFunctionProp($record) => $body,
+            LoadControl::LdCtrlWriteMem($record) => $body,
+            LoadControl::LdCtrlCompareMem($record) => $body,
+            LoadControl::LdCtrlLoadImageMem($record) => $body,
+            LoadControl::LdCtrlWriteRelMem($record) => $body,
+            LoadControl::LdCtrlCompareRelMem($record) => $body,
+            LoadControl::LdCtrlLoadImageRelMem($record) => $body,
+            LoadControl::LdCtrlConnect($record) => $body,
+            LoadControl::LdCtrlDisconnect($record) => $body,
+            LoadControl::LdCtrlRestart($record) => $body,
+            LoadControl::LdCtrlMasterReset($record) => $body,
+            LoadControl::LdCtrlDelay($record) => $body,
+            LoadControl::LdCtrlSetControlVariable($record) => $body,
+            LoadControl::LdCtrlMapError($record) => $body,
+            LoadControl::LdCtrlProgressText($record) => $body,
+            LoadControl::LdCtrlDeclarePropDesc($record) => $body,
+            LoadControl::LdCtrlClearLCFilterTable($record) => $body,
+            LoadControl::LdCtrlMerge($record) => $body,
+            LoadControl::Choose(_) => $choose,
+        }
+    };
+}
+
+impl LoadControl {
+    /// The raw `AppliesTo` attribute; `None` when absent or for `choose`.
+    pub fn applies_to(&self) -> Option<&str> {
+        with_control_record!(self, record => record.applies_to.as_deref(), choose => None)
+    }
+
+    /// Replace the `AppliesTo` attribute. A `choose` element has none and is
+    /// left unchanged.
+    pub fn set_applies_to(&mut self, applies_to: Option<String>) {
+        with_control_record!(self, record => record.applies_to = applies_to, choose => ())
+    }
+
+    /// The element's `OnError` handlers in document order.
+    pub fn on_errors(&self) -> &[OnError] {
+        with_control_record!(self, record => &record.on_errors, choose => &[])
+    }
+
+    /// The element name in the product schema, e.g. `LdCtrlWriteProp`.
+    pub fn element_name(&self) -> &'static str {
+        match self {
+            Self::LdCtrlUnload(_) => "LdCtrlUnload",
+            Self::LdCtrlLoad(_) => "LdCtrlLoad",
+            Self::LdCtrlMaxLength(_) => "LdCtrlMaxLength",
+            Self::LdCtrlClearCachedObjectTypes(_) => "LdCtrlClearCachedObjectTypes",
+            Self::LdCtrlLoadCompleted(_) => "LdCtrlLoadCompleted",
+            Self::LdCtrlAbsSegment(_) => "LdCtrlAbsSegment",
+            Self::LdCtrlRelSegment(_) => "LdCtrlRelSegment",
+            Self::LdCtrlTaskSegment(_) => "LdCtrlTaskSegment",
+            Self::LdCtrlTaskPtr(_) => "LdCtrlTaskPtr",
+            Self::LdCtrlTaskCtrl1(_) => "LdCtrlTaskCtrl1",
+            Self::LdCtrlTaskCtrl2(_) => "LdCtrlTaskCtrl2",
+            Self::LdCtrlWriteProp(_) => "LdCtrlWriteProp",
+            Self::LdCtrlCompareProp(_) => "LdCtrlCompareProp",
+            Self::LdCtrlLoadImageProp(_) => "LdCtrlLoadImageProp",
+            Self::LdCtrlInvokeFunctionProp(_) => "LdCtrlInvokeFunctionProp",
+            Self::LdCtrlReadFunctionProp(_) => "LdCtrlReadFunctionProp",
+            Self::LdCtrlWriteMem(_) => "LdCtrlWriteMem",
+            Self::LdCtrlCompareMem(_) => "LdCtrlCompareMem",
+            Self::LdCtrlLoadImageMem(_) => "LdCtrlLoadImageMem",
+            Self::LdCtrlWriteRelMem(_) => "LdCtrlWriteRelMem",
+            Self::LdCtrlCompareRelMem(_) => "LdCtrlCompareRelMem",
+            Self::LdCtrlLoadImageRelMem(_) => "LdCtrlLoadImageRelMem",
+            Self::LdCtrlConnect(_) => "LdCtrlConnect",
+            Self::LdCtrlDisconnect(_) => "LdCtrlDisconnect",
+            Self::LdCtrlRestart(_) => "LdCtrlRestart",
+            Self::LdCtrlMasterReset(_) => "LdCtrlMasterReset",
+            Self::LdCtrlDelay(_) => "LdCtrlDelay",
+            Self::LdCtrlSetControlVariable(_) => "LdCtrlSetControlVariable",
+            Self::LdCtrlMapError(_) => "LdCtrlMapError",
+            Self::LdCtrlProgressText(_) => "LdCtrlProgressText",
+            Self::LdCtrlDeclarePropDesc(_) => "LdCtrlDeclarePropDesc",
+            Self::LdCtrlClearLCFilterTable(_) => "LdCtrlClearLCFilterTable",
+            Self::LdCtrlMerge(_) => "LdCtrlMerge",
+            Self::Choose(_) => "choose",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LdCtrlChoose {

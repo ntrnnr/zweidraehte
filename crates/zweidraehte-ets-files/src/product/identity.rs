@@ -48,6 +48,9 @@ impl Serialize for ProductIdentity<'_> {
             // Hardware without an individual address is refused before any
             // compilation; it never shapes an image this identity describes.
             hardware_individual_address: _,
+            // A repeater shapes the power-line configuration byte only
+            // through the installation's topology, which carries it.
+            hardware_power_line_repeater: _,
             load_procedure_style,
             application_identity,
             supports_data_secure,

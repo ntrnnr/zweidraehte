@@ -36,10 +36,12 @@ impl HardwareGenerator {
         let manuf_str = format!("M-{:04X}", manufacturer_id);
 
         let mut knx = HardwareKnx::default();
+
         if let Some(version) = schema_version {
             knx.xmlns = version.namespace_url();
             knx.tool_version = version.tool_version().to_string();
         }
+
         knx.manufacturer_data.manufacturer.ref_id = manuf_str.clone();
 
         let mut hardware_elements = Vec::new();
@@ -55,6 +57,7 @@ impl HardwareGenerator {
                 .map(|p| {
                     let product_id =
                         format!("{}_P-{}", hardware_id, super::mtxml::MtxmlGenerator::encode_id(p.order_number));
+
                     Product {
                         id: product_id,
                         text: p.name.to_string(),
@@ -81,6 +84,7 @@ impl HardwareGenerator {
                         "{}_HP-{:04X}-{:02X}-{}",
                         hardware_id, app.device.application_id, app.device.application_version, app_hash
                     );
+
                     Hardware2Program {
                         id: h2p_id,
                         medium_types: medium_type_from_mask(app.device.mask_version.as_u16()).to_string(),
@@ -100,6 +104,8 @@ impl HardwareGenerator {
                 has_application_program_2: false,
                 is_ip_enabled: hw_def.is_ip_enabled,
                 is_rf_retransmitter: hw_def.is_rf_retransmitter,
+                // The generator describes no PL110 repeaters.
+                is_power_line_repeater: None,
                 rf_rx_capabilities: hw_def.rf_rx_capabilities.map(|c| c.as_str().to_string()),
                 rf_tx_capabilities: hw_def.rf_tx_capabilities.map(|c| c.as_str().to_string()),
                 products: Products { products },
@@ -108,6 +114,7 @@ impl HardwareGenerator {
         }
 
         knx.manufacturer_data.manufacturer.hardware.hardware = hardware_elements;
+
         knx
     }
 

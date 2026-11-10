@@ -395,9 +395,11 @@ impl Device {
         let Some(parameter_ref) = self.definition.param_refs.get(param_id) else {
             return self.param_values.get(param_id);
         };
+
         if let Some(value) = self.derived_param_ref_values.get(param_id) {
             return Some(value);
         }
+
         if self.touched_param_refs.contains(param_id) || !self.touched_params.contains(&parameter_ref.ref_id) {
             self.param_ref_values.get(param_id)
         } else {
@@ -450,7 +452,9 @@ impl Device {
         if let Some(error) = self.derivation_error() {
             return Err(ConfigurationError::Derivation(error.to_owned()));
         }
+
         validate_setting(self, id, &value)?;
+
         if !self.configuration_parameter_is_visible(id) {
             return Err(ConfigurationError::NotVisible(id.to_owned()));
         }
@@ -470,6 +474,7 @@ impl Device {
             self.touched_param_refs.clone(),
             self.touched_module_params.clone(),
         );
+
         if self.is_module_parameter(id) {
             self.set_module_parameter_value_by_composite_id(id, value);
         } else {
@@ -488,6 +493,7 @@ impl Device {
                 Err(error) => self.derivation_error = Some(error),
             }
         }
+
         if let Some(error) = self.derivation_error().map(str::to_owned) {
             (
                 self.param_values,
@@ -498,8 +504,10 @@ impl Device {
                 self.touched_module_params,
             ) = previous;
             self.recompute_visibility();
+
             return Err(ConfigurationError::Derivation(error));
         }
+
         Ok(())
     }
 
@@ -515,29 +523,35 @@ impl Device {
     pub fn with_language(&self, language: Option<&str>) -> Result<Self, ConfigurationError> {
         let selected = self.selected_product.as_ref().ok_or(ConfigurationError::UnboundProduct)?;
         let mut next = Self::from_product(selected.clone(), self.baggage_index.clone(), language);
+
         for id in &self.touched_params {
             if let Some(value) = self.param_values.get(id) {
                 next.param_values.insert(id.clone(), value.clone());
             }
         }
+
         for id in &self.touched_param_refs {
             if let Some(value) = self.param_ref_values.get(id) {
                 next.param_ref_values.insert(id.clone(), value.clone());
             }
         }
+
         for id in self.touched_module_params.keys() {
             if let Some(value) = self.module_param_values.get(id) {
                 next.module_param_values.insert(id.clone(), value.clone());
             }
         }
+
         next.touched_params = self.touched_params.clone();
         next.touched_param_refs = self.touched_param_refs.clone();
         next.touched_module_params = self.touched_module_params.clone();
         next.group_address_bindings = self.group_address_bindings.clone();
         next.recompute_visibility();
+
         if let Some(error) = next.derivation_error() {
             return Err(ConfigurationError::Derivation(error.to_owned()));
         }
+
         Ok(next)
     }
 
@@ -565,6 +579,7 @@ impl Device {
         if let Some(info) = self.get_parameter_info(id) {
             return Some(info);
         }
+
         let (instance_id, parameter_id) = id.split_once("::")?;
         let expanded = self.expanded_modules.get(instance_id)?;
         let base_id = self.module_parameter_base_id(expanded, parameter_id)?;
@@ -581,7 +596,9 @@ impl Device {
         let reference = self.configuration_parameter_ref(id).or_else(|| {
             module.is_none().then(|| self.visible_param_refs().find(|reference| reference.ref_id == id)).flatten()
         });
+
         let default = effective_default(self, id);
+
         let (touched, value) = if let Some(module) = module {
             let touched = self.touched_module_params.contains_key(id)
                 || reference.is_some_and(|reference| {
@@ -601,15 +618,15 @@ impl Device {
             });
             (touched, value)
         };
+
         let parameter_type = self.get_parameter_type(&info.type_id).map(|parameter_type| &parameter_type.type_def);
         let suffix = info.suffix.as_deref().or_else(|| match parameter_type {
             Some(ParameterTypeDef::TypeTime(time)) => Some(time.unit.value_unit()),
             _ => None,
         });
-        let access = reference.and_then(|reference| reference.access.as_deref());
-        let hidden = info.hidden || access == Some("None");
-        let writable = !hidden && !info.read_only && access != Some("Read");
+        let (hidden, writable) = effective_access(info, reference);
         let modified = touched && value.as_deref() != default.as_ref();
+
         Some(ParameterDescription {
             info,
             parameter_type,
@@ -626,9 +643,11 @@ impl Device {
 
     fn module_parameter_base_id(&self, expanded: &ExpandedModule, parameter_id: &str) -> Option<String> {
         let module_def = self.definition.module_defs.get(&expanded.module_def_id)?;
+
         if self.definition.module_parameters.contains_key(&format!("{}::{parameter_id}", expanded.module_def_id)) {
             return Some(parameter_id.to_string());
         }
+
         module_def
             .static_section
             .parameter_refs
@@ -643,6 +662,7 @@ impl Device {
         if let Some(parameter_ref) = self.definition.param_refs.get(id) {
             return self.visible_param_refs.contains(&parameter_ref.id);
         }
+
         if self.definition.parameters.contains_key(id) {
             return self.definition.param_refs.is_empty()
                 || self.visible_param_refs.iter().any(|ref_id| {
@@ -653,6 +673,7 @@ impl Device {
         let Some((instance_id, parameter_id)) = id.split_once("::") else { return false };
         let Some(expanded) = self.expanded_modules.get(instance_id) else { return false };
         let Some(module_def) = self.definition.module_defs.get(&expanded.module_def_id) else { return false };
+
         if module_def
             .static_section
             .parameter_refs
@@ -662,6 +683,7 @@ impl Device {
         {
             return self.visible_module_param_refs.contains(id);
         }
+
         module_def.static_section.parameter_refs.as_ref().is_none_or(|refs| refs.refs.is_empty())
             || module_def.static_section.parameter_refs.as_ref().is_some_and(|refs| {
                 refs.refs.iter().any(|parameter_ref| {
@@ -673,18 +695,15 @@ impl Device {
 
     pub(crate) fn configuration_parameter_is_writable(&self, id: &str) -> bool {
         let Some(info) = self.get_configuration_parameter_info(id) else { return false };
-        let access = self.configuration_parameter_ref(id).and_then(|reference| reference.access.as_deref());
-        match access {
-            Some("None" | "Read") => false,
-            Some(_) => true,
-            None => !info.hidden && !info.read_only,
-        }
+
+        effective_access(info, self.configuration_parameter_ref(id)).1
     }
 
     fn configuration_parameter_ref(&self, id: &str) -> Option<&ParameterRef> {
         if let Some(reference) = self.definition.param_refs.get(id) {
             return Some(reference);
         }
+
         let (instance, parameter) = id.split_once("::")?;
         let module = self.expanded_modules.get(instance)?;
         self.definition
@@ -767,6 +786,7 @@ impl Device {
         if self.definition.program.dynamic.is_none() {
             return None;
         }
+
         let mut parameters = HashSet::new();
         for id in &self.active_param_refs {
             match id.split_once("::") {
@@ -782,6 +802,7 @@ impl Device {
                 }
             }
         }
+
         Some(parameters)
     }
 
@@ -1072,6 +1093,7 @@ impl Device {
         let (instance_id, parameter_id) = composite_id.split_once("::")?;
         let expanded = self.expanded_modules.get(instance_id)?;
         let module_def = self.definition.module_defs.get(&expanded.module_def_id)?;
+
         let parameter_ref = module_def
             .static_section
             .parameter_refs
@@ -1082,13 +1104,16 @@ impl Device {
             if let Some(value) = self.derived_module_param_values.get(composite_id) {
                 return Some(value);
             }
+
             if self.touched_module_params.contains_key(composite_id) {
                 return self.module_param_values.get(composite_id);
             }
+
             let base_composite = format!("{}::{}", instance_id, parameter_ref.ref_id);
             if self.touched_module_params.contains_key(&base_composite) {
                 return self.module_param_values.get(&base_composite);
             }
+
             return self
                 .module_param_values
                 .get(composite_id)
@@ -1108,6 +1133,7 @@ impl Device {
         {
             return Some(value);
         }
+
         self.module_param_values.get(composite_id)
     }
 
@@ -1276,6 +1302,7 @@ impl Device {
         if !text.contains("{{0}}") {
             return text.to_string();
         }
+
         let value = text_param_ref_id.and_then(|id| self.resolve_text_param_ref(id)).unwrap_or_default();
         text.replace("{{0}}", &value)
     }
@@ -1377,6 +1404,7 @@ impl Device {
         self.active_block_renames.clear();
         self.derived_param_ref_values.clear();
         self.derived_module_param_values.clear();
+
         // Failed active modules must not disappear into an apparently valid
         // configuration. The same public error channel covers calculations
         // and expansion, so callers discard either kind of partial state.
@@ -1630,6 +1658,7 @@ impl Device {
                 .and_then(|module| self.definition.module_defs.get(&module.module_def_id))
                 .is_some_and(|module_def| mentions(module_def.static_section.parameter_calculations.as_ref(), ref_id));
         }
+
         mentions(self.definition.program.static_section.parameter_calculations.as_ref(), id)
             || self
                 .definition
@@ -1654,15 +1683,21 @@ impl Device {
                 edits.push((reference.ref_id.clone(), ref_id.clone()));
             }
         }
+
         for id in self.touched_module_params.keys() {
             let Some((instance, ref_id)) = id.split_once("::") else { continue };
+
             if !self.active_param_refs.contains(id) || self.visible_module_param_refs.contains(id) {
                 continue;
             }
+
             let Some(reference) = self.scoped_parameter_ref(Some(instance), ref_id) else { continue };
+
             edits.push((format!("{instance}::{}", reference.ref_id), id.clone()));
         }
+
         edits.sort();
+
         edits
     }
 
@@ -1790,6 +1825,7 @@ impl Device {
                     .collect(),
             })
             .collect::<Vec<_>>();
+
         let plan = plan_for_change(&edges, id)?;
         if plan.is_empty() {
             return Ok(false);
@@ -1798,8 +1834,10 @@ impl Device {
         let messages = self.script_messages();
         let host = ScriptHost { script: self.definition.program.static_section.script.as_deref(), messages: &messages };
         let mut results: Vec<(String, ParameterValue)> = Vec::new();
+
         for (index, direction) in plan {
             let (calculation, scope) = scopes[index];
+
             let (input_refs, output_refs) = match direction {
                 Direction::LeftToRight => (&calculation.left_parameters, &calculation.right_parameters),
                 Direction::RightToLeft => (&calculation.right_parameters, &calculation.left_parameters),
@@ -1809,9 +1847,11 @@ impl Device {
             // plan stored, before any of it reaches the device state.
             let bind = |reference: &CalculationParameterRef| -> Result<(String, ScriptBinding<'_>), String> {
                 let (bound_id, mut binding) = self.script_binding(scope, reference)?;
+
                 if let Some((_, value)) = results.iter().rev().find(|(stored, _)| *stored == bound_id) {
                     binding.value = value.clone();
                 }
+
                 Ok((bound_id, binding))
             };
             let inputs = input_refs.parameters.iter().map(bind).collect::<Result<Vec<_>, _>>()?;
@@ -1823,6 +1863,7 @@ impl Device {
             let values =
                 execute_calculation(&host, calculation, direction, &input_bindings, &output_bindings, &argument)
                     .map_err(|error| format!("calculation `{}`: {error}", calculation.id))?;
+
             for (output_id, value) in output_ids.into_iter().zip(values) {
                 if let Some(value) = value {
                     results.push((output_id, value));
@@ -1833,6 +1874,7 @@ impl Device {
         for (output_id, value) in results {
             self.store_value(&output_id, value);
         }
+
         Ok(true)
     }
 
@@ -1880,8 +1922,10 @@ impl Device {
             if let Some(value) = modules.get(id) {
                 return Some(value);
             }
+
             let expanded = self.expanded_modules.get(instance_id)?;
             let module_def = self.definition.module_defs.get(&expanded.module_def_id)?;
+
             let reference = module_def
                 .static_section
                 .parameter_refs
@@ -1893,21 +1937,26 @@ impl Device {
                 if self.touched_module_params.contains_key(id) {
                     return self.module_param_values.get(id);
                 }
+
                 let base = format!("{instance_id}::{}", reference.ref_id);
                 if self.touched_module_params.contains_key(&base) {
                     return self.module_param_values.get(&base);
                 }
+
                 return self.module_param_values.get(id).or_else(|| self.module_param_values.get(&base));
             }
+
             return self.module_param_values.get(id);
         }
 
         if let Some(value) = root.get(id) {
             return Some(value);
         }
+
         let Some(reference) = self.definition.param_refs.get(id) else {
             return self.param_values.get(id);
         };
+
         if self.touched_param_refs.contains(id) || !self.touched_params.contains(&reference.ref_id) {
             self.param_ref_values.get(id)
         } else {
@@ -2062,9 +2111,11 @@ fn mark_parameter_ref(
     output: &mut VisibilityOutput<'_>,
 ) {
     output.active_params.insert(scoped_parameter_ref(ref_id, module_ctx));
+
     if !parameters_visible {
         return;
     }
+
     if let Some(module_ctx) = module_ctx.filter(|module_ctx| module_owns_parameter_ref(module_ctx, ref_id)) {
         output.module_params.insert(format!("{}::{ref_id}", module_ctx.instance_id));
     } else {
@@ -2088,6 +2139,7 @@ impl VisibilityReadCtx<'_> {
         {
             let ref_composite_id = format!("{}::{}", ctx.instance_id, param_ref.id);
             let base_composite_id = format!("{}::{}", ctx.instance_id, param_ref.ref_id);
+
             let value = if let Some(value) = self.derived_module_param_values.get(&ref_composite_id) {
                 Some(value)
             } else if self.touched_module_params.contains_key(&ref_composite_id) {
@@ -2107,7 +2159,9 @@ impl VisibilityReadCtx<'_> {
                 };
             }
         }
+
         let param_ref = self.param_refs.get(param_ref_id)?;
+
         let value = if let Some(value) = self.derived_param_ref_values.get(param_ref_id) {
             value
         } else if self.touched_param_refs.contains(param_ref_id) || !self.touched_params.contains(&param_ref.ref_id) {
@@ -2115,6 +2169,7 @@ impl VisibilityReadCtx<'_> {
         } else {
             self.param_values.get(&param_ref.ref_id)?
         };
+
         match value {
             ParameterValue::Integer(v) => Some(*v),
             ParameterValue::Float(v) => Some(*v as i64),
@@ -2792,19 +2847,24 @@ fn initialize_module_param_values(
                 for parameter_ref in &parameter_refs.refs {
                     let composite_id = format!("{}::{}", instance_id, parameter_ref.id);
                     let base_composite_id = format!("{}::{}", instance_id, parameter_ref.ref_id);
+
                     if values.contains_key(&composite_id) {
                         continue;
                     }
+
                     let Some(base_value) = values.get(&base_composite_id).cloned() else { continue };
+
                     let parameter =
                         module_parameters.get(&format!("{}::{}", expanded.module_def_id, parameter_ref.ref_id));
                     let parameter_type = parameter.and_then(|parameter| param_types.get(&parameter.type_id));
+
                     let value = match parameter {
                         Some(parameter) if overrides_parameter_default(parameter_ref, parameter) => {
                             parse_value_for_type(parameter_type, parameter.untouched_default(Some(parameter_ref)))
                         }
                         _ => base_value,
                     };
+
                     values.insert(composite_id, value);
                 }
             }
@@ -3008,11 +3068,15 @@ impl ModuleExpander<'_> {
         if self.error.is_some() {
             return;
         }
+
         let Some(module_def) = self.module_defs.get(&prototype.ref_id) else {
             self.error = Some(format!("module {} references missing definition {}", prototype.id, prototype.ref_id));
+
             return;
         };
+
         let mut module = prototype.clone();
+
         if !self.repeat_path.is_empty() {
             // Fixed-width indices keep instance IDs in dynamic XML order when
             // maps need to sort them for presentation or traversal.
@@ -3028,6 +3092,7 @@ impl ModuleExpander<'_> {
         let mut numeric = HashMap::new();
         for argument in &mut module.args {
             let ModuleArg::NumericArg { ref_id, value, allocator_ref_id, .. } = argument else { continue };
+
             let resolved = if let Some(value) = *value {
                 Some(value)
             } else if let Some(allocator_id) = allocator_ref_id.as_deref() {
@@ -3035,24 +3100,32 @@ impl ModuleExpander<'_> {
             } else {
                 None
             };
+
             let Some(resolved) = resolved else {
                 self.error.get_or_insert_with(|| {
                     format!("module {} has no value for numeric argument {}", module.id, ref_id)
                 });
+
                 return;
             };
+
             *value = Some(resolved);
             numeric.insert(ref_id.clone(), resolved);
         }
+
         for argument in &mut module.args {
             let ModuleArg::NumericArg { value, base_value: Some(base), .. } = argument else { continue };
             let Some(base) = numeric.get(base) else {
                 self.error = Some(format!("module {} references unresolved base argument {}", module.id, base));
+
                 return;
             };
+
             *value = value.and_then(|value| value.checked_add(*base));
+
             if value.is_none() {
                 self.error = Some(format!("module {} base argument addition overflows", module.id));
+
                 return;
             }
         }
@@ -3067,23 +3140,30 @@ impl ModuleExpander<'_> {
     fn allocate(&mut self, allocator_id: &str, module_def: &ModuleDef, argument_id: &str) -> Option<i64> {
         let allocator = self.allocators.get(allocator_id)?;
         let definition = module_def.arguments.as_ref()?.arguments.iter().find(|arg| arg.id == argument_id)?;
+
         let Some(width) = definition.allocates else {
             self.error =
                 Some(format!("module argument {argument_id} needs Allocates when using allocator {allocator_id}"));
+
             return None;
         };
         let Ok(width) = i64::try_from(width) else {
             self.error =
                 Some(format!("module argument {argument_id} allocation width exceeds the signed runtime range"));
+
             return None;
         };
+
         let alignment = i64::from(definition.alignment.unwrap_or(1)).max(1);
         let cursor = self.allocator_cursors.entry(allocator_id.to_string()).or_insert(allocator.start);
         let remainder = cursor.rem_euclid(alignment);
+
         if remainder != 0 {
             *cursor = cursor.checked_add(alignment - remainder)?;
         }
+
         let value = *cursor;
+
         let next = cursor.checked_add(width)?;
         if next > allocator.max_inclusive {
             log::warn!(
@@ -3094,9 +3174,12 @@ impl ModuleExpander<'_> {
                 width,
                 allocator.max_inclusive
             );
+
             return None;
         }
+
         *cursor = next;
+
         Some(value)
     }
 }
@@ -3156,8 +3239,46 @@ mod raw_data_tests {
     }
 }
 
+/// Whether a parameter is hidden and whether a user may write it, as
+/// `(hidden, writable)`, seen through `reference`.
+///
+/// A reference that states an access replaces the parameter's own, in
+/// either direction: products declare a parameter `None` and open it in
+/// the references that show it, as well as the other way round. A
+/// reference that states none leaves the parameter's access as it is.
+fn effective_access(info: &ParameterInfo, reference: Option<&ParameterRef>) -> (bool, bool) {
+    access_through(info.hidden, info.read_only, reference.and_then(|reference| reference.access.as_deref()))
+}
+
+/// [`effective_access`] on the bare facts: the parameter's own access and
+/// what the reference states, if anything.
+fn access_through(hidden: bool, read_only: bool, reference: Option<&str>) -> (bool, bool) {
+    match reference {
+        Some("None") => (true, false),
+        Some("Read") => (false, false),
+        Some(_) => (false, true),
+        None => (hidden, !hidden && !read_only),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reference_that_states_an_access_replaces_the_parameters_own() {
+        use super::access_through;
+
+        // (hidden, writable). A hidden parameter is opened by a reference,
+        // an open one closed, and a reference that says nothing changes
+        // nothing.
+        assert_eq!(access_through(true, false, Some("ReadWrite")), (false, true));
+        assert_eq!(access_through(false, true, Some("ReadWrite")), (false, true));
+        assert_eq!(access_through(false, false, Some("Read")), (false, false));
+        assert_eq!(access_through(false, false, Some("None")), (true, false));
+        assert_eq!(access_through(true, false, None), (true, false));
+        assert_eq!(access_through(false, true, None), (false, false));
+        assert_eq!(access_through(false, false, None), (false, true));
+    }
+
     use super::*;
     use crate::runtime::configuration::{ProductConfiguration, effective_com_objects};
     use crate::runtime::parser::{parse_application_program, parse_application_program_from_file};
