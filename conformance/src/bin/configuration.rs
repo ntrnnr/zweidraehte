@@ -228,7 +228,7 @@ impl<'a> Recording<'a> {
     fn new(bus: &'a KnxBus, address: IndividualAddress) -> Self {
         Self {
             // The DUT sits on the tool's own line: no coupler is on the way.
-            inner: BusDeviceManagement::new(bus, address, &zweidraehte_download::path::CommunicationPath::direct()),
+            inner: BusDeviceManagement::new(bus, address),
             services: Vec::new(),
             mask: None,
             secured: false,
@@ -454,6 +454,20 @@ async fn load(
 
     // A completed load reports every part it loaded as loaded.
     let state = outcome.state;
+
+    // The load secures its own connections and leaves the bus keyring as
+    // it found it. The scenarios inspect the DUT over keyring connections
+    // afterwards, so the runner registers the key the load reports the
+    // device to hold. A load that reports none leaves the keyring alone.
+    if let (Some(key), Some(serial)) = (state.loaded_key.key(), state.serial_number) {
+        bus.set_device_security(
+            configured.device.individual_address,
+            SecurityEntry::secure_with_tool_key(*key, serial),
+        )
+        .await
+        .map_err(|error| format!("{context}: registering the loaded tool key: {error}"))?;
+    }
+
     if options.contains(DownloadOptions::INDIVIDUAL_ADDRESS) && !state.individual_address_loaded {
         return Err(format!("{context}: the address is not reported loaded"));
     }

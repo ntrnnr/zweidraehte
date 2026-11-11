@@ -314,15 +314,13 @@ impl SecurityStore {
 
     /// Whether this exact credential has authoritative counters and may send
     /// outside the point-to-point connection which established them.
-    pub(crate) fn can_send_with(&self, ia: IndividualAddress, key: &[u8; 16]) -> bool {
-        let Some(entry) = self.entries.get(&ia) else { return false };
-        let Some(serial) = entry.serial else { return false };
-        if entry.mode != DeviceSecurityMode::Secure || entry.active_key() != Some(key) {
-            return false;
-        }
-
+    ///
+    /// Synchronization is tracked by device serial number and key. A caller can use
+    /// a successfully verified credential without registering it against an
+    /// individual address in the keyring.
+    pub(crate) fn can_send_with(&self, serial: &[u8; 6], key: &[u8; 16]) -> bool {
         self.synchronized_credentials
-            .get(&serial)
+            .get(serial)
             .is_some_and(|credential| credential.key.key16_ref().expect("synchronized keys have fixed width") == key)
     }
 
@@ -473,13 +471,13 @@ mod tests {
         tokio::time::advance(SECURE_SYNC_FRESHNESS).await;
 
         assert!(!store.has_fresh_sync(&factory), "the synchronization cache expires after two seconds");
-        assert!(store.can_send_with(ia(), &FDSK), "expiry requires a new connection sync, not retroactive distrust");
+        assert!(store.can_send_with(&SERIAL, &FDSK), "expiry requires a new connection sync, not retroactive distrust");
 
         let commissioned = SecurityEntry::secure_with_tool_key(KEY, SERIAL);
         store.set_device_security(ia(), commissioned.clone());
 
         assert!(!store.has_fresh_sync(&commissioned), "durable Tool-Key counters do not suppress synchronization");
-        assert!(!store.can_send_with(ia(), &KEY), "a different credential must synchronize before broadcast use");
+        assert!(!store.can_send_with(&SERIAL, &KEY), "a different credential must synchronize before broadcast use");
     }
 
     #[test]

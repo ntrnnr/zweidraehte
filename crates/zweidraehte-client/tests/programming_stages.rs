@@ -302,5 +302,5 @@ async fn a_refused_write_ends_the_procedure_at_its_control() {
 /// against.
 #[allow(dead_code)]
 fn bus_device_management_runs_procedures(bus: &zweidraehte_client::KnxBus) -> impl DeviceManagement + '_ {
-    BusDeviceManagement::new(bus, ADDRESS, &zweidraehte_download::path::CommunicationPath::direct())
+    BusDeviceManagement::new(bus, ADDRESS)
 }

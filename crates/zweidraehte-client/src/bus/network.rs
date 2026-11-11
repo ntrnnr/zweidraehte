@@ -104,9 +104,9 @@ impl BroadcastForm {
 #[non_exhaustive]
 pub enum Protection {
     Plain,
-    /// KNX Data Secure, under the security entry at `current` whose key a
-    /// preceding system-broadcast sync proved. The inner service and the
-    /// secure envelope are both system broadcasts.
+    /// KNX Data Secure under `key`, which a preceding sync with the device
+    /// at `current` proved. The keyring need not hold it. The secure
+    /// envelope takes the broadcast form of the service it carries.
     Secure {
         current: IndividualAddress,
         key: [u8; 16],
@@ -308,14 +308,14 @@ impl<'bus> NetworkManagement<'bus> {
             // Secured, the write keeps its ordinary-broadcast form, and its
             // SBC flag stays clear: the address services are not system
             // broadcast services.
-            (AddressTarget::Serial(serial), Protection::Secure { current, key }) => {
+            (AddressTarget::Serial(serial), Protection::Secure { key, .. }) => {
                 let frame = frames::build_broadcast_frame(
                     self.source,
                     ApciCode::IndividualAddressSerialNumberWrite,
                     IndividualAddressSerialNumberWrite::MSG_LEN,
                     |buf| IndividualAddressSerialNumberWrite::write(buf, &serial, new_addr),
                 );
-                self.send_secure(frame, current, key).await
+                self.send_secure(frame, serial, key).await
             }
             (AddressTarget::ProgrammingMode, Protection::Secure { .. }) => {
                 Err(Error::Unsupported("programming-mode address writes have no secure form"))
@@ -479,7 +479,7 @@ impl<'bus> NetworkManagement<'bus> {
 
                 match protection {
                     Protection::Plain => self.send_only(frame).await,
-                    Protection::Secure { current, key } => self.send_secure(frame, current, key).await,
+                    Protection::Secure { key, .. } => self.send_secure(frame, serial, key).await,
                 }
             }
             (AddressTarget::ProgrammingMode, Protection::Secure { .. }) => {
@@ -512,7 +512,7 @@ impl<'bus> NetworkManagement<'bus> {
 
         match protection {
             Protection::Plain => self.send_only(frame).await,
-            Protection::Secure { current, key } => self.send_secure(frame, current, key).await,
+            Protection::Secure { key, .. } => self.send_secure(frame, serial, key).await,
         }
     }
 
@@ -856,8 +856,8 @@ impl<'bus> NetworkManagement<'bus> {
     // Internal plumbing
     // ========================================================================
 
-    async fn send_secure(&self, frame: Vec<u8>, current: IndividualAddress, key: [u8; 16]) -> Result<()> {
-        driver::request(self.cmd_tx, |tx| BusCommand::SecureBroadcast { frame, at: current, key, tx }).await?
+    async fn send_secure(&self, frame: Vec<u8>, serial: [u8; 6], key: [u8; 16]) -> Result<()> {
+        driver::request(self.cmd_tx, |tx| BusCommand::SecureBroadcast { frame, serial, key, tx }).await?
     }
 
     async fn unconnected(
@@ -1277,7 +1277,7 @@ mod tests {
             answer_serial_scan(&mut rx, &[current()]).await;
             answer_presence_scan(&mut rx, false).await;
 
-            let BusCommand::SecureBroadcast { frame, at, key, tx } = rx.recv().await.expect("write command") else {
+            let BusCommand::SecureBroadcast { frame, serial, key, tx } = rx.recv().await.expect("write command") else {
                 panic!("expected the secure serial write")
             };
 
@@ -1287,7 +1287,7 @@ mod tests {
 
             assert_eq!(message.get_dest_addr(), zweidraehte_proto::messages::knx::DestinationAddress::Broadcast);
             assert_eq!(message.get_tpci(), Some(Tpci::DataBroadcast));
-            assert_eq!(at, current());
+            assert_eq!(serial, SERIAL);
             assert_eq!(key, KEY);
 
             tx.send(Ok(())).expect("write receiver remains alive");
@@ -1489,13 +1489,13 @@ mod tests {
         );
 
         let device = async {
-            let BusCommand::SecureBroadcast { frame, at, key, tx } = rx.recv().await.expect("write command") else {
+            let BusCommand::SecureBroadcast { frame, serial, key, tx } = rx.recv().await.expect("write command") else {
                 panic!("expected a secure system-broadcast command")
             };
 
             let request = KnxMessageBuffer::from_buffer(frame);
 
-            assert_eq!(at, current());
+            assert_eq!(serial, SERIAL);
             assert_eq!(key, KEY);
             assert_eq!(request.get_dest_addr(), zweidraehte_proto::messages::knx::DestinationAddress::SystemBroadcast);
             assert_eq!(request.get_apci_code(), ApciCode::DomainAddressSerialNumberWrite);

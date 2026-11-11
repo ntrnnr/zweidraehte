@@ -104,6 +104,15 @@ struct Fake {
     fdsk: Option<[u8; 16]>,
     credential: Credential,
     open: bool,
+    /// The APDU length a connection to the device reports.
+    max_apdu: u16,
+    /// The longest APDU the tool's interface sends.
+    interface_apdu: u16,
+    /// The couplers that answer, by address: each one's descriptor and
+    /// its properties by object index and PID.
+    couplers: HashMap<IndividualAddress, (u16, HashMap<(u16, u16), Vec<u8>>)>,
+    /// Coupler selected for the current management request.
+    asked: Option<IndividualAddress>,
     calls: Vec<String>,
 }
 
@@ -119,8 +128,30 @@ impl Fake {
             fdsk: None,
             credential: Credential::Plain,
             open: false,
+            max_apdu: 15,
+            interface_apdu: 254,
+            couplers: HashMap::new(),
+            asked: None,
             calls: Vec::new(),
         }
+    }
+
+    /// A coupler at `address` of the fixture's mask with `properties` in
+    /// its device object.
+    fn with_coupler(mut self, address: IndividualAddress, properties: &[(u16, &[u8])]) -> Self {
+        let properties = properties.iter().map(|(pid, value)| ((0, *pid), value.to_vec())).collect();
+        self.couplers.insert(address, (0x0012, properties));
+
+        self
+    }
+
+    /// Coupler queries and resulting APDU limits observed during the test.
+    fn path_calls(&self) -> Vec<&str> {
+        self.calls
+            .iter()
+            .map(String::as_str)
+            .filter(|call| call.starts_with("coupler ") || call.starts_with("limit "))
+            .collect()
     }
 }
 
@@ -149,7 +180,65 @@ impl DeviceManagement for Fake {
 
         self.open = true;
 
-        Ok(ConnectionFacts { descriptor: self.descriptor, max_apdu: 15 })
+        Ok(ConnectionFacts { descriptor: self.descriptor, max_apdu: self.max_apdu })
+    }
+
+    fn interface_apdu(&self) -> u16 {
+        self.interface_apdu
+    }
+
+    fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
+        self.calls.push(format!("limit {max_apdu}"));
+        max_apdu
+    }
+
+    async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {
+        self.calls.push(format!("coupler {coupler} connect"));
+        let (descriptor, _) = self
+            .couplers
+            .get(&coupler)
+            .ok_or_else(|| AccessError::new(AccessErrorKind::Failed, format!("{coupler} does not answer")))?;
+
+        self.asked = Some(coupler);
+
+        Ok(ConnectionFacts { descriptor: *descriptor, max_apdu: 15 })
+    }
+
+    async fn read_coupler_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        _start: u16,
+        _count: u16,
+        _element_size: u16,
+    ) -> AccessResult<Vec<u8>> {
+        let coupler = self.asked.expect("a coupler is asked only once it is connected");
+        self.calls.push(format!("coupler {coupler} read {pid}"));
+
+        let ObjectSelector::Index(index) = object else { return Err(unavailable(format!("{object:?}"))) };
+
+        self.couplers[&coupler].1.get(&(index, pid)).cloned().ok_or_else(|| unavailable(format!("pid {pid}")))
+    }
+
+    async fn describe_coupler_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+    ) -> AccessResult<PropertyDescription> {
+        let coupler = self.asked.expect("a coupler is asked only once it is connected");
+
+        let ObjectSelector::Index(index) = object else { return Err(unavailable(format!("{object:?}"))) };
+
+        let value = self.couplers[&coupler].1.get(&(index, pid)).ok_or_else(|| unavailable(format!("pid {pid}")))?;
+
+        Ok(PropertyDescription { property_id: pid, pdt: 16 + value.len() as u8, max_elements: 1, writable: false })
+    }
+
+    async fn disconnect_coupler(&mut self) -> AccessResult<()> {
+        let coupler = self.asked.take().expect("only a connected coupler is disconnected");
+        self.calls.push(format!("coupler {coupler} disconnect"));
+
+        Ok(())
     }
 
     async fn disconnect(&mut self) -> AccessResult<()> {
@@ -431,6 +520,166 @@ fn a_plain_download_runs_on_the_identifying_connection_and_records_the_device() 
         association_entry_size: None,
         last_valid_sequence: None,
     });
+}
+
+/// The routing APDU length as a property of the device object, so the
+/// fixture needs no router object to locate.
+const ROUTING_LENGTH_RESOURCE: &str = r#"<Resource Name="MaxRoutingApduLength" Access="remote">
+  <Location AddressSpace="SystemProperty" InterfaceObjectRef="0" PropertyID="58" StartAddress="0"/>
+  <ResourceType Length="2"/><AccessRights Read="Runtime" Write="None"/></Resource>"#;
+
+/// Load the fixture device behind `couplers`, tool side first, with
+/// `ceiling` as its project's APDU ceiling.
+fn load_behind(target: &mut Fake, couplers: &[IndividualAddress], ceiling: Option<u16>) -> LoadOutcome {
+    let catalog = catalog("", ROUTING_LENGTH_RESOURCE);
+    let mut configured = device(&catalog);
+    configured.max_apdu = ceiling;
+
+    let path = CommunicationPath {
+        couplers: couplers.iter().map(|address| path_coupler(*address, Medium::Tp1, Medium::Tp1, true)).collect(),
+    };
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::APPLICATION,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &path,
+        ip_routing: false,
+    };
+    block_on(load_device(target, &mut NoNetwork, request, DeviceProgrammingState::default(), &mut NoCallbacks))
+}
+
+const LINE_COUPLER: IndividualAddress = IndividualAddress::new(1, 2, 0);
+const SEGMENT_COUPLER: IndividualAddress = IndividualAddress::new(1, 1, 100);
+
+#[test]
+fn a_long_connection_is_bounded_by_what_each_coupler_on_its_way_passes() {
+    let mut target = Fake::new(0x0012)
+        .with_coupler(LINE_COUPLER, &[(58, &[0, 100])])
+        .with_coupler(SEGMENT_COUPLER, &[(58, &[0, 60])]);
+    target.max_apdu = 200;
+
+    let outcome = load_behind(&mut target, &[LINE_COUPLER, SEGMENT_COUPLER], None);
+    outcome.result.expect("the download completes");
+
+    // Each coupler is asked once, in path order, and the shortest bounds
+    // the connection.
+    assert_eq!(target.path_calls(), [
+        "coupler 1.2.0 connect",
+        "coupler 1.2.0 read 58",
+        "coupler 1.2.0 disconnect",
+        "coupler 1.1.100 connect",
+        "coupler 1.1.100 read 58",
+        "coupler 1.1.100 disconnect",
+        "limit 60",
+    ]);
+    assert_eq!(outcome.state.used_max_apdu, Some(60));
+}
+
+#[test]
+fn a_connection_at_a_standard_frame_asks_no_coupler() {
+    let mut target = Fake::new(0x0012).with_coupler(LINE_COUPLER, &[(58, &[0, 100])]);
+    load_behind(&mut target, &[LINE_COUPLER], None).result.expect("the download completes");
+
+    assert!(target.path_calls().is_empty());
+}
+
+#[test]
+fn a_coupler_that_gives_no_length_passes_standard_frames_and_ends_the_asking() {
+    // Reached, but with neither its routing length (the fixture's coupler
+    // does not even describe the property) nor an APDU length of its own:
+    // the coupler behind it is not asked any more.
+    let mut target = Fake::new(0x0012).with_coupler(LINE_COUPLER, &[]).with_coupler(SEGMENT_COUPLER, &[(58, &[0, 60])]);
+    target.max_apdu = 200;
+
+    let outcome = load_behind(&mut target, &[LINE_COUPLER, SEGMENT_COUPLER], None);
+
+    assert_eq!(target.path_calls(), [
+        "coupler 1.2.0 connect",
+        "coupler 1.2.0 read 56",
+        "coupler 1.2.0 disconnect",
+        "limit 15"
+    ]);
+    assert_eq!(outcome.state.used_max_apdu, Some(15));
+
+    // Its own APDU length stands in for a routing length it lacks.
+    let mut target = Fake::new(0x0012).with_coupler(LINE_COUPLER, &[(56, &[40])]);
+    target.max_apdu = 200;
+
+    let outcome = load_behind(&mut target, &[LINE_COUPLER], None);
+    assert_eq!(outcome.state.used_max_apdu, Some(40));
+
+    // A length no frame has is none.
+    for reported in [10u16, 255] {
+        let mut target = Fake::new(0x0012).with_coupler(LINE_COUPLER, &[(58, &reported.to_be_bytes())]);
+        target.max_apdu = 200;
+
+        let outcome = load_behind(&mut target, &[LINE_COUPLER], None);
+
+        assert_eq!(outcome.state.used_max_apdu, Some(15), "a coupler reporting {reported}");
+    }
+}
+
+#[test]
+fn a_coupler_that_cannot_be_reached_bounds_nothing() {
+    let mut target = Fake::new(0x0012).with_coupler(SEGMENT_COUPLER, &[(58, &[0, 60])]);
+    target.max_apdu = 200;
+
+    let outcome = load_behind(&mut target, &[LINE_COUPLER, SEGMENT_COUPLER], None);
+    outcome.result.expect("the download completes");
+
+    assert_eq!(target.path_calls()[0], "coupler 1.2.0 connect");
+    assert_eq!(outcome.state.used_max_apdu, Some(60));
+
+    let mut target = Fake::new(0x0012);
+    target.max_apdu = 200;
+
+    let outcome = load_behind(&mut target, &[LINE_COUPLER], None);
+
+    assert_eq!(outcome.state.used_max_apdu, Some(200));
+}
+
+#[test]
+fn the_projects_ceiling_bounds_a_connection_before_any_coupler() {
+    // A ceiling at a standard frame leaves nothing to ask a coupler for.
+    let mut target = Fake::new(0x0012).with_coupler(LINE_COUPLER, &[(58, &[0, 100])]);
+    target.max_apdu = 200;
+
+    let outcome = load_behind(&mut target, &[LINE_COUPLER], Some(15));
+
+    assert_eq!(target.path_calls(), ["limit 15"]);
+    assert_eq!(outcome.state.used_max_apdu, Some(15));
+
+    // Above one, the shorter of ceiling and path bounds.
+    let mut target = Fake::new(0x0012).with_coupler(LINE_COUPLER, &[(58, &[0, 100])]);
+    target.max_apdu = 200;
+
+    let outcome = load_behind(&mut target, &[LINE_COUPLER], Some(80));
+    assert_eq!(outcome.state.used_max_apdu, Some(80));
+}
+
+#[test]
+fn a_coupler_without_a_routing_length_is_asked_for_its_own_apdu_length() {
+    let catalog = catalog("", ROUTING_LENGTH_RESOURCE);
+    let reads = |target: &Fake| -> Vec<String> {
+        target.calls.iter().filter(|call| call.starts_with("read ")).cloned().collect()
+    };
+
+    // The routing length answers: nothing else is asked.
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 58), vec![0, 55]);
+    load(&catalog, &mut target, &mut NoCallbacks).result.expect("the download completes");
+
+    assert_eq!(reads(&target), ["read Index(0) pid 58"]);
+
+    // Without it (the fixture does not even describe the property) the
+    // device object's APDU length is read, and a device that has neither
+    // still downloads.
+    let mut target = Fake::new(0x0012);
+    load(&catalog, &mut target, &mut NoCallbacks).result.expect("the download completes");
+
+    assert_eq!(reads(&target), ["read Index(0) pid 56"]);
 }
 
 #[test]
@@ -760,6 +1009,18 @@ fn load_secure_with(
     state: DeviceProgrammingState,
     callbacks: &mut impl LoadCallbacks,
 ) -> LoadOutcome {
+    load_secure_over(&DIRECT, options, network, secure, target, state, callbacks)
+}
+
+fn load_secure_over(
+    path: &CommunicationPath,
+    options: DownloadOptions,
+    network: &mut impl NetworkConfiguration,
+    secure: bool,
+    target: &mut Fake,
+    state: DeviceProgrammingState,
+    callbacks: &mut impl LoadCallbacks,
+) -> LoadOutcome {
     let catalog = catalog("", "");
     let configured = secure_device(&catalog, secure);
     let request = LoadRequest {
@@ -768,10 +1029,88 @@ fn load_secure_with(
         options,
         access_key: None,
         local: Domain::new(Medium::Tp1, None),
-        path: &DIRECT,
+        path,
         ip_routing: false,
     };
     block_on(load_device(target, network, request, state, callbacks))
+}
+
+/// A device secured under the project's tool key, loaded through an
+/// interface sending `interface` octets and past `coupler`, a coupler whose
+/// own APDU length is what it passes on.
+fn load_secured_past(interface: u16, coupler: Option<u8>) -> (LoadOutcome, Fake) {
+    let mut target = secure_target(true, Some(TOOL_KEY));
+    target.interface_apdu = interface;
+    target.max_apdu = 55;
+
+    let mut path = CommunicationPath::direct();
+
+    if let Some(passes) = coupler {
+        target = target.with_coupler(LINE_COUPLER, &[(56, &[passes])]);
+        path.couplers.push(path_coupler(LINE_COUPLER, Medium::Tp1, Medium::Tp1, true));
+    }
+
+    let state = DeviceProgrammingState { loaded_key: LoadedKey::Key(TOOL_KEY.into()), ..Default::default() };
+    let outcome = load_secure_over(
+        &path,
+        DownloadOptions::APPLICATION,
+        &mut NoNetwork,
+        true,
+        &mut target,
+        state,
+        &mut NoCallbacks,
+    );
+    (outcome, target)
+}
+
+#[test]
+fn a_secured_load_needs_a_way_that_carries_a_key_write_in_its_envelope() {
+    // A key write of 21 octets inside the 13 of its envelope.
+    let (outcome, _) = load_secured_past(34, None);
+    outcome.result.expect("an interface sending 34 octets carries it");
+
+    let (outcome, target) = load_secured_past(33, None);
+
+    assert_eq!(
+        outcome.result,
+        Err(LoadError::InsufficientApduLength {
+            available: 33,
+            required: 34,
+            restricted_by: ApduRestriction::Interface
+        })
+    );
+
+    // The download's own connection is never opened.
+    assert!(!target.calls.iter().any(|call| call.starts_with("write") || call == "authorize"));
+
+    let (outcome, target) = load_secured_past(254, Some(33));
+
+    assert_eq!(
+        outcome.result,
+        Err(LoadError::InsufficientApduLength { available: 33, required: 34, restricted_by: ApduRestriction::Path })
+    );
+
+    // The coupler was asked once, by the connection that identified the
+    // device, and the check took its answer from there.
+    let asked: Vec<&str> = target.path_calls().into_iter().filter(|call| call.starts_with("coupler")).collect();
+
+    assert_eq!(asked, ["coupler 1.2.0 connect", "coupler 1.2.0 read 56", "coupler 1.2.0 disconnect"]);
+
+    // A coupler that passes enough is asked once for the whole load.
+    let (outcome, target) = load_secured_past(254, Some(34));
+    outcome.result.expect("a coupler passing 34 octets carries it");
+
+    let asked = target.path_calls().iter().filter(|call| call.ends_with(" connect")).count();
+    assert_eq!(asked, 1);
+
+    // An interface that sends just enough does not excuse the way behind
+    // it.
+    let (outcome, _) = load_secured_past(34, Some(15));
+
+    assert_eq!(
+        outcome.result,
+        Err(LoadError::InsufficientApduLength { available: 15, required: 34, restricted_by: ApduRestriction::Path })
+    );
 }
 
 /// Credential used to open the download's management connection.
@@ -1999,6 +2338,45 @@ fn unload_over(
     let configured = device(catalog);
     let request = UnloadRequest { device: &configured, master_data: catalog, options, access_key: None, path };
     block_on(unload_device(target, network, request, loaded(), &mut Key(None)))
+}
+
+#[test]
+fn a_secured_unload_needs_a_way_that_carries_its_frames() {
+    let catalog = unload_catalog("");
+    let configured = device(&catalog);
+    let unload_secured = |target: &mut Fake| {
+        let request = UnloadRequest {
+            device: &configured,
+            master_data: &catalog,
+            options: DownloadOptions::APPLICATION,
+            access_key: None,
+            path: &DIRECT,
+        };
+        let state = DeviceProgrammingState { loaded_key: LoadedKey::Key(TOOL_KEY.into()), ..loaded() };
+        block_on(unload_device(target, &mut Network::default(), request, state, &mut Key(None)))
+    };
+
+    // Nothing is sent to a device its frames would not reach.
+    let mut target = secure_target(true, Some(TOOL_KEY));
+    target.interface_apdu = 33;
+
+    assert_eq!(
+        unload_secured(&mut target).result,
+        Err(LoadError::InsufficientApduLength {
+            available: 33,
+            required: 34,
+            restricted_by: ApduRestriction::Interface
+        })
+    );
+    assert!(target.calls.is_empty());
+
+    // A device left without a tool key is unloaded plainly, whatever the
+    // way carries.
+    let mut target = Fake::new(0x0012);
+    target.interface_apdu = 15;
+
+    let mut network = Network::default();
+    unload(&catalog, &mut target, &mut network, DownloadOptions::APPLICATION).result.expect("the unload succeeds");
 }
 
 #[test]

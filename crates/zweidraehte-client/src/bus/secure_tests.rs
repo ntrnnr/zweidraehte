@@ -490,6 +490,139 @@ async fn a_plain_connection_leaves_the_keyring_entry() {
     device.await.expect("mock device runs to completion");
 }
 
+/// Verify that a connectionless FDSK trial leaves the registered tool key intact.
+/// The next connection using the keyring must synchronize point-to-point with that
+/// tool key.
+#[tokio::test(start_paused = true)]
+async fn a_management_candidate_leaves_the_keyring_entry() {
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::secure_with_tool_key(TOOL_KEY, SERIAL));
+
+    let device = tokio::spawn(async move {
+        accept_secure_connect_with_key(&mut mock, FDSK, 100, 50, true).await;
+
+        let disconnect = mock.recv().await;
+
+        assert_eq!(KnxMessageBuffer::from_buffer(disconnect.as_slice()).get_tpci(), Some(Tpci::Disconnect));
+
+        accept_secure_connect_with_key(&mut mock, TOOL_KEY, 200, 150, false).await;
+    });
+
+    let keys = ManagementKeys::for_serial(SERIAL).with_fdsk(&FDSK);
+    let (first, access) = bus.connect_management(device_ia(), keys, false).await.expect("the FDSK synchronises");
+
+    assert_eq!(access, ManagementCredential::Fdsk);
+
+    first.close().await.expect("first connection closes");
+
+    let second = bus.connect_device(device_ia()).await.expect("the keyring's tool key synchronises");
+    assert!(second.is_secure_management());
+
+    device.await.expect("mock device runs to completion");
+}
+
+/// Plaintext management access reaches the device without security and
+/// keeps the keyring's entry for it: the next keyring connection
+/// synchronises.
+#[tokio::test(start_paused = true)]
+async fn plaintext_management_access_leaves_the_keyring_entry() {
+    use zweidraehte_proto::messages::apdu::device::DeviceDescriptorResponse;
+
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::secure_with_fdsk(FDSK, SERIAL));
+
+    let device = tokio::spawn(async move {
+        let connect = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(connect.as_slice()).get_tpci(), Some(Tpci::Connect));
+
+        mock.confirm(&connect);
+
+        // Plaintext access is accepted on a readable descriptor: mask 07B0.
+        let request = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(request.as_slice()).get_apci_code(), ApciCode::DeviceDescriptorRead);
+
+        answer_connected(
+            &mut mock,
+            0,
+            ApciCode::DeviceDescriptorResponse,
+            DeviceDescriptorResponse::TYPE0_MSG_LEN,
+            |buf| {
+                buf[offsets::MSG_APCI + 1] &= 0xC0;
+                buf[offsets::MSG_APCI + 2..offsets::MSG_APCI + 4].copy_from_slice(&[0x07, 0xB0]);
+            },
+        )
+        .await;
+
+        let disconnect = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(disconnect.as_slice()).get_tpci(), Some(Tpci::Disconnect));
+
+        accept_secure_connect(&mut mock, 100, 50).await;
+    });
+
+    let (plain, access) =
+        bus.connect_management(device_ia(), ManagementKeys::plaintext(), true).await.expect("plaintext access opens");
+
+    assert_eq!(access, ManagementCredential::Plaintext);
+
+    plain.close().await.expect("plain connection closes");
+
+    let secured = bus.connect_device(device_ia()).await.expect("the keyring's FDSK entry synchronises");
+    assert!(secured.is_secure_management());
+
+    device.await.expect("mock device runs to completion");
+}
+
+/// Verify that serial-number synchronization authenticates the address write with
+/// the FDSK. The existing tool-key entry stays at its original address.
+#[cfg(feature = "download")]
+#[tokio::test(start_paused = true)]
+async fn a_secured_serial_number_write_leaves_the_keyring() {
+    use zweidraehte_client::bus::network_configuration::BusNetworkConfiguration;
+    use zweidraehte_download::access::NetworkConfiguration;
+    use zweidraehte_download::path::BroadcastForm;
+
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::secure_with_tool_key(TOOL_KEY, SERIAL));
+
+    let assigned = IndividualAddress::new(1, 1, 43);
+
+    let device = tokio::spawn(async move {
+        answer_secure_sync(&mut mock, FDSK, 100, 50, true).await;
+
+        let write = mock.recv().await;
+        let message = KnxMessageBuffer::from_buffer(write.as_slice());
+        assert_eq!(message.get_dest_addr(), DestinationAddress::Broadcast);
+        assert_eq!(message.get_apci_code(), ApciCode::SecureService, "the address write is secured");
+
+        mock.confirm(&write);
+
+        accept_secure_connect_with_key(&mut mock, TOOL_KEY, 200, 150, false).await;
+
+        let disconnect = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(disconnect.as_slice()).get_tpci(), Some(Tpci::Disconnect));
+
+        // Nothing secures the new address.
+        let connect = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(connect.as_slice()).get_tpci(), Some(Tpci::Connect));
+
+        mock.confirm(&connect);
+    });
+
+    let mut network = BusNetworkConfiguration::new(&bus);
+    network
+        .synchronize_by_serial(SERIAL, device_ia(), FDSK, true, BroadcastForm::System)
+        .await
+        .expect("the FDSK synchronises by serial number");
+    network.write_address_by_serial(SERIAL, assigned, Some(FDSK)).await.expect("the secured write is sent");
+
+    let previous = bus.connect_device(device_ia()).await.expect("the keyring's tool key synchronises");
+    assert!(previous.is_secure_management());
+
+    previous.close().await.expect("connection closes");
+
+    let moved = bus.connect_device(assigned).await.expect("plain connect");
+    assert!(!moved.is_secure_management());
+
+    device.await.expect("mock device runs to completion");
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_expired_sync_is_not_reused() {
     let (bus, mut mock, _) = secure_bus(SecurityEntry::secure_with_fdsk(FDSK, SERIAL));
@@ -1504,7 +1637,6 @@ async fn plaintext_on_secured_ga_is_dropped() {
 
 /// Answer one connected request: acknowledge it, send `response` as the
 /// device's next numbered frame, and take the client's acknowledgement.
-#[cfg(feature = "download")]
 async fn answer_connected(
     mock: &mut MockBus,
     sequence: u8,
@@ -1524,10 +1656,10 @@ async fn answer_connected(
 
 #[cfg(feature = "download")]
 #[tokio::test(start_paused = true)]
-async fn interpreter_access_reads_the_descriptor_and_splits_memory_reads() {
+async fn a_connection_bounded_by_its_path_splits_transfers_to_the_bound() {
     use zweidraehte_download::access::{DeviceManagement, MemorySpace as Space};
-    use zweidraehte_download::path::{CommunicationPath, Medium, PathCoupler};
     use zweidraehte_proto::messages::apdu::device::DeviceDescriptorResponse;
+    use zweidraehte_proto::messages::apdu::property::PropertyValueResponse;
 
     let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
     let device = tokio::spawn(async move {
@@ -1552,6 +1684,15 @@ async fn interpreter_access_reads_the_descriptor_and_splits_memory_reads() {
         )
         .await;
 
+        // The device object's PID_MAX_APDULENGTH: 55 octets.
+        let request = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(request.as_slice()).get_apci_code(), ApciCode::PropertyValueRead);
+
+        answer_connected(&mut mock, 1, ApciCode::PropertyValueResponse, PropertyValueResponse::msg_len(2), |buf| {
+            PropertyValueResponse::write(buf, 0, 56, 1, 1, &[0x00, 55]);
+        })
+        .await;
+
         // Twenty octets at 4000h arrive as 12 and 8 on a short APDU.
         for (sequence, (address, count)) in [(0x4000u16, 12u8), (0x400C, 8)].into_iter().enumerate() {
             let request = mock.recv().await;
@@ -1562,7 +1703,7 @@ async fn interpreter_access_reads_the_descriptor_and_splits_memory_reads() {
             let data: Vec<u8> = (0..count).map(|offset| (address as u8).wrapping_add(offset)).collect();
             answer_connected(
                 &mut mock,
-                sequence as u8 + 1,
+                sequence as u8 + 2,
                 ApciCode::MemoryReadResponse,
                 MemoryResponse::msg_len(data.len()),
                 |buf| MemoryResponse::write(buf, count, address, &data),
@@ -1576,25 +1717,14 @@ async fn interpreter_access_reads_the_descriptor_and_splits_memory_reads() {
         mock.confirm(&disconnect);
     });
 
-    // A coupler on the way keeps the connection at standard frames, and the
-    // device is not asked for its own limit.
-    let path = CommunicationPath {
-        couplers: vec![PathCoupler {
-            address: "1.1.0".parse().expect("a coupler address"),
-            primary: Medium::Tp1,
-            secondary: Medium::Tp1,
-            downwards: true,
-            features: Default::default(),
-            segment_coupler: false,
-            tool_key: None,
-            access_key: None,
-        }],
-    };
-    let mut access = zweidraehte_client::BusDeviceManagement::new(&bus, device_ia(), &path);
+    let mut access = zweidraehte_client::BusDeviceManagement::new(&bus, device_ia());
     let facts =
         access.connect(false, &zweidraehte_download::access::Credential::Plain).await.expect("the device connects");
 
-    assert_eq!((facts.descriptor, facts.max_apdu), (0x07B0, 15));
+    assert_eq!((facts.descriptor, facts.max_apdu), (0x07B0, 55));
+
+    // The caller knows a coupler on the way to pass standard frames only.
+    assert_eq!(access.limit_apdu(15), 15);
 
     let data = access.read_memory(Space::Standard, 0x4000, 20, false).await.expect("both frames answer");
     assert_eq!(data, [(0..12).collect::<Vec<u8>>(), (0x0C..0x14).collect()].concat());
@@ -1610,7 +1740,6 @@ async fn interpreter_access_reads_the_descriptor_and_splits_memory_reads() {
 #[tokio::test(start_paused = true)]
 async fn a_direct_connection_asks_the_device_for_its_apdu_length_and_uses_long_frames() {
     use zweidraehte_download::access::{DeviceManagement, MemorySpace as Space};
-    use zweidraehte_download::path::CommunicationPath;
     use zweidraehte_proto::messages::apdu::device::DeviceDescriptorResponse;
     use zweidraehte_proto::messages::apdu::property::PropertyValueResponse;
 
@@ -1670,7 +1799,7 @@ async fn a_direct_connection_asks_the_device_for_its_apdu_length_and_uses_long_f
         mock.confirm(&disconnect);
     });
 
-    let mut access = zweidraehte_client::BusDeviceManagement::new(&bus, device_ia(), &CommunicationPath::direct());
+    let mut access = zweidraehte_client::BusDeviceManagement::new(&bus, device_ia());
     let facts =
         access.connect(false, &zweidraehte_download::access::Credential::Plain).await.expect("the device connects");
 

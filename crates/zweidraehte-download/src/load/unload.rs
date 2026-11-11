@@ -72,7 +72,29 @@ pub async fn unload_device<D: DeviceManagement, N: NetworkConfiguration, C: Load
     // A failed unload leaves the device's connection closed, as a completed
     // one does.
     let mut supplied_access_key = None;
-    let result = unload(device, network, request, &mut state, &mut supplied_access_key, callbacks).await;
+
+    // The unload's connections are bounded by the path as a load's are.
+    // TODO: a tool in the device's own RF domain; the request names no
+    // interface domain.
+    let mut bounded = super::path_apdu::Bounded::new(
+        device,
+        &request.path.couplers,
+        request.master_data,
+        request.device.max_apdu,
+        false,
+    );
+
+    // A device left with a tool key is unloaded securely, in frames the
+    // way to it has to carry.
+    let carried = match state.loaded_key.key() {
+        Some(_) => bounded.require(super::path_apdu::SECURED_FRAME_APDU).await,
+        None => Ok(()),
+    };
+
+    let result = match carried {
+        Ok(()) => unload(&mut bounded, network, request, &mut state, &mut supplied_access_key, callbacks).await,
+        Err(error) => Err(error),
+    };
 
     if result.is_err() && device.is_connected() {
         let _ = device.disconnect().await;

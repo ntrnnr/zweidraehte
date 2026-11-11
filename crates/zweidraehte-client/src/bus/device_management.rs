@@ -11,7 +11,6 @@ use zweidraehte_download::access::{
     AccessError, AccessErrorKind, AccessResult, ConnectionFacts, Credential, DeviceManagement, MemorySpace as Space,
     ObjectSelector, PropertyDescription as Description,
 };
-use zweidraehte_download::path::CommunicationPath;
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::device::MaskFamily;
 use zweidraehte_proto::dpt::InterfaceObjectType;
@@ -54,48 +53,51 @@ pub struct BusDeviceManagement<'a> {
     bus: &'a KnxBus,
     address: IndividualAddress,
     link: Link,
-    /// Whether a coupler lies between the interface and the device.
-    routed: bool,
-    /// The APDU length the open connection carries, which sizes every
-    /// transfer this layer splits into frames.
+    /// Maximum wrapped APDU size allowed by the interface, target and any known
+    /// coupler limits.
+    frame_apdu: u16,
+    /// Number of bytes the security envelope adds to an APDU.
+    envelope: u16,
+    /// Maximum service APDU size used when splitting transfers into frames.
     max_apdu: u16,
+    /// Address of the coupler currently being queried.
+    coupler: Option<IndividualAddress>,
     /// Whether the device echoes written bytes, according to the last verify-mode
     /// setting written by the procedure.
     verify_mode: bool,
 }
 
 impl<'a> BusDeviceManagement<'a> {
-    /// The services of the device at `address`, reached over `path`.
-    pub fn new(bus: &'a KnxBus, address: IndividualAddress, path: &CommunicationPath) -> Self {
+    /// The services of the device at `address`.
+    pub fn new(bus: &'a KnxBus, address: IndividualAddress) -> Self {
         Self {
             bus,
             address,
             link: Link::Closed,
-            routed: !path.couplers.is_empty(),
+            frame_apdu: SHORT_FRAME_APDU,
+            envelope: 0,
             max_apdu: SHORT_FRAME_APDU,
+            coupler: None,
             verify_mode: false,
         }
     }
 
-    /// The APDU length a fresh connection carries: the shortest of what the
-    /// interface sends, what the device takes and what the way between them
-    /// passes on. The device is asked only when the interface could send
-    /// more than a standard frame.
+    /// Compute the service APDU limit after accounting for the security envelope.
+    /// Keep at least the standard APDU size, which a device supporting secured
+    /// frames must accept.
+    fn carried(&self) -> u16 {
+        self.frame_apdu.saturating_sub(self.envelope).max(SHORT_FRAME_APDU)
+    }
+
+    /// Negotiate the smaller of the interface and device APDU limits. The caller
+    /// applies any route limit through [`limit_apdu`](DeviceManagement::limit_apdu).
     ///
-    /// On a secured connection the length is what remains inside the
-    /// Data Secure envelope.
-    ///
-    /// The device's limit is its device object's `PID_MAX_APDULENGTH`. A
-    /// device without property services has none, and one that refuses the
-    /// read or reports a length outside 15 to 254 is taken to carry standard
-    /// frames only.
-    // TODO: read the routing APDU length of each coupler on the way
-    // (router object PID 58, else the device object's PID 56) and bound the
-    // length by the shortest. Until then a routed connection stays at the
-    // length every coupler passes.
+    /// Read `PID_MAX_APDULENGTH` only if the interface supports extended frames and
+    /// the device supports property services. Fall back to the standard size if the
+    /// read fails or the reported length is outside 15–254 bytes.
     async fn negotiate_apdu(&self, connection: &mut DeviceConnection, descriptor: u16) -> u16 {
         let interface = self.bus.max_apdu().min(LONGEST_APDU);
-        if interface <= SHORT_FRAME_APDU || self.routed {
+        if interface <= SHORT_FRAME_APDU {
             return SHORT_FRAME_APDU;
         }
 
@@ -116,16 +118,7 @@ impl<'a> BusDeviceManagement<'a> {
             return SHORT_FRAME_APDU;
         }
 
-        // A secured connection wraps every APDU in an authenticated
-        // envelope, and it is the wrapped APDU that has to fit the frame.
-        // The services above see what is left for them. A standard frame's
-        // worth always is: a device that takes secured frames at all takes
-        // them around a standard APDU.
-        let frame = interface.min(device);
-
-        let envelope = if connection.is_secure_management() { secure::OVERHEAD as u16 } else { 0 };
-
-        frame.saturating_sub(envelope).max(SHORT_FRAME_APDU)
+        interface.min(device)
     }
 
     /// Close a connection or connectionless session the procedure left open.
@@ -279,6 +272,8 @@ impl DeviceManagement for BusDeviceManagement<'_> {
             };
 
             self.link = Link::Connectionless;
+            self.frame_apdu = SHORT_FRAME_APDU;
+            self.envelope = 0;
             self.max_apdu = SHORT_FRAME_APDU;
 
             return Ok(ConnectionFacts { descriptor: u16::from_be_bytes([high, low]), max_apdu: self.max_apdu });
@@ -298,7 +293,9 @@ impl DeviceManagement for BusDeviceManagement<'_> {
             }
         };
 
-        self.max_apdu = self.negotiate_apdu(&mut connection, descriptor).await;
+        self.frame_apdu = self.negotiate_apdu(&mut connection, descriptor).await;
+        self.envelope = if connection.is_secure_management() { secure::OVERHEAD as u16 } else { 0 };
+        self.max_apdu = self.carried();
         self.link = Link::Connected(connection);
         self.verify_mode = false;
 
@@ -307,6 +304,54 @@ impl DeviceManagement for BusDeviceManagement<'_> {
 
     async fn disconnect(&mut self) -> AccessResult<()> {
         self.close_link().await.map_err(access_error)
+    }
+
+    fn interface_apdu(&self) -> u16 {
+        self.bus.max_apdu().min(LONGEST_APDU)
+    }
+
+    fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
+        self.frame_apdu = self.frame_apdu.min(max_apdu).max(SHORT_FRAME_APDU);
+        self.max_apdu = self.carried();
+        self.max_apdu
+    }
+
+    /// Probe the coupler with an individually addressed, connectionless descriptor
+    /// read. This leaves the bus's transport connection available for the target
+    /// device.
+    async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {
+        let descriptor =
+            self.bus.network_management().device_descriptor_read(coupler, 0).await.map_err(access_error)?;
+
+        let [high, low, ..] = descriptor[..] else {
+            return Err(AccessError::new(AccessErrorKind::Failed, "device descriptor 0 is shorter than two octets"));
+        };
+
+        self.coupler = Some(coupler);
+
+        Ok(ConnectionFacts { descriptor: u16::from_be_bytes([high, low]), max_apdu: SHORT_FRAME_APDU })
+    }
+
+    async fn read_coupler_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        start: u16,
+        count: u16,
+        _element_size: u16,
+    ) -> AccessResult<Vec<u8>> {
+        let coupler =
+            self.coupler.ok_or_else(|| AccessError::new(AccessErrorKind::Failed, "no coupler is being asked"))?;
+        let property = property_address(object, pid)?;
+        self.bus.network_management().property_read(coupler, property, start, count).await.map_err(access_error)
+    }
+
+    // TODO: read a coupler's property descriptions. Without them a
+    // property Master Data does not type is read as untyped.
+
+    async fn disconnect_coupler(&mut self) -> AccessResult<()> {
+        self.coupler = None;
+        Ok(())
     }
 
     fn is_connected(&self) -> bool {

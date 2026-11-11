@@ -12,7 +12,7 @@
 //! ends up in. State updates are staged by operation: a failure after the
 //! connection still returns what was learned up to it.
 //!
-//! TODO: APDU path negotiation and the differential stamp.
+//! TODO: the differential stamp.
 
 use std::time::Duration;
 use zweidraehte_ets_files::MasterData;
@@ -36,8 +36,11 @@ use crate::state::DeviceProgrammingState;
 mod coupler;
 mod network;
 mod partial;
+mod path_apdu;
 mod security;
 mod unload;
+
+pub use path_apdu::ApduRestriction;
 pub use unload::{UnloadRequest, unload_device};
 #[cfg(test)]
 mod tests;
@@ -319,6 +322,10 @@ pub enum LoadError {
     /// No key opened a secured connection to a device that needs one.
     #[error("no key opened a secured connection to the device")]
     KeyDidNotWork,
+    /// The device is managed securely, and the frames that takes do not
+    /// reach it.
+    #[error("{restricted_by} carries {available} octets of APDU; a secured device needs {required}")]
+    InsufficientApduLength { available: u16, required: u16, restricted_by: ApduRestriction },
     /// The caller declined programming a replacement device.
     #[error("the device {current:02X?} replaces {previous:02X?}, which the caller declined")]
     ReplacementDeclined { previous: [u8; 6], current: [u8; 6] },
@@ -397,7 +404,16 @@ pub async fn load_device<D: DeviceManagement, N: NetworkConfiguration, C: LoadCa
     // A failed load leaves the device's connection closed, as a completed
     // one does.
     let mut supplied_access_key = None;
-    let result = load(device, network, request, &mut state, &mut warnings, &mut supplied_access_key, callbacks).await;
+
+    // Every connection the load opens is bounded by what the couplers on
+    // the way to the device pass on. A tool in the device's own RF domain
+    // reaches it by radio, past whatever the project puts between them.
+    let domain = request.device.topology.domain_address;
+    let by_radio = matches!(domain, Some(zweidraehte_project::DomainAddress::Rf(_))) && request.local.address == domain;
+    let mut bounded =
+        path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device.max_apdu, by_radio);
+    let result =
+        load(&mut bounded, network, request, &mut state, &mut warnings, &mut supplied_access_key, callbacks).await;
 
     if result.is_err() && device.is_connected() {
         let _ = device.disconnect().await;
@@ -407,7 +423,7 @@ pub async fn load_device<D: DeviceManagement, N: NetworkConfiguration, C: LoadCa
 }
 
 async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
-    device: &mut D,
+    device: &mut path_apdu::Bounded<'_, D>,
     network: &mut N,
     mut request: LoadRequest<'_>,
     state: &mut DeviceProgrammingState,
@@ -460,7 +476,16 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         let session = async {
             let addressed =
                 network::program_address(device, network, request, &broadcasts, state, !forced, callbacks).await?;
-            address_session(device, request, state, addressed, callbacks.now()).await
+
+            // The address session's connection is the one connection the
+            // path does not bound.
+            device.bound = false;
+
+            let session = address_session(device, request, state, addressed, callbacks.now()).await;
+
+            device.bound = true;
+
+            session
         }
         .await;
 
@@ -517,6 +542,12 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     // procedure share one session, so what discovery finds is found once.
     callbacks.progress(LoadStage::Connecting);
 
+    // A secured device takes its keys in frames longer than a standard
+    // one; a way that does not carry them ends the load here.
+    if credential.is_secure() {
+        device.require(path_apdu::SECURED_FRAME_APDU).await?;
+    }
+
     let facts = device.connect(false, &credential).await?;
 
     state.individual_address_loaded = true;
@@ -548,7 +579,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     }
 
     read_serial_number(&mut target, request.device, state).await?;
-    read_routing_apdu_length(&mut target, facts.descriptor).await?;
+    read_routing_apdu_length(&mut target, facts.descriptor).await;
 
     let options = choose_options(&mut target, request, warnings, callbacks).await?;
 
@@ -745,7 +776,7 @@ struct AddressSession {
 /// initialises a secure-capable device's security, reads the device's
 /// identity and restarts the device, which ends programming mode.
 async fn address_session<D: DeviceManagement>(
-    device: &mut D,
+    device: &mut path_apdu::Bounded<'_, D>,
     request: LoadRequest<'_>,
     state: &mut DeviceProgrammingState,
     addressed: network::Addressed,
@@ -784,7 +815,7 @@ async fn address_session<D: DeviceManagement>(
         target.read_resource(&crate::ResourceLocation::property(IP_OBJECT, 0, MAC_ADDRESS, 0), 6).await?;
     }
 
-    read_routing_apdu_length(&mut target, facts.descriptor).await?;
+    read_routing_apdu_length(&mut target, facts.descriptor).await;
 
     if request.options.contains(DownloadOptions::PL_REPEATER_CONFIGURATION) {
         load_pl_repeater_configuration(&mut target, &request.device.topology).await?;
@@ -795,6 +826,11 @@ async fn address_session<D: DeviceManagement>(
     // without its own restart, reset or disconnect, and without the
     // pre-download checks of an application download.
     if tool_managed_ip {
+        // Its keys go to a secured device in frames the way has to carry.
+        if credential.is_secure() {
+            target.device.require(path_apdu::SECURED_FRAME_APDU).await?;
+        }
+
         let built = crate::build(&BuildInput {
             device: request.device,
             profile: target.profile,
@@ -903,18 +939,14 @@ async fn read_serial_number<D: DeviceManagement>(
     Ok(())
 }
 
-/// Read how long a frame the device passes on, where its mask reports it.
-/// The TP1 line-coupler masks 0900, 0910, 0911 and 1900 are never asked.
-// TODO: bound the APDU length by it and the path's other routers.
-async fn read_routing_apdu_length<D: DeviceManagement>(
-    target: &mut Target<'_, D>,
-    descriptor: u16,
-) -> Result<(), LoadError> {
-    if !matches!(descriptor, 0x0900 | 0x0910 | 0x0911 | 0x1900) {
-        read_resource(target, ResourceName::MaxRoutingApduLength, true).await?;
-    }
-
-    Ok(())
+/// Read how long a frame the device passes on, where its mask reports it:
+/// a coupler is asked what it will pass on for the devices behind it.
+/// Nothing depends on the answer here, so a failed read is not the load's.
+// TODO: keep the length for the loads that pass this coupler.
+// TODO: a coupler whose mask names no routing-length resource is not asked
+// at all; that needs the device class, which the project model lacks.
+async fn read_routing_apdu_length<D: DeviceManagement>(target: &mut Target<'_, D>, descriptor: u16) {
+    let _ = path_apdu::routing_apdu_length(target, descriptor, false).await;
 }
 
 /// Whether the device's serial number may be read at all.

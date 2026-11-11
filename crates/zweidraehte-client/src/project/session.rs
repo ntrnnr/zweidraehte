@@ -449,7 +449,7 @@ async fn run(
     }
 
     let address = planned.device.individual_address();
-    let mut device = BusDeviceManagement::new(bus, address, path);
+    let mut device = BusDeviceManagement::new(bus, address);
     let mut network = BusNetworkConfiguration::new(bus);
     let mut callbacks = DeviceCallbacks { device: &planned.id, observer };
 

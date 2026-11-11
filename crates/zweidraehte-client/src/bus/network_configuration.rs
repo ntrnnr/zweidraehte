@@ -19,19 +19,18 @@ const SCAN_WINDOW: Duration = Duration::from_secs(1);
 
 /// [`NetworkConfiguration`] for devices reached through `bus`.
 pub struct BusNetworkConfiguration<'a> {
-    bus: &'a KnxBus,
     /// Serial number, individual address and key verified by the last
     /// system-broadcast synchronization. A secured serial-number write requires all
     /// three.
     synchronized: Option<([u8; 6], IndividualAddress, [u8; 16])>,
-    /// The couplers on the way the load opened; told again as their
-    /// opening runs out while the load still uses them.
-    couplers: OpenCouplers,
+    /// Couplers with broadcast forwarding enabled for this load. Network services
+    /// refresh forwarding before using the bus.
+    couplers: OpenCouplers<'a>,
 }
 
 impl<'a> BusNetworkConfiguration<'a> {
     pub fn new(bus: &'a KnxBus) -> Self {
-        Self { bus, synchronized: None, couplers: OpenCouplers::default() }
+        Self { synchronized: None, couplers: OpenCouplers::new(bus) }
     }
 }
 
@@ -64,11 +63,11 @@ fn none_found<T>(found: Result<Vec<T>, BusError>) -> Result<Vec<T>, BusError> {
 impl BusNetworkConfiguration<'_> {
     /// Run one programming-mode scan using the requested service.
     async fn scan_once(
-        &self,
+        bus: &KnxBus,
         scan: ProgrammingModeScan,
         form: BroadcastForm,
     ) -> Result<Vec<ProgrammingModeDevice>, BusError> {
-        let management = self.bus.network_management();
+        let management = bus.network_management();
         let target = AddressTarget::ProgrammingMode;
 
         Ok(match scan {
@@ -125,15 +124,15 @@ fn failed(error: BusError) -> AccessError {
 
 impl NetworkConfiguration for BusNetworkConfiguration<'_> {
     async fn open_path(&mut self, path: &OpenedPath) -> AccessResult<()> {
-        self.couplers.open(self.bus, path).await.map_err(failed)
+        self.couplers.open(path).await.map_err(failed)
     }
 
     async fn close_for_system_broadcast(&mut self, coupler: IndividualAddress) -> AccessResult<()> {
-        self.couplers.close_for_system_broadcast(self.bus, coupler).await.map_err(failed)
+        self.couplers.close_for_system_broadcast(coupler).await.map_err(failed)
     }
 
     async fn close_path(&mut self) -> AccessResult<()> {
-        self.couplers.close(self.bus).await.map_err(failed)
+        self.couplers.close().await.map_err(failed)
     }
 
     /// Repeat complete scans until a device responds or the wait expires. Always
@@ -144,8 +143,7 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
         wait_ms: u32,
         load_form: LoadForm,
     ) -> AccessResult<Vec<ProgrammingModeDevice>> {
-        self.couplers.keep_open(self.bus).await;
-
+        let bus = self.couplers.bus().await;
         let wait = Duration::from_millis(u64::from(wait_ms));
 
         // A domain scan listens twice: for domains, then for addresses.
@@ -154,7 +152,7 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
         let started = std::time::Instant::now();
 
         loop {
-            let found = self.scan_once(scan, form(load_form)).await.map_err(failed)?;
+            let found = Self::scan_once(bus, scan, form(load_form)).await.map_err(failed)?;
             if !found.is_empty() || started.elapsed() + scan_time > wait {
                 return Ok(found);
             }
@@ -162,18 +160,16 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
     }
 
     async fn write_domain(&mut self, domain: OpenMediumDomainAddress) -> AccessResult<()> {
-        self.couplers.keep_open(self.bus).await;
-        self.bus
-            .network_management()
+        let bus = self.couplers.bus().await;
+        bus.network_management()
             .write_domain_address(AddressTarget::ProgrammingMode, domain, Protection::Plain, BroadcastForm::System)
             .await
             .map_err(failed)
     }
 
-    /// The bus synchronises a factory-keyed entry by serial number, so the
-    /// key is registered as the device's FDSK for the address it answers
-    /// at, with the sync's SBC flag and frame form, and a session opened and
-    /// closed there.
+    /// Synchronize by serial number in a temporary session using the supplied FDSK,
+    /// SBC flag and broadcast form. Close the session after the handshake and
+    /// preserve the device's existing keyring entry.
     async fn synchronize_by_serial(
         &mut self,
         serial: [u8; 6],
@@ -182,15 +178,14 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
         system_broadcast: bool,
         load_form: LoadForm,
     ) -> AccessResult<()> {
-        self.couplers.keep_open(self.bus).await;
+        let bus = self.couplers.bus().await;
         self.synchronized = None;
 
         let sync = SerialSync { sbc: system_broadcast, system_broadcast_frame: load_form == LoadForm::System };
         let entry = SecurityEntry::secure_with_fdsk(key, serial).with_serial_sync(sync);
-        self.bus.set_device_security(current, entry).await.map_err(failed)?;
-        let network = self.bus.network_management();
+        let network = bus.network_management();
 
-        match network.open_session(current).await {
+        match network.open_session_under(current, LinkCredential::Entry(Box::new(entry))).await {
             Ok(_) => {}
             Err(BusError::SecuritySyncTimeout) => {
                 return Err(AccessError::new(
@@ -208,14 +203,13 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
     }
 
     async fn is_present(&mut self, address: IndividualAddress) -> AccessResult<bool> {
-        self.couplers.keep_open(self.bus).await;
-        self.bus.network_management().is_device_present(address, SCAN_WINDOW).await.map_err(failed)
+        let bus = self.couplers.bus().await;
+        bus.network_management().is_device_present(address, SCAN_WINDOW).await.map_err(failed)
     }
 
     async fn address_of_serial(&mut self, serial: [u8; 6]) -> AccessResult<Option<IndividualAddress>> {
-        self.couplers.keep_open(self.bus).await;
-        let found = self
-            .bus
+        let bus = self.couplers.bus().await;
+        let found = bus
             .network_management()
             .read_individual_addresses(AddressTarget::Serial(serial), SCAN_WINDOW)
             .await
@@ -225,9 +219,8 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
     }
 
     async fn write_address(&mut self, address: IndividualAddress) -> AccessResult<()> {
-        self.couplers.keep_open(self.bus).await;
-        self.bus
-            .network_management()
+        let bus = self.couplers.bus().await;
+        bus.network_management()
             .write_individual_address(AddressTarget::ProgrammingMode, address, Protection::Plain)
             .await
             .map_err(failed)
@@ -239,17 +232,16 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
         address: IndividualAddress,
         key: Option<[u8; 16]>,
     ) -> AccessResult<()> {
-        self.couplers.keep_open(self.bus).await;
+        let bus = self.couplers.bus().await;
         let protection = self.protection(serial, key)?;
-        self.bus
-            .network_management()
+        bus.network_management()
             .write_individual_address(AddressTarget::Serial(serial), address, protection)
             .await
             .map_err(failed)?;
 
-        // The device's security entry follows it to its new address.
-        if let Protection::Secure { current, .. } = protection {
-            self.bus.move_device_security(current, address).await.map_err(failed)?;
+        // The synchronisation was proved at the address the device has
+        // just left.
+        if matches!(protection, Protection::Secure { .. }) {
             self.synchronized = None;
         }
 
@@ -263,9 +255,9 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
         key: Option<[u8; 16]>,
         load_form: LoadForm,
     ) -> AccessResult<()> {
-        self.couplers.keep_open(self.bus).await;
+        let bus = self.couplers.bus().await;
         let protection = self.protection(serial, key)?;
-        let management = self.bus.network_management();
+        let management = bus.network_management();
         let form = form(load_form);
         match domain {
             SerialDomainAddress::OpenMedium(domain) => {
@@ -279,8 +271,8 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
     }
 
     async fn restart_device(&mut self, address: IndividualAddress) -> AccessResult<()> {
-        self.couplers.keep_open(self.bus).await;
-        let mut connection = self.bus.connect_device(address).await.map_err(failed)?;
+        let bus = self.couplers.bus().await;
+        let mut connection = bus.connect_device(address).await.map_err(failed)?;
         connection.restart().await.map_err(failed)?;
 
         // The restart takes the connection with it; closing succeeds locally.
@@ -297,12 +289,11 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
         key: [u8; 16],
         serial: Option<[u8; 6]>,
     ) -> AccessResult<u64> {
-        self.couplers.keep_open(self.bus).await;
-
+        let bus = self.couplers.bus().await;
         let entry = SecurityEntry::with_credentials(DeviceSecurityMode::Secure, Some(key), None, serial)
             .map_err(|error| AccessError::new(AccessErrorKind::Failed, error.to_string()))?;
         let under = LinkCredential::Entry(Box::new(entry));
-        let connection = self.bus.connect_device_under(peer, under, true).await.map_err(failed)?;
+        let connection = bus.connect_device_under(peer, under, true).await.map_err(failed)?;
         let sequence = connection.last_security_sync_remote_sequence();
 
         connection.close().await.map_err(failed)?;

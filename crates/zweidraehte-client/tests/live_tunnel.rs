@@ -331,7 +331,7 @@ async fn system7_load_states_readable() {
     let address_table = standard_memory_resource(&profile, ResourceName::GroupAddressTable);
 
     let bus = KnxBus::connect_ip(addr).await.expect("tunnel connects");
-    let mut device = BusDeviceManagement::new(&bus, target, &zweidraehte_download::path::CommunicationPath::direct());
+    let mut device = BusDeviceManagement::new(&bus, target);
 
     let facts =
         device.connect(false, &zweidraehte_download::access::Credential::Plain).await.expect("device connection opens");

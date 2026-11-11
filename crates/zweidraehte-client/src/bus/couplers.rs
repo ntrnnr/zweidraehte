@@ -86,33 +86,26 @@ struct Open {
     told: Instant,
 }
 
-/// The couplers an opened path left open.
-#[derive(Default)]
-pub(super) struct OpenCouplers {
+/// Tracks broadcast forwarding while a network service uses the bus.
+///
+/// [`bus`](Self::bus) refreshes forwarding on any couplers due for renewal before it
+/// returns the bus handle.
+pub(super) struct OpenCouplers<'a> {
+    bus: &'a KnxBus,
     open: Vec<Open>,
 }
 
-impl OpenCouplers {
-    /// Tell every coupler of `path` with an action to pass what it asks for.
-    /// A coupler that cannot be told fails the opening; the ones told before
-    /// it stay open until [`close`](Self::close).
-    pub(super) async fn open(&mut self, bus: &KnxBus, path: &OpenedPath) -> Result<()> {
-        for opened in &path.couplers {
-            let Some(action) = opened.action else { continue };
-
-            let mut open = Open { coupler: opened.coupler.clone(), action, property: None, told: Instant::now() };
-            tell(bus, &mut open, Some(action)).await?;
-            self.open.push(open);
-        }
-
-        Ok(())
+impl<'a> OpenCouplers<'a> {
+    pub(super) fn new(bus: &'a KnxBus) -> Self {
+        Self { bus, open: Vec::new() }
     }
 
-    /// Tell every coupler again whose last command is [`RETRIGGER`] old.
-    /// Called before each network service, which keeps the couplers open
-    /// for as long as the load uses them without a task of its own competing
-    /// with the load for the bus.
-    pub(super) async fn keep_open(&mut self, bus: &KnxBus) {
+    /// Refresh the segment registration and any coupler whose last command was at
+    /// least [`RETRIGGER`] ago. Then return the bus for the next network service.
+    ///
+    /// Refresh runs between services to avoid competing with the load. Log a failed
+    /// coupler refresh and let the service proceed.
+    pub(super) async fn bus(&mut self) -> &'a KnxBus {
         for open in &mut self.open {
             if open.told.elapsed() < RETRIGGER {
                 continue;
@@ -120,15 +113,32 @@ impl OpenCouplers {
 
             let action = open.action;
 
-            if let Err(error) = tell(bus, open, Some(action)).await {
+            if let Err(error) = tell(self.bus, open, Some(action)).await {
                 log::warn!("could not keep coupler {} open: {error}", open.coupler.address);
             }
         }
+
+        self.bus
+    }
+
+    /// Tell every coupler of `path` with an action to pass what it asks for.
+    /// A coupler that cannot be told fails the opening; the ones told before
+    /// it stay open until [`close`](Self::close).
+    pub(super) async fn open(&mut self, path: &OpenedPath) -> Result<()> {
+        for opened in &path.couplers {
+            let Some(action) = opened.action else { continue };
+
+            let mut open = Open { coupler: opened.coupler.clone(), action, property: None, told: Instant::now() };
+            tell(self.bus, &mut open, Some(action)).await?;
+            self.open.push(open);
+        }
+
+        Ok(())
     }
 
     /// Disable forwarding at `address` if this path enabled it for system
     /// broadcasts.
-    pub(super) async fn close_for_system_broadcast(&mut self, bus: &KnxBus, address: IndividualAddress) -> Result<()> {
+    pub(super) async fn close_for_system_broadcast(&mut self, address: IndividualAddress) -> Result<()> {
         let Some(index) = self
             .open
             .iter()
@@ -138,16 +148,16 @@ impl OpenCouplers {
         };
 
         let mut open = self.open.remove(index);
-        tell(bus, &mut open, None).await
+        tell(self.bus, &mut open, None).await
     }
 
     /// Disable forwarding on all tracked couplers in reverse order. Attempt every
     /// coupler and return the first error.
-    pub(super) async fn close(&mut self, bus: &KnxBus) -> Result<()> {
+    pub(super) async fn close(&mut self) -> Result<()> {
         let mut result = Ok(());
 
         while let Some(mut open) = self.open.pop() {
-            if let Err(error) = tell(bus, &mut open, None).await
+            if let Err(error) = tell(self.bus, &mut open, None).await
                 && result.is_ok()
             {
                 result = Err(error);
@@ -478,11 +488,11 @@ mod bus_tests {
         let (bus, rx) = KnxBus::scripted(ConnectorInfo::new(TOOL, 64));
         let peer = tokio::spawn(peer(rx, vec![0, 6, 9, 6]));
 
-        let mut couplers = OpenCouplers::default();
+        let mut couplers = OpenCouplers::new(&bus);
         let opened = path(coupler(Medium::Tp1, Medium::Rf, CouplerFeatures::default()), CouplerAction::SystemBroadcast);
-        couplers.open(&bus, &opened).await.expect("the coupler opens");
+        couplers.open(&opened).await.expect("the coupler opens");
 
-        couplers.close(&bus).await.expect("the coupler closes");
+        couplers.close().await.expect("the coupler closes");
         drop(bus);
 
         assert_eq!(peer.await.expect("peer runs"), [
@@ -505,15 +515,15 @@ mod bus_tests {
         let (bus, rx) = KnxBus::scripted(ConnectorInfo::new(TOOL, 64));
         let peer = tokio::spawn(peer(rx, Vec::new()));
 
-        let mut couplers = OpenCouplers::default();
+        let mut couplers = OpenCouplers::new(&bus);
         let features = CouplerFeatures { extended_property_services: true, ..Default::default() };
         let opened = path(coupler(Medium::Ip, Medium::Tp1, features), CouplerAction::SystemBroadcast);
-        couplers.open(&bus, &opened).await.expect("the router opens");
+        couplers.open(&opened).await.expect("the router opens");
 
-        couplers.close_for_system_broadcast(&bus, COUPLER).await.expect("the router stops converting");
+        couplers.close_for_system_broadcast(COUPLER).await.expect("the router stops converting");
 
         // Nothing is left open to close.
-        couplers.close(&bus).await.expect("nothing to close");
+        couplers.close().await.expect("nothing to close");
         drop(bus);
 
         assert_eq!(peer.await.expect("peer runs"), [
@@ -531,14 +541,14 @@ mod bus_tests {
         let (bus, rx) = KnxBus::scripted(ConnectorInfo::new(TOOL, 64));
         let peer = tokio::spawn(peer(rx, Vec::new()));
 
-        let mut couplers = OpenCouplers::default();
+        let mut couplers = OpenCouplers::new(&bus);
         let features = CouplerFeatures { extended_property_services: true, ..Default::default() };
         let opened = path(coupler(Medium::Tp1, Medium::Rf, features), CouplerAction::Broadcast);
-        couplers.open(&bus, &opened).await.expect("the coupler opens");
+        couplers.open(&opened).await.expect("the coupler opens");
         tokio::time::advance(Duration::from_secs(29)).await;
-        couplers.keep_open(&bus).await;
+        couplers.bus().await;
         tokio::time::advance(Duration::from_secs(2)).await;
-        couplers.keep_open(&bus).await;
+        couplers.bus().await;
         drop(couplers);
         drop(bus);
 

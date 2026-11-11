@@ -91,10 +91,10 @@ pub(crate) enum BusCommand {
     /// (group writes/reads, NM broadcasts without replies).
     SendOnly { frame: Vec<u8>, tx: oneshot::Sender<Result<()>> },
     /// Protect and send serial-addressed commissioning data as the
-    /// (ordinary or system) broadcast the frame is. `at` identifies the
-    /// security entry whose exact credential a preceding sync proved during
-    /// this bus session.
-    SecureBroadcast { frame: Vec<u8>, at: IndividualAddress, key: [u8; 16], tx: oneshot::Sender<Result<()>> },
+    /// (ordinary or system) broadcast the frame is. `key` must be the
+    /// credential a preceding sync with the device of `serial` proved
+    /// during this bus session; the keyring is not asked.
+    SecureBroadcast { frame: Vec<u8>, serial: [u8; 6], key: [u8; 16], tx: oneshot::Sender<Result<()>> },
     /// Connectionless request: send, then await the one frame matching
     /// `matcher` (RCl management, unconnected device descriptor reads).
     /// A request to the peer of the connectionless secure session is
@@ -155,7 +155,7 @@ pub(crate) enum BusCommand {
     SetDeviceSecurity { ia: IndividualAddress, entry: SecurityEntry, tx: oneshot::Sender<()> },
     /// Move a device entry after serial-number IA assignment.
     MoveDeviceSecurity { previous: IndividualAddress, current: IndividualAddress, tx: oneshot::Sender<()> },
-    /// Remove a device entry before attempting plaintext management.
+    /// Remove a device's Data Secure keyring entry.
     RemoveDeviceSecurity { ia: IndividualAddress, tx: oneshot::Sender<()> },
     /// Register or replace the Data Secure key for one group address.
     SetGroupKey { group: GroupAddress, key: [u8; 16], tx: oneshot::Sender<()> },
@@ -465,8 +465,8 @@ impl<C: KnxConnector> BusTask<C> {
                 let _ = tx.send(result);
             }
 
-            BusCommand::SecureBroadcast { frame, at, key, tx } => {
-                if !self.security.can_send_with(at, &key) {
+            BusCommand::SecureBroadcast { frame, serial, key, tx } => {
+                if !self.security.can_send_with(&serial, &key) {
                     let _ = tx.send(Err(Error::SecuritySyncRequired));
 
                     return Ok(());

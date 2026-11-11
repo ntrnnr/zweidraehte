@@ -14,6 +14,8 @@
 
 use std::fmt;
 
+use zweidraehte_proto::address::IndividualAddress;
+
 mod network;
 
 pub use network::{NetworkConfiguration, ProgrammingModeDevice, ProgrammingModeScan};
@@ -235,4 +237,62 @@ pub trait DeviceManagement {
 
     /// Wait without addressing the device.
     async fn delay(&mut self, milliseconds: u32);
+
+    // The services below reach the couplers between the tool and the
+    // device. They belong to the device's access because they are asked
+    // for its connection: how long a frame that connection may carry is
+    // what the couplers on its way pass on.
+
+    /// The longest APDU the interface these services go through sends,
+    /// known without a connection. The default is the longest an extended
+    /// frame carries.
+    fn interface_apdu(&self) -> u16 {
+        254
+    }
+
+    /// Limit outgoing APDUs to the route's `max_apdu` bytes. Return the resulting
+    /// service payload limit, accounting for the security envelope. Implementations
+    /// that split transfers must use the new limit. The default returns the supplied
+    /// limit without changing the transport.
+    fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
+        max_apdu
+    }
+
+    /// Query `coupler` using plaintext management while keeping the target's
+    /// transport connection open. The default implementation provides no coupler
+    /// access.
+    async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {
+        Err(AccessError::new(AccessErrorKind::Failed, format!("no access to coupler {coupler}")))
+    }
+
+    /// [`read_property`](Self::read_property) on the coupler opened last.
+    async fn read_coupler_property(
+        &mut self,
+        _object: ObjectSelector,
+        _pid: u16,
+        _start: u16,
+        _count: u16,
+        _element_size: u16,
+    ) -> AccessResult<Vec<u8>> {
+        Err(AccessError::new(AccessErrorKind::Failed, "no coupler is open"))
+    }
+
+    /// [`describe_property`](Self::describe_property) on the coupler opened
+    /// last. The default finds no description, which leaves a property's
+    /// type to what Master Data declares.
+    async fn describe_coupler_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+    ) -> AccessResult<PropertyDescription> {
+        Err(AccessError::new(
+            AccessErrorKind::ResourceNotFound,
+            format!("property {pid} of the coupler's {object:?} is not described"),
+        ))
+    }
+
+    /// End the access [`connect_coupler`](Self::connect_coupler) opened.
+    async fn disconnect_coupler(&mut self) -> AccessResult<()> {
+        Ok(())
+    }
 }

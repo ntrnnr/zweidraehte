@@ -8,6 +8,7 @@
 
 use zweidraehte_proto::address::IndividualAddress;
 
+use crate::bus::driver::LinkCredential;
 use crate::bus::{BusError as Error, BusResult as Result};
 use crate::bus::{DeviceConnection, KnxBus};
 use crate::security::{DeviceSecurityMode, SecurityEntry};
@@ -100,6 +101,11 @@ pub(crate) enum PlaintextAccess {
 
 impl KnxBus {
     /// Try Tool Key, FDSK, then permitted plaintext validated by a readable DD0.
+    ///
+    /// Each candidate secures the connection it opens and nothing else: the
+    /// keyring's entry for `address` is neither read nor changed. A caller
+    /// that wants later connections under the winning credential registers
+    /// it with [`set_device_security`](Self::set_device_security).
     pub async fn connect_management(
         &self,
         address: IndividualAddress,
@@ -150,6 +156,7 @@ impl KnxBus {
             [(ManagementCredential::ToolKey, keys.tool_key), (ManagementCredential::Fdsk, keys.fdsk)]
         {
             let Some(key) = key else { continue };
+
             let tool = credential == ManagementCredential::ToolKey;
             let entry = SecurityEntry::with_credentials(
                 DeviceSecurityMode::Secure,
@@ -158,13 +165,12 @@ impl KnxBus {
                 keys.serial_number,
             )
             .expect("the selected credential is present");
-            self.set_device_security(address, entry).await?;
-            let opened = if force_sync {
-                self.connect_device_synchronized(address).await
-            } else {
-                self.connect_device(address).await
-            };
-            match opened {
+
+            // Each candidate secures its own connection. The keyring keeps
+            // what it holds for the address, whichever candidate opens it.
+            let under = LinkCredential::Entry(Box::new(entry));
+
+            match self.connect_device_under(address, under, force_sync).await {
                 Ok(connection) => return Ok((connection, credential)),
                 // A failed durable sequence reservation must not become an
                 // authentication miss and permit another credential or plain
@@ -175,8 +181,7 @@ impl KnxBus {
         }
 
         if let PlaintextAccess::Allowed { validate_descriptor } = plaintext {
-            self.remove_device_security(address).await?;
-            if let Ok(mut connection) = self.connect_device(address).await {
+            if let Ok(mut connection) = self.connect_device_under(address, LinkCredential::Plain, false).await {
                 if !validate_descriptor
                     || connection
                         .device_descriptor_read(0)
@@ -185,9 +190,11 @@ impl KnxBus {
                 {
                     return Ok((connection, ManagementCredential::Plaintext));
                 }
+
                 let _ = connection.close().await;
             }
         }
+
         Err(Error::ManagementAccessUnavailable)
     }
 }
