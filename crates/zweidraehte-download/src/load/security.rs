@@ -16,6 +16,12 @@
 //!                            key
 //! ```
 //!
+//! A device that answers, but not under the key the last load left it
+//! with, is not what the project records: it was reset, or loaded from
+//! elsewhere. The caller decides whether the load goes on; if it does, the
+//! project's tool key is written whatever the device holds, and the device
+//! is downloaded in full.
+//!
 //! Secrets are written only over the secured connection they are meant for;
 //! the interpreter keeps its own guard for secure-only controls.
 
@@ -72,8 +78,8 @@ struct Wanted {
     tool_key: Option<[u8; 16]>,
 }
 
-/// The credential a device answered its identification under, and the key
-/// in it.
+/// The credential a device was identified under, and the key in it if the
+/// device answered under one.
 struct Identified {
     key: Option<[u8; 16]>,
     credential: Credential,
@@ -85,8 +91,8 @@ struct Identified {
 /// Four phases, each of which may end the reconciliation: identify the
 /// device, settle one that already is as wanted, find the key another one
 /// answers to, and switch its mode and key.
-// TODO: network downloads' own initialization order, IP Secure, access
-// keys on secured connections, and the unexpected-key callback.
+// TODO: network downloads' own initialization order, IP Secure, and access
+// keys on secured connections.
 pub(super) async fn reconcile<D: DeviceManagement, C: LoadCallbacks>(
     device: &mut D,
     request: LoadRequest<'_>,
@@ -123,7 +129,7 @@ pub(super) async fn reconcile<D: DeviceManagement, C: LoadCallbacks>(
         return Err(LoadError::KeyDidNotWork);
     };
 
-    let reconciled = switch(device, request, state, key, wanted).await?;
+    let reconciled = switch(device, request, state, key, wanted, callbacks).await?;
 
     // Later connections synchronise again; give the device its spacing.
     device.delay(SYNC_SPACING_MS).await;
@@ -134,40 +140,30 @@ pub(super) async fn reconcile<D: DeviceManagement, C: LoadCallbacks>(
 /// Phase 1: identify the device connectionlessly.
 ///
 /// Under the key it was left with, where the project knows one, since a
-/// device in secure mode answers only under its key; otherwise, or when
-/// that key gets no answer, plainly. A device answering with another
-/// serial number than the one programmed before is a replacement; its
-/// predecessor's key is forgotten.
+/// device in secure mode answers only under its key; otherwise plainly. A
+/// device that does not answer its recorded key is not asked again
+/// plainly: it stays unidentified, and the key trials find what it answers
+/// to. A device answering with another serial number than the one
+/// programmed before is a replacement; its predecessor's key is forgotten.
 async fn identify<D: DeviceManagement, C: LoadCallbacks>(
     device: &mut D,
     state: &mut DeviceProgrammingState,
     callbacks: &mut C,
 ) -> Result<Identified, LoadError> {
-    let mut identified = None;
+    let recorded = state.loaded_key.key().copied();
 
-    if let Some(key) = state.loaded_key.key().copied() {
-        let credential = Credential::secure(key, state.serial_number);
-
-        match device.connect(true, &credential).await {
-            Ok(_) => identified = Some((Some(key), credential, read_serial(device).await.ok().flatten())),
-            Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {}
-            Err(error) => return Err(error.into()),
-        }
-
-        device.disconnect().await?;
-    }
-
-    let (key, credential, serial) = match identified {
-        Some(identified) => identified,
-        None => {
-            device.connect(true, &Credential::Plain).await?;
-
-            let serial = read_serial(device).await.ok().flatten();
-
-            device.disconnect().await?;
-            (None, Credential::Plain, serial)
-        }
+    let credential = match recorded {
+        Some(key) => Credential::secure(key, state.serial_number),
+        None => Credential::Plain,
     };
+
+    let (key, serial) = match device.connect(true, &credential).await {
+        Ok(_) => (recorded, read_serial(device).await.ok().flatten()),
+        Err(error) if error.kind == AccessErrorKind::NoSecureResponse => (None, None),
+        Err(error) => return Err(error.into()),
+    };
+
+    device.disconnect().await?;
 
     let serial = serial.filter(|serial| *serial != [0; 6]);
 
@@ -207,7 +203,17 @@ async fn settle<D: DeviceManagement>(
         return Ok(None);
     }
 
-    device.connect(true, &identified.credential).await?;
+    // A device that did not answer its recorded key at its identification
+    // does not answer it here either; the key trials follow.
+    match device.connect(true, &identified.credential).await {
+        Ok(_) => {}
+        Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {
+            device.disconnect().await?;
+
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    }
 
     let mode = security_mode(device).await;
 
@@ -279,16 +285,46 @@ async fn find_key<D: DeviceManagement>(
 
 /// Phase 4: read the mode on the connection secured under `key` and
 /// switch mode and tool key to what is wanted, closing the connection.
-async fn switch<D: DeviceManagement>(
+///
+/// A `key` other than the one the last load left is put to the caller
+/// first, once the mode is read and before anything is written.
+async fn switch<D: DeviceManagement, C: LoadCallbacks>(
     device: &mut D,
     request: LoadRequest<'_>,
     state: &mut DeviceProgrammingState,
     key: [u8; 16],
     wanted: Wanted,
+    callbacks: &mut C,
 ) -> Result<Reconciled, LoadError> {
     let serial = state.serial_number;
     let on = security_mode(device).await?;
+
+    // The key that replaces an unexpected one: the project's tool key,
+    // written in every branch below, also where the device holds it
+    // already or is to run plainly.
+    let mut replacement = None;
+
+    if state.loaded_key.key().is_some_and(|recorded| *recorded != key) {
+        let accepted = callbacks.confirm_unexpected_key().await;
+
+        let Some(tool_key) = wanted.tool_key.filter(|_| accepted) else {
+            let _ = device.disconnect().await;
+
+            return Err(if accepted {
+                LoadError::Security("the project holds no tool key to replace the unexpected one".into())
+            } else {
+                LoadError::UnexpectedKeyDeclined
+            });
+        };
+
+        replacement = Some(tool_key);
+    }
+
     let mut reconciled = PLAIN;
+
+    // What the device held under the unexpected key is not what the
+    // project records either.
+    reconciled.reload_in_full = replacement.is_some();
 
     if wanted.secure {
         if !on {
@@ -297,9 +333,7 @@ async fn switch<D: DeviceManagement>(
 
         let mut current = key;
 
-        if let Some(desired) = wanted.tool_key
-            && desired != key
-        {
+        if let Some(desired) = replacement.or(wanted.tool_key.filter(|desired| *desired != key)) {
             device.write_tool_key(desired).await?;
             current = desired;
         }
@@ -326,12 +360,16 @@ async fn switch<D: DeviceManagement>(
         }
 
         set_security_mode(device, false).await?;
-        device.write_tool_key(fdsk).await?;
+        device.write_tool_key(replacement.unwrap_or(fdsk)).await?;
 
         device.disconnect().await?;
         state.loaded_key = LoadedKey::None;
         reconciled.reload_in_full = true;
     } else {
+        if let Some(tool_key) = replacement {
+            device.write_tool_key(tool_key).await?;
+        }
+
         device.disconnect().await?;
         state.loaded_key = LoadedKey::None;
     }

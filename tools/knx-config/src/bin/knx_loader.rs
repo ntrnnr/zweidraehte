@@ -52,6 +52,15 @@ struct Args {
     /// one; a key that works is stored as the device's access key
     #[arg(long, global = true, value_name = "HEX", value_parser = parse_access_key_arg)]
     access_key: Option<u32>,
+    /// Go on with a Data Secure device that does not answer under the key
+    /// its last load left it with but under another one, as after a factory
+    /// reset; its load then writes the project's tool key and is complete
+    #[arg(long, global = true)]
+    accept_unexpected_key: bool,
+    /// Program a device that answers with another serial number than the
+    /// one the project last loaded, as the replacement of that device
+    #[arg(long, global = true)]
+    accept_replacement: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -565,6 +574,8 @@ async fn main() -> Result<()> {
                 program_ia,
                 programming_mode_wait: Duration::from_secs(programming_mode_timeout),
                 access_key: args.access_key,
+                accept_unexpected_key: args.accept_unexpected_key,
+                accept_replacement: args.accept_replacement,
                 dump_blobs: None,
             })
             .await
@@ -580,6 +591,8 @@ async fn main() -> Result<()> {
                 program_ia: false,
                 programming_mode_wait: PROGRAMMING_MODE_WAIT,
                 access_key: args.access_key,
+                accept_unexpected_key: args.accept_unexpected_key,
+                accept_replacement: args.accept_replacement,
                 dump_blobs: dump_blobs.as_deref(),
             })
             .await
@@ -595,6 +608,8 @@ async fn main() -> Result<()> {
                 program_ia,
                 programming_mode_wait: Duration::from_secs(programming_mode_timeout),
                 access_key: args.access_key,
+                accept_unexpected_key: args.accept_unexpected_key,
+                accept_replacement: args.accept_replacement,
                 dump_blobs: dump_blobs.as_deref(),
             })
             .await
@@ -604,8 +619,12 @@ async fn main() -> Result<()> {
         }
         Command::Unload { device, all, application } => {
             let options = cli_unload_options(application, all)?;
-            let observer =
-                ProgressPrinter { programming_mode_wait: PROGRAMMING_MODE_WAIT, access_key: args.access_key };
+            let observer = ProgressPrinter {
+                programming_mode_wait: PROGRAMMING_MODE_WAIT,
+                access_key: args.access_key,
+                accept_unexpected_key: args.accept_unexpected_key,
+                accept_replacement: args.accept_replacement,
+            };
 
             run_unload(store, args.master_data.as_deref(), &args.target, &args.security, &device, options, observer)
                 .await
@@ -1158,6 +1177,8 @@ struct ProgrammingRun<'a> {
     /// How long to wait for a programming button.
     programming_mode_wait: Duration,
     access_key: Option<u32>,
+    accept_unexpected_key: bool,
+    accept_replacement: bool,
     dump_blobs: Option<&'a Path>,
 }
 
@@ -1178,6 +1199,8 @@ async fn run_programming(
         program_ia,
         programming_mode_wait,
         access_key,
+        accept_unexpected_key,
+        accept_replacement,
         dump_blobs,
     } = run;
     let (selected, selection) = programming_selection(device, affected, all, operation)
@@ -1259,6 +1282,8 @@ async fn run_programming(
         .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut ProgressPrinter {
             programming_mode_wait,
             access_key,
+            accept_unexpected_key,
+            accept_replacement,
         })
         .await;
 
@@ -1286,12 +1311,19 @@ async fn run_programming(
 
 /// Prints every device's progress. A device that does not hold the
 /// configured program takes a full download in place of a partial one, as
-/// `load` and `program` always did; every other decision declines and so
-/// stops the device's load with an error that names it.
+/// `load` and `program` always did. The access key, a replacement device and
+/// an unexpected key are answered from the command line; every other decision
+/// declines and so stops the device's load with an error that names it.
 struct ProgressPrinter {
     programming_mode_wait: Duration,
     /// The `--access-key` offered to a device that refuses the stored one.
     access_key: Option<u32>,
+    /// `--accept-unexpected-key`: a device answering under another key than
+    /// the one last loaded is loaded all the same.
+    accept_unexpected_key: bool,
+    /// `--accept-replacement`: a device answering with another serial
+    /// number than the one last loaded is programmed in its place.
+    accept_replacement: bool,
 }
 
 impl ProgrammingObserver for ProgressPrinter {
@@ -1333,6 +1365,40 @@ impl ProgrammingObserver for ProgressPrinter {
     async fn confirm_full_download(&mut self, device: &ProjectDeviceId) -> bool {
         eprintln!("warning: {device} does not hold the configured program; loading it completely");
         true
+    }
+
+    async fn confirm_replacement(&mut self, device: &ProjectDeviceId, previous: [u8; 6], current: [u8; 6]) -> bool {
+        let (previous, current) = (format_serial(&previous), format_serial(&current));
+
+        if self.accept_replacement {
+            eprintln!("warning: {device} was {previous}; programming {current} as its replacement");
+        } else {
+            eprintln!(
+                "{device}: was {previous}, but {current} answers in its place; \
+                 program it as the replacement with --accept-replacement"
+            );
+        }
+
+        self.accept_replacement
+    }
+
+    async fn confirm_unexpected_key(&mut self, device: &ProjectDeviceId) -> bool {
+        // Nobody is asked at the terminal: a batch may run unattended, and
+        // going on overwrites the key the device holds. The operator decides
+        // beforehand, as with `--access-key`.
+        if self.accept_unexpected_key {
+            eprintln!(
+                "warning: {device} answers under another key than the one last loaded; \
+                 writing the project's tool key and loading it completely"
+            );
+        } else {
+            eprintln!(
+                "{device}: answers under another key than the one last loaded, as after a factory reset; \
+                 load it all the same with --accept-unexpected-key"
+            );
+        }
+
+        self.accept_unexpected_key
     }
 }
 
@@ -1731,6 +1797,18 @@ mod tests {
 
         assert_eq!(args.access_key, Some(0xBEEF));
         assert!(Args::try_parse_from(["knx-loader", "--access-key", "BEEF", "program", "button"]).is_err());
+        assert!(!args.accept_unexpected_key);
+
+        let args = Args::try_parse_from(["knx-loader", "load", "button", "--accept-unexpected-key"])
+            .expect("accepting an unexpected key after the command parses");
+
+        assert!(args.accept_unexpected_key);
+        assert!(!args.accept_replacement);
+        assert!(
+            Args::try_parse_from(["knx-loader", "program", "button", "--accept-replacement"])
+                .expect("accepting a replacement after the command parses")
+                .accept_replacement
+        );
         assert!(Args::try_parse_from(["knx-loader", "load", "button", "--program-ia"]).is_err());
 
         // `load` always loads the whole application.

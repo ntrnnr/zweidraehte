@@ -430,6 +430,10 @@ impl LoadCallbacks for Key {
         false
     }
 
+    async fn confirm_unexpected_key(&mut self) -> bool {
+        false
+    }
+
     async fn unload_conflicting_device(&mut self, _address: IndividualAddress) -> bool {
         false
     }
@@ -448,6 +452,10 @@ impl LoadCallbacks for Confirm {
     }
 
     async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
+        false
+    }
+
+    async fn confirm_unexpected_key(&mut self) -> bool {
         false
     }
 
@@ -1195,6 +1203,10 @@ impl LoadCallbacks for PinnedClock {
         false
     }
 
+    async fn confirm_unexpected_key(&mut self) -> bool {
+        false
+    }
+
     async fn unload_conflicting_device(&mut self, _address: IndividualAddress) -> bool {
         false
     }
@@ -1337,6 +1349,198 @@ fn a_replaced_device_is_programmed_only_when_the_caller_agrees() {
         Err(LoadError::ReplacementDeclined { previous: [0, 0xFA, 0, 0, 0, 1], current: SERIAL })
     );
     assert!(!target.calls.iter().any(|call| call.starts_with("write")));
+}
+
+/// Callbacks that answer whether a load goes on with a device under an
+/// unexpected key, counting the questions, and decline everything else.
+struct UnexpectedKey {
+    accept: bool,
+    asked: usize,
+}
+
+impl UnexpectedKey {
+    fn answering(accept: bool) -> Self {
+        Self { accept, asked: 0 }
+    }
+}
+
+impl LoadCallbacks for UnexpectedKey {
+    async fn access_key(&mut self, _level: u8) -> Option<u32> {
+        None
+    }
+
+    async fn confirm_full_download(&mut self) -> bool {
+        false
+    }
+
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
+        false
+    }
+
+    async fn confirm_unexpected_key(&mut self) -> bool {
+        self.asked += 1;
+        self.accept
+    }
+
+    async fn unload_conflicting_device(&mut self, _address: IndividualAddress) -> bool {
+        false
+    }
+}
+
+/// The record of a device the last load left under `key`.
+fn left_under(key: [u8; 16]) -> DeviceProgrammingState {
+    DeviceProgrammingState { serial_number: Some(SERIAL), loaded_key: LoadedKey::Key(key.into()), ..Default::default() }
+}
+
+fn writes(target: &Fake) -> Vec<&str> {
+    target
+        .calls
+        .iter()
+        .map(String::as_str)
+        .filter(|call| call.starts_with("mode o") || call.starts_with("tool key") || call.starts_with("write"))
+        .collect()
+}
+
+/// A device reset to its factory state since the project loaded its tool
+/// key answers under its FDSK only.
+#[test]
+fn a_device_answering_under_another_key_than_recorded_stops_a_load_that_is_not_confirmed() {
+    let mut target = secure_target(false, Some(FDSK));
+    let mut callbacks = UnexpectedKey::answering(false);
+    let outcome = load_secure(true, &mut target, left_under(TOOL_KEY), &mut callbacks);
+    assert_eq!(outcome.result, Err(LoadError::UnexpectedKeyDeclined));
+    assert_eq!(callbacks.asked, 1);
+
+    // The question comes once the mode is read; nothing is written and the
+    // connection is closed.
+    let trial = target.calls.iter().rposition(|call| call == "credential key f0").expect("the FDSK is tried");
+    assert_eq!(target.calls[trial..], ["credential key f0", "connect", "mode?", "disconnect"]);
+    assert!(writes(&target).is_empty());
+
+    // Before that the recorded key got no answer twice, at the
+    // identification and as the first key tried. The device is not
+    // identified plainly in between.
+    let unanswered = ["credential key 70", "connect", "disconnect"];
+    assert_eq!(target.calls[..trial], [unanswered, unanswered].concat());
+
+    // The record still names the key the project loaded.
+    assert_eq!(outcome.state.loaded_key, LoadedKey::Key(TOOL_KEY.into()));
+}
+
+#[test]
+fn a_confirmed_load_of_a_device_under_another_key_installs_the_projects_tool_key() {
+    let mut target = secure_target(false, Some(FDSK));
+    let mut callbacks = UnexpectedKey::answering(true);
+    let outcome = load_secure(true, &mut target, left_under(TOOL_KEY), &mut callbacks);
+    outcome.result.expect("the confirmed download completes");
+
+    assert_eq!(callbacks.asked, 1);
+
+    let calls = reconciliation(&target);
+    let trial = calls.iter().rposition(|call| *call == "credential key f0").expect("the FDSK is tried");
+
+    assert_eq!(calls[trial..], ["credential key f0", "connect", "mode?", "mode on", "tool key 70", "disconnect"]);
+    assert_eq!(download_credential(&target), "credential key 70");
+    assert_eq!(outcome.state.loaded_key, LoadedKey::Key(TOOL_KEY.into()));
+
+    // What such a device holds is unknown, so a partial download of it
+    // becomes a full one.
+    let mut target = secure_target(false, Some(FDSK));
+    let outcome = load_secure_with(
+        DownloadOptions::parameters(),
+        &mut NoNetwork,
+        true,
+        &mut target,
+        left_under(TOOL_KEY),
+        &mut UnexpectedKey::answering(true),
+    );
+    outcome.result.expect("the confirmed download completes");
+
+    assert!(outcome.state.application_program_loaded && outcome.state.communication_part_loaded);
+}
+
+/// Another copy of the project may have loaded the tool key this one is
+/// about to load. The device then holds the wanted key, and it is written
+/// all the same.
+#[test]
+fn the_projects_tool_key_is_written_even_into_a_device_that_unexpectedly_holds_it() {
+    const OLD_KEY: [u8; 16] = [0x55; 16];
+
+    let mut target = secure_target(true, Some(TOOL_KEY));
+    let mut callbacks = UnexpectedKey::answering(true);
+    let outcome = load_secure(true, &mut target, left_under(OLD_KEY), &mut callbacks);
+    outcome.result.expect("the confirmed download completes");
+
+    assert_eq!(callbacks.asked, 1);
+    assert_eq!(writes(&target)[..1], ["tool key 70"]);
+
+    // Without the record of another key, the same device needs no write
+    // and no question.
+    let mut target = secure_target(true, Some(TOOL_KEY));
+    let mut callbacks = UnexpectedKey::answering(true);
+
+    let state = DeviceProgrammingState { serial_number: Some(SERIAL), ..Default::default() };
+    load_secure(true, &mut target, state, &mut callbacks).result.expect("the download completes");
+
+    assert_eq!(callbacks.asked, 0);
+    assert!(!writes(&target).contains(&"tool key 70"));
+}
+
+/// A project that runs the device plainly holds no tool key to replace an
+/// unexpected one with, so even a confirmed load stops.
+#[test]
+fn a_confirmed_load_without_a_tool_key_to_install_stops() {
+    let mut target = secure_target(true, Some(FDSK));
+    let mut callbacks = UnexpectedKey::answering(true);
+    let outcome = load_secure(false, &mut target, left_under(TOOL_KEY), &mut callbacks);
+
+    assert!(matches!(outcome.result, Err(LoadError::Security(_))), "{:?}", outcome.result);
+    assert_eq!(callbacks.asked, 1);
+    assert!(writes(&target).is_empty());
+    assert!(!target.calls.iter().any(|call| call.starts_with("master reset")));
+}
+
+/// The same question while the device gets its address: it synchronises
+/// by its serial number under its FDSK, not under the recorded key.
+#[test]
+fn a_device_synchronising_under_another_key_than_recorded_is_addressed_only_when_confirmed() {
+    let run = |accept: bool, state: DeviceProgrammingState| {
+        let mut target = secure_target(false, Some(FDSK));
+        let mut network =
+            Network { serials: HashMap::from([(SERIAL, FACTORY)]), sync_keys: vec![FDSK], ..Default::default() };
+        let options = DownloadOptions::APPLICATION
+            | DownloadOptions::INDIVIDUAL_ADDRESS
+            | DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID;
+        let mut callbacks = UnexpectedKey::answering(accept);
+        let outcome = load_secure_with(options, &mut network, true, &mut target, state, &mut callbacks);
+        (outcome, network.calls, target, callbacks.asked)
+    };
+
+    let (outcome, network, target, asked) = run(false, left_under(TOOL_KEY));
+
+    assert_eq!(outcome.result, Err(LoadError::UnexpectedKeyDeclined));
+    assert_eq!(asked, 1);
+
+    // Both keys were tried; the device keeps its address and its key.
+    assert_eq!(network.iter().filter(|call| call.starts_with("sync key")).count(), 2, "{network:?}");
+    assert!(!network.iter().any(|call| call.starts_with("write")), "{network:?}");
+    assert!(writes(&target).is_empty());
+
+    let (outcome, network, target, asked) = run(true, left_under(TOOL_KEY));
+    outcome.result.expect("the confirmed download completes");
+
+    assert_eq!(asked, 1);
+    assert!(network.iter().any(|call| call.starts_with("write")), "{network:?}");
+    assert!(writes(&target).contains(&"tool key 70"));
+    assert_eq!(outcome.state.loaded_key, LoadedKey::Key(TOOL_KEY.into()));
+
+    // A device fresh from the factory has no recorded key to differ from,
+    // and a key recorded for another device says nothing about this one.
+    let fresh = DeviceProgrammingState::default();
+    let (outcome, _, _, asked) = run(false, fresh);
+    outcome.result.expect("the download completes");
+
+    assert_eq!(asked, 0);
 }
 
 // ------------------------------------------------------------------------
@@ -2096,6 +2300,10 @@ impl LoadCallbacks for SwitchToSerial {
         false
     }
 
+    async fn confirm_unexpected_key(&mut self) -> bool {
+        false
+    }
+
     async fn awaiting_programming_mode(
         &mut self,
         _address: IndividualAddress,
@@ -2458,6 +2666,10 @@ impl LoadCallbacks for Stages {
     }
 
     async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
+        false
+    }
+
+    async fn confirm_unexpected_key(&mut self) -> bool {
         false
     }
 

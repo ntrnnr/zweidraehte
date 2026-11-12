@@ -54,6 +54,9 @@ pub struct DownloadUi {
     /// Present while the load waits for the operator to enter a locked
     /// device's access key.
     pub access_key_prompt: Option<AccessKeyPrompt>,
+    /// Present while the load waits for the operator's yes or no about
+    /// this device.
+    pub question_prompt: Option<(zweidraehte_project::ProjectDeviceId, crate::download::LoadQuestion)>,
     /// Retain physical reports and typed failures after rendering their summary.
     pub execution: Option<ProjectResult<ProjectBatchReport>>,
     receiver: std::sync::mpsc::Receiver<crate::download::DownloadMsg>,
@@ -113,6 +116,7 @@ impl OperationUi {
             spinner: 0,
             assignment_prompt: None,
             access_key_prompt: None,
+            question_prompt: None,
             execution: None,
         });
     }
@@ -165,9 +169,16 @@ impl OperationUi {
                         download.access_key_prompt =
                             Some(AccessKeyPrompt { device, level, input: String::new(), error: None });
                     }
+                    crate::download::DownloadMsg::Question { device, question } => {
+                        // A question follows the device's identification, so
+                        // a wait for its programming button is over.
+                        download.assignment_prompt = None;
+                        download.question_prompt = Some((device, question));
+                    }
                     crate::download::DownloadMsg::Done(result) => {
                         download.assignment_prompt = None;
                         download.access_key_prompt = None;
+                        download.question_prompt = None;
 
                         if let Some(previous) = download.current.take() {
                             download.past.push(previous);
@@ -307,6 +318,21 @@ impl OperationUi {
 
         if download.access_key_prompt.take().is_some() {
             let _ = download.control.send(crate::download::DownloadControl::AccessKey(None));
+        }
+    }
+
+    pub fn question_prompt_active(&self) -> bool {
+        self.download.as_ref().is_some_and(|download| download.question_prompt.is_some())
+    }
+
+    /// Answer the load's pending question. Declining fails the device's
+    /// load.
+    pub fn answer_question(&mut self, accepted: bool) {
+        let Some(download) = &mut self.download else { return };
+        let Some((device, question)) = download.question_prompt.take() else { return };
+
+        if download.control.send(crate::download::DownloadControl::Answer(accepted)).is_ok() && accepted {
+            download.current = Some(question.accepted(&device));
         }
     }
 

@@ -908,7 +908,12 @@ The load task (`zweidraehte_download::load_device`) runs in this order:
    device answers to (the last loaded key, the FDSK, the project's Tool Key),
    reads Security Mode and switches mode and key to what the project wants.
    Switching security off resets the device, so a partial download becomes a
-   full one.
+   full one. A device answering with another serial number than the one last
+   loaded is programmed only as an agreed replacement
+   (`knx-loader --accept-replacement`, or a prompt in the TUI). A device that does not answer under the last loaded key but
+   under another one, as after a factory reset, is not touched before the
+   frontend agrees (`knx-loader --accept-unexpected-key`, or a prompt in the
+   TUI); the load then writes the project's Tool Key and downloads in full.
 3. It connects, identifies the exact mask, authorizes, reads the serial number
    and, where the mask leaves it to the device, the association-table row
    width. Authorization tries the project's access key, then the unprotected

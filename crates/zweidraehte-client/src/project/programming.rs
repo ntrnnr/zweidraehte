@@ -76,6 +76,13 @@ pub trait ProgrammingObserver {
         false
     }
 
+    /// Decide whether to proceed when a device authenticates with a different key
+    /// from the one recorded after its last load. Approval installs the project's
+    /// tool key and performs a full download.
+    async fn confirm_unexpected_key(&mut self, _device: &ProjectDeviceId) -> bool {
+        false
+    }
+
     /// Ask permission to unload the device currently occupying `address` so that
     /// `device` can use it.
     async fn unload_conflicting_device(&mut self, _device: &ProjectDeviceId, _address: IndividualAddress) -> bool {

@@ -531,6 +531,10 @@ impl<Observer: ProgrammingObserver> LoadCallbacks for DeviceCallbacks<'_, Observ
         self.observer.confirm_replacement(self.device, previous, current).await
     }
 
+    async fn confirm_unexpected_key(&mut self) -> bool {
+        self.observer.confirm_unexpected_key(self.device).await
+    }
+
     async fn awaiting_programming_mode(
         &mut self,
         address: IndividualAddress,

@@ -662,6 +662,19 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
             return;
         }
 
+        if app.operations().question_prompt_active() {
+            // Every question guards a change the operator did not ask for
+            // (a key overwritten, another device programmed), so only an
+            // explicit `y` accepts; Enter does not.
+            match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => app.operations_mut().answer_question(true),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.operations_mut().answer_question(false),
+                _ => {}
+            }
+
+            return;
+        }
+
         if app.operations().assignment_prompt_active() {
             match code {
                 KeyCode::Char('s') | KeyCode::Char('S') => app.operations_mut().use_serial_number_for_assignment(),

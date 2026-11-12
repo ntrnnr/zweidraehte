@@ -3368,6 +3368,44 @@ mod project_editor_tests {
     }
 
     #[test]
+    fn a_load_question_is_answered_once() {
+        let (_directory, mut app, button) = app_with_project();
+        let (tx, receiver) = std::sync::mpsc::channel();
+        let (control, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        app.operations.start(DeviceOperation::Programming, receiver, control);
+
+        let request = || crate::download::DownloadMsg::Question {
+            device: button.clone(),
+            question: crate::download::LoadQuestion::UnexpectedKey,
+        };
+
+        // Without a request there is nothing to answer.
+        app.operations.answer_question(true);
+
+        assert!(answers.try_recv().is_err());
+
+        tx.send(request()).expect("send request");
+        app.poll_download();
+
+        assert!(app.operations.question_prompt_active());
+
+        app.operations.answer_question(true);
+
+        assert!(!app.operations.question_prompt_active());
+        assert_eq!(answers.try_recv(), Ok(crate::download::DownloadControl::Answer(true)));
+
+        app.operations.answer_question(true);
+
+        assert!(answers.try_recv().is_err());
+
+        tx.send(request()).expect("send request");
+        app.poll_download();
+        app.operations.answer_question(false);
+
+        assert_eq!(answers.try_recv(), Ok(crate::download::DownloadControl::Answer(false)));
+    }
+
+    #[test]
     fn download_completion_retains_typed_failure_and_ignores_another_projects_serials() {
         use zweidraehte_client::project::{ProjectBatchFailure, ProjectBatchFailureStage, ProjectBatchReport};
 

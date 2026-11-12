@@ -223,6 +223,26 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
             return Err(LoadError::KeyDidNotWork);
         }
 
+        // A device that synchronised under another key than the one the
+        // last load left it with is not what the project records. The
+        // caller decides; going on records the key that worked, and the
+        // session at the new address then installs the project's.
+        //
+        // The record is that of one device: a key left in a device with
+        // another serial number says nothing about this one. Nothing is
+        // asked either when no key worked; a device that is not to be
+        // secured is then addressed plainly.
+        if let Some(used) = key
+            && state.serial_number.is_none_or(|recorded| recorded == serial)
+            && state.loaded_key.key().is_some_and(|recorded| *recorded != used)
+        {
+            if !callbacks.confirm_unexpected_key().await {
+                return Err(LoadError::UnexpectedKeyDeclined);
+            }
+
+            state.loaded_key = crate::state::LoadedKey::Key(used.into());
+        }
+
         state.serial_number = Some(serial);
     }
 

@@ -126,6 +126,13 @@ pub trait LoadCallbacks {
     /// before; `false` stops the load.
     async fn confirm_replacement(&mut self, previous: [u8; 6], current: [u8; 6]) -> bool;
 
+    /// Whether the load may go on with a device that did not answer under
+    /// the key the last load left it with, but under another one: its FDSK
+    /// after a factory reset, or a key another copy of the project loaded.
+    /// Going on writes the project's tool key into the device and
+    /// downloads it in full; `false` stops the load.
+    async fn confirm_unexpected_key(&mut self) -> bool;
+
     /// The load waits for the device's programming button, to give it
     /// `address`, and has waited `waited` so far. Asked before every scan,
     /// about once a second, starting at zero. The default waits
@@ -182,6 +189,10 @@ impl LoadCallbacks for NoCallbacks {
     }
 
     async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
+        false
+    }
+
+    async fn confirm_unexpected_key(&mut self) -> bool {
         false
     }
 
@@ -329,6 +340,10 @@ pub enum LoadError {
     /// The caller declined programming a replacement device.
     #[error("the device {current:02X?} replaces {previous:02X?}, which the caller declined")]
     ReplacementDeclined { previous: [u8; 6], current: [u8; 6] },
+    /// The target authenticated with a different key from the recorded tool key, and
+    /// the caller declined to proceed.
+    #[error("the device answers under another key than the one last loaded, which the caller declined")]
+    UnexpectedKeyDeclined,
     /// The device's security function answered unexpectedly.
     #[error("security: {0}")]
     Security(String),

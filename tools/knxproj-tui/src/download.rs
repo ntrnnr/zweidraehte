@@ -112,6 +112,12 @@ pub enum DownloadMsg {
         device: ProjectDeviceId,
         level: u8,
     },
+    /// The load asks `question` about `device` and waits. Answer with
+    /// [`DownloadControl::Answer`].
+    Question {
+        device: ProjectDeviceId,
+        question: LoadQuestion,
+    },
     Done(Result<DownloadOutcome, String>),
 }
 
@@ -121,6 +127,59 @@ pub enum DownloadControl {
     Cancel,
     /// The operator's answer to an access-key request; `None` declines.
     AccessKey(Option<u32>),
+    /// The operator's answer to a [`LoadQuestion`]; `true` goes on.
+    Answer(bool),
+}
+
+/// A yes-or-no decision a load leaves to the operator. Declining stops the
+/// device's load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadQuestion {
+    /// The device does not hold the configured program, so the partial
+    /// download its product prefers would become a full one.
+    FullDownload,
+    /// The device answering has serial number `current`, where the project
+    /// last loaded `previous`.
+    Replacement { previous: [u8; 6], current: [u8; 6] },
+    /// The device answers under another key than the one its last load
+    /// left it with. Going on writes the project's tool key and downloads
+    /// in full.
+    UnexpectedKey,
+}
+
+impl LoadQuestion {
+    /// What the operator is told before the question.
+    pub fn finding(self, device: &ProjectDeviceId) -> String {
+        match self {
+            Self::FullDownload => format!("{device} does not hold the configured program."),
+            Self::Replacement { previous, current } => format!(
+                "{device} was {}; {} answers in its place.",
+                zweidraehte_project::format_serial(&previous),
+                zweidraehte_project::format_serial(&current)
+            ),
+            Self::UnexpectedKey => {
+                format!("{device} answers under another key than the one last loaded (factory reset?).")
+            }
+        }
+    }
+
+    /// The question, answered by yes or no.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::FullDownload => "Load it completely?",
+            Self::Replacement { .. } => "Program the answering device as its replacement?",
+            Self::UnexpectedKey => "Write the project's tool key and load it completely?",
+        }
+    }
+
+    /// The progress line once the operator agreed.
+    pub fn accepted(self, device: &ProjectDeviceId) -> String {
+        match self {
+            Self::FullDownload => format!("{device}: loading completely"),
+            Self::Replacement { .. } => format!("{device}: programming the replacement"),
+            Self::UnexpectedKey => format!("{device}: writing the project's tool key"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -334,13 +393,28 @@ fn programming_mode_decision(
             Ok(DownloadControl::UseSerialNumber) if serial_number.is_some() => {
                 return ProgrammingModeWait::UseSerialNumber;
             }
-            Ok(DownloadControl::UseSerialNumber | DownloadControl::AccessKey(_)) => {}
+            // Answers left over from an earlier prompt.
+            Ok(DownloadControl::UseSerialNumber | DownloadControl::AccessKey(_) | DownloadControl::Answer(_)) => {}
             Ok(DownloadControl::Cancel) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                 return ProgrammingModeWait::Cancel;
             }
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                 return ProgrammingModeWait::until(waited, PROGRAMMING_MODE_TIMEOUT);
             }
+        }
+    }
+}
+
+/// The operator's answer to a [`LoadQuestion`]. A cancellation or a closed
+/// UI declines.
+async fn question_decision(control: &mut UnboundedReceiver<DownloadControl>) -> bool {
+    loop {
+        match control.recv().await {
+            Some(DownloadControl::Answer(accepted)) => return accepted,
+            Some(DownloadControl::Cancel) | None => return false,
+            // A serial-number shortcut or an access key left over from an
+            // earlier prompt.
+            Some(DownloadControl::UseSerialNumber | DownloadControl::AccessKey(_)) => {}
         }
     }
 }
@@ -413,6 +487,17 @@ struct WorkerProgress<'a> {
     serial_number: Option<[u8; 6]>,
 }
 
+impl WorkerProgress<'_> {
+    /// Puts `question` to the operator. Where nobody can answer, the load
+    /// stops: every question guards a change the operator did not ask for.
+    async fn ask(&mut self, device: &ProjectDeviceId, question: LoadQuestion) -> bool {
+        let Some(control) = self.control.as_deref_mut() else { return false };
+
+        let _ = self.tx.send(DownloadMsg::Question { device: device.clone(), question });
+        question_decision(control).await
+    }
+}
+
 impl ProgrammingObserver for WorkerProgress<'_> {
     fn started(&mut self, device: &ProjectDeviceId, options: DownloadOptions) {
         let _ = self.tx.send(DownloadMsg::Task(format!("{device}: {}", options_label(options)), 0, 0));
@@ -439,10 +524,23 @@ impl ProgrammingObserver for WorkerProgress<'_> {
             match control.recv().await {
                 Some(DownloadControl::AccessKey(key)) => return key,
                 Some(DownloadControl::Cancel) | None => return None,
-                // A serial-number shortcut left over from an earlier prompt.
-                Some(DownloadControl::UseSerialNumber) => {}
+                // A serial-number shortcut or an answer left over from an
+                // earlier prompt.
+                Some(DownloadControl::UseSerialNumber | DownloadControl::Answer(_)) => {}
             }
         }
+    }
+
+    async fn confirm_full_download(&mut self, device: &ProjectDeviceId) -> bool {
+        self.ask(device, LoadQuestion::FullDownload).await
+    }
+
+    async fn confirm_replacement(&mut self, device: &ProjectDeviceId, previous: [u8; 6], current: [u8; 6]) -> bool {
+        self.ask(device, LoadQuestion::Replacement { previous, current }).await
+    }
+
+    async fn confirm_unexpected_key(&mut self, device: &ProjectDeviceId) -> bool {
+        self.ask(device, LoadQuestion::UnexpectedKey).await
     }
 
     async fn awaiting_programming_mode(
@@ -513,7 +611,7 @@ mod tests {
 
     use super::{
         DownloadControl, PROGRAMMING_MODE_TIMEOUT, ProgrammingOperation, UnloadScope, parse_individual_address,
-        programming_batch_selection, programming_mode_decision,
+        programming_batch_selection, programming_mode_decision, question_decision,
     };
     use std::time::Duration;
     use zweidraehte_download::ProgrammingModeWait;
@@ -576,6 +674,30 @@ mod tests {
             programming_mode_decision(&mut receiver, serial, Duration::from_secs(3)),
             ProgrammingModeWait::UseSerialNumber
         );
+    }
+
+    #[tokio::test]
+    async fn a_question_is_accepted_only_by_its_own_answer() {
+        let (control, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        // Leftovers of earlier prompts do not answer the question.
+        control.send(DownloadControl::UseSerialNumber).expect("control receiver remains alive");
+        control.send(DownloadControl::AccessKey(Some(0x1234_5678))).expect("control receiver remains alive");
+        control.send(DownloadControl::Answer(true)).expect("control receiver remains alive");
+
+        assert!(question_decision(&mut receiver).await);
+
+        control.send(DownloadControl::Answer(false)).expect("control receiver remains alive");
+
+        assert!(!question_decision(&mut receiver).await);
+
+        control.send(DownloadControl::Cancel).expect("control receiver remains alive");
+
+        assert!(!question_decision(&mut receiver).await);
+
+        drop(control);
+
+        assert!(!question_decision(&mut receiver).await);
     }
 
     #[test]

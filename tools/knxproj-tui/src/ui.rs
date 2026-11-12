@@ -2229,7 +2229,8 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
         let mut lines: Vec<Line> = Vec::new();
         let prompt_rows =
             download.assignment_prompt.map_or(0, |prompt| 1 + usize::from(prompt.serial_number.is_some()))
-                + download.access_key_prompt.as_ref().map_or(0, |prompt| 2 + usize::from(prompt.error.is_some()));
+                + download.access_key_prompt.as_ref().map_or(0, |prompt| 2 + usize::from(prompt.error.is_some()))
+                + download.question_prompt.as_ref().map_or(0, |_| 2);
         let history = task_rows.saturating_sub(1 + prompt_rows);
 
         for label in download.past.iter().rev().take(history).rev() {
@@ -2291,6 +2292,17 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
             }
         }
 
+        if let Some((device, question)) = &download.question_prompt {
+            lines.push(Line::from(Span::styled(
+                format!("    {}", question.finding(device)),
+                Style::default().fg(Color::Yellow),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("    {}", question.text()),
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            )));
+        }
+
         frame.render_widget(Paragraph::new(lines), chunks[0]);
         (0, 0)
     };
@@ -2302,6 +2314,8 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
         "done".to_string()
     } else if download.access_key_prompt.is_some() {
         "waiting for the access key…".to_string()
+    } else if download.question_prompt.is_some() {
+        "waiting for a decision…".to_string()
     } else if download.assignment_prompt.is_some() {
         "polling programming mode…".to_string()
     } else if total == 0 {
@@ -2318,6 +2332,7 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
 
     let footer = match (&download.result, download.operation) {
         (None, _) if download.access_key_prompt.is_some() => "Enter: use key (stored for the device) | Esc: decline",
+        (None, _) if download.question_prompt.is_some() => "y: yes, go on | n/Esc: decline",
         (None, DeviceOperation::Programming)
             if download.assignment_prompt.is_some_and(|prompt| prompt.serial_number.is_some()) =>
         {

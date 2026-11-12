@@ -380,6 +380,10 @@ impl LoadCallbacks for Decisions {
         false
     }
 
+    async fn confirm_unexpected_key(&mut self) -> bool {
+        false
+    }
+
     async fn unload_conflicting_device(&mut self, _address: IndividualAddress) -> bool {
         false
     }
