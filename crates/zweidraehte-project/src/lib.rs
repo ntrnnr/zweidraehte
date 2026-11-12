@@ -43,8 +43,9 @@ pub use model::{
     RfDeviceMode, RouterRole, SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, TopologyError,
 };
 pub use state::{
-    CredentialCommitment, DeviceProgrammingRecord, DeviceProgrammingStatus, DeviceSequenceObservation, LoadedKeyRecord,
-    LoadedPart, MutableProjectState, ProjectEvent, SenderIdentity, semantic_fingerprint,
+    CredentialCommitment, DeviceProgrammingRecord, DeviceProgrammingStatus, DeviceSequenceObservation,
+    DifferentialRecord, ImageFileRecord, LoadedKeyRecord, LoadedPart, MutableProjectState, ProjectEvent,
+    SenderIdentity, StampedObjectRecord, StampedSegmentRecord, semantic_fingerprint,
 };
 #[cfg(feature = "storage")]
 pub use storage::{

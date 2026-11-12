@@ -21,7 +21,7 @@ use zweidraehte_proto::address::GroupAddress;
 mod memory;
 mod presentation;
 mod procedure;
-pub use memory::{MemoryAnnotation, MemorySegment};
+pub use memory::{MemoryAnnotation, MemorySegment, Recorded};
 pub use presentation::*;
 pub use procedure::{DetailField, ProcedureView};
 
@@ -48,6 +48,9 @@ pub struct ProductView {
     pub memory_segments: Vec<MemorySegment>,
     /// Why the builder made no image to show, if it failed.
     pub memory_message: Option<String>,
+    /// Whether the project has an image on record for the device, which
+    /// the memory segments are compared with.
+    pub memory_recorded: bool,
     pub language_context: Option<LanguageContext>,
     pub current_language: Option<String>,
     pub object_flag_overrides: BTreeMap<u16, ObjectFlagOverrides>,
@@ -92,6 +95,7 @@ impl ProductEditor {
                 com_object_rows: Vec::new(),
                 memory_segments: Vec::new(),
                 memory_message: None,
+                memory_recorded: false,
                 object_flag_overrides: BTreeMap::new(),
                 data_secure: DataSecureMode::Disabled,
             },

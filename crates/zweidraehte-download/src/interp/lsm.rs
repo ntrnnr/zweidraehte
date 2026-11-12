@@ -13,6 +13,8 @@ use crate::profile::ResourceName;
 const LOAD_STATE_CONTROL: u16 = 5;
 /// The security interface object.
 const SECURITY_OBJECT: u16 = 17;
+/// The IP parameter object.
+const IP_OBJECT: u16 = 11;
 /// Where memory-mapped machines take their events.
 const LOAD_CONTROL_BLOCK: u32 = 0x0104;
 /// Temporary states a machine may pass through, and how long they may last.
@@ -188,7 +190,22 @@ async fn property_mapped<D: DeviceManagement>(context: &mut Context<'_, '_, D>, 
 
     let target = if function { object } else { ObjectSelector::Index(context.target.indexed(object).await?) };
 
-    if let ObjectSelector::Index(index) = target {
+    // Driving a machine moves its relative memory, so the base found for
+    // it no longer holds. A machine driven by its type has to be located
+    // for that, where any base is known at all; the IP and security
+    // objects have no relative memory to forget.
+    let forgotten = match target {
+        ObjectSelector::Index(index) => Some(index),
+        ObjectSelector::Type { object_type, .. }
+            if !context.target.session.relative_bases.is_empty()
+                && !matches!(object_type, IP_OBJECT | SECURITY_OBJECT) =>
+        {
+            Some(context.target.indexed(object).await?)
+        }
+        ObjectSelector::Type { .. } => None,
+    };
+
+    if let Some(index) = forgotten {
         context.target.session.relative_bases.remove(&index);
     }
 

@@ -18,6 +18,10 @@ use crate::syntax::{AuthoredProject, ParseError};
 const STATE_DIRECTORY: &str = ".zweidraehte";
 const SNAPSHOT_FILE: &str = "snapshot.json";
 const JOURNAL_FILE: &str = "journal.jsonl";
+/// Where the images of differential records are kept, a directory per
+/// device.
+const IMAGE_DIRECTORY: &str = "images";
+const IMAGE_EXTENSION: &str = "hex";
 const LOCK_FILE: &str = "project.lock";
 const MAX_SEQUENCE: u64 = 0xFFFF_FFFF_FFFF;
 
@@ -185,6 +189,36 @@ impl ProjectStore {
     fn journal_path(&self) -> PathBuf {
         self.root.join(STATE_DIRECTORY).join(JOURNAL_FILE)
     }
+
+    /// The directory of `device`'s image files. A name that could leave
+    /// the image directory names none.
+    fn image_directory(&self, device: &str) -> Result<PathBuf, ProjectStoreError> {
+        if !path_component(device) {
+            return Err(ProjectStoreError::State(format!("`{device}` cannot name a device's image directory")));
+        }
+
+        Ok(self.state_directory().join(IMAGE_DIRECTORY).join(device))
+    }
+
+    /// The text of `device`'s image file `name`, where it exists and can
+    /// be read. Whether it is the file a record means is the caller's to
+    /// check, by the hash the record states.
+    pub fn device_image(&self, device: &str, name: &str) -> Option<String> {
+        if !path_component(name) {
+            return None;
+        }
+
+        let path = self.image_directory(device).ok()?.join(name).with_extension(IMAGE_EXTENSION);
+        fs::read_to_string(path).ok()
+    }
+}
+
+/// Whether `name` is one plain path component: letters, digits, `_`, `-`
+/// and `.`, not starting with a dot.
+fn path_component(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.'))
 }
 
 /// Exclusive access to one freshly loaded project.
@@ -462,6 +496,58 @@ impl ProjectWriter {
         self.append(event)
     }
 
+    /// Make `images` (name and text of each) the image files of `device`:
+    /// each is written whole or not at all, readable by the owner only
+    /// because an image may hold key material, and every other image file
+    /// of the device is removed. Without images the device's directory
+    /// goes too.
+    ///
+    /// Call this before journaling the record that names the files. A
+    /// record left naming files that are gone or changed is void, which
+    /// costs a partial download its shortcut and nothing else.
+    pub fn store_device_images(&mut self, device: &str, images: &[(String, String)]) -> Result<(), ProjectStoreError> {
+        let directory = self.store.image_directory(device)?;
+
+        if let Some((name, _)) = images.iter().find(|(name, _)| !path_component(name)) {
+            return Err(ProjectStoreError::State(format!("`{name}` cannot name an image file")));
+        }
+
+        let kept: Vec<PathBuf> =
+            images.iter().map(|(name, _)| directory.join(name).with_extension(IMAGE_EXTENSION)).collect();
+
+        match fs::read_dir(&directory) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = entry?.path();
+
+                    if !kept.contains(&path) {
+                        fs::remove_file(path)?;
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+
+        if images.is_empty() {
+            return match fs::remove_dir(&directory) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+                _ => Ok(()),
+            };
+        }
+
+        for ((_, contents), path) in images.iter().zip(&kept) {
+            // An image that is already there as wanted is left alone.
+            if fs::read_to_string(path).is_ok_and(|existing| existing == *contents) {
+                continue;
+            }
+
+            private_text(path, contents)?;
+        }
+
+        Ok(())
+    }
+
     pub fn compact(&mut self) -> Result<(), ProjectStoreError> {
         let state = self.store.state.as_ref().ok_or(ProjectStoreError::NotInitialized)?;
         atomic_json(&self.store.snapshot_path(), state)?;
@@ -580,6 +666,31 @@ fn atomic_text(path: &Path, contents: &str, prefix: &str) -> Result<(), ProjectS
     Ok(())
 }
 
+/// Replace `path` by `contents` atomically, readable by its owner only.
+fn private_text(path: &Path, contents: &str) -> Result<(), ProjectStoreError> {
+    let parent = path.parent().ok_or_else(|| ProjectStoreError::State(format!("{} has no parent", path.display())))?;
+    fs::create_dir_all(parent)?;
+
+    let mut suffix = [0; 8];
+    getrandom::fill(&mut suffix).map_err(|error| ProjectStoreError::State(format!("OS random source: {error}")))?;
+
+    let temporary = parent.join(format!(".image.{:016x}.tmp", u64::from_le_bytes(suffix)));
+
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+    let mut file = options.open(&temporary)?;
+    file.write_all(contents.as_bytes())?;
+
+    file.sync_all()?;
+    fs::rename(temporary, path)?;
+    sync_directory(parent)?;
+
+    Ok(())
+}
+
 fn sync_directory(path: &Path) -> std::io::Result<()> {
     File::open(path)?.sync_all()
 }
@@ -681,6 +792,53 @@ mod tests {
 
         let reopened = ProjectStore::open(project_path).expect("project reopens");
         assert_eq!(reopened.state().expect("state exists").client_next, 2);
+    }
+
+    #[test]
+    fn a_devices_image_files_are_private_replaced_as_a_set_and_confined_to_their_directory() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let project_path = directory.path().join("project.knx");
+        fs::write(&project_path, PROJECT).expect("project writes");
+
+        let store = ProjectStore::open(&project_path).expect("project opens").initialize().expect("state initializes");
+        let mut store = store.into_writer().expect("lock acquired");
+        let file = |name: &str, text: &str| (name.to_owned(), text.to_owned());
+
+        store
+            .store_device_images("button", &[file("object-3", ":00000001FF\n"), file("object-4", "four")])
+            .expect("images store");
+
+        assert_eq!(store.store().device_image("button", "object-3").as_deref(), Some(":00000001FF\n"));
+
+        let images = directory.path().join(".zweidraehte/images/button");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = fs::metadata(images.join("object-3.hex")).expect("metadata reads").permissions().mode();
+
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // The next set replaces the whole set, and none removes the directory.
+        store.store_device_images("button", &[file("object-4", "again")]).expect("images store");
+
+        assert_eq!(store.store().device_image("button", "object-3"), None);
+        assert_eq!(store.store().device_image("button", "object-4").as_deref(), Some("again"));
+
+        store.store_device_images("button", &[]).expect("images clear");
+
+        assert!(!images.exists());
+
+        store.store_device_images("button", &[]).expect("clearing nothing is fine");
+
+        // No name leaves the image directory.
+        for device in ["../button", ".hidden", "a/b", ""] {
+            assert!(store.store_device_images(device, &[file("object-3", "x")]).is_err(), "{device:?}");
+        }
+
+        assert!(store.store_device_images("button", &[file("../escape", "x")]).is_err());
+        assert_eq!(store.store().device_image("button", "../../keys"), None);
     }
 
     #[test]

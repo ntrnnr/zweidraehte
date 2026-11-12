@@ -40,8 +40,9 @@ pub use build::{Build, BuildError, BuildInput, OnlineFacts, build};
 pub use error::ImageError;
 pub use image::{Image, Segment};
 pub use load::{
-    ApduRestriction, LoadCallbacks, LoadError, LoadOutcome, LoadRequest, LoadStage, LoadWarning, NoCallbacks,
-    PROGRAMMING_MODE_WAIT, ProgrammingModeWait, UnloadRequest, load_device, unload_device,
+    ApduRestriction, DifferentialRecord, DownloadStamp, LoadCallbacks, LoadError, LoadOutcome, LoadRequest, LoadStage,
+    LoadWarning, NoCallbacks, ObjectStamp, PROGRAMMING_MODE_WAIT, ProgrammingModeWait, SegmentStamp, UnloadRequest,
+    load_device, unload_device,
 };
 pub use location::{AddressSpace, ImageRange, PROPERTY_COUNT_START, ResourceLocation};
 pub use options::{AppliesTo, DownloadOptions, UnknownAppliesTo};

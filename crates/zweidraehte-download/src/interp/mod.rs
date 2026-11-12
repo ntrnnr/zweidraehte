@@ -225,7 +225,25 @@ impl<'a, D: DeviceManagement> Target<'a, D> {
         data.drain(..skip.min(data.len()));
         data.truncate(length as usize);
 
+        if location.start() == 0 {
+            self.learn_relative_base(object, pid, &data).await?;
+        }
+
         Ok(data)
+    }
+
+    /// Cache the relative memory base from a four-byte table-reference read (PID 7).
+    /// Reuse it until an operation on the object's load state machine invalidates
+    /// it.
+    pub(crate) async fn learn_relative_base(&mut self, object: ObjectSelector, pid: u16, data: &[u8]) -> Outcome {
+        if pid == TABLE_REFERENCE
+            && let Ok(base) = <[u8; 4]>::try_from(data)
+        {
+            let index = self.indexed(object).await?;
+            self.session.relative_bases.insert(index, u32::from_be_bytes(base));
+        }
+
+        Ok(())
     }
 }
 
@@ -330,6 +348,9 @@ pub(crate) struct Descriptor {
 
 /// The device object's first management descriptor.
 const MANAGEMENT_DESCRIPTOR: u16 = 72;
+/// An interface object's table reference: where its relative memory
+/// starts.
+pub(crate) const TABLE_REFERENCE: u16 = 7;
 
 /// Interpreter state carried between controls in a single procedure run.
 pub(crate) struct Context<'a, 't, D: DeviceManagement> {

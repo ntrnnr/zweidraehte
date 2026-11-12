@@ -71,6 +71,9 @@ bench/
     │       ├── source.knxprod
     │       ├── index.json
     │       └── materialized/    # selected baggage, when needed
+    ├── images/
+    │   └── <device>/
+    │       └── object-3.hex     # what the last download left, per memory area
     ├── snapshot.json
     ├── journal.jsonl
     └── project.lock
@@ -90,6 +93,17 @@ bench/
 - `snapshot.json`, `journal.jsonl`, and `project.lock` are machine-written
   mutable state. Do not edit or merge them. A lock is held for the entire
   mutable bus session.
+- `.zweidraehte/images/` holds, for a device whose mask keeps a download
+  stamp, the image its last download with parameters left: Intel HEX, one
+  file per memory area (`object-N.hex` for an interface object's relative
+  memory, `memory.hex` for standard memory), addressed by offset into the
+  area. A byte the image does not own is a gap between records; a byte it
+  owns only some bits of is in the file whole, and the device's programming
+  record lists its address and bit mask. The files
+  may hold key material and are readable by their owner only, like
+  `keys.toml`. The device's programming record names each file by the
+  SHA-256 of its text; a file that is missing or changed voids the record,
+  and the next partial download then writes everything again.
 
 Import validates the archive's ZIP structure and resource limits, then records
 only catalogue/relation metadata, referenced application declarations, and
@@ -925,6 +939,15 @@ The load task (`zweidraehte_download::load_device`) runs in this order:
    program's, and a partial download needs the configured application.
 5. It builds the image and procedure for the device's live profile and runs
    the procedure, then records the device's programming state.
+
+On a mask with a download stamp (System B), a download that loads parameters
+also records a stamp of the device's checksum-protected segments and the
+image it put into them. Before the next partial download the stamp is read
+back from the device (PID 27 of each stamped object). Where it still
+matches, the download leaves out the bytes the recorded image already put
+there, and does not touch a load state machine with nothing left to write.
+Where the device placed a segment elsewhere than before, the mask's own
+procedure ends the partial download; a full download is then needed.
 
 The unload task (`unload_device`) reaches the device under the credential it
 was last left with, runs the builder's unload procedure and, when the network

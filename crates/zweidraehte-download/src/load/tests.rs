@@ -554,6 +554,8 @@ fn a_plain_download_runs_on_the_identifying_connection_and_records_the_device() 
         loaded_key: LoadedKey::Unknown,
         association_entry_size: None,
         last_valid_sequence: None,
+        // The fixture mask keeps no download stamp.
+        differential: None,
     });
 }
 

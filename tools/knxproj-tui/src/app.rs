@@ -34,8 +34,8 @@ pub use editor::{EditorDocument, PreparedEditorProduct};
 use product::ProductEditor;
 pub use product::{
     ComObjectRow, ContentItem, DetailField, LanguageContext, MemoryAnnotation, MemorySegment, NodeType, ParameterTable,
-    ParameterTableCell, ParameterTableColumn, ParameterTableRow, ProcedureView, ProductView, TreeBuilderVisitor,
-    TreeNode, VisibleNodeType, VisibleTreeNode, WidgetType,
+    ParameterTableCell, ParameterTableColumn, ParameterTableRow, ProcedureView, ProductView, Recorded,
+    TreeBuilderVisitor, TreeNode, VisibleNodeType, VisibleTreeNode, WidgetType,
 };
 
 #[cfg(feature = "images")]

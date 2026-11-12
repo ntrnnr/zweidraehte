@@ -377,6 +377,111 @@ fn a_journaled_load_makes_the_device_current_and_an_unload_makes_it_stale_again(
     session.finish().expect("compact");
 }
 
+/// Verify that the next task restores the differential baseline from the journaled
+/// stamp and saved image. Missing or mismatched image files invalidate only that
+/// baseline.
+#[test]
+fn a_recorded_differential_image_is_what_the_next_task_starts_from() {
+    use zweidraehte_download::load::{DifferentialRecord, DownloadStamp, ObjectStamp, SegmentStamp};
+    use zweidraehte_download::state::DeviceProgrammingState;
+    use zweidraehte_download::{Image, LoadOutcome, ResourceLocation, Segment};
+
+    let fixture = secure_fixture();
+    let directory = tempfile::tempdir().expect("project directory");
+    let path = directory.path().join("project.knx");
+    std::fs::write(&path, fixture.project.source()).expect("source");
+
+    let store = ProjectStore::open(&path).expect("reader").initialize().expect("initialize");
+    let session = ProjectCommissioningSession::begin(store).expect("writer");
+
+    let id = ProjectDeviceId::new("receiver").expect("literal is an identifier");
+    let plan = || {
+        let journal = session.inspect(|store| store.state().cloned()).expect("store").expect("initialized state");
+        ProjectPlanner::new(&fixture.project, &fixture.products)
+            .with_state(&journal)
+            .with_keyring(&fixture.keyring)
+            .with_master_data(&fixture.catalogs)
+            .plan(std::slice::from_ref(&id), BatchSelection::Selected, ProjectTask::Update)
+            .expect("plan")
+    };
+    let starting = || {
+        let plan = plan();
+        let planned = &plan.devices()[0];
+        let images = session.recorded_images(planned).expect("the image files are read");
+        super::session::starting_state(planned, &images)
+    };
+
+    // A table the device protects in object 3, with a byte the download
+    // owns only in part, and one in object 4 beyond 64 KiB.
+    let mut image = Image::new();
+    let mut mask = vec![0xFF; 24];
+    mask[5] = 0x0F;
+    image.merge(Segment::new(ResourceLocation::relative_memory(3, 0), (0..24).collect(), Some(mask)).expect("fixture"));
+    image.merge(Segment::unmasked(ResourceLocation::relative_memory(4, 0x1_FFFE), vec![0xA1, 0xA2, 0xA3, 0xA4]));
+
+    let differential = DifferentialRecord {
+        stamp: DownloadStamp {
+            objects: vec![ObjectStamp {
+                object_index: 3,
+                segments: vec![SegmentStamp { protected: true, checksum: 0x0173 }],
+            }],
+        },
+        image,
+    };
+    let loaded = DeviceProgrammingState {
+        individual_address_loaded: true,
+        medium_config_loaded: true,
+        application_program_loaded: true,
+        parameters_loaded: true,
+        communication_part_loaded: true,
+        differential: Some(differential.clone()),
+        ..Default::default()
+    };
+
+    assert_eq!(starting().differential, None, "nothing is on record before the first load");
+
+    let first = plan();
+
+    let outcome = LoadOutcome { state: loaded, warnings: Vec::new(), supplied_access_key: None, result: Ok(()) };
+    persistence::record_outcome(&session.store, &first.devices()[0], &outcome).expect("journaled");
+
+    let restored = starting();
+    assert_eq!(restored.differential, Some(differential));
+    assert!(restored.application_program_loaded);
+
+    // The image is kept as one file per interface object.
+    let images = directory.path().join(".zweidraehte/images/receiver");
+    let mut files: Vec<_> =
+        std::fs::read_dir(&images).expect("image directory").map(|entry| entry.expect("entry").path()).collect();
+    files.sort();
+
+    assert_eq!(files.len(), 2);
+
+    // A file that is not the one the record names voids the shortcut and
+    // nothing else.
+    let text = std::fs::read_to_string(&files[0]).expect("image file");
+    std::fs::write(&files[0], text + "\n").expect("changed");
+
+    let restored = starting();
+    assert_eq!(restored.differential, None);
+    assert!(restored.application_program_loaded);
+
+    // A load that records no image removes the files.
+    let again = plan();
+
+    let outcome = LoadOutcome {
+        state: DeviceProgrammingState { individual_address_loaded: true, ..Default::default() },
+        warnings: Vec::new(),
+        supplied_access_key: None,
+        result: Ok(()),
+    };
+    persistence::record_outcome(&session.store, &again.devices()[0], &outcome).expect("journaled");
+
+    assert!(!images.exists());
+
+    session.finish().expect("compact");
+}
+
 #[test]
 fn a_device_access_key_wins_over_the_projects_and_a_granted_key_is_kept() {
     let fixture = secure_fixture();

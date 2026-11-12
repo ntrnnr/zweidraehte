@@ -174,50 +174,6 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     let factory_reset = resets.contains(&FACTORY_RESET);
     let address_reset = factory_reset || resets.contains(&RESET_INDIVIDUAL_ADDRESS);
 
-    // Only a restart ends the shared connection inside the procedure, and a
-    // restart also ends programming mode.
-    let restarted = procedure.is_some() && !target.session.is_connected();
-
-    if network_configuration && !address_reset {
-        callbacks.progress(LoadStage::ResettingAddress);
-
-        let ip = request.device.topology.ip.is_some();
-
-        // The address goes back by broadcast, through couplers opened for
-        // ordinary broadcasts only: the unloaded device keeps its domain.
-        let path = request.path.for_broadcast(false);
-
-        if path.opens_any() {
-            network.open_path(&path).await?;
-        }
-
-        let reset = reset_address(&mut target, network, restarted, ip).await;
-
-        if path.opens_any() {
-            let _ = network.close_path().await;
-        }
-
-        reset?;
-    } else if !restarted {
-        leave_programming_mode(&mut target).await?;
-        target.device.disconnect().await?;
-    }
-
-    if application {
-        state.application_program_loaded = false;
-        state.parameters_loaded = false;
-        state.communication_part_loaded = false;
-    }
-
-    if network_configuration {
-        state.individual_address_loaded = false;
-        state.medium_config_loaded = false;
-
-        // The slot is free for any device: the next one loaded there is
-        // not a replacement of this one.
-        state.serial_number = None;
-    }
-
     // Either reset to the ex-factory state makes a secure-capable device's
     // FDSK its active key again, so the key it was loaded with is no longer
     // its key (03/05/01 §6.1.4).
@@ -235,6 +191,63 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         } else if resets.contains(&RESET_TO_DEFAULT) && state.loaded_key.key().is_some() {
             state.loaded_key = LoadedKey::Unknown;
         }
+    }
+
+    // What is recorded follows what was done, step by step: an unload that
+    // fails on the way to the unloaded address has still unloaded the
+    // application. `unloaded` records that, once the device's own part is
+    // over and before anything is broadcast.
+    let unloaded = |state: &mut DeviceProgrammingState| {
+        if application {
+            state.application_program_loaded = false;
+            state.parameters_loaded = false;
+            state.communication_part_loaded = false;
+
+            // Nothing of what the last download recorded is left to build on.
+            state.differential = None;
+        }
+    };
+
+    // Only a restart ends the shared connection inside the procedure, and a
+    // restart also ends programming mode.
+    let restarted = procedure.is_some() && !target.session.is_connected();
+
+    if network_configuration && !address_reset {
+        callbacks.progress(LoadStage::ResettingAddress);
+
+        let ip = request.device.topology.ip.is_some();
+
+        // The address goes back by broadcast, through couplers opened for
+        // ordinary broadcasts only: the unloaded device keeps its domain.
+        let path = request.path.for_broadcast(false);
+
+        if path.opens_any() {
+            network.open_path(&path).await?;
+        }
+
+        let reset = reset_address(&mut target, network, restarted, ip, &mut || unloaded(state)).await;
+
+        if path.opens_any() {
+            let _ = network.close_path().await;
+        }
+
+        reset?;
+    } else {
+        if !restarted {
+            leave_programming_mode(&mut target).await?;
+            target.device.disconnect().await?;
+        }
+
+        unloaded(state);
+    }
+
+    if network_configuration {
+        state.individual_address_loaded = false;
+        state.medium_config_loaded = false;
+
+        // The slot is free for any device: the next one loaded there is
+        // not a replacement of this one.
+        state.serial_number = None;
     }
 
     Ok(())
@@ -258,6 +271,7 @@ async fn reset_address<D: DeviceManagement, N: NetworkConfiguration>(
     network: &mut N,
     restarted: bool,
     ip: bool,
+    device_done: &mut dyn FnMut(),
 ) -> Result<(), LoadError> {
     // The procedure may have ended its connection.
     if !target.session.is_connected() {
@@ -289,11 +303,13 @@ async fn reset_address<D: DeviceManagement, N: NetworkConfiguration>(
             }
 
             target.device.disconnect().await?;
+            device_done();
             network.write_address_by_serial(serial, unloaded, None).await?;
         }
         None => {
             enter_programming_mode(target).await?;
             target.device.disconnect().await?;
+            device_done();
             network.write_address(unloaded).await?;
             network.restart_device(unloaded).await?;
 

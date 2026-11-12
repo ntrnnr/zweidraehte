@@ -1,6 +1,11 @@
 //! Show the download builder's image of the edited device, with parameter
 //! labels projected onto it. The editor owns labels and clipping; ETS
 //! evaluation owns parameter geometry, and the builder owns placement.
+//!
+//! Beside the image the device should hold, the view shows the one the
+//! project has on record from the device's last download, where it has
+//! one: each byte's recorded value, and whether a download would change
+//! it. That is what a partial download writes.
 
 use super::ProductEditor;
 use crate::app::ProjectContext;
@@ -10,7 +15,8 @@ use zweidraehte_download::provider::{
     InstallationConfiguration, MembershipRole as ClientMembershipRole, ObjectMembership as ClientObjectMembership,
     ResolvedKeyMaterial,
 };
-use zweidraehte_download::{AddressSpace, ResourceLocation};
+use zweidraehte_download::state::DeviceProgrammingState;
+use zweidraehte_download::{AddressSpace, Image, ResourceLocation};
 use zweidraehte_ets_files::product::ParameterLocation;
 use zweidraehte_ets_files::runtime::configuration::ObjectSetting;
 use zweidraehte_ets_files::schema::ModuleDef;
@@ -21,12 +27,17 @@ pub(in crate::app) struct PreviewTarget {
     pub(in crate::app) device: MaterializedDevice,
     pub(in crate::app) id: ProjectDeviceId,
     pub(in crate::app) state: Option<MutableProjectState>,
+    /// The image the project has on record from the device's last
+    /// download; `None` without a record, or where its files are not the
+    /// ones the record names.
+    pub(in crate::app) recorded: Option<Image>,
 }
 
 #[derive(Debug)]
 pub(in crate::app) struct ConfigurationPreview {
     build: DownloadBuild,
     annotations: ParameterAnnotations,
+    recorded: Option<Image>,
 }
 
 /// A parsed memory segment for display in the hex view.
@@ -54,9 +65,78 @@ pub struct MemorySegment {
     /// annotations in one segment a linear scan per cell dominates the
     /// frame time, so the lookup is precomputed here at rebuild time.
     pub annotation_index: Vec<u32>,
+    /// What the project has on record for each byte of `data`, and the
+    /// bits of it the record holds; a zero mask is a byte not on record.
+    pub recorded: Vec<u8>,
+    pub recorded_mask: Vec<u8>,
+}
+
+/// How a byte the device should hold compares with the record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    /// The record holds every bit the image defines, with the same value.
+    Same,
+    /// The record holds another value: a download changes the byte.
+    Changed,
+    /// The record lacks bits the image defines: a download writes them.
+    Missing,
 }
 
 impl MemorySegment {
+    /// How the byte at `offset` compares with the record; `None` for a
+    /// byte the image does not define.
+    pub fn compared(&self, offset: usize) -> Option<Recorded> {
+        let mask = *self.mask.get(offset)?;
+        if mask == 0 {
+            return None;
+        }
+
+        let held = self.recorded_mask.get(offset).copied().unwrap_or(0);
+        let recorded = self.recorded.get(offset).copied().unwrap_or(0);
+
+        Some(if (self.data[offset] ^ recorded) & mask & held != 0 {
+            Recorded::Changed
+        } else if mask & !held != 0 {
+            Recorded::Missing
+        } else {
+            Recorded::Same
+        })
+    }
+
+    /// How many bytes a download would write: those that are not on
+    /// record as the image defines them.
+    pub fn differing(&self) -> usize {
+        (0..self.data.len())
+            .filter(|offset| matches!(self.compared(*offset), Some(Recorded::Changed | Recorded::Missing)))
+            .count()
+    }
+
+    /// Lay what `image` records over this segment's bytes.
+    pub(in crate::app) fn record(&mut self, image: &Image) {
+        self.recorded = vec![0; self.data.len()];
+        self.recorded_mask = vec![0; self.data.len()];
+
+        let start = u64::from(self.placement.start());
+        let end = start + self.data.len() as u64;
+
+        for segment in image.segments().iter().filter(|segment| segment.location().same_address_space(&self.placement))
+        {
+            let from = u64::from(segment.location().start());
+
+            for (index, value) in segment.data().iter().enumerate() {
+                let address = from + index as u64;
+
+                if (start..end).contains(&address) {
+                    let offset = (address - start) as usize;
+                    self.recorded[offset] = *value;
+
+                    // An unmasked segment holds every bit.
+                    self.recorded_mask[offset] = segment.mask().map_or(0xFF, |mask| mask[index]);
+                }
+            }
+        }
+    }
+
     pub fn location_label(&self) -> String {
         let space = image_space_label(&self.placement);
         format!("{space} +0x{:04X}", self.address)
@@ -193,6 +273,7 @@ impl ProductEditor {
         self.memory_dirty = false;
         self.view.memory_segments.clear();
         self.view.memory_message = None;
+        self.view.memory_recorded = false;
 
         let preview = match self.configuration_preview(context) {
             Ok(preview) => preview,
@@ -227,7 +308,19 @@ impl ProductEditor {
                 mask: segment.mask().map_or_else(|| vec![0xFF; segment.data().len()], <[u8]>::to_vec),
                 annotations: preview.annotations.for_region(&location, size),
                 annotation_index: Vec::new(),
+                recorded: Vec::new(),
+                recorded_mask: Vec::new(),
             });
+        }
+
+        // Without a record there is nothing to compare with, which is not
+        // the same as a record that holds none of a segment's bytes.
+        if let Some(recorded) = &preview.recorded {
+            self.view.memory_recorded = true;
+
+            for segment in &mut self.view.memory_segments {
+                segment.record(recorded);
+            }
         }
 
         self.view.memory_segments.sort_by_key(|segment| segment.placement);
@@ -295,27 +388,45 @@ impl ProductEditor {
         // read the durable state at every rebuild: a download by this editor
         // or any other tool is reflected on the next one. A standalone
         // product has no project, hence no deployment evidence to consult.
-        let state = match context.filter(|context| context.authored.is_some()) {
-            Some(context) => zweidraehte_project::ProjectStore::open(&context.path)
-                .map_err(|error| format!("opening project state: {error}"))?
-                .state()
-                .cloned(),
-            None => None,
-        };
-
         let id = context.map_or_else(
             || ProjectDeviceId::new("standalone-product").expect("literal is an identifier"),
             |context| context.device.clone(),
         );
 
-        Ok(PreviewTarget { device, id, state })
+        let (state, recorded) = match context.filter(|context| context.authored.is_some()) {
+            Some(context) => {
+                let store = zweidraehte_project::ProjectStore::open(&context.path)
+                    .map_err(|error| format!("opening project state: {error}"))?;
+                let state = store.state().cloned();
+
+                // The record names its image by the hashes of its files;
+                // it comes back only with exactly those. Keys are not
+                // needed to read it.
+                let recorded = state
+                    .as_ref()
+                    .and_then(|state| state.programming(id.as_str()))
+                    .and_then(|record| {
+                        DeviceProgrammingState::from_record(
+                            record,
+                            |_| None,
+                            |name| store.device_image(id.as_str(), name),
+                        )
+                        .differential
+                    })
+                    .map(|differential| differential.image);
+                (state, recorded)
+            }
+            None => (None, None),
+        };
+
+        Ok(PreviewTarget { device, id, state, recorded })
     }
 
     pub(in crate::app) fn configuration_preview(
         &self,
         context: Option<&ProjectContext>,
     ) -> Result<ConfigurationPreview, String> {
-        let PreviewTarget { device, id, state } = self.preview_target(context)?;
+        let PreviewTarget { device, id, state, recorded } = self.preview_target(context)?;
         let parameters = device
             .product()
             .parameters()
@@ -347,7 +458,7 @@ impl ProductEditor {
 
         let annotations = ParameterAnnotations::new(&parameters, &segments);
 
-        Ok(ConfigurationPreview { build, annotations })
+        Ok(ConfigurationPreview { build, annotations, recorded })
     }
 
     /// Build a display label for a module instance.
@@ -391,6 +502,52 @@ impl ProductEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_segment_is_compared_with_the_image_on_record_bit_by_bit() {
+        use zweidraehte_download::Segment;
+
+        // Eight bytes at 1000h; the image leaves byte 7 undefined.
+        let mut segment = MemorySegment {
+            id: "parameters".into(),
+            placement: ResourceLocation::standard_memory(0x1000),
+            address: 0x1000,
+            size: 8,
+            memory_type: None,
+            data: vec![0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17],
+            mask: vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00],
+            annotations: vec![],
+            annotation_index: vec![],
+            recorded: vec![],
+            recorded_mask: vec![],
+        };
+
+        // The record starts two bytes earlier and ends at 1005h: it holds
+        // byte 1 otherwise, byte 2 only in its low half (where it agrees),
+        // byte 3 only in its high half (where it does not), and nothing
+        // of bytes 6 and 7. Another address space is not this segment's.
+        let mut image = Image::new();
+        let recorded = vec![0xEE, 0xEE, 0x10, 0xA1, 0x02, 0x23, 0x14, 0x15];
+        let mask = vec![0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0xF0, 0xFF, 0xFF];
+        image.merge(Segment::new(ResourceLocation::standard_memory(0x0FFE), recorded, Some(mask)).expect("fixture"));
+        image.merge(Segment::unmasked(ResourceLocation::memory(AddressSpace::UserMemory, 0x1006), vec![0x16, 0x17]));
+        segment.record(&image);
+
+        let compared: Vec<_> = (0..8).map(|offset| segment.compared(offset)).collect();
+
+        assert_eq!(compared, [
+            Some(Recorded::Same),
+            Some(Recorded::Changed),
+            Some(Recorded::Missing),
+            Some(Recorded::Changed),
+            Some(Recorded::Same),
+            Some(Recorded::Same),
+            Some(Recorded::Missing),
+            None,
+        ]);
+        assert_eq!(segment.differing(), 4);
+        assert_eq!((segment.recorded[1], segment.recorded_mask[6]), (0xA1, 0));
+    }
 
     #[test]
     fn annotations_follow_native_placement_and_clip_across_region_boundaries() {
@@ -440,6 +597,8 @@ mod tests {
             mask: vec![0; 16],
             annotations: whole,
             annotation_index: vec![],
+            recorded: vec![],
+            recorded_mask: vec![],
         };
         segment.rebuild_annotation_index();
 

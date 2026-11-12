@@ -306,7 +306,10 @@ impl<D: DeviceManagement> Target<'_, D> {
         // The element count is two octets wide.
         let width = if start == 0 { 2 } else { width };
 
-        Ok(self.device.read_property(target, pid, start, count, width).await?)
+        let data = self.device.read_property(target, pid, start, count, width).await?;
+        self.learn_relative_base(object, pid, &data).await?;
+
+        Ok(data)
     }
 
     /// Write `data` as whole elements from `start`, through the extended

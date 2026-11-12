@@ -231,6 +231,15 @@ pub(super) fn record_outcome(
         ),
     }
 
-    let event = ProjectEvent::RecordProgrammingState { device: planned.id().to_string(), record };
-    shared.lock().map_err(|_| Error::ProjectStorePoisoned)?.record(event).map_err(Error::from)
+    // The record names its differential image by the hashes of its files,
+    // so the files are in place before the record is journaled. A crash in
+    // between leaves the old record naming files that changed, which voids
+    // only the old record's shortcut.
+    let device = planned.id().to_string();
+    let images = outcome.state.image_files();
+
+    let event = ProjectEvent::RecordProgrammingState { device: device.clone(), record };
+    let mut store = shared.lock().map_err(|_| Error::ProjectStorePoisoned)?;
+    store.store_device_images(&device, &images)?;
+    store.record(event).map_err(Error::from)
 }

@@ -4,7 +4,7 @@
 use zweidraehte_ets_files::schema::{LdCtrlLoadImageMem, LdCtrlLoadImageRelMem, LdCtrlWriteMem, LdCtrlWriteRelMem};
 
 use super::property::selector;
-use super::{Context, Failure, Outcome};
+use super::{Context, Failure, Outcome, TABLE_REFERENCE};
 use crate::access::{DeviceManagement, MemorySpace, ObjectSelector};
 use crate::location::{AddressSpace, ImageRange, ResourceLocation};
 
@@ -304,7 +304,8 @@ impl<D: DeviceManagement> Context<'_, '_, D> {
         let base = match self.target.session.relative_bases.get(&index) {
             Some(base) => *base,
             None => {
-                let bytes = self.target.device.read_property(ObjectSelector::Index(index), 7, 1, 1, 0).await?;
+                let bytes =
+                    self.target.device.read_property(ObjectSelector::Index(index), TABLE_REFERENCE, 1, 1, 0).await?;
                 let base = bytes.iter().fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
                 self.target.session.relative_bases.insert(index, base);
 

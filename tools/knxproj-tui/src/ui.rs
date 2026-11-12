@@ -15,7 +15,7 @@ use ratatui_image::{FilterType, Resize, StatefulImage, protocol::StatefulProtoco
 use crate::app::keep_selection_visible;
 use crate::app::{
     App, ContentItem, DetailField, DeviceOperation, EditMode, Focus, MainTab, ParameterTable, ProgrammingTarget,
-    WidgetType,
+    Recorded, WidgetType,
 };
 use crate::catalog_view::{CatalogAddField, CatalogDialogMode, ProjectCatalogDialog};
 use crate::project_view::ProjectNavigationTarget;
@@ -1696,8 +1696,17 @@ fn render_segment_selector(frame: &mut Frame, area: Rect, app: &App) {
         .map(|(i, seg)| {
             let is_selected = i == app.navigation().selected_segment_idx && focused;
 
-            let text =
-                format!("{} {}B {}", seg.location_label(), seg.data.len(), seg.memory_type.as_deref().unwrap_or(""));
+            // What a download would write of the segment, against the
+            // image on record.
+            let differing = if app.product_view().memory_recorded { seg.differing() } else { 0 };
+            let change = if differing > 0 { format!(" Δ{differing}") } else { String::new() };
+
+            let text = format!(
+                "{} {}B{change} {}",
+                seg.location_label(),
+                seg.data.len(),
+                seg.memory_type.as_deref().unwrap_or("")
+            );
 
             let style = if is_selected {
                 Style::default().bg(Color::DarkGray).fg(Color::White)
@@ -1719,8 +1728,16 @@ fn render_segment_selector(frame: &mut Frame, area: Rect, app: &App) {
 fn render_hex_view(frame: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.navigation().focus == Focus::Content && app.navigation().current_tab == MainTab::Memory;
     let selected_segment_idx = app.navigation().selected_segment_idx;
+    let recorded = app.product_view().memory_recorded;
+
     let title = if let Some(seg) = app.product_view().memory_segments.as_slice().get(selected_segment_idx) {
-        format!(" {} @ {} ", seg.id, seg.location_label())
+        let record = if recorded {
+            format!("{} of {} bytes differ from the record", seg.differing(), seg.data.len())
+        } else {
+            "no image on record".to_owned()
+        };
+
+        format!(" {} @ {} | {record} ", seg.id, seg.location_label())
     } else {
         " No Segment ".to_string()
     };
@@ -1776,6 +1793,7 @@ fn render_hex_view(frame: &mut Frame, area: Rect, app: &mut App) {
         }
 
         let offset = actual_line * 16;
+
         let mut spans = Vec::new();
 
         // Offset column
@@ -1792,8 +1810,15 @@ fn render_hex_view(frame: &mut Frame, area: Rect, app: &mut App) {
                 let is_selected = byte_offset == app.navigation().selected_byte_offset && focused;
                 let is_annotated = app.get_annotation_at_offset(byte_offset).is_some();
 
+                // A byte the record holds otherwise, or not at all, is
+                // one a download writes; that outranks its annotation.
+                let compared = if recorded { segment.compared(byte_offset) } else { None };
                 let style = if is_selected {
                     Style::default().bg(Color::Yellow).fg(Color::Black).add_modifier(Modifier::BOLD)
+                } else if compared == Some(Recorded::Changed) {
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                } else if compared == Some(Recorded::Missing) {
+                    Style::default().fg(Color::Magenta)
                 } else if is_annotated {
                     Style::default().fg(Color::Cyan)
                 } else {
@@ -1801,6 +1826,7 @@ fn render_hex_view(frame: &mut Frame, area: Rect, app: &mut App) {
                 };
 
                 let cell = if segment.mask[byte_offset] == 0 { "--".to_owned() } else { format!("{byte:02X}") };
+
                 spans.push(Span::styled(cell, style));
                 spans.push(Span::raw(" "));
             }
@@ -1826,6 +1852,7 @@ fn render_hex_view(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     '.'
                 };
+
                 let is_selected = byte_offset == app.navigation().selected_byte_offset && focused;
 
                 let style = if is_selected {
@@ -1843,13 +1870,29 @@ fn render_hex_view(frame: &mut Frame, area: Rect, app: &mut App) {
 
     // Info line at bottom showing annotation if cursor is on one
     let selected_byte_offset = app.navigation().selected_byte_offset;
+
+    // What the record holds for the byte under the cursor.
+    let record_text = match (recorded, segment.compared(selected_byte_offset)) {
+        (false, _) | (_, None) => String::new(),
+        (true, Some(Recorded::Missing)) if segment.recorded_mask[selected_byte_offset] == 0 => {
+            " | Recorded: none".to_owned()
+        }
+        (true, Some(compared)) => format!(
+            " | Recorded: 0x{:02X} (mask 0x{:02X}){}",
+            segment.recorded[selected_byte_offset],
+            segment.recorded_mask[selected_byte_offset],
+            if compared == Recorded::Same { "" } else { ", differs" }
+        ),
+    };
+
     let info_text = if let Some(ann) = app.get_annotation_at_offset(selected_byte_offset) {
-        format!("Parameter: {} (offset: {}, {} bits)", ann.name, ann.offset, ann.size_bits)
+        format!("Parameter: {} (offset: {}, {} bits){record_text}", ann.name, ann.offset, ann.size_bits)
     } else {
         let byte_val = segment.data.get(selected_byte_offset).copied();
+
         if let Some(b) = byte_val {
             format!(
-                "Offset: 0x{:04X} | Value: 0x{:02X} ({}) | Write mask: 0x{:02X} | Line {}/{}",
+                "Offset: 0x{:04X} | Value: 0x{:02X} ({}) | Write mask: 0x{:02X}{record_text} | Line {}/{}",
                 selected_byte_offset,
                 b,
                 b,

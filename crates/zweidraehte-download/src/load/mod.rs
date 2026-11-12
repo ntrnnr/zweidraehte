@@ -12,7 +12,6 @@
 //! ends up in. State updates are staged by operation: a failure after the
 //! connection still returns what was learned up to it.
 //!
-//! TODO: the differential stamp.
 
 use std::time::Duration;
 use zweidraehte_ets_files::MasterData;
@@ -34,12 +33,14 @@ use crate::provider::Device;
 use crate::state::DeviceProgrammingState;
 
 mod coupler;
+mod differential;
 mod network;
 mod partial;
 mod path_apdu;
 mod security;
 mod unload;
 
+pub use differential::{DifferentialRecord, DownloadStamp, ObjectStamp, SegmentStamp};
 pub use path_apdu::ApduRestriction;
 pub use unload::{UnloadRequest, unload_device};
 #[cfg(test)]
@@ -626,7 +627,18 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         ..pre_download_checks(&mut target, request.device).await?
     };
 
-    // TODO: validate the stored differential stamp here.
+    // A partial download may build on what the last download recorded,
+    // where the device still holds it.
+    let partial = !options.contains(DownloadOptions::FULL_APPLICATION)
+        && options.intersects(DownloadOptions::PARAMETERS | DownloadOptions::GROUP_COMMUNICATION);
+
+    let recorded = match &state.differential {
+        Some(recorded) if partial && target.profile.supports_differential() => {
+            differential::verify(target.device, &recorded.stamp).await.then(|| recorded.image.clone())
+        }
+        _ => None,
+    };
+
     if let Some(Access { level, key: Some(key) }) = access
         && (options.contains(DownloadOptions::LOCK_DEVICE) || key.supplied)
     {
@@ -643,9 +655,28 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         access: DeviceAccess::Remote,
         online: &online,
     })?;
+    let stamped = built.image.is_some() && target.profile.supports_differential();
     let mut image = built.image.unwrap_or_default();
 
-    if let Some(procedure) = &built.procedure {
+    // Where the device still holds what the last download recorded, this
+    // one leaves that out: the image no longer owns the recorded bytes,
+    // and the procedure no longer touches a load state machine that has
+    // nothing left to write. `complete` keeps the image as it was built,
+    // for the record of what the device holds afterwards.
+    let mut complete = None;
+    let mut reduced = None;
+
+    if let Some(recorded) = &recorded {
+        let built_image = image.clone();
+        let shortest = differential::shortest_skipped_run(target.max_apdu());
+
+        if differential::leave_out_recorded(&mut image, recorded, shortest) != 0 {
+            reduced = built.procedure.as_ref().map(|built| differential::without_unchanged_machines(built, &image));
+            complete = Some(built_image);
+        }
+    }
+
+    if let Some(procedure) = reduced.as_ref().or(built.procedure.as_ref()) {
         target
             .execute(procedure, &mut image, &mut |control, of| callbacks.progress(LoadStage::Executing { control, of }))
             .await?;
@@ -656,6 +687,21 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     }
 
     record_success(state, options);
+
+    // A download that loads parameters records what the device now holds;
+    // one that loads none leaves the record of the last one that did. On
+    // a mask without a download stamp there is nothing to record.
+    if !stamped {
+        state.differential = None;
+    } else if options.contains(DownloadOptions::PARAMETERS) {
+        state.differential = differential::record(
+            target.profile.first_app_object_index(),
+            built.procedure.as_ref(),
+            complete.as_ref().unwrap_or(&image),
+            &image,
+            recorded.as_ref(),
+        );
+    }
 
     Ok(())
 }
@@ -892,6 +938,11 @@ async fn address_session<D: DeviceManagement>(
             target.execute(&procedure, &mut image, &mut |_, _| {}).await?;
         }
     }
+
+    // With its address, its domain and whatever of its medium configuration
+    // this session loads, the device holds its medium configuration: that
+    // stays recorded where a later stage of the load fails.
+    state.medium_config_loaded = true;
 
     // A secure-capable product, or a mask that confirms its restart, is
     // restarted by a master reset that erases nothing (erase code 1).

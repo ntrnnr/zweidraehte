@@ -130,6 +130,55 @@ pub struct DeviceProgrammingRecord {
     /// a device holds needs a key rotation.
     #[serde(default)]
     pub loaded_credentials: Vec<CredentialCommitment>,
+    /// What the last download that loaded parameters recorded for the next
+    /// partial one to build on, where the device's mask keeps a download
+    /// stamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub differential: Option<DifferentialRecord>,
+}
+
+/// A download's stamp and where the image that goes with it is kept.
+///
+/// The image may hold key material, so it stays out of the journal: its
+/// bytes are in image files beside the state (Intel HEX, one per memory
+/// area), and the record names each file by the SHA-256 of its text. A
+/// file that is missing or does not hash to its record makes the whole
+/// record void.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DifferentialRecord {
+    pub stamp: Vec<StampedObjectRecord>,
+    /// The image files by name, such as `object-3` or `memory`.
+    pub images: BTreeMap<String, ImageFileRecord>,
+}
+
+/// The segments of one interface object's memory control block table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StampedObjectRecord {
+    pub object: u8,
+    pub segments: Vec<StampedSegmentRecord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StampedSegmentRecord {
+    /// Whether the device protects the segment by a checksum.
+    pub protected: bool,
+    pub checksum: u16,
+}
+
+/// One image file of a differential record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageFileRecord {
+    /// The SHA-256 of the file's text, in hex.
+    pub sha256: String,
+    /// The image's segments in this area, as `(start, size)`. The file
+    /// holds the bytes the image owns; the rest of a segment is not the
+    /// image's.
+    pub segments: Vec<(u32, u32)>,
+    /// The bytes of the file the image owns only some bits of, as
+    /// `(address, mask)` with the mask in hex: a set bit is the image's.
+    /// The file holds such a byte whole; this says which of its bits count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial: Vec<(u32, String)>,
 }
 
 impl DeviceProgrammingRecord {

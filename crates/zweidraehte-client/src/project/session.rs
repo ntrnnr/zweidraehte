@@ -252,9 +252,9 @@ impl ProjectCommissioningSession {
 
                 let serial = planned.serial_number().map(|serial| format_serial(&serial));
                 let last_valid = serial.as_deref().and_then(|serial| self.last_valid_sequence(serial));
-
                 let path = self.queued_path(&planned, &inputs, bus)?;
-                let outcome = run(bus, &planned, &path, &inputs, last_valid, observer).await?;
+                let images = self.recorded_images(&planned)?;
+                let outcome = run(bus, &planned, &path, &inputs, &images, last_valid, observer).await?;
 
                 Ok(Some((planned, serial, last_valid, outcome)))
             }
@@ -350,6 +350,22 @@ impl ProjectCommissioningSession {
         .flatten()
     }
 
+    /// Read the available image files named in the programming record.
+    /// Reconstruction of the device state verifies their identities.
+    pub(super) fn recorded_images(&self, planned: &PlannedProjectDevice) -> Result<BTreeMap<String, String>> {
+        let Some(recorded) = planned.record.as_ref().and_then(|record| record.differential.as_ref()) else {
+            return Ok(BTreeMap::new());
+        };
+
+        self.inspect(|store| {
+            recorded
+                .images
+                .keys()
+                .filter_map(|name| Some((name.clone(), store.device_image(planned.id.as_str(), name)?)))
+                .collect()
+        })
+    }
+
     /// The couplers between `bus`'s interface and `planned`'s device, from
     /// the project as it stands now.
     fn queued_path(
@@ -392,6 +408,30 @@ impl ProjectCommissioningSession {
     }
 }
 
+/// What the project's record says `planned`'s device holds, which is where
+/// its next task starts from. `images` are the record's image files by
+/// name ([`ProjectCommissioningSession::recorded_images`]); a differential
+/// record comes back only with exactly the files it names.
+pub(super) fn starting_state(
+    planned: &PlannedProjectDevice,
+    images: &BTreeMap<String, String>,
+) -> DeviceProgrammingState {
+    let keys = planned.device.key_material();
+
+    // The record names the loaded key by fingerprint; the project's keys
+    // for the device are the candidates.
+    let candidates: Vec<SecretBytes> =
+        [keys.tool_key(), keys.fdsk()].into_iter().flatten().map(|key| SecretBytes::from(*key)).collect();
+
+    planned.record.as_ref().map_or_else(DeviceProgrammingState::default, |record| {
+        DeviceProgrammingState::from_record(
+            record,
+            |fingerprint| candidates.iter().find(|key| key.fingerprint() == *fingerprint).cloned(),
+            |name| images.get(name).cloned(),
+        )
+    })
+}
+
 /// Run `planned`'s load or unload over `bus`, starting from its record.
 /// What fails before the task starts (the device's records, its Master
 /// Data) is an error; what fails inside it is the outcome's.
@@ -400,6 +440,7 @@ async fn run(
     planned: &PlannedProjectDevice,
     path: &CommunicationPath,
     inputs: &ProjectProgrammingInputs<'_>,
+    images: &BTreeMap<String, String>,
     last_valid_sequence: Option<u64>,
     observer: &mut impl ProgrammingObserver,
 ) -> Result<LoadOutcome> {
@@ -414,17 +455,7 @@ async fn run(
         None => inputs.master_data.for_product(product)?,
     };
 
-    let keys = planned.device.key_material();
-
-    // The record names the loaded key by fingerprint; the project's keys
-    // for the device are the candidates.
-    let candidates: Vec<SecretBytes> =
-        [keys.tool_key(), keys.fdsk()].into_iter().flatten().map(|key| SecretBytes::from(*key)).collect();
-    let mut state = planned.record.as_ref().map_or_else(DeviceProgrammingState::default, |record| {
-        DeviceProgrammingState::from_record(record, |fingerprint| {
-            candidates.iter().find(|key| key.fingerprint() == *fingerprint).cloned()
-        })
-    });
+    let mut state = starting_state(planned, images);
     state.last_valid_sequence = last_valid_sequence;
 
     // A device answering at another address than configured is found by the
