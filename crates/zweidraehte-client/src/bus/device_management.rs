@@ -310,6 +310,10 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         self.bus.max_apdu().min(LONGEST_APDU)
     }
 
+    fn interface_address(&self) -> Option<IndividualAddress> {
+        Some(self.bus.assigned_address())
+    }
+
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
         self.frame_apdu = self.frame_apdu.min(max_apdu).max(SHORT_FRAME_APDU);
         self.max_apdu = self.carried();

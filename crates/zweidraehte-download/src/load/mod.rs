@@ -397,6 +397,31 @@ pub struct LoadOutcome {
     pub result: Result<(), LoadError>,
 }
 
+/// What a task has left so far. Each stage writes here as it goes, so a
+/// task that fails partway still reports what it did before: the address a
+/// device took stays recorded when its application download fails.
+pub(super) struct Record {
+    pub(super) state: DeviceProgrammingState,
+    pub(super) warnings: Vec<LoadWarning>,
+    pub(super) supplied_access_key: Option<u32>,
+}
+
+impl Record {
+    pub(super) fn starting_from(state: DeviceProgrammingState) -> Self {
+        Self { state, warnings: Vec::new(), supplied_access_key: None }
+    }
+
+    /// The outcome of a task that ended with `result`.
+    pub(super) fn ended(self, result: Result<(), LoadError>) -> LoadOutcome {
+        LoadOutcome {
+            state: self.state,
+            warnings: self.warnings,
+            supplied_access_key: self.supplied_access_key,
+            result,
+        }
+    }
+}
+
 // ================================================================================
 // The task
 // ================================================================================
@@ -406,19 +431,15 @@ pub async fn load_device<D: DeviceManagement, N: NetworkConfiguration, C: LoadCa
     device: &mut D,
     network: &mut N,
     request: LoadRequest<'_>,
-    mut state: DeviceProgrammingState,
+    state: DeviceProgrammingState,
     callbacks: &mut C,
 ) -> LoadOutcome {
+    let mut record = Record::starting_from(state);
+
     // A request without any option does nothing.
-    let mut warnings = Vec::new();
-
     if request.options.is_empty() {
-        return LoadOutcome { state, warnings, supplied_access_key: None, result: Ok(()) };
+        return record.ended(Ok(()));
     }
-
-    // A failed load leaves the device's connection closed, as a completed
-    // one does.
-    let mut supplied_access_key = None;
 
     // Every connection the load opens is bounded by what the couplers on
     // the way to the device pass on. A tool in the device's own RF domain
@@ -427,25 +448,26 @@ pub async fn load_device<D: DeviceManagement, N: NetworkConfiguration, C: LoadCa
     let by_radio = matches!(domain, Some(zweidraehte_project::DomainAddress::Rf(_))) && request.local.address == domain;
     let mut bounded =
         path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device.max_apdu, by_radio);
-    let result =
-        load(&mut bounded, network, request, &mut state, &mut warnings, &mut supplied_access_key, callbacks).await;
+    let result = load(&mut bounded, network, request, &mut record, callbacks).await;
 
+    // A failed load leaves the device's connection closed, as a completed
+    // one does.
     if result.is_err() && device.is_connected() {
         let _ = device.disconnect().await;
     }
 
-    LoadOutcome { state, warnings, supplied_access_key, result }
+    record.ended(result)
 }
 
 async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     device: &mut path_apdu::Bounded<'_, D>,
     network: &mut N,
     mut request: LoadRequest<'_>,
-    state: &mut DeviceProgrammingState,
-    warnings: &mut Vec<LoadWarning>,
-    supplied_access_key: &mut Option<u32>,
+    record: &mut Record,
     callbacks: &mut C,
 ) -> Result<(), LoadError> {
+    let Record { state, warnings, supplied_access_key } = record;
+
     // The stages below widen or narrow what is loaded as they learn about
     // the device; `request.options` is always what is still to be done.
     //

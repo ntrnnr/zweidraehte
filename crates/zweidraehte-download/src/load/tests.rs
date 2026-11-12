@@ -108,6 +108,8 @@ struct Fake {
     max_apdu: u16,
     /// The longest APDU the tool's interface sends.
     interface_apdu: u16,
+    /// The individual address the tool's interface sends from.
+    interface_address: Option<IndividualAddress>,
     /// The couplers that answer, by address: each one's descriptor and
     /// its properties by object index and PID.
     couplers: HashMap<IndividualAddress, (u16, HashMap<(u16, u16), Vec<u8>>)>,
@@ -130,6 +132,7 @@ impl Fake {
             open: false,
             max_apdu: 15,
             interface_apdu: 254,
+            interface_address: None,
             couplers: HashMap::new(),
             asked: None,
             calls: Vec::new(),
@@ -185,6 +188,10 @@ impl DeviceManagement for Fake {
 
     fn interface_apdu(&self) -> u16 {
         self.interface_apdu
+    }
+
+    fn interface_address(&self) -> Option<IndividualAddress> {
+        self.interface_address
     }
 
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
@@ -289,15 +296,23 @@ impl DeviceManagement for Fake {
         &mut self,
         object: ObjectSelector,
         pid: u16,
-        _start: u16,
+        start: u16,
         _count: u16,
-        _element_size: u16,
+        element_size: u16,
     ) -> AccessResult<Vec<u8>> {
         self.calls.push(format!("read {object:?} pid {pid}"));
 
         let ObjectSelector::Index(index) = object else { return Err(unavailable(format!("{object:?}"))) };
 
-        self.properties.get(&(index, pid)).cloned().ok_or_else(|| unavailable(format!("pid {pid}")))
+        let value = self.properties.get(&(index, pid)).cloned().ok_or_else(|| unavailable(format!("pid {pid}")))?;
+
+        // The additional individual addresses are the one array the tests
+        // read by element: element 0 is its length.
+        if pid == 53 && start == 0 {
+            return Ok(((value.len() / usize::from(element_size)) as u16).to_be_bytes().to_vec());
+        }
+
+        Ok(value)
     }
 
     /// Only a secure device's sending sequence number is writable.
@@ -318,6 +333,18 @@ impl DeviceManagement for Fake {
 
         if object == (ObjectSelector::Type { object_type: 11, occurrence: 0 }) {
             self.calls.push(format!("ip pid {pid}[{start}] {:02x}", data[0]));
+
+            return Ok(());
+        }
+
+        // The additional individual addresses, where the device has them.
+        if let ObjectSelector::Index(index) = object
+            && pid == 53
+            && let Some(value) = self.properties.get_mut(&(index, pid))
+        {
+            let bytes: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
+            self.calls.push(format!("write {object:?} pid {pid}[{start}] {bytes}"));
+            *value = data.to_vec();
 
             return Ok(());
         }
@@ -2646,6 +2673,148 @@ fn a_device_without_a_serial_number_is_readdressed_in_programming_mode_and_resta
     // Programming mode is bit 0 of the BCU status byte, bit 7 its parity.
     assert_eq!(target.calls, ["credential plain", "connect", "read 0x60 1", "write 0x60 81", "disconnect"]);
     assert_eq!(network.calls, ["write 15.15.255", "restart 15.15.255", "scan"]);
+}
+
+#[test]
+fn a_reset_to_the_ex_factory_state_leaves_no_tool_key_and_a_factory_reset_no_address() {
+    let catalog = unload_catalog(SERIAL_RESOURCE);
+    let configured = secure_device(&catalog, true);
+    let unload_secure = |options| {
+        let mut target = secure_target(true, Some(TOOL_KEY));
+        let mut network = Network::default();
+        let request =
+            UnloadRequest { device: &configured, master_data: &catalog, options, access_key: None, path: &DIRECT };
+        let state = DeviceProgrammingState {
+            loaded_key: LoadedKey::Key(TOOL_KEY.into()),
+            serial_number: Some(SERIAL),
+            ..loaded()
+        };
+        let outcome = block_on(unload_device(&mut target, &mut network, request, state, &mut Key(None)));
+        outcome.result.clone().expect("the unload succeeds");
+        (target.calls, network.calls, outcome.state)
+    };
+
+    // The factory reset returned the address and the key: the address is
+    // not written again, and the key and the serial number are forgotten.
+    let (calls, network, state) = unload_secure(DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION);
+
+    assert!(calls.contains(&"master reset 2".to_string()), "{calls:?}");
+    assert!(network.is_empty(), "{network:?}");
+    assert!(!state.individual_address_loaded);
+    assert_eq!(state.loaded_key, LoadedKey::None);
+    assert_eq!(state.serial_number, None);
+
+    // A reset that keeps the address returns the key too, but not the
+    // security mode: the device's key is unknown, and it is still the
+    // device the project knows.
+    let (calls, _, state) = unload_secure(DownloadOptions::APPLICATION);
+
+    assert!(calls.contains(&"master reset 7".to_string()), "{calls:?}");
+    assert!(state.individual_address_loaded);
+    assert_eq!(state.loaded_key, LoadedKey::Unknown);
+    assert_eq!(state.serial_number, Some(SERIAL));
+}
+
+#[test]
+fn a_mask_procedure_that_resets_the_address_leaves_nothing_to_readdress() {
+    let catalog = unload_catalog(SERIAL_RESOURCE);
+    let xml = MASTER_DATA.replace("{features}", "").replace("{resources}", SERIAL_RESOURCE).replace(
+        "</Procedures>",
+        r#"<Procedure ProcedureType="Unload" ProcedureSubType="all" Access="remote">
+            <LdCtrlConnect />
+            <LdCtrlMasterReset EraseCode="3" ChannelNumber="0" />
+          </Procedure>
+        </Procedures>"#,
+    );
+    let resetting: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+    let options = DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION;
+
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 11), vec![0x00, 0xFA, 1, 2, 3, 4]);
+
+    let mut network = Network::default();
+    let outcome = unload(&resetting, &mut target, &mut network, options);
+    outcome.result.expect("the unload succeeds");
+
+    assert!(target.calls.contains(&"master reset 3".to_string()), "{:?}", target.calls);
+    assert!(network.calls.is_empty(), "{:?}", network.calls);
+    assert!(!outcome.state.individual_address_loaded);
+
+    // The same mask without the reset is readdressed by the task.
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 11), vec![0x00, 0xFA, 1, 2, 3, 4]);
+
+    let mut network = Network::default();
+    unload(&catalog, &mut target, &mut network, options).result.expect("the unload succeeds");
+
+    assert_eq!(network.calls, ["write 15.15.255 by serial"]);
+}
+
+/// The unload of the address of an IP device whose IP parameter object, at
+/// index 1, holds `additional` individual addresses, through an interface
+/// sending from `interface`.
+fn unload_ip_device(additional: Option<&[u8]>, interface: IndividualAddress) -> (Vec<String>, LoadOutcome) {
+    let catalog = unload_catalog("");
+    let product =
+        ProductData::from_mtxml_str(&PRODUCT.replace("{options}", "").replace("{secure}", r#" IPConfig="Tool""#))
+            .expect("fixture product parses")
+            .bind_master_data(Arc::clone(&catalog))
+            .expect("fixture document binds");
+
+    let mut installation = InstallationConfiguration::new(IndividualAddress::new(1, 1, 23));
+    installation.topology.ip = Some(crate::provider::ToolManagedIpConfiguration::new(
+        zweidraehte_project::ProjectInstallationId::new(1, 1).expect("in range"),
+        zweidraehte_project::IpAssignment::AutomaticDhcp,
+        [224, 0, 23, 12],
+        16,
+    ));
+
+    let configured =
+        Device::new(&product, installation, &EncodedConfiguration::default(), ResolvedKeyMaterial::default())
+            .expect("fixture device normalizes");
+    let mut target = Fake::new(0x0012);
+    target.interface_address = Some(interface);
+    target.properties.insert((0, 1), vec![0, 0]);
+    target.properties.insert((1, 1), vec![0, 11]);
+
+    if let Some(additional) = additional {
+        target.properties.insert((1, 53), additional.to_vec());
+    }
+
+    let mut network = Network { programming: vec![FACTORY], ..Default::default() };
+    let request = UnloadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION,
+        access_key: None,
+        path: &DIRECT,
+    };
+    let outcome = block_on(unload_device(&mut target, &mut network, request, loaded(), &mut Key(None)));
+    (target.calls, outcome)
+}
+
+#[test]
+fn an_ip_device_loses_its_additional_addresses_unless_the_tool_sends_from_one() {
+    let tunnels = [0x11, 0x20, 0x11, 0x21];
+    let clearing = "write Index(1) pid 53[1] ffffffff".to_string();
+
+    let (calls, outcome) = unload_ip_device(Some(&tunnels), IndividualAddress::new(1, 1, 250));
+    outcome.result.expect("the unload succeeds");
+
+    assert!(calls.contains(&clearing), "{calls:?}");
+
+    // The tool reaches the bus through this device's tunnel 1.1.33.
+    let (calls, outcome) = unload_ip_device(Some(&tunnels), IndividualAddress::new(1, 1, 33));
+    outcome.result.expect("the unload succeeds");
+
+    assert!(!calls.contains(&clearing), "{calls:?}");
+
+    // A device that reports none is unloaded all the same.
+    let (calls, outcome) = unload_ip_device(None, IndividualAddress::new(1, 1, 250));
+    outcome.result.expect("the unload succeeds");
+
+    assert!(!calls.iter().any(|call| call.starts_with("write Index(1)")), "{calls:?}");
+    assert!(!outcome.state.individual_address_loaded);
 }
 
 /// Callbacks that decline every decision and keep each stage.

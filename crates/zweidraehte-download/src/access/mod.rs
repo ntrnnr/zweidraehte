@@ -250,6 +250,12 @@ pub trait DeviceManagement {
         254
     }
 
+    /// The individual address the interface these services go through
+    /// sends from, where it is known. The default knows none.
+    fn interface_address(&self) -> Option<IndividualAddress> {
+        None
+    }
+
     /// Limit outgoing APDUs to the route's `max_apdu` bytes. Return the resulting
     /// service payload limit, accounting for the security envelope. Implementations
     /// that split transfers must use the new limit. The default returns the supplied

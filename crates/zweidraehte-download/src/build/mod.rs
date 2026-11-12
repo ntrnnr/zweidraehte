@@ -25,6 +25,7 @@ mod ip;
 mod parameters;
 pub(crate) mod pl;
 mod procedure;
+pub(crate) use procedure::{FACTORY_RESET, RESET_INDIVIDUAL_ADDRESS, RESET_TO_DEFAULT};
 mod rf;
 mod router;
 mod slave;

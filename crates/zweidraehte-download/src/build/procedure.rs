@@ -215,9 +215,10 @@ pub(super) fn unload_procedure(context: &Context<'_>) -> Result<Option<Procedure
 }
 
 /// Master reset erase codes: a factory reset clears the individual address
-/// too; a reset to default keeps it.
-const FACTORY_RESET: u8 = 2;
-const RESET_TO_DEFAULT: u8 = 7;
+/// too; a reset to default keeps it; one resets the address alone.
+pub(crate) const FACTORY_RESET: u8 = 2;
+pub(crate) const RESET_INDIVIDUAL_ADDRESS: u8 = 3;
+pub(crate) const RESET_TO_DEFAULT: u8 = 7;
 
 /// An application's complete procedure, expanded, corrected and filtered.
 fn product_procedure(

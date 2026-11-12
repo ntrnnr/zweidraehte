@@ -491,6 +491,10 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
         self.inner.interface_apdu()
     }
 
+    fn interface_address(&self) -> Option<IndividualAddress> {
+        self.inner.interface_address()
+    }
+
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
         self.inner.limit_apdu(max_apdu)
     }

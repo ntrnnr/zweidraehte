@@ -349,7 +349,7 @@ pub(crate) struct Context<'a, 't, D: DeviceManagement> {
 /// property descriptions keyed by type.
 #[derive(Debug, Clone, Default)]
 pub struct Session {
-    pub(crate) connection: Option<ConnectionFacts>,
+    pub(crate) connection: Connection,
     /// Declared or discovered property descriptions.
     pub(crate) descriptors: HashMap<(ObjectSelector, u16), Descriptor>,
     /// The object type each scanned index reported.
@@ -363,13 +363,36 @@ pub struct Session {
     pub(crate) device_control: Option<Option<u8>>,
     /// How the session's connections are secured.
     pub(crate) credential: Credential,
-    /// How long a restarting device needs before it accepts a connection.
-    pub(crate) restart_wait: Option<u32>,
-    /// Whether the open connection belongs to the caller, which adopted it
-    /// with [`Session::connected`]. A procedure only shares such a
-    /// connection: its `Disconnect` leaves it open for the caller's later
-    /// stages. A restart still ends it.
-    pub(crate) held: bool,
+}
+
+/// The session's management connection and who closes it.
+///
+/// One value, so that the states exclude each other: a closed connection
+/// belongs to nobody, and a device is waited for only while no connection
+/// to it is open.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum Connection {
+    #[default]
+    Closed,
+    /// Closed by a restart of the device, which accepts a connection again
+    /// after this many milliseconds. The next connect waits that long.
+    Restarting { milliseconds: u32 },
+    /// Opened by the procedure, and closed by its `Disconnect`.
+    Open(ConnectionFacts),
+    /// Opened by the caller, which adopted it with [`Session::connected`].
+    /// A procedure only shares such a connection: its `Disconnect` leaves
+    /// it open for the caller's later stages. A restart still ends it.
+    Held(ConnectionFacts),
+}
+
+impl Connection {
+    /// Capabilities reported by the currently open connection.
+    fn facts(self) -> Option<ConnectionFacts> {
+        match self {
+            Self::Open(facts) | Self::Held(facts) => Some(facts),
+            Self::Closed | Self::Restarting { .. } => None,
+        }
+    }
 }
 
 impl Session {
@@ -386,28 +409,28 @@ impl Session {
 
     /// Adopt a connection opened and prepared outside the interpreter.
     pub fn connected(&mut self, facts: ConnectionFacts) {
-        self.connection = Some(facts);
-        self.held = true;
+        self.connection = Connection::Held(facts);
     }
 
     /// Whether the session holds an open connection.
     pub fn is_connected(&self) -> bool {
-        self.connection.is_some()
+        self.connection.facts().is_some()
     }
 }
 
 impl<D: DeviceManagement> Target<'_, D> {
     pub(crate) async fn connect(&mut self) -> Outcome<ConnectionFacts> {
-        if let Some(facts) = self.session.connection {
+        if let Some(facts) = self.session.connection.facts() {
             return Ok(facts);
         }
 
-        if let Some(milliseconds) = self.session.restart_wait.take() {
+        // The wait is spent once, also where the connect then fails.
+        if let Connection::Restarting { milliseconds } = std::mem::take(&mut self.session.connection) {
             self.device.delay(milliseconds).await;
         }
 
         let facts = self.device.connect(false, &self.session.credential).await?;
-        self.session.connection = Some(facts);
+        self.session.connection = Connection::Open(facts);
         device_mask_id(self.device, facts).await?;
 
         // A secured session agrees on its sequence number before any
@@ -430,9 +453,8 @@ impl<D: DeviceManagement> Target<'_, D> {
     // TODO: count the time controls without device traffic take against
     // the wait.
     async fn restarting(&mut self, seconds: u32) -> Outcome {
-        self.session.held = false;
         self.disconnect().await?;
-        self.session.restart_wait = Some(seconds * 1000);
+        self.session.connection = Connection::Restarting { milliseconds: seconds * 1000 };
 
         Ok(())
     }
@@ -443,9 +465,9 @@ impl<D: DeviceManagement> Target<'_, D> {
     // TODO: authorize again on the next connect with the last key, for
     // masks with access levels.
     pub(crate) async fn disconnect(&mut self) -> Outcome {
-        self.session.held = false;
-
-        if self.session.connection.take().is_some() {
+        // A device still restarting keeps its wait: nothing is open.
+        if self.session.is_connected() {
+            self.session.connection = Connection::Closed;
             self.device.disconnect().await?;
         }
 
@@ -459,7 +481,7 @@ impl<D: DeviceManagement> Target<'_, D> {
     }
 
     pub(crate) fn max_apdu(&self) -> u16 {
-        self.session.connection.map_or(15, |facts| facts.max_apdu)
+        self.session.connection.facts().map_or(15, |facts| facts.max_apdu)
     }
 }
 
@@ -518,7 +540,7 @@ impl<D: DeviceManagement> Target<'_, D> {
             return Err(ExecutionError { kind: failure.kind, control: index, message: failure.message });
         }
 
-        Ok(Executed { connection_open: context.target.session.connection.is_some() })
+        Ok(Executed { connection_open: context.target.session.is_connected() })
     }
 }
 
@@ -623,7 +645,7 @@ async fn run<D: DeviceManagement>(context: &mut Context<'_, '_, D>, control: &Co
             context.target.connect().await?;
         }
         // The caller's connection outlives the procedure's use of it.
-        LoadControl::LdCtrlDisconnect(_) if context.target.session.held => {}
+        LoadControl::LdCtrlDisconnect(_) if matches!(context.target.session.connection, Connection::Held(_)) => {}
         LoadControl::LdCtrlDisconnect(_) => context.target.disconnect().await?,
         // A restarting device drops its connection; the next control
         // reconnects once the restart time has passed.
