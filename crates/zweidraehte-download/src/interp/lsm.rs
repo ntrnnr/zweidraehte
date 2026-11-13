@@ -279,7 +279,7 @@ async fn memory_mapped<D: DeviceManagement>(context: &mut Context<'_, '_, D>, ev
         context.target.device.delay(POLL_INTERVAL_MS).await;
         waited += POLL_INTERVAL_MS;
 
-        let state = context.target.device.read_memory(MemorySpace::Standard, status.start(), 1, false).await?[0];
+        let state = context.target.read_memory(MemorySpace::Standard, status.start(), 1).await?[0];
         if state == wanted {
             return Ok(());
         }

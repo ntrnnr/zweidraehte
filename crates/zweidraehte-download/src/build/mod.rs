@@ -73,6 +73,9 @@ pub struct OnlineFacts {
     /// device configured across another medium takes its open-medium domain
     /// from the procedure.
     pub local_medium: Option<zweidraehte_project::Medium>,
+    /// How the device says it is managed, where its mask leaves that to
+    /// the device. An unload procedure is built for it.
+    pub management_style: Option<ManagementStyle>,
 }
 
 /// A finished build.
@@ -296,14 +299,18 @@ pub fn build_unload(input: &BuildInput<'_>) -> Result<Option<Procedure>, BuildEr
     let context = Context {
         input: *input,
         options: input.options,
-        style: input.profile.build_management_style(
-            input.access,
-            input
-                .device
-                .applications
-                .first()
-                .map_or(zweidraehte_ets_files::product::LoadProcedureStyle::Default, |first| first.load_style),
-        ),
+        // An unload works on the device as it is, not as a download would
+        // leave it: where the device says how it is managed, that decides.
+        style: input.online.management_style.unwrap_or_else(|| {
+            input.profile.build_management_style(
+                input.access,
+                input
+                    .device
+                    .applications
+                    .first()
+                    .map_or(zweidraehte_ets_files::product::LoadProcedureStyle::Default, |first| first.load_style),
+            )
+        }),
         image: Image::new(),
         procedure: None,
         require_restart: false,

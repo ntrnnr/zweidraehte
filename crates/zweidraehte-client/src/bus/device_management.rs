@@ -38,9 +38,9 @@ enum Link {
     Closed,
     /// A transport connection.
     Connected(DeviceConnection),
-    /// A connectionless session: requests go out as individually addressed
-    /// telegrams without a transport connection, secured by the bus's
-    /// connectionless session where the credential is secure.
+    /// Individually addressed management telegrams without a transport connection.
+    /// After synchronization the bus can secure them through its connectionless
+    /// session.
     Connectionless,
 }
 
@@ -53,6 +53,9 @@ pub struct BusDeviceManagement<'a> {
     bus: &'a KnxBus,
     address: IndividualAddress,
     link: Link,
+    /// Credential pending synchronization. Requests use plaintext until
+    /// `synchronize` installs the credential.
+    securing: Option<LinkCredential>,
     /// Maximum wrapped APDU size allowed by the interface, target and any known
     /// coupler limits.
     frame_apdu: u16,
@@ -74,6 +77,7 @@ impl<'a> BusDeviceManagement<'a> {
             bus,
             address,
             link: Link::Closed,
+            securing: None,
             frame_apdu: SHORT_FRAME_APDU,
             envelope: 0,
             max_apdu: SHORT_FRAME_APDU,
@@ -127,6 +131,8 @@ impl<'a> BusDeviceManagement<'a> {
     }
 
     async fn close_link(&mut self) -> Result<(), BusError> {
+        self.securing = None;
+
         match std::mem::replace(&mut self.link, Link::Closed) {
             Link::Closed => Ok(()),
             Link::Connected(connection) => connection.close().await,
@@ -244,59 +250,54 @@ fn access_error(error: BusError) -> AccessError {
 // ================================================================================
 
 impl DeviceManagement for BusDeviceManagement<'_> {
+    /// The link opens plain whatever the credential: the device is
+    /// identified, and its frame length asked, before its key is used.
+    /// `synchronize` then secures it.
     async fn connect(&mut self, connectionless: bool, credential: &Credential) -> AccessResult<ConnectionFacts> {
         let under = link_credential(credential)?;
+        let short = |descriptor: &[u8]| match descriptor {
+            [high, low, ..] => Ok(u16::from_be_bytes([*high, *low])),
+            _ => Err(AccessError::new(AccessErrorKind::Failed, "device descriptor 0 is shorter than two octets")),
+        };
 
         if connectionless {
-            // A secured device is synchronized as the session opens, so a
-            // key it does not hold fails here, as a connection's would.
             let network = self.bus.network_management();
-            network.open_session_under(self.address, under).await.map_err(access_error)?;
 
-            let descriptor = match network.device_descriptor_read(self.address, 0).await {
-                Ok(descriptor) => descriptor,
-                Err(error) => {
-                    let _ = network.close_session().await;
-
-                    return Err(access_error(error));
-                }
-            };
-
-            let [high, low, ..] = descriptor[..] else {
-                let _ = network.close_session().await;
-
-                return Err(AccessError::new(
-                    AccessErrorKind::Failed,
-                    "device descriptor 0 is shorter than two octets",
-                ));
-            };
+            // No session of an earlier link may secure this one's requests.
+            network.close_session().await.map_err(access_error)?;
+            let descriptor = network.device_descriptor_read(self.address, 0).await.map_err(access_error)?;
+            let descriptor = short(&descriptor)?;
 
             self.link = Link::Connectionless;
+            self.securing = credential.is_secure().then_some(under);
             self.frame_apdu = SHORT_FRAME_APDU;
             self.envelope = 0;
             self.max_apdu = SHORT_FRAME_APDU;
 
-            return Ok(ConnectionFacts { descriptor: u16::from_be_bytes([high, low]), max_apdu: self.max_apdu });
+            return Ok(ConnectionFacts { descriptor, max_apdu: self.max_apdu });
         }
 
-        // A secured device's connection is synchronised as it opens.
-        let mut connection = self.bus.connect_device_under(self.address, under, false).await.map_err(access_error)?;
-        let descriptor = connection.device_descriptor_read(0).await.map_err(access_error)?;
+        let mut connection =
+            self.bus.connect_device_under(self.address, LinkCredential::Plain, false).await.map_err(access_error)?;
 
-        let descriptor = match descriptor.as_slice() {
-            [high, low, ..] => u16::from_be_bytes([*high, *low]),
-            _ => {
-                return Err(AccessError::new(
-                    AccessErrorKind::Failed,
-                    "device descriptor 0 is shorter than two octets",
-                ));
+        let descriptor = match connection.device_descriptor_read(0).await.map_err(access_error).and_then(|d| short(&d))
+        {
+            Ok(descriptor) => descriptor,
+            Err(error) => {
+                let _ = connection.close().await;
+
+                return Err(error);
             }
         };
 
         self.frame_apdu = self.negotiate_apdu(&mut connection, descriptor).await;
-        self.envelope = if connection.is_secure_management() { secure::OVERHEAD as u16 } else { 0 };
+
+        // What the connection carries is reported as it will be once it
+        // is secured, so that the facts hold for the whole connection.
+        self.envelope = if credential.is_secure() { secure::OVERHEAD as u16 } else { 0 };
         self.max_apdu = self.carried();
         self.link = Link::Connected(connection);
+        self.securing = credential.is_secure().then_some(under);
         self.verify_mode = false;
 
         Ok(ConnectionFacts { descriptor, max_apdu: self.max_apdu })
@@ -362,9 +363,33 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         !matches!(self.link, Link::Closed)
     }
 
-    /// The bus synchronises a secured connection or connectionless session
-    /// when it opens it, so there is nothing left to do here.
+    /// Synchronize the link using the credential supplied at connect time. A
+    /// synchronization timeout closes the transport connection. If an earlier
+    /// unanswered plaintext request already closed it, reopen it with the secure
+    /// credential.
     async fn synchronize(&mut self) -> AccessResult<()> {
+        let Some(under) = self.securing.take() else { return Ok(()) };
+
+        let secured = match &mut self.link {
+            Link::Closed => return Err(AccessError::new(AccessErrorKind::Failed, "no connection is open")),
+            Link::Connected(connection) => match connection.secure(under.clone()).await {
+                Err(BusError::TransportClosed) => {
+                    self.bus.connect_device_under(self.address, under, false).await.map(|reopened| {
+                        self.link = Link::Connected(reopened);
+                    })
+                }
+                secured => secured,
+            },
+            Link::Connectionless => {
+                self.bus.network_management().open_session_under(self.address, under).await.map(|_| ())
+            }
+        };
+        if let Err(error) = secured {
+            let _ = self.close_link().await;
+
+            return Err(access_error(error));
+        }
+
         Ok(())
     }
 

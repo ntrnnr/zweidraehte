@@ -134,6 +134,15 @@ pub(crate) enum BusCommand {
         under: LinkCredential,
         tx: oneshot::Sender<Result<TlOpenResult>>,
     },
+    /// Enable Data Secure on an existing plaintext connection using `under`. Earlier
+    /// requests remain plaintext. An already-secure connection or a plaintext
+    /// credential requires no change.
+    TlSecure {
+        connection: ConnectionId,
+        force_sync: bool,
+        under: LinkCredential,
+        tx: oneshot::Sender<Result<TlOpenResult>>,
+    },
     /// Connected request on the open transport connection. The frame was
     /// built with `Tpci::DataConnected(0)`; the task stamps the live
     /// sequence number. Completion selects transport acknowledgement or a
@@ -170,6 +179,7 @@ pub(crate) enum BusCommand {
 /// The link retains its chosen entry for its entire lifetime, including
 /// synchronization and freshness checks. A caller can try a candidate credential
 /// without replacing the device's keyring entry.
+#[derive(Clone)]
 pub(crate) enum LinkCredential {
     /// Use the peer's keyring entry, or plaintext if there is no entry.
     Keyring,
@@ -206,6 +216,17 @@ pub(crate) struct TlOpenResult {
     /// receiver-side `LastValidSeqNr` representation used by a live S-AL. A
     /// plain connection or one reusing a fresh sync has no new wire value.
     pub remote_next_sequence: Option<u64>,
+}
+
+/// Next step after setting up the transport connection's secure channel.
+enum Securing {
+    /// Connection setup is complete.
+    Resolved,
+    /// Wait for the peer's synchronization response before completing connection
+    /// setup.
+    Synchronize,
+    /// Secure channel setup failed. Close the transport connection.
+    Abort,
 }
 
 /// Which secured exchange a sync establishes.
@@ -585,6 +606,37 @@ impl<C: KnxConnector> BusTask<C> {
                 self.execute_tl(result, None).await?;
             }
 
+            BusCommand::TlSecure { connection, force_sync, under, tx } => {
+                if self.connection != Some(connection) || self.tl.state != ConnectionState::OpenIdle {
+                    let _ = tx.send(Err(Error::TransportClosed));
+
+                    return Ok(());
+                }
+
+                if self.tl_security.is_some() {
+                    let _ =
+                        tx.send(Ok(TlOpenResult { connection, secure_management: true, remote_next_sequence: None }));
+
+                    return Ok(());
+                }
+
+                // From here on this is the open of a secured connection,
+                // only later: the same pending state, the same outcomes.
+                let dest = self.tl.remote_addr;
+                let entry = self.link_entry(dest, under);
+                self.pending = Some(Pending::TlOpen { dest, force_sync, entry, tx });
+
+                let follow_up = match self.secure_pending_open() {
+                    Securing::Resolved => None,
+                    Securing::Synchronize => self.start_secure_sync(dest, SyncScope::Transport).await?,
+                    Securing::Abort => self.disconnect_transition(),
+                };
+
+                if let Some(result) = follow_up {
+                    self.execute_tl(result, None).await?;
+                }
+            }
+
             BusCommand::TlRequest { connection, frame, completion, tx } => {
                 if self.connection != Some(connection) {
                     let _ = tx.send(Err(Error::TransportClosed));
@@ -604,6 +656,7 @@ impl<C: KnxConnector> BusTask<C> {
 
                 if self.tl_security.is_none() {
                     let _ = tx.send(Err(Error::SecurityMissingKey));
+
                     return Ok(());
                 }
 
@@ -1268,57 +1321,11 @@ impl<C: KnxConnector> BusTask<C> {
                             if let Some(Pending::TlOpen { dest, tx, .. }) = self.pending.take() {
                                 let _ = tx.send(Err(Error::TransportConnectFailed(dest)));
                             }
-                        } else if let Some(Pending::TlOpen { force_sync, entry, .. }) = &self.pending {
-                            // A secure management connection is not exposed until
-                            // both peers have established their sequence state.
-                            // Only an immediately preceding sync of this exact
-                            // credential may suppress another wire exchange.
-                            let channel = entry.as_ref().map_or(Ok(None), |entry| self.security.make_channel(entry));
-
-                            match channel {
-                                Ok(Some(channel)) => {
-                                    let entry = entry.clone().expect("a channel is made from an entry");
-                                    let reuse_recent_sync = !*force_sync && self.security.has_fresh_sync(&entry);
-
-                                    self.tl_security = Some(channel);
-                                    self.tl_entry = Some(entry);
-
-                                    if reuse_recent_sync {
-                                        log::debug!("reusing a recently synchronized secure credential");
-
-                                        if let Some(Pending::TlOpen { tx, .. }) = self.pending.take() {
-                                            let _ = tx.send(Ok(TlOpenResult {
-                                                connection: self.connection.expect("open attempt has an identity"),
-                                                secure_management: true,
-                                                remote_next_sequence: None,
-                                            }));
-                                        }
-                                    } else {
-                                        start_sync_after_transition = true;
-                                    }
-                                }
-                                Ok(None) => {
-                                    if let Some(Pending::TlOpen { tx, .. }) = self.pending.take() {
-                                        let _ = tx.send(Ok(TlOpenResult {
-                                            connection: self.connection.expect("open attempt has an identity"),
-                                            secure_management: false,
-                                            remote_next_sequence: None,
-                                        }));
-                                    }
-                                }
-                                Err(SecureError::MissingKey) => {
-                                    if let Some(Pending::TlOpen { tx, .. }) = self.pending.take() {
-                                        let _ = tx.send(Err(Error::SecurityMissingKey));
-                                    }
-                                    abort_connection = true;
-                                }
-                                Err(e) => {
-                                    log::error!("secure channel setup failed: {e}");
-                                    if let Some(Pending::TlOpen { tx, .. }) = self.pending.take() {
-                                        let _ = tx.send(Err(Error::SecurityMissingKey));
-                                    }
-                                    abort_connection = true;
-                                }
+                        } else {
+                            match self.secure_pending_open() {
+                                Securing::Resolved => {}
+                                Securing::Synchronize => start_sync_after_transition = true,
+                                Securing::Abort => abort_connection = true,
                             }
                         }
                     }
@@ -1333,8 +1340,10 @@ impl<C: KnxConnector> BusTask<C> {
                                 self.fail_secure_sync(Error::NegativeConfirmation);
                                 abort_connection = true;
                             }
+
                             continue;
                         }
+
                         if !success {
                             if let Some(pending) = self.pending.take() {
                                 pending.fail(Error::NegativeConfirmation);
@@ -1471,6 +1480,63 @@ impl<C: KnxConnector> BusTask<C> {
 
         if self.tl_sync.as_ref().is_some_and(|sync| sync.scope == SyncScope::Transport) {
             self.tl_sync = None;
+        }
+    }
+
+    /// Initialize the secure channel for a pending transport connection. Complete
+    /// the open immediately when no further synchronization is required.
+    ///
+    /// A secure management connection is not exposed until both peers have
+    /// established their sequence state. Only an immediately preceding
+    /// sync of this exact credential may suppress another wire exchange.
+    fn secure_pending_open(&mut self) -> Securing {
+        let Some(Pending::TlOpen { force_sync, entry, .. }) = &self.pending else {
+            return Securing::Resolved;
+        };
+
+        let force_sync = *force_sync;
+        let entry = entry.clone();
+        let connection = self.connection.expect("open attempt has an identity");
+        let resolve = |pending: &mut Option<Pending>, result: Result<bool>| {
+            if let Some(Pending::TlOpen { tx, .. }) = pending.take() {
+                let _ = tx.send(result.map(|secure_management| TlOpenResult {
+                    connection,
+                    secure_management,
+                    remote_next_sequence: None,
+                }));
+            }
+        };
+
+        match entry.as_ref().map_or(Ok(None), |entry| self.security.make_channel(entry)) {
+            Ok(Some(channel)) => {
+                let entry = entry.expect("a channel is made from an entry");
+                let reuse_recent_sync = !force_sync && self.security.has_fresh_sync(&entry);
+
+                self.tl_security = Some(channel);
+                self.tl_entry = Some(entry);
+
+                if reuse_recent_sync {
+                    log::debug!("reusing a recently synchronized secure credential");
+                    resolve(&mut self.pending, Ok(true));
+
+                    Securing::Resolved
+                } else {
+                    Securing::Synchronize
+                }
+            }
+            Ok(None) => {
+                resolve(&mut self.pending, Ok(false));
+                Securing::Resolved
+            }
+            Err(error) => {
+                if !matches!(error, SecureError::MissingKey) {
+                    log::error!("secure channel setup failed: {error}");
+                }
+
+                resolve(&mut self.pending, Err(Error::SecurityMissingKey));
+
+                Securing::Abort
+            }
         }
     }
 

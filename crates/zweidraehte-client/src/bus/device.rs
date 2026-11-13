@@ -148,6 +148,30 @@ impl DeviceConnection {
         self.last_security_sync_remote_sequence
     }
 
+    /// Enable Data Secure on an existing plaintext connection using `under`. Earlier
+    /// requests, including device identification, use plaintext. Subsequent requests
+    /// use the synchronized channel.
+    ///
+    /// A plaintext credential or an already-secure connection needs no handshake. An
+    /// unanswered synchronization closes the connection.
+    #[cfg(feature = "download")]
+    pub(crate) async fn secure(&mut self, under: driver::LinkCredential) -> Result<()> {
+        let result = driver::request(&self.cmd_tx, |tx| BusCommand::TlSecure {
+            connection: self.connection,
+            force_sync: false,
+            under,
+            tx,
+        })
+        .await??;
+        self.secure_management = result.secure_management;
+
+        if result.remote_next_sequence.is_some() {
+            self.last_security_sync_remote_sequence = result.remote_next_sequence;
+        }
+
+        Ok(())
+    }
+
     // ========================================================================
     // Request plumbing
     // ========================================================================

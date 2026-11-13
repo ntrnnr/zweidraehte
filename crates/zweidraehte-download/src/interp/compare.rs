@@ -193,7 +193,7 @@ pub(super) async fn compare_mem<D: DeviceManagement>(
 
     // TODO: the cached-value FIFO for `AllowCachedValue`.
     poll(context, &check, &comparison, async move |context: &mut Context<'_, '_, D>| {
-        Ok(context.target.device.read_memory(space, address, size, false).await?)
+        Ok(context.target.read_memory(space, address, size).await?)
     })
     .await
 }

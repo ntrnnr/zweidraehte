@@ -286,6 +286,30 @@ impl MasterData {
             .filter(|name| !name.is_empty())
     }
 
+    /// Whether a device of manufacturer `device` takes a program of
+    /// manufacturer `program`: the same manufacturer, or two that this
+    /// Master Data puts into one compatibility group. A manufacturer it
+    /// does not list, or lists without a group, is compatible with itself
+    /// only.
+    pub fn manufacturers_compatible(&self, device: u16, program: u16) -> bool {
+        if device == program {
+            return true;
+        }
+
+        let group = |number: u16| {
+            let id = format!("M-{number:04X}");
+            self.root
+                .master_data
+                .manufacturers
+                .as_ref()?
+                .manufacturers
+                .iter()
+                .find(|manufacturer| manufacturer.id == id)?
+                .compatibility_group
+        };
+        group(device).is_some_and(|device| group(program) == Some(device))
+    }
+
     /// Fixed wire width of a property data type declared by master data.
     /// Variable-length PDTs intentionally return `None`.
     pub fn property_data_type_size(&self, token: &str) -> Option<u32> {
@@ -379,12 +403,13 @@ struct Manufacturers {
     manufacturers: Vec<MasterManufacturer>,
 }
 
-/// Stable manufacturer identity and its human-readable catalogue name.
+/// Stable manufacturer identity, its human-readable catalogue name and
+/// the group of manufacturers whose devices and programs go together.
 ///
 /// Master Data carries considerably more manufacturer-owned material below
 /// this element. It is intentionally omitted here: resolving catalogue labels
-/// needs only these required attributes, and Serde ignores the unrelated
-/// nested tables.
+/// and compatibility needs only these attributes, and Serde ignores the
+/// unrelated nested tables.
 #[derive(Debug, Clone, Deserialize)]
 struct MasterManufacturer {
     #[serde(rename = "@Id")]
@@ -392,6 +417,9 @@ struct MasterManufacturer {
 
     #[serde(rename = "@Name")]
     name: String,
+
+    #[serde(rename = "@CompatibilityGroup", default)]
+    compatibility_group: Option<u32>,
 }
 
 /// Global standard property catalogue.
@@ -1550,6 +1578,31 @@ mod tests {
         assert_eq!(master.manufacturer_name("M-000C"), Some("Merten"));
         assert_eq!(master.manufacturer_name("M-0083"), Some("MDT technologies"));
         assert_eq!(master.manufacturer_name("M-FFFF"), None);
+    }
+
+    #[test]
+    fn manufacturers_of_one_compatibility_group_are_compatible() {
+        let xml = r#"<KNX xmlns="http://knx.org/xml/project/23">
+  <MasterData Id="MD-1" Version="278">
+    <Manufacturers>
+      <Manufacturer Id="M-011A" Name="First" KnxManufacturerId="282" CompatibilityGroup="281" />
+      <Manufacturer Id="M-011B" Name="Second" KnxManufacturerId="283" CompatibilityGroup="281" />
+      <Manufacturer Id="M-011C" Name="Third" KnxManufacturerId="284" CompatibilityGroup="7" />
+      <Manufacturer Id="M-0083" Name="Alone" KnxManufacturerId="131" />
+    </Manufacturers>
+  </MasterData>
+</KNX>"#;
+        let master: MasterData = xml.parse().expect("manufacturer directory parses");
+
+        assert!(master.manufacturers_compatible(0x011A, 0x011B));
+        assert!(master.manufacturers_compatible(0x011B, 0x011A));
+        assert!(!master.manufacturers_compatible(0x011A, 0x011C), "another group");
+        assert!(!master.manufacturers_compatible(0x011A, 0x0083), "no group");
+
+        // Any manufacturer is compatible with itself, listed or not.
+        assert!(master.manufacturers_compatible(0x0083, 0x0083));
+        assert!(master.manufacturers_compatible(0xFFFF, 0xFFFF));
+        assert!(!master.manufacturers_compatible(0xFFFE, 0xFFFF));
     }
 
     #[test]

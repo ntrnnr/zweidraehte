@@ -26,7 +26,7 @@ use crate::access::{
 };
 use crate::image::Image;
 use crate::procedure::{Control, InternalAction, Procedure, ToleranceScope};
-use crate::profile::DeviceProfile;
+use crate::profile::{DeviceAccess, DeviceProfile, ManagementStyle, ResourceName};
 
 // ================================================================================
 // Errors
@@ -192,10 +192,7 @@ impl<'a, D: DeviceManagement> Target<'a, D> {
 
         let object = match location.space() {
             AddressSpace::StandardMemory => {
-                return Ok(self
-                    .device
-                    .read_memory(crate::access::MemorySpace::Standard, location.start(), length, false)
-                    .await?);
+                return Ok(self.read_memory(crate::access::MemorySpace::Standard, location.start(), length).await?);
             }
             AddressSpace::SystemProperty => ObjectSelector::Index(location.object()),
             AddressSpace::AppProperty => {
@@ -245,6 +242,91 @@ impl<'a, D: DeviceManagement> Target<'a, D> {
 
         Ok(())
     }
+}
+
+/// How the device behind a fresh connection says it is managed.
+///
+/// A mask whose `ManagementStyle` resource is a place in the device (the
+/// BCU 2 masks: one byte of memory) leaves the style to the device: load
+/// state machines where the byte is zero, simple management otherwise. A
+/// device that does not answer the read counts as managed by load state
+/// machines. Every connection to such a device asks.
+///
+/// The style decides which of the mask's resources exist: on those masks
+/// the application's and the tables' load controls and statuses are
+/// declared for load state machines only.
+///
+/// The byte is read as any memory resource is (`read_device_memory`). A
+/// device that refuses the read counts as load state machines.
+///
+/// The question is asked before a secured connection synchronises, so in
+/// plain: a device in secure mode refuses it and counts as load state
+/// machines, and one reached under a key while its security mode is off
+/// answers.
+///
+/// `None` for a mask that states its style as a constant, or not at all.
+pub async fn management_style<D: DeviceManagement>(
+    device: &mut D,
+    profile: &DeviceProfile,
+    max_apdu: u16,
+) -> Option<ManagementStyle> {
+    let resource = profile.resource(ResourceName::ManagementStyle, DeviceAccess::Remote, None)?;
+    let location = resource.location.filter(|location| location.space() != crate::AddressSpace::Constant)?;
+
+    // TODO: a style kept in a property; every mask that leaves the style
+    // to the device keeps it in memory.
+    let value = match location.space() {
+        crate::AddressSpace::StandardMemory => read_device_memory(
+            device,
+            profile,
+            max_apdu,
+            crate::access::MemorySpace::Standard,
+            location.start(),
+            resource.length.max(1),
+        )
+        .await
+        .ok(),
+        _ => None,
+    };
+
+    Some(match value.as_deref() {
+        Some([style, ..]) if *style != 0 => ManagementStyle::Simple,
+        _ => ManagementStyle::LoadStateMachine,
+    })
+}
+
+/// Read `count` octets of device memory at `address` by the memory service
+/// the device and the connection call for.
+///
+/// A device with extended memory services is read by them once the
+/// connection carries more than a standard frame, and wherever the range
+/// ends beyond 64 KiB, which the standard service cannot address. In a
+/// standard frame the standard service is used, which carries more octets
+/// there. The extended service addresses all of memory by number, so user
+/// memory is not a space of its own there.
+///
+/// Writes do not come through here: a device with extended memory
+/// services is written by them whatever the frame carries, and a
+/// verifying write reads back by the service it wrote with.
+pub(crate) async fn read_device_memory<D: DeviceManagement>(
+    device: &mut D,
+    profile: &DeviceProfile,
+    max_apdu: u16,
+    space: crate::access::MemorySpace,
+    address: u32,
+    count: u32,
+) -> AccessResult<Vec<u8>> {
+    use crate::access::MemorySpace;
+
+    let beyond_standard = u64::from(address) + u64::from(count) > 0x1_0000;
+    let extended = profile.supports_memory_extended_services() && (max_apdu > 15 || beyond_standard);
+
+    let space = match space {
+        MemorySpace::User if extended => MemorySpace::Standard,
+        space => space,
+    };
+
+    device.read_memory(space, address, count, extended).await
 }
 
 /// The exact mask ID of the device a fresh connection reached.
@@ -384,6 +466,10 @@ pub struct Session {
     pub(crate) device_control: Option<Option<u8>>,
     /// How the session's connections are secured.
     pub(crate) credential: Credential,
+    /// How the device says it is managed, where its mask leaves that to
+    /// the device ([`management_style`]). It selects which of the mask's
+    /// resources the device has.
+    pub(crate) management_style: Option<ManagementStyle>,
 }
 
 /// The session's management connection and who closes it.
@@ -453,15 +539,10 @@ impl<D: DeviceManagement> Target<'_, D> {
         let facts = self.device.connect(false, &self.session.credential).await?;
         self.session.connection = Connection::Open(facts);
         device_mask_id(self.device, facts).await?;
+        self.session.management_style = management_style(self.device, self.profile, facts.max_apdu).await;
 
         // A secured session agrees on its sequence number before any
         // procedure service.
-        //
-        // The BCU 2 masks' `ManagementStyle` resource (memory 0115h, the
-        // user save routine pointer) is intentionally not read here: the
-        // image's management style is fixed when it is built, so nothing
-        // would use the value, and a device in Data Secure mode refuses a
-        // plain read of it anyway.
         if self.session.is_secure() {
             self.device.synchronize().await?;
         }
@@ -501,8 +582,39 @@ impl<D: DeviceManagement> Target<'_, D> {
         Ok(())
     }
 
+    /// Current APDU limit, including any fallback to shorter frames since connection
+    /// setup.
     pub(crate) fn max_apdu(&self) -> u16 {
-        self.session.connection.facts().map_or(15, |facts| facts.max_apdu)
+        let opened = self.session.connection.facts().map_or(15, |facts| facts.max_apdu);
+        self.device.carried_apdu().map_or(opened, |carried| carried.min(opened))
+    }
+
+    /// Read device memory by the service this device and connection call
+    /// for (`read_device_memory`).
+    pub(crate) async fn read_memory(
+        &mut self,
+        space: crate::access::MemorySpace,
+        address: u32,
+        count: u32,
+    ) -> AccessResult<Vec<u8>> {
+        let max_apdu = self.max_apdu();
+        read_device_memory(self.device, self.profile, max_apdu, space, address, count).await
+    }
+
+    /// Write `data` to device memory, verified or not: by the extended
+    /// memory service where the device has it, whatever a frame carries.
+    /// It is for single values a task sets outside a load procedure; the
+    /// procedure's own writes split, compare and verify in
+    /// `Context::write_memory`.
+    pub(crate) async fn write_memory(
+        &mut self,
+        space: crate::access::MemorySpace,
+        address: u32,
+        data: &[u8],
+        verify: bool,
+    ) -> AccessResult<()> {
+        let extended = self.profile.supports_memory_extended_services();
+        self.device.write_memory(space, address, data, verify, extended).await
     }
 }
 

@@ -108,6 +108,10 @@ struct Fake {
     max_apdu: u16,
     /// The longest APDU the tool's interface sends.
     interface_apdu: u16,
+    /// Maximum APDU size that reaches the simulated device. Drop longer frames to
+    /// simulate a route with an unreported limit.
+    passes: Option<u16>,
+    sending: u16,
     /// The individual address the tool's interface sends from.
     interface_address: Option<IndividualAddress>,
     /// The couplers that answer, by address: each one's descriptor and
@@ -116,6 +120,8 @@ struct Fake {
     /// Coupler selected for the current management request.
     asked: Option<IndividualAddress>,
     calls: Vec<String>,
+    /// Whether each memory call used the extended service, in order.
+    extended: Vec<bool>,
 }
 
 impl Fake {
@@ -132,10 +138,13 @@ impl Fake {
             open: false,
             max_apdu: 15,
             interface_apdu: 254,
+            passes: None,
+            sending: 15,
             interface_address: None,
             couplers: HashMap::new(),
             asked: None,
             calls: Vec::new(),
+            extended: Vec::new(),
         }
     }
 
@@ -170,18 +179,9 @@ impl DeviceManagement for Fake {
             Credential::Secure { key, .. } => format!("credential key {:02x}", key.as_slice()[0]),
         });
         self.calls.push("connect".into());
-
         self.credential = credential.clone();
-
-        // A secured connection synchronises under its key; a device
-        // answers only the key it holds.
-        if let Credential::Secure { key, .. } = &self.credential
-            && self.device_key.as_ref().map(|device| device.as_slice()) != Some(key.as_slice())
-        {
-            return Err(AccessError::new(AccessErrorKind::NoSecureResponse, "no sync response"));
-        }
-
         self.open = true;
+        self.sending = self.max_apdu;
 
         Ok(ConnectionFacts { descriptor: self.descriptor, max_apdu: self.max_apdu })
     }
@@ -196,6 +196,8 @@ impl DeviceManagement for Fake {
 
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
         self.calls.push(format!("limit {max_apdu}"));
+        self.sending = max_apdu;
+
         max_apdu
     }
 
@@ -260,6 +262,18 @@ impl DeviceManagement for Fake {
     }
 
     async fn synchronize(&mut self) -> AccessResult<()> {
+        // A secured connection synchronises under its key; a device
+        // answers only the key it holds.
+        if self.credential.is_secure() {
+            self.calls.push("synchronize".into());
+        }
+
+        if let Credential::Secure { key, .. } = &self.credential
+            && self.device_key.as_ref().map(|device| device.as_slice()) != Some(key.as_slice())
+        {
+            return Err(AccessError::new(AccessErrorKind::NoSecureResponse, "no sync response"));
+        }
+
         Ok(())
     }
 
@@ -268,9 +282,15 @@ impl DeviceManagement for Fake {
         _space: MemorySpace,
         address: u32,
         count: u32,
-        _extended: bool,
+        extended: bool,
     ) -> AccessResult<Vec<u8>> {
+        self.extended.push(extended);
         self.calls.push(format!("read {address:#x} {count}"));
+
+        if self.passes.is_some_and(|passes| self.sending > passes) {
+            return Err(AccessError::new(AccessErrorKind::Failed, "no answer"));
+        }
+
         Ok((address..address + count).map(|at| self.memory.get(&at).copied().unwrap_or(0)).collect())
     }
 
@@ -280,10 +300,16 @@ impl DeviceManagement for Fake {
         address: u32,
         data: &[u8],
         _verify: bool,
-        _extended: bool,
+        extended: bool,
     ) -> AccessResult<()> {
+        self.extended.push(extended);
+
         let bytes: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
         self.calls.push(format!("write {address:#x} {bytes}"));
+
+        if self.passes.is_some_and(|passes| self.sending > passes) {
+            return Err(AccessError::new(AccessErrorKind::Failed, "no answer"));
+        }
 
         for (offset, byte) in data.iter().enumerate() {
             self.memory.insert(address + offset as u32, *byte);
@@ -720,6 +746,20 @@ fn a_coupler_without_a_routing_length_is_asked_for_its_own_apdu_length() {
 }
 
 #[test]
+fn a_device_that_cannot_say_what_it_is_has_no_address_on_record() {
+    // A System 300 device names its exact mask in a property, which this
+    // one does not have.
+    let catalog = catalog("", "");
+    let mut target = Fake::new(0x0300);
+    let outcome = load(&catalog, &mut target, &mut NoCallbacks);
+
+    assert!(matches!(outcome.result, Err(LoadError::Access(_))), "{:?}", outcome.result);
+
+    // Something answered at the address; which device is not known.
+    assert!(!outcome.state.individual_address_loaded);
+}
+
+#[test]
 fn an_unknown_mask_stops_after_the_connection() {
     let catalog = catalog("", "");
     let mut target = Fake::new(0x0701);
@@ -775,6 +815,34 @@ fn another_manufacturers_device_is_refused_before_building() {
     let mut target = Fake::new(0x0012);
     target.properties.insert((0, 12), vec![0x00, 0xFA]);
     load(&catalog, &mut target, &mut NoCallbacks).result.expect("the manufacturers agree");
+}
+
+#[test]
+fn a_device_of_the_programs_compatibility_group_is_loaded() {
+    // Master Data groups the program's manufacturer 00FA with 00FB and
+    // leaves 00FC to itself.
+    const GROUPS: &str = r#"<Manufacturers>
+      <Manufacturer Id="M-00FA" Name="Program" KnxManufacturerId="250" CompatibilityGroup="250"/>
+      <Manufacturer Id="M-00FB" Name="Sibling" KnxManufacturerId="251" CompatibilityGroup="250"/>
+      <Manufacturer Id="M-00FC" Name="Stranger" KnxManufacturerId="252"/>
+    </Manufacturers><MaskVersions>"#;
+
+    let xml = MASTER_DATA
+        .replace("<MaskVersions>", GROUPS)
+        .replace("{features}", "")
+        .replace("{resources}", MANUFACTURER_RESOURCE);
+    let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 12), vec![0x00, 0xFB]);
+    load(&catalog, &mut target, &mut NoCallbacks).result.expect("the manufacturers share a group");
+
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 12), vec![0x00, 0xFC]);
+
+    let outcome = load(&catalog, &mut target, &mut NoCallbacks);
+
+    assert_eq!(outcome.result, Err(LoadError::IncompatibleManufacturer { device: 0x00FC, program: 0x00FA }));
 }
 
 /// The application's load state and identifier, in memory.
@@ -973,7 +1041,7 @@ fn switching_an_ip_secure_device_off_returns_its_ip_security_to_the_factory_stat
 
     // Every family the device has goes plain, a missing one is skipped,
     // and the tables return to their factory values before the mode.
-    assert_eq!(calls[reset + 4..off], [
+    assert_eq!(calls[reset + 5..off], [
         "ip family 3 off",
         "ip family 5 off",
         "ip pid 92[1] f0",
@@ -1192,6 +1260,7 @@ fn switching_security_on_tries_the_fdsk_then_writes_the_tool_key() {
     assert_eq!(reconciliation(&target)[4..], [
         "credential key f0",
         "connect",
+        "synchronize",
         "mode?",
         "mode on",
         "tool key 70",
@@ -1320,10 +1389,12 @@ fn a_secured_device_under_its_known_key_is_identified_and_checked_under_it() {
     assert_eq!(reconciliation(&target), [
         "credential key 70",
         "connect",
+        "synchronize",
         "read Index(0) pid 11",
         "disconnect",
         "credential key 70",
         "connect",
+        "synchronize",
         "mode?",
         "disconnect"
     ]);
@@ -1350,14 +1421,16 @@ fn switching_security_off_resets_the_device_to_its_fdsk_and_reloads_in_full() {
     let outcome = load_secure(false, &mut target, state, &mut NoCallbacks);
     outcome.result.expect("the plain download completes");
 
-    assert_eq!(reconciliation(&target)[8..], [
+    assert_eq!(reconciliation(&target)[10..], [
         "credential key 70",
         "connect",
+        "synchronize",
         "mode?",
         "master reset 7",
         "disconnect",
         "credential key f0",
         "connect",
+        "synchronize",
         "mode off",
         "tool key f0",
         "disconnect",
@@ -1443,13 +1516,13 @@ fn a_device_answering_under_another_key_than_recorded_stops_a_load_that_is_not_c
     // The question comes once the mode is read; nothing is written and the
     // connection is closed.
     let trial = target.calls.iter().rposition(|call| call == "credential key f0").expect("the FDSK is tried");
-    assert_eq!(target.calls[trial..], ["credential key f0", "connect", "mode?", "disconnect"]);
+    assert_eq!(target.calls[trial..], ["credential key f0", "connect", "synchronize", "mode?", "disconnect"]);
     assert!(writes(&target).is_empty());
 
     // Before that the recorded key got no answer twice, at the
     // identification and as the first key tried. The device is not
     // identified plainly in between.
-    let unanswered = ["credential key 70", "connect", "disconnect"];
+    let unanswered = ["credential key 70", "connect", "synchronize", "disconnect"];
     assert_eq!(target.calls[..trial], [unanswered, unanswered].concat());
 
     // The record still names the key the project loaded.
@@ -1468,7 +1541,15 @@ fn a_confirmed_load_of_a_device_under_another_key_installs_the_projects_tool_key
     let calls = reconciliation(&target);
     let trial = calls.iter().rposition(|call| *call == "credential key f0").expect("the FDSK is tried");
 
-    assert_eq!(calls[trial..], ["credential key f0", "connect", "mode?", "mode on", "tool key 70", "disconnect"]);
+    assert_eq!(calls[trial..], [
+        "credential key f0",
+        "connect",
+        "synchronize",
+        "mode?",
+        "mode on",
+        "tool key 70",
+        "disconnect"
+    ]);
     assert_eq!(download_credential(&target), "credential key 70");
     assert_eq!(outcome.state.loaded_key, LoadedKey::Key(TOOL_KEY.into()));
 
@@ -1826,6 +1907,35 @@ fn a_device_in_programming_mode_gets_its_address_and_leaves_programming_mode() {
         "disconnect"
     ]);
     assert!(outcome.state.individual_address_loaded);
+}
+
+#[test]
+fn a_device_of_a_mask_without_a_profile_still_gets_its_address() {
+    let mut network = Network { programming: vec![FACTORY], ..Default::default() };
+
+    // The fixture Master Data knows mask 0012 only.
+    let mut target = Fake::new(0x0701);
+
+    // The whole network configuration, as a tool asks for it.
+    let options = DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION;
+    let outcome = load_network(&mut network, &mut target, options, DeviceProgrammingState::default());
+
+    // The address stage needs nothing of the mask: the device is
+    // restarted and awaited. The application stage is the one that stops.
+    assert!(matches!(outcome.result, Err(LoadError::Profile { ref mask, .. }) if mask == "MV-0701"));
+    assert_eq!(network.calls, ["present 1.1.23", "scan", "write 1.1.23", "present 1.1.23"]);
+    assert_eq!(target.calls, [
+        "credential plain",
+        "connect",
+        "restart",
+        "disconnect",
+        "credential plain",
+        "connect",
+        "disconnect"
+    ]);
+    assert!(outcome.state.individual_address_loaded);
+    assert!(outcome.state.medium_config_loaded);
+    assert!(!outcome.state.application_program_loaded);
 }
 
 #[test]
@@ -2525,6 +2635,171 @@ fn secure_peers_that_answer_update_their_siat_entries_and_absent_ones_keep_their
 
     let siat = peered.keys.application_security().expect("security stays configured").siat();
     assert_eq!(siat, [(answering, 0xFF), (absent, 7)]);
+}
+
+#[test]
+fn a_failed_load_records_no_serial_number_for_a_device_that_had_none_on_record() {
+    // The device reports its serial number as it is identified, and then
+    // answers no memory service.
+    let failing = |state: DeviceProgrammingState| {
+        let mut target = secure_target(false, None);
+        target.passes = Some(0);
+
+        let outcome = load_secure(false, &mut target, state, &mut NoCallbacks);
+
+        assert!(target.calls.iter().any(|call| call == "read Index(0) pid 11"));
+
+        outcome.result.expect_err("the load fails");
+        outcome.state.serial_number
+    };
+
+    assert_eq!(failing(DeviceProgrammingState::default()), None);
+
+    // A number already on record stays there.
+    let recorded = DeviceProgrammingState { serial_number: Some(SERIAL), ..Default::default() };
+    assert_eq!(failing(recorded), Some(SERIAL));
+
+    // A load that completes records what it read.
+    let mut target = secure_target(false, None);
+    let outcome = load_secure(false, &mut target, DeviceProgrammingState::default(), &mut NoCallbacks);
+    outcome.result.expect("the load completes");
+
+    assert_eq!(outcome.state.serial_number, Some(SERIAL));
+}
+
+#[test]
+fn an_extended_service_that_fails_on_long_frames_is_repeated_once_on_shorter_ones() {
+    use crate::access::MemorySpace;
+
+    let catalog = catalog("", "");
+    let read = |passes: u16, extended: bool| {
+        let mut target = Fake::new(0x0012);
+        target.max_apdu = 55;
+        target.passes = Some(passes);
+
+        let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, None, false);
+        block_on(bounded.connect(false, &Credential::Plain)).expect("the device connects");
+
+        let answer = block_on(bounded.read_memory(MemorySpace::Standard, 0x4000, 1, extended));
+        (answer.is_ok(), bounded.carried_apdu(), target.calls.split_off(2))
+    };
+
+    // The connection falls back to shorter frames and keeps them.
+    let (answered, carried, calls) = read(40, true);
+
+    assert!(answered);
+    assert_eq!(carried, Some(40));
+    assert_eq!(calls, ["read 0x4000 1", "limit 40", "read 0x4000 1"]);
+
+    // It does so once: what fails on the shorter frames too has failed.
+    let (answered, carried, calls) = read(15, true);
+
+    assert!(!answered);
+    assert_eq!(carried, Some(40));
+    assert_eq!(calls, ["read 0x4000 1", "limit 40", "read 0x4000 1"]);
+
+    // A standard service is not repeated.
+    let (answered, carried, calls) = read(40, false);
+
+    assert!(!answered);
+    assert_eq!(carried, None);
+    assert_eq!(calls, ["read 0x4000 1"]);
+}
+
+#[test]
+fn a_mask_that_leaves_its_management_style_to_the_device_has_it_read() {
+    use crate::profile::{DeviceAccess, ManagementStyle, ResourceName};
+
+    // The style is one byte of memory, and the application's load status
+    // exists for load state machines only.
+    let resources = r#"<Resource Name="ManagementStyle" Access="remote">
+  <Location AddressSpace="StandardMemory" StartAddress="277"/>
+  <ResourceType Length="1"/><AccessRights Read="Runtime" Write="None"/></Resource>
+<Resource Name="ApplicationLoadStatus" Access="remote" MgmtStyle="lsm">
+  <Location AddressSpace="SystemProperty" InterfaceObjectRef="3" PropertyID="5" StartAddress="0"/>
+  <ResourceType Length="1"/><AccessRights Read="Runtime" Write="None"/></Resource>"#;
+    let catalog = catalog("", resources);
+    let configured = device(&catalog);
+    let profile = crate::build::device_profile(&catalog, "MV-0012", &configured).expect("the fixture mask resolves");
+    let style = |byte: Option<u8>| {
+        let mut target = Fake::new(0x0012);
+
+        if let Some(byte) = byte {
+            target.memory.insert(277, byte);
+        }
+
+        let style = block_on(crate::interp::management_style(&mut target, &profile, 15));
+
+        assert_eq!(target.calls, ["read 0x115 1"]);
+
+        style.expect("the mask leaves the style to the device")
+    };
+
+    assert_eq!(style(None), ManagementStyle::LoadStateMachine);
+    assert_eq!(style(Some(0)), ManagementStyle::LoadStateMachine);
+    assert_eq!(style(Some(0xFB)), ManagementStyle::Simple);
+
+    // A connection that is to be secured asks first, in plain, and
+    // synchronises after.
+    let mut target = Fake::new(0x0012);
+    target.device_key = Some(TOOL_KEY);
+
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::APPLICATION,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    block_on(super::security::reach(&mut target, request, false, &Credential::secure(TOOL_KEY, None)))
+        .expect("the device holds the key");
+
+    assert_eq!(target.calls, ["credential key 70", "connect", "read 0x115 1", "synchronize"]);
+
+    // The style decides whether the device has the load status at all.
+    let status = |style| profile.resource(ResourceName::ApplicationLoadStatus, DeviceAccess::Remote, Some(style));
+    assert!(status(ManagementStyle::LoadStateMachine).is_some());
+    assert!(status(ManagementStyle::Simple).is_none());
+
+    // A mask that names no style has none read.
+    let plain = self::catalog("", "");
+    let profile = crate::build::device_profile(&plain, "MV-0012", &configured).expect("the fixture mask resolves");
+
+    let mut target = Fake::new(0x0012);
+    assert_eq!(block_on(crate::interp::management_style(&mut target, &profile, 15)), None);
+    assert!(target.calls.is_empty());
+}
+
+#[test]
+fn memory_is_read_by_the_extended_service_beyond_a_standard_frame_or_64_kib() {
+    use crate::access::MemorySpace;
+
+    let catalog = catalog("", "");
+    let read = |options: &str, max_apdu: u16, space: MemorySpace, address: u32, count: u32| {
+        let configured = device_with(&catalog, options);
+        let profile =
+            crate::build::device_profile(&catalog, "MV-0012", &configured).expect("the fixture mask resolves");
+
+        let mut target = Fake::new(0x0012);
+        block_on(crate::interp::read_device_memory(&mut target, &profile, max_apdu, space, address, count))
+            .expect("the fake answers every read");
+        target.extended[0]
+    };
+    let with = r#"<Options SupportsExtendedMemoryServices="true" />"#;
+
+    // A device without the extended services is never read by them.
+    assert!(!read("", 55, MemorySpace::Standard, 0x0104, 1));
+    assert!(!read("", 15, MemorySpace::User, 0x1_0000, 4));
+
+    // One with them: not in a standard frame, unless the range leaves
+    // what the standard service addresses.
+    assert!(!read(with, 15, MemorySpace::Standard, 0x0104, 1));
+    assert!(!read(with, 15, MemorySpace::Standard, 0xFFFC, 4));
+    assert!(read(with, 15, MemorySpace::Standard, 0xFFFC, 5));
+    assert!(read(with, 16, MemorySpace::Standard, 0x0104, 1));
+    assert!(read(with, 55, MemorySpace::User, 0x1_0000, 4));
 }
 
 // ================================================================================

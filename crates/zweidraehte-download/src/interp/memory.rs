@@ -472,8 +472,7 @@ async fn load_image<D: DeviceManagement>(
     let Some(first) = mask.iter().position(|byte| *byte != 0xFF) else { return Ok(()) };
 
     let last = mask.iter().rposition(|byte| *byte != 0xFF).expect("a byte is not valid");
-    let live =
-        context.target.device.read_memory(space, address + first as u32, (last - first + 1) as u32, false).await?;
+    let live = context.target.read_memory(space, address + first as u32, (last - first + 1) as u32).await?;
 
     let segment = context.image.get_mut(index).expect("found segments exist");
 

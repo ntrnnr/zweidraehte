@@ -60,6 +60,12 @@ pub(super) async fn verify_coupler_type<D: DeviceManagement>(
         return false;
     };
 
+    if credential.is_secure() && device.synchronize().await.is_err() {
+        let _ = device.disconnect().await;
+
+        return false;
+    }
+
     let mut session = Session::new(credential.clone());
     session.connected(facts);
 

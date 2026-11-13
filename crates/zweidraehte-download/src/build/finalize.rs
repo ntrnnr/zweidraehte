@@ -3,10 +3,10 @@
 use zweidraehte_ets_files::schema::{LdCtrlMasterReset, LdCtrlWriteMem, LoadControl};
 
 use super::{BuildError, Context, control};
-use crate::AppliesTo;
-use crate::location::{ImageRange, ResourceLocation};
+use crate::location::ResourceLocation;
 use crate::procedure::{Control, Procedure};
 use crate::profile::{ResourceFlavour, ResourceName};
+use crate::{AppliesTo, Image};
 
 /// Task 15: adapt the procedure to a partial download and normalize it.
 pub(super) fn finalize_procedure(context: &mut Context<'_>) -> Result<(), BuildError> {
@@ -261,42 +261,48 @@ pub(super) fn verify_additional_resources(context: &Context<'_>) -> Result<(), B
         let Some(location) = resource.image_or_access_location() else { continue };
 
         let location = context.image_location(location);
-
-        // TODO: the product's hardware type as expected PID 78 bytes when the
-        // image has none.
-        let Some(segment) = context
-            .image
-            .find_covering(&ImageRange::new(location, resource.length))
-            .and_then(|index| context.image.get(index))
-        else {
-            continue;
-        };
-
-        let offset = (location.start() - segment.location().start()) as usize;
-        let length = resource.length as usize;
-        let image = &segment.data()[offset..offset + length];
-        let mask = segment.mask().map_or(vec![0xFF; length], |mask| mask[offset..offset + length].to_vec());
-
-        if device.len() < length {
-            continue;
-        }
-
-        let compatible = if resource.flavour == Some(ResourceFlavour::HardwareConfigVersion) && length >= 2 {
-            let major = |bytes: &[u8]| bytes[0] >> 3;
-            let minor = |bytes: &[u8]| ((bytes[0] & 7) << 2) | (bytes[1] >> 6);
-            let major_mask = mask[0] & 0xF8;
-            let minor_mask = ((mask[0] & 7) << 2) | (mask[1] >> 6);
-            (major(device) & (major_mask >> 3)) == (major(image) & (major_mask >> 3))
-                && (minor(device) & minor_mask) >= (minor(image) & minor_mask)
-        } else {
-            device.iter().zip(image).zip(&mask).all(|((device, image), mask)| device & mask == image & mask)
-        };
-        if !compatible {
+        if !hardware_agrees(&context.image, &location, resource.flavour, device) {
             return Err(BuildError::IncompatibleHardware { index: number as u8 + 1 });
         }
     }
 
     Ok(())
+}
+
+/// Whether what the device reports at a hardware configuration agrees with
+/// the image there. An image without a segment at `location` asks nothing.
+///
+/// The comparison runs over the octets both sides have: an image may hold
+/// fewer than the device reports, as a parameter covering only the leading
+/// octets of a longer property does, and those octets still decide.
+fn hardware_agrees(
+    image: &Image,
+    location: &ResourceLocation,
+    flavour: Option<ResourceFlavour>,
+    device: &[u8],
+) -> bool {
+    // TODO: the product's hardware type as expected PID 78 bytes when the
+    // image has none.
+    let Some(segment) = image.find(location).and_then(|index| image.get(index)) else { return true };
+
+    let offset = (location.start() - segment.location().start()) as usize;
+    let length = device.len().min(segment.data().len() - offset);
+    let device = &device[..length];
+    let image = &segment.data()[offset..offset + length];
+    let mask = segment.mask().map_or(vec![0xFF; length], |mask| mask[offset..offset + length].to_vec());
+
+    if flavour == Some(ResourceFlavour::HardwareConfigVersion) && length >= 2 {
+        // A version is compatible when the major numbers are equal and the
+        // device's minor number is at least the image's.
+        let major = |bytes: &[u8]| bytes[0] >> 3;
+        let minor = |bytes: &[u8]| ((bytes[0] & 7) << 2) | (bytes[1] >> 6);
+        let major_mask = mask[0] >> 3;
+        let minor_mask = ((mask[0] & 7) << 2) | (mask[1] >> 6);
+        (major(device) & major_mask) == (major(image) & major_mask)
+            && (minor(device) & minor_mask) >= (minor(image) & minor_mask)
+    } else {
+        device.iter().zip(image).zip(&mask).all(|((device, image), mask)| device & mask == image & mask)
+    }
 }
 
 /// Join adjacent segments and add the restart a task asked for.
@@ -324,4 +330,52 @@ pub(super) fn finalize(context: &mut Context<'_>) {
     let restart = if confirmed { master_reset() } else { LoadControl::LdCtrlRestart(Default::default()) };
 
     procedure.insert(&mut cursor, control(restart));
+}
+
+#[cfg(test)]
+mod hardware_tests {
+    use super::*;
+    use crate::Segment;
+
+    const HARDWARE_TYPE: u16 = 78;
+
+    fn image(data: &[u8], mask: Option<&[u8]>) -> (Image, ResourceLocation) {
+        let location = ResourceLocation::system_property(0, HARDWARE_TYPE, 0);
+        let mut image = Image::new();
+        let segment = Segment::new(location, data.to_vec(), mask.map(<[u8]>::to_vec)).expect("the mask is as long");
+        image.add(segment).expect("one segment cannot overlap");
+        (image, location)
+    }
+
+    #[test]
+    fn an_image_shorter_than_the_reported_value_is_still_compared() {
+        // A four-octet parameter on the six-octet hardware type.
+        let (image, location) = image(b"FTR\x0D", None);
+
+        assert!(hardware_agrees(&image, &location, None, b"FTR\x0D\0\0"));
+        assert!(!hardware_agrees(&image, &location, None, b"FTR\x0C\0\0"));
+    }
+
+    #[test]
+    fn only_masked_bits_and_present_segments_are_compared() {
+        let (masked, location) = image(&[0x12, 0x34], Some(&[0xFF, 0x00]));
+
+        assert!(hardware_agrees(&masked, &location, None, &[0x12, 0x99]));
+        assert!(!hardware_agrees(&masked, &location, None, &[0x13, 0x34]));
+        assert!(hardware_agrees(&Image::new(), &location, None, &[0x13, 0x34]));
+    }
+
+    #[test]
+    fn a_version_accepts_an_equal_major_and_a_minor_not_below_the_image() {
+        // Major 2, minor 5: `00010 00101 ......`.
+        let version = |major: u8, minor: u8| [(major << 3) | (minor >> 2), (minor & 3) << 6];
+        let (image, location) = image(&version(2, 5), None);
+
+        let flavour = Some(ResourceFlavour::HardwareConfigVersion);
+
+        assert!(hardware_agrees(&image, &location, flavour, &version(2, 5)));
+        assert!(hardware_agrees(&image, &location, flavour, &version(2, 6)));
+        assert!(!hardware_agrees(&image, &location, flavour, &version(2, 4)));
+        assert!(!hardware_agrees(&image, &location, flavour, &version(3, 5)));
+    }
 }

@@ -262,6 +262,20 @@ async fn answer_secure_sync(
     seq_local: u64,
     system_broadcast: bool,
 ) -> PeerChannel {
+    answer_secure_sync_at(bus, key, seq_remote, seq_local, system_broadcast, 0).await
+}
+
+/// As [`answer_secure_sync`], on a connection whose device has already
+/// sent `device_sequence` numbered frames: one that synchronises after it
+/// was asked something in plain.
+async fn answer_secure_sync_at(
+    bus: &mut MockBus,
+    key: [u8; 16],
+    seq_remote: u64,
+    seq_local: u64,
+    system_broadcast: bool,
+    device_sequence: u8,
+) -> PeerChannel {
     let sync_req = bus.recv().await;
     let req = SyncReqRef::parse(&sync_req).unwrap_or_else(|error| {
         panic!(
@@ -271,7 +285,9 @@ async fn answer_secure_sync(
         )
     });
     let serial = req.knx_serial_number();
+
     let message = KnxMessageBuffer::from_buffer(sync_req.as_slice());
+
     assert_eq!(
         message.get_dest_addr(),
         if system_broadcast {
@@ -290,11 +306,13 @@ async fn answer_secure_sync(
         let Some(Tpci::DataConnected(seq)) = message.get_tpci() else {
             panic!("Tool-Key sync inside an open TL connection must be connected")
         };
+
         Some(seq)
     };
 
     let mut challenge = [0u8; 6];
     challenge.copy_from_slice(req.challenge());
+
     let ctx = req.ccm_context();
     let mac = req.mac();
     ccm::verify_and_decrypt_sync_req(&key, &ctx, req.scf_byte(), &serial, &mut challenge, &mac)
@@ -303,17 +321,19 @@ async fn answer_secure_sync(
     if let Some(seq) = request_seq {
         bus_ack(bus, seq);
     }
+
     bus.indicate(&build_sync_res_with_key(
         &key,
         &challenge,
         seq_remote,
         seq_local,
         system_broadcast,
-        (!system_broadcast).then_some(0),
+        (!system_broadcast).then_some(device_sequence),
     ));
+
     if !system_broadcast {
         let response_ack = bus.recv().await;
-        assert_eq!(KnxMessageBuffer::from_buffer(response_ack.as_slice()).get_tpci(), Some(Tpci::Ack(0)));
+        assert_eq!(KnxMessageBuffer::from_buffer(response_ack.as_slice()).get_tpci(), Some(Tpci::Ack(device_sequence)));
     }
 
     // The device tracks the tool's traffic with the mirrored counters.
@@ -1728,6 +1748,175 @@ async fn a_connection_bounded_by_its_path_splits_transfers_to_the_bound() {
 
     let data = access.read_memory(Space::Standard, 0x4000, 20, false).await.expect("both frames answer");
     assert_eq!(data, [(0..12).collect::<Vec<u8>>(), (0x0C..0x14).collect()].concat());
+
+    access.disconnect().await.expect("the connection closes");
+    device.await.expect("mock device runs to completion");
+}
+
+/// Verify that identification and APDU negotiation can use plaintext before
+/// synchronization enables secure management.
+#[cfg(feature = "download")]
+#[tokio::test(start_paused = true)]
+async fn a_connection_to_be_secured_asks_in_plain_until_it_synchronises() {
+    use zweidraehte_download::access::{Credential, DeviceManagement, MemorySpace as Space};
+    use zweidraehte_proto::messages::apdu::device::DeviceDescriptorResponse;
+    use zweidraehte_proto::messages::apdu::property::PropertyValueResponse;
+
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+    let device = tokio::spawn(async move {
+        let connect = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(connect.as_slice()).get_tpci(), Some(Tpci::Connect));
+
+        mock.confirm(&connect);
+
+        // Descriptor and frame length are asked in plain.
+        let request = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(request.as_slice()).get_apci_code(), ApciCode::DeviceDescriptorRead);
+
+        answer_connected(
+            &mut mock,
+            0,
+            ApciCode::DeviceDescriptorResponse,
+            DeviceDescriptorResponse::TYPE0_MSG_LEN,
+            |buf| {
+                buf[offsets::MSG_APCI + 1] &= 0xC0;
+                buf[offsets::MSG_APCI + 2..offsets::MSG_APCI + 4].copy_from_slice(&[0x07, 0xB0]);
+            },
+        )
+        .await;
+
+        let request = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(request.as_slice()).get_apci_code(), ApciCode::PropertyValueRead);
+
+        answer_connected(&mut mock, 1, ApciCode::PropertyValueResponse, PropertyValueResponse::msg_len(2), |buf| {
+            PropertyValueResponse::write(buf, 0, 56, 1, 1, &[0x00, 55]);
+        })
+        .await;
+
+        // So is a read before the synchronisation. This device is in
+        // secure mode and refuses it: a response without data.
+        let request = mock.recv().await;
+        let read = MemoryAccess::parse_read(&request).expect("the plain memory read parses");
+        assert_eq!((read.address, read.count), (0x0115, 1));
+
+        answer_connected(&mut mock, 2, ApciCode::MemoryReadResponse, MemoryResponse::msg_len(0), |buf| {
+            MemoryResponse::write(buf, 0, 0x0115, &[]);
+        })
+        .await;
+
+        // The synchronisation is the connection's next numbered frame.
+        let mut channel = answer_secure_sync_at(&mut mock, TOOL_KEY, 200, 150, false, 3).await;
+
+        // From here on requests are wrapped.
+        let request = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(request.as_slice()).get_apci_code(), ApciCode::SecureService);
+
+        let (plain, _) = channel.unwrap(&request).expect("the secured request verifies");
+
+        let read = MemoryAccess::parse_read(&plain).expect("the secured memory read parses");
+        assert_eq!((read.address, read.count), (0x0116, 1));
+
+        bus_ack(&mock, 4);
+
+        let mut response = frames::build_individual_frame(
+            device_ia(),
+            client_ia(),
+            Tpci::DataConnected(0),
+            ApciCode::MemoryReadResponse,
+            MemoryResponse::msg_len(1),
+            |buf| MemoryResponse::write(buf, 1, 0x0116, &[0x5A]),
+        );
+        frames::set_connected_seq(&mut response, 4);
+
+        let (wrapped, _) = channel.wrap(u16::from_be_bytes(device_ia().0), &response);
+        mock.indicate(&wrapped);
+        let ack = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(ack.as_slice()).get_tpci(), Some(Tpci::Ack(4)));
+
+        let disconnect = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(disconnect.as_slice()).get_tpci(), Some(Tpci::Disconnect));
+
+        mock.confirm(&disconnect);
+    });
+
+    let mut access = zweidraehte_client::BusDeviceManagement::new(&bus, device_ia());
+    let facts = access.connect(false, &Credential::secure(TOOL_KEY, Some(SERIAL))).await.expect("the device connects");
+
+    // What the connection carries is what it will carry once secured.
+    assert_eq!(facts.descriptor, 0x07B0);
+    assert!(facts.max_apdu < 55);
+
+    access.read_memory(Space::Standard, 0x0115, 1, false).await.expect_err("the plain read is refused");
+    access.synchronize().await.expect("the device holds the key");
+    let data = access.read_memory(Space::Standard, 0x0116, 1, false).await.expect("the secured read answers");
+    assert_eq!(data, [0x5A]);
+
+    access.disconnect().await.expect("the connection closes");
+    device.await.expect("mock device runs to completion");
+}
+
+/// Verify that synchronization reopens a connection lost to an unanswered plaintext
+/// request.
+#[cfg(feature = "download")]
+#[tokio::test(start_paused = true)]
+async fn a_connection_lost_to_an_unanswered_plain_request_is_opened_again_to_secure_it() {
+    use zweidraehte_download::access::{Credential, DeviceManagement, MemorySpace as Space};
+    use zweidraehte_proto::messages::apdu::device::DeviceDescriptorResponse;
+    use zweidraehte_proto::messages::apdu::property::PropertyValueResponse;
+
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+    let device = tokio::spawn(async move {
+        let connect = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(connect.as_slice()).get_tpci(), Some(Tpci::Connect));
+
+        mock.confirm(&connect);
+        let request = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(request.as_slice()).get_apci_code(), ApciCode::DeviceDescriptorRead);
+
+        answer_connected(
+            &mut mock,
+            0,
+            ApciCode::DeviceDescriptorResponse,
+            DeviceDescriptorResponse::TYPE0_MSG_LEN,
+            |buf| {
+                buf[offsets::MSG_APCI + 1] &= 0xC0;
+                buf[offsets::MSG_APCI + 2..offsets::MSG_APCI + 4].copy_from_slice(&[0x07, 0xB0]);
+            },
+        )
+        .await;
+
+        let request = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(request.as_slice()).get_apci_code(), ApciCode::PropertyValueRead);
+
+        answer_connected(&mut mock, 1, ApciCode::PropertyValueResponse, PropertyValueResponse::msg_len(2), |buf| {
+            PropertyValueResponse::write(buf, 0, 56, 1, 1, &[0x00, 55]);
+        })
+        .await;
+
+        // The plain read is acknowledged and never answered.
+        let request = mock.recv().await;
+        MemoryAccess::parse_read(&request).expect("the plain memory read parses");
+        bus_ack(&mock, 2);
+
+        let disconnect = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(disconnect.as_slice()).get_tpci(), Some(Tpci::Disconnect));
+
+        mock.confirm(&disconnect);
+
+        accept_secure_connect_with_key(&mut mock, TOOL_KEY, 200, 150, false).await;
+
+        let disconnect = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(disconnect.as_slice()).get_tpci(), Some(Tpci::Disconnect));
+
+        mock.confirm(&disconnect);
+    });
+
+    let mut access = zweidraehte_client::BusDeviceManagement::new(&bus, device_ia());
+    access.connect(false, &Credential::secure(TOOL_KEY, Some(SERIAL))).await.expect("the device connects");
+    access.read_memory(Space::Standard, 0x0115, 1, false).await.expect_err("the plain read is not answered");
+    access.synchronize().await.expect("the device holds the key");
+
+    assert!(access.is_connected());
 
     access.disconnect().await.expect("the connection closes");
     device.await.expect("mock device runs to completion");

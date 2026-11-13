@@ -149,9 +149,10 @@ impl fmt::Debug for Credential {
 /// object types), so there is no discovery service.
 #[allow(async_fn_in_trait)]
 pub trait DeviceManagement {
-    /// Open a connection secured with `credential`. A device that does not
-    /// hold a secure credential's key leaves the connection unanswered:
-    /// [`AccessErrorKind::NoSecureResponse`].
+    /// Open a connection that `credential` is to secure. The connection is
+    /// not secured yet: what is asked before
+    /// [`synchronize`](Self::synchronize) goes out in plain, which is how a
+    /// device is identified and asked how it is managed.
     async fn connect(&mut self, connectionless: bool, credential: &Credential) -> AccessResult<ConnectionFacts>;
 
     async fn disconnect(&mut self) -> AccessResult<()>;
@@ -161,7 +162,11 @@ pub trait DeviceManagement {
     /// during error cleanup.
     fn is_connected(&self) -> bool;
 
-    /// Agree on the sequence number of a secured session.
+    /// Secure the open connection under the credential it was opened
+    /// with, agreeing on its sequence numbers; everything after goes out
+    /// secured. A device that does not hold the credential's key leaves
+    /// this unanswered: [`AccessErrorKind::NoSecureResponse`]. Nothing
+    /// happens on a plain connection, or on one already secured.
     async fn synchronize(&mut self) -> AccessResult<()>;
 
     async fn read_memory(
@@ -262,6 +267,13 @@ pub trait DeviceManagement {
     /// limit without changing the transport.
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
         max_apdu
+    }
+
+    /// Current maximum service APDU size, if it has changed since
+    /// [`ConnectionFacts`] was returned. A live connection can fall back to shorter
+    /// frames.
+    fn carried_apdu(&self) -> Option<u16> {
+        None
     }
 
     /// Query `coupler` using plaintext management while keeping the target's

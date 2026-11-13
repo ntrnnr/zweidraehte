@@ -123,7 +123,7 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     callbacks: &mut C,
 ) -> Result<(), LoadError> {
     // An unload raises no warnings.
-    let Record { state, supplied_access_key, warnings: _ } = record;
+    let Record { state, supplied_access_key, warnings: _, serial_unrecorded: _ } = record;
 
     // A device left with a tool key is managed securely under it.
     let credential =
@@ -135,6 +135,7 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     let mask = crate::interp::device_mask_id(device, facts).await?;
     let profile = crate::build::device_profile(request.master_data, &mask, request.device)
         .map_err(|source| LoadError::Profile { mask: mask.clone(), source })?;
+    let management_style = crate::interp::management_style(device, &profile, facts.max_apdu).await;
 
     if credential.is_secure() {
         device.synchronize().await?;
@@ -142,6 +143,7 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
 
     let mut session = Session::new(credential);
     session.connected(facts);
+    session.management_style = management_style;
 
     let property_types = PropertyTypes::from_master_data(request.master_data);
     let mut target = Target::new(device, &profile, &property_types, session);
@@ -155,7 +157,8 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         profile: target.profile,
         options: request.options,
         access: DeviceAccess::Remote,
-        online: &OnlineFacts::default(),
+        // The procedure is built for the device as it says it is managed.
+        online: &OnlineFacts { management_style: target.session.management_style, ..Default::default() },
     })?;
 
     if let Some(procedure) = &procedure {
@@ -276,6 +279,8 @@ async fn reset_address<D: DeviceManagement, N: NetworkConfiguration>(
     // The procedure may have ended its connection.
     if !target.session.is_connected() {
         let facts = target.device.connect(false, &target.session.credential).await?;
+        target.session.management_style =
+            crate::interp::management_style(target.device, target.profile, facts.max_apdu).await;
 
         if target.session.is_secure() {
             target.device.synchronize().await?;
@@ -394,7 +399,7 @@ async fn enter_programming_mode<D: DeviceManagement>(target: &mut Target<'_, D>)
         }
         _ => {
             let address = location.map_or(BCU_PROGRAMMING_MODE, |location| location.start());
-            let status = target.device.read_memory(MemorySpace::Standard, address, 1, false).await?;
+            let status = target.read_memory(MemorySpace::Standard, address, 1).await?;
             let mut value = (status.first().copied().unwrap_or(0) & !0x80) | 0x01;
 
             if !value.count_ones().is_multiple_of(2) {
@@ -402,7 +407,7 @@ async fn enter_programming_mode<D: DeviceManagement>(target: &mut Target<'_, D>)
             }
 
             if status.first() != Some(&value) {
-                target.device.write_memory(MemorySpace::Standard, address, &[value], true, false).await?;
+                target.write_memory(MemorySpace::Standard, address, &[value], true).await?;
             }
         }
     }

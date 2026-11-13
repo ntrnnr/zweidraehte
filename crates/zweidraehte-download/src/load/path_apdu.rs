@@ -8,6 +8,12 @@
 //!
 //! [`Bounded`] wraps a task's device access and applies the bound to every
 //! connection the task opens, so no stage has to remember it.
+//!
+//! A connection of long frames may still turn out to carry less than it
+//! was opened for: something on the way drops what it cannot pass on, and
+//! the tool sees its request go unanswered. An extended memory or property
+//! service that fails so is therefore repeated once over frames of
+//! [`FALLBACK_APDU`], which the connection then keeps.
 // TODO: carry what the project already knows a coupler to pass on (read by
 // an earlier load, or declared by its product) and hand what was read back
 // to the caller; every task asks every coupler anew.
@@ -55,6 +61,10 @@ impl std::fmt::Display for ApduRestriction {
     }
 }
 
+/// The APDU length a connection of longer frames falls back to when an
+/// extended service fails on it.
+const FALLBACK_APDU: u16 = 40;
+
 /// The device object's manufacturer identifier and maximum APDU length.
 const MANUFACTURER_ID: u16 = 12;
 const MAX_APDU_LENGTH: u16 = 56;
@@ -81,6 +91,11 @@ pub(super) struct Bounded<'a, D> {
     /// Whether connections are bounded. The connection that follows
     /// address programming is not.
     pub(super) bound: bool,
+    /// Maximum service APDU size on the open connection.
+    carried: u16,
+    /// Reduced service APDU limit after fallback. Unset while the negotiated size is
+    /// still in use.
+    shortened: Option<u16>,
 }
 
 impl<'a, D: DeviceManagement> Bounded<'a, D> {
@@ -91,17 +106,35 @@ impl<'a, D: DeviceManagement> Bounded<'a, D> {
         ceiling: Option<u16>,
         by_radio: bool,
     ) -> Self {
-        Self { inner, couplers, master_data, ceiling, lengths: HashMap::new(), by_radio, bound: true }
+        Self {
+            inner,
+            couplers,
+            master_data,
+            ceiling,
+            lengths: HashMap::new(),
+            by_radio,
+            bound: true,
+            carried: STANDARD_APDU,
+            shortened: None,
+        }
     }
 
-    /// The longest frame the path passes to a connection that carries
-    /// `length`; `None` where nothing bounds it.
-    ///
-    /// A connection at a standard frame asks no coupler. Couplers whose
-    /// length is known are applied first, so that none is asked once a
-    /// known one has brought the length down to a standard frame; the
-    /// others are then asked in path order, for as long as the length is
-    /// above a standard frame.
+    /// Reduce the APDU limit and retry after a failed extended service. An explicit
+    /// device refusal does not trigger a retry. Once the service limit reaches
+    /// [`FALLBACK_APDU`] or less, keep the current limit.
+    fn falls_back(&mut self, extended: bool, error: &AccessError) -> bool {
+        if !extended || error.kind != AccessErrorKind::Failed || self.carried <= FALLBACK_APDU {
+            return false;
+        }
+
+        self.carried = self.inner.limit_apdu(FALLBACK_APDU);
+        self.shortened = Some(self.carried);
+        true
+    }
+
+    /// Return the effective routing APDU limit, or `None` if no limit is known.
+    /// Apply the configured ceiling and cached coupler limits before probing unknown
+    /// couplers in path order. Stop probing once only standard frames fit.
     async fn path_bound(&mut self, length: u16) -> Option<u16> {
         let mut bound = self.ceiling;
 
@@ -382,11 +415,19 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
             facts.max_apdu = facts.max_apdu.min(self.inner.limit_apdu(passed));
         }
 
+        self.carried = facts.max_apdu;
+        self.shortened = None;
+
         Ok(facts)
     }
 
     async fn disconnect(&mut self) -> AccessResult<()> {
+        self.shortened = None;
         self.inner.disconnect().await
+    }
+
+    fn carried_apdu(&self) -> Option<u16> {
+        self.shortened
     }
 
     fn is_connected(&self) -> bool {
@@ -404,7 +445,12 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
         count: u32,
         extended: bool,
     ) -> AccessResult<Vec<u8>> {
-        self.inner.read_memory(space, address, count, extended).await
+        match self.inner.read_memory(space, address, count, extended).await {
+            Err(error) if self.falls_back(extended, &error) => {
+                self.inner.read_memory(space, address, count, extended).await
+            }
+            result => result,
+        }
     }
 
     async fn write_memory(
@@ -415,7 +461,12 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
         verify: bool,
         extended: bool,
     ) -> AccessResult<()> {
-        self.inner.write_memory(space, address, data, verify, extended).await
+        match self.inner.write_memory(space, address, data, verify, extended).await {
+            Err(error) if self.falls_back(extended, &error) => {
+                self.inner.write_memory(space, address, data, verify, extended).await
+            }
+            result => result,
+        }
     }
 
     async fn read_property(
@@ -426,7 +477,15 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
         count: u16,
         element_size: u16,
     ) -> AccessResult<Vec<u8>> {
-        self.inner.read_property(object, pid, start, count, element_size).await
+        // A type-addressed property service is the extended one.
+        let extended = matches!(object, ObjectSelector::Type { .. });
+
+        match self.inner.read_property(object, pid, start, count, element_size).await {
+            Err(error) if self.falls_back(extended, &error) => {
+                self.inner.read_property(object, pid, start, count, element_size).await
+            }
+            result => result,
+        }
     }
 
     async fn write_property(
@@ -438,7 +497,14 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
         data: &[u8],
         verify: bool,
     ) -> AccessResult<()> {
-        self.inner.write_property(object, pid, start, count, data, verify).await
+        let extended = matches!(object, ObjectSelector::Type { .. });
+
+        match self.inner.write_property(object, pid, start, count, data, verify).await {
+            Err(error) if self.falls_back(extended, &error) => {
+                self.inner.write_property(object, pid, start, count, data, verify).await
+            }
+            result => result,
+        }
     }
 
     async fn describe_property(&mut self, object: ObjectSelector, pid: u16) -> AccessResult<PropertyDescription> {
@@ -496,7 +562,8 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
     }
 
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
-        self.inner.limit_apdu(max_apdu)
+        self.carried = self.inner.limit_apdu(max_apdu);
+        self.carried
     }
 
     async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {

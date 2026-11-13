@@ -109,8 +109,8 @@ pub(super) async fn reconcile<D: DeviceManagement, C: LoadCallbacks>(
         tool_key: keys.tool_key().copied(),
     };
 
-    let identified = identify(device, state, callbacks).await?;
-    if let Some(settled) = settle(device, state, &identified, wanted).await? {
+    let identified = identify(device, request, state, callbacks).await?;
+    if let Some(settled) = settle(device, request, state, &identified, wanted).await? {
         return Ok(settled);
     }
 
@@ -118,8 +118,7 @@ pub(super) async fn reconcile<D: DeviceManagement, C: LoadCallbacks>(
         // A device that should run plainly, without an FDSK to reset it
         // with, may simply answer plainly.
         if !wanted.secure && keys.fdsk().is_none() {
-            device.connect(false, &Credential::Plain).await?;
-
+            reach(device, request, false, &Credential::Plain).await?;
             device.disconnect().await?;
             state.loaded_key = LoadedKey::None;
 
@@ -147,6 +146,7 @@ pub(super) async fn reconcile<D: DeviceManagement, C: LoadCallbacks>(
 /// programmed before is a replacement; its predecessor's key is forgotten.
 async fn identify<D: DeviceManagement, C: LoadCallbacks>(
     device: &mut D,
+    request: LoadRequest<'_>,
     state: &mut DeviceProgrammingState,
     callbacks: &mut C,
 ) -> Result<Identified, LoadError> {
@@ -157,8 +157,8 @@ async fn identify<D: DeviceManagement, C: LoadCallbacks>(
         None => Credential::Plain,
     };
 
-    let (key, serial) = match device.connect(true, &credential).await {
-        Ok(_) => (recorded, read_serial(device).await.ok().flatten()),
+    let (key, serial) = match reach(device, request, true, &credential).await {
+        Ok(()) => (recorded, read_serial(device).await.ok().flatten()),
         Err(error) if error.kind == AccessErrorKind::NoSecureResponse => (None, None),
         Err(error) => return Err(error.into()),
     };
@@ -195,6 +195,7 @@ async fn identify<D: DeviceManagement, C: LoadCallbacks>(
 /// on over the same connection.
 async fn settle<D: DeviceManagement>(
     device: &mut D,
+    request: LoadRequest<'_>,
     state: &mut DeviceProgrammingState,
     identified: &Identified,
     wanted: Wanted,
@@ -205,8 +206,8 @@ async fn settle<D: DeviceManagement>(
 
     // A device that did not answer its recorded key at its identification
     // does not answer it here either; the key trials follow.
-    match device.connect(true, &identified.credential).await {
-        Ok(_) => {}
+    match reach(device, request, true, &identified.credential).await {
+        Ok(()) => {}
         Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {
             device.disconnect().await?;
 
@@ -262,12 +263,12 @@ async fn find_key<D: DeviceManagement>(
     for key in key_candidates(state, &request.device.keys) {
         let credential = Credential::secure(key, state.serial_number);
 
-        match device.connect(true, &credential).await {
-            Ok(_) => {
+        match reach(device, request, true, &credential).await {
+            Ok(()) => {
                 if request.access_key.is_some() {
                     device.disconnect().await?;
                     device.delay(SYNC_SPACING_MS).await;
-                    device.connect(false, &credential).await?;
+                    reach(device, request, false, &credential).await?;
                 }
 
                 return Ok(Some(key));
@@ -353,7 +354,7 @@ async fn switch<D: DeviceManagement, C: LoadCallbacks>(
 
         device.disconnect().await?;
         device.delay(u32::from(seconds).max(3) * 1000).await;
-        device.connect(false, &Credential::secure(fdsk, serial)).await?;
+        reach(device, request, false, &Credential::secure(fdsk, serial)).await?;
 
         if ip_secure_capable(request.device) {
             disable_ip_security(device, Some(fdsk)).await;
@@ -513,6 +514,29 @@ async fn disable_ip_security<D: DeviceManagement>(device: &mut D, fdsk: Option<[
     if device.write_property(IP_OBJECT, PASSWORD_HASHES, 0, 1, &[0, 1], true).await.is_ok() {
         let _ = device.write_property(IP_OBJECT, PASSWORD_HASHES, 1, 1, &EMPTY_PASSWORD_HASH, true).await;
     }
+}
+
+/// Open a connection to the device and secure it under `credential`.
+///
+/// Every connection first asks the device how it is managed, where its
+/// mask leaves that to the device; nothing here uses the answer. The
+/// question goes out before the connection is secured. A device that does
+/// not hold the credential's key leaves the synchronisation unanswered:
+/// [`AccessErrorKind::NoSecureResponse`], with the connection still open.
+pub(super) async fn reach<D: DeviceManagement>(
+    device: &mut D,
+    request: LoadRequest<'_>,
+    connectionless: bool,
+    credential: &Credential,
+) -> Result<(), crate::access::AccessError> {
+    let facts = device.connect(connectionless, credential).await?;
+    super::ask_management_style(device, request.master_data, request.device, facts).await;
+
+    if credential.is_secure() {
+        device.synchronize().await?;
+    }
+
+    Ok(())
 }
 
 /// The keys a device may answer to, each once, in the order they are

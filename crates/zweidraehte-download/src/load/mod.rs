@@ -405,21 +405,61 @@ pub(super) struct Record {
     pub(super) state: DeviceProgrammingState,
     pub(super) warnings: Vec<LoadWarning>,
     pub(super) supplied_access_key: Option<u32>,
+    /// Whether the application stages began for a device with no serial
+    /// number on record. What they read of it is for their own use until
+    /// they complete; the number the address stage found the device by is
+    /// on record before they begin.
+    pub(super) serial_unrecorded: bool,
 }
 
 impl Record {
     pub(super) fn starting_from(state: DeviceProgrammingState) -> Self {
-        Self { state, warnings: Vec::new(), supplied_access_key: None }
+        Self { state, warnings: Vec::new(), supplied_access_key: None, serial_unrecorded: false }
     }
 
     /// The outcome of a task that ended with `result`.
-    pub(super) fn ended(self, result: Result<(), LoadError>) -> LoadOutcome {
+    ///
+    /// A load that fails in its application stages records no serial
+    /// number for a device that had none on record: the device was not
+    /// loaded, and the number belongs to the record of a loaded device. A
+    /// number that replaced a recorded one stays, since the caller
+    /// confirmed the replacement.
+    // TODO: a device without device security whose serial number differs
+    // from the recorded one has the new one recorded by a failed load too.
+    pub(super) fn ended(mut self, result: Result<(), LoadError>) -> LoadOutcome {
+        if result.is_err() && self.serial_unrecorded {
+            self.state.serial_number = None;
+        }
+
         LoadOutcome {
             state: self.state,
             warnings: self.warnings,
             supplied_access_key: self.supplied_access_key,
             result,
         }
+    }
+}
+
+/// Ask the device behind the fresh connection `facts` describes how it is
+/// managed, for a connection that has no profile of the device at hand
+/// ([`crate::interp::management_style`]). Every connection to a device
+/// whose mask leaves the style to it asks, whatever it is opened for.
+pub(super) async fn ask_management_style<D: DeviceManagement>(
+    device: &mut D,
+    master_data: &MasterData,
+    configured: &Device,
+    facts: crate::access::ConnectionFacts,
+) {
+    // A mask version that needs more than its descriptor to be told apart
+    // names no style of its own.
+    if facts.descriptor & 0x0FFF == 0x0300 {
+        return;
+    }
+
+    let mask = format!("MV-{:04X}", facts.descriptor);
+
+    if let Ok(profile) = crate::build::device_profile(master_data, &mask, configured) {
+        crate::interp::management_style(device, &profile, facts.max_apdu).await;
     }
 }
 
@@ -467,7 +507,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     record: &mut Record,
     callbacks: &mut C,
 ) -> Result<(), LoadError> {
-    let Record { state, warnings, supplied_access_key } = record;
+    let Record { state, warnings, supplied_access_key, serial_unrecorded } = record;
 
     // The stages below widen or narrow what is loaded as they learn about
     // the device; `request.options` is always what is still to be done.
@@ -545,6 +585,8 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         return Ok(());
     }
 
+    *serial_unrecorded = state.serial_number.is_none();
+
     // Bring the device's security to the project's first; it decides how
     // every later connection is secured. Switching security off erases the
     // device, so a partial download becomes a full one.
@@ -575,9 +617,14 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         await_restart(device, network, request.device.individual_address, session).await?;
     }
 
-    // Connect and identify the exact mask; the device answering at its
-    // address shows the address is loaded. From here on every stage and the
+    // Connect and identify the exact mask. From here on every stage and the
     // procedure share one session, so what discovery finds is found once.
+    //
+    // The address goes on record as loaded once the connection stands: the
+    // device answered, said which mask it is and, where it is managed
+    // securely, synchronised. A device that answers at the address and
+    // then cannot say what it is, or does not hold the key, may be any
+    // device; nothing about the configured one is known yet.
     callbacks.progress(LoadStage::Connecting);
 
     // A secured device takes its keys in frames longer than a standard
@@ -587,20 +634,32 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     }
 
     let facts = device.connect(false, &credential).await?;
-
-    state.individual_address_loaded = true;
     state.used_max_apdu = Some(facts.max_apdu);
 
     let mask = crate::interp::device_mask_id(device, facts).await?;
-    let profile = crate::build::device_profile(request.master_data, &mask, request.device)
-        .map_err(|source| LoadError::Profile { mask: mask.clone(), source })?;
+
+    let profile = match crate::build::device_profile(request.master_data, &mask, request.device) {
+        Ok(profile) => profile,
+        Err(source) => {
+            // The device named its mask; that no profile exists for it is
+            // not the device's doing, so its address counts as loaded.
+            state.individual_address_loaded = true;
+
+            return Err(LoadError::Profile { mask, source });
+        }
+    };
+
+    let management_style = crate::interp::management_style(device, &profile, facts.max_apdu).await;
 
     if credential.is_secure() {
         device.synchronize().await?;
     }
 
+    state.individual_address_loaded = true;
+
     let mut session = Session::new(credential);
     session.connected(facts);
+    session.management_style = management_style;
 
     let property_types = PropertyTypes::from_master_data(request.master_data);
     let mut target = Target::new(device, &profile, &property_types, session);
@@ -624,7 +683,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     let online = OnlineFacts {
         association_entry_size,
         local_medium: Some(request.local.medium),
-        ..pre_download_checks(&mut target, request.device).await?
+        ..pre_download_checks(&mut target, request.device, request.master_data).await?
     };
 
     // A partial download may build on what the last download recorded,
@@ -873,18 +932,51 @@ async fn address_session<D: DeviceManagement>(
         device.synchronize().await?;
     }
 
+    // The device is identified, and asked how it is managed, before its
+    // security is set up. Here the question follows the synchronisation:
+    // this connection is the one the address was programmed over, already
+    // secured, and the device answers it.
+    let mask = crate::interp::device_mask_id(device, facts).await?;
+    let tool_managed_ip = tool_managed_ip_configuration(request.device);
+
+    let profile = match crate::build::device_profile(request.master_data, &mask, request.device) {
+        Ok(profile) => profile,
+        // The profile says where a device keeps what this session loads
+        // beyond the address: its security, its IP and PL configuration,
+        // its serial number, and whether it confirms a restart. Where a
+        // power-line device keeps its repeater configuration is known from
+        // the profile alone, so without one there is none to load. A device
+        // that is to get none of the others needs no profile here: it has its
+        // address, is restarted plainly, and the application stage is the
+        // one that cannot go on without knowing the mask.
+        Err(_) if !capable && !tool_managed_ip => {
+            state.medium_config_loaded = true;
+            device.restart().await?;
+            device.disconnect().await?;
+
+            return Ok(AddressSession {
+                credential: Credential::Plain,
+                restart_seconds: None,
+                ip_configuration_loaded: false,
+            });
+        }
+        // TODO: a secure-capable or tool-configured device of a mask
+        // without a profile; what of its configuration can be loaded
+        // without one is not established.
+        Err(source) => return Err(LoadError::Profile { mask, source }),
+    };
+
+    let management_style = crate::interp::management_style(device, &profile, facts.max_apdu).await;
+
     let credential = if capable {
         security::initialise(device, request, state, addressed.key, addressed.serial.is_some(), now).await?
     } else {
         Credential::Plain
     };
 
-    let mask = crate::interp::device_mask_id(device, facts).await?;
-    let profile = crate::build::device_profile(request.master_data, &mask, request.device)
-        .map_err(|source| LoadError::Profile { mask: mask.clone(), source })?;
-
     let mut session = Session::new(credential.clone());
     session.connected(facts);
+    session.management_style = management_style;
 
     let property_types = PropertyTypes::from_master_data(request.master_data);
     let mut target = Target::new(device, &profile, &property_types, session);
@@ -892,8 +984,6 @@ async fn address_session<D: DeviceManagement>(
 
     // An IP device, and any whose IP configuration the tool manages,
     // reports its MAC address (the IP object's PID 64).
-    let tool_managed_ip = tool_managed_ip_configuration(request.device);
-
     if facts.descriptor >> 12 == IP_MASK_FAMILY || tool_managed_ip {
         target.read_resource(&crate::ResourceLocation::property(IP_OBJECT, 0, MAC_ADDRESS, 0), 6).await?;
     }
@@ -1069,7 +1159,7 @@ async fn leave_programming_mode<D: DeviceManagement>(target: &mut Target<'_, D>)
 
     match location.space() {
         AddressSpace::StandardMemory => {
-            let status = target.device.read_memory(MemorySpace::Standard, location.start(), 1, false).await?;
+            let status = target.read_memory(MemorySpace::Standard, location.start(), 1).await?;
             let mut value = status.first().copied().unwrap_or(0) & !(0x80 | 0x01);
 
             if !value.count_ones().is_multiple_of(2) {
@@ -1077,7 +1167,7 @@ async fn leave_programming_mode<D: DeviceManagement>(target: &mut Target<'_, D>)
             }
 
             if status.first() != Some(&value) {
-                target.device.write_memory(MemorySpace::Standard, location.start(), &[value], true, false).await?;
+                target.write_memory(MemorySpace::Standard, location.start(), &[value], true).await?;
             }
         }
         space => {
@@ -1110,7 +1200,7 @@ async fn load_pl_repeater_configuration<D: DeviceManagement>(
 
     match location.space() {
         AddressSpace::StandardMemory => {
-            target.device.write_memory(MemorySpace::Standard, location.start(), &[value], true, false).await?;
+            target.write_memory(MemorySpace::Standard, location.start(), &[value], true).await?;
         }
         space => match property_selector(space, location.object(), location.occurrence()) {
             Some(object) => {
@@ -1216,14 +1306,15 @@ fn property_selector(space: AddressSpace, object: u16, occurrence: u16) -> Optio
 async fn pre_download_checks<D: DeviceManagement>(
     target: &mut Target<'_, D>,
     configured: &Device,
+    master_data: &MasterData,
 ) -> Result<OnlineFacts, LoadError> {
     let mut online = OnlineFacts::default();
 
     let Some(first) = configured.applications.first() else { return Ok(online) };
 
-    // The device's manufacturer must be the program's. Two legacy
-    // manufacturer IDs stand for the plain ones.
-    // TODO: manufacturers of one Master Data compatibility group.
+    // The device's manufacturer must be the program's, or one Master Data
+    // puts into the program's compatibility group. Two legacy manufacturer
+    // IDs stand for the plain ones.
     if !first.options.legacy_do_not_check_manufacturer_id().value
         && let Some(reported) = read_resource(target, ResourceName::DeviceManufacturerId, true).await?
         && !reported.is_empty()
@@ -1242,7 +1333,7 @@ async fn pre_download_checks<D: DeviceManagement>(
             0xABB7 => 0x0007,
             other => other,
         };
-        if device_id != program {
+        if !master_data.manufacturers_compatible(device_id, program) {
             return Err(LoadError::IncompatibleManufacturer { device: device_id, program });
         }
     }
@@ -1275,7 +1366,11 @@ async fn read_resource<D: DeviceManagement>(
     name: ResourceName,
     optional: bool,
 ) -> Result<Option<Vec<u8>>, LoadError> {
-    let Some(resource) = target.profile.remote_resource(name) else { return Ok(None) };
+    // Which realization of a resource the device has depends on how it
+    // says it is managed, where its mask leaves that to it.
+    let style = target.session.management_style;
+
+    let Some(resource) = target.profile.resource(name, DeviceAccess::Remote, style) else { return Ok(None) };
     let Some(location) = resource.location else { return Ok(None) };
 
     if !matches!(
