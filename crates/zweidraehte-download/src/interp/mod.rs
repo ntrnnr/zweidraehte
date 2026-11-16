@@ -107,6 +107,11 @@ impl From<AccessError> for Failure {
 
 pub(crate) type Outcome<T = ()> = Result<T, Failure>;
 
+/// The function property of an application object through which some
+/// devices take a reset of their links or parameters
+/// ([`crate::Quirk::MasterResetAsApplicationFunction`]).
+const RESET_FUNCTION: u16 = 52;
+
 /// Decode a control's `InlineData`.
 pub(crate) fn inline(digits: &str) -> Outcome<Vec<u8>> {
     crate::build::expand::hex(digits).ok_or_else(|| Failure::invalid(format!("inline data {digits} is not hex")))
@@ -125,6 +130,9 @@ pub struct ExecutionOptions {
     /// A connection already open, identified ([`device_mask_id`]) and, when
     /// secured, synchronised; the procedure's first connect reuses it.
     pub connection: Option<ConnectionFacts>,
+    /// The device's quirks (`provider::Device::product_quirks`); the
+    /// caller reads from them afterwards which ones came into play.
+    pub quirks: crate::QuirkSet,
 }
 
 /// How a completed procedure left the device.
@@ -470,6 +478,13 @@ pub struct Session {
     /// the device ([`management_style`]). It selects which of the mask's
     /// resources the device has.
     pub(crate) management_style: Option<ManagementStyle>,
+    /// The device's quirks, as far as they are known by now.
+    pub(crate) quirks: crate::QuirkSet,
+    /// Whether an extended memory service failed on a device that then
+    /// takes the standard ones
+    /// ([`crate::Quirk::StandardMemoryAfterFailedExtended`]). It holds for
+    /// the rest of the session, across its connections.
+    pub(crate) standard_memory_only: bool,
 }
 
 /// The session's management connection and who closes it.
@@ -598,7 +613,61 @@ impl<D: DeviceManagement> Target<'_, D> {
         count: u32,
     ) -> AccessResult<Vec<u8>> {
         let max_apdu = self.max_apdu();
-        read_device_memory(self.device, self.profile, max_apdu, space, address, count).await
+
+        if self.standard_memory_only(address, count as usize) {
+            return self.device.read_memory(space, address, count, false).await;
+        }
+
+        let read = read_device_memory(self.device, self.profile, max_apdu, space, address, count).await;
+
+        match read {
+            Err(_) if self.falls_back_to_standard_memory(address, count as usize) => {
+                self.device.read_memory(space, address, count, false).await
+            }
+            read => read,
+        }
+    }
+
+    /// Whether the device's memory is reached by its extended services:
+    /// its mask has them, and none has failed on a device that then takes
+    /// the standard ones.
+    pub(crate) fn extended_memory(&self) -> bool {
+        self.profile.supports_memory_extended_services() && !self.session.standard_memory_only
+    }
+
+    /// Whether `length` octets at `address` are read and written by the
+    /// standard services although the mask has the extended ones: after
+    /// one of those failed, for memory the standard services reach.
+    fn standard_memory_only(&self, address: u32, length: usize) -> bool {
+        self.session.standard_memory_only && u64::from(address) + length as u64 <= 0x1_0000
+    }
+
+    /// After an extended memory service failed on `length` octets at
+    /// `address`: whether the device is one that is then read and written
+    /// as a device without those services, which it is for the rest of
+    /// the session.
+    ///
+    /// An absolute location ending beyond 64 KiB keeps its failure: the
+    /// procedure named an address only the extended services reach as
+    /// given. So does a failed standard service: there is nothing to fall
+    /// back to.
+    pub(crate) fn falls_back_to_standard_memory(&mut self, address: u32, length: usize) -> bool {
+        self.falls_back_from_extended_memory(u64::from(address) + length as u64 <= 0x1_0000)
+    }
+
+    /// As [`Self::falls_back_to_standard_memory`], for an access that can
+    /// be made without the extended services (`possible`) wherever it
+    /// lies.
+    pub(crate) fn falls_back_from_extended_memory(&mut self, possible: bool) -> bool {
+        if !self.extended_memory()
+            || !possible
+            || !self.session.quirks.applies(crate::Quirk::StandardMemoryAfterFailedExtended)
+        {
+            return false;
+        }
+
+        self.session.standard_memory_only = true;
+        true
     }
 
     /// Write `data` to device memory, verified or not: by the extended
@@ -613,8 +682,14 @@ impl<D: DeviceManagement> Target<'_, D> {
         data: &[u8],
         verify: bool,
     ) -> AccessResult<()> {
-        let extended = self.profile.supports_memory_extended_services();
-        self.device.write_memory(space, address, data, verify, extended).await
+        let extended = self.extended_memory();
+
+        match self.device.write_memory(space, address, data, verify, extended).await {
+            Err(_) if extended && self.falls_back_to_standard_memory(address, data.len()) => {
+                self.device.write_memory(space, address, data, verify, false).await
+            }
+            written => written,
+        }
     }
 }
 
@@ -633,6 +708,7 @@ pub async fn execute<D: DeviceManagement>(
     options: ExecutionOptions,
 ) -> Result<Executed, ExecutionError> {
     let mut session = Session::new(options.credential);
+    session.quirks = options.quirks;
 
     if let Some(facts) = options.connection {
         session.connected(facts);
@@ -786,8 +862,21 @@ async fn run<D: DeviceManagement>(context: &mut Context<'_, '_, D>, control: &Co
             context.target.device.restart().await?;
             context.target.restarting((context.target.profile.restart_time() / 1000).max(3)).await?;
         }
-        // TODO: products whose master reset is a function property of the
-        // first application object.
+        // Some devices take the master resets that erase links (5) and
+        // parameters (6) as a function of their first application object
+        // instead, and do not restart for it.
+        LoadControl::LdCtrlMasterReset(reset)
+            if reset.channel_number == 0
+                && matches!(reset.erase_code, 5 | 6)
+                && context.target.session.quirks.applies(crate::Quirk::MasterResetAsApplicationFunction) =>
+        {
+            let object = ObjectSelector::Index(u16::from(context.target.profile.first_app_object_index()));
+
+            let argument = if reset.erase_code == 5 { 0x10 } else { 0x04 };
+
+            context.target.device.function_property(object, RESET_FUNCTION, &[argument], false).await?;
+            context.target.device.delay(200).await;
+        }
         LoadControl::LdCtrlMasterReset(reset) => {
             let seconds = context.target.device.master_reset(reset.erase_code, reset.channel_number).await?;
             context.target.restarting(u32::from(seconds).max(3)).await?;

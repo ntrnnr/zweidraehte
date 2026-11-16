@@ -306,6 +306,10 @@ pub enum LoadWarning {
     /// Setting the access key of `level` failed; the device stays unlocked
     /// at that level.
     LockingFailed { level: u8 },
+    /// The load acted on a quirk of the device: it did something other
+    /// than the device's mask and product data call for. The device's
+    /// catalog says why (`QuirkCatalog::reason`).
+    QuirkApplied(crate::Quirk),
 }
 
 /// Why a load stopped.
@@ -410,11 +414,14 @@ pub(super) struct Record {
     /// they complete; the number the address stage found the device by is
     /// on record before they begin.
     pub(super) serial_unrecorded: bool,
+    /// The device's quirks. Every part of the task that may act on one
+    /// gets a clone, and they share the log of those acted on.
+    pub(super) quirks: crate::QuirkSet,
 }
 
 impl Record {
-    pub(super) fn starting_from(state: DeviceProgrammingState) -> Self {
-        Self { state, warnings: Vec::new(), supplied_access_key: None, serial_unrecorded: false }
+    pub(super) fn starting_from(state: DeviceProgrammingState, quirks: crate::QuirkSet) -> Self {
+        Self { state, warnings: Vec::new(), supplied_access_key: None, serial_unrecorded: false, quirks }
     }
 
     /// The outcome of a task that ended with `result`.
@@ -430,6 +437,9 @@ impl Record {
         if result.is_err() && self.serial_unrecorded {
             self.state.serial_number = None;
         }
+
+        // Whatever the task acted on is reported, also where it failed.
+        self.warnings.extend(self.quirks.applied().into_iter().map(LoadWarning::QuirkApplied));
 
         LoadOutcome {
             state: self.state,
@@ -475,7 +485,7 @@ pub async fn load_device<D: DeviceManagement, N: NetworkConfiguration, C: LoadCa
     state: DeviceProgrammingState,
     callbacks: &mut C,
 ) -> LoadOutcome {
-    let mut record = Record::starting_from(state);
+    let mut record = Record::starting_from(state, request.device.product_quirks());
 
     // A request without any option does nothing.
     if request.options.is_empty() {
@@ -507,7 +517,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     record: &mut Record,
     callbacks: &mut C,
 ) -> Result<(), LoadError> {
-    let Record { state, warnings, supplied_access_key, serial_unrecorded } = record;
+    let Record { state, warnings, supplied_access_key, serial_unrecorded, quirks } = record;
 
     // The stages below widen or narrow what is loaded as they learn about
     // the device; `request.options` is always what is still to be done.
@@ -559,7 +569,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
             // path does not bound.
             device.bound = false;
 
-            let session = address_session(device, request, state, addressed, callbacks.now()).await;
+            let session = address_session(device, request, state, addressed, callbacks.now(), quirks).await;
 
             device.bound = true;
 
@@ -614,7 +624,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     // A device restarted by the address session is awaited only now, after
     // the coupler check.
     if let Some(session) = &addressed {
-        await_restart(device, network, request.device.individual_address, session).await?;
+        await_restart(device, network, request.device.individual_address, session, quirks).await?;
     }
 
     // Connect and identify the exact mask. From here on every stage and the
@@ -660,13 +670,14 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     let mut session = Session::new(credential);
     session.connected(facts);
     session.management_style = management_style;
+    session.quirks = quirks.clone();
 
     let property_types = PropertyTypes::from_master_data(request.master_data);
     let mut target = Target::new(device, &profile, &property_types, session);
 
     callbacks.progress(LoadStage::Checking);
 
-    let access = authorize(target.device, target.profile, request.access_key, callbacks).await?;
+    let access = authorize(target.device, target.profile, request.access_key, callbacks, quirks).await?;
     *supplied_access_key = access.and_then(|access| access.supplied_key());
 
     let association_entry_size = association_entry_size(&mut target).await?;
@@ -675,7 +686,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         state.association_entry_size = association_entry_size;
     }
 
-    read_serial_number(&mut target, request.device, state).await?;
+    read_serial_number(&mut target, state).await?;
     read_routing_apdu_length(&mut target, facts.descriptor).await;
 
     let options = choose_options(&mut target, request, warnings, callbacks).await?;
@@ -858,6 +869,7 @@ async fn authorize<D: DeviceManagement, C: LoadCallbacks>(
     profile: &DeviceProfile,
     project_key: Option<u32>,
     callbacks: &mut C,
+    quirks: &crate::QuirkSet,
 ) -> Result<Option<Access>, LoadError> {
     if profile.authorize_levels() == 0 {
         return Ok(None);
@@ -873,6 +885,20 @@ async fn authorize<D: DeviceManagement, C: LoadCallbacks>(
             let key = project_key.map(|value| Key { value, supplied: false });
 
             return Ok(Some(Access { level, key }));
+        }
+    }
+
+    // A device that may hold its key with the octets reversed is asked
+    // so once the key as the project has it did not do. The key reported
+    // back is the one that worked, so a locking download writes that one.
+    if let Some(reversed) = project_key.map(u32::swap_bytes).filter(|reversed| Some(*reversed) != project_key)
+        && quirks.applies(crate::Quirk::AccessKeyOctetsReversed)
+    {
+        let level = device.authorize(reversed).await?;
+        best = Some(best.map_or(level, |best| best.min(level)));
+
+        if level <= DOWNLOAD_LEVEL {
+            return Ok(Some(Access { level, key: Some(Key { value: reversed, supplied: false }) }));
         }
     }
 
@@ -923,6 +949,7 @@ async fn address_session<D: DeviceManagement>(
     state: &mut DeviceProgrammingState,
     addressed: network::Addressed,
     now: std::time::SystemTime,
+    quirks: &crate::QuirkSet,
 ) -> Result<AddressSession, LoadError> {
     let capable = security::secure_capable(request.device);
     let opening = addressed.key.map_or(Credential::Plain, |key| Credential::secure(key, addressed.serial));
@@ -977,10 +1004,11 @@ async fn address_session<D: DeviceManagement>(
     let mut session = Session::new(credential.clone());
     session.connected(facts);
     session.management_style = management_style;
+    session.quirks = quirks.clone();
 
     let property_types = PropertyTypes::from_master_data(request.master_data);
     let mut target = Target::new(device, &profile, &property_types, session);
-    read_serial_number(&mut target, request.device, state).await?;
+    read_serial_number(&mut target, state).await?;
 
     // An IP device, and any whose IP configuration the tool manages,
     // reports its MAC address (the IP object's PID 64).
@@ -1066,13 +1094,17 @@ async fn await_restart<D: DeviceManagement, N: NetworkConfiguration>(
     network: &mut N,
     address: IndividualAddress,
     session: &AddressSession,
+    quirks: &crate::QuirkSet,
 ) -> Result<(), LoadError> {
     let floor_ms = if session.ip_configuration_loaded { 70_000 } else { 20_000 };
 
     let limit_ms =
         session.restart_seconds.map_or(floor_ms, |seconds| (2 * (u32::from(seconds) + 1) * 1000).max(floor_ms));
-    let mut waited_ms = RESTART_PING_DELAY_MS;
-    device.delay(RESTART_PING_DELAY_MS).await;
+
+    // Some devices must be left alone for longer before the first ask.
+    let quiet_ms = quirks.quiet_after_restart().map_or(RESTART_PING_DELAY_MS, |quiet| quiet.max(RESTART_PING_DELAY_MS));
+    let mut waited_ms = quiet_ms;
+    device.delay(quiet_ms).await;
 
     while !network.is_present(address).await? {
         if waited_ms >= limit_ms {
@@ -1086,27 +1118,13 @@ async fn await_restart<D: DeviceManagement, N: NetworkConfiguration>(
     Ok(())
 }
 
-/// Application programs whose devices' serial number is never read during
-/// a load.
-const NEVER_READ_SERIAL_NUMBER: &[&str] = &[
-    "M-004E_A-0002-11",
-    "M-004E_A-0003-10",
-    "M-004E_A-0003-20",
-    "M-004E_A-0020-10",
-    "M-004E_A-0020-20",
-    "M-004E_A-0030-10",
-    "M-004E_A-0101-13",
-    "M-004E_A-1001-20",
-];
-
 /// Record the serial number the device reports, where the mask has one and
-/// the product allows reading it.
+/// the device is not one whose serial number is never read.
 async fn read_serial_number<D: DeviceManagement>(
     target: &mut Target<'_, D>,
-    configured: &Device,
     state: &mut DeviceProgrammingState,
 ) -> Result<(), LoadError> {
-    if reads_serial_number(configured)
+    if !target.session.quirks.applies(crate::Quirk::NeverReadSerialNumber)
         && let Some(serial) = read_resource(target, ResourceName::DeviceSerialNumber, true)
             .await?
             .and_then(|bytes| <[u8; 6]>::try_from(bytes).ok())
@@ -1125,14 +1143,6 @@ async fn read_serial_number<D: DeviceManagement>(
 // at all; that needs the device class, which the project model lacks.
 async fn read_routing_apdu_length<D: DeviceManagement>(target: &mut Target<'_, D>, descriptor: u16) {
     let _ = path_apdu::routing_apdu_length(target, descriptor, false).await;
-}
-
-/// Whether the device's serial number may be read at all.
-fn reads_serial_number(device: &Device) -> bool {
-    device
-        .applications
-        .first()
-        .is_none_or(|first| !NEVER_READ_SERIAL_NUMBER.iter().any(|prefix| first.id.starts_with(prefix)))
 }
 
 /// The medium nibble of a KNX/IP mask (5xxx).
@@ -1313,8 +1323,9 @@ async fn pre_download_checks<D: DeviceManagement>(
     let Some(first) = configured.applications.first() else { return Ok(online) };
 
     // The device's manufacturer must be the program's, or one Master Data
-    // puts into the program's compatibility group. Two legacy manufacturer
-    // IDs stand for the plain ones.
+    // puts into the program's compatibility group. What a device reports
+    // may stand for another manufacturer, which is a quirk of such devices
+    // and known only now that the device has answered.
     if !first.options.legacy_do_not_check_manufacturer_id().value
         && let Some(reported) = read_resource(target, ResourceName::DeviceManufacturerId, true).await?
         && !reported.is_empty()
@@ -1328,11 +1339,10 @@ async fn pre_download_checks<D: DeviceManagement>(
             [] => unreachable!("checked non-empty"),
         };
 
-        let device_id = match device_id {
-            0xABB2 => 0x0002,
-            0xABB7 => 0x0007,
-            other => other,
-        };
+        let reporting = configured.quirks.select(&configured.quirk_subject().reporting_manufacturer(device_id));
+        target.session.quirks.adopt(&reporting);
+
+        let device_id = target.session.quirks.manufacturer_standing_in().unwrap_or(device_id);
         if !master_data.manufacturers_compatible(device_id, program) {
             return Err(LoadError::IncompatibleManufacturer { device: device_id, program });
         }

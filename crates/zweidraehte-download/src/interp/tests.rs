@@ -129,6 +129,10 @@ impl DeviceManagement for Recording {
             return Ok(vec![0, self.load_state]);
         }
 
+        if !read {
+            self.calls.push(format!("function {object:?} pid {pid} {}", hex(data)));
+        }
+
         Ok(vec![0])
     }
 
@@ -137,7 +141,8 @@ impl DeviceManagement for Recording {
         Ok(())
     }
 
-    async fn master_reset(&mut self, _erase_code: u8, _channel: u8) -> AccessResult<u16> {
+    async fn master_reset(&mut self, erase_code: u8, _channel: u8) -> AccessResult<u16> {
+        self.calls.push(format!("master reset {erase_code}"));
         Ok(0)
     }
 
@@ -491,4 +496,58 @@ fn a_write_ending_inside_an_element_keeps_the_rest_of_it() {
     run(&with_declared("PDT_UNSIGNED_INT", 200, write), &mut image, "MV-07B0", &mut device).expect("the write runs");
 
     assert_eq!(device.calls, ["connect", "read Index(0) pid 200 1+2", "write Index(0) pid 200 1+2 01020309 false"]);
+}
+
+#[test]
+fn a_master_reset_of_links_or_parameters_is_a_function_of_the_application_where_the_device_takes_it_so() {
+    use zweidraehte_ets_files::schema::LdCtrlMasterReset;
+
+    let reset = |erase_code| {
+        LoadControl::LdCtrlMasterReset(LdCtrlMasterReset { erase_code, channel_number: 0, ..Default::default() })
+    };
+    let procedure = procedure(vec![reset(5), reset(6), reset(2)]);
+    let calls = |quirks: crate::QuirkSet| {
+        let mut device = Recording::default();
+        let profile = profile("MV-07B0");
+        futures_lite_block_on(execute(
+            &procedure,
+            &mut Image::new(),
+            &profile,
+            &PropertyTypes::default(),
+            &mut device,
+            ExecutionOptions { quirks: quirks.clone(), ..Default::default() },
+        ))
+        .expect("every reset is taken");
+
+        let resets: Vec<String> = device
+            .calls
+            .into_iter()
+            .filter(|call| call.starts_with("function") || call.starts_with("master"))
+            .collect();
+        (resets, quirks.applied())
+    };
+    let quirk = crate::Quirk::MasterResetAsApplicationFunction;
+    let mut catalog = crate::QuirkCatalog::none();
+    catalog
+        .extend_from_toml(
+            "[[rule]]\nid = \"t\"\nreason = \"\"\nmatch = {}\nquirks = [{ kind = \"master_reset_as_application_function\" }]",
+        )
+        .expect("the table parses");
+
+    let (plain, applied) = calls(crate::QuirkSet::default());
+
+    assert_eq!(plain, ["master reset 5", "master reset 6", "master reset 2"]);
+    assert_eq!(applied, []);
+
+    // The fixture mask's first application object is at index 4. Erase
+    // code 2 is no reset of links or parameters and stays a master reset.
+    let (mapped, applied) = calls(catalog.select(&crate::quirks::Subject::default()));
+
+    let first = profile("MV-07B0").first_app_object_index();
+    assert_eq!(mapped, [
+        format!("function Index({first}) pid 52 10"),
+        format!("function Index({first}) pid 52 04"),
+        "master reset 2".to_owned()
+    ]);
+    assert_eq!(applied, [quirk]);
 }

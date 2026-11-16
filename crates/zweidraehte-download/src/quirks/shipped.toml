@@ -1,0 +1,206 @@
+# Product quirks: what devices do differently from what their mask and
+# their product data say, and what a download does about it.
+#
+# A rule names the devices it is about (`match`) and the quirks they have.
+# Every criterion a rule states must hold; a criterion about something not
+# yet known of a device (what it reports once connected) does not hold
+# until it is known. `reason` says what is known about the devices; it is
+# shown where a quirk is reported.
+#
+# Rules are added for devices that fail without them. Each needs a device
+# to test it against.
+
+[[rule]]
+id = "standard-memory-after-failed-extended"
+reason = "Devices of this manufacturer run on masks that declare the extended memory services, and some do not answer them."
+match = { manufacturer = 0x0071 }
+quirks = [{ kind = "standard_memory_after_failed_extended" }]
+
+[[rule]]
+id = "manufacturer-abb2"
+reason = "A device that reports manufacturer ABB2h is one of manufacturer 0002h."
+match = { reported_manufacturer = 0xABB2 }
+quirks = [{ kind = "manufacturer_stands_for", manufacturer = 0x0002 }]
+
+[[rule]]
+id = "manufacturer-abb7"
+reason = "A device that reports manufacturer ABB7h is one of manufacturer 0007h."
+match = { reported_manufacturer = 0xABB7 }
+quirks = [{ kind = "manufacturer_stands_for", manufacturer = 0x0007 }]
+
+[[rule]]
+id = "serial-number-never-read"
+reason = "The serial number of devices running these programs is not read."
+match = { programs = [
+    "M-004E_A-0002-11",
+    "M-004E_A-0003-10",
+    "M-004E_A-0003-20",
+    "M-004E_A-0020-10",
+    "M-004E_A-0020-20",
+    "M-004E_A-0030-10",
+    "M-004E_A-0101-13",
+    "M-004E_A-1001-20",
+] }
+quirks = [{ kind = "never_read_serial_number" }]
+
+[[rule]]
+id = "controls-of-every-load-state-machine"
+reason = "These programs load state machine 4 from their first application program, which on System 7 otherwise belongs to the second."
+match = { programs = [
+    "M-0001_A-8018-04",
+    "M-0001_A-8018-06",
+    "M-0001_A-8018-08",
+    "M-0001_A-8020-01",
+    "M-0001_A-8020-02",
+    "M-0001_A-8020-03",
+    "M-0001_A-8023-11",
+] }
+quirks = [{ kind = "keep_controls_of_every_load_state_machine" }]
+
+[[rule]]
+id = "object-pointer-masks-kept"
+reason = "These programs' group object tables carry their own pointer bits."
+match = { programs = [
+    "M-00FD_A-0006-10",
+    "M-00FD_A-0001-11",
+    "M-00FD_A-0001-1B",
+    "M-00FD_A-0003-10",
+    "M-00FD_A-0007-10",
+    "M-00FD_A-0008-10",
+    "M-00FD_A-0009-10",
+    "M-00FD_A-000A-10",
+    "M-00FD_A-000B-10",
+    "M-00FD_A-000C-10",
+] }
+quirks = [{ kind = "keep_object_pointer_masks" }]
+
+[[rule]]
+id = "only-used-bits-valid"
+reason = "This program shares octets between fields that are not all its parameters'."
+match = { programs = ["M-009E_A-1000-01"] }
+quirks = [{ kind = "mark_only_used_bits_valid" }]
+
+# The rules below have not been tried against a device: none of these
+# products was at hand, and nothing simulated needs them.
+
+[[rule]]
+id = "static-group-communication-tables"
+reason = "These programs declare dynamic table management and need their tables at the fixed places."
+match = { programs = ["M-0004_A-9019-01", "M-00A6_A-0004-10"] }
+quirks = [{ kind = "static_group_communication_tables" }]
+
+[[rule]]
+id = "quiet-after-restart"
+reason = "Devices running these programs do not answer for some seconds after a restart and must not be asked meanwhile."
+match = { programs = [
+    "M-00FD_A-7001",
+    "M-00FD_A-7101",
+    "M-00FD_A-1101",
+    "M-00FD_A-1102",
+    "M-00FD_A-1103",
+    "M-00FD_A-1104",
+    "M-00FD_A-1105",
+    "M-007E_A-0002",
+    "M-007E_A-0003",
+] }
+quirks = [{ kind = "quiet_after_restart", milliseconds = 10000 }]
+
+[[rule]]
+id = "access-key-octets-reversed"
+reason = "Devices of this manufacturer on this mask may hold their access key with its octets reversed."
+match = { manufacturer = 0x0001, mask = "MV-07B0" }
+quirks = [{ kind = "access_key_octets_reversed" }]
+
+[[rule]]
+id = "master-reset-as-application-function"
+reason = "These programs' devices take the master resets that erase links and parameters as a function of their application object."
+match = { programs = [
+    "M-0009_A-20AA-10",
+    "M-0009_A-20AB-10",
+    "M-0009_A-20AC-10",
+    "M-0009_A-20AD-10",
+    "M-0009_A-20AE-10",
+    "M-0009_A-20AF-10",
+    "M-0009_A-20B0-10",
+    "M-0009_A-20B1-10",
+    "M-0009_A-20B2-10",
+    "M-0009_A-20B3-10",
+    "M-0009_A-20B4-10",
+    "M-0009_A-20B5-11",
+    "M-0009_A-20B6-10",
+    "M-0009_A-20B8-10",
+    "M-0009_A-20B9-10",
+    "M-0009_A-20BC-10",
+    "M-0009_A-5000-01",
+    "M-0009_A-5004-01",
+    "M-0009_A-5005-01",
+    "M-0009_A-5006-01",
+    "M-0009_A-5007-01",
+    "M-0009_A-5008-01",
+    "M-0009_A-5009-01",
+    "M-0009_A-500A-01",
+    "M-0009_A-500B-01",
+    "M-0009_A-500C-01",
+    "M-0009_A-500D-01",
+    "M-0009_A-500D-20",
+    "M-0009_A-500E-01",
+    "M-0009_A-500E-20",
+    "M-0009_A-500F-01",
+    "M-0009_A-5010-01",
+    "M-0009_A-5014-10",
+    "M-0009_A-5017-10",
+    "M-0009_A-5018-10",
+    "M-0009_A-5019-10",
+    "M-0009_A-501A-10",
+    "M-0009_A-501B-10",
+    "M-0009_A-501C-10",
+    "M-0009_A-E0A1-",
+    "M-0009_A-E0A2-",
+    "M-0009_A-E0CD-",
+    "M-0009_A-E0CE-",
+    "M-0006_A-E00D-01",
+    "M-0006_A-E00E-01",
+    "M-0006_A-E00F-01",
+    "M-0006_A-E010-01",
+    "M-0006_A-E01A-01",
+    "M-0006_A-E01B-01",
+    "M-0006_A-E01C-01",
+    "M-0006_A-E01D-01",
+    "M-0006_A-E01E-01",
+    "M-0006_A-E01F-01",
+    "M-0006_A-E01F-20",
+    "M-0006_A-E020-01",
+    "M-0006_A-E020-20",
+    "M-0006_A-E021-01",
+    "M-0006_A-E022-01",
+    "M-0006_A-E023-01",
+    "M-0006_A-E024-10",
+    "M-0006_A-E025-10",
+    "M-0006_A-E026-10",
+    "M-0006_A-E027-10",
+    "M-0006_A-E028-10",
+    "M-0006_A-E029-10",
+    "M-0006_A-E02A-10",
+    "M-0006_A-E02B-10",
+    "M-0006_A-E02C-10",
+    "M-0006_A-E02D-10",
+    "M-0006_A-E030-10",
+    "M-0006_A-E031-10",
+    "M-0006_A-E034-10",
+    "M-0006_A-E036-10",
+    "M-0006_A-E037-10",
+    "M-0006_A-E038-11",
+    "M-0006_A-E039-10",
+    "M-0006_A-E098-10",
+    "M-0006_A-E099-10",
+    "M-0006_A-E09A-10",
+    "M-0006_A-E09D-10",
+    "M-0006_A-E09E-10",
+    "M-0006_A-E09F-10",
+    "M-0006_A-E0A1-",
+    "M-0006_A-E0A2-",
+    "M-0006_A-E0CD-",
+    "M-0006_A-E0CE-",
+    "M-006C_A-0305-",
+] }
+quirks = [{ kind = "master_reset_as_application_function" }]

@@ -112,6 +112,10 @@ struct Fake {
     /// simulate a route with an unreported limit.
     passes: Option<u16>,
     sending: u16,
+    /// Whether the device answers no extended memory service.
+    no_extended_memory: bool,
+    /// Every wait the task asked for, in milliseconds.
+    delays: Vec<u32>,
     /// The individual address the tool's interface sends from.
     interface_address: Option<IndividualAddress>,
     /// The couplers that answer, by address: each one's descriptor and
@@ -140,6 +144,8 @@ impl Fake {
             interface_apdu: 254,
             passes: None,
             sending: 15,
+            no_extended_memory: false,
+            delays: Vec::new(),
             interface_address: None,
             couplers: HashMap::new(),
             asked: None,
@@ -287,6 +293,10 @@ impl DeviceManagement for Fake {
         self.extended.push(extended);
         self.calls.push(format!("read {address:#x} {count}"));
 
+        if extended && self.no_extended_memory {
+            return Err(AccessError::new(AccessErrorKind::Failed, "no extended memory service"));
+        }
+
         if self.passes.is_some_and(|passes| self.sending > passes) {
             return Err(AccessError::new(AccessErrorKind::Failed, "no answer"));
         }
@@ -306,6 +316,10 @@ impl DeviceManagement for Fake {
 
         let bytes: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
         self.calls.push(format!("write {address:#x} {bytes}"));
+
+        if extended && self.no_extended_memory {
+            return Err(AccessError::new(AccessErrorKind::Failed, "no extended memory service"));
+        }
 
         if self.passes.is_some_and(|passes| self.sending > passes) {
             return Err(AccessError::new(AccessErrorKind::Failed, "no answer"));
@@ -464,7 +478,9 @@ impl DeviceManagement for Fake {
         Ok(0)
     }
 
-    async fn delay(&mut self, _milliseconds: u32) {}
+    async fn delay(&mut self, milliseconds: u32) {
+        self.delays.push(milliseconds);
+    }
 }
 
 /// Callbacks that hand out one access key.
@@ -2800,6 +2816,190 @@ fn memory_is_read_by_the_extended_service_beyond_a_standard_frame_or_64_kib() {
     assert!(read(with, 15, MemorySpace::Standard, 0xFFFC, 5));
     assert!(read(with, 16, MemorySpace::Standard, 0x0104, 1));
     assert!(read(with, 55, MemorySpace::User, 0x1_0000, 4));
+}
+
+// ================================================================================
+// Quirks
+// ================================================================================
+
+/// A table that gives the fixture program's manufacturer (00FA) the
+/// quirks of the tests below.
+const FIXTURE_QUIRKS: &str = r#"
+[[rule]]
+id = "fixture-memory"
+reason = "The fixture's devices do not answer the extended memory services."
+match = { manufacturer = 0x00FA }
+quirks = [{ kind = "standard_memory_after_failed_extended" }]
+
+[[rule]]
+id = "fixture-alias"
+reason = "A fixture device may report manufacturer 1234h."
+match = { reported_manufacturer = 0x1234 }
+quirks = [{ kind = "manufacturer_stands_for", manufacturer = 0x00FA }]
+"#;
+
+/// Load the fixture device, with `quirks` added to the shipped catalog.
+fn load_with_quirks(catalog: &Arc<MasterData>, options: &str, quirks: &str, target: &mut Fake) -> LoadOutcome {
+    let mut configured = device_with(catalog, options);
+    configured.quirks.extend_from_toml(quirks).expect("the fixture table parses");
+
+    let request = LoadRequest {
+        device: &configured,
+        master_data: catalog,
+        options: DownloadOptions::APPLICATION,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    block_on(load_device(target, &mut NoNetwork, request, DeviceProgrammingState::default(), &mut NoCallbacks))
+}
+
+#[test]
+fn a_device_with_the_quirk_is_written_by_the_standard_service_after_the_extended_one_failed() {
+    let catalog = catalog("", "");
+    let extended = r#"<Options SupportsExtendedMemoryServices="true" />"#;
+    let quirk = crate::Quirk::StandardMemoryAfterFailedExtended;
+
+    // Without the quirk the failed service ends the load, and nothing is
+    // reported: the device has no quirk to act on.
+    let mut target = Fake::new(0x0012);
+    target.no_extended_memory = true;
+
+    let outcome = load_with_quirks(&catalog, extended, "", &mut target);
+
+    assert!(outcome.result.is_err());
+    assert_eq!(target.extended, [true]);
+    assert_eq!(outcome.warnings, []);
+
+    // With it the write is repeated by the standard service, and the load
+    // says that it acted on the quirk.
+    let mut target = Fake::new(0x0012);
+    target.no_extended_memory = true;
+
+    let outcome = load_with_quirks(&catalog, extended, FIXTURE_QUIRKS, &mut target);
+    outcome.result.expect("the standard service answers");
+
+    assert_eq!(target.extended, [true, false]);
+    assert_eq!(target.memory.get(&0x100), Some(&1));
+    assert_eq!(outcome.warnings, [LoadWarning::QuirkApplied(quirk)]);
+
+    // A device with the quirk whose extended services work is loaded by
+    // them, and the quirk never comes into play.
+    let mut target = Fake::new(0x0012);
+    let outcome = load_with_quirks(&catalog, extended, FIXTURE_QUIRKS, &mut target);
+    outcome.result.expect("the extended service answers");
+
+    assert_eq!(target.extended, [true]);
+    assert_eq!(outcome.warnings, []);
+}
+
+#[test]
+fn a_reported_manufacturer_that_stands_for_the_programs_is_accepted() {
+    let catalog = catalog("", MANUFACTURER_RESOURCE);
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 12), vec![0x12, 0x34]);
+
+    let refused = load_with_quirks(&catalog, "", "", &mut target);
+    assert_eq!(refused.result, Err(LoadError::IncompatibleManufacturer { device: 0x1234, program: 0x00FA }));
+
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 12), vec![0x12, 0x34]);
+
+    let outcome = load_with_quirks(&catalog, "", FIXTURE_QUIRKS, &mut target);
+    outcome.result.expect("1234h stands for the program's manufacturer");
+
+    assert_eq!(outcome.warnings, [LoadWarning::QuirkApplied(crate::Quirk::ManufacturerStandsFor {
+        manufacturer: 0x00FA
+    })]);
+
+    // The shipped rules: ABB2h is manufacturer 0002h, which is not this
+    // program's, so the device is refused as one of 0002h.
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 12), vec![0xAB, 0xB2]);
+
+    let outcome = load_with_quirks(&catalog, "", "", &mut target);
+    assert_eq!(outcome.result, Err(LoadError::IncompatibleManufacturer { device: 0x0002, program: 0x00FA }));
+}
+
+#[test]
+fn a_device_that_may_hold_its_access_key_reversed_is_asked_so_last() {
+    const REVERSED: &str = "[[rule]]\nid = \"t\"\nreason = \"\"\nmatch = { manufacturer = 0x00FA }\nquirks = [{ kind = \"access_key_octets_reversed\" }]";
+
+    let catalog = catalog(r#"<Feature Name="AuthorizeLevels" Value="3" />"#, "");
+    let attempt = |quirks: &str| {
+        let mut configured = device(&catalog);
+        configured.quirks.extend_from_toml(quirks).expect("the fixture table parses");
+
+        let mut target = Fake::new(0x0012);
+        target.keys.insert(0x4433_2211, 1);
+
+        let request = LoadRequest {
+            device: &configured,
+            master_data: &catalog,
+            options: DownloadOptions::APPLICATION,
+            access_key: Some(0x1122_3344),
+            local: Domain::new(Medium::Tp1, None),
+            path: &DIRECT,
+            ip_routing: false,
+        };
+        let outcome = block_on(load_device(
+            &mut target,
+            &mut NoNetwork,
+            request,
+            DeviceProgrammingState::default(),
+            &mut NoCallbacks,
+        ));
+        let asked: Vec<String> = target.calls.iter().filter(|call| call.starts_with("authorize")).cloned().collect();
+        (outcome, asked)
+    };
+    let (refused, asked) = attempt("");
+
+    assert!(matches!(refused.result, Err(LoadError::AccessDenied { .. })));
+    assert_eq!(asked, ["authorize 11223344", "authorize ffffffff"]);
+
+    let (outcome, asked) = attempt(REVERSED);
+    outcome.result.expect("the reversed key grants access");
+
+    assert_eq!(asked, ["authorize 11223344", "authorize ffffffff", "authorize 44332211"]);
+    assert_eq!(outcome.warnings, [LoadWarning::QuirkApplied(crate::Quirk::AccessKeyOctetsReversed)]);
+}
+
+#[test]
+fn a_device_that_is_slow_after_its_restart_is_left_alone_for_longer() {
+    const QUIET: &str = "[[rule]]\nid = \"t\"\nreason = \"\"\nmatch = { manufacturer = 0x00FA }\nquirks = [{ kind = \"quiet_after_restart\", milliseconds = 10000 }]";
+
+    let catalog = catalog("", PROGRAMMING_MODE_RESOURCE);
+    let first_wait_after_restart = |quirks: &str| {
+        let mut configured = device(&catalog);
+        configured.quirks.extend_from_toml(quirks).expect("the fixture table parses");
+
+        let mut network = Network { programming: vec![FACTORY], ..Default::default() };
+        let mut target = Fake::new(0x0012);
+        target.memory.insert(0x60, 0x81);
+
+        let request = LoadRequest {
+            device: &configured,
+            master_data: &catalog,
+            options: DownloadOptions::APPLICATION | DownloadOptions::INDIVIDUAL_ADDRESS,
+            access_key: None,
+            local: Domain::new(Medium::Tp1, None),
+            path: &DIRECT,
+            ip_routing: false,
+        };
+        let outcome = block_on(load_device(
+            &mut target,
+            &mut network,
+            request,
+            DeviceProgrammingState::default(),
+            &mut NoCallbacks,
+        ));
+        outcome.result.expect("the address and application load");
+        target.delays.iter().copied().max()
+    };
+
+    assert_eq!(first_wait_after_restart(""), Some(1200));
+    assert_eq!(first_wait_after_restart(QUIET), Some(10_000));
 }
 
 // ================================================================================

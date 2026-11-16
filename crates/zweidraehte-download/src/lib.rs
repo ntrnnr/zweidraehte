@@ -34,6 +34,7 @@ pub mod procedure;
 pub mod profile;
 pub mod programmability;
 pub mod provider;
+pub mod quirks;
 pub mod state;
 
 pub use build::{Build, BuildError, BuildInput, OnlineFacts, build};
@@ -51,4 +52,5 @@ pub use procedure::{Control, Cursor, Procedure, ProcedureError};
 pub use profile::{DeviceProfile, ProfileError};
 pub use programmability::{Programmability, Unprogrammable};
 pub use provider::ProviderError;
+pub use quirks::{Quirk, QuirkCatalog, QuirkSet};
 pub use state::DeviceProgrammingState;

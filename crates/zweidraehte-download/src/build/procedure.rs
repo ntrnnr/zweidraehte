@@ -17,18 +17,6 @@ use crate::profile::{ManagementModel, ProcedureKind, ResourceName};
 use crate::provider::Application;
 use crate::{AppliesTo, DownloadOptions};
 
-/// Products whose System 7 controls are kept whatever load state machine
-/// they address. Each entry is an application ID prefix.
-const UNFILTERED_SYSTEM7_PRODUCTS: &[&str] = &[
-    "M-0001_A-8018-04",
-    "M-0001_A-8018-06",
-    "M-0001_A-8018-08",
-    "M-0001_A-8020-01",
-    "M-0001_A-8020-02",
-    "M-0001_A-8020-03",
-    "M-0001_A-8023-11",
-];
-
 pub(super) fn basic_load_procedure(context: &mut Context<'_>) -> Result<(), BuildError> {
     if context.ip_configuration_only() {
         return Ok(());
@@ -316,7 +304,7 @@ fn correct_legacy_controls(
     // state machine 4. Without a second application the first keeps its
     // `Unload` of state machine 4.
     if context.profile().management_model() == ManagementModel::BimM112
-        && !UNFILTERED_SYSTEM7_PRODUCTS.iter().any(|prefix| application.id.starts_with(prefix))
+        && !context.input.device.quirks_of(application).has(crate::Quirk::KeepControlsOfEveryLoadStateMachine)
     {
         let has_second = context.second().is_some();
         controls.retain(|record| {

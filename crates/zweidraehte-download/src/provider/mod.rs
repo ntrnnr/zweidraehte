@@ -83,6 +83,10 @@ pub struct Device {
     // TODO: settle a second application's product too; no compared
     // product with a second application is refused.
     pub programmability: crate::Programmability,
+    /// The rules that say which quirks this device has. Every device gets
+    /// the shipped ones; a caller that knows better replaces or empties
+    /// them before a task.
+    pub quirks: crate::QuirkCatalog,
 }
 
 /// One stored parameter value at its location.
@@ -242,7 +246,26 @@ impl Device {
             selectors: encoded.procedure_parameters.clone(),
             keys,
             programmability: crate::Programmability::of(product, mask),
+            quirks: crate::QuirkCatalog::shipped(),
         })
+    }
+
+    /// Select quirks using product metadata before connecting to the device.
+    pub fn product_quirks(&self) -> crate::QuirkSet {
+        self.quirks.select(&self.quirk_subject())
+    }
+
+    /// Select quirks for an individual application program during the build.
+    pub(crate) fn quirks_of(&self, application: &Application) -> crate::QuirkSet {
+        self.quirks.select(&crate::quirks::Subject::of_product(&application.id, &application.mask_version))
+    }
+
+    /// Product identifiers used for quirk matching. A device without an application
+    /// program supplies no program identity.
+    pub(crate) fn quirk_subject(&self) -> crate::quirks::Subject<'_> {
+        self.applications
+            .first()
+            .map_or_else(Default::default, |first| crate::quirks::Subject::of_product(&first.id, &first.mask_version))
     }
 }
 

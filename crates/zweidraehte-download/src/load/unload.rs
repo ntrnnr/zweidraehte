@@ -81,7 +81,10 @@ pub async fn unload_device<D: DeviceManagement, N: NetworkConfiguration, C: Load
     state: DeviceProgrammingState,
     callbacks: &mut C,
 ) -> LoadOutcome {
-    let mut record = Record::starting_from(state);
+    // An unload reads and writes the device as a load does, so the
+    // device's quirks hold for it too. It raises no warnings and so does
+    // not report the ones it acted on.
+    let mut record = Record::starting_from(state, request.device.product_quirks());
 
     // The unload's connections are bounded by the path as a load's are.
     // TODO: a tool in the device's own RF domain; the request names no
@@ -123,7 +126,7 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     callbacks: &mut C,
 ) -> Result<(), LoadError> {
     // An unload raises no warnings.
-    let Record { state, supplied_access_key, warnings: _, serial_unrecorded: _ } = record;
+    let Record { state, supplied_access_key, warnings: _, serial_unrecorded: _, quirks } = record;
 
     // A device left with a tool key is managed securely under it.
     let credential =
@@ -144,10 +147,11 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     let mut session = Session::new(credential);
     session.connected(facts);
     session.management_style = management_style;
+    session.quirks = quirks.clone();
 
     let property_types = PropertyTypes::from_master_data(request.master_data);
     let mut target = Target::new(device, &profile, &property_types, session);
-    let access = authorize(target.device, target.profile, request.access_key, callbacks).await?;
+    let access = authorize(target.device, target.profile, request.access_key, callbacks, quirks).await?;
     *supplied_access_key = access.and_then(|access| access.supplied_key());
 
     // A mask without an unload procedure (line couplers) has only its

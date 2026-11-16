@@ -17,9 +17,6 @@ use crate::image::Segment;
 use crate::location::{AddressSpace, ImageRange, ResourceLocation};
 use crate::provider::Parameter;
 
-/// Products that only mark the bits a field uses as valid.
-const PRODUCTS_VALIDATING_USED_BITS: &[&str] = &["M-009E_A-1000-01"];
-
 pub(super) fn apply_parameters(context: &mut Context<'_>) -> Result<(), BuildError> {
     if !context.parameters() {
         return Ok(());
@@ -34,7 +31,7 @@ pub(super) fn apply_parameters(context: &mut Context<'_>) -> Result<(), BuildErr
             }
         };
 
-        let used_bits_only = PRODUCTS_VALIDATING_USED_BITS.iter().any(|prefix| application.id.starts_with(prefix));
+        let used_bits_only = context.input.device.quirks_of(application).has(crate::Quirk::MarkOnlyUsedBitsValid);
 
         for parameter in &application.parameters {
             // TODO: leave customer-adjustable parameters out when the

@@ -131,7 +131,34 @@ impl<D: DeviceManagement> Context<'_, '_, D> {
     ///
     /// Masks with extended memory services use them for every memory
     /// write; that path leaves device control alone.
+    ///
+    /// A device that takes the standard services after an extended one
+    /// failed ([`crate::Quirk::StandardMemoryAfterFailedExtended`]) has the
+    /// whole write repeated by them: what the failed attempt wrote is
+    /// written again, and verified as the standard path verifies.
     pub(super) async fn write_memory(
+        &mut self,
+        space: MemorySpace,
+        address: u32,
+        data: &[u8],
+        mask: Option<&[u8]>,
+        policy: Policy,
+    ) -> Outcome {
+        let extended = self.target.extended_memory();
+
+        match self.write_memory_once(space, address, data, mask, policy).await {
+            Err(failure)
+                if extended
+                    && matches!(failure.kind, super::ExecutionErrorKind::Access(_))
+                    && self.target.falls_back_to_standard_memory(address, data.len()) =>
+            {
+                self.write_memory_once(space, address, data, mask, policy).await
+            }
+            outcome => outcome,
+        }
+    }
+
+    async fn write_memory_once(
         &mut self,
         space: MemorySpace,
         address: u32,
@@ -145,7 +172,7 @@ impl<D: DeviceManagement> Context<'_, '_, D> {
             return Ok(());
         }
 
-        let extended = self.target.profile.supports_memory_extended_services();
+        let extended = self.target.extended_memory();
 
         if !extended {
             if policy == Policy::AutoVerify && !self.set_auto_verify(true).await? {
@@ -432,20 +459,46 @@ pub(super) async fn write_rel_mem<D: DeviceManagement>(
         Policy::Verify
     };
 
-    // Without extended memory services, memory from 10000h on is user
-    // memory; a write crossing it is split there.
+    // A device that is written without the extended services after one of
+    // them failed gets the whole segment again that way, wherever it
+    // lies: unlike an absolute location, a relative one is reached by the
+    // user memory service beyond 64 KiB.
+    let extended = context.target.extended_memory();
+
+    match write_relative(context, address, &data, mask.as_deref(), policy).await {
+        Err(failure)
+            if extended
+                && matches!(failure.kind, super::ExecutionErrorKind::Access(_))
+                && context.target.falls_back_from_extended_memory(true) =>
+        {
+            write_relative(context, address, &data, mask.as_deref(), policy).await
+        }
+        outcome => outcome,
+    }
+}
+
+/// Write a relative segment's `data` at the absolute `address` it resolved
+/// to. Without extended memory services, memory from 10000h on is user
+/// memory; a write crossing it is split there.
+async fn write_relative<D: DeviceManagement>(
+    context: &mut Context<'_, '_, D>,
+    address: u32,
+    data: &[u8],
+    mask: Option<&[u8]>,
+    policy: Policy,
+) -> Outcome {
     let end = u64::from(address) + data.len() as u64;
-    if context.target.profile.supports_memory_extended_services() || end <= 0x1_0000 {
-        return context.write_memory(MemorySpace::Standard, address, &data, mask.as_deref(), policy).await;
+    if context.target.extended_memory() || end <= 0x1_0000 {
+        return context.write_memory(MemorySpace::Standard, address, data, mask, policy).await;
     }
 
     if address >= 0x1_0000 {
-        return context.write_memory(MemorySpace::User, address, &data, mask.as_deref(), policy).await;
+        return context.write_memory(MemorySpace::User, address, data, mask, policy).await;
     }
 
     let split = (0x1_0000 - address) as usize;
 
-    let (low_mask, high_mask) = match mask.as_deref() {
+    let (low_mask, high_mask) = match mask {
         Some(mask) => (Some(&mask[..split]), Some(&mask[split..])),
         None => (None, None),
     };
@@ -514,9 +567,5 @@ pub(super) async fn load_image_rel_mem<D: DeviceManagement>(
 /// absolutely.
 // TODO: split a read that crosses 10000h, as relative writes do.
 fn relative_space<D: DeviceManagement>(context: &Context<'_, '_, D>, address: u32) -> MemorySpace {
-    if address < 0x1_0000 || context.target.profile.supports_memory_extended_services() {
-        MemorySpace::Standard
-    } else {
-        MemorySpace::User
-    }
+    if address < 0x1_0000 || context.target.extended_memory() { MemorySpace::Standard } else { MemorySpace::User }
 }

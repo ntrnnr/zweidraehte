@@ -18,20 +18,6 @@ use crate::image::Segment;
 use crate::location::{ImageRange, ResourceLocation};
 use crate::profile::{ResourceFlavour, ResourceName};
 
-/// Products whose object pointers stay as the product's masks have them.
-const KEEP_OBJECT_POINTER_MASKS: &[&str] = &[
-    "M-00FD_A-0006-10",
-    "M-00FD_A-0001-11",
-    "M-00FD_A-0001-1B",
-    "M-00FD_A-0003-10",
-    "M-00FD_A-0007-10",
-    "M-00FD_A-0008-10",
-    "M-00FD_A-0009-10",
-    "M-00FD_A-000A-10",
-    "M-00FD_A-000B-10",
-    "M-00FD_A-000C-10",
-];
-
 /// The placeholder address index of an unused reserved row.
 const UNUSED: u8 = 0xFE;
 
@@ -43,7 +29,8 @@ pub(super) enum Family {
 
 pub(super) fn format(context: &mut Context<'_>, tables: &Tables, family: Family) -> Result<(), BuildError> {
     let first = context.first();
-    let dynamic = first.options.dynamic_table_management();
+    let dynamic = first.options.dynamic_table_management()
+        && !context.input.device.quirks_of(first).has(crate::Quirk::StaticGroupCommunicationTables);
 
     let any_active = tables.objects.iter().any(|object| object.active);
 
@@ -320,7 +307,7 @@ fn format_objects(
         _ => (READ_ON_INIT, 0x80),
     };
 
-    let keep_pointer_masks = KEEP_OBJECT_POINTER_MASKS.iter().any(|prefix| context.first().id.starts_with(prefix));
+    let keep_pointer_masks = context.input.device.quirks_of(context.first()).has(crate::Quirk::KeepObjectPointerMasks);
 
     for (index, object) in tables.objects.iter().enumerate() {
         let row = base.offset(2 + 3 * index as i64);

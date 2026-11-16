@@ -23,7 +23,8 @@ pub(super) fn format(context: &mut Context<'_>, tables: &Tables) -> Result<(), B
     let address_capacity = addresses_table.as_ref().and_then(|table| table.max_entries);
     let associations_table = first.tables.associations.clone();
     let objects_table = first.tables.objects.clone();
-    let dynamic = first.options.dynamic_table_management();
+    let dynamic = first.options.dynamic_table_management()
+        && !context.input.device.quirks_of(first).has(crate::Quirk::StaticGroupCommunicationTables);
 
     let count_a = tables.addresses.len();
     let count_r = tables.associations.len();
