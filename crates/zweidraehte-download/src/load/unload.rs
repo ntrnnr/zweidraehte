@@ -148,6 +148,7 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     session.connected(facts);
     session.management_style = management_style;
     session.quirks = quirks.clone();
+    session.access_key = request.access_key;
 
     let property_types = PropertyTypes::from_master_data(request.master_data);
     let mut target = Target::new(device, &profile, &property_types, session);
@@ -290,6 +291,13 @@ async fn reset_address<D: DeviceManagement, N: NetworkConfiguration>(
             target.device.synchronize().await?;
         }
 
+        crate::interp::authorize_connection(
+            target.device,
+            target.profile,
+            target.session.access_key,
+            &target.session.quirks,
+        )
+        .await?;
         target.session.connected(facts);
     }
 
@@ -381,12 +389,10 @@ async fn clear_additional_addresses<D: DeviceManagement>(target: &mut Target<'_,
 const IP_PARAMETERS: u16 = 11;
 const ADDITIONAL_ADDRESSES: u16 = 53;
 
-/// Whether a serial number can address the device.
-// TODO: also refuse manufacturers' placeholder serial
-// numbers from a per-manufacturer table (`0002` and `0007` serials ending
-// in `00000001` among them); only the unset values are refused here.
+/// Whether a serial number can address the device: one that names
+/// several devices would take the address from all of them.
 fn usable_serial(serial: &[u8; 6]) -> bool {
-    *serial != [0; 6] && *serial != [0xFF; 6]
+    !crate::serials::is_shared(serial)
 }
 
 /// Switch the device's programming mode on. A memory byte is the BCU system

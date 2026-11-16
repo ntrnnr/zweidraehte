@@ -54,7 +54,7 @@ pub(super) async fn verify_coupler_type<D: DeviceManagement>(
         return false;
     };
 
-    let Ok(facts) = device.connect(true, credential).await else {
+    let Ok(facts) = device.connect(!request.authorizes(), credential).await else {
         let _ = device.disconnect().await;
 
         return false;
@@ -64,6 +64,15 @@ pub(super) async fn verify_coupler_type<D: DeviceManagement>(
         let _ = device.disconnect().await;
 
         return false;
+    }
+
+    if request.authorizes() {
+        let quirks = configured.product_quirks();
+        if crate::interp::authorize_connection(device, &profile, request.access_key, &quirks).await.is_err() {
+            let _ = device.disconnect().await;
+
+            return false;
+        }
     }
 
     let mut session = Session::new(credential.clone());

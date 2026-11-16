@@ -20,6 +20,11 @@ struct Recording {
     /// The connection's maximum APDU length; `None` is a standard frame.
     max_apdu: Option<u16>,
     open: bool,
+    /// Whether the device leaves a synchronisation unanswered, as one
+    /// that does not hold the key.
+    ignores_synchronisation: bool,
+    /// The access level each key grants; any other key grants level 3.
+    access: HashMap<u32, u8>,
     calls: Vec<String>,
 }
 
@@ -44,6 +49,11 @@ impl DeviceManagement for Recording {
 
     async fn synchronize(&mut self) -> AccessResult<()> {
         self.calls.push("synchronize".into());
+
+        if self.ignores_synchronisation {
+            return Err(AccessError::new(AccessErrorKind::NoSecureResponse, "no answer"));
+        }
+
         Ok(())
     }
 
@@ -146,8 +156,9 @@ impl DeviceManagement for Recording {
         Ok(0)
     }
 
-    async fn authorize(&mut self, _key: u32) -> AccessResult<u8> {
-        Ok(0)
+    async fn authorize(&mut self, key: u32) -> AccessResult<u8> {
+        self.calls.push(format!("authorize {key:08x}"));
+        Ok(self.access.get(&key).copied().unwrap_or(3))
     }
 
     async fn write_key(&mut self, level: u8, _key: u32) -> AccessResult<u8> {
@@ -171,6 +182,9 @@ fn hex(bytes: &[u8]) -> String {
 
 const MASTER_DATA: &str = r#"<KNX xmlns="http://knx.org/xml/project/23"><MasterData Id="MD-1" Version="1"><MaskVersions>
   <MaskVersion Id="MV-0012" MaskVersion="18" Name="BCU 1" ManagementModel="Bcu1"><HawkConfigurationData/></MaskVersion>
+  <MaskVersion Id="MV-0020" MaskVersion="32" Name="BCU 2" ManagementModel="Bcu2"><HawkConfigurationData>
+    <Features><Feature Name="AuthorizeLevels" Value="4" /></Features>
+  </HawkConfigurationData></MaskVersion>
   <MaskVersion Id="MV-07B0" MaskVersion="1968" Name="System B" ManagementModel="SystemB"><HawkConfigurationData>
     <Features><Feature Name="PropertyMappedLsms" Value="1" /><Feature Name="FirstAppObjectIdx" Value="6" /></Features>
   </HawkConfigurationData></MaskVersion>
@@ -223,6 +237,126 @@ fn futures_lite_block_on<F: std::future::Future>(future: F) -> F::Output {
             return output;
         }
     }
+}
+
+#[test]
+fn a_connection_that_cannot_be_secured_is_closed_again() {
+    let mut device = Recording { ignores_synchronisation: true, ..Default::default() };
+    let procedure = procedure(vec![LoadControl::LdCtrlConnect(LdCtrlConnect::default())]);
+    let profile = profile("MV-0012");
+    let failed = futures_lite_block_on(execute(
+        &procedure,
+        &mut Image::default(),
+        &profile,
+        &PropertyTypes::default(),
+        &mut device,
+        ExecutionOptions { credential: Credential::secure([0x22; 16], None), ..Default::default() },
+    ));
+
+    assert!(failed.is_err());
+    assert_eq!(device.calls, ["connect", "synchronize", "disconnect"]);
+    assert!(!device.is_connected());
+}
+
+/// Access-level requests observed by the simulated device, in order.
+fn authorized(
+    device: &mut Recording,
+    mask: &str,
+    key: Option<u32>,
+    quirks: &crate::QuirkSet,
+) -> (Option<Granted>, Vec<String>) {
+    let profile = profile(mask);
+    let granted =
+        futures_lite_block_on(authorize_connection(device, &profile, key, quirks)).expect("the device answers");
+    (granted, std::mem::take(&mut device.calls))
+}
+
+#[test]
+fn a_connection_is_authorized_with_the_first_key_that_grants_the_download_level() {
+    let quirks = crate::QuirkSet::default();
+    let mut locked = Recording { access: HashMap::from([(0x1122_3344, 0)]), ..Default::default() };
+    assert_eq!(
+        authorized(&mut locked, "MV-0020", Some(0x1122_3344), &quirks),
+        (Some(Granted { level: 0, key: 0x1122_3344 }), vec!["authorize 11223344".to_owned()])
+    );
+
+    // A device that was never locked grants the unset key everything.
+    let mut open = Recording { access: HashMap::from([(NO_ACCESS_KEY, 0)]), ..Default::default() };
+    assert_eq!(
+        authorized(&mut open, "MV-0020", Some(0x1122_3344), &quirks),
+        (Some(Granted { level: 0, key: NO_ACCESS_KEY }), vec![
+            "authorize 11223344".to_owned(),
+            "authorize ffffffff".to_owned()
+        ])
+    );
+}
+
+#[test]
+fn a_connection_no_key_opens_is_left_under_the_best_one() {
+    let quirks = crate::QuirkSet::default();
+
+    // The unset key grants more than the project's, and was asked last.
+    let mut device = Recording { access: HashMap::from([(NO_ACCESS_KEY, 3), (0x1122_3344, 15)]), ..Default::default() };
+    let (granted, asked) = authorized(&mut device, "MV-0020", Some(0x1122_3344), &quirks);
+
+    assert_eq!(granted, Some(Granted { level: 3, key: NO_ACCESS_KEY }));
+    assert_eq!(asked, ["authorize 11223344", "authorize ffffffff"]);
+
+    // Of two equally bad keys the first asked stays, and is asked again.
+    let mut device = Recording::default();
+    let (granted, asked) = authorized(&mut device, "MV-0020", Some(0x1122_3344), &quirks);
+
+    assert_eq!(granted, Some(Granted { level: 3, key: 0x1122_3344 }));
+    assert_eq!(asked, ["authorize 11223344", "authorize ffffffff", "authorize 11223344"]);
+}
+
+#[test]
+fn a_project_without_a_key_or_a_mask_without_levels_authorizes_nothing() {
+    let quirks = crate::QuirkSet::default();
+    let mut device = Recording::default();
+
+    assert_eq!(authorized(&mut device, "MV-0020", None, &quirks), (None, vec![]));
+    assert_eq!(authorized(&mut device, "MV-0020", Some(NO_ACCESS_KEY), &quirks), (None, vec![]));
+    assert_eq!(authorized(&mut device, "MV-0012", Some(0x1122_3344), &quirks), (None, vec![]));
+}
+
+#[test]
+fn every_connection_a_procedure_opens_is_authorized_anew() {
+    let mut device = Recording { access: HashMap::from([(0x1122_3344, 0)]), ..Default::default() };
+    let procedure = procedure(vec![
+        LoadControl::LdCtrlConnect(LdCtrlConnect::default()),
+        LoadControl::LdCtrlDisconnect(LdCtrlDisconnect::default()),
+        LoadControl::LdCtrlConnect(LdCtrlConnect::default()),
+    ]);
+    let profile = profile("MV-0020");
+
+    let mut session = Session::new(Credential::Plain);
+    session.access_key = Some(0x1122_3344);
+
+    let property_types = PropertyTypes::default();
+    let mut target = Target::new(&mut device, &profile, &property_types, session);
+    futures_lite_block_on(target.execute(&procedure, &mut Image::default(), &mut |_, _| {})).unwrap();
+
+    assert_eq!(device.calls, ["connect", "authorize 11223344", "disconnect", "connect", "authorize 11223344"]);
+}
+
+#[test]
+fn a_property_write_of_no_element_sends_nothing() {
+    use zweidraehte_ets_files::schema::LdCtrlWriteProp;
+
+    let mut device = Recording::default();
+
+    // The count is the image's to give, and the image holds nothing.
+    let write = LoadControl::LdCtrlWriteProp(LdCtrlWriteProp {
+        obj_idx: Some(0),
+        prop_id: 200,
+        count: Some(0),
+        inline_data: Some("00000000000000".into()),
+        ..Default::default()
+    });
+    run(&with_declared("PDT_UNSIGNED_INT", 200, write), &mut Image::default(), "MV-07B0", &mut device).unwrap();
+
+    assert!(!device.calls.iter().any(|call| call.starts_with("write")), "{:?}", device.calls);
 }
 
 fn write_mem(address: u32, size: u32, inline: Option<&str>) -> LoadControl {

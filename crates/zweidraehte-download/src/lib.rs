@@ -35,6 +35,7 @@ pub mod profile;
 pub mod programmability;
 pub mod provider;
 pub mod quirks;
+pub mod serials;
 pub mod state;
 
 pub use build::{Build, BuildError, BuildInput, OnlineFacts, build};

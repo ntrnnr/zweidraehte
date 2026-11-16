@@ -360,6 +360,13 @@ impl<D: DeviceManagement> Target<'_, D> {
     ) -> Outcome {
         let PropertyRef { object, pid } = property;
 
+        // Nothing to write is nothing sent, as for memory: a control whose
+        // element count is left to the image writes no element where the
+        // download built nothing for the property.
+        if data.is_empty() {
+            return Ok(());
+        }
+
         if offset == PROPERTY_COUNT_START {
             return self.write_elements(property, 0, 1, &data[..data.len().min(2)], 2, verify).await;
         }

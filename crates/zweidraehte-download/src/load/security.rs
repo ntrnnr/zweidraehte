@@ -109,7 +109,7 @@ pub(super) async fn reconcile<D: DeviceManagement, C: LoadCallbacks>(
         tool_key: keys.tool_key().copied(),
     };
 
-    let identified = identify(device, request, state, callbacks).await?;
+    let identified = identify(device, request, state, wanted.secure, callbacks).await?;
     if let Some(settled) = settle(device, request, state, &identified, wanted).await? {
         return Ok(settled);
     }
@@ -144,10 +144,14 @@ pub(super) async fn reconcile<D: DeviceManagement, C: LoadCallbacks>(
 /// plainly: it stays unidentified, and the key trials find what it answers
 /// to. A device answering with another serial number than the one
 /// programmed before is a replacement; its predecessor's key is forgotten.
+/// The caller is asked about a replacement only where the device is to
+/// run in secure mode (`secure`): that is where a wrong device would be
+/// given the project's keys. One that is to run plainly is taken as it is.
 async fn identify<D: DeviceManagement, C: LoadCallbacks>(
     device: &mut D,
     request: LoadRequest<'_>,
     state: &mut DeviceProgrammingState,
+    secure: bool,
     callbacks: &mut C,
 ) -> Result<Identified, LoadError> {
     let recorded = state.loaded_key.key().copied();
@@ -170,7 +174,7 @@ async fn identify<D: DeviceManagement, C: LoadCallbacks>(
     if let (Some(previous), Some(current)) = (state.serial_number, serial)
         && previous != current
     {
-        if !callbacks.confirm_replacement(previous, current).await {
+        if secure && !callbacks.confirm_replacement(previous, current).await {
             return Err(LoadError::ReplacementDeclined { previous, current });
         }
 
@@ -206,7 +210,7 @@ async fn settle<D: DeviceManagement>(
 
     // A device that did not answer its recorded key at its identification
     // does not answer it here either; the key trials follow.
-    match reach(device, request, true, &identified.credential).await {
+    match reach_for_security(device, request, &identified.credential).await {
         Ok(()) => {}
         Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {
             device.disconnect().await?;
@@ -251,10 +255,9 @@ async fn settle<D: DeviceManagement>(
 /// under it open. The candidates are the key the device was left with, its
 /// FDSK, then the project's tool key.
 ///
-/// Each key is tried connectionlessly. With an access key to grant the
-/// switch, the device is then reached again connection-oriented, after the
-/// sync spacing; without one, the connectionless connection that found the
-/// key also switches the mode.
+/// Each key is tried as the security function is reached
+/// ([`reach_for_security`]); the connection that found the key also
+/// switches the mode.
 async fn find_key<D: DeviceManagement>(
     device: &mut D,
     request: LoadRequest<'_>,
@@ -263,16 +266,8 @@ async fn find_key<D: DeviceManagement>(
     for key in key_candidates(state, &request.device.keys) {
         let credential = Credential::secure(key, state.serial_number);
 
-        match reach(device, request, true, &credential).await {
-            Ok(()) => {
-                if request.access_key.is_some() {
-                    device.disconnect().await?;
-                    device.delay(SYNC_SPACING_MS).await;
-                    reach(device, request, false, &credential).await?;
-                }
-
-                return Ok(Some(key));
-            }
+        match reach_for_security(device, request, &credential).await {
+            Ok(()) => return Ok(Some(key)),
             Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {
                 let _ = device.disconnect().await;
                 device.delay(SYNC_SPACING_MS).await;
@@ -530,10 +525,48 @@ pub(super) async fn reach<D: DeviceManagement>(
     credential: &Credential,
 ) -> Result<(), crate::access::AccessError> {
     let facts = device.connect(connectionless, credential).await?;
-    super::ask_management_style(device, request.master_data, request.device, facts).await;
+    let profile = super::ask_management_style(device, request.master_data, request.device, facts).await;
 
     if credential.is_secure() {
         device.synchronize().await?;
+    }
+
+    // A connection-oriented connection is authorized like every other.
+    if let (false, Some(profile)) = (connectionless, &profile) {
+        let quirks = request.device.product_quirks();
+        crate::interp::authorize_connection(device, profile, request.access_key, &quirks).await?;
+    }
+
+    Ok(())
+}
+
+/// Reach the device for its security function: the mode question and
+/// what switches mode and key.
+///
+/// Without an access key the function is asked connectionlessly; with
+/// one, connection-oriented ([`LoadRequest::authorizes`]). A secured
+/// device is found connectionlessly
+/// first, since only that tells a key it does not hold from a device
+/// that is absent; the connection is then opened anew after the sync
+/// spacing.
+async fn reach_for_security<D: DeviceManagement>(
+    device: &mut D,
+    request: LoadRequest<'_>,
+    credential: &Credential,
+) -> Result<(), crate::access::AccessError> {
+    let authorizes = request.authorizes();
+
+    if credential.is_secure() || !authorizes {
+        reach(device, request, true, credential).await?;
+    }
+
+    if authorizes {
+        if credential.is_secure() {
+            device.disconnect().await?;
+            device.delay(SYNC_SPACING_MS).await;
+        }
+
+        reach(device, request, false, credential).await?;
     }
 
     Ok(())

@@ -187,6 +187,15 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
     // serial number that follow reuse the synchronisation.
     let mut key = None;
 
+    // A secure-capable device's keys are bound to its serial number, so
+    // one that reports a number shared with other devices is not loaded.
+    if let Some(serial) = found.serial
+        && super::security::secure_capable(request.device)
+        && crate::serials::is_shared(&serial)
+    {
+        return Err(LoadError::SerialNumberNotUnique { serial });
+    }
+
     if let Some(serial) = found.serial
         && super::security::secure_capable(request.device)
     {

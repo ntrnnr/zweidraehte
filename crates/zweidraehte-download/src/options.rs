@@ -48,6 +48,11 @@ impl DownloadOptions {
     pub const DOMAIN_ADDRESS: Self = Self(0x0002_0000);
     pub const PL_REPEATER_CONFIGURATION: Self = Self(0x0008_0000);
 
+    /// Individual- and domain-address programming options. If neither is set,
+    /// contact the device at its configured address even when other network options
+    /// are set.
+    pub const ADDRESSES: Self = Self(0x0003_0000);
+
     /// IP configuration plus the medium bits 18 and 19.
     pub const MEDIUM_CONFIGURATION: Self = Self(0x000C_0008);
 
@@ -289,5 +294,9 @@ mod tests {
         assert_eq!(DownloadOptions::MEDIUM_CONFIGURATION.bits(), 0x000C_0008);
         assert!(DownloadOptions::MEDIUM_CONFIGURATION.contains(DownloadOptions::IP_CONFIGURATION));
         assert!(DownloadOptions::NETWORK_CONFIGURATION.contains(DownloadOptions::INDIVIDUAL_ADDRESS));
+        assert_eq!(DownloadOptions::ADDRESSES, DownloadOptions::INDIVIDUAL_ADDRESS | DownloadOptions::DOMAIN_ADDRESS);
+
+        // The medium configuration addresses nothing.
+        assert!(!DownloadOptions::MEDIUM_CONFIGURATION.intersects(DownloadOptions::ADDRESSES));
     }
 }

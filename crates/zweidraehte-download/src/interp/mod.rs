@@ -480,6 +480,9 @@ pub struct Session {
     pub(crate) management_style: Option<ManagementStyle>,
     /// The device's quirks, as far as they are known by now.
     pub(crate) quirks: crate::QuirkSet,
+    /// The access key the project holds for the device. Every connection
+    /// the session opens authorizes with it ([`authorize_connection`]).
+    pub(crate) access_key: Option<u32>,
     /// Whether an extended memory service failed on a device that then
     /// takes the standard ones
     /// ([`crate::Quirk::StandardMemoryAfterFailedExtended`]). It holds for
@@ -540,6 +543,96 @@ impl Session {
     }
 }
 
+/// The key every level of an unprotected device holds: it grants such a
+/// device's best access level.
+pub(crate) const NO_ACCESS_KEY: u32 = 0xFFFF_FFFF;
+/// The worst access level a download may run at.
+pub(crate) const DOWNLOAD_LEVEL: u8 = 2;
+
+/// The access level a connection was granted, and the key that granted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Granted {
+    pub level: u8,
+    pub key: u32,
+}
+
+/// Authorize a freshly opened connection-oriented connection with the
+/// project's access key. `None` where there is nothing to authorize: the
+/// project holds no key, or the mask has no access levels.
+///
+/// A device grants an access level per connection, so every connection a
+/// download opens asks again, whatever it is opened for. The keys are
+/// asked in turn until one grants the download level: the project's, the
+/// unset key (a device that was never locked, or was unlocked since), and
+/// the project's with its octets reversed for a device that may hold it
+/// so. Where none does, the connection is left under the best of them.
+pub(crate) async fn authorize_connection<D: DeviceManagement>(
+    device: &mut D,
+    profile: &DeviceProfile,
+    project_key: Option<u32>,
+    quirks: &crate::QuirkSet,
+) -> AccessResult<Option<Granted>> {
+    if profile.authorize_levels() == 0 {
+        return Ok(None);
+    }
+
+    ask_access_level(device, project_key, quirks).await
+}
+
+/// Ask a device for the access level the project's key grants, whatever
+/// its mask says of access levels ([`authorize_connection`] for the keys
+/// and their order). `None` where the project holds no key.
+pub(crate) async fn ask_access_level<D: DeviceManagement>(
+    device: &mut D,
+    project_key: Option<u32>,
+    quirks: &crate::QuirkSet,
+) -> AccessResult<Option<Granted>> {
+    let Some(project_key) = project_key.filter(|key| *key != NO_ACCESS_KEY) else {
+        return Ok(None);
+    };
+
+    let mut best = None::<Granted>;
+    let mut asked = None;
+
+    for attempt in 0..3 {
+        let key = match attempt {
+            0 => project_key,
+            1 => NO_ACCESS_KEY,
+            // The quirk is consulted only once the keys as the project
+            // has them did not do, so that it is reported only where it
+            // came into play.
+            _ => {
+                let reversed = project_key.swap_bytes();
+                if reversed == project_key || !quirks.applies(crate::Quirk::AccessKeyOctetsReversed) {
+                    break;
+                }
+
+                reversed
+            }
+        };
+
+        let granted = Granted { level: device.authorize(key).await?, key };
+
+        asked = Some(key);
+
+        if granted.level <= DOWNLOAD_LEVEL {
+            return Ok(Some(granted));
+        }
+
+        if best.is_none_or(|best| granted.level < best.level) {
+            best = Some(granted);
+        }
+    }
+
+    let mut best = best.expect("the project's key is always asked");
+
+    if asked != Some(best.key) {
+        best.level = device.authorize(best.key).await?;
+    }
+
+    Ok(Some(best))
+}
+
 impl<D: DeviceManagement> Target<'_, D> {
     pub(crate) async fn connect(&mut self) -> Outcome<ConnectionFacts> {
         if let Some(facts) = self.session.connection.facts() {
@@ -553,6 +646,23 @@ impl<D: DeviceManagement> Target<'_, D> {
 
         let facts = self.device.connect(false, &self.session.credential).await?;
         self.session.connection = Connection::Open(facts);
+
+        // A connection is open for its user only once the device has
+        // named its mask and, secured, agreed on a sequence number. One
+        // that fails at either is closed again and not left half open:
+        // nothing may be sent on it, and the device should not keep it.
+        if let Err(error) = self.settle(facts).await {
+            let _ = self.disconnect().await;
+
+            return Err(error);
+        }
+
+        Ok(facts)
+    }
+
+    /// Setup required before a newly opened connection can execute procedure
+    /// controls.
+    async fn settle(&mut self, facts: ConnectionFacts) -> Outcome {
         device_mask_id(self.device, facts).await?;
         self.session.management_style = management_style(self.device, self.profile, facts.max_apdu).await;
 
@@ -562,7 +672,11 @@ impl<D: DeviceManagement> Target<'_, D> {
             self.device.synchronize().await?;
         }
 
-        Ok(facts)
+        // An access level is the connection's, and ends with it: a new
+        // connection is authorized anew.
+        authorize_connection(self.device, self.profile, self.session.access_key, &self.session.quirks).await?;
+
+        Ok(())
     }
 
     /// Close the connection to a restarting device and wait `seconds`

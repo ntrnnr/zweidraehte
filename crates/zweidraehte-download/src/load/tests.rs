@@ -1336,6 +1336,53 @@ fn load_secure_with_address(target: &mut Fake, state: DeviceProgrammingState) ->
 }
 
 #[test]
+fn a_device_to_be_secured_is_not_loaded_under_a_serial_number_other_devices_share() {
+    // The device in programming mode reports a number its manufacturer
+    // gave to a whole series.
+    const SHARED: [u8; 6] = [0x00, 0x83, 0x12, 0x34, 0x56, 0x78];
+
+    assert!(crate::serials::is_shared(&SHARED));
+
+    let mut network = Network { programming: vec![FACTORY], programming_serial: Some(SHARED), ..Default::default() };
+    let mut target = secure_target(false, Some(FDSK));
+    let options = DownloadOptions::APPLICATION | DownloadOptions::INDIVIDUAL_ADDRESS;
+    let outcome = load_secure_with(options, &mut network, true, &mut target, Default::default(), &mut PinnedClock);
+
+    assert_eq!(outcome.result, Err(LoadError::SerialNumberNotUnique { serial: SHARED }));
+    assert!(!network.calls.iter().any(|call| call.starts_with("write")), "{:?}", network.calls);
+}
+
+#[test]
+fn a_download_records_the_serial_number_the_device_reports_also_one_other_devices_share() {
+    // Only the address stage leaves such a number out: it records what a
+    // device is found by again.
+    const SHARED: [u8; 6] = [0x00, 0x02, 0x00, 0x00, 0x00, 0x01];
+
+    let catalog = catalog("", SERIAL_RESOURCE);
+    let configured = device(&catalog);
+    let record = |serial: [u8; 6]| {
+        let mut target = Fake::new(0x0012);
+        target.properties.insert((0, 11), serial.to_vec());
+
+        let request = LoadRequest {
+            device: &configured,
+            master_data: &catalog,
+            options: DownloadOptions::APPLICATION,
+            access_key: None,
+            local: Domain::new(Medium::Tp1, None),
+            path: &DIRECT,
+            ip_routing: false,
+        };
+        let outcome = block_on(load_device(&mut target, &mut NoNetwork, request, Default::default(), &mut NoCallbacks));
+        outcome.result.expect("the download completes");
+        outcome.state.serial_number
+    };
+
+    assert_eq!(record(SERIAL), Some(SERIAL));
+    assert_eq!(record(SHARED), Some(SHARED));
+}
+
+#[test]
 fn securing_a_device_while_loading_its_address_raises_its_sending_sequence_number() {
     let mut target = secure_target(false, Some(FDSK));
     let outcome = load_secure_with_address(&mut target, DeviceProgrammingState::default());
@@ -1457,16 +1504,24 @@ fn switching_security_off_resets_the_device_to_its_fdsk_and_reloads_in_full() {
 }
 
 #[test]
-fn a_replaced_device_is_programmed_only_when_the_caller_agrees() {
+fn a_replaced_device_that_is_to_be_secured_is_programmed_only_when_the_caller_agrees() {
+    let replaced = || DeviceProgrammingState { serial_number: Some([0, 0xFA, 0, 0, 0, 1]), ..Default::default() };
     let mut target = secure_target(false, Some(FDSK));
-    let state = DeviceProgrammingState { serial_number: Some([0, 0xFA, 0, 0, 0, 1]), ..Default::default() };
-    let outcome = load_secure(false, &mut target, state, &mut NoCallbacks);
+    let outcome = load_secure(true, &mut target, replaced(), &mut NoCallbacks);
 
     assert_eq!(
         outcome.result,
         Err(LoadError::ReplacementDeclined { previous: [0, 0xFA, 0, 0, 0, 1], current: SERIAL })
     );
     assert!(!target.calls.iter().any(|call| call.starts_with("write")));
+
+    // A device that is to run plainly gets none of the project's keys, so
+    // no one is asked: it is taken as the device it reports to be.
+    let mut target = secure_target(false, Some(FDSK));
+    let outcome = load_secure(false, &mut target, replaced(), &mut NoCallbacks);
+    outcome.result.expect("the replacement is loaded");
+
+    assert_eq!(outcome.state.serial_number, Some(SERIAL));
 }
 
 /// Callbacks that answer whether a load goes on with a device under an
@@ -1966,6 +2021,50 @@ fn a_network_load_of_a_device_without_a_domain_loads_only_its_address() {
 
     assert_eq!(network.calls, ["present 1.1.23", "scan", "write 1.1.23", "present 1.1.23"]);
     assert!(outcome.state.individual_address_loaded);
+}
+
+#[test]
+fn the_address_session_is_authorized_with_the_projects_access_key() {
+    let catalog = catalog(r#"<Feature Name="AuthorizeLevels" Value="3" />"#, PROGRAMMING_MODE_RESOURCE);
+    let configured = device(&catalog);
+
+    let mut network = Network { programming: vec![FACTORY], ..Default::default() };
+    let mut target = Fake::new(0x0012);
+    target.memory.insert(0x60, 0x81);
+    target.keys.insert(0x1122_3344, 0);
+
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::individual_address(),
+        access_key: Some(0x1122_3344),
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    let outcome = block_on(load_device(&mut target, &mut network, request, Default::default(), &mut NoCallbacks));
+    outcome.result.expect("the address loads");
+
+    // A device without security has no security to set up, and its
+    // session asks for the access level all the same.
+    let asked: Vec<&String> = target.calls.iter().filter(|call| call.starts_with("authorize")).collect();
+
+    assert_eq!(asked, ["authorize 11223344"]);
+}
+
+#[test]
+fn a_download_of_the_medium_configuration_alone_addresses_nothing() {
+    // The device answers at its address, as one that is in operation.
+    let mut network = Network { present: vec![TARGET], ..Default::default() };
+    let outcome = load_network(
+        &mut network,
+        &mut Fake::new(0x0012),
+        DownloadOptions::MEDIUM_CONFIGURATION,
+        DeviceProgrammingState::default(),
+    );
+    outcome.result.expect("the device is loaded where it is");
+
+    assert_eq!(network.calls, [] as [&str; 0]);
 }
 
 #[test]
@@ -2953,10 +3052,13 @@ fn a_device_that_may_hold_its_access_key_reversed_is_asked_so_last() {
         let asked: Vec<String> = target.calls.iter().filter(|call| call.starts_with("authorize")).cloned().collect();
         (outcome, asked)
     };
+
+    // Where no key grants the download level, the connection is left
+    // under the best of them: the first asked of several equally bad.
     let (refused, asked) = attempt("");
 
     assert!(matches!(refused.result, Err(LoadError::AccessDenied { .. })));
-    assert_eq!(asked, ["authorize 11223344", "authorize ffffffff"]);
+    assert_eq!(asked, ["authorize 11223344", "authorize ffffffff", "authorize 11223344"]);
 
     let (outcome, asked) = attempt(REVERSED);
     outcome.result.expect("the reversed key grants access");

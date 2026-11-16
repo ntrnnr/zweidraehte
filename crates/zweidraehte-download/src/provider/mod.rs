@@ -250,7 +250,18 @@ impl Device {
         })
     }
 
-    /// Select quirks using product metadata before connecting to the device.
+    /// The quirks this device has by what its product says of it, before
+    /// anything is read from the device.
+    /// Whether the tool manages the device's IP configuration: the
+    /// device has one, and its product does not configure it by its own
+    /// parameters.
+    pub fn has_tool_managed_ip_configuration(&self) -> bool {
+        self.topology.ip.is_some()
+            && self.applications.first().is_some_and(|first| {
+                first.options.ip_configuration().value == zweidraehte_ets_files::product::IpConfigurationMode::Tool
+            })
+    }
+
     pub fn product_quirks(&self) -> crate::QuirkSet {
         self.quirks.select(&self.quirk_subject())
     }

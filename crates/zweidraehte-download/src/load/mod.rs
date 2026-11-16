@@ -48,10 +48,7 @@ mod tests;
 
 /// The device object's serial number property.
 const SERIAL_NUMBER: u16 = 11;
-/// The key that grants an unprotected device's access level.
-const NO_KEY: u32 = 0xFFFF_FFFF;
-/// The worst access level a download may run at.
-const DOWNLOAD_LEVEL: u8 = 2;
+use crate::interp::{DOWNLOAD_LEVEL, NO_ACCESS_KEY as NO_KEY};
 
 // ================================================================================
 // Inputs and outcome
@@ -76,6 +73,20 @@ pub struct LoadRequest<'a> {
     /// through an interface: changing the IP Secure configuration of a
     /// device then changes the connection the load itself uses.
     pub ip_routing: bool,
+}
+
+impl LoadRequest<'_> {
+    /// Whether the load holds an access key to authorize its connections
+    /// with.
+    ///
+    /// What a load only asks of a device (its security mode, a coupler's
+    /// type) it asks connectionlessly. An access level belongs to a
+    /// connection, though: a load that holds a key opens a
+    /// connection-oriented connection there instead, and authorizes it as
+    /// it does every other ([`crate::interp::authorize_connection`]).
+    pub(crate) fn authorizes(&self) -> bool {
+        self.access_key.is_some_and(|key| key != NO_KEY)
+    }
 }
 
 /// Current load or unload stage for progress reporting.
@@ -342,6 +353,10 @@ pub enum LoadError {
     /// reach it.
     #[error("{restricted_by} carries {available} octets of APDU; a secured device needs {required}")]
     InsufficientApduLength { available: u16, required: u16, restricted_by: ApduRestriction },
+    /// The device to be secured reports a serial number that is known to
+    /// name more than one device: its security cannot rest on it.
+    #[error("the serial number {serial:02X?} is not unique and cannot secure a device")]
+    SerialNumberNotUnique { serial: [u8; 6] },
     /// The caller declined programming a replacement device.
     #[error("the device {current:02X?} replaces {previous:02X?}, which the caller declined")]
     ReplacementDeclined { previous: [u8; 6], current: [u8; 6] },
@@ -454,23 +469,26 @@ impl Record {
 /// managed, for a connection that has no profile of the device at hand
 /// ([`crate::interp::management_style`]). Every connection to a device
 /// whose mask leaves the style to it asks, whatever it is opened for.
+///
+/// Returns the profile the descriptor names, for what else such a
+/// connection owes the device.
 pub(super) async fn ask_management_style<D: DeviceManagement>(
     device: &mut D,
     master_data: &MasterData,
     configured: &Device,
     facts: crate::access::ConnectionFacts,
-) {
+) -> Option<DeviceProfile> {
     // A mask version that needs more than its descriptor to be told apart
     // names no style of its own.
     if facts.descriptor & 0x0FFF == 0x0300 {
-        return;
+        return None;
     }
 
     let mask = format!("MV-{:04X}", facts.descriptor);
+    let profile = crate::build::device_profile(master_data, &mask, configured).ok()?;
+    crate::interp::management_style(device, &profile, facts.max_apdu).await;
 
-    if let Ok(profile) = crate::build::device_profile(master_data, &mask, configured) {
-        crate::interp::management_style(device, &profile, facts.max_apdu).await;
-    }
+    Some(profile)
 }
 
 // ================================================================================
@@ -535,7 +553,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     let forced = request.ip_routing
         && request.options.contains(DownloadOptions::IP_CONFIGURATION)
         && request.options != DownloadOptions::APPLICATION
-        && !request.options.intersects(DownloadOptions::NETWORK_CONFIGURATION)
+        && !request.options.intersects(DownloadOptions::ADDRESSES)
         && security::ip_secure_capable(request.device);
 
     if forced {
@@ -546,7 +564,10 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         }
     }
 
-    let addressed = if request.options.intersects(DownloadOptions::NETWORK_CONFIGURATION) {
+    // The device is found and addressed only where the download loads
+    // an address. The medium configuration shares the network bits
+    // without being one: it is loaded into the device where it is.
+    let addressed = if request.options.intersects(DownloadOptions::ADDRESSES) {
         callbacks.progress(LoadStage::Addressing);
 
         // The couplers on the way stay open while the device is found and
@@ -671,6 +692,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     session.connected(facts);
     session.management_style = management_style;
     session.quirks = quirks.clone();
+    session.access_key = request.access_key;
 
     let property_types = PropertyTypes::from_master_data(request.master_data);
     let mut target = Target::new(device, &profile, &property_types, session);
@@ -686,7 +708,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         state.association_entry_size = association_entry_size;
     }
 
-    read_serial_number(&mut target, state).await?;
+    read_serial_number(&mut target, state, false).await?;
     read_routing_apdu_length(&mut target, facts.descriptor).await;
 
     let options = choose_options(&mut target, request, warnings, callbacks).await?;
@@ -715,7 +737,13 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         lock(target.device, level, key.value, warnings).await;
     }
 
-    let peered = read_peer_sequences(network, request.device).await;
+    // The peers' sequence numbers go into the group communication's
+    // tables; a download that builds none asks no peer.
+    let peered = match options.contains(DownloadOptions::GROUP_COMMUNICATION) {
+        true => read_peer_sequences(network, request.device).await,
+        false => None,
+    };
+
     callbacks.progress(LoadStage::Building);
 
     let built = crate::build(&BuildInput {
@@ -778,10 +806,10 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
 
 /// The options a download runs with after partial eligibility.
 ///
-/// An explicit partial download needs a device holding the configured
-/// program. A full download of a product that prefers partial downloads
-/// runs as one when the device holds the program; otherwise it stays full,
-/// after the caller confirms where the product asks for that.
+/// A partial download requires the configured program to be installed. If the
+/// product prefers partial downloads and that program is present, a full request
+/// can be narrowed. Otherwise keep the full download and request confirmation if
+/// the product requires it.
 // TODO: products that forbid partial downloads (`LegacyNoPartialDownload`).
 async fn choose_options<D: DeviceManagement, C: LoadCallbacks>(
     target: &mut Target<'_, D>,
@@ -790,13 +818,16 @@ async fn choose_options<D: DeviceManagement, C: LoadCallbacks>(
     callbacks: &mut C,
 ) -> Result<DownloadOptions, LoadError> {
     let options = request.options;
-    let partial = DownloadOptions::PARAMETERS | DownloadOptions::GROUP_COMMUNICATION;
     let full = options.contains(DownloadOptions::FULL_APPLICATION);
 
     let Some(first) = request.device.applications.first() else { return Ok(options) };
 
     let prefers_partial = full && first.options.prefer_partial_download_if_application_loaded().value;
-    if !(prefers_partial || (!full && options.intersects(partial))) {
+
+    // Whatever a download loads of an application without loading all of
+    // it, the configuration alone included, builds on the program the
+    // device holds.
+    if !(prefers_partial || (!full && options.intersects(DownloadOptions::APPLICATION))) {
         return Ok(options);
     }
 
@@ -862,8 +893,11 @@ impl Access {
     }
 }
 
-/// Masks with access levels need level 2 or better. The project's key is
-/// tried first, then the unprotected key, then one the caller supplies.
+/// Masks with access levels need level 2 or better. The connection is
+/// authorized with the project's key as every connection is
+/// ([`crate::interp::authorize_connection`]); a project without one asks
+/// what the unset key grants. Where that does not do, the caller may
+/// supply a key.
 async fn authorize<D: DeviceManagement, C: LoadCallbacks>(
     device: &mut D,
     profile: &DeviceProfile,
@@ -875,34 +909,27 @@ async fn authorize<D: DeviceManagement, C: LoadCallbacks>(
         return Ok(None);
     }
 
-    let mut best = None::<u8>;
+    let level = match crate::interp::authorize_connection(device, profile, project_key, quirks).await? {
+        // The key reported back is the one a locking download writes:
+        // the project's where the device was open, else the one that
+        // worked, which may be the project's with its octets reversed.
+        Some(granted) if granted.level <= DOWNLOAD_LEVEL => {
+            let value = if granted.key == NO_KEY { project_key.unwrap_or(NO_KEY) } else { granted.key };
 
-    for value in project_key.into_iter().chain((project_key != Some(NO_KEY)).then_some(NO_KEY)) {
-        let level = device.authorize(value).await?;
-        best = Some(best.map_or(level, |best| best.min(level)));
-
-        if level <= DOWNLOAD_LEVEL {
-            let key = project_key.map(|value| Key { value, supplied: false });
-
-            return Ok(Some(Access { level, key }));
+            return Ok(Some(Access { level: granted.level, key: Some(Key { value, supplied: false }) }));
         }
-    }
+        Some(granted) => granted.level,
+        None => {
+            let level = device.authorize(NO_KEY).await?;
+            if level <= DOWNLOAD_LEVEL {
+                let key = project_key.map(|value| Key { value, supplied: false });
 
-    // A device that may hold its key with the octets reversed is asked
-    // so once the key as the project has it did not do. The key reported
-    // back is the one that worked, so a locking download writes that one.
-    if let Some(reversed) = project_key.map(u32::swap_bytes).filter(|reversed| Some(*reversed) != project_key)
-        && quirks.applies(crate::Quirk::AccessKeyOctetsReversed)
-    {
-        let level = device.authorize(reversed).await?;
-        best = Some(best.map_or(level, |best| best.min(level)));
+                return Ok(Some(Access { level, key }));
+            }
 
-        if level <= DOWNLOAD_LEVEL {
-            return Ok(Some(Access { level, key: Some(Key { value: reversed, supplied: false }) }));
+            level
         }
-    }
-
-    let level = best.expect("the unprotected key is always tried");
+    };
     if let Some(value) = callbacks.access_key(level).await {
         let level = device.authorize(value).await?;
         if level <= DOWNLOAD_LEVEL {
@@ -995,6 +1022,20 @@ async fn address_session<D: DeviceManagement>(
 
     let management_style = crate::interp::management_style(device, &profile, facts.max_apdu).await;
 
+    // The session is authorized with the project's access key like every
+    // connection of the load: it writes what a locked device protects,
+    // its security set-up or the IP configuration the tool manages. One
+    // that sets up security asks whatever the mask says of access
+    // levels, since a secure-capable device may guard its security by a
+    // key its mask declares no levels for.
+    let access_key = request.access_key;
+
+    if capable {
+        crate::interp::ask_access_level(device, access_key, quirks).await?;
+    } else {
+        crate::interp::authorize_connection(device, &profile, access_key, quirks).await?;
+    }
+
     let credential = if capable {
         security::initialise(device, request, state, addressed.key, addressed.serial.is_some(), now).await?
     } else {
@@ -1005,10 +1046,11 @@ async fn address_session<D: DeviceManagement>(
     session.connected(facts);
     session.management_style = management_style;
     session.quirks = quirks.clone();
+    session.access_key = access_key;
 
     let property_types = PropertyTypes::from_master_data(request.master_data);
     let mut target = Target::new(device, &profile, &property_types, session);
-    read_serial_number(&mut target, state).await?;
+    read_serial_number(&mut target, state, true).await?;
 
     // An IP device, and any whose IP configuration the tool manages,
     // reports its MAC address (the IP object's PID 64).
@@ -1079,10 +1121,7 @@ async fn address_session<D: DeviceManagement>(
 /// Whether the tool manages the device's IP configuration: an IP-enabled
 /// program whose configuration is the tool's, with one in the project.
 pub(super) fn tool_managed_ip_configuration(device: &Device) -> bool {
-    device.topology.ip.is_some()
-        && device.applications.first().is_some_and(|first| {
-            first.options.ip_configuration().value == zweidraehte_ets_files::product::IpConfigurationMode::Tool
-        })
+    device.has_tool_managed_ip_configuration()
 }
 
 /// Wait for a restarted device at `address`: not pinged for 1.2 s, then
@@ -1120,14 +1159,21 @@ async fn await_restart<D: DeviceManagement, N: NetworkConfiguration>(
 
 /// Record the serial number the device reports, where the mask has one and
 /// the device is not one whose serial number is never read.
+///
+/// `unique_only` leaves a number that names several devices unrecorded.
+/// The address stage asks for that: what it records is what the device
+/// is found by on the network again, and such a number finds many. The
+/// application stage records what the device reports, whatever it is.
 async fn read_serial_number<D: DeviceManagement>(
     target: &mut Target<'_, D>,
     state: &mut DeviceProgrammingState,
+    unique_only: bool,
 ) -> Result<(), LoadError> {
     if !target.session.quirks.applies(crate::Quirk::NeverReadSerialNumber)
         && let Some(serial) = read_resource(target, ResourceName::DeviceSerialNumber, true)
             .await?
             .and_then(|bytes| <[u8; 6]>::try_from(bytes).ok())
+            .filter(|serial| !unique_only || !crate::serials::is_shared(serial))
     {
         state.serial_number = Some(serial);
     }

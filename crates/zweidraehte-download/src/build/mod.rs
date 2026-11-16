@@ -378,11 +378,12 @@ impl<'a> Context<'a> {
     }
 
     /// A request for nothing but tool-managed IP configuration, which the IP
-    /// tasks build on their own.
+    /// tasks build on their own. A device without one has no such
+    /// configuration to load: its configuration download runs the
+    /// procedure like any other.
     fn ip_configuration_only(&self) -> bool {
         self.options.bits() & DownloadOptions::APPLICATION.bits() == DownloadOptions::IP_CONFIGURATION.bits()
-            && self.first().options.ip_configuration().value
-                == zweidraehte_ets_files::product::IpConfigurationMode::Tool
+            && self.device().has_tool_managed_ip_configuration()
     }
 
     fn resource(&self, name: ResourceName) -> Option<crate::profile::ResourceInfo> {
