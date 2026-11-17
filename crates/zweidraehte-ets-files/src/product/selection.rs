@@ -157,10 +157,12 @@ pub(crate) fn extract_product(
     if let Some(relation) = relation {
         let has_individual_address = relation.hardware.has_individual_address;
         let is_power_line_repeater = relation.hardware.is_power_line_repeater;
+        let coupler_capabilities = relation.hardware.coupler_capabilities.clone();
 
         product = product.bind_application_program_2(relation.into())?;
         product = product.bind_hardware_individual_address(has_individual_address);
         product = product.bind_hardware_power_line_repeater(is_power_line_repeater);
+        product = product.bind_coupler_capabilities(coupler_capabilities);
     }
 
     if let Some(xml) = master_data_xml {
@@ -248,6 +250,7 @@ mod tests {
                     application_program_2: HardwareApplicationProgram2::Absent,
                     has_individual_address,
                     is_power_line_repeater: false,
+                    coupler_capabilities: Vec::new(),
                 },
             };
             let selected = SelectedProduct::from_document(document(), Some(relation), None).expect("relation binds");
@@ -268,6 +271,7 @@ mod tests {
                 application_program_2: HardwareApplicationProgram2::Absent,
                 has_individual_address: true,
                 is_power_line_repeater: false,
+                coupler_capabilities: Vec::new(),
             },
         };
 
@@ -291,6 +295,7 @@ mod tests {
                 },
                 has_individual_address: true,
                 is_power_line_repeater: false,
+                coupler_capabilities: Vec::new(),
             },
         };
         let xml = r#"<KNX xmlns="http://knx.org/xml/project/23"><MasterData Id="bundled" Version="1"/></KNX>"#;

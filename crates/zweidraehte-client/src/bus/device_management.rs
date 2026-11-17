@@ -178,13 +178,12 @@ fn link_credential(credential: &Credential) -> AccessResult<LinkCredential> {
 // Mapping
 // ================================================================================
 
-/// The bus service family that reaches a memory space.
-///
-/// Extended memory services address all of memory; the line-coupler spaces
-/// are the legacy filter-table and router memory services.
+/// Select the bus service for the requested memory space. Extended memory services
+/// use the absolute address for all spaces. Legacy coupler accesses use the
+/// dedicated filter-table or router-memory service.
 fn memory_space(space: Space, extended: bool) -> MemorySpace {
     match space {
-        Space::Standard | Space::User if extended => MemorySpace::Extended,
+        _ if extended => MemorySpace::Extended,
         Space::Standard => MemorySpace::Standard,
         Space::User => MemorySpace::User,
         Space::LcFilter => MemorySpace::FilterTable,
@@ -665,6 +664,19 @@ impl DeviceManagement for BusDeviceManagement<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_extended_memory_service_reaches_every_space() {
+        for space in [Space::Standard, Space::User, Space::LcFilter, Space::LcSlave] {
+            assert_eq!(memory_space(space, true), MemorySpace::Extended);
+        }
+
+        // Without it each space has its own service.
+        assert_eq!(memory_space(Space::Standard, false), MemorySpace::Standard);
+        assert_eq!(memory_space(Space::User, false), MemorySpace::User);
+        assert_eq!(memory_space(Space::LcFilter, false), MemorySpace::FilterTable);
+        assert_eq!(memory_space(Space::LcSlave, false), MemorySpace::Router);
+    }
 
     #[test]
     fn frames_carry_what_a_short_apdu_holds() {

@@ -251,3 +251,23 @@ fn selected_controls_apply_to_everything() {
     // The source declares `par`; mask controls are forced to `all`.
     assert_eq!(procedure.controls()[0].applies_to(), AppliesTo::All);
 }
+
+#[test]
+fn only_a_connect_at_the_start_and_a_disconnect_at_the_end_are_stripped_together() {
+    let stripped = |text: &str| {
+        let mut procedure = procedure(text);
+        procedure.strip_outer_connection();
+        shape(&procedure)
+    };
+
+    assert_eq!(stripped("CWD"), "W");
+
+    // A disconnect inside stays, with the connect that follows it.
+    assert_eq!(stripped("CWDXCWD"), "WDXCW");
+
+    // Without both ends nothing is taken.
+    assert_eq!(stripped("CW"), "CW");
+    assert_eq!(stripped("WD"), "WD");
+    assert_eq!(stripped("CWR"), "CWR");
+    assert_eq!(stripped("D"), "D");
+}

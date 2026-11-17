@@ -2,7 +2,7 @@
 
 use zweidraehte_ets_files::schema::{LdCtrlCompareMem, LdCtrlCompareProp, LdCtrlCompareRelMem};
 
-use super::memory::{memory_space, select_data};
+use super::memory::{memory_space, relative_location, relative_space, select_data};
 use super::property::{Range, property_data, range, selector};
 use super::{Context, ExecutionErrorKind, Failure, Outcome};
 use crate::access::{DeviceManagement, MemorySpace};
@@ -17,6 +17,8 @@ struct Comparison<'a> {
     retry_interval: u16,
     /// Seconds.
     time_out: u16,
+    /// Whether this comparison may reuse a cached read of the same range.
+    allow_cached: bool,
 }
 
 /// Comparison to apply to the bytes read from the device.
@@ -126,10 +128,20 @@ fn check(comparison: &Comparison<'_>, selected: Option<super::memory::Selected>,
 }
 
 /// Read until the check holds or the time-out passes.
+///
+/// Every read is remembered under the range it covers, for a later
+/// comparison of the same range that allows a cached value: a procedure
+/// that tests one property against several values asks the device once.
+/// Only a few reads are kept, and a cached value that does not hold is not
+/// trusted a second time.
+// TODO: what is kept is what the device sent. A comparison that narrows
+// the same range by another mask therefore sees all of it; whether the
+// first comparison's mask should stick to the kept value is not settled.
 async fn poll<D, F>(
     context: &mut Context<'_, '_, D>,
     check: &Check,
     comparison: &Comparison<'_>,
+    (location, size): (ResourceLocation, u32),
     mut read: F,
 ) -> Outcome
 where
@@ -138,9 +150,32 @@ where
 {
     let limit = u32::from(comparison.time_out) * 1000;
     let mut waited = 0;
+    let mut allow_cached = comparison.allow_cached;
 
     loop {
-        let live = read(context).await?;
+        let kept = context.compared.iter().position(|(at, length, _)| *at == location && *length == size);
+
+        let live = match kept {
+            Some(kept) if allow_cached => context.compared[kept].2.clone(),
+            _ => {
+                let live = read(context).await?;
+
+                if let Some(kept) = kept {
+                    context.compared.remove(kept);
+                }
+
+                if context.compared.len() >= super::COMPARED_KEPT {
+                    context.compared.remove(0);
+                }
+
+                context.compared.push((location, size, live.clone()));
+
+                live
+            }
+        };
+
+        allow_cached = false;
+
         if check.holds(&live, comparison.invert) {
             return Ok(());
         }
@@ -183,6 +218,7 @@ pub(super) async fn compare_mem<D: DeviceManagement>(
         control.invert,
         control.retry_interval,
         control.time_out,
+        control.allow_cached_value,
     );
     let location = ResourceLocation::memory(image_space, control.address);
     let selected = select_data(context, &location, control.size, comparison.inline)?;
@@ -190,9 +226,7 @@ pub(super) async fn compare_mem<D: DeviceManagement>(
     let Some(check) = check(&comparison, selected, control.size)? else { return Ok(()) };
 
     let (address, size) = (control.address, control.size);
-
-    // TODO: the cached-value FIFO for `AllowCachedValue`.
-    poll(context, &check, &comparison, async move |context: &mut Context<'_, '_, D>| {
+    poll(context, &check, &comparison, (location, size), async move |context: &mut Context<'_, '_, D>| {
         Ok(context.target.read_memory(space, address, size).await?)
     })
     .await
@@ -202,9 +236,31 @@ pub(super) async fn compare_rel_mem<D: DeviceManagement>(
     context: &mut Context<'_, '_, D>,
     control: &LdCtrlCompareRelMem,
 ) -> Outcome {
-    // TODO: relative-memory comparisons; no product seen so far uses one.
-    let _ = (context, control);
-    Err(Failure::unsupported("relative memory comparison"))
+    let object = selector(control.obj_idx, control.obj_type, control.occurrence)?;
+    let comparison = attributes(
+        control.inline_data.as_deref(),
+        control.mask.as_deref(),
+        control.range.as_deref(),
+        control.invert,
+        control.retry_interval,
+        control.time_out,
+        control.allow_cached_value,
+    );
+    let location = relative_location(object, control.offset);
+    let selected = select_data(context, &location, control.size, comparison.inline)?;
+
+    let Some(check) = check(&comparison, selected, control.size)? else { return Ok(()) };
+
+    // The object's memory is read where its table reference says it
+    // lies, as a relative image load reads it.
+    // TODO: split a read that crosses 10000h, as relative writes do.
+    let address = context.relative_address(object, control.offset).await?;
+    let space = relative_space(context, address);
+    let size = control.size;
+    poll(context, &check, &comparison, (location, size), async move |context: &mut Context<'_, '_, D>| {
+        Ok(context.target.read_memory(space, address, size).await?)
+    })
+    .await
 }
 
 pub(super) async fn compare_prop<D: DeviceManagement>(
@@ -222,6 +278,7 @@ pub(super) async fn compare_prop<D: DeviceManagement>(
         control.invert,
         control.retry_interval,
         control.time_out,
+        control.allow_cached_value,
     );
 
     // The element count is two bytes; elements have the property's type.
@@ -250,7 +307,7 @@ pub(super) async fn compare_prop<D: DeviceManagement>(
 
     let Some(check) = check(&comparison, selected, size)? else { return Ok(()) };
 
-    poll(context, &check, &comparison, async move |context: &mut Context<'_, '_, D>| {
+    poll(context, &check, &comparison, (location, size), async move |context: &mut Context<'_, '_, D>| {
         context.target.read_elements(object, pid, start, count, width).await
     })
     .await
@@ -263,6 +320,7 @@ fn attributes<'a>(
     invert: Option<bool>,
     retry_interval: Option<u16>,
     time_out: Option<u16>,
+    allow_cached: Option<bool>,
 ) -> Comparison<'a> {
     Comparison {
         inline,
@@ -271,6 +329,7 @@ fn attributes<'a>(
         invert: invert.unwrap_or(false),
         retry_interval: retry_interval.unwrap_or(0),
         time_out: time_out.unwrap_or(0),
+        allow_cached: allow_cached.unwrap_or(false),
     }
 }
 

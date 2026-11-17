@@ -74,6 +74,42 @@ fn device(catalog: &Arc<MasterData>) -> Device {
     device_with(catalog, "")
 }
 
+/// The descriptor of the fixture mask as a coupler's: a mask of the family
+/// 09xxh that no rule knows by its number.
+const COUPLER_MASK: u16 = 0x0920;
+
+/// A fixture document under the coupler mask in place of the BCU 1 one.
+fn as_coupler(xml: &str) -> String {
+    xml.replace("MV-0012", "MV-0920").replace(r#"MaskVersion="18""#, r#"MaskVersion="2336""#)
+}
+
+/// The fixture Master Data with its mask a coupler's.
+fn coupler_catalog(resources: &str) -> Arc<MasterData> {
+    let xml = as_coupler(MASTER_DATA).replace("{features}", "").replace("{resources}", resources);
+    Arc::new(xml.parse().expect("fixture Master Data parses"))
+}
+
+/// The fixture device as a coupler at a device address, secure-capable
+/// where `secure` says so. It has no group filter: only a coupler at a
+/// line's address zero filters.
+fn coupler_device(catalog: &Arc<MasterData>, secure: bool) -> Device {
+    let secure = if secure { r#" IsSecureEnabled="true""# } else { "" };
+
+    let product =
+        ProductData::from_mtxml_str(&as_coupler(PRODUCT).replace("{options}", "").replace("{secure}", secure))
+            .expect("fixture product parses")
+            .bind_master_data(Arc::clone(catalog))
+            .expect("fixture document binds");
+
+    Device::new(
+        &product,
+        InstallationConfiguration::new(IndividualAddress::new(1, 1, 23)),
+        &EncodedConfiguration::default(),
+        ResolvedKeyMaterial::default(),
+    )
+    .expect("fixture device normalizes")
+}
+
 /// The fixture device with `options` as the program's `Options` element.
 fn device_with(catalog: &Arc<MasterData>, options: &str) -> Device {
     let product = ProductData::from_mtxml_str(&PRODUCT.replace("{options}", options).replace("{secure}", ""))
@@ -740,25 +776,55 @@ fn the_projects_ceiling_bounds_a_connection_before_any_coupler() {
 
 #[test]
 fn a_coupler_without_a_routing_length_is_asked_for_its_own_apdu_length() {
-    let catalog = catalog("", ROUTING_LENGTH_RESOURCE);
     let reads = |target: &Fake| -> Vec<String> {
         target.calls.iter().filter(|call| call.starts_with("read ")).cloned().collect()
     };
+    let load_coupler = |catalog: &Arc<MasterData>, target: &mut Fake| {
+        let configured = coupler_device(catalog, false);
+        let request = LoadRequest {
+            device: &configured,
+            master_data: catalog,
+            options: DownloadOptions::APPLICATION,
+            access_key: None,
+            local: Domain::new(Medium::Tp1, None),
+            path: &DIRECT,
+            ip_routing: false,
+        };
+        block_on(load_device(target, &mut NoNetwork, request, DeviceProgrammingState::default(), &mut NoCallbacks))
+            .result
+            .expect("the download completes");
+    };
 
     // The routing length answers: nothing else is asked.
-    let mut target = Fake::new(0x0012);
+    let placed = coupler_catalog(ROUTING_LENGTH_RESOURCE);
+
+    let mut target = Fake::new(COUPLER_MASK);
     target.properties.insert((0, 58), vec![0, 55]);
-    load(&catalog, &mut target, &mut NoCallbacks).result.expect("the download completes");
+    load_coupler(&placed, &mut target);
 
     assert_eq!(reads(&target), ["read Index(0) pid 58"]);
 
     // Without it (the fixture does not even describe the property) the
     // device object's APDU length is read, and a device that has neither
     // still downloads.
-    let mut target = Fake::new(0x0012);
-    load(&catalog, &mut target, &mut NoCallbacks).result.expect("the download completes");
+    let mut target = Fake::new(COUPLER_MASK);
+    load_coupler(&placed, &mut target);
 
     assert_eq!(reads(&target), ["read Index(0) pid 56"]);
+
+    // So is a coupler whose mask places no routing length at all.
+    let mut target = Fake::new(COUPLER_MASK);
+    load_coupler(&coupler_catalog(""), &mut target);
+
+    assert_eq!(reads(&target), ["read Index(0) pid 56"]);
+
+    // A device that is no coupler is asked for neither, whatever its mask
+    // names.
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 58), vec![0, 55]);
+    load(&catalog("", ROUTING_LENGTH_RESOURCE), &mut target, &mut NoCallbacks).result.expect("the download completes");
+
+    assert_eq!(reads(&target), [] as [&str; 0]);
 }
 
 #[test]
@@ -2671,22 +2737,10 @@ fn an_rf_coupler_configured_online_from_another_medium_gets_its_domain_before_di
 /// A plain, secure-capable coupler whose router object (index 1) reports
 /// coupler type `running`, loaded as the line coupler it is configured as.
 fn load_coupler(running: u8) -> Fake {
-    let catalog = catalog("", "");
-    let product = ProductData::from_mtxml_str(
-        &PRODUCT.replace("{options}", "").replace("{secure}", r#" IsSecureEnabled="true""#),
-    )
-    .expect("fixture product parses")
-    .bind_master_data(Arc::clone(&catalog))
-    .expect("fixture document binds");
+    let catalog = coupler_catalog("");
+    let configured = coupler_device(&catalog, true);
 
-    let mut installation = InstallationConfiguration::new(IndividualAddress::new(1, 1, 23));
-    installation.topology.group_filter =
-        Some(crate::provider::GroupFilterConfiguration::new(zweidraehte_project::CouplerRoutingPolicy::Filter));
-
-    let configured =
-        Device::new(&product, installation, &EncodedConfiguration::default(), ResolvedKeyMaterial::default())
-            .expect("fixture device normalizes");
-    let mut target = Fake::new(0x0012);
+    let mut target = Fake::new(COUPLER_MASK);
     target.properties.insert((0, 1), vec![0, 0]);
     target.properties.insert((1, 1), vec![0, 6]);
     target.properties.insert((1, 59), vec![running]);
@@ -3546,3 +3600,225 @@ fn a_tp1_coupler_on_a_device_address_without_a_sub_segment_runs_as_a_repeater() 
     let load = controls.iter().position(|control| control.contains("LdCtrlLoad(")).expect("the router load");
     assert!(controls[load + 1].contains("prop_id: 59") && controls[load + 1].contains("ResourceNotFound"));
 }
+// Security proxies
+// ================================================================================
+
+/// The fixture coupler's group filter table, 64 octets at 200h.
+const FILTER_TABLE_RESOURCE: &str = r#"<Resource Name="GroupFilterTable" Access="remote">
+  <Location AddressSpace="StandardMemory" StartAddress="512"/>
+  <ResourceType Length="64"/><AccessRights Read="Runtime" Write="Configuration"/></Resource>"#;
+
+/// What a build of the fixture as a secure-capable `0x0912` coupler at
+/// `address` with `keys` does to its router objects (type 6) and to the
+/// peers of its security object (type 17, PID 54): the controls as
+/// `secure-only kind occurrence property start count data`, and the image.
+///
+/// The fixture's procedure sets the primary line configuration (PID 52)
+/// itself, and the program holds up to two proxied groups and four peers.
+fn proxy_build(address: IndividualAddress, keys: ResolvedKeyMaterial) -> (Vec<String>, crate::image::Image) {
+    try_proxy_build(address, keys).expect("the fixture builds")
+}
+
+/// [`proxy_build`] that may be refused.
+fn try_proxy_build(
+    address: IndividualAddress,
+    keys: ResolvedKeyMaterial,
+) -> Result<(Vec<String>, crate::image::Image), crate::BuildError> {
+    let xml = MASTER_DATA
+        .replace("{features}", "")
+        .replace("{resources}", FILTER_TABLE_RESOURCE)
+        .replace(r#"Id="MV-0012" MaskVersion="18""#, r#"Id="MV-0912" MaskVersion="2322""#)
+        .replace(
+            "<LdCtrlConnect />",
+            r#"<LdCtrlConnect /><LdCtrlWriteProp ObjType="6" PropId="52" InlineData="03" Verify="false" />"#,
+        );
+    let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+
+    let product = ProductData::from_mtxml_str(
+        &PRODUCT
+            .replace("{options}", r#"<Options LineCoupler0912NewProgrammingStyle="true" />"#)
+            .replace("{secure}", r#" IsSecureEnabled="true" MaxSecurityProxyGroupKeyTableEntries="2" MaxSecurityIndividualAddressEntries="4""#)
+            .replace("MV-0012", "MV-0912"),
+    )
+    .expect("fixture product parses")
+    .bind_master_data(Arc::clone(&catalog))
+    .expect("fixture document binds");
+    let device = Device::new(&product, InstallationConfiguration::new(address), &EncodedConfiguration::default(), keys)
+        .expect("fixture device normalizes");
+    let profile = crate::build::device_profile(&catalog, "MV-0912", &device).expect("the fixture mask resolves");
+    let built = crate::build(&BuildInput {
+        device: &device,
+        profile: &profile,
+        options: DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION,
+        access: DeviceAccess::Remote,
+        online: &OnlineFacts::default(),
+    })?;
+    let procedure = built.procedure.expect("the fixture mask has a load procedure");
+
+    let secure = |control: &crate::Control| if control.secure_only() { "secure" } else { "always" };
+    let controls = procedure
+        .controls()
+        .iter()
+        .filter_map(|control| match control.as_record()? {
+            LoadControl::LdCtrlUnload(unload) if unload.obj_type == Some(6) => {
+                Some(format!("{} unload", secure(control)))
+            }
+            LoadControl::LdCtrlLoad(load) if load.obj_type == Some(6) => Some(format!("{} load", secure(control))),
+            LoadControl::LdCtrlWriteProp(write)
+                if write.obj_type == Some(6) || (write.obj_type, write.prop_id) == (Some(17), 54) =>
+            {
+                Some(format!(
+                    "{} write {} {} {} {} {}",
+                    secure(control),
+                    write.occurrence.unwrap_or(0),
+                    write.prop_id,
+                    write.start_element.unwrap_or(1),
+                    write.count.unwrap_or(1),
+                    write.inline_data.as_deref().unwrap_or("-"),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+
+    Ok((controls, built.image.expect("a full download builds an image")))
+}
+
+/// Key material of a device whose security is on, as a proxy for `groups`.
+fn proxy_keys(groups: Vec<crate::provider::ProxiedGroup>) -> crate::provider::SecurityProxyConfig {
+    crate::provider::SecurityProxyConfig::new(groups)
+}
+
+fn secured() -> ResolvedKeyMaterial {
+    ResolvedKeyMaterial::default()
+        .with_tool_key([0x55; 16])
+        .with_application_security(crate::provider::SecurityConfig::new(Vec::new(), Vec::new(), Vec::new()))
+}
+
+#[test]
+fn a_security_proxy_is_given_the_groups_it_secures_and_checks_their_senders() {
+    use crate::provider::{CouplerSide, ProxiedGroup};
+
+    // Given out of order: the list is written in address order.
+    let groups = vec![
+        ProxiedGroup::new(
+            zweidraehte_proto::address::GroupAddress([0x09, 0x02]),
+            CouplerSide::Secondary,
+            [0x22; 16],
+            vec![(IndividualAddress::new(1, 1, 5), 7)],
+        ),
+        ProxiedGroup::new(
+            zweidraehte_proto::address::GroupAddress([0x08, 0x01]),
+            CouplerSide::Primary,
+            [0x11; 16],
+            Vec::new(),
+        ),
+    ];
+    let keys = secured().with_security_proxy(proxy_keys(groups));
+    let (controls, image) = proxy_build(IndividualAddress::new(1, 1, 0), keys);
+
+    assert_eq!(controls, [
+        // The product's own line configuration gives way: a proxy
+        // sees every telegram.
+        "always write 0 52 1 1 77",
+        "secure unload",
+        // The sender joins the security object's peers.
+        "secure write 0 54 0 1 0000",
+        "secure write 0 54 1 1 -",
+        "secure load",
+        "secure write 0 81 0 1 0000",
+        "secure write 0 81 1 2 -",
+        // Something to proxy: both firewalls on, on both objects.
+        "secure write 0 80 1 1 00",
+        "secure write 0 82 1 1 00",
+        "secure write 1 80 1 1 00",
+        "secure write 1 82 1 1 00",
+    ]);
+
+    let data = |location: crate::ResourceLocation| {
+        image.iter().find(|segment| *segment.location() == location).expect("the image holds it").data().to_vec()
+    };
+    let mut rows = vec![0x08, 0x01];
+    rows.extend([0x11; 16]);
+    rows.push(0x83);
+    rows.extend([0x09, 0x02]);
+    rows.extend([0x22; 16]);
+    rows.push(0x43);
+
+    assert_eq!(data(crate::ResourceLocation::property(6, 0, 81, 0)), rows);
+    assert_eq!(data(crate::ResourceLocation::property(17, 0, 54, 0)), [0x11, 0x05, 0, 0, 0, 0, 0, 7]);
+}
+
+#[test]
+fn a_security_proxy_with_nothing_to_proxy_empties_its_list_and_opens_its_firewall() {
+    let (controls, _) = proxy_build(IndividualAddress::new(1, 1, 0), secured());
+    assert_eq!(controls, [
+        "always write 0 52 1 1 77",
+        "secure unload",
+        "secure write 0 54 0 1 0000",
+        "secure load",
+        "secure write 0 81 0 1 0000",
+        "secure write 0 80 1 1 01",
+        "secure write 0 82 1 1 01",
+        "secure write 1 80 1 1 01",
+        "secure write 1 82 1 1 01",
+    ]);
+}
+
+#[test]
+fn the_installation_decides_a_proxys_firewall_where_it_says_so() {
+    use crate::provider::ProxyFirewall;
+
+    let firewall = ProxyFirewall { unicast: true, broadcast: false };
+    let keys = secured().with_security_proxy(proxy_keys(Vec::new()).with_firewall(firewall));
+    let (controls, _) = proxy_build(IndividualAddress::new(1, 1, 0), keys.clone());
+
+    assert_eq!(controls[5..], [
+        "secure write 0 80 1 1 00",
+        "secure write 0 82 1 1 01",
+        "secure write 1 80 1 1 00",
+        "secure write 1 82 1 1 01"
+    ]);
+
+    // On a device address the coupler filters nothing and is no proxy: its
+    // list stays alone, its line configuration is the product's, and the
+    // firewall is still set as asked.
+    let (controls, _) = proxy_build(IndividualAddress::new(1, 1, 23), keys);
+
+    let firewall: Vec<_> =
+        controls.iter().filter(|control| control.contains(" 80 ") || control.contains(" 82 ")).collect();
+
+    assert_eq!(firewall, [
+        "secure write 0 80 1 1 00",
+        "secure write 0 82 1 1 01",
+        "secure write 1 80 1 1 00",
+        "secure write 1 82 1 1 01"
+    ]);
+    assert!(controls.contains(&"always write 0 52 1 1 03".to_owned()));
+    assert!(!controls.iter().any(|control| control.contains(" 81 ")));
+}
+
+#[test]
+fn a_security_proxy_cannot_take_more_groups_than_its_program_holds() {
+    use crate::provider::{CouplerSide, ProxiedGroup};
+
+    let groups = (1..=3u8)
+        .map(|low| {
+            ProxiedGroup::new(
+                zweidraehte_proto::address::GroupAddress([0x08, low]),
+                CouplerSide::Primary,
+                [low; 16],
+                Vec::new(),
+            )
+        })
+        .collect();
+    let keys = secured().with_security_proxy(proxy_keys(groups));
+
+    // Three groups do not fit a list of two.
+    assert!(matches!(
+        try_proxy_build(IndividualAddress::new(1, 1, 0), keys),
+        Err(crate::BuildError::TableOverflow { table: "security proxy group key" })
+    ));
+}
+
+// ================================================================================

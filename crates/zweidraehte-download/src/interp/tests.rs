@@ -25,6 +25,12 @@ struct Recording {
     ignores_synchronisation: bool,
     /// The access level each key grants; any other key grants level 3.
     access: HashMap<u32, u8>,
+    /// What a coupler leaves in the state cell of its filter memory when
+    /// it restarts asked to clear its table; `None` leaves the request.
+    clears_filter_table: Option<u8>,
+    /// Replacement value for the coupler configuration at address 283 after a
+    /// restart, if it changes.
+    configuration_after_restart: Option<u8>,
     calls: Vec<String>,
 }
 
@@ -148,6 +154,17 @@ impl DeviceManagement for Recording {
 
     async fn restart(&mut self) -> AccessResult<()> {
         self.calls.push("restart".into());
+
+        if self.memory.get(&0x424) == Some(&0xFF) {
+            if let Some(state) = self.clears_filter_table {
+                self.memory.insert(0x424, state);
+            }
+
+            if let Some(configuration) = self.configuration_after_restart.take() {
+                self.memory.insert(283, configuration);
+            }
+        }
+
         Ok(())
     }
 
@@ -182,6 +199,7 @@ fn hex(bytes: &[u8]) -> String {
 
 const MASTER_DATA: &str = r#"<KNX xmlns="http://knx.org/xml/project/23"><MasterData Id="MD-1" Version="1"><MaskVersions>
   <MaskVersion Id="MV-0012" MaskVersion="18" Name="BCU 1" ManagementModel="Bcu1"><HawkConfigurationData/></MaskVersion>
+  <MaskVersion Id="MV-0911" MaskVersion="2321" Name="Coupler" ManagementModel="Bcu1"><HawkConfigurationData/></MaskVersion>
   <MaskVersion Id="MV-0020" MaskVersion="32" Name="BCU 2" ManagementModel="Bcu2"><HawkConfigurationData>
     <Features><Feature Name="AuthorizeLevels" Value="4" /></Features>
   </HawkConfigurationData></MaskVersion>
@@ -684,4 +702,233 @@ fn a_master_reset_of_links_or_parameters_is_a_function_of_the_application_where_
         "master reset 2".to_owned()
     ]);
     assert_eq!(applied, [quirk]);
+}
+
+// ================================================================================
+// Filter table clear by memory
+// ================================================================================
+
+fn clear_by_memory(device: &mut Recording) -> Result<Executed, ExecutionError> {
+    use zweidraehte_ets_files::schema::LdCtrlClearLCFilterTable;
+
+    let clear = LoadControl::LdCtrlClearLCFilterTable(LdCtrlClearLCFilterTable {
+        use_function_prop: Some(false),
+        ..Default::default()
+    });
+    run(&procedure(vec![clear]), &mut Image::default(), "MV-0911", device)
+}
+
+#[test]
+fn a_coupler_without_the_function_clears_its_filter_table_as_it_restarts() {
+    let mut device = Recording { clears_filter_table: Some(0x02), ..Default::default() };
+    device.memory.insert(281, 0x03);
+    device.memory.insert(283, 0xDE);
+    clear_by_memory(&mut device).expect("the coupler clears its table");
+
+    // The table is declared invalid (bit 0 of the mode alone), the clear
+    // asked for, and the request taken back once the coupler answered it.
+    assert_eq!(device.calls, [
+        "connect",
+        "read 0x11b 1",
+        "read 0x119 1",
+        "write 0x119 02 true",
+        "write 0x424 ff true",
+        "restart",
+        "disconnect",
+        "connect",
+        "read 0x424 1",
+        "write 0x424 00 true",
+        "read 0x11b 1",
+    ]);
+}
+
+#[test]
+fn a_coupler_configuration_a_restart_changed_is_written_again() {
+    let mut device =
+        Recording { clears_filter_table: Some(0x02), configuration_after_restart: Some(0xFF), ..Default::default() };
+    device.memory.insert(283, 0xDE);
+    clear_by_memory(&mut device).expect("the coupler clears its table");
+
+    let tail: Vec<&str> =
+        device.calls.iter().map(String::as_str).skip_while(|call| *call != "write 0x424 00 true").collect();
+
+    // Both sides of the coupler get the configuration and a cleared error
+    // cell, and the coupler restarts to take them.
+    assert_eq!(tail, [
+        "write 0x424 00 true",
+        "read 0x11b 1",
+        "write 0x11b de true",
+        "write 0x11b de true",
+        "write 0x11a ff true",
+        "write 0x11a ff true",
+        "restart",
+        "disconnect",
+        "connect",
+    ]);
+}
+
+#[test]
+fn a_coupler_that_does_not_clear_its_filter_table_fails_the_control() {
+    let mut device = Recording::default();
+    let error = clear_by_memory(&mut device).expect_err("the request is still there");
+
+    assert_eq!(error.kind, ExecutionErrorKind::Unsupported);
+}
+
+#[test]
+fn a_coupler_at_a_device_address_is_not_asked_to_clear_its_filter_table_through_its_memory() {
+    use zweidraehte_ets_files::schema::LdCtrlClearLCFilterTable;
+
+    let clear = LoadControl::LdCtrlClearLCFilterTable(LdCtrlClearLCFilterTable {
+        use_function_prop: Some(false),
+        ..Default::default()
+    });
+
+    let mut device = Recording::default();
+    let profile = profile("MV-0911");
+
+    let options = ExecutionOptions {
+        individual_address: Some(zweidraehte_proto::address::IndividualAddress([0x11, 0x05])),
+        ..Default::default()
+    };
+    futures_lite_block_on(execute(
+        &procedure(vec![clear]),
+        &mut Image::default(),
+        &profile,
+        &PropertyTypes::default(),
+        &mut device,
+        options,
+    ))
+    .expect("the control does nothing");
+
+    // The control is active, so the device is connected to; nothing is
+    // read or written, and the coupler is not restarted.
+    assert_eq!(device.calls, ["connect"]);
+}
+
+// ================================================================================
+// Comparisons
+// ================================================================================
+
+fn compare_property(pid: u16, expected: &str, allow_cached: bool) -> LoadControl {
+    LoadControl::LdCtrlCompareProp(zweidraehte_ets_files::schema::LdCtrlCompareProp {
+        obj_idx: Some(0),
+        prop_id: pid,
+        inline_data: Some(expected.into()),
+        allow_cached_value: Some(allow_cached),
+        ..Default::default()
+    })
+}
+
+fn declared(pid: u16) -> LoadControl {
+    LoadControl::LdCtrlDeclarePropDesc(zweidraehte_ets_files::schema::LdCtrlDeclarePropDesc {
+        obj_idx: Some(0),
+        prop_id: pid,
+        prop_type: "PDT_GENERIC_01".into(),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn a_comparison_that_allows_a_cached_value_takes_what_an_earlier_one_read() {
+    let controls = vec![declared(15), compare_property(15, "AA", false), compare_property(15, "AA", true)];
+    let mut device = Recording { properties: HashMap::from([((0, 15), vec![0xAA])]), ..Default::default() };
+    run(&procedure(controls), &mut Image::new(), "MV-07B0", &mut device).expect("both comparisons hold");
+
+    assert_eq!(device.calls, ["connect", "read Index(0) pid 15 1+1"]);
+
+    // One that does not allow it asks the device again.
+    let controls = vec![declared(15), compare_property(15, "AA", false), compare_property(15, "AA", false)];
+
+    let mut device = Recording { properties: HashMap::from([((0, 15), vec![0xAA])]), ..Default::default() };
+    run(&procedure(controls), &mut Image::new(), "MV-07B0", &mut device).expect("both comparisons hold");
+
+    assert_eq!(device.calls, ["connect", "read Index(0) pid 15 1+1", "read Index(0) pid 15 1+1"]);
+}
+
+#[test]
+fn a_cached_value_that_does_not_hold_fails_the_comparison_without_another_read() {
+    let controls = vec![declared(15), compare_property(15, "AA", false), compare_property(15, "BB", true)];
+    let mut device = Recording { properties: HashMap::from([((0, 15), vec![0xAA])]), ..Default::default() };
+    let error = run(&procedure(controls), &mut Image::new(), "MV-07B0", &mut device).expect_err("AA is not BB");
+
+    assert_eq!(error.kind, ExecutionErrorKind::CompareMismatch, "{error:?}");
+    assert_eq!(device.calls, ["connect", "read Index(0) pid 15 1+1"]);
+}
+
+#[test]
+fn only_the_last_three_comparison_reads_are_kept() {
+    let mut controls: Vec<_> =
+        [15, 16, 17, 18].into_iter().flat_map(|pid| [declared(pid), compare_property(pid, "AA", false)]).collect();
+
+    // The first of four ranges is forgotten, the second is still there.
+    controls.push(compare_property(16, "AA", true));
+    controls.push(compare_property(15, "AA", true));
+
+    let properties = [15, 16, 17, 18].into_iter().map(|pid| ((0, pid), vec![0xAA])).collect();
+    let mut device = Recording { properties, ..Default::default() };
+    run(&procedure(controls), &mut Image::new(), "MV-07B0", &mut device).expect("every comparison holds");
+
+    assert_eq!(device.calls, [
+        "connect",
+        "read Index(0) pid 15 1+1",
+        "read Index(0) pid 16 1+1",
+        "read Index(0) pid 17 1+1",
+        "read Index(0) pid 18 1+1",
+        "read Index(0) pid 15 1+1",
+    ]);
+}
+
+#[test]
+fn a_relative_memory_comparison_reads_the_objects_memory_where_its_table_reference_points() {
+    let compare = LoadControl::LdCtrlCompareRelMem(zweidraehte_ets_files::schema::LdCtrlCompareRelMem {
+        obj_idx: Some(4),
+        offset: 2,
+        size: 2,
+        inline_data: Some("C0DE".into()),
+        ..Default::default()
+    });
+
+    // The object's memory starts at 4100h.
+    let mut device = Recording { properties: HashMap::from([((4, 7), vec![0x41, 0x00])]), ..Default::default() };
+    device.memory.insert(0x4102, 0xC0);
+    device.memory.insert(0x4103, 0xDE);
+    run(&procedure(vec![compare.clone()]), &mut Image::new(), "MV-07B0", &mut device).expect("the memory matches");
+
+    assert_eq!(device.calls, ["connect", "read Index(4) pid 7 1+1", "read 0x4102 2"]);
+
+    device.memory.insert(0x4103, 0x00);
+
+    let error = run(&procedure(vec![compare]), &mut Image::new(), "MV-07B0", &mut device).expect_err("C000 differs");
+
+    assert_eq!(error.kind, ExecutionErrorKind::CompareMismatch, "{error:?}");
+}
+
+#[test]
+fn a_disconnect_inside_a_procedure_closes_a_connection_the_caller_opened() {
+    use zweidraehte_ets_files::schema::{LdCtrlConnect, LdCtrlDisconnect};
+
+    let controls = vec![
+        LoadControl::LdCtrlConnect(LdCtrlConnect::default()),
+        LoadControl::LdCtrlDisconnect(LdCtrlDisconnect::default()),
+        declared(15),
+        compare_property(15, "AA", false),
+    ];
+
+    let mut device = Recording { properties: HashMap::from([((0, 15), vec![0xAA])]), ..Default::default() };
+    let profile = profile("MV-07B0");
+    let facts = futures_lite_block_on(device.connect(false, &Credential::Plain)).expect("the caller connects");
+    futures_lite_block_on(execute(
+        &procedure(controls),
+        &mut Image::new(),
+        &profile,
+        &PropertyTypes::default(),
+        &mut device,
+        ExecutionOptions { connection: Some(facts), ..Default::default() },
+    ))
+    .expect("the procedure runs");
+
+    // The procedure's connect reuses the caller's connection; its
+    // disconnect ends it, and the comparison connects anew.
+    assert_eq!(device.calls, ["connect", "disconnect", "connect", "read Index(0) pid 15 1+1"]);
 }

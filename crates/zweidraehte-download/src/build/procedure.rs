@@ -7,7 +7,10 @@
 //! connection normalization runs last.
 
 use zweidraehte_ets_files::product::LoadProcedureStyle;
-use zweidraehte_ets_files::schema::{LdCtrlMasterReset, LdCtrlSetControlVariable, LoadControl};
+use zweidraehte_ets_files::schema::{
+    CouplerCapability, LdCtrlLoad, LdCtrlLoadCompleted, LdCtrlMasterReset, LdCtrlSetControlVariable, LdCtrlUnload,
+    LoadControl,
+};
 
 use super::expand::{expand, hex};
 use super::{BuildError, Context, control};
@@ -130,8 +133,8 @@ pub(super) fn basic_load_procedure(context: &mut Context<'_>) -> Result<(), Buil
                     }
                 }
             }
-            // TODO: security-proxy and segment-coupler fix-ups of the router
-            // object's load controls, once `CouplerCapabilities` is parsed.
+
+            complete_router_objects(&mut procedure, &first.coupler_capabilities);
         }
     }
 
@@ -139,6 +142,101 @@ pub(super) fn basic_load_procedure(context: &mut Context<'_>) -> Result<(), Buil
     context.procedure = Some(procedure);
 
     Ok(())
+}
+
+/// The interface object type of a router object.
+const ROUTER_OBJECT: u16 = 6;
+
+/// Add missing load-state controls for a coupler with two router objects.
+///
+/// Older product procedures may unload, load or complete only one router object.
+/// Inspect each of the three operations independently and add the missing operation
+/// for the other object. For a security proxy, process the first object before the
+/// second. For a segment coupler without proxy support, insert the second object's
+/// missing control before the first object's control.
+fn complete_router_objects(procedure: &mut Procedure, capabilities: &[CouplerCapability]) {
+    let proxy = capabilities.contains(&CouplerCapability::SecurityProxy);
+    if !proxy && !capabilities.contains(&CouplerCapability::SegmentCoupler) {
+        return;
+    }
+
+    // The three steps differ only in their record type, so each is told
+    // apart and built by a pair of functions over the object's occurrence.
+    type Step = (fn(&LoadControl) -> Option<u16>, fn(u16) -> LoadControl);
+
+    let steps: [Step; 3] = [
+        (
+            |record| match record {
+                LoadControl::LdCtrlUnload(unload) if unload.obj_type == Some(ROUTER_OBJECT) => {
+                    Some(unload.occurrence.unwrap_or(0))
+                }
+                _ => None,
+            },
+            |occurrence| {
+                LoadControl::LdCtrlUnload(LdCtrlUnload {
+                    obj_type: Some(ROUTER_OBJECT),
+                    occurrence: Some(occurrence),
+                    ..Default::default()
+                })
+            },
+        ),
+        (
+            |record| match record {
+                LoadControl::LdCtrlLoad(load) if load.obj_type == Some(ROUTER_OBJECT) => {
+                    Some(load.occurrence.unwrap_or(0))
+                }
+                _ => None,
+            },
+            |occurrence| {
+                LoadControl::LdCtrlLoad(LdCtrlLoad {
+                    obj_type: Some(ROUTER_OBJECT),
+                    occurrence: Some(occurrence),
+                    ..Default::default()
+                })
+            },
+        ),
+        (
+            |record| match record {
+                LoadControl::LdCtrlLoadCompleted(completed) if completed.obj_type == Some(ROUTER_OBJECT) => {
+                    Some(completed.occurrence.unwrap_or(0))
+                }
+                _ => None,
+            },
+            |occurrence| {
+                LoadControl::LdCtrlLoadCompleted(LdCtrlLoadCompleted {
+                    obj_type: Some(ROUTER_OBJECT),
+                    occurrence: Some(occurrence),
+                    ..Default::default()
+                })
+            },
+        ),
+    ];
+
+    for (occurrence_of, build) in steps {
+        let of = |control: &Control| control.as_record().and_then(occurrence_of);
+
+        let Some(mut cursor) = procedure.find_first(|control| of(control).is_some()) else { continue };
+
+        let known = procedure.get(cursor).expect("the cursor was just found");
+        let applies_to = known.applies_to();
+
+        let other = 1u16.wrapping_sub(of(known).expect("the cursor names a router object"));
+        if procedure.controls().iter().any(|control| of(control) == Some(other)) {
+            continue;
+        }
+
+        if !proxy && other == 0 {
+            continue;
+        }
+
+        if proxy && other > 0 {
+            cursor.advance();
+        }
+
+        let mut added = control(build(other));
+        added.set_applies_to(applies_to);
+        procedure.insert(&mut cursor, added);
+    }
 }
 
 /// The unload procedure for `context.options`.
@@ -331,5 +429,89 @@ fn system7_state_machine(record: &LoadControl) -> Option<u8> {
         LoadControl::LdCtrlTaskCtrl1(value) => value.lsm_idx,
         LoadControl::LdCtrlTaskCtrl2(value) => value.lsm_idx,
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zweidraehte_ets_files::schema::{LdCtrlWriteProp, LoadControl};
+
+    use super::*;
+
+    /// Router object controls by letter and occurrence: `U`nload, `L`oad,
+    /// load `C`ompleted, and `W` for a property write in between.
+    fn procedure(shape: &[&str]) -> Procedure {
+        Procedure::from_controls(
+            shape
+                .iter()
+                .map(|step| {
+                    let occurrence = step[1..].parse().ok();
+                    let obj_type = Some(ROUTER_OBJECT);
+                    control(match &step[..1] {
+                        "U" => LoadControl::LdCtrlUnload(LdCtrlUnload { obj_type, occurrence, ..Default::default() }),
+                        "L" => LoadControl::LdCtrlLoad(LdCtrlLoad { obj_type, occurrence, ..Default::default() }),
+                        "C" => LoadControl::LdCtrlLoadCompleted(LdCtrlLoadCompleted {
+                            obj_type,
+                            occurrence,
+                            ..Default::default()
+                        }),
+                        "W" => LoadControl::LdCtrlWriteProp(LdCtrlWriteProp::default()),
+                        other => panic!("no control for {other}"),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn shape(procedure: &Procedure) -> Vec<String> {
+        procedure
+            .controls()
+            .iter()
+            .map(|control| match control.as_record() {
+                Some(LoadControl::LdCtrlUnload(unload)) => format!("U{}", unload.occurrence.unwrap_or(0)),
+                Some(LoadControl::LdCtrlLoad(load)) => format!("L{}", load.occurrence.unwrap_or(0)),
+                Some(LoadControl::LdCtrlLoadCompleted(completed)) => format!("C{}", completed.occurrence.unwrap_or(0)),
+                _ => "W".to_owned(),
+            })
+            .collect()
+    }
+
+    fn completed(shape_in: &[&str], capabilities: &[CouplerCapability]) -> Vec<String> {
+        let mut procedure = procedure(shape_in);
+        complete_router_objects(&mut procedure, capabilities);
+        shape(&procedure)
+    }
+
+    #[test]
+    fn a_coupler_without_a_second_router_object_keeps_its_procedure() {
+        assert_eq!(completed(&["U0", "L0", "W", "C0"], &[]), ["U0", "L0", "W", "C0"]);
+        assert_eq!(completed(&["U0", "L0", "W", "C0"], &[CouplerCapability::RfReady]), ["U0", "L0", "W", "C0"]);
+    }
+
+    #[test]
+    fn a_segment_coupler_gets_its_second_router_object_before_the_first() {
+        let segment = [CouplerCapability::SegmentCoupler];
+
+        assert_eq!(completed(&["U0", "L0", "W", "C0"], &segment), ["U1", "U0", "L1", "L0", "W", "C1", "C0"]);
+
+        // A procedure that knows only the second object is left alone,
+        // and so is one that knows both.
+        assert_eq!(completed(&["U1", "L1", "W", "C1"], &segment), ["U1", "L1", "W", "C1"]);
+        assert_eq!(completed(&["U0", "U1", "L0", "L1", "C0", "C1"], &segment), ["U0", "U1", "L0", "L1", "C0", "C1"]);
+    }
+
+    #[test]
+    fn a_security_proxy_gets_both_router_objects_in_order() {
+        let proxy = [CouplerCapability::SecurityProxy, CouplerCapability::SegmentCoupler];
+
+        assert_eq!(completed(&["U0", "L0", "W", "C0"], &proxy), ["U0", "U1", "L0", "L1", "W", "C0", "C1"]);
+        assert_eq!(completed(&["U1", "L1", "W", "C1"], &proxy), ["U0", "U1", "L0", "L1", "W", "C0", "C1"]);
+    }
+
+    #[test]
+    fn each_step_is_completed_on_its_own() {
+        // No unload of a router object: none is added, the loads still are.
+        let proxy = [CouplerCapability::SecurityProxy];
+        assert_eq!(completed(&["L0", "W", "C0", "C1"], &proxy), ["L0", "L1", "W", "C0", "C1"]);
     }
 }

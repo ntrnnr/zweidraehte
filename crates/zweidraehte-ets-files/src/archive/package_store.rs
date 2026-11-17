@@ -292,6 +292,11 @@ pub struct PackageCatalogLeaf {
     /// existed lack it and read as no repeater until they are rebuilt.
     #[serde(default)]
     pub is_power_line_repeater: bool,
+    /// `Hardware2Program/@CouplerCapabilities` as written. Indexes written
+    /// before this field existed lack it and read as a product without
+    /// coupler capabilities until they are rebuilt.
+    #[serde(default)]
+    pub coupler_capabilities: String,
     /// Digest of the source-package identity, exact Catalog/Hardware documents,
     /// and selected IDs. Application bodies stay covered transitively by the
     /// source package digest without being inflated while indexing.
@@ -2576,6 +2581,7 @@ fn derive_catalog_leaf(
         instantiable,
         has_individual_address: hardware.has_individual_address,
         is_power_line_repeater: hardware.is_power_line_repeater.unwrap_or(false),
+        coupler_capabilities: relation.coupler_capabilities.clone(),
         chain_digest,
     })
 }
@@ -2908,6 +2914,7 @@ fn load_selected_product<R: Read + Seek>(
             },
             has_individual_address: leaf.has_individual_address,
             is_power_line_repeater: leaf.is_power_line_repeater,
+            coupler_capabilities: crate::schema::CouplerCapability::parse_list(&leaf.coupler_capabilities),
         },
     };
 

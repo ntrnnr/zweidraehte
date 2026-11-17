@@ -169,6 +169,13 @@ pub trait DeviceManagement {
     /// happens on a plain connection, or on one already secured.
     async fn synchronize(&mut self) -> AccessResult<()>;
 
+    /// Read `count` octets of memory at `address`.
+    ///
+    /// `extended` asks for the extended memory service, which addresses all
+    /// of a device's memory by one number: `space` is then not sent, whatever
+    /// it names, and tells only where the range lies for the caller that
+    /// falls back to the service of that space. Without `extended` the
+    /// service is the one of `space`: the coupler spaces have their own.
     async fn read_memory(
         &mut self,
         space: MemorySpace,
@@ -177,6 +184,8 @@ pub trait DeviceManagement {
         extended: bool,
     ) -> AccessResult<Vec<u8>>;
 
+    /// Write `data` to memory at `address`; `space` and `extended` as for
+    /// [`read_memory`](Self::read_memory).
     async fn write_memory(
         &mut self,
         space: MemorySpace,

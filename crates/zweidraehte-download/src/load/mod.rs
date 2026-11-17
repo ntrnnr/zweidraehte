@@ -693,6 +693,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     session.management_style = management_style;
     session.quirks = quirks.clone();
     session.access_key = request.access_key;
+    session.individual_address = Some(request.device.individual_address);
 
     let property_types = PropertyTypes::from_master_data(request.master_data);
     let mut target = Target::new(device, &profile, &property_types, session);
@@ -1181,14 +1182,16 @@ async fn read_serial_number<D: DeviceManagement>(
     Ok(())
 }
 
-/// Read how long a frame the device passes on, where its mask reports it:
-/// a coupler is asked what it will pass on for the devices behind it.
-/// Nothing depends on the answer here, so a failed read is not the load's.
+/// Read how long a frame the device passes on: a coupler is asked what it
+/// will pass on for the devices behind it, and one whose mask places no
+/// routing length is asked for its own length instead. No other device is
+/// asked, whatever its mask names. Nothing depends on the answer here, so
+/// a failed read is not the load's.
 // TODO: keep the length for the loads that pass this coupler.
-// TODO: a coupler whose mask names no routing-length resource is not asked
-// at all; that needs the device class, which the project model lacks.
 async fn read_routing_apdu_length<D: DeviceManagement>(target: &mut Target<'_, D>, descriptor: u16) {
-    let _ = path_apdu::routing_apdu_length(target, descriptor, false).await;
+    if target.profile.is_coupler() {
+        let _ = path_apdu::routing_apdu_length(target, descriptor, true).await;
+    }
 }
 
 /// The medium nibble of a KNX/IP mask (5xxx).

@@ -17,16 +17,17 @@ const BITMAP_LENGTH: usize = 8192;
 /// The shortest run of zero bytes a preceding clear makes unnecessary.
 const CLEARED_RUN: usize = 8;
 
-pub(super) fn format(context: &mut Context<'_>) -> Result<(), BuildError> {
+/// Format the filter table and tell whether the device has one to format.
+pub(super) fn format(context: &mut Context<'_>) -> Result<bool, BuildError> {
     let address = u16::from_be_bytes(context.device().individual_address.0);
     if address & 0xFF != 0 && context.device().topology.segment_coupler.is_none() {
-        return Ok(());
+        return Ok(false);
     }
 
     // TODO: suppress the table when the product's `GroupFilterTableUse`
     // parameter switches filtering off.
-    let Some(resource) = context.resource(ResourceName::GroupFilterTable) else { return Ok(()) };
-    let Some(location) = resource.image_or_access_location() else { return Ok(()) };
+    let Some(resource) = context.resource(ResourceName::GroupFilterTable) else { return Ok(false) };
+    let Some(location) = resource.image_or_access_location() else { return Ok(false) };
 
     let location = context.image_location(location);
 
@@ -84,5 +85,5 @@ pub(super) fn format(context: &mut Context<'_>) -> Result<(), BuildError> {
         segment.set_byte_masked(location.start() + offset as u32, *byte, *mask)?;
     }
 
-    Ok(())
+    Ok(true)
 }

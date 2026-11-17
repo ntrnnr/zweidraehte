@@ -5,7 +5,8 @@
 //! authorized as for a download. The unload procedure comes from the
 //! builder ([`crate::build::build_unload`]): one master reset on a mask that
 //! confirms restarts, else the mask's Unload procedure, if it has one. The
-//! procedure shares the task's connection.
+//! procedure shares the task's connection: it runs without the `Connect`
+//! it begins with and the `Disconnect` it ends with.
 //!
 //! What the procedure's master resets already did is not done again: a
 //! factory reset or a reset of the individual address returned the device to
@@ -157,7 +158,7 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
 
     // A mask without an unload procedure (line couplers) has only its
     // address to unload.
-    let procedure = build_unload(&BuildInput {
+    let mut procedure = build_unload(&BuildInput {
         device: request.device,
         profile: target.profile,
         options: request.options,
@@ -165,6 +166,12 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         // The procedure is built for the device as it says it is managed.
         online: &OnlineFacts { management_style: target.session.management_style, ..Default::default() },
     })?;
+
+    // The task opened the connection and goes on with it, so the procedure
+    // neither opens nor closes it.
+    if let Some(procedure) = &mut procedure {
+        procedure.strip_outer_connection();
+    }
 
     if let Some(procedure) = &procedure {
         target

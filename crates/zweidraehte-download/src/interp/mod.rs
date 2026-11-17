@@ -133,6 +133,10 @@ pub struct ExecutionOptions {
     /// The device's quirks (`provider::Device::product_quirks`); the
     /// caller reads from them afterwards which ones came into play.
     pub quirks: crate::QuirkSet,
+    /// The individual address the device is reached under, where the
+    /// caller knows it. A coupler away from a coupler address is not asked
+    /// to clear its filter table through its memory.
+    pub individual_address: Option<zweidraehte_proto::address::IndividualAddress>,
 }
 
 /// How a completed procedure left the device.
@@ -453,7 +457,14 @@ pub(crate) struct Context<'a, 't, D: DeviceManagement> {
     /// allocated with mode 1, a cleared filter table. Writes from the image
     /// leave out runs of that value inside them.
     pub(crate) fills: Vec<(crate::location::ImageRange, u8)>,
+    /// Recent comparison reads in oldest-first order, keyed by location and byte
+    /// count. Only controls that permit cached reads may reuse an entry.
+    /// [`COMPARED_KEPT`] bounds the cache.
+    pub(crate) compared: Vec<(crate::location::ResourceLocation, u32, Vec<u8>)>,
 }
+
+/// How many comparison reads a procedure run remembers.
+pub(crate) const COMPARED_KEPT: usize = 3;
 
 /// Device connection and cached management information shared by the load stages and
 /// interpreter. Disconnecting invalidates the session's discoveries except for
@@ -483,6 +494,10 @@ pub struct Session {
     /// The access key the project holds for the device. Every connection
     /// the session opens authorizes with it ([`authorize_connection`]).
     pub(crate) access_key: Option<u32>,
+    /// The individual address the device is loaded under, where a load
+    /// runs the procedure. What a coupler does for its main line it does
+    /// only at a coupler address.
+    pub(crate) individual_address: Option<zweidraehte_proto::address::IndividualAddress>,
     /// Whether an extended memory service failed on a device that then
     /// takes the standard ones
     /// ([`crate::Quirk::StandardMemoryAfterFailedExtended`]). It holds for
@@ -502,19 +517,18 @@ pub(crate) enum Connection {
     /// Closed by a restart of the device, which accepts a connection again
     /// after this many milliseconds. The next connect waits that long.
     Restarting { milliseconds: u32 },
-    /// Opened by the procedure, and closed by its `Disconnect`.
+    /// An open connection, either established by a procedure control or adopted with
+    /// [`Session::connected`]. A procedure's `Disconnect` closes either kind. To
+    /// retain an adopted connection, first use
+    /// [`Procedure::strip_outer_connection`](crate::procedure::Procedure::strip_outer_connection).
     Open(ConnectionFacts),
-    /// Opened by the caller, which adopted it with [`Session::connected`].
-    /// A procedure only shares such a connection: its `Disconnect` leaves
-    /// it open for the caller's later stages. A restart still ends it.
-    Held(ConnectionFacts),
 }
 
 impl Connection {
     /// Capabilities reported by the currently open connection.
     fn facts(self) -> Option<ConnectionFacts> {
         match self {
-            Self::Open(facts) | Self::Held(facts) => Some(facts),
+            Self::Open(facts) => Some(facts),
             Self::Closed | Self::Restarting { .. } => None,
         }
     }
@@ -534,7 +548,7 @@ impl Session {
 
     /// Adopt a connection opened and prepared outside the interpreter.
     pub fn connected(&mut self, facts: ConnectionFacts) {
-        self.connection = Connection::Held(facts);
+        self.connection = Connection::Open(facts);
     }
 
     /// Whether the session holds an open connection.
@@ -823,6 +837,7 @@ pub async fn execute<D: DeviceManagement>(
 ) -> Result<Executed, ExecutionError> {
     let mut session = Session::new(options.credential);
     session.quirks = options.quirks;
+    session.individual_address = options.individual_address;
 
     if let Some(facts) = options.connection {
         session.connected(facts);
@@ -842,8 +857,14 @@ impl<D: DeviceManagement> Target<'_, D> {
         image: &mut Image,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<Executed, ExecutionError> {
-        let mut context =
-            Context { target: self, image, variables: Variables::default(), tolerances: Vec::new(), fills: Vec::new() };
+        let mut context = Context {
+            target: self,
+            image,
+            variables: Variables::default(),
+            tolerances: Vec::new(),
+            fills: Vec::new(),
+            compared: Vec::new(),
+        };
         let length = procedure.controls().len();
 
         for (index, control) in procedure.controls().iter().enumerate() {
@@ -967,8 +988,6 @@ async fn run<D: DeviceManagement>(context: &mut Context<'_, '_, D>, control: &Co
         LoadControl::LdCtrlConnect(_) => {
             context.target.connect().await?;
         }
-        // The caller's connection outlives the procedure's use of it.
-        LoadControl::LdCtrlDisconnect(_) if matches!(context.target.session.connection, Connection::Held(_)) => {}
         LoadControl::LdCtrlDisconnect(_) => context.target.disconnect().await?,
         // A restarting device drops its connection; the next control
         // reconnects once the restart time has passed.

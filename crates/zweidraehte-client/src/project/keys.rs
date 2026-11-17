@@ -151,6 +151,12 @@ pub fn resolve_project_key_material(
         material = material.with_application_security(security);
     }
 
+    // TODO: a coupler that can work as a security proxy is given no groups to
+    // proxy and no firewall choice here (`with_security_proxy`). Both follow
+    // from the whole installation: an address is proxied where the devices
+    // behind exactly one side of the coupler secure it, and the project may
+    // set the firewall on, off or leave it to that. Until then such a coupler
+    // is loaded with an empty list and an open firewall.
     if let Some(security) = ip_secure {
         material = material.with_ip_secure(security);
     }

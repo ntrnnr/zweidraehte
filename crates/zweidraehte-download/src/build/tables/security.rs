@@ -17,6 +17,8 @@ use zweidraehte_ets_files::schema::{
     LdCtrlLoad, LdCtrlLoadCompleted, LdCtrlUnload, LdCtrlWriteProp, LoadControl, OnError,
 };
 
+use zweidraehte_proto::address::IndividualAddress;
+
 use super::{Tables, overflow, write};
 use crate::build::{BuildError, Context, control};
 use crate::location::ResourceLocation;
@@ -25,7 +27,14 @@ use crate::procedure::{Control, Procedure};
 /// The interface object type of the security object.
 const SECURITY: u16 = 17;
 
-pub(super) fn format(context: &mut Context<'_>, tables: &Tables, objects: bool) -> Result<(), BuildError> {
+/// Format the security object's tables. `more_peers` are peers beyond those
+/// of the device's own secured communication.
+pub(super) fn format(
+    context: &mut Context<'_>,
+    tables: &Tables,
+    objects: bool,
+    more_peers: &[(IndividualAddress, u64)],
+) -> Result<(), BuildError> {
     let first = context.first();
     if !first.options.is_secure_enabled().value {
         return Ok(());
@@ -61,7 +70,7 @@ pub(super) fn format(context: &mut Context<'_>, tables: &Tables, objects: bool) 
     // Peers: the first row of an address wins.
     let mut peers: Vec<(u16, u64)> = Vec::new();
 
-    for (address, sequence) in security.map(|security| security.siat()).unwrap_or_default() {
+    for (address, sequence) in security.map(|security| security.siat()).unwrap_or_default().iter().chain(more_peers) {
         let address = u16::from_be_bytes(address.0);
 
         if !peers.iter().any(|(known, _)| *known == address) {

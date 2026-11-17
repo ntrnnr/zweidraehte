@@ -4,7 +4,8 @@
 //! the download options say. The router object is type 6.
 
 use zweidraehte_ets_files::schema::{
-    LdCtrlCompareProp, LdCtrlLoad, LdCtrlLoadCompleted, LdCtrlUnload, LdCtrlWriteProp, LoadControl, OnError,
+    CouplerCapability, LdCtrlCompareProp, LdCtrlLoad, LdCtrlLoadCompleted, LdCtrlUnload, LdCtrlWriteProp, LoadControl,
+    OnError,
 };
 
 use super::{BuildError, Context, control};
@@ -24,11 +25,22 @@ const ADDRESS_FILTER: u16 = 68;
 const TP1: &str = "MT-0";
 
 pub(super) fn add_router_config_data(context: &mut Context<'_>) -> Result<(), BuildError> {
-    let profile = context.profile();
-    if context.mask() & 0x0F00 != 0x0900 || !profile.supports_interface_objects() {
+    if !context.profile().is_coupler() || !context.profile().supports_interface_objects() {
         return Ok(());
     }
 
+    configure_coupling(context)?;
+
+    // A security proxy's firewall comes last: it goes before the first
+    // completed load, which the coupling above may have appended.
+    super::tables::proxy::set_firewall(context);
+
+    Ok(())
+}
+
+/// Coupler type inferred from the device's position in the topology.
+fn configure_coupling(context: &mut Context<'_>) -> Result<(), BuildError> {
+    let profile = context.profile();
     let address = u16::from_be_bytes(context.device().individual_address.0);
 
     // A backbone coupler (x.0.0) routes as a backbone coupler.
@@ -72,8 +84,7 @@ pub(super) fn add_router_config_data(context: &mut Context<'_>) -> Result<(), Bu
     // A segment coupler runs as one and passes the individual addresses of
     // its sub-segment; a TP coupler on a device address otherwise works as
     // a repeater.
-    // TODO: security proxies, RF media couplers and firewall settings,
-    // once `CouplerCapabilities` is parsed.
+    // TODO: RF media couplers.
     let tp_repeater = (profile.medium_type() == Some(TP1) && profile.other_medium_type() == Some(TP1))
         || (context.mask() == 0x0912 && profile.legacy_version() == 0);
 
@@ -127,8 +138,9 @@ pub(super) fn add_router_config_data(context: &mut Context<'_>) -> Result<(), Bu
     let Some(procedure) = context.procedure.as_mut() else { return Ok(()) };
 
     // The writes follow the last router load. A procedure without one gets
-    // the secondary router object's load brackets around them.
-    // TODO: the primary router object's brackets too, for a security proxy.
+    // load brackets around them: of the secondary router object, and of
+    // the primary one first where the device is a security proxy, whose
+    // two router objects are loaded together.
     let last_load = procedure.find_last(|c| {
         matches!(c.as_record(), Some(LoadControl::LdCtrlLoad(load)) if load.lsm_idx.is_none() && load.obj_type == Some(ROUTER))
     });
@@ -139,24 +151,42 @@ pub(super) fn add_router_config_data(context: &mut Context<'_>) -> Result<(), Bu
             procedure.insert_all(&mut cursor, writes);
         }
         None => {
-            let secondary = || (Some(ROUTER), Some(1));
-            let (obj_type, occurrence) = secondary();
-            procedure.append(control(LoadControl::LdCtrlUnload(LdCtrlUnload {
-                obj_type,
-                occurrence,
-                ..Default::default()
-            })));
-            procedure.append(control(LoadControl::LdCtrlLoad(LdCtrlLoad {
-                obj_type,
-                occurrence,
-                ..Default::default()
-            })));
+            let proxy = context
+                .input
+                .device
+                .applications
+                .first()
+                .is_some_and(|first| first.coupler_capabilities.contains(&CouplerCapability::SecurityProxy));
+
+            // The primary object is named without an occurrence, the
+            // secondary as occurrence 1.
+            let objects: &[Option<u16>] = if proxy { &[None, Some(1)] } else { &[Some(1)] };
+
+            for &occurrence in objects {
+                procedure.append(control(LoadControl::LdCtrlUnload(LdCtrlUnload {
+                    obj_type: Some(ROUTER),
+                    occurrence,
+                    ..Default::default()
+                })));
+            }
+
+            for &occurrence in objects {
+                procedure.append(control(LoadControl::LdCtrlLoad(LdCtrlLoad {
+                    obj_type: Some(ROUTER),
+                    occurrence,
+                    ..Default::default()
+                })));
+            }
+
             procedure.append_all(writes);
-            procedure.append(control(LoadControl::LdCtrlLoadCompleted(LdCtrlLoadCompleted {
-                obj_type,
-                occurrence,
-                ..Default::default()
-            })));
+
+            for &occurrence in objects {
+                procedure.append(control(LoadControl::LdCtrlLoadCompleted(LdCtrlLoadCompleted {
+                    obj_type: Some(ROUTER),
+                    occurrence,
+                    ..Default::default()
+                })));
+            }
         }
     }
 

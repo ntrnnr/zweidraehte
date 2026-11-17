@@ -6,7 +6,7 @@ use zweidraehte_ets_files::product::{
     ApplicationIdentity, LoadProcedureStyle, MaterializedModule, MaterializedModuleArgument, ProductData,
     ProductProgrammingOptions, Segment,
 };
-use zweidraehte_ets_files::schema::LoadControl;
+use zweidraehte_ets_files::schema::{CouplerCapability, LoadControl};
 
 use super::{Parameter, ProviderError};
 use crate::ResourceLocation;
@@ -32,6 +32,8 @@ pub struct Application {
     /// formats that reserve a row per declared object size from this.
     pub declared_objects: Vec<u16>,
     pub options: ProductProgrammingOptions,
+    /// Product-declared coupler capabilities. Empty when the product declares none.
+    pub coupler_capabilities: Vec<CouplerCapability>,
     /// Stored values in write order. Only the first application is
     /// configurable; the second's list is empty.
     pub parameters: Vec<Parameter>,
@@ -213,6 +215,7 @@ impl Application {
             tables,
             declared_objects: product.com_object_numbers().to_vec(),
             options: product.programming_options().clone(),
+            coupler_capabilities: product.coupler_capabilities().to_vec(),
             parameters: Vec::new(),
         })
     }

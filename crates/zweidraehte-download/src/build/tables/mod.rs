@@ -7,6 +7,7 @@
 //! adjusts the procedure's allocation controls to the tables' sizes.
 
 mod bcu;
+pub(super) mod proxy;
 mod router;
 mod security;
 mod system300;
@@ -63,12 +64,17 @@ pub(super) fn apply_group_communication_tables(context: &mut Context<'_>) -> Res
         return Ok(());
     }
 
-    let router = context.mask() & 0x0F00 == 0x0900;
+    let router = context.profile().is_coupler();
     if router {
-        router::format(context)?;
+        let filters = router::format(context)?;
 
-        // Routers have no object list; their security tables follow.
-        return security::format(context, &Tables::default(), false);
+        // Routers have no object list; their security tables follow, with
+        // the senders a security proxy checks among its peers, and then
+        // the proxy's own tables.
+        let senders = proxy::senders(context, filters);
+        security::format(context, &Tables::default(), false, &senders)?;
+
+        return proxy::format(context, filters);
     }
 
     if !context.profile().has_group_communication() {
@@ -89,7 +95,7 @@ pub(super) fn apply_group_communication_tables(context: &mut Context<'_>) -> Res
     }
 
     // Security tables follow the family's own.
-    security::format(context, &tables, true)
+    security::format(context, &tables, true, &[])
 }
 
 // ================================================================================

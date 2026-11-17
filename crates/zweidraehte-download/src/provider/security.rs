@@ -107,6 +107,7 @@ pub struct ResolvedKeyMaterial {
     fdsk: Option<SecretBytes>,
     tool_key: Option<SecretBytes>,
     application_security: Option<SecurityConfig>,
+    security_proxy: Option<SecurityProxyConfig>,
     ip_secure: Option<ResolvedIpSecureConfiguration>,
     secured_groups: BTreeMap<GroupAddress, GroupObjectProtection>,
     secure_peers: Vec<SecurePeer>,
@@ -125,6 +126,7 @@ impl core::fmt::Debug for ResolvedKeyMaterial {
             .field("fdsk", &self.fdsk.as_ref().map(|_| "[REDACTED]"))
             .field("tool_key", &self.tool_key.as_ref().map(|_| "[REDACTED]"))
             .field("application_security", &self.application_security.as_ref().map(|_| "[REDACTED]"))
+            .field("security_proxy", &self.security_proxy)
             .field("ip_secure", &self.ip_secure)
             .field("secured_groups", &self.secured_groups)
             .field("secure_peers", &self.secure_peers)
@@ -152,6 +154,11 @@ impl ResolvedKeyMaterial {
 
     pub fn with_application_security(mut self, security: SecurityConfig) -> Self {
         self.application_security = Some(security);
+        self
+    }
+
+    pub fn with_security_proxy(mut self, proxy: SecurityProxyConfig) -> Self {
+        self.security_proxy = Some(proxy);
         self
     }
 
@@ -194,6 +201,10 @@ impl ResolvedKeyMaterial {
 
     pub fn application_security(&self) -> Option<&SecurityConfig> {
         self.application_security.as_ref()
+    }
+
+    pub fn security_proxy(&self) -> Option<&SecurityProxyConfig> {
+        self.security_proxy.as_ref()
     }
 
     pub fn secure_peers(&self) -> &[SecurePeer] {
@@ -260,6 +271,114 @@ impl core::fmt::Debug for SecurityConfig {
             .field("group_objects", &self.group_objects)
             .finish()
     }
+}
+
+/// What a coupler is given that takes group telegrams between a side that
+/// secures an address and a side that does not.
+///
+/// Such a coupler, a security proxy, secures a telegram on its way to the
+/// secured side and opens it on its way to the plain one. It needs the key
+/// of every address that is secured on one side only; an address secured on
+/// both sides, or on neither, passes as it is and is not listed.
+///
+/// Which side secures an address follows from the devices of the whole
+/// installation, so the installation adapter supplies the list.
+#[derive(Clone, Default)]
+pub struct SecurityProxyConfig {
+    groups: Vec<ProxiedGroup>,
+    firewall: Option<ProxyFirewall>,
+}
+
+impl SecurityProxyConfig {
+    /// A proxy for `groups`. Its firewall follows the groups unless
+    /// [`with_firewall`](Self::with_firewall) sets it.
+    pub fn new(groups: Vec<ProxiedGroup>) -> Self {
+        Self { groups, firewall: None }
+    }
+
+    pub fn with_firewall(mut self, firewall: ProxyFirewall) -> Self {
+        self.firewall = Some(firewall);
+        self
+    }
+
+    pub fn groups(&self) -> &[ProxiedGroup] {
+        &self.groups
+    }
+
+    /// Requested firewall policy. If absent, derive the policy from the proxy's
+    /// duties.
+    pub fn firewall(&self) -> Option<ProxyFirewall> {
+        self.firewall
+    }
+}
+
+impl core::fmt::Debug for SecurityProxyConfig {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("SecurityProxyConfig")
+            .field("groups", &self.groups)
+            .field("firewall", &self.firewall)
+            .finish()
+    }
+}
+
+/// A group address a security proxy secures on one of its sides.
+#[derive(Clone)]
+pub struct ProxiedGroup {
+    pub address: GroupAddress,
+    /// The side whose devices secure the address.
+    pub secured_side: CouplerSide,
+    key: SecretBytes,
+    /// The devices that send to the address on the secured side, each with
+    /// the last sequence number known to be used up. The proxy checks their
+    /// telegrams, so they join its security individual address table.
+    pub senders: Vec<(IndividualAddress, u64)>,
+}
+
+impl ProxiedGroup {
+    pub fn new(
+        address: GroupAddress,
+        secured_side: CouplerSide,
+        key: [u8; 16],
+        senders: Vec<(IndividualAddress, u64)>,
+    ) -> Self {
+        Self { address, secured_side, key: key.into(), senders }
+    }
+
+    pub fn key(&self) -> &[u8; 16] {
+        self.key.key16_ref().expect("group keys have fixed width")
+    }
+}
+
+impl core::fmt::Debug for ProxiedGroup {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ProxiedGroup")
+            .field("address", &self.address)
+            .field("secured_side", &self.secured_side)
+            .field("key", &"[REDACTED]")
+            .field("senders", &self.senders)
+            .finish()
+    }
+}
+
+/// Exhaustive by design: a coupler has the side towards the backbone and the
+/// side towards its line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CouplerSide {
+    /// Towards the backbone or main line.
+    Primary,
+    /// Towards the coupler's own line or segment.
+    Secondary,
+}
+
+/// Whether the security proxy blocks traffic it cannot verify.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProxyFirewall {
+    /// Telegrams to individual addresses.
+    pub unicast: bool,
+    /// Broadcast telegrams.
+    pub broadcast: bool,
 }
 
 /// Exhaustive by design: one object's protection is its number and protection level.

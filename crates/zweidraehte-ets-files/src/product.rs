@@ -995,6 +995,9 @@ pub struct ProductData {
     /// `Hardware/@IsPowerLineRepeater` of the bound relation. `None` until a
     /// relation is bound.
     hardware_power_line_repeater: Option<bool>,
+    /// `Hardware2Program/@CouplerCapabilities` of the bound relation. Empty
+    /// until a relation is bound, and for a relation that names none.
+    coupler_capabilities: Vec<crate::schema::CouplerCapability>,
     /// Whether the product supplies a whole procedure (System 7) or
     /// fragments the mask template merges (System B).
     load_procedure_style: LoadProcedureStyle,
@@ -1326,6 +1329,17 @@ impl ProductData {
     /// hardware relation is bound.
     pub fn hardware_power_line_repeater(&self) -> Option<bool> {
         self.hardware_power_line_repeater
+    }
+
+    /// What the bound relation says the device can do as a coupler.
+    pub fn coupler_capabilities(&self) -> &[crate::schema::CouplerCapability] {
+        &self.coupler_capabilities
+    }
+
+    /// Bind the selected relation's `CouplerCapabilities`.
+    pub fn bind_coupler_capabilities(mut self, capabilities: Vec<crate::schema::CouplerCapability>) -> Self {
+        self.coupler_capabilities = capabilities;
+        self
     }
 
     /// Bind the selected hardware's `IsPowerLineRepeater`.
@@ -1714,6 +1728,7 @@ impl ProductData {
             secondary_application: None,
             hardware_individual_address: None,
             hardware_power_line_repeater: None,
+            coupler_capabilities: Vec::new(),
             load_procedure_style: LoadProcedureStyle::from_mtxml(&program.load_procedure_style)?,
             application_identity: extract_application_identity(program),
             supports_data_secure: program.is_secure_enabled.unwrap_or(false),

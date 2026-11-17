@@ -340,6 +340,23 @@ impl Procedure {
         self.controls.remove(cursor.0)
     }
 
+    /// Remove the leading `Connect` and trailing `Disconnect` when the procedure
+    /// contains both.
+    ///
+    /// A task that opens the connection itself and still needs it after
+    /// the procedure runs the procedure so. A `Disconnect` anywhere else
+    /// in the procedure stays and is carried out: the device is then
+    /// connected to again when the next control needs it.
+    pub fn strip_outer_connection(&mut self) {
+        if let [first, .., last] = self.controls.as_slice()
+            && first.is_connect()
+            && last.is_disconnect()
+        {
+            self.controls.pop();
+            self.controls.remove(0);
+        }
+    }
+
     /// Keep only the controls `keep` accepts.
     pub fn retain(&mut self, keep: impl FnMut(&Control) -> bool) {
         self.controls.retain(keep);

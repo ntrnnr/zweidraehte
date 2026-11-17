@@ -51,6 +51,7 @@ impl Serialize for ProductIdentity<'_> {
             // A repeater shapes the power-line configuration byte only
             // through the installation's topology, which carries it.
             hardware_power_line_repeater: _,
+            coupler_capabilities,
             load_procedure_style,
             application_identity,
             supports_data_secure,
@@ -114,6 +115,7 @@ impl Serialize for ProductIdentity<'_> {
             com_object_table_offset,
             dynamic_table_management
         );
+
         // Numeric MaskVersion is derived from mask_version_id. Retain namespace
         // authority and effective schema defaults, not creation-tool labels.
         let source = schema_provenance.schema_version_source.map(|source| match source {
@@ -121,14 +123,23 @@ impl Serialize for ProductIdentity<'_> {
             ProductSchemaVersionSource::ExplicitBinding => "explicit_binding",
         });
         map.serialize_entry("schema", &(&schema_provenance.namespace, schema_provenance.schema_version, source))?;
+
+        // They shape a coupler's load procedure. Left out where there are
+        // none, so that every other product keeps the identity it had.
+        if !coupler_capabilities.is_empty() {
+            map.serialize_entry("coupler_capabilities", coupler_capabilities)?;
+        }
+
         map.serialize_entry("programming_options", &OptionsIdentity(programming_options))?;
         map.serialize_entry("load_procedure_style", &match load_procedure_style {
             LoadProcedureStyle::Default => "default",
             LoadProcedureStyle::Product => "product",
             LoadProcedureStyle::Merged => "merged",
         })?;
+
         let ApplicationIdentity { application_id, pei_type } = application_identity;
         map.serialize_entry("application_identity", &(application_id, pei_type))?;
+
         let (state, relation, secondary) = match application_program_2 {
             ApplicationProgram2Binding::Unbound => ("unbound", None, None),
             ApplicationProgram2Binding::Absent { relation } => ("absent", Some(RelationIdentity(relation)), None),
@@ -136,7 +147,9 @@ impl Serialize for ProductIdentity<'_> {
                 ("present", Some(RelationIdentity(relation)), Some(application_program_id))
             }
         };
+
         map.serialize_entry("application_program_2", &(state, relation, secondary))?;
+
         // A bound secondary PEI Program compiles into the same download. The
         // entry is absent without one, so other fingerprints are unchanged.
         if let Some(secondary) = secondary_application {

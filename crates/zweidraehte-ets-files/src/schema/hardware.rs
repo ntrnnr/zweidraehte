@@ -188,6 +188,11 @@ pub struct Hardware2Program {
     /// so relation/application validation can apply the applicable schema rule.
     #[serde(rename = "@MediumTypes", default)]
     pub medium_types: String,
+    /// What the device can do as a coupler: a space-separated list of
+    /// capability names, absent for most products. See
+    /// [`CouplerCapability::parse_list`].
+    #[serde(rename = "@CouplerCapabilities", default, skip_serializing_if = "String::is_empty")]
+    pub coupler_capabilities: String,
     /// Ordered application-program references. The first reference is AP1 and
     /// an optional second reference is AP2. `Hardware/@HasApplicationProgram2`
     /// must advertise the capability before a relation may carry AP2, but it
@@ -206,8 +211,49 @@ impl Default for Hardware2Program {
         Self {
             id: String::new(),
             medium_types: "MT-0".to_string(),
+            coupler_capabilities: String::new(),
             application_program_refs: vec![ApplicationProgramRef::default()],
         }
+    }
+}
+
+/// One thing a `Hardware2Program` says its device can do as a coupler.
+///
+/// A download shapes a coupler's load procedure by these: a segment coupler
+/// and a security proxy each have a second router object to load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CouplerCapability {
+    RfReady,
+    RfMultiFast,
+    RfMultiSlow,
+    SecurityProxy,
+    SegmentCoupler,
+}
+
+impl CouplerCapability {
+    /// Read `Hardware2Program/@CouplerCapabilities`.
+    ///
+    /// A name this list does not know is skipped: a later schema may add
+    /// capabilities, and none of them can change what the known ones mean.
+    pub fn parse_list(list: &str) -> Vec<Self> {
+        let mut capabilities: Vec<_> = list
+            .split_whitespace()
+            .filter_map(|name| match name {
+                "RfReady" => Some(Self::RfReady),
+                "RfMultiFast" => Some(Self::RfMultiFast),
+                "RfMultiSlow" => Some(Self::RfMultiSlow),
+                "SecurityProxy" => Some(Self::SecurityProxy),
+                "SegmentCoupler" => Some(Self::SegmentCoupler),
+                _ => None,
+            })
+            .collect();
+
+        // The order of the names carries nothing; a set compares equal
+        // however the product wrote it.
+        capabilities.sort();
+        capabilities.dedup();
+
+        capabilities
     }
 }
 
@@ -251,6 +297,8 @@ pub struct HardwareApplicationProgramPairing {
     pub has_individual_address: bool,
     /// `Hardware/@IsPowerLineRepeater`, absent read as `false`.
     pub is_power_line_repeater: bool,
+    /// `Hardware2Program/@CouplerCapabilities`, absent read as none.
+    pub coupler_capabilities: Vec<CouplerCapability>,
 }
 
 /// Contradictions in the AP1/AP2 metadata owned by `Hardware.xml`.
@@ -424,6 +472,7 @@ impl HardwareKnx {
                     application_program_2,
                     has_individual_address: hardware.has_individual_address,
                     is_power_line_repeater: hardware.is_power_line_repeater.unwrap_or(false),
+                    coupler_capabilities: CouplerCapability::parse_list(&relation.coupler_capabilities),
                 });
             } else if rest.iter().any(|reference| reference.ref_id == application_program_id) {
                 secondary_match = Some((hardware.id.clone(), relation.id.clone()));
@@ -713,5 +762,19 @@ mod tests {
             hardware.resolve_application_program_pairing(AP1, Some("ApplicationProgram")),
             Err(HardwareApplicationProgramError::AmbiguousRelation { count: 2, .. })
         ));
+    }
+
+    #[test]
+    fn coupler_capabilities_are_a_set_of_known_names() {
+        use CouplerCapability::{RfReady, SecurityProxy, SegmentCoupler};
+
+        assert!(CouplerCapability::parse_list("").is_empty());
+
+        // Products write the same two names in either order.
+        assert_eq!(CouplerCapability::parse_list("SecurityProxy SegmentCoupler"), [SecurityProxy, SegmentCoupler]);
+        assert_eq!(CouplerCapability::parse_list("SegmentCoupler SecurityProxy"), [SecurityProxy, SegmentCoupler]);
+
+        // A name of a later schema is skipped, the known ones stay.
+        assert_eq!(CouplerCapability::parse_list("RfReady  Teleporter RfReady"), [RfReady]);
     }
 }

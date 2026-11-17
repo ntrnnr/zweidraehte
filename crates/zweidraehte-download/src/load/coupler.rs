@@ -40,17 +40,24 @@ pub(super) async fn verify_coupler_type<D: DeviceManagement>(
         return false;
     }
 
-    let expected = if configured.topology.segment_coupler.is_some() {
-        SEGMENT_COUPLER
-    } else if configured.topology.group_filter.is_some() && configured.topology.domain_address.is_none() {
-        LINE_COUPLER
-    } else {
-        return false;
-    };
-
     // The router object is found as a download finds it on the product's
     // mask.
     let Ok(profile) = crate::build::device_profile(request.master_data, &application.mask_version, configured) else {
+        return false;
+    };
+
+    // A coupler is told by its mask, as the build tells one, and not by a
+    // group filter: only a coupler at a line's address zero has a filter,
+    // and that one is never checked.
+    if !profile.is_coupler() {
+        return false;
+    }
+
+    let expected = if configured.topology.segment_coupler.is_some() {
+        SEGMENT_COUPLER
+    } else if configured.topology.domain_address.is_none() {
+        LINE_COUPLER
+    } else {
         return false;
     };
 

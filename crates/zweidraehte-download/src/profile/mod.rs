@@ -261,6 +261,12 @@ impl DeviceProfile {
         self.mask_version
     }
 
+    /// Identify coupler masks by the 09xxh family, independent of medium and
+    /// firmware version. The project model has no separate device class.
+    pub fn is_coupler(&self) -> bool {
+        self.mask_version & 0x0F00 == 0x0900
+    }
+
     pub fn legacy_version(&self) -> u32 {
         self.legacy_version
     }

@@ -9,17 +9,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use zweidraehte_download::provider::{
     GroupFilterConfiguration, InstallationConfiguration, MembershipRole, NetSecurityPolicy, ObjectMembership,
-    SecurityIntent, ToolManagedIpConfiguration, TopologyConfiguration,
+    SecurityIntent, SegmentCouplerConfiguration, ToolManagedIpConfiguration, TopologyConfiguration,
 };
 use zweidraehte_ets_files::archive::{PackageCatalogSelector, PackageDigest, PackageStore};
 use zweidraehte_ets_files::product::IpConfigurationMode;
 use zweidraehte_ets_files::product::{ProductData, SelectedProduct};
 use zweidraehte_ets_files::runtime::Device;
 use zweidraehte_ets_files::runtime::configuration::{ProductDptReference, ProductDptReferences, apply_configuration};
-use zweidraehte_ets_files::schema::{ApplicationProgram, Knx};
+use zweidraehte_ets_files::schema::{ApplicationProgram, CouplerCapability, Knx};
 use zweidraehte_project::{
     AuthoredProject, CouplerRoutingPolicy, MembershipRole as ProjectMembershipRole,
     NetSecurityPolicy as ProjectSecurityPolicy, ProductReference, ProjectDevice, ProjectDeviceId, ProjectStore,
+    SegmentTopology,
 };
 use zweidraehte_proto::address::GroupAddress;
 use zweidraehte_proto::com_object::ComObjectType;
@@ -388,21 +389,8 @@ fn topology_configuration(
             project_device.segment_ref()
         )))
     })?;
-
-    // The coupler a sub-segment declares passes the individual addresses
-    // of the devices on it, its own included.
-    // TODO: the devices' additional addresses too, once the project model
-    // has them.
-    let segment_coupler = (!segment.at.is_main() && segment.router.as_ref() == Some(&project_device.id)).then(|| {
-        let addresses = project
-            .devices
-            .values()
-            .filter(|device| device.segment_ref() == segment.at)
-            .map(|device| device.address.device())
-            .collect();
-
-        zweidraehte_download::provider::SegmentCouplerConfiguration { addresses }
-    });
+    let segment_coupler =
+        segment_coupler_configuration(project, project_device, &segment, product.coupler_capabilities())?;
 
     let domain_address = match segment.domain {
         Some(domain @ (zweidraehte_project::DomainAddress::Pl(_) | zweidraehte_project::DomainAddress::Rf(_))) => {
@@ -433,6 +421,7 @@ fn topology_configuration(
             ))));
         }
     };
+
     let ip = if project_device.medium == zweidraehte_project::Medium::Ip {
         match product.programming_options().ip_configuration().value {
             IpConfigurationMode::Tool => Some(authored_ip.ok_or_else(|| {
@@ -469,6 +458,42 @@ fn topology_configuration(
         pl_repeater: product.hardware_power_line_repeater().unwrap_or(false),
         segment_coupler,
     })
+}
+
+/// Collect the individual addresses that a subsegment coupler must forward,
+/// including its own address. Return `None` if `project_device` is not the
+/// declared coupler.
+///
+/// Require the product's `SegmentCoupler` capability before configuring a
+/// subsegment. Without it, the secondary router object can be absent, causing
+/// programming to fail after the coupler has already been unloaded.
+// TODO: the devices' additional addresses too, once the project model
+// has them.
+fn segment_coupler_configuration(
+    project: &AuthoredProject,
+    project_device: &ProjectDevice,
+    segment: &SegmentTopology,
+    capabilities: &[CouplerCapability],
+) -> Result<Option<SegmentCouplerConfiguration>> {
+    if segment.at.is_main() || segment.router.as_ref() != Some(&project_device.id) {
+        return Ok(None);
+    }
+
+    if !capabilities.contains(&CouplerCapability::SegmentCoupler) {
+        return Err(Error::InvalidProject(ErrorDetail::new(format!(
+            "device `{}` is the coupler of sub-segment {}, but its product cannot be a segment coupler",
+            project_device.id, segment.at
+        ))));
+    }
+
+    let addresses = project
+        .devices
+        .values()
+        .filter(|device| device.segment_ref() == segment.at)
+        .map(|device| device.address.device())
+        .collect();
+
+    Ok(Some(SegmentCouplerConfiguration { addresses }))
 }
 
 fn validate_data_secure_capability(project_device: &ProjectDevice, product: &ProductData) -> Result<()> {
@@ -587,5 +612,53 @@ mod tests {
 
         let incompatible_width = check_dpt("1.001", None, ComObjectType::Byte1).expect_err("wire widths differ");
         assert!(incompatible_width.contains("DPT needs 1 bits"));
+    }
+
+    /// Line 1.1 with a sub-segment behind `coupler` and one device on it.
+    fn sub_segment() -> AuthoredProject {
+        let device = |keyword: &str, id: &str, address: &str| {
+            format!(
+                "{keyword} {id} {{ product package:\"sha256:{zero}\" catalog_item \"switch\" address {address} }}\n",
+                zero = "0".repeat(64)
+            )
+        };
+        let source = format!(
+            "area 1 house {{ line 1 ground {{ medium tp1 {} segment 1 garden {{ medium tp1 {} {} }} }} }}\n",
+            device("device", "switch", "1.1.10"),
+            device("coupler", "coupler", "1.1.200"),
+            device("device", "light", "1.1.201"),
+        );
+
+        AuthoredProject::parse(source).expect("topology parses")
+    }
+
+    #[test]
+    fn a_sub_segments_coupler_passes_its_devices_only_where_its_product_can_be_a_segment_coupler() {
+        let project = sub_segment();
+        let device = |id: &str| &project.devices[&ProjectDeviceId::new(id).expect("literal is an identifier")];
+        let configuration = |id: &str, capabilities: &[CouplerCapability]| {
+            let device = device(id);
+            let segment = project.segment(device.segment_ref()).expect("the device's segment is declared");
+
+            segment_coupler_configuration(&project, device, &segment, capabilities)
+        };
+
+        let capable = [CouplerCapability::SecurityProxy, CouplerCapability::SegmentCoupler];
+
+        // The coupler passes itself and the device behind it.
+        let passed = configuration("coupler", &capable).expect("a capable coupler").expect("the segment's coupler");
+
+        assert_eq!(passed.addresses, [200, 201].into());
+
+        // A product that names no such capability cannot be loaded as one,
+        // whatever else it can do.
+        for capabilities in [&[][..], &[CouplerCapability::SecurityProxy]] {
+            let refused = configuration("coupler", capabilities).expect_err("no segment coupler");
+            assert!(refused.to_string().contains("cannot be a segment coupler"), "{refused}");
+        }
+
+        // Devices that are no sub-segment's coupler are none, capable or not.
+        assert_eq!(configuration("light", &capable).expect("a device behind the coupler"), None);
+        assert_eq!(configuration("switch", &[]).expect("a device of the line"), None);
     }
 }

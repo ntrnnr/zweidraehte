@@ -37,8 +37,8 @@ pub use installation::{
     TopologyConfiguration,
 };
 pub use security::{
-    GroupObjectProtection, GroupObjectSecurity, ResolvedIpSecureConfiguration, ResolvedKeyMaterial, SecurePeer,
-    SecurityConfig,
+    CouplerSide, GroupObjectProtection, GroupObjectSecurity, ProxiedGroup, ProxyFirewall,
+    ResolvedIpSecureConfiguration, ResolvedKeyMaterial, SecurePeer, SecurityConfig, SecurityProxyConfig,
 };
 
 use std::collections::BTreeMap;

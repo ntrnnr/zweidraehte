@@ -632,15 +632,24 @@ pub(super) async fn read_function<D: DeviceManagement>(
     call_function(context, object, read.prop_id, &[], true).await.map(|_| ())
 }
 
-/// The coupler's filter table clear: function 0001h of the router object
-/// holding the filter table. A device without the function is left alone;
-/// one that clears its table has it filled with zeros, which later image
-/// writes need not send.
-// TODO: the memory variant without `UseFunctionProp`.
+/// The coupler's filter table clear, in the variant the control names: by
+/// a function of the router object, or by the coupler's memory.
 pub(super) async fn clear_filter_table<D: DeviceManagement>(
     context: &mut Context<'_, '_, D>,
-    _clear: &LdCtrlClearLCFilterTable,
+    clear: &LdCtrlClearLCFilterTable,
 ) -> Outcome {
+    if clear.use_function_prop == Some(true) {
+        clear_filter_table_by_function(context).await
+    } else {
+        clear_filter_table_by_memory(context).await
+    }
+}
+
+/// The filter table clear of a coupler that has the function: function
+/// 0001h of the router object holding the filter table. A device without
+/// the function is left alone; one that clears its table has it filled
+/// with zeros, which later image writes need not send.
+async fn clear_filter_table_by_function<D: DeviceManagement>(context: &mut Context<'_, '_, D>) -> Outcome {
     const ROUTER: u16 = 6;
     const FILTER_TABLE_CLEAR: u16 = 56;
 
@@ -662,6 +671,100 @@ pub(super) async fn clear_filter_table<D: DeviceManagement>(
         && let Some(location) = table.image_or_access_location()
     {
         context.register_fill(&location, table.length, 0);
+    }
+
+    Ok(())
+}
+
+// ================================================================================
+// Filter table clear by memory
+// ================================================================================
+
+/// The cell of a coupler's filter memory that asks for a cleared table and
+/// reports one: a coupler that restarts with [`CLEAR_REQUESTED`] there
+/// clears its filter table and leaves [`CLEARED`].
+const FILTER_TABLE_STATE: u32 = 0x0424;
+const CLEAR_REQUESTED: u8 = 0xFF;
+const CLEARED: u8 = 0x02;
+const IDLE: u8 = 0x00;
+/// The cells of a coupler's standard memory that hold its mode, its error
+/// flags and its configuration. Every coupler that clears its table this
+/// way keeps them there, also one whose mask names no resource for them;
+/// the masks that do (`LcMode`, `LcError`, `LcConfig` of 0911h) name
+/// these addresses.
+const COUPLER_MODE: u32 = 0x0119;
+const COUPLER_ERROR: u32 = 0x011A;
+const COUPLER_CONFIGURATION: u32 = 0x011B;
+/// The bit of the coupler's mode that says its filter table is valid.
+const FILTER_TABLE_VALID: u8 = 0x01;
+/// The shortest wait for a coupler that restarts to clear its table.
+const CLEAR_RESTART_MS: u32 = 2000;
+
+/// The filter table clear of a coupler without the function: the coupler
+/// clears the table itself as it restarts, when asked to in its memory.
+///
+/// The coupler's configuration is kept across the clear. A coupler may
+/// come back with another one, and then it is written again, to both of
+/// the coupler's sides, and the coupler restarted once more to take it.
+///
+/// This way of clearing is one for a coupler at a coupler address. The
+/// builder leaves the control out for other devices, but keeps it for a
+/// segment coupler, which sits at a device address: there the control does
+/// nothing, and the table is not taken as cleared.
+async fn clear_filter_table_by_memory<D: DeviceManagement>(context: &mut Context<'_, '_, D>) -> Outcome {
+    use super::memory::Policy;
+    use crate::access::MemorySpace;
+
+    if context.target.session.individual_address.is_some_and(|address| address.0[1] != 0) {
+        return Ok(());
+    }
+
+    // TODO: an IP router loaded through itself (its own tunnel, a direct
+    // connection, routing) needs longer to come back, and connects that
+    // are tried again for a minute.
+    let restart_seconds = context.target.profile.restart_time().max(CLEAR_RESTART_MS).div_ceil(1000);
+
+    // First, the configuration to keep, the table declared invalid, and
+    // the request itself.
+    let saved = context.target.read_memory(MemorySpace::Standard, COUPLER_CONFIGURATION, 1).await?[0];
+
+    context
+        .write_memory(
+            MemorySpace::Standard,
+            COUPLER_MODE,
+            &[!FILTER_TABLE_VALID],
+            Some(&[FILTER_TABLE_VALID]),
+            Policy::Verify,
+        )
+        .await?;
+    context.write_memory(MemorySpace::LcFilter, FILTER_TABLE_STATE, &[CLEAR_REQUESTED], None, Policy::Verify).await?;
+
+    // The coupler clears its table while it restarts.
+    context.target.device.restart().await?;
+    context.target.restarting(restart_seconds).await?;
+    context.target.connect().await?;
+
+    let state = context.target.read_memory(MemorySpace::LcFilter, FILTER_TABLE_STATE, 1).await?[0];
+    if state != CLEARED {
+        // TODO: a coupler that does not clear its table by itself is first
+        // given a configuration program that does, which differs by mask.
+        return Err(Failure::unsupported(format!("the coupler did not clear its filter table (state {state:02X}h)")));
+    }
+
+    context.write_memory(MemorySpace::LcFilter, FILTER_TABLE_STATE, &[IDLE], None, Policy::Verify).await?;
+
+    // Then, the configuration it had, where the restart changed it.
+    let current = context.target.read_memory(MemorySpace::Standard, COUPLER_CONFIGURATION, 1).await?[0];
+
+    if current != saved {
+        for (address, value) in [(COUPLER_CONFIGURATION, saved), (COUPLER_ERROR, 0xFF)] {
+            context.write_memory(MemorySpace::Standard, address, &[value], None, Policy::Verify).await?;
+            context.write_memory(MemorySpace::LcSlave, address, &[value], None, Policy::Verify).await?;
+        }
+
+        context.target.device.restart().await?;
+        context.target.restarting(restart_seconds).await?;
+        context.target.connect().await?;
     }
 
     Ok(())

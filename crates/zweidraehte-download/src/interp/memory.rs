@@ -325,7 +325,7 @@ impl<D: DeviceManagement> Context<'_, '_, D> {
     }
 
     /// The absolute address of `offset` in an object's relative memory.
-    async fn relative_address(&mut self, object: ObjectSelector, offset: u32) -> Outcome<u32> {
+    pub(super) async fn relative_address(&mut self, object: ObjectSelector, offset: u32) -> Outcome<u32> {
         let index = self.target.indexed(object).await?;
 
         let base = match self.target.session.relative_bases.get(&index) {
@@ -366,7 +366,7 @@ fn skip_fill_runs(data: &[u8], mask: &mut [u8], from: usize, to: usize, fill: u8
     }
 }
 
-fn relative_location(object: ObjectSelector, offset: u32) -> ResourceLocation {
+pub(super) fn relative_location(object: ObjectSelector, offset: u32) -> ResourceLocation {
     match object {
         ObjectSelector::Index(index) => ResourceLocation::relative_memory(index, offset),
         ObjectSelector::Type { object_type, occurrence } => {
@@ -566,6 +566,6 @@ pub(super) async fn load_image_rel_mem<D: DeviceManagement>(
 /// Without them, memory from 10000h on is user memory, addressed
 /// absolutely.
 // TODO: split a read that crosses 10000h, as relative writes do.
-fn relative_space<D: DeviceManagement>(context: &Context<'_, '_, D>, address: u32) -> MemorySpace {
+pub(super) fn relative_space<D: DeviceManagement>(context: &Context<'_, '_, D>, address: u32) -> MemorySpace {
     if address < 0x1_0000 || context.target.extended_memory() { MemorySpace::Standard } else { MemorySpace::User }
 }

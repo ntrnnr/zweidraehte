@@ -151,6 +151,7 @@ fn published_partial_procedures_build_for_real_bcu2_and_system_b_products() {
                 application_program_2: HardwareApplicationProgram2::Absent,
                 has_individual_address: true,
                 is_power_line_repeater: false,
+                coupler_capabilities: Vec::new(),
             },
         };
         let selected = SelectedProduct::from_document(document, Some(relation), None)
