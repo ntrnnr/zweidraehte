@@ -17,6 +17,8 @@ use zweidraehte_ets_files::schema::LoadControl;
 use super::{COMMUNICATION, Tables, existing_byte, overflow, patch_first, write};
 use crate::build::{BuildError, Context};
 use crate::location::ResourceLocation;
+use crate::procedure::{Control, Procedure};
+use crate::profile::ResourceName;
 
 pub(super) fn format(context: &mut Context<'_>, tables: &Tables) -> Result<(), BuildError> {
     let first = context.first();
@@ -44,6 +46,7 @@ pub(super) fn format(context: &mut Context<'_>, tables: &Tables) -> Result<(), B
 
     write(context, ResourceLocation::relative_memory(1, 0), &addresses)?;
     resize_controls(context, 1, addresses.len() as u32);
+    acknowledgements(context, tables)?;
 
     // Associations, in the width the device reports.
     let wide = match context.input.online.association_entry_size {
@@ -94,6 +97,66 @@ pub(super) fn format(context: &mut Context<'_>, tables: &Tables) -> Result<(), B
     Ok(())
 }
 
+/// Write which group addresses the device acknowledges, for a mask that
+/// keeps them in a table of their own (power line): one bit per address
+/// table entry, the first entry in the lowest bit of the first octet.
+///
+/// The procedure's write of that property carries as many octets as the
+/// table has; with no address there is nothing to write and the control
+/// goes.
+fn acknowledgements(context: &mut Context<'_>, tables: &Tables) -> Result<(), BuildError> {
+    let Some(resource) = context.resource(ResourceName::GroupAcknowledgeTable) else { return Ok(()) };
+    let Some(location) = resource.image_or_access_location() else { return Ok(()) };
+
+    let table = acknowledge_bits(tables.addresses.len(), &tables.acknowledge);
+    write(context, location, &table)?;
+
+    if let Some(procedure) = context.procedure.as_mut() {
+        fit_acknowledge_write(procedure, location.object() as u8, location.property_id(), table.len());
+    }
+
+    Ok(())
+}
+
+/// Make the procedure's first write of property `pid` of object `object`
+/// carry a table of `octets` octets: an element each, or no write at all
+/// for an empty table. Later writes of the property are the product's own
+/// and stay as authored.
+fn fit_acknowledge_write(procedure: &mut Procedure, object: u8, pid: u16, octets: usize) {
+    let writes_table = |control: &Control| {
+        matches!(control.as_record(), Some(LoadControl::LdCtrlWriteProp(write))
+            if write.obj_idx == Some(object) && write.prop_id == pid)
+    };
+
+    let Some(control) = procedure.find_first(writes_table) else { return };
+
+    if octets == 0 {
+        procedure.remove(control);
+
+        return;
+    }
+
+    let first = procedure.controls_mut().iter_mut().find(|control| writes_table(control));
+
+    if let Some(LoadControl::LdCtrlWriteProp(write)) = first.and_then(Control::as_record_mut) {
+        write.count = Some(octets as u16);
+    }
+}
+
+/// One bit per address table entry, the first entry in the lowest bit of
+/// the first octet; the last octet is padded with zero bits.
+fn acknowledge_bits(entries: usize, acknowledge: &[bool]) -> Vec<u8> {
+    let mut table = vec![0u8; entries.div_ceil(8)];
+
+    for (entry, acknowledge) in acknowledge.iter().take(entries).enumerate() {
+        if *acknowledge {
+            table[entry / 8] |= 1 << (entry % 8);
+        }
+    }
+
+    table
+}
+
 /// Size the first allocation and write of `machine` to `size` bytes.
 fn resize_controls(context: &mut Context<'_>, machine: u8, size: u32) {
     patch_first(
@@ -114,4 +177,90 @@ fn resize_controls(context: &mut Context<'_>, machine: u8, size: u32) {
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use zweidraehte_ets_files::schema::{LdCtrlWriteProp, LoadControl};
+
+    use super::{acknowledge_bits, fit_acknowledge_write};
+    use crate::procedure::{Control, Procedure};
+
+    /// A procedure of one property write for each `(object, property,
+    /// count)`.
+    fn writes(controls: &[(u8, u16, u16)]) -> Procedure {
+        let mut procedure = Procedure::new();
+
+        for (object, pid, count) in controls {
+            let write =
+                LdCtrlWriteProp { obj_idx: Some(*object), prop_id: *pid, count: Some(*count), ..Default::default() };
+            procedure.append(Control::record(LoadControl::LdCtrlWriteProp(write)).expect("a write is a control"));
+        }
+
+        procedure
+    }
+
+    /// The `(object, property, count)` of each write left in `procedure`.
+    fn written(procedure: &Procedure) -> Vec<(u8, u16, u16)> {
+        procedure
+            .controls()
+            .iter()
+            .filter_map(|control| match control.as_record() {
+                Some(LoadControl::LdCtrlWriteProp(write)) => {
+                    Some((write.obj_idx.expect("an indexed write"), write.prop_id, write.count.expect("a count")))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_first_write_of_the_table_carries_as_many_octets_as_the_table_has() {
+        // Object 1 property 52 is the table; the other writes are not.
+        let mut procedure = writes(&[(1, 23, 1), (1, 52, 1), (2, 52, 1), (1, 52, 4)]);
+        fit_acknowledge_write(&mut procedure, 1, 52, 2);
+
+        assert_eq!(written(&procedure), [(1, 23, 1), (1, 52, 2), (2, 52, 1), (1, 52, 4)]);
+    }
+
+    #[test]
+    fn an_empty_table_takes_its_write_out_of_the_procedure() {
+        let mut procedure = writes(&[(1, 23, 1), (1, 52, 1), (1, 52, 4)]);
+        fit_acknowledge_write(&mut procedure, 1, 52, 0);
+
+        assert_eq!(written(&procedure), [(1, 23, 1), (1, 52, 4)]);
+    }
+
+    #[test]
+    fn a_procedure_that_does_not_write_the_table_stays_as_it_is() {
+        let mut procedure = writes(&[(1, 23, 1)]);
+        fit_acknowledge_write(&mut procedure, 1, 52, 3);
+        fit_acknowledge_write(&mut procedure, 1, 52, 0);
+
+        assert_eq!(written(&procedure), [(1, 23, 1)]);
+    }
+
+    #[test]
+    fn no_address_gives_an_empty_table() {
+        assert!(acknowledge_bits(0, &[]).is_empty());
+    }
+
+    #[test]
+    fn the_first_entry_is_the_lowest_bit_of_the_first_octet() {
+        assert_eq!(acknowledge_bits(3, &[true, false, true]), [0b0000_0101]);
+    }
+
+    #[test]
+    fn a_ninth_entry_opens_a_second_octet() {
+        let mut acknowledge = [false; 9];
+        acknowledge[7] = true;
+        acknowledge[8] = true;
+
+        assert_eq!(acknowledge_bits(9, &acknowledge), [0b1000_0000, 0b0000_0001]);
+    }
+
+    #[test]
+    fn entries_that_ask_for_no_acknowledgement_still_take_their_bit() {
+        assert_eq!(acknowledge_bits(8, &[false; 8]), [0]);
+    }
 }
