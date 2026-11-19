@@ -699,6 +699,12 @@ impl ProductProgrammingOptions {
         self.application_attributes.original_manufacturer.as_deref()
     }
 
+    /// The hardware type a device has to report for this program, as
+    /// authored: base64 of the device object's hardware type property.
+    pub fn hardware_type(&self) -> Option<&str> {
+        self.application_attributes.hardware_type.as_deref()
+    }
+
     pub fn tunneling_address_indices(&self) -> Option<&str> {
         self.application_attributes.tunneling_address_indices.as_deref()
     }

@@ -8,6 +8,7 @@ use zweidraehte_ets_files::schema::{
     OnError,
 };
 
+use super::identity::upper_hex;
 use super::{BuildError, Context, control};
 use crate::image::Segment;
 use crate::location::ResourceLocation;
@@ -17,6 +18,7 @@ use crate::procedure::Control;
 const ROUTER: u16 = 6;
 /// The device object's manufacturer code.
 const MANUFACTURER_ID: u16 = 12;
+const HARDWARE_TYPE: u16 = 78;
 /// The router object's coupler type: 1 a repeater, 2 a segment coupler.
 const COUPLER_TYPE: u16 = 59;
 /// The secondary router object's individual-address filter.
@@ -55,7 +57,6 @@ fn configure_coupling(context: &mut Context<'_>) -> Result<(), BuildError> {
     // A segment coupler on a full download first proves it is the product
     // the project places: its manufacturer and, where the application names
     // one, its hardware type.
-    // TODO: the application's hardware type, once it is parsed.
     let segment_coupler = context.device().topology.segment_coupler.clone();
 
     if segment_coupler.is_some()
@@ -79,6 +80,20 @@ fn configure_coupling(context: &mut Context<'_>) -> Result<(), BuildError> {
             ..Default::default()
         };
         procedure.insert(&mut cursor, control(LoadControl::LdCtrlCompareProp(compare)));
+
+        let hardware_type = context.input.device.applications.first().and_then(|first| first.hardware_type.clone());
+
+        if let Some(hardware_type) = hardware_type {
+            let compare = LdCtrlCompareProp {
+                obj_idx: Some(0),
+                prop_id: HARDWARE_TYPE,
+                start_element: Some(1),
+                count: Some(1),
+                inline_data: Some(upper_hex(&hardware_type)),
+                ..Default::default()
+            };
+            procedure.insert(&mut cursor, control(LoadControl::LdCtrlCompareProp(compare)));
+        }
     }
 
     // A segment coupler runs as one and passes the individual addresses of

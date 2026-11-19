@@ -3,10 +3,10 @@
 use zweidraehte_ets_files::schema::{LdCtrlMasterReset, LdCtrlWriteMem, LoadControl};
 
 use super::{BuildError, Context, control};
-use crate::location::ResourceLocation;
+use crate::location::{AddressSpace, ResourceLocation};
 use crate::procedure::{Control, Procedure};
 use crate::profile::{ResourceFlavour, ResourceName};
-use crate::{AppliesTo, Image};
+use crate::{AppliesTo, Image, Segment};
 
 /// Task 15: adapt the procedure to a partial download and normalize it.
 pub(super) fn finalize_procedure(context: &mut Context<'_>) -> Result<(), BuildError> {
@@ -261,7 +261,9 @@ pub(super) fn verify_additional_resources(context: &Context<'_>) -> Result<(), B
         let Some(location) = resource.image_or_access_location() else { continue };
 
         let location = context.image_location(location);
-        if !hardware_agrees(&context.image, &location, resource.flavour, device) {
+
+        let expected = context.first().hardware_type.as_deref();
+        if !hardware_agrees(&context.image, &location, expected, resource.flavour, device) {
             return Err(BuildError::IncompatibleHardware { index: number as u8 + 1 });
         }
     }
@@ -269,8 +271,10 @@ pub(super) fn verify_additional_resources(context: &Context<'_>) -> Result<(), B
     Ok(())
 }
 
-/// Whether what the device reports at a hardware configuration agrees with
-/// the image there. An image without a segment at `location` asks nothing.
+/// Compare the reported hardware configuration with the image at `location`. If the
+/// image has no segment there, skip the check unless the location is the device
+/// object's hardware type. In that case compare every bit of the program's
+/// `hardware_type`.
 ///
 /// The comparison runs over the octets both sides have: an image may hold
 /// fewer than the device reports, as a parameter covering only the leading
@@ -278,12 +282,28 @@ pub(super) fn verify_additional_resources(context: &Context<'_>) -> Result<(), B
 fn hardware_agrees(
     image: &Image,
     location: &ResourceLocation,
+    hardware_type: Option<&[u8]>,
     flavour: Option<ResourceFlavour>,
     device: &[u8],
 ) -> bool {
-    // TODO: the product's hardware type as expected PID 78 bytes when the
-    // image has none.
-    let Some(segment) = image.find(location).and_then(|index| image.get(index)) else { return true };
+    const DEVICE_OBJECT: u16 = 0;
+    const HARDWARE_TYPE: u16 = 78;
+
+    let named;
+
+    let segment = match image.find(location).and_then(|index| image.get(index)) {
+        Some(segment) => segment,
+        None => {
+            let names_hardware_type = location.space() == AddressSpace::SystemProperty
+                && location.object() == DEVICE_OBJECT
+                && location.property_id() == HARDWARE_TYPE;
+
+            let Some(hardware_type) = hardware_type.filter(|_| names_hardware_type) else { return true };
+
+            named = Segment::unmasked(*location, hardware_type.to_vec());
+            &named
+        }
+    };
 
     let offset = (location.start() - segment.location().start()) as usize;
     let length = device.len().min(segment.data().len() - offset);
@@ -352,17 +372,36 @@ mod hardware_tests {
         // A four-octet parameter on the six-octet hardware type.
         let (image, location) = image(b"FTR\x0D", None);
 
-        assert!(hardware_agrees(&image, &location, None, b"FTR\x0D\0\0"));
-        assert!(!hardware_agrees(&image, &location, None, b"FTR\x0C\0\0"));
+        assert!(hardware_agrees(&image, &location, None, None, b"FTR\x0D\0\0"));
+        assert!(!hardware_agrees(&image, &location, None, None, b"FTR\x0C\0\0"));
+    }
+
+    #[test]
+    fn a_program_naming_its_hardware_type_asks_it_of_a_device_whose_image_holds_none() {
+        let location = ResourceLocation::system_property(0, HARDWARE_TYPE, 0);
+        let named: &[u8] = &[0x00, 0x06, 0x00, 0x00, 0x00, 0x04];
+
+        assert!(hardware_agrees(&Image::new(), &location, Some(named), None, named));
+        assert!(!hardware_agrees(&Image::new(), &location, Some(named), None, &[0x00, 0x06, 0x00, 0x00, 0x00, 0x05]));
+
+        // An image that fills the hardware type decides alone.
+        let (image, location) = image(b"FTR\x0D", None);
+
+        assert!(hardware_agrees(&image, &location, Some(named), None, b"FTR\x0D\0\0"));
+
+        // The program's hardware type is the device object's, and stands in
+        // for no other hardware configuration.
+        let other = ResourceLocation::system_property(0, 79, 0);
+        assert!(hardware_agrees(&Image::new(), &other, Some(named), None, &[0xFF; 6]));
     }
 
     #[test]
     fn only_masked_bits_and_present_segments_are_compared() {
         let (masked, location) = image(&[0x12, 0x34], Some(&[0xFF, 0x00]));
 
-        assert!(hardware_agrees(&masked, &location, None, &[0x12, 0x99]));
-        assert!(!hardware_agrees(&masked, &location, None, &[0x13, 0x34]));
-        assert!(hardware_agrees(&Image::new(), &location, None, &[0x13, 0x34]));
+        assert!(hardware_agrees(&masked, &location, None, None, &[0x12, 0x99]));
+        assert!(!hardware_agrees(&masked, &location, None, None, &[0x13, 0x34]));
+        assert!(hardware_agrees(&Image::new(), &location, None, None, &[0x13, 0x34]));
     }
 
     #[test]
@@ -373,9 +412,9 @@ mod hardware_tests {
 
         let flavour = Some(ResourceFlavour::HardwareConfigVersion);
 
-        assert!(hardware_agrees(&image, &location, flavour, &version(2, 5)));
-        assert!(hardware_agrees(&image, &location, flavour, &version(2, 6)));
-        assert!(!hardware_agrees(&image, &location, flavour, &version(2, 4)));
-        assert!(!hardware_agrees(&image, &location, flavour, &version(3, 5)));
+        assert!(hardware_agrees(&image, &location, None, flavour, &version(2, 5)));
+        assert!(hardware_agrees(&image, &location, None, flavour, &version(2, 6)));
+        assert!(!hardware_agrees(&image, &location, None, flavour, &version(2, 4)));
+        assert!(!hardware_agrees(&image, &location, None, flavour, &version(3, 5)));
     }
 }

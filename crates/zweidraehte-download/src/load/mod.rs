@@ -1398,10 +1398,30 @@ async fn pre_download_checks<D: DeviceManagement>(
     }
 
     // Products that announce the device's manufacturer in their task
-    // segment need its current application identifier.
-    // TODO: the original-manufacturer acceptance of a five-byte identifier.
+    // segment need its current application identifier. Such a program is
+    // made for hardware that ships with another manufacturer's application,
+    // so the manufacturer of what the device holds says whether it is that
+    // hardware: the program's own, the one the program was first made for,
+    // or one compatible with either. This check is the option's own and
+    // does not ask whether the device's manufacturer is checked otherwise.
     if first.options.legacy_patch_manufacturer_id_in_task_segment().value {
         online.application_id = read_resource(target, ResourceName::ApplicationId, true).await?;
+
+        // An identifier of another width names no manufacturer in full and
+        // is not checked.
+        if let Some(&[high, low, _, _, _]) = online.application_id.as_deref() {
+            let device_id = u16::from_be_bytes([high, low]);
+            let id = first.identity.application_id;
+            let program = u16::from_be_bytes([id[0], id[1]]);
+
+            let accepted = master_data.manufacturers_compatible(device_id, program)
+                || first
+                    .original_manufacturer()
+                    .is_some_and(|original| master_data.manufacturers_compatible(device_id, original));
+            if !accepted {
+                return Err(LoadError::IncompatibleManufacturer { device: device_id, program });
+            }
+        }
     }
 
     for (slot, name) in online.hardware_config.iter_mut().zip([

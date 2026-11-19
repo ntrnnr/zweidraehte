@@ -1,5 +1,6 @@
 //! Application program inputs used to build the device image and procedure.
 
+use base64::Engine;
 use std::collections::BTreeSet;
 
 use zweidraehte_ets_files::product::{
@@ -34,6 +35,10 @@ pub struct Application {
     pub options: ProductProgrammingOptions,
     /// Product-declared coupler capabilities. Empty when the product declares none.
     pub coupler_capabilities: Vec<CouplerCapability>,
+    /// The hardware type a device has to report for this program, where
+    /// the program names one. A program whose image fills the device's
+    /// hardware type says the same there; this is for those without.
+    pub hardware_type: Option<Vec<u8>>,
     /// Stored values in write order. Only the first application is
     /// configurable; the second's list is empty.
     pub parameters: Vec<Parameter>,
@@ -87,6 +92,21 @@ pub struct TableLocation {
 }
 
 impl Application {
+    /// The manufacturer the program was first made for, where its ID names
+    /// one in a last part, as `M-0007_A-A018-11-2E6B-O0002` names `0002h`.
+    /// A program one manufacturer sells for another's hardware has it.
+    /// Manufacturer zero is none.
+    pub fn original_manufacturer(&self) -> Option<u16> {
+        let (_, original) = self.id.rsplit_once("-O")?;
+
+        // `from_str_radix` alone would take a sign.
+        if original.len() != 4 || !original.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+            return None;
+        }
+
+        u16::from_str_radix(original, 16).ok().filter(|original| *original != 0)
+    }
+
     /// Normalize `product`, whose module geometry must be resolved.
     ///
     /// The result has no parameters; [`super::Device::new`] attaches them.
@@ -200,6 +220,16 @@ impl Application {
             .collect();
         fragments.extend(module_fragments(product, product.modules())?);
 
+        let hardware_type = product
+            .programming_options()
+            .hardware_type()
+            .map(|authored| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(authored)
+                    .map_err(|error| ProviderError::ProductData(format!("the program's hardware type: {error}")))
+            })
+            .transpose()?;
+
         Ok(Self {
             id: product.id().to_owned(),
             identity: product.application_identity(),
@@ -216,6 +246,7 @@ impl Application {
             declared_objects: product.com_object_numbers().to_vec(),
             options: product.programming_options().clone(),
             coupler_capabilities: product.coupler_capabilities().to_vec(),
+            hardware_type,
             parameters: Vec::new(),
         })
     }

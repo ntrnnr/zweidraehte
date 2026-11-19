@@ -194,9 +194,10 @@ pub struct Hardware2Program {
     #[serde(rename = "@CouplerCapabilities", default, skip_serializing_if = "String::is_empty")]
     pub coupler_capabilities: String,
     /// Ordered application-program references. The first reference is AP1 and
-    /// an optional second reference is AP2. `Hardware/@HasApplicationProgram2`
-    /// must advertise the capability before a relation may carry AP2, but it
-    /// does not require every relation to carry two references.
+    /// an optional second reference is AP2. The relation decides, not
+    /// `Hardware/@HasApplicationProgram2`: catalogue hardware binds a second
+    /// application with that flag false, and hardware with the flag set need
+    /// not carry two references in every relation.
     ///
     /// This remains a `Vec` at the schema boundary so malformed documents do
     /// not silently lose a third reference. Use

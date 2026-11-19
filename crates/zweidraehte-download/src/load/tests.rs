@@ -899,6 +899,63 @@ fn another_manufacturers_device_is_refused_before_building() {
     load(&catalog, &mut target, &mut NoCallbacks).result.expect("the manufacturers agree");
 }
 
+/// A program that announces the device's manufacturer in its task segments
+/// is made for hardware that ships with another manufacturer's application.
+/// What the device holds tells whether it is that hardware.
+#[test]
+fn a_program_for_anothers_hardware_takes_a_device_holding_the_original_manufacturers_application() {
+    const APPLICATION_ID: &str = r#"<Resource Name="ApplicationId" Access="remote">
+      <Location AddressSpace="SystemProperty" InterfaceObjectRef="3" PropertyID="13" StartAddress="0"/>
+      <ResourceType Length="5"/><AccessRights Read="Runtime" Write="None"/></Resource>"#;
+    const OPTION: &str = r#"<Options LegacyPatchManufacturerIdInTaskSegment="true" />"#;
+
+    let catalog = catalog("", APPLICATION_ID);
+
+    // The fixture program, sold as it is or as one first made for 00FC.
+    let load_onto = |id: &str, held: [u8; 2]| {
+        let xml = PRODUCT.replace("M-00FA_A-0001-01-0000", id).replace("{options}", OPTION).replace("{secure}", "");
+        let product = ProductData::from_mtxml_str(&xml)
+            .expect("fixture product parses")
+            .bind_master_data(Arc::clone(&catalog))
+            .expect("fixture document binds");
+        let configured = Device::new(
+            &product,
+            InstallationConfiguration::new(IndividualAddress::new(1, 1, 23)),
+            &EncodedConfiguration::default(),
+            ResolvedKeyMaterial::default(),
+        )
+        .expect("fixture device normalizes");
+        let mut target = Fake::new(0x0012);
+        target.properties.insert((3, 13), vec![held[0], held[1], 0x00, 0x01, 0x01]);
+
+        let request = LoadRequest {
+            device: &configured,
+            master_data: &catalog,
+            options: DownloadOptions::APPLICATION,
+            access_key: None,
+            local: Domain::new(Medium::Tp1, None),
+            path: &DIRECT,
+            ip_routing: false,
+        };
+
+        block_on(load_device(&mut target, &mut NoNetwork, request, DeviceProgrammingState::default(), &mut NoCallbacks))
+            .result
+    };
+    let refused = Err(LoadError::IncompatibleManufacturer { device: 0x00FC, program: 0x00FA });
+
+    load_onto("M-00FA_A-0001-01-0000", [0x00, 0xFA]).expect("the device holds the program's manufacturer");
+
+    assert_eq!(load_onto("M-00FA_A-0001-01-0000", [0x00, 0xFC]), refused);
+
+    load_onto("M-00FA_A-0001-01-0000-O00FC", [0x00, 0xFC]).expect("the device holds the original manufacturer");
+    load_onto("M-00FA_A-0001-01-0000-O00FC", [0x00, 0xFA]).expect("the device holds the program's manufacturer");
+
+    assert_eq!(
+        load_onto("M-00FA_A-0001-01-0000-O00FB", [0x00, 0xFC]),
+        Err(LoadError::IncompatibleManufacturer { device: 0x00FC, program: 0x00FA })
+    );
+}
+
 #[test]
 fn a_device_of_the_programs_compatibility_group_is_loaded() {
     // Master Data groups the program's manufacturer 00FA with 00FB and
@@ -3525,6 +3582,14 @@ fn a_plug_in_product_builds_no_application_download_but_still_unloads() {
 /// coupler at 1.1.23 whose procedure loads its secondary router object,
 /// with `topology`.
 fn coupler_build(topology: crate::provider::TopologyConfiguration) -> (Vec<String>, crate::image::Image) {
+    coupler_build_of(topology, "")
+}
+
+/// [`coupler_build`] for the program with further `attributes`.
+fn coupler_build_of(
+    topology: crate::provider::TopologyConfiguration,
+    attributes: &str,
+) -> (Vec<String>, crate::image::Image) {
     let xml = MASTER_DATA
         .replace("{features}", "")
         .replace("{resources}", "")
@@ -3534,7 +3599,7 @@ fn coupler_build(topology: crate::provider::TopologyConfiguration) -> (Vec<Strin
     let product = ProductData::from_mtxml_str(
         &PRODUCT
             .replace("{options}", r#"<Options LineCoupler0912NewProgrammingStyle="true" />"#)
-            .replace("{secure}", "")
+            .replace("{secure}", attributes)
             .replace("MV-0012", "MV-0912"),
     )
     .expect("fixture product parses")
@@ -3589,6 +3654,19 @@ fn a_segment_coupler_proves_its_manufacturer_runs_as_one_and_passes_its_sub_segm
     filter[25] = 0x01; // 200
 
     assert_eq!(data(crate::ResourceLocation::property(6, 1, 68, 0)), filter);
+}
+
+#[test]
+fn a_segment_coupler_whose_program_names_a_hardware_type_proves_that_too() {
+    let segment = crate::provider::SegmentCouplerConfiguration { addresses: [23].into() };
+    let topology = crate::provider::TopologyConfiguration { segment_coupler: Some(segment), ..Default::default() };
+    let (controls, _) = coupler_build_of(topology, r#" HardwareType="AAYAAAAE""#);
+
+    let compare = controls.iter().position(|control| control.contains("LdCtrlCompareProp")).expect("a compare");
+
+    assert!(controls[compare].contains("prop_id: 12"));
+    assert!(controls[compare + 1].contains("prop_id: 78") && controls[compare + 1].contains("\"000600000004\""));
+    assert!(!controls[compare + 2].contains("LdCtrlCompareProp"));
 }
 
 #[test]

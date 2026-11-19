@@ -209,7 +209,7 @@ fn writes_location(write: &zweidraehte_ets_files::schema::LdCtrlWriteProp, locat
     }
 }
 
-fn upper_hex(bytes: &[u8]) -> String {
+pub(super) fn upper_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02X}")).collect()
 }
 

@@ -214,6 +214,9 @@ pub struct ApplicationProgramAttributes {
     pub icon_file: Option<String>,
     #[serde(rename = "@OriginalManufacturer", skip_serializing_if = "Option::is_none")]
     pub original_manufacturer: Option<String>,
+    /// The hardware type a device has to report for this program, base64.
+    #[serde(rename = "@HardwareType", skip_serializing_if = "Option::is_none")]
+    pub hardware_type: Option<String>,
     #[serde(
         rename = "@PreEts4Style",
         default,

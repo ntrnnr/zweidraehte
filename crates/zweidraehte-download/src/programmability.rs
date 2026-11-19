@@ -15,7 +15,7 @@
 //! download it applies to.
 
 use crate::DownloadOptions;
-use zweidraehte_ets_files::product::{LoadProcedureStyle, ProductData};
+use zweidraehte_ets_files::product::{ApplicationProgram2Binding, LoadProcedureStyle, ProductData};
 use zweidraehte_ets_files::schema::LoadControl;
 use zweidraehte_ets_files::schema::master_data::MaskVersion;
 
@@ -49,6 +49,12 @@ pub enum Unprogrammable {
     /// M-0009_A-208A-13-F1AA). The association table would lie at the
     /// nominal address 0, which no image segment covers.
     MissingAssociationTable,
+    /// The product names a second application program whose content was
+    /// not loaded with it. The load procedure of a two-program product is
+    /// another one than a one-program product's, and its second program
+    /// fills part of it, so the download cannot be built from the first
+    /// program alone.
+    SecondApplicationMissing,
 }
 
 impl Unprogrammable {
@@ -61,6 +67,7 @@ impl Unprogrammable {
             Self::SystemPlugin => "system_plugin",
             Self::ProcedureStartsWithDisconnect => "procedure_starts_with_disconnect",
             Self::MissingAssociationTable => "missing_association_table",
+            Self::SecondApplicationMissing => "second_application_missing",
         }
     }
 
@@ -85,6 +92,7 @@ impl Unprogrammable {
             Self::MissingAssociationTable => {
                 "the System 7 application has no association table for its group communication"
             }
+            Self::SecondApplicationMissing => "the product's second application program was not loaded with it",
         }
     }
 }
@@ -163,7 +171,18 @@ impl Programmability {
         // communication objects, so only its own download refusals matter;
         // its group-communication rule never fires.
         let second = product.secondary_application().map(|second| Refusals::of(second, mask)).unwrap_or_default();
-        Self { first: Refusals::of(product, mask), second }
+        let mut first = Refusals::of(product, mask);
+
+        // A second program that is named but not there refuses every
+        // download, whichever programs it includes: the procedure is chosen
+        // by whether the product has one.
+        let named = matches!(product.application_program_2(), ApplicationProgram2Binding::Present { .. });
+
+        if named && product.secondary_application().is_none() {
+            first.download = first.download.or(Some(Unprogrammable::SecondApplicationMissing));
+        }
+
+        Self { first, second }
     }
 
     /// The first reason a download with `options` cannot be built.
@@ -281,6 +300,47 @@ mod tests {
         let external = Refusals { download: Some(Unprogrammable::ExternalSoftware), group_communication: None };
         let programmability = Programmability { first: external, second: plugin };
         assert_eq!(programmability.refusal(FULL), Some(Unprogrammable::ExternalSoftware));
+    }
+
+    #[test]
+    fn a_second_application_named_but_not_loaded_refuses_every_application_download() {
+        use zweidraehte_ets_files::product::ApplicationProgramRelationIdentity;
+
+        let master = master_data();
+        let mask = master.get_mask_version("MV-0705");
+
+        let first = product(SYSTEM7_MTXML);
+        let relation = ApplicationProgramRelationIdentity {
+            catalog_product_id: None,
+            catalog_item_id: None,
+            hardware_id: "M-00FA_H-1".to_owned(),
+            hardware2program_id: "M-00FA_H-1_HP-1".to_owned(),
+            application_program_id: first.id().to_owned(),
+        };
+
+        // A relation that says there is no second program changes nothing.
+        let absent = first
+            .clone()
+            .bind_application_program_2(ApplicationProgram2Binding::Absent { relation: relation.clone() })
+            .expect("the relation is the product's");
+
+        assert_eq!(unprogrammable(&absent, mask, FULL), None);
+
+        // One that names a program nobody loaded leaves the product without
+        // the half of its procedure that program fills.
+        let named = first
+            .bind_application_program_2(ApplicationProgram2Binding::Present {
+                relation,
+                application_program_id: "M-00FA_A-0307-01-0000".to_owned(),
+            })
+            .expect("the relation is the product's");
+
+        assert_eq!(unprogrammable(&named, mask, FULL), Some(Unprogrammable::SecondApplicationMissing));
+        assert_eq!(
+            unprogrammable(&named, mask, DownloadOptions::PARAMETERS),
+            Some(Unprogrammable::SecondApplicationMissing)
+        );
+        assert_eq!(unprogrammable(&named, mask, DownloadOptions::individual_address()), None);
     }
 
     #[test]
