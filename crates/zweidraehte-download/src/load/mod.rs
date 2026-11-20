@@ -571,6 +571,25 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     let addressed = if request.options.intersects(DownloadOptions::ADDRESSES) {
         callbacks.progress(LoadStage::Addressing);
 
+        // A device the project holds a tool key for is secured by the
+        // address session, in frames longer than a standard one. An
+        // interface that cannot send them ends the load before the device
+        // is looked for, and before anybody is asked to press its button.
+        // Only the interface is asked here; the couplers on the way are
+        // asked by the connections that follow.
+        //
+        // The interface has to send more than a secured key write here,
+        // where the connection of an application download needs just that
+        // much. Tools draw the line so, and the load follows them.
+        let interface = device.interface_apdu();
+        if request.device.keys.tool_key().is_some() && interface <= path_apdu::SECURED_FRAME_APDU {
+            return Err(LoadError::InsufficientApduLength {
+                available: interface,
+                required: path_apdu::SECURED_FRAME_APDU,
+                restricted_by: ApduRestriction::Interface,
+            });
+        }
+
         // The couplers on the way stay open while the device is found and
         // addressed and through the address session that follows; they are
         // closed whether that succeeds or not. A close that fails is not the
@@ -710,7 +729,10 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         state.association_entry_size = association_entry_size;
     }
 
-    read_serial_number(&mut target, state, false).await?;
+    if let Some(serial) = read_serial_number(&mut target).await? {
+        state.serial_number = Some(serial);
+    }
+
     read_routing_apdu_length(&mut target, facts.descriptor).await;
 
     let options = choose_options(&mut target, request, warnings, callbacks).await?;
@@ -1006,6 +1028,10 @@ async fn address_session<D: DeviceManagement>(
         // address, is restarted plainly, and the application stage is the
         // one that cannot go on without knowing the mask.
         Err(_) if !capable && !tool_managed_ip => {
+            // No serial number is read either, and the session's reading
+            // replaces the record: the device now at the address is not
+            // known to be the one the record names.
+            state.serial_number = None;
             state.medium_config_loaded = true;
             device.restart().await?;
             device.disconnect().await?;
@@ -1052,7 +1078,7 @@ async fn address_session<D: DeviceManagement>(
 
     let property_types = PropertyTypes::from_master_data(request.master_data);
     let mut target = Target::new(device, &profile, &property_types, session);
-    read_serial_number(&mut target, state, true).await?;
+    state.serial_number = read_serial_number(&mut target).await?.filter(|serial| !crate::serials::is_shared(serial));
 
     // An IP device, and any whose IP configuration the tool manages,
     // reports its MAC address (the IP object's PID 64).
@@ -1159,28 +1185,20 @@ async fn await_restart<D: DeviceManagement, N: NetworkConfiguration>(
     Ok(())
 }
 
-/// Record the serial number the device reports, where the mask has one and
-/// the device is not one whose serial number is never read.
+/// Read the device serial number when the mask and applicable quirks permit it.
 ///
-/// `unique_only` leaves a number that names several devices unrecorded.
-/// The address stage asks for that: what it records is what the device
-/// is found by on the network again, and such a number finds many. The
-/// application stage records what the device reports, whatever it is.
-async fn read_serial_number<D: DeviceManagement>(
-    target: &mut Target<'_, D>,
-    state: &mut DeviceProgrammingState,
-    unique_only: bool,
-) -> Result<(), LoadError> {
-    if !target.session.quirks.applies(crate::Quirk::NeverReadSerialNumber)
-        && let Some(serial) = read_resource(target, ResourceName::DeviceSerialNumber, true)
-            .await?
-            .and_then(|bytes| <[u8; 6]>::try_from(bytes).ok())
-            .filter(|serial| !unique_only || !crate::serials::is_shared(serial))
-    {
-        state.serial_number = Some(serial);
+/// Address programming replaces the old record with the identity of the device
+/// now at that address. Clear the recorded number if no unique serial is
+/// available. During application programming, update the record on a reported
+/// number and retain the existing record if the device supplies none.
+async fn read_serial_number<D: DeviceManagement>(target: &mut Target<'_, D>) -> Result<Option<[u8; 6]>, LoadError> {
+    if target.session.quirks.applies(crate::Quirk::NeverReadSerialNumber) {
+        return Ok(None);
     }
 
-    Ok(())
+    Ok(read_resource(target, ResourceName::DeviceSerialNumber, true)
+        .await?
+        .and_then(|bytes| <[u8; 6]>::try_from(bytes).ok()))
 }
 
 /// Read how long a frame the device passes on: a coupler is asked what it

@@ -262,10 +262,23 @@ impl SecurityStore {
     /// Commit a tool-key rotation after its response authenticated under the
     /// new key. Keep the FDSK so a caller can still recover after a factory
     /// reset.
-    pub(crate) fn commit_tool_key(&mut self, ia: IndividualAddress, tool_key: [u8; 16]) {
-        if let Some(entry) = self.entries.get_mut(&ia) {
-            entry.install_tool_key(tool_key);
+    ///
+    /// A caller may open the link with a credential different from the one stored
+    /// for `ia`. If that credential identifies a serial number, update only a
+    /// matching entry. This preserves the key for a different device recorded at the
+    /// same address.
+    pub(crate) fn commit_tool_key(&mut self, ia: IndividualAddress, serial: Option<[u8; 6]>, tool_key: [u8; 16]) {
+        let Some(entry) = self.entries.get_mut(&ia) else { return };
+
+        // An unknown serial number on either side proves nothing, and the
+        // address is then all there is to go by.
+        if let (Some(written), Some(known)) = (serial, entry.serial)
+            && written != known
+        {
+            return;
         }
+
+        entry.install_tool_key(tool_key);
     }
 
     pub fn entry(&self, ia: IndividualAddress) -> Option<&SecurityEntry> {
@@ -445,13 +458,33 @@ mod tests {
         let mut store = SecurityStore::new();
         store.set_device_security(ia(), SecurityEntry::secure_with_fdsk(FDSK, SERIAL));
 
-        store.commit_tool_key(ia(), KEY);
+        store.commit_tool_key(ia(), Some(SERIAL), KEY);
 
         let entry = store.entry(ia()).expect("entry survives rotation");
+
         assert_eq!(entry.tool_key(), Some(&KEY));
         assert_eq!(entry.fdsk(), Some(&FDSK));
         assert_eq!(entry.serial(), Some(SERIAL));
         assert_eq!(entry.mode(), DeviceSecurityMode::Secure);
+    }
+
+    #[test]
+    fn a_tool_key_written_to_another_device_at_the_address_is_not_committed() {
+        let mut store = SecurityStore::new();
+        store.set_device_security(ia(), SecurityEntry::secure_with_fdsk(FDSK, SERIAL));
+
+        let mut other = SERIAL;
+        other[5] ^= 1;
+
+        store.commit_tool_key(ia(), Some(other), KEY);
+
+        assert_eq!(store.entry(ia()).expect("entry stays").tool_key(), None);
+
+        // A link whose credential names no serial number has only the
+        // address to go by.
+        store.commit_tool_key(ia(), None, KEY);
+
+        assert_eq!(store.entry(ia()).expect("entry stays").tool_key(), Some(&KEY));
     }
 
     #[tokio::test(start_paused = true)]

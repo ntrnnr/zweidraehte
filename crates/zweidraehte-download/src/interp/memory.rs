@@ -625,6 +625,12 @@ pub(super) async fn write_rel_mem<D: DeviceManagement>(
     // them failed gets the whole segment again that way, wherever it
     // lies: unlike an absolute location, a relative one is reached by the
     // user memory service beyond 64 KiB.
+    //
+    // What is repeated is the access, not the memory service alone: it
+    // starts over with where the segment lies, so an object named by its
+    // type is looked up again. Its base address is still known.
+    // TODO: a relative read that falls back (`load_image_rel_mem`,
+    // `compare_rel_mem`) repeats the memory service only.
     let extended = context.target.extended_memory();
 
     match write_relative(context, address, &data, mask.as_deref(), policy).await {
@@ -633,6 +639,7 @@ pub(super) async fn write_rel_mem<D: DeviceManagement>(
                 && matches!(failure.kind, super::ExecutionErrorKind::Access(_))
                 && context.target.falls_back_from_extended_memory(true) =>
         {
+            let address = context.relative_address(object, write.offset).await?;
             write_relative(context, address, &data, mask.as_deref(), policy).await
         }
         outcome => outcome,
@@ -642,6 +649,9 @@ pub(super) async fn write_rel_mem<D: DeviceManagement>(
 /// Write a relative segment's `data` at the absolute `address` it resolved
 /// to. Without extended memory services, memory from 10000h on is user
 /// memory; a write crossing it is split there.
+///
+/// A failed extended service is the caller's to answer, which knows how
+/// the address was found: the writes here do not fall back by themselves.
 async fn write_relative<D: DeviceManagement>(
     context: &mut Context<'_, '_, D>,
     address: u32,
@@ -651,11 +661,11 @@ async fn write_relative<D: DeviceManagement>(
 ) -> Outcome {
     let end = u64::from(address) + data.len() as u64;
     if context.target.extended_memory() || end <= 0x1_0000 {
-        return context.write_memory(MemorySpace::Standard, address, data, mask, policy).await;
+        return context.write_memory_once(MemorySpace::Standard, address, data, mask, policy).await;
     }
 
     if address >= 0x1_0000 {
-        return context.write_memory(MemorySpace::User, address, data, mask, policy).await;
+        return context.write_memory_once(MemorySpace::User, address, data, mask, policy).await;
     }
 
     let split = (0x1_0000 - address) as usize;
@@ -665,8 +675,8 @@ async fn write_relative<D: DeviceManagement>(
         None => (None, None),
     };
 
-    context.write_memory(MemorySpace::Standard, address, &data[..split], low_mask, policy).await?;
-    context.write_memory(MemorySpace::User, 0x1_0000, &data[split..], high_mask, policy).await
+    context.write_memory_once(MemorySpace::Standard, address, &data[..split], low_mask, policy).await?;
+    context.write_memory_once(MemorySpace::User, 0x1_0000, &data[split..], high_mask, policy).await
 }
 
 /// Fill the image's undefined bytes in a range from the device.

@@ -31,6 +31,8 @@ struct Recording {
     /// Replacement value for the coupler configuration at address 283 after a
     /// restart, if it changes.
     configuration_after_restart: Option<u8>,
+    /// Whether the device leaves the extended memory services unanswered.
+    no_extended_memory: bool,
     calls: Vec<String>,
 }
 
@@ -80,9 +82,13 @@ impl DeviceManagement for Recording {
         address: u32,
         data: &[u8],
         verify: bool,
-        _extended: bool,
+        extended: bool,
     ) -> AccessResult<()> {
         self.calls.push(format!("write {address:#x} {} {verify}", hex(data)));
+
+        if extended && self.no_extended_memory {
+            return Err(AccessError::new(AccessErrorKind::Failed, "no extended memory service"));
+        }
 
         for (offset, byte) in data.iter().enumerate() {
             self.memory.insert(address + offset as u32, *byte);
@@ -905,6 +911,65 @@ fn a_relative_memory_comparison_reads_the_objects_memory_where_its_table_referen
 }
 
 #[test]
+fn a_relative_write_repeated_by_the_standard_service_looks_its_object_up_again() {
+    use crate::profile::BuiltinProfile;
+    use zweidraehte_ets_files::schema::LdCtrlWriteRelMem;
+
+    // The second router object, behind an object that does not say what
+    // it is and is therefore asked on every lookup. Its memory starts at
+    // 4100h.
+    let write = LoadControl::LdCtrlWriteRelMem(LdCtrlWriteRelMem {
+        obj_type: Some(6),
+        occurrence: Some(1),
+        offset: 0,
+        size: 2,
+        inline_data: Some("C0DE".into()),
+        ..Default::default()
+    });
+
+    let mut device = Recording {
+        properties: HashMap::from([
+            ((0, 1), vec![0, 0]),
+            ((1, 1), vec![0xFF, 0xFF]),
+            ((2, 1), vec![0, 6]),
+            ((3, 1), vec![0, 6]),
+            ((3, 7), vec![0, 0, 0x41, 0]),
+        ]),
+        no_extended_memory: true,
+        ..Default::default()
+    };
+    let master: MasterData = MASTER_DATA.parse().expect("fixture Master Data parses");
+
+    let extended = BuiltinProfile::Options { extended_memory: true, extended_property: false };
+    let profile =
+        DeviceProfile::from_master_data(&master, "MV-07B0", 0, vec![extended]).expect("fixture profile resolves");
+
+    let quirks =
+        crate::QuirkCatalog::shipped().select(&crate::quirks::Subject::of_product("M-0071_A-0001-10-0000", "MV-07B0"));
+
+    assert!(quirks.has(crate::Quirk::StandardMemoryAfterFailedExtended));
+
+    futures_lite_block_on(execute(
+        &procedure(vec![write]),
+        &mut Image::new(),
+        &profile,
+        &PropertyTypes::default(),
+        &mut device,
+        ExecutionOptions { quirks, ..Default::default() },
+    ))
+    .expect("the standard service answers");
+
+    // The repeated access starts over: the object is looked up again, and
+    // where its memory lies is still known from the first attempt.
+    let failed = device.calls.iter().position(|call| call.starts_with("write 0x4100")).expect("a first write");
+    let repeated = &device.calls[failed + 1..];
+    assert_eq!(repeated.last().map(String::as_str), Some("write 0x4100 c0de false"), "{:?}", device.calls);
+    assert!(repeated.iter().any(|call| call.starts_with("read Index(1) pid 1 ")), "{:?}", device.calls);
+    assert!(!repeated.iter().any(|call| call.contains("pid 7 ")), "{:?}", device.calls);
+    assert_eq!(device.memory.get(&0x4100), Some(&0xC0));
+}
+
+#[test]
 fn a_disconnect_inside_a_procedure_closes_a_connection_the_caller_opened() {
     use zweidraehte_ets_files::schema::{LdCtrlConnect, LdCtrlDisconnect};
 
@@ -1096,4 +1161,23 @@ fn factory_data_proven_by_a_value_counts_while_the_device_reports_that_value() {
         (5..20).chain(30..36).collect::<Vec<u32>>()
     );
     assert_eq!(offsets_written(proof(), &mut reporting([0xC0, 0xDE, 0x02])), (0..40).collect::<Vec<u32>>());
+}
+
+#[test]
+fn a_property_addressed_by_type_is_described_once_for_every_instance() {
+    // The second router object's property is known from the first one's
+    // description.
+    let instance = |occurrence| ObjectSelector::Type { object_type: 6, occurrence };
+    assert_eq!(Session::descriptor_key(instance(0), 207), Session::descriptor_key(instance(1), 207));
+
+    // Another property, another object type, or an object addressed by its
+    // index is described on its own.
+    assert_ne!(Session::descriptor_key(instance(0), 207), Session::descriptor_key(instance(0), 208));
+
+    let other_type = ObjectSelector::Type { object_type: 11, occurrence: 0 };
+    assert_ne!(Session::descriptor_key(instance(0), 207), Session::descriptor_key(other_type, 207));
+    assert_ne!(
+        Session::descriptor_key(ObjectSelector::Index(1), 207),
+        Session::descriptor_key(ObjectSelector::Index(2), 207)
+    );
 }

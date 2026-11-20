@@ -475,7 +475,8 @@ pub(crate) const COMPARED_KEPT: usize = 3;
 #[derive(Debug, Clone, Default)]
 pub struct Session {
     pub(crate) connection: Connection,
-    /// Declared or discovered property descriptions.
+    /// Declared or discovered property descriptions, under
+    /// [`Session::descriptor_key`].
     pub(crate) descriptors: HashMap<(ObjectSelector, u16), Descriptor>,
     /// The object type each scanned index reported.
     pub(crate) scanned_types: HashMap<u16, u16>,
@@ -542,6 +543,21 @@ impl Session {
     /// `credential`.
     pub fn new(credential: Credential) -> Self {
         Self { credential, ..Self::default() }
+    }
+
+    /// Key used to cache a property description.
+    ///
+    /// A property addressed by object type is described for the type: every
+    /// instance of an object type has the same properties, so what one
+    /// instance told holds for the next and is not asked again. A property
+    /// addressed by index is described for that one object.
+    pub(crate) fn descriptor_key(object: ObjectSelector, pid: u16) -> (ObjectSelector, u16) {
+        let object = match object {
+            ObjectSelector::Type { object_type, .. } => ObjectSelector::Type { object_type, occurrence: 0 },
+            indexed @ ObjectSelector::Index(_) => indexed,
+        };
+
+        (object, pid)
     }
 
     /// Whether the session's connections are secured.
@@ -1059,7 +1075,8 @@ async fn run<D: DeviceManagement>(context: &mut Context<'_, '_, D>, control: &Co
             let object = property::selector(declaration.obj_idx, declaration.obj_type, declaration.occurrence)?;
             let pdt = crate::PropertyDataType::from_name(&declaration.prop_type)
                 .ok_or_else(|| Failure::invalid(format!("unknown property type {}", declaration.prop_type)))?;
-            context.target.session.descriptors.insert((object, declaration.prop_id), Descriptor { pdt: pdt.0 });
+            let key = Session::descriptor_key(object, declaration.prop_id);
+            context.target.session.descriptors.insert(key, Descriptor { pdt: pdt.0 });
         }
         LoadControl::LdCtrlClearCachedObjectTypes(_) => {
             context.target.session.scanned_types.clear();

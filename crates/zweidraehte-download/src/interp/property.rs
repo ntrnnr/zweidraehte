@@ -189,7 +189,9 @@ impl<D: DeviceManagement> Target<'_, D> {
         };
 
         let description = self.device.describe_property(target, pid).await?;
-        self.session.descriptors.insert((target, pid), Descriptor { pdt: description.pdt });
+        self.session
+            .descriptors
+            .insert(super::Session::descriptor_key(target, pid), Descriptor { pdt: description.pdt });
 
         Ok(PropertyDataType(description.pdt))
     }
@@ -207,7 +209,7 @@ impl<D: DeviceManagement> Target<'_, D> {
             return Some(PropertyDataType(pdt));
         }
 
-        if let Some(descriptor) = self.session.descriptors.get(&(object, pid)) {
+        if let Some(descriptor) = self.session.descriptors.get(&super::Session::descriptor_key(object, pid)) {
             return Some(PropertyDataType(descriptor.pdt));
         }
 

@@ -1160,11 +1160,14 @@ impl<C: KnxConnector> BusTask<C> {
                     .map(|()| {
                         // The session goes on under the new key, and so
                         // does what the keyring knows of the device.
+                        let mut serial = None;
+
                         if let Some(session) = self.connectionless.as_mut().filter(|session| session.peer == peer) {
                             session.entry.install_tool_key(new_key);
+                            serial = session.entry.serial();
                         }
 
-                        self.security.commit_tool_key(peer, new_key);
+                        self.security.commit_tool_key(peer, serial, new_key);
                         response.to_vec()
                     })
             }
@@ -1206,11 +1209,14 @@ impl<C: KnxConnector> BusTask<C> {
                     .map(|()| {
                         // The connection goes on under the new key, and so
                         // does what the keyring knows of the device.
+                        let mut serial = None;
+
                         if let Some(entry) = self.tl_entry.as_mut() {
                             entry.install_tool_key(new_key);
+                            serial = entry.serial();
                         }
 
-                        self.security.commit_tool_key(self.tl.remote_addr, new_key);
+                        self.security.commit_tool_key(self.tl.remote_addr, serial, new_key);
 
                         response
                     })

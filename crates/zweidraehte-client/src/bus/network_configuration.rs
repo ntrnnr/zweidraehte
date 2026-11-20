@@ -272,7 +272,11 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
 
     async fn restart_device(&mut self, address: IndividualAddress) -> AccessResult<()> {
         let bus = self.couplers.bus().await;
-        let mut connection = bus.connect_device(address).await.map_err(failed)?;
+
+        // Plainly, whatever the keyring holds for the address: the device
+        // has just been given it, and an entry there is of another device
+        // or of this one before it was unloaded.
+        let mut connection = bus.connect_device_under(address, LinkCredential::Plain, false).await.map_err(failed)?;
         connection.restart().await.map_err(failed)?;
 
         // The restart takes the connection with it; closing succeeds locally.

@@ -131,8 +131,8 @@ pub trait NetworkConfiguration {
         form: BroadcastForm,
     ) -> AccessResult<()>;
 
-    /// Restart the device at `address` over a connection of its own, which
-    /// the restart ends.
+    /// Restart the device at `address` using a separate plaintext connection. The
+    /// restart terminates that connection.
     async fn restart_device(&mut self, address: IndividualAddress) -> AccessResult<()>;
 
     /// The next sending sequence number of the secure device at `peer`,

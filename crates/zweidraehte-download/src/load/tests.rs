@@ -1459,6 +1459,50 @@ fn load_secure_with_address(target: &mut Fake, state: DeviceProgrammingState) ->
 }
 
 #[test]
+fn a_device_to_be_secured_is_not_addressed_through_an_interface_too_short_to_secure_it() {
+    // The interface sends just a secured key write, which is not enough
+    // for the address session. The device is neither looked for nor
+    // connected to.
+    let mut network =
+        Network { serials: HashMap::from([(SERIAL, TARGET)]), sync_keys: vec![FDSK], ..Default::default() };
+    let options = DownloadOptions::APPLICATION
+        | DownloadOptions::INDIVIDUAL_ADDRESS
+        | DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID;
+    let mut target = secure_target(false, Some(FDSK));
+    target.interface_apdu = 34;
+
+    let outcome = load_secure_with(options, &mut network, true, &mut target, Default::default(), &mut PinnedClock);
+    assert_eq!(
+        outcome.result,
+        Err(LoadError::InsufficientApduLength {
+            available: 34,
+            required: 34,
+            restricted_by: ApduRestriction::Interface
+        })
+    );
+    assert!(network.calls.is_empty(), "{:?}", network.calls);
+    assert!(target.calls.is_empty(), "{:?}", target.calls);
+
+    // One octet more and the device is addressed and secured.
+    let mut target = secure_target(false, Some(FDSK));
+    target.interface_apdu = 35;
+    target.max_apdu = 55;
+    load_secure_with_address(&mut target, DeviceProgrammingState::default())
+        .result
+        .expect("the secured download completes");
+
+    // A device the project does not secure is addressed whatever the
+    // interface sends.
+    let mut network =
+        Network { serials: HashMap::from([(SERIAL, TARGET)]), sync_keys: vec![FDSK], ..Default::default() };
+    let mut target = secure_target(false, Some(FDSK));
+    target.interface_apdu = 15;
+
+    let outcome = load_secure_with(options, &mut network, false, &mut target, Default::default(), &mut PinnedClock);
+    assert!(!matches!(outcome.result, Err(LoadError::InsufficientApduLength { .. })), "{:?}", outcome.result);
+}
+
+#[test]
 fn a_device_to_be_secured_is_not_loaded_under_a_serial_number_other_devices_share() {
     // The device in programming mode reports a number its manufacturer
     // gave to a whole series.
@@ -1503,6 +1547,62 @@ fn a_download_records_the_serial_number_the_device_reports_also_one_other_device
 
     assert_eq!(record(SERIAL), Some(SERIAL));
     assert_eq!(record(SHARED), Some(SHARED));
+}
+
+#[test]
+fn the_address_stage_replaces_the_recorded_serial_number_by_what_the_device_is_found_by() {
+    // The address goes to a device in programming mode that reports a
+    // number its manufacturer gave to many devices, where the record
+    // names the device that had the address before.
+    const SHARED: [u8; 6] = [0x00, 0x02, 0x00, 0x00, 0x00, 0x01];
+
+    assert!(crate::serials::is_shared(&SHARED));
+
+    let catalog = catalog("", &format!("{PROGRAMMING_MODE_RESOURCE}{SERIAL_RESOURCE}"));
+    let configured = device(&catalog);
+    let record = |reported: Option<[u8; 6]>, answers_memory: bool| {
+        let mut network = Network { programming: vec![FACTORY], ..Default::default() };
+        let mut target = Fake::new(0x0012);
+        target.memory.insert(0x60, 0x81);
+
+        if let Some(serial) = reported {
+            target.properties.insert((0, 11), serial.to_vec());
+        }
+
+        if !answers_memory {
+            target.passes = Some(0);
+        }
+
+        let request = LoadRequest {
+            device: &configured,
+            master_data: &catalog,
+            options: DownloadOptions::APPLICATION | DownloadOptions::INDIVIDUAL_ADDRESS,
+            access_key: None,
+            local: Domain::new(Medium::Tp1, None),
+            path: &DIRECT,
+            ip_routing: false,
+        };
+        let previous = DeviceProgrammingState { serial_number: Some([0, 0xFA, 0, 0, 0, 1]), ..Default::default() };
+        let outcome = block_on(load_device(&mut target, &mut network, request, previous, &mut NoCallbacks));
+
+        assert!(outcome.state.individual_address_loaded);
+        assert_eq!(outcome.result.is_ok(), answers_memory, "{:?}", outcome.result);
+
+        outcome.state.serial_number
+    };
+
+    // A number of its own is recorded by the address stage already, so a
+    // load that fails afterwards keeps it.
+    assert_eq!(record(Some(SERIAL), false), Some(SERIAL));
+
+    // A shared number is not what the device is found by: the address
+    // stage leaves none, and only a load that completes records what the
+    // device reports.
+    assert_eq!(record(Some(SHARED), false), None);
+    assert_eq!(record(Some(SHARED), true), Some(SHARED));
+
+    // A device that reports none leaves none, whatever was on record.
+    assert_eq!(record(None, true), None);
 }
 
 #[test]
@@ -3678,6 +3778,8 @@ fn a_tp1_coupler_on_a_device_address_without_a_sub_segment_runs_as_a_repeater() 
     let load = controls.iter().position(|control| control.contains("LdCtrlLoad(")).expect("the router load");
     assert!(controls[load + 1].contains("prop_id: 59") && controls[load + 1].contains("ResourceNotFound"));
 }
+
+// ================================================================================
 // Security proxies
 // ================================================================================
 
@@ -3898,8 +4000,6 @@ fn a_security_proxy_cannot_take_more_groups_than_its_program_holds() {
         Err(crate::BuildError::TableOverflow { table: "security proxy group key" })
     ));
 }
-
-// ================================================================================
 
 // ================================================================================
 // Factory data
