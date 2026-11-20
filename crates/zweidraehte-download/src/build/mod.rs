@@ -35,7 +35,7 @@ pub use expand::parameter_test_matches;
 
 use zweidraehte_ets_files::schema::LoadControl;
 
-use crate::image::Image;
+use crate::image::{Image, Segment};
 use crate::location::{AddressSpace, ResourceLocation};
 use crate::options::DownloadOptions;
 use crate::procedure::{Control, Procedure, ProcedureError};
@@ -390,6 +390,37 @@ impl<'a> Context<'a> {
         self.input.profile.resource(name, self.input.access, Some(self.style))
     }
 
+    /// Factory image declared by the first application's hardware, if available.
+    fn factory(&self) -> Option<&'a crate::factory::FactoryImage> {
+        self.first().factory.as_deref()
+    }
+
+    /// Whether `location` is where the device keeps its group object
+    /// table: the place the mask gives it, or the address in memory the
+    /// program gives it.
+    fn is_object_table(&self, location: &ResourceLocation) -> bool {
+        let of_mask =
+            self.input.profile.remote_resource(ResourceName::GroupObjectTable).and_then(|table| table.location);
+        let of_program = self.first().tables.objects.as_ref().map(|table| table.location);
+        of_mask == Some(*location)
+            || (location.space() == AddressSpace::StandardMemory && of_program == Some(*location))
+    }
+
+    /// Create an undefined property segment at `location`. Use factory bytes as its
+    /// background when available, otherwise zeros. The segment is at least `size`
+    /// bytes and grows to fit any longer factory data.
+    fn property_canvas(&self, location: ResourceLocation, size: u32) -> Segment {
+        let held = self.factory().and_then(|factory| factory.image.iter().find(|held| *held.location() == location));
+
+        let Some(held) = held else { return Segment::canvas(location, size) };
+
+        let mut data = held.data().to_vec();
+        data.resize(data.len().max(size as usize), 0);
+
+        let undefined = vec![0; data.len()];
+        Segment::new(location, data, Some(undefined)).expect("data and mask have one size")
+    }
+
     /// Move an indexed property location of an application object into the
     /// application space, as every image location of one is kept.
     fn image_location(&self, location: ResourceLocation) -> ResourceLocation {
@@ -480,7 +511,13 @@ mod digest_tests {
         let mut end = procedure.end();
         procedure.insert(
             &mut end,
-            Control::internal(crate::procedure::InternalAction::FactoryDataOptimization { erase_code: 7 }),
+            Control::internal(crate::procedure::InternalAction::FactoryDataOptimization {
+                erase_code: 7,
+                restored: std::sync::Arc::new(crate::factory::Restored {
+                    proof: crate::factory::FactoryProof::None,
+                    segments: vec![Segment::unmasked(ResourceLocation::standard_memory(0x4000), vec![1])],
+                }),
+            }),
         );
 
         let build = Build { procedure: Some(procedure), ..build(&[1, 2]) };

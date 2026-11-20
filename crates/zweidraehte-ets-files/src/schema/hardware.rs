@@ -205,6 +205,14 @@ pub struct Hardware2Program {
     /// schema's zero-to-two reference contract and the hardware capabilities.
     #[serde(rename = "ApplicationProgramRef", default)]
     pub application_program_refs: Vec<ApplicationProgramRef>,
+    /// What a device of this relation holds when it leaves the factory, as
+    /// written (base64 of a compressed image). See [`FactoryImage`].
+    #[serde(rename = "@LoadedImage", default, skip_serializing_if = "Option::is_none")]
+    pub loaded_image: Option<String>,
+    /// The checksums a device reports while it still holds
+    /// [`Self::loaded_image`], as written (base64).
+    #[serde(rename = "@CheckSums", default, skip_serializing_if = "Option::is_none")]
+    pub check_sums: Option<String>,
 }
 
 impl Default for Hardware2Program {
@@ -214,6 +222,8 @@ impl Default for Hardware2Program {
             medium_types: "MT-0".to_string(),
             coupler_capabilities: String::new(),
             application_program_refs: vec![ApplicationProgramRef::default()],
+            loaded_image: None,
+            check_sums: None,
         }
     }
 }
@@ -286,6 +296,21 @@ pub enum HardwareApplicationProgram2 {
     Present { application_program_id: String },
 }
 
+/// What a device holds when it leaves the factory, as a hardware relation
+/// writes it.
+///
+/// A download that returns a device to its factory data need not send what
+/// the device then holds again, and builds its properties and tables on
+/// top of this content instead of on zeros.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactoryImage {
+    /// `Hardware2Program/@LoadedImage`: base64 of the compressed image.
+    pub loaded_image: String,
+    /// `Hardware2Program/@CheckSums`: base64 of the checksums a device
+    /// reports while it holds the image. A relation may write none.
+    pub check_sums: Option<String>,
+}
+
 /// One validated, ordered `Hardware2Program` AP1/AP2 relation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardwareApplicationProgramPairing {
@@ -298,8 +323,15 @@ pub struct HardwareApplicationProgramPairing {
     pub has_individual_address: bool,
     /// `Hardware/@IsPowerLineRepeater`, absent read as `false`.
     pub is_power_line_repeater: bool,
+    /// `Hardware/@IsRFRetransmitter`, absent read as `false`: the hardware
+    /// can retransmit RF frames. Whether a device does is its project's
+    /// to say.
+    pub is_rf_retransmitter: bool,
     /// `Hardware2Program/@CouplerCapabilities`, absent read as none.
     pub coupler_capabilities: Vec<CouplerCapability>,
+    /// The factory image of the bound programs. It need not be this
+    /// relation's own: see [`HardwareKnx::factory_image`].
+    pub factory_image: Option<FactoryImage>,
 }
 
 /// Contradictions in the AP1/AP2 metadata owned by `Hardware.xml`.
@@ -408,6 +440,39 @@ impl HardwareKnx {
         })
     }
 
+    /// The factory image of a device running `application_program_id` and,
+    /// where a relation binds one, `application_program_2_id`.
+    ///
+    /// A factory image belongs to the programs, not to one piece of
+    /// hardware: it is that of the first relation in the document which
+    /// binds the same programs and writes an image at all. The relation a
+    /// product selection names may write none and still has one.
+    pub fn factory_image(
+        &self,
+        application_program_id: &str,
+        application_program_2_id: Option<&str>,
+    ) -> Option<FactoryImage> {
+        self.manufacturer_data
+            .manufacturer
+            .hardware
+            .hardware
+            .iter()
+            .flat_map(|hardware| &hardware.hardware2programs.hardware2programs)
+            .filter(|relation| {
+                let mut bound = relation.application_program_refs.iter().map(|reference| reference.ref_id.as_str());
+                bound.next() == Some(application_program_id) && bound.next() == application_program_2_id
+            })
+            .find_map(|relation| {
+                let loaded_image = relation.loaded_image.as_ref().filter(|image| !image.is_empty())?;
+                Some(FactoryImage { loaded_image: loaded_image.clone(), check_sums: relation.check_sums.clone() })
+            })
+    }
+
+    /// The hardware with this ID, where the document has it.
+    pub fn hardware(&self, hardware_id: &str) -> Option<&Hardware> {
+        self.manufacturer_data.manufacturer.hardware.hardware.iter().find(|hardware| hardware.id == hardware_id)
+    }
+
     /// Resolve one selected AP1 through the ordered references in
     /// `Hardware.xml`.
     ///
@@ -473,7 +538,9 @@ impl HardwareKnx {
                     application_program_2,
                     has_individual_address: hardware.has_individual_address,
                     is_power_line_repeater: hardware.is_power_line_repeater.unwrap_or(false),
+                    is_rf_retransmitter: hardware.is_rf_retransmitter.unwrap_or(false),
                     coupler_capabilities: CouplerCapability::parse_list(&relation.coupler_capabilities),
+                    factory_image: None,
                 });
             } else if rest.iter().any(|reference| reference.ref_id == application_program_id) {
                 secondary_match = Some((hardware.id.clone(), relation.id.clone()));
@@ -492,7 +559,18 @@ impl HardwareKnx {
 
                 return Ok(None);
             }
-            1 => matches.pop().expect("one matching relation remains"),
+            1 => {
+                let mut pairing = matches.pop().expect("one matching relation remains");
+
+                let second = match &pairing.application_program_2 {
+                    HardwareApplicationProgram2::Present { application_program_id } => Some(application_program_id),
+                    HardwareApplicationProgram2::Absent => None,
+                };
+
+                pairing.factory_image = self.factory_image(application_program_id, second.map(String::as_str));
+
+                pairing
+            }
             count => {
                 return Err(HardwareApplicationProgramError::AmbiguousRelation {
                     application_program_id: application_program_id.to_owned(),
@@ -763,6 +841,74 @@ mod tests {
             hardware.resolve_application_program_pairing(AP1, Some("ApplicationProgram")),
             Err(HardwareApplicationProgramError::AmbiguousRelation { count: 2, .. })
         ));
+    }
+
+    #[test]
+    fn the_factory_image_is_that_of_the_first_relation_binding_the_same_programs() {
+        let relation = |id: &str, refs: &[&str], image: &str| {
+            let refs = refs.iter().map(|id| format!(r#"<ApplicationProgramRef RefId="{id}"/>"#)).collect::<String>();
+            format!(r#"<Hardware2Program Id="{id}" MediumTypes="MT-0"{image}>{refs}</Hardware2Program>"#)
+        };
+        let hardware = |id: &str, relations: String| {
+            format!(
+                r#"<Hardware Id="{id}" Name="Hardware" SerialNumber="1" VersionNumber="1" HasIndividualAddress="true" HasApplicationProgram="true"><Products><Product Id="{id}_P-1" Text="Fixture" OrderNumber="F-1" IsRailMounted="false" DefaultLanguage="en-US"/></Products><Hardware2Programs>{relations}</Hardware2Programs></Hardware>"#
+            )
+        };
+        let xml = format!(
+            r#"<KNX {ROOT}><ManufacturerData><Manufacturer RefId="M-00FA"><Hardware>{}{}</Hardware></Manufacturer></ManufacturerData></KNX>"#,
+            // The first hardware binds the program and writes no image, or
+            // an empty one.
+            hardware(
+                "M-00FA_H-1",
+                relation("M-00FA_H-1_HP-1", &[AP1], "") + &relation("M-00FA_H-1_HP-2", &[AP1], r#" LoadedImage="""#)
+            ),
+            // The second writes one for the program with a second program,
+            // then two for the program alone.
+            hardware(
+                "M-00FA_H-2",
+                relation("M-00FA_H-2_HP-1", &[AP1, AP2], r#" LoadedImage="BOTH""#)
+                    + &relation("M-00FA_H-2_HP-2", &[AP1], r#" LoadedImage="FIRST" CheckSums="SUMS""#)
+                    + &relation("M-00FA_H-2_HP-3", &[AP1], r#" LoadedImage="LATER""#)
+            ),
+        );
+        let document: HardwareKnx = crate::xml::from_str(&xml).expect("hardware fixture parses");
+
+        let alone = FactoryImage { loaded_image: "FIRST".into(), check_sums: Some("SUMS".into()) };
+        assert_eq!(document.factory_image(AP1, None), Some(alone.clone()));
+        assert_eq!(
+            document.factory_image(AP1, Some(AP2)),
+            Some(FactoryImage { loaded_image: "BOTH".into(), check_sums: None })
+        );
+        assert_eq!(document.factory_image(AP2, None), None);
+
+        // A relation that writes no image of its own still has the one of
+        // its programs.
+        let selected = document
+            .resolve_application_program_pairing_in_relation("M-00FA_H-1", "M-00FA_H-1_HP-1", AP1, None)
+            .expect("the relation resolves")
+            .expect("the relation binds the program");
+
+        assert_eq!(selected.factory_image, Some(alone));
+    }
+
+    #[test]
+    fn the_pairing_reports_hardware_that_can_retransmit_rf_frames() {
+        for (attribute, can) in
+            [("", false), (r#" IsRFRetransmitter="false""#, false), (r#" IsRFRetransmitter="true""#, true)]
+        {
+            let xml = format!(
+                r#"<KNX {ROOT}><ManufacturerData><Manufacturer RefId="M-00FA"><Hardware><Hardware Id="M-00FA_H-1" Name="Hardware" SerialNumber="1" VersionNumber="1" HasIndividualAddress="true" HasApplicationProgram="true"{attribute}><Products><Product Id="M-00FA_H-1_P-1" Text="Fixture" OrderNumber="F-1" IsRailMounted="false" DefaultLanguage="en-US"/></Products><Hardware2Programs><Hardware2Program Id="M-00FA_H-1_HP-1" MediumTypes="MT-2"><ApplicationProgramRef RefId="{AP1}"/></Hardware2Program></Hardware2Programs></Hardware></Hardware></Manufacturer></ManufacturerData></KNX>"#
+            );
+            let document: HardwareKnx = crate::xml::from_str(&xml).expect("hardware fixture parses");
+
+            let pairing = document
+                .resolve_application_program_pairing(AP1, None)
+                .expect("the relation resolves")
+                .expect("the relation binds the program");
+
+            assert_eq!(pairing.is_rf_retransmitter, can, "{attribute}");
+            assert!(document.hardware("M-00FA_H-1").is_some() && document.hardware("M-00FA_H-2").is_none());
+        }
     }
 
     #[test]

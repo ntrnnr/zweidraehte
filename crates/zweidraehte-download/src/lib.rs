@@ -23,6 +23,7 @@
 pub mod access;
 pub mod build;
 mod error;
+pub mod factory;
 mod image;
 pub mod interp;
 pub mod load;

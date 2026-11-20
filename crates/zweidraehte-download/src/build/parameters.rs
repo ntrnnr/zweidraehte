@@ -211,12 +211,18 @@ fn covering_segment(
     let canvas = if in_property {
         let width = u32::from(context.profile().property_element_size(&location)).max(1);
         let end = (location.start() + length).div_ceil(width) * width;
-        Segment::canvas(location.with_start(0), end)
+
+        // A field inside a property builds on what the device holds there
+        // from the factory. A field at the property's very start builds
+        // on zeros.
+        match location.start() {
+            0 => Segment::canvas(location, end),
+            _ => context.property_canvas(location.with_start(0), end),
+        }
     } else {
         Segment::canvas(location, length)
     };
 
-    // TODO: background bytes from an ex-factory property image.
     context.image.merge(canvas);
     context
         .image

@@ -140,7 +140,8 @@ pub(super) fn add_code_segments(context: &mut Context<'_>) -> Result<(), BuildEr
 fn property_canvases(context: &mut Context<'_>) {
     let Some(procedure) = &context.procedure else { return };
 
-    let mut canvases = Vec::new();
+    let mut stamps = Vec::new();
+    let mut written = Vec::new();
     let mut writes: BTreeMap<(ResourceLocation, u16, u16), usize> = BTreeMap::new();
     let mut declarations: Vec<(ResourceLocation, &str)> = Vec::new();
 
@@ -152,7 +153,7 @@ fn property_canvases(context: &mut Context<'_>) {
                 };
 
                 let end = u32::from(load.start_element.unwrap_or(1)) + u32::from(load.count.unwrap_or(1)) - 1;
-                canvases.push((location, end * 8));
+                stamps.push((location, end * 8));
             }
             Some(LoadControl::LdCtrlWriteProp(write)) => {
                 let Some(location) =
@@ -201,13 +202,19 @@ fn property_canvases(context: &mut Context<'_>) {
         }
 
         if width != 0 && end != 0 {
-            canvases.push((location, width * end));
+            written.push((location, width * end));
         }
     }
 
-    // TODO: background bytes from an ex-factory property image.
-    for (location, size) in canvases {
+    for (location, size) in stamps {
         context.image.merge(Segment::canvas(context.image_location(location), size));
+    }
+
+    // A property the procedure writes starts from what the device holds
+    // there from the factory.
+    for (location, size) in written {
+        let canvas = context.property_canvas(context.image_location(location), size);
+        context.image.merge(canvas);
     }
 }
 

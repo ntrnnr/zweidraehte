@@ -6,6 +6,7 @@ use zweidraehte_ets_files::schema::{LdCtrlLoadImageMem, LdCtrlLoadImageRelMem, L
 use super::property::selector;
 use super::{Context, Failure, Outcome, TABLE_REFERENCE};
 use crate::access::{DeviceManagement, MemorySpace, ObjectSelector};
+use crate::factory::FactoryProof;
 use crate::location::{AddressSpace, ImageRange, ResourceLocation};
 
 /// How a memory write is verified.
@@ -320,7 +321,119 @@ impl<D: DeviceManagement> Context<'_, '_, D> {
             let from = range.location.start().saturating_sub(location.start()) as usize;
             let to = ((range.location.start() + range.size).saturating_sub(location.start()) as usize).min(data.len());
             let valid = mask.get_or_insert_with(|| vec![0xFF; data.len()]);
-            skip_fill_runs(data, valid, from, to, *fill, threshold);
+            skip_runs(valid, from, to, threshold, |index| data[index] == *fill);
+        }
+    }
+
+    /// Minimum run worth omitting from a write. Shorter gaps cost less to transmit
+    /// than an extra write request.
+    fn shortest_skipped_run(&self) -> usize {
+        usize::from(self.target.max_apdu().saturating_sub(7).min(31))
+    }
+
+    /// Leave out of memory written at `location` what the device holds
+    /// there from the factory. Factory data counts where it starts inside
+    /// the written range.
+    fn skip_held_memory(&self, location: &ResourceLocation, data: &[u8], mask: &mut Option<Vec<u8>>) {
+        let memory = matches!(
+            location.space(),
+            AddressSpace::StandardMemory | AddressSpace::RelativeMemory | AddressSpace::RelativeMemoryByObjectType
+        );
+        if !memory {
+            return;
+        }
+
+        let threshold = self.shortest_skipped_run();
+
+        for (held_at, held) in &self.held {
+            let Some(from) = held_at.start().checked_sub(location.start()).map(|from| from as usize) else { continue };
+
+            if !held_at.same_address_space(location) || from >= data.len() {
+                continue;
+            }
+
+            let to = (from + held.len()).min(data.len());
+            let valid = mask.get_or_insert_with(|| vec![0xFF; data.len()]);
+            skip_runs(valid, from, to, threshold, |index| data[index] == held[index - from]);
+        }
+    }
+
+    /// Leave out of a property written at `location` what the device holds
+    /// there from the factory, and complete from it what the image defines
+    /// only in part. `element` is the octets of one element.
+    ///
+    /// A property is written in whole elements, so unlike memory it is
+    /// left out only as a whole. Where it differs, the factory data fills
+    /// what the image leaves open and would otherwise have to be read from
+    /// the device first: the undefined bits of a byte, the undefined bytes
+    /// of an element that has defined ones, and undefined runs too short
+    /// to write around.
+    pub(super) fn skip_held_property(
+        &self,
+        location: &ResourceLocation,
+        data: &mut [u8],
+        mask: &mut Option<Vec<u8>>,
+        element: usize,
+    ) {
+        let Some((_, held)) = self.held.iter().find(|(held_at, _)| held_at == location) else { return };
+
+        // Factory data that ends before the write says nothing of the rest.
+        let held = |index: usize| held.get(index).copied();
+
+        let valid = |mask: &Option<Vec<u8>>, index: usize| mask.as_ref().map_or(0xFF, |mask| mask[index]);
+        if (0..data.len()).all(|index| valid(mask, index) == 0 || held(index) == Some(data[index])) {
+            *mask = Some(vec![0; data.len()]);
+
+            return;
+        }
+
+        // Only an image that defines the range in part has anything to
+        // complete.
+        let partly = |mask: &&mut Vec<u8>| mask.iter().any(|byte| *byte != 0xFF) && mask.iter().any(|byte| *byte != 0);
+
+        let Some(mask) = mask.as_mut().filter(partly) else { return };
+
+        let fill = |data: &mut [u8], mask: &mut [u8], index: usize| {
+            if let Some(held) = held(index) {
+                data[index] = (data[index] & mask[index]) | (held & !mask[index]);
+                mask[index] = 0xFF;
+            }
+        };
+
+        for index in 0..data.len() {
+            if mask[index] != 0 && mask[index] != 0xFF {
+                fill(data, mask, index);
+            }
+        }
+
+        if element > 1 {
+            for start in (0..data.len()).step_by(element) {
+                let end = (start + element).min(data.len());
+
+                if mask[start..end].contains(&0) && mask[start..end].iter().any(|byte| *byte != 0) {
+                    (start..end).for_each(|index| fill(data, mask, index));
+                }
+            }
+        }
+
+        let threshold = self.shortest_skipped_run();
+        let mut start = 0;
+
+        while start < data.len() {
+            if mask[start] != 0 {
+                start += 1;
+
+                continue;
+            }
+
+            let end = (start..data.len()).find(|index| mask[*index] != 0).unwrap_or(data.len());
+
+            // An undefined run up to the end is simply not written.
+            if end < data.len() && end - start < threshold {
+                (start..end).for_each(|index| fill(data, mask, index));
+            }
+
+            start = end;
         }
     }
 
@@ -344,25 +457,68 @@ impl<D: DeviceManagement> Context<'_, '_, D> {
     }
 }
 
-/// Clear the validity of runs of `fill` in `data[from..to]`: a run at
-/// either end of the range, and inner runs of at least `threshold` bytes.
-fn skip_fill_runs(data: &[u8], mask: &mut [u8], from: usize, to: usize, fill: u8, threshold: usize) {
+/// Clear the validity of the runs in `from..to` whose bytes the device
+/// `holds` already: a run at either end of the range, and inner runs of at
+/// least `threshold` bytes.
+fn skip_runs(mask: &mut [u8], from: usize, to: usize, threshold: usize, holds: impl Fn(usize) -> bool) {
     let mut start = from;
 
     while start < to {
-        if data[start] != fill {
+        if !holds(start) {
             start += 1;
 
             continue;
         }
 
-        let end = (start..to).find(|index| data[*index] != fill).unwrap_or(to);
+        let end = (start..to).find(|index| !holds(*index)).unwrap_or(to);
 
         if start == from || end == to || end - start >= threshold.max(1) {
             mask[start..end].fill(0);
         }
 
         start = end;
+    }
+}
+
+/// Whether the device shows that it holds its factory data, after a master
+/// reset with `erase_code` returned it there. A device that does not
+/// answer the question does not.
+pub(super) async fn holds_factory_data<D: DeviceManagement>(
+    context: &mut Context<'_, '_, D>,
+    proof: &FactoryProof,
+    erase_code: u8,
+) -> Outcome<bool> {
+    match proof {
+        FactoryProof::None => Ok(true),
+        FactoryProof::Checksums(stamp) => {
+            context.target.connect().await?;
+            Ok(crate::load::holds_stamp(context.target.device, stamp).await)
+        }
+        FactoryProof::Values(values) => {
+            context.target.connect().await?;
+
+            for (location, expected) in values {
+                let Ok(read) = context.target.read_resource(location, expected.len() as u32).await else {
+                    return Ok(false);
+                };
+
+                // A value of four octets is two checksums: of the
+                // parameters, then of the links. A reset of one part proves
+                // only its own, and a reset of both is taken at its word.
+                let proven = match (expected.len(), erase_code) {
+                    (4, 5) => read.get(..2) == Some(&expected[..2]),
+                    (4, 6) => read.get(2..) == Some(&expected[2..]),
+                    (4, _) => true,
+                    _ => read == *expected,
+                };
+                if !proven {
+                    return Ok(false);
+                }
+            }
+
+            Ok(true)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -392,6 +548,7 @@ pub(super) async fn write_mem<D: DeviceManagement>(
 
     if from_image(write.inline_data.as_deref(), write.size) {
         context.skip_fills(&location, &data, &mut mask);
+        context.skip_held_memory(&location, &data, &mut mask);
     }
 
     let policy = write_mem_policy(context, write.verify, space);
@@ -420,7 +577,11 @@ pub(super) async fn write_image_range<D: DeviceManagement>(
 ) -> Outcome {
     let location = ResourceLocation::standard_memory(address);
 
-    let Some((data, mask)) = select_data(context, &location, size, None)? else { return Ok(()) };
+    let Some((data, mut mask)) = select_data(context, &location, size, None)? else { return Ok(()) };
+
+    // It is a write from the image like any other.
+    context.skip_fills(&location, &data, &mut mask);
+    context.skip_held_memory(&location, &data, &mut mask);
 
     let policy = write_mem_policy(context, true, MemorySpace::Standard);
     context.write_memory(MemorySpace::Standard, address, &data, mask.as_deref(), policy).await
@@ -441,6 +602,7 @@ pub(super) async fn write_rel_mem<D: DeviceManagement>(
 
     if from_image(write.inline_data.as_deref(), write.size) {
         context.skip_fills(&location, &data, &mut mask);
+        context.skip_held_memory(&location, &data, &mut mask);
     }
 
     // A write with nothing valid neither locates nor reads the base.

@@ -40,6 +40,7 @@ mod path_apdu;
 mod security;
 mod unload;
 
+pub(crate) use differential::verify as holds_stamp;
 pub use differential::{DifferentialRecord, DownloadStamp, ObjectStamp, SegmentStamp};
 pub use path_apdu::ApduRestriction;
 pub use unload::{UnloadRequest, unload_device};

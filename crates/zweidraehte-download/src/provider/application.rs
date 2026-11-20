@@ -39,6 +39,9 @@ pub struct Application {
     /// the program names one. A program whose image fills the device's
     /// hardware type says the same there; this is for those without.
     pub hardware_type: Option<Vec<u8>>,
+    /// Initial factory contents declared by the hardware for this program, if
+    /// available.
+    pub factory: Option<std::sync::Arc<crate::factory::FactoryImage>>,
     /// Stored values in write order. Only the first application is
     /// configurable; the second's list is empty.
     pub parameters: Vec<Parameter>,
@@ -230,6 +233,22 @@ impl Application {
             })
             .transpose()?;
 
+        let decode = |authored: &str, what: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(authored)
+                .map_err(|error| ProviderError::ProductData(format!("the factory {what}: {error}")))
+        };
+        let factory = product
+            .factory_image()
+            .map(|authored| {
+                let image = decode(&authored.loaded_image, "image")?;
+                let check_sums = authored.check_sums.as_deref().map(|sums| decode(sums, "checksums")).transpose()?;
+                crate::factory::FactoryImage::decode(&image, check_sums.as_deref())
+                    .map(std::sync::Arc::new)
+                    .map_err(|error| ProviderError::ProductData(error.to_string()))
+            })
+            .transpose()?;
+
         Ok(Self {
             id: product.id().to_owned(),
             identity: product.application_identity(),
@@ -247,6 +266,7 @@ impl Application {
             options: product.programming_options().clone(),
             coupler_capabilities: product.coupler_capabilities().to_vec(),
             hardware_type,
+            factory,
             parameters: Vec::new(),
         })
     }

@@ -165,6 +165,9 @@ pub struct TopologyConfiguration {
     pub pl_repeater_in_domain: bool,
     /// The device itself is a PL110 repeater.
     pub pl_repeater: bool,
+    /// Retransmitter setting for hardware that supports RF retransmission. `None`
+    /// skips the configuration write on unsupported hardware.
+    pub rf_retransmitter: Option<bool>,
     /// The sub-segment the device couples to its line, when it is a segment
     /// coupler.
     pub segment_coupler: Option<SegmentCouplerConfiguration>,

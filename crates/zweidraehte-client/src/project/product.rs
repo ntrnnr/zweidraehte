@@ -456,6 +456,9 @@ fn topology_configuration(
         ip,
         pl_repeater_in_domain,
         pl_repeater: product.hardware_power_line_repeater().unwrap_or(false),
+        // TODO: a project's switch that makes capable hardware retransmit;
+        // until a project has one, such hardware is told not to.
+        rf_retransmitter: product.hardware_rf_retransmitter().unwrap_or(false).then_some(false),
         segment_coupler,
     })
 }

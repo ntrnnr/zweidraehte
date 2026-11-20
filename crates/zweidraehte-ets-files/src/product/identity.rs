@@ -51,7 +51,11 @@ impl Serialize for ProductIdentity<'_> {
             // A repeater shapes the power-line configuration byte only
             // through the installation's topology, which carries it.
             hardware_power_line_repeater: _,
+            // So does hardware that can retransmit RF frames: the topology
+            // says what the device is told.
+            hardware_rf_retransmitter: _,
             coupler_capabilities,
+            factory_image,
             load_procedure_style,
             application_identity,
             supports_data_secure,
@@ -128,6 +132,12 @@ impl Serialize for ProductIdentity<'_> {
         // none, so that every other product keeps the identity it had.
         if !coupler_capabilities.is_empty() {
             map.serialize_entry("coupler_capabilities", coupler_capabilities)?;
+        }
+
+        // It is the background of what a download builds and decides what
+        // one leaves out. Left out where there is none, as above.
+        if let Some(crate::schema::FactoryImage { loaded_image, check_sums }) = factory_image {
+            map.serialize_entry("factory_image", &(loaded_image, check_sums))?;
         }
 
         map.serialize_entry("programming_options", &OptionsIdentity(programming_options))?;

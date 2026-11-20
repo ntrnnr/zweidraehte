@@ -1001,9 +1001,16 @@ pub struct ProductData {
     /// `Hardware/@IsPowerLineRepeater` of the bound relation. `None` until a
     /// relation is bound.
     hardware_power_line_repeater: Option<bool>,
+    /// `Hardware/@IsRFRetransmitter` of the bound relation. `None` until a
+    /// relation is bound.
+    hardware_rf_retransmitter: Option<bool>,
     /// `Hardware2Program/@CouplerCapabilities` of the bound relation. Empty
     /// until a relation is bound, and for a relation that names none.
     coupler_capabilities: Vec<crate::schema::CouplerCapability>,
+    /// What a device of the bound programs holds when it leaves the
+    /// factory. `None` until a relation is bound, and for programs no
+    /// relation writes an image for.
+    factory_image: Option<crate::schema::FactoryImage>,
     /// Whether the product supplies a whole procedure (System 7) or
     /// fragments the mask template merges (System B).
     load_procedure_style: LoadProcedureStyle,
@@ -1345,6 +1352,30 @@ impl ProductData {
     /// Bind the selected relation's `CouplerCapabilities`.
     pub fn bind_coupler_capabilities(mut self, capabilities: Vec<crate::schema::CouplerCapability>) -> Self {
         self.coupler_capabilities = capabilities;
+        self
+    }
+
+    /// What a device of the bound programs holds when it leaves the
+    /// factory, as its hardware document writes it.
+    pub fn factory_image(&self) -> Option<&crate::schema::FactoryImage> {
+        self.factory_image.as_ref()
+    }
+
+    /// Bind the factory image of the bound programs.
+    pub fn bind_factory_image(mut self, factory_image: Option<crate::schema::FactoryImage>) -> Self {
+        self.factory_image = factory_image;
+        self
+    }
+
+    /// Whether the bound hardware can retransmit RF frames. `None` means
+    /// no hardware relation is bound.
+    pub fn hardware_rf_retransmitter(&self) -> Option<bool> {
+        self.hardware_rf_retransmitter
+    }
+
+    /// Bind the selected hardware's `IsRFRetransmitter`.
+    pub fn bind_hardware_rf_retransmitter(mut self, is_rf_retransmitter: bool) -> Self {
+        self.hardware_rf_retransmitter = Some(is_rf_retransmitter);
         self
     }
 
@@ -1734,7 +1765,9 @@ impl ProductData {
             secondary_application: None,
             hardware_individual_address: None,
             hardware_power_line_repeater: None,
+            hardware_rf_retransmitter: None,
             coupler_capabilities: Vec::new(),
+            factory_image: None,
             load_procedure_style: LoadProcedureStyle::from_mtxml(&program.load_procedure_style)?,
             application_identity: extract_application_identity(program),
             supports_data_secure: program.is_secure_enabled.unwrap_or(false),

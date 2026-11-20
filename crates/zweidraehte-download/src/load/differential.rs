@@ -93,7 +93,7 @@ impl ObjectStamp {
 
 /// Whether the device still holds what `stamp` was recorded for. A device
 /// that refuses a table, or reports another number of rows, does not.
-pub(super) async fn verify<D: DeviceManagement>(device: &mut D, stamp: &DownloadStamp) -> bool {
+pub(crate) async fn verify<D: DeviceManagement>(device: &mut D, stamp: &DownloadStamp) -> bool {
     for object in &stamp.objects {
         let Ok(count) = u16::try_from(object.segments.len()) else { return false };
 

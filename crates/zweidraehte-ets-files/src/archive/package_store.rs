@@ -2901,6 +2901,17 @@ fn load_selected_product<R: Read + Seek>(
     })?;
     let document = read_application_document(archive, applications, id)?;
 
+    // The index keeps what a leaf's own relation says. The factory image
+    // may be another relation's, so the hardware document is asked; and
+    // once it is read, it answers what the index was never given.
+    let hardware = read_hardware_document(archive, &applications[id])?;
+    let factory_image =
+        hardware.as_ref().and_then(|hardware| hardware.factory_image(id, leaf.application_program_2_id()));
+    let is_rf_retransmitter = hardware
+        .as_ref()
+        .and_then(|document| document.hardware(&leaf.hardware_id))
+        .and_then(|hardware| hardware.is_rf_retransmitter)
+        .unwrap_or(false);
     let relation = ApplicationProgramRelation {
         catalog_item_id: Some(leaf.selector.catalog_item_id.clone()),
         product_id: Some(leaf.product_id.clone()),
@@ -2914,13 +2925,35 @@ fn load_selected_product<R: Read + Seek>(
             },
             has_individual_address: leaf.has_individual_address,
             is_power_line_repeater: leaf.is_power_line_repeater,
+            is_rf_retransmitter,
             coupler_capabilities: crate::schema::CouplerCapability::parse_list(&leaf.coupler_capabilities),
+            factory_image,
         },
     };
 
     let master = read_master_data_xml(archive)?;
     let selected = SelectedProduct::from_document(document, Some(relation), master.as_deref())?;
     bind_secondary_application(archive, applications, selected)
+}
+
+/// The hardware document beside the application at `application_path`,
+/// where the package has one.
+fn read_hardware_document<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    application_path: &str,
+) -> Result<Option<HardwareKnx>, PackageStoreError> {
+    let directory = application_path.rsplit_once('/').map_or("", |(directory, _)| directory);
+
+    let path = if directory.is_empty() { "Hardware.xml".to_owned() } else { format!("{directory}/Hardware.xml") };
+    if !archive.file_names().any(|name| name == path) {
+        return Ok(None);
+    }
+
+    let bytes = read_zip_member(archive, &path)?;
+    let xml = std::str::from_utf8(&bytes).map_err(|source| ArchiveError::Utf8 { path: path.clone(), source })?;
+    quick_xml::de::from_str(xml.trim_start_matches('\u{feff}'))
+        .map(Some)
+        .map_err(|source| PackageStoreError::Xml { path, source })
 }
 
 /// Bind the selected relation's secondary PEI Program when the package
@@ -3075,6 +3108,7 @@ impl PackageArchive {
     /// Multiple catalogue leaves require `load_product` with an exact item ID.
     pub fn load_application(&self, id: &str) -> Result<SelectedProduct, PackageStoreError> {
         let leaves = self.leaves().filter(|leaf| leaf.application_program_id() == Some(id)).collect::<Vec<_>>();
+
         match leaves.as_slice() {
             [leaf] => return self.load_product(&leaf.selector.catalog_item_id),
             [] => {}
@@ -3085,23 +3119,15 @@ impl PackageArchive {
                 });
             }
         }
+
         let mut archive = self.open_zip()?;
         let document = read_application_document(&mut archive, &self.index.application_programs, id)?;
-        let application_path = &self.index.application_programs[id];
-        let directory = application_path.rsplit_once('/').map_or("", |(directory, _)| directory);
-        let hardware_path =
-            if directory.is_empty() { "Hardware.xml".to_owned() } else { format!("{directory}/Hardware.xml") };
-        let has_hardware = archive.file_names().any(|path| path == hardware_path);
-        let relation = if has_hardware {
-            let bytes = read_zip_member(&mut archive, &hardware_path)?;
-            let xml = std::str::from_utf8(&bytes)
-                .map_err(|source| ArchiveError::Utf8 { path: hardware_path.clone(), source })?;
-            let hardware = quick_xml::de::from_str(xml.trim_start_matches('\u{feff}'))
-                .map_err(|source| PackageStoreError::Xml { path: hardware_path, source })?;
-            resolve_document_application_pairing(&document, &hardware)?
-        } else {
-            None
+
+        let relation = match read_hardware_document(&mut archive, &self.index.application_programs[id])? {
+            Some(hardware) => resolve_document_application_pairing(&document, &hardware)?,
+            None => None,
         };
+
         let master = read_master_data_xml(&mut archive)?;
         let selected = SelectedProduct::from_document(document, relation, master.as_deref())?;
         bind_secondary_application(&mut archive, &self.index.application_programs, selected)

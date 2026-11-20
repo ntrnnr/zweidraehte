@@ -491,7 +491,15 @@ pub(super) async fn write_prop<D: DeviceManagement>(
 
     let inline = write.inline_data.as_deref().map(super::inline).transpose()?;
 
-    let Some((data, mask)) = property_data(context, &location, size, inline) else { return Ok(()) };
+    let Some((mut data, mut mask)) = property_data(context, &location, size, inline) else { return Ok(()) };
+
+    // Whatever the write takes from the image, the device may hold from
+    // the factory already.
+    let first_app = u16::from(context.target.profile.first_app_object_index());
+
+    if let Some((_, in_image)) = context.image.find_either_view(&location, first_app) {
+        context.skip_held_property(&in_image, &mut data, &mut mask, usize::from(width));
+    }
 
     // The RF medium mode (OT 19, PID 51) is read first and only written
     // when it changes.

@@ -90,6 +90,8 @@ impl HardwareGenerator {
                         medium_types: medium_type_from_mask(app.device.mask_version.as_u16()).to_string(),
                         coupler_capabilities: String::new(),
                         application_program_refs: vec![ApplicationProgramRef { ref_id: app_id }],
+                        loaded_image: None,
+                        check_sums: None,
                     }
                 })
                 .collect();

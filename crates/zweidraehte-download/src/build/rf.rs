@@ -13,6 +13,8 @@ const RF: &str = "MT-2";
 const RF_MEDIUM: u16 = 19;
 /// The RF medium object's domain address property.
 const DOMAIN_ADDRESS: u16 = 56;
+/// The RF medium object's retransmitter switch.
+const RETRANSMITTER: u16 = 57;
 
 pub(super) fn add_rf_config_data(context: &mut Context<'_>) -> Result<(), BuildError> {
     let profile = context.profile();
@@ -32,13 +34,13 @@ pub(super) fn add_rf_config_data(context: &mut Context<'_>) -> Result<(), BuildE
     };
 
     let local_medium = context.input.online.local_medium;
+    let retransmitter = context.device().topology.rf_retransmitter;
 
     let Some(procedure) = context.procedure.as_mut() else { return Ok(()) };
 
     // A full load announces the device type: 1 for RF Multi, 0 otherwise.
     // Devices without the property ignore the plain type.
-    // TODO: RF Multi devices, their fast-ack and slow-resender tables and
-    // the retransmitter switch.
+    // TODO: RF Multi devices, their fast-ack and slow-resender tables.
     if full {
         let mut cursor = procedure
             .find_last(|c| {
@@ -67,6 +69,37 @@ pub(super) fn add_rf_config_data(context: &mut Context<'_>) -> Result<(), BuildE
         procedure.insert(&mut cursor, control(LoadControl::LdCtrlWriteProp(write)));
     }
 
+    // What follows is the device's RF configuration. It goes before the
+    // last `Restart`, else the last `Disconnect`, else the last confirmed
+    // `MasterReset`, else to the end. Unlike the usual configuration slot,
+    // a `Disconnect` wins over the reset.
+    let mut cursor = procedure
+        .find_last(Control::is_restart)
+        .or_else(|| procedure.find_last(Control::is_disconnect))
+        .or_else(|| {
+            procedure.find_last(
+                |c| matches!(c.as_record(), Some(LoadControl::LdCtrlMasterReset(reset)) if reset.erase_code == 1),
+            )
+        })
+        .unwrap_or_else(|| procedure.end());
+
+    // Hardware that can retransmit RF frames is told whether it does. A
+    // device that is told not to may lack the switch altogether.
+    if let Some(retransmits) = retransmitter {
+        let write = LdCtrlWriteProp {
+            obj_type: Some(RF_MEDIUM),
+            prop_id: RETRANSMITTER,
+            verify: true,
+            inline_data: Some(if retransmits { "01" } else { "00" }.into()),
+            on_errors: match retransmits {
+                true => Vec::new(),
+                false => vec![OnError { cause: "ResourceNotFound".into(), ignore: Some(true), message_ref: None }],
+            },
+            ..Default::default()
+        };
+        procedure.insert(&mut cursor, control(LoadControl::LdCtrlWriteProp(write)));
+    }
+
     // A device whose secondary medium is RF, configured online from
     // another medium, cannot be given its RF domain over the air; the
     // procedure writes it into the RF medium object instead. An offline
@@ -74,19 +107,6 @@ pub(super) fn add_rf_config_data(context: &mut Context<'_>) -> Result<(), BuildE
     if let (true, false, Some(domain), Some(local)) = (secondary_rf, multi, domain, local_medium)
         && local != Medium::Rf
     {
-        // Before the last `Restart`, else the last `Disconnect`, else the
-        // last confirmed `MasterReset`, else at the end. Unlike the usual
-        // configuration slot, a `Disconnect` wins over the reset.
-        let mut cursor = procedure
-            .find_last(Control::is_restart)
-            .or_else(|| procedure.find_last(Control::is_disconnect))
-            .or_else(|| {
-                procedure.find_last(
-                    |c| matches!(c.as_record(), Some(LoadControl::LdCtrlMasterReset(reset)) if reset.erase_code == 1),
-                )
-            })
-            .unwrap_or_else(|| procedure.end());
-
         let write = LdCtrlWriteProp {
             obj_type: Some(RF_MEDIUM),
             prop_id: DOMAIN_ADDRESS,

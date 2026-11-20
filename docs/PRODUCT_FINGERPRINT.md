@@ -37,6 +37,8 @@ The fixed array layouts are:
 | application_identity | five ID bytes, PEI type |
 | application_program_2 | state (`unbound`, `absent`, `present`), relation or null, secondary ID or null |
 | secondary_application | present only when a secondary PEI Program is bound: that program's complete version-3 identity object |
+| coupler_capabilities | present only when the bound relation names any: the capabilities in a fixed order |
+| factory_image | present only when a relation writes one for the bound programs: the loaded image and the checksums as written (base64), the checksums or null |
 | segments | ID, address, size, memory type, user-memory flag, load machine, bytes, mask |
 | com_objects | number, protocol type code, DPT reference, protocol flags byte |
 | parameters | ID, segment, offset, bit offset, bit width, legacy-always flag, default-seed flag |

@@ -77,7 +77,7 @@ fn row(control: &Control) -> ProcedureRow {
 
     let Some(record) = control.as_record() else {
         let description = match control.as_internal() {
-            Some(InternalAction::FactoryDataOptimization { erase_code }) => {
+            Some(InternalAction::FactoryDataOptimization { erase_code, .. }) => {
                 format!("factory data optimization after erase code {erase_code}")
             }
             Some(other) => format!("{other:?}"),

@@ -932,3 +932,168 @@ fn a_disconnect_inside_a_procedure_closes_a_connection_the_caller_opened() {
     // disconnect ends it, and the comparison connects anew.
     assert_eq!(device.calls, ["connect", "disconnect", "connect", "read Index(0) pid 15 1+1"]);
 }
+
+// ================================================================================
+// Factory data
+// ================================================================================
+
+/// A master reset to factory data and the step that follows it: the device
+/// then holds `segments`, once it has shown `proof`.
+fn reset_to(proof: crate::factory::FactoryProof, segments: Vec<Segment>) -> Vec<Control> {
+    use zweidraehte_ets_files::schema::LdCtrlMasterReset;
+
+    let reset = LdCtrlMasterReset { erase_code: 7, channel_number: 0, ..Default::default() };
+    vec![
+        Control::record(LoadControl::LdCtrlMasterReset(reset)).expect("a valid record"),
+        Control::internal(InternalAction::FactoryDataOptimization {
+            erase_code: 7,
+            restored: std::sync::Arc::new(crate::factory::Restored { proof, segments }),
+        }),
+    ]
+}
+
+/// Forty octets of image at 200h, all the image's own, and what the device
+/// holds there from the factory. They agree in five octets at the start,
+/// four at 10, ten at 20 and four at the end.
+fn image_and_factory_memory() -> (Image, Segment) {
+    let location = ResourceLocation::standard_memory(0x200);
+    let held = vec![0xAA; 40];
+    let mut data = held.clone();
+
+    for differing in [5..10, 14..20, 30..36] {
+        data[differing].fill(0x11);
+    }
+
+    let mut image = Image::new();
+    image.add(Segment::unmasked(location, data)).expect("one segment cannot overlap");
+    (image, Segment::unmasked(location, held))
+}
+
+/// Run `before`, then an unverified write of the forty octets, and return
+/// the offsets the device was written at.
+fn offsets_written(before: Vec<Control>, device: &mut Recording) -> Vec<u32> {
+    let (mut image, _) = image_and_factory_memory();
+    let mut write = write_mem(0x200, 40, None);
+
+    if let LoadControl::LdCtrlWriteMem(write) = &mut write {
+        write.verify = false;
+    }
+
+    let mut controls = before;
+    controls.push(Control::record(write).expect("a valid record"));
+    run(&Procedure::from_controls(controls), &mut image, "MV-0012", device).expect("the procedure runs");
+    device.memory.keys().filter(|address| (0x200..0x228).contains(*address)).map(|address| address - 0x200).collect()
+}
+
+#[test]
+fn a_write_after_a_reset_to_factory_data_leaves_out_what_the_device_holds() {
+    let (_, held) = image_and_factory_memory();
+
+    // A standard frame carries eight octets of such a write, so an equal
+    // run of fewer inside the data goes along; at either end any run is
+    // left out.
+    let written = offsets_written(reset_to(crate::factory::FactoryProof::None, vec![held]), &mut Recording::default());
+
+    assert_eq!(written, (5..20).chain(30..36).collect::<Vec<u32>>());
+
+    // Without the reset nothing is known of the device.
+    assert_eq!(offsets_written(Vec::new(), &mut Recording::default()), (0..40).collect::<Vec<u32>>());
+}
+
+#[test]
+fn factory_data_counts_only_once_the_device_has_shown_its_checksums() {
+    use crate::load::{DownloadStamp, ObjectStamp, SegmentStamp};
+
+    let (_, held) = image_and_factory_memory();
+
+    // Object 3 has a protected segment with checksum 1D5Fh and an
+    // unprotected one, whose checksum says nothing.
+    let stamp = DownloadStamp {
+        objects: vec![ObjectStamp {
+            object_index: 3,
+            segments: vec![SegmentStamp { protected: true, checksum: 0x1D5F }, SegmentStamp {
+                protected: false,
+                checksum: 0,
+            }],
+        }],
+    };
+    let table = |checksum: [u8; 2]| {
+        let mut rows = vec![0, 0, 0, 40, 0, 0, checksum[0], checksum[1]];
+        rows.extend([0, 0, 0, 8, 1, 0, 0x77, 0x77]);
+        HashMap::from([((3, 27), rows)])
+    };
+    let proof = || reset_to(crate::factory::FactoryProof::Checksums(stamp.clone()), vec![held.clone()]);
+
+    let mut holding = Recording { properties: table([0x1D, 0x5F]), ..Default::default() };
+    assert_eq!(offsets_written(proof(), &mut holding), (5..20).chain(30..36).collect::<Vec<u32>>());
+    assert!(holding.calls.contains(&"read Index(3) pid 27 1+2".to_owned()), "{:?}", holding.calls);
+
+    // Another checksum, or no table at all: the device may hold anything.
+    let mut changed = Recording { properties: table([0x1D, 0x60]), ..Default::default() };
+    assert_eq!(offsets_written(proof(), &mut changed), (0..40).collect::<Vec<u32>>());
+    assert_eq!(offsets_written(proof(), &mut Recording::default()), (0..40).collect::<Vec<u32>>());
+
+    // A proof that cannot be checked never holds.
+    let unverifiable = reset_to(crate::factory::FactoryProof::Unverifiable, vec![held.clone()]);
+    assert_eq!(offsets_written(unverifiable, &mut Recording::default()), (0..40).collect::<Vec<u32>>());
+}
+
+#[test]
+fn a_property_the_device_holds_from_the_factory_is_left_out_or_completed_from_it() {
+    let location = ResourceLocation::system_property(0, 200, 0);
+    let write = || {
+        LoadControl::LdCtrlWriteProp(zweidraehte_ets_files::schema::LdCtrlWriteProp {
+            obj_idx: Some(0),
+            prop_id: 200,
+            count: Some(4),
+            ..Default::default()
+        })
+    };
+    let calls = |image: Segment, held: Option<Vec<u8>>| {
+        let mut controls = match held {
+            Some(held) => reset_to(crate::factory::FactoryProof::None, vec![Segment::unmasked(location, held)]),
+            None => Vec::new(),
+        };
+
+        controls.extend(with_declared("PDT_UNSIGNED_CHAR", 200, write()).into_controls());
+
+        let mut device = Recording { properties: HashMap::from([((0, 200), vec![9; 4])]), ..Default::default() };
+        let mut built = Image::new();
+        built.add(image).expect("one segment cannot overlap");
+        run(&Procedure::from_controls(controls), &mut built, "MV-07B0", &mut device).expect("the write runs");
+        device.calls.into_iter().filter(|call| call.contains("pid 200")).collect::<Vec<_>>()
+    };
+
+    // What the image defines is what the device holds: nothing is sent.
+    let equal = Segment::new(location, vec![1, 2, 0, 4], Some(vec![0xFF, 0xFF, 0, 0xFF])).unwrap();
+    assert_eq!(calls(equal, Some(vec![1, 2, 3, 4])), [] as [&str; 0]);
+
+    // The image differs in its second octet and leaves the third open. The
+    // open octet is the factory's, so the device is not asked for it.
+    let partly = || Segment::new(location, vec![1, 7, 0, 4], Some(vec![0xFF, 0xFF, 0, 0xFF])).unwrap();
+    assert_eq!(calls(partly(), Some(vec![1, 2, 3, 4])), ["write Index(0) pid 200 1+4 01070304 false"]);
+
+    // Without factory data the open octet is read from the device first.
+    assert_eq!(calls(partly(), None), ["read Index(0) pid 200 1+4", "write Index(0) pid 200 1+4 01070904 false"]);
+
+    // Factory data that ends before the write says nothing of the rest:
+    // the last octet differs from nothing known, so all of it is sent.
+    let whole = Segment::unmasked(location, vec![1, 2, 3, 4]);
+    assert_eq!(calls(whole, Some(vec![1, 2, 3])), ["write Index(0) pid 200 1+4 01020304 false"]);
+}
+
+#[test]
+fn factory_data_proven_by_a_value_counts_while_the_device_reports_that_value() {
+    let (_, held) = image_and_factory_memory();
+    let proof = || {
+        let values = vec![(ResourceLocation::standard_memory(0x300), vec![0xC0, 0xDE, 0x01])];
+        reset_to(crate::factory::FactoryProof::Values(values), vec![held.clone()])
+    };
+    let reporting = |value: [u8; 3]| Recording { memory: (0x300..).zip(value).collect(), ..Default::default() };
+
+    assert_eq!(
+        offsets_written(proof(), &mut reporting([0xC0, 0xDE, 0x01])),
+        (5..20).chain(30..36).collect::<Vec<u32>>()
+    );
+    assert_eq!(offsets_written(proof(), &mut reporting([0xC0, 0xDE, 0x02])), (0..40).collect::<Vec<u32>>());
+}

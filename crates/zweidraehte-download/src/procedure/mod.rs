@@ -37,9 +37,9 @@ pub enum ProcedureError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InternalAction {
-    /// After a master reset with this erase code, register the factory image
-    /// as known device content.
-    FactoryDataOptimization { erase_code: u8 },
+    /// Erase code that restores factory contents. Once the device confirms the
+    /// reset, writes matching known factory data can be skipped.
+    FactoryDataOptimization { erase_code: u8, restored: std::sync::Arc<crate::factory::Restored> },
     /// Report a credential to the project after it has been written.
     ReportCredential(CredentialReport),
     /// From here on, `failure` on the controls of `scope` does not stop the
@@ -62,7 +62,10 @@ impl InternalAction {
     /// changes, then its arguments.
     pub(crate) fn digest_fields(&self) -> (&'static str, Vec<u8>) {
         match self {
-            Self::FactoryDataOptimization { erase_code } => ("factory-data-optimization", vec![*erase_code]),
+            // What the reset restores follows from the product, which a
+            // project identifies apart from a build: the erase code alone
+            // keeps the digests of builds stored so far.
+            Self::FactoryDataOptimization { erase_code, .. } => ("factory-data-optimization", vec![*erase_code]),
             Self::ReportCredential(report) => ("report-credential", match report {
                 CredentialReport::IpRoutingBackboneKey => b"ip-routing-backbone-key".to_vec(),
                 CredentialReport::DeviceAuthenticationKey => b"device-authentication-key".to_vec(),

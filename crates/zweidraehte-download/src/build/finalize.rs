@@ -4,7 +4,10 @@ use zweidraehte_ets_files::schema::{LdCtrlMasterReset, LdCtrlWriteMem, LoadContr
 
 use super::{BuildError, Context, control};
 use crate::location::{AddressSpace, ResourceLocation};
-use crate::procedure::{Control, Procedure};
+use std::sync::Arc;
+
+use crate::factory::Restored;
+use crate::procedure::{Control, InternalAction, Procedure};
 use crate::profile::{ResourceFlavour, ResourceName};
 use crate::{AppliesTo, Image, Segment};
 
@@ -45,6 +48,15 @@ pub(super) fn finalize_procedure(context: &mut Context<'_>) -> Result<(), BuildE
         }
     });
 
+    // Step 4 asks the context which factory segments are the object table.
+    let factory = context.factory();
+    let object_table: Vec<ResourceLocation> = factory
+        .into_iter()
+        .flat_map(|factory| factory.image.iter())
+        .map(|held| *held.location())
+        .filter(|location| context.is_object_table(location))
+        .collect();
+
     let Some(procedure) = context.procedure.as_mut() else { return Ok(()) };
 
     // 1. Partial downloads convert `auto` controls.
@@ -64,8 +76,39 @@ pub(super) fn finalize_procedure(context: &mut Context<'_>) -> Result<(), BuildE
         procedure.retain(|control| !addresses_object_5(control));
     }
 
-    // TODO: 4. register a factory image after a master reset, once factory
-    // images are an input.
+    // 4. A master reset to factory data makes the device hold what it
+    // left the factory with: the parameters (erase code 5), the links (6)
+    // or both (7). Right after such a reset the download checks that and
+    // from then on leaves out what the device has.
+    if let Some(factory) = factory {
+        let mut cursor = procedure.begin();
+
+        while let Some(control) = procedure.get(cursor) {
+            let reset = match control.as_record() {
+                Some(LoadControl::LdCtrlMasterReset(reset)) if reset.channel_number == 0 => Some(reset.erase_code),
+                _ => None,
+            };
+
+            cursor.advance();
+
+            let Some(erase_code @ 5..=7) = reset else { continue };
+
+            let restored = factory
+                .image
+                .iter()
+                .filter(|held| match object_table.contains(held.location()) {
+                    true => erase_code != 5,
+                    false => erase_code != 6,
+                })
+                .cloned()
+                .collect();
+            let restored = Restored { proof: factory.proof.clone(), segments: restored };
+            procedure.insert(
+                &mut cursor,
+                Control::internal(InternalAction::FactoryDataOptimization { erase_code, restored: Arc::new(restored) }),
+            );
+        }
+    }
 
     // 5. Connection bracketing.
     procedure.correct_anomalies()?;

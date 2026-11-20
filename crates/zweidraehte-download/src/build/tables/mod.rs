@@ -156,6 +156,12 @@ fn normalize(context: &Context<'_>) -> Result<Tables, BuildError> {
     // tables empty in easy-controller mode communicate on every object.
     let any_active = objects.iter().any(|object| object.active);
     let easy = !any_active && context.first().options.easy_ctrl_mode_style_empty_group_com_tables().value;
+
+    // Where a device leaves the factory with an object table of its own,
+    // an object without a link keeps the flag as the product wrote it.
+    let shipped_with_table = context
+        .factory()
+        .is_some_and(|factory| factory.image.iter().any(|held| context.is_object_table(held.location())));
     let objects = objects
         .iter()
         .map(|object| {
@@ -164,9 +170,7 @@ fn normalize(context: &Context<'_>) -> Result<Tables, BuildError> {
 
             if easy {
                 flags |= COMMUNICATION;
-            } else if !linked {
-                // TODO: keep the flag when an ex-factory image has a segment at
-                // the object table base.
+            } else if !linked && !shipped_with_table {
                 flags &= !COMMUNICATION;
             }
 

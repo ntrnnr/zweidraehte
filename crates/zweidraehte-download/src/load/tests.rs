@@ -3900,3 +3900,219 @@ fn a_security_proxy_cannot_take_more_groups_than_its_program_holds() {
 }
 
 // ================================================================================
+
+// ================================================================================
+// Factory data
+// ================================================================================
+
+/// The fixture mask keeps its group object table at 200h.
+const OBJECT_TABLE_RESOURCE: &str = r#"<Resource Name="GroupObjectTable" Access="remote">
+  <Location AddressSpace="StandardMemory" StartAddress="512"/>
+  <ResourceType Length="1"/><AccessRights Read="Runtime" Write="Configuration"/></Resource>"#;
+
+/// Build the fixture for a device that leaves the factory with `factory`,
+/// by a procedure that runs `controls` after its connect.
+fn build_shipped(factory: crate::factory::FactoryImage, controls: &str) -> crate::Build {
+    let xml = MASTER_DATA
+        .replace("{features}", "")
+        .replace("{resources}", OBJECT_TABLE_RESOURCE)
+        .replace("<LdCtrlConnect />", &format!("<LdCtrlConnect />{controls}"));
+    let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+    let mut device = device(&catalog);
+    device.applications[0].factory = Some(Arc::new(factory));
+
+    let profile = crate::build::device_profile(&catalog, "MV-0012", &device).expect("the fixture mask resolves");
+    crate::build(&BuildInput {
+        device: &device,
+        profile: &profile,
+        options: DownloadOptions::APPLICATION,
+        access: DeviceAccess::Remote,
+        online: &OnlineFacts::default(),
+    })
+    .expect("the fixture builds")
+}
+
+fn factory_image(segments: Vec<crate::Segment>) -> crate::factory::FactoryImage {
+    let mut image = crate::Image::new();
+
+    for segment in segments {
+        image.add(segment).expect("the fixture segments are apart");
+    }
+
+    crate::factory::FactoryImage { image, proof: crate::factory::FactoryProof::None }
+}
+
+#[test]
+fn each_reset_to_factory_data_is_followed_by_what_it_brings_back() {
+    use crate::procedure::InternalAction;
+
+    let table = crate::Segment::unmasked(crate::ResourceLocation::standard_memory(0x200), vec![3, 0x11, 0x22, 0x33]);
+    let parameters = crate::Segment::unmasked(crate::ResourceLocation::standard_memory(0x100), vec![1, 2, 9, 9]);
+    let resets = r#"<LdCtrlMasterReset EraseCode="6" ChannelNumber="0" />
+        <LdCtrlMasterReset EraseCode="5" ChannelNumber="0" />
+        <LdCtrlMasterReset EraseCode="7" ChannelNumber="0" />
+        <LdCtrlMasterReset EraseCode="2" ChannelNumber="0" />
+        <LdCtrlMasterReset EraseCode="7" ChannelNumber="1" />"#;
+    let built = build_shipped(factory_image(vec![table.clone(), parameters.clone()]), resets);
+
+    // What follows each control: for a master reset its erase code and
+    // channel, for the step after a reset the segments it brings back.
+    let procedure = built.procedure.expect("the fixture mask has a load procedure");
+    let steps: Vec<String> = procedure
+        .controls()
+        .iter()
+        .filter_map(|control| match (control.as_record(), control.as_internal()) {
+            (Some(LoadControl::LdCtrlMasterReset(reset)), _) => {
+                Some(format!("reset {} on {}", reset.erase_code, reset.channel_number))
+            }
+            (_, Some(InternalAction::FactoryDataOptimization { erase_code, restored })) => {
+                let starts: Vec<u32> = restored.segments.iter().map(|segment| segment.location().start()).collect();
+                Some(format!("after {erase_code}: {starts:x?}"))
+            }
+            _ => None,
+        })
+        .collect();
+
+    // The links are the object table, the parameters everything else. A
+    // reset that keeps the factory data out of it, and one of a single
+    // channel, bring nothing back.
+    assert_eq!(steps, [
+        "reset 6 on 0",
+        "after 6: [200]",
+        "reset 5 on 0",
+        "after 5: [100]",
+        "reset 7 on 0",
+        "after 7: [100, 200]",
+        "reset 2 on 0",
+        "reset 7 on 1",
+    ]);
+}
+
+#[test]
+fn a_program_without_a_factory_image_resets_without_more() {
+    let catalog = catalog("", "");
+    let xml = MASTER_DATA
+        .replace("{features}", "")
+        .replace("{resources}", "")
+        .replace("<LdCtrlConnect />", r#"<LdCtrlConnect /><LdCtrlMasterReset EraseCode="7" ChannelNumber="0" />"#);
+    let with_reset: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+
+    let device = device(&catalog);
+    let profile = crate::build::device_profile(&with_reset, "MV-0012", &device).expect("the fixture mask resolves");
+    let built = crate::build(&BuildInput {
+        device: &device,
+        profile: &profile,
+        options: DownloadOptions::APPLICATION,
+        access: DeviceAccess::Remote,
+        online: &OnlineFacts::default(),
+    })
+    .expect("the fixture builds");
+    let procedure = built.procedure.expect("the fixture mask has a load procedure");
+
+    assert!(procedure.controls().iter().all(|control| control.as_internal().is_none()));
+}
+
+#[test]
+fn a_property_the_procedure_writes_starts_from_what_the_factory_left_there() {
+    // A product that brings its own procedure, with one property write.
+    let location = crate::ResourceLocation::system_property(0, 200, 0);
+    let procedure = r#"<LoadProcedures><LoadProcedure><LdCtrlConnect />
+        <LdCtrlDeclarePropDesc ObjIdx="0" PropId="200" PropType="PDT_UNSIGNED_CHAR" MaxElements="6"
+            ReadAccess="0" WriteAccess="0" Writable="true" />
+        <LdCtrlWriteProp ObjIdx="0" PropId="200" StartElement="1" Count="4" Verify="false" />
+        <LdCtrlDisconnect /></LoadProcedure></LoadProcedures>"#;
+    let catalog = catalog("", "");
+    let segment = |shipped: crate::factory::FactoryImage| {
+        let product = ProductData::from_mtxml_str(
+            &PRODUCT
+                .replace("DefaultProcedure", "ProductProcedure")
+                .replace("{options}", procedure)
+                .replace("{secure}", ""),
+        )
+        .expect("fixture product parses")
+        .bind_master_data(Arc::clone(&catalog))
+        .expect("fixture document binds");
+        let mut device = Device::new(
+            &product,
+            InstallationConfiguration::new(IndividualAddress::new(1, 1, 23)),
+            &EncodedConfiguration::default(),
+            ResolvedKeyMaterial::default(),
+        )
+        .expect("fixture device normalizes");
+        device.applications[0].factory = Some(Arc::new(shipped));
+
+        let profile = crate::build::device_profile(&catalog, "MV-0012", &device).expect("the fixture mask resolves");
+        let built = crate::build(&BuildInput {
+            device: &device,
+            profile: &profile,
+            options: DownloadOptions::APPLICATION,
+            access: DeviceAccess::Remote,
+            online: &OnlineFacts::default(),
+        })
+        .expect("the fixture builds");
+        let image = built.image.expect("a full download builds an image");
+        let index = image.find(&location).expect("the written property has a segment");
+        let segment = image.get(index).expect("found segments exist");
+        (segment.data().to_vec(), segment.mask().map(<[u8]>::to_vec))
+    };
+
+    // Six octets from the factory under a write of four: the segment is
+    // as long as the factory data, and none of it is the image's own yet.
+    let shipped = factory_image(vec![crate::Segment::unmasked(location, vec![1, 2, 3, 4, 5, 6])]);
+    assert_eq!(segment(shipped), (vec![1, 2, 3, 4, 5, 6], Some(vec![0; 6])));
+
+    // Factory data elsewhere leaves zeros.
+    let elsewhere = crate::ResourceLocation::system_property(0, 201, 0);
+    let shipped = factory_image(vec![crate::Segment::unmasked(elsewhere, vec![1, 2, 3, 4, 5, 6])]);
+    assert_eq!(segment(shipped), (vec![0; 4], Some(vec![0; 4])));
+}
+
+// ================================================================================
+// RF retransmitters
+// ================================================================================
+
+/// The property writes of the RF medium object (type 19) that a build of
+/// the fixture on an RF mask makes, as `property data handlers`, and
+/// whether the last of them comes right before the disconnect.
+fn rf_writes(retransmitter: Option<bool>) -> (Vec<String>, bool) {
+    let xml = MASTER_DATA.replace("{features}", "").replace("{resources}", "").replace("MT-0", "MT-2");
+    let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+    let mut device = device(&catalog);
+    device.topology.rf_retransmitter = retransmitter;
+
+    let profile = crate::build::device_profile(&catalog, "MV-0012", &device).expect("the fixture mask resolves");
+    let built = crate::build(&BuildInput {
+        device: &device,
+        profile: &profile,
+        options: DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION,
+        access: DeviceAccess::Remote,
+        online: &OnlineFacts::default(),
+    })
+    .expect("the fixture builds");
+    let procedure = built.procedure.expect("the fixture mask has a load procedure");
+    let controls = procedure.controls();
+
+    let rf = |control: &crate::Control| match control.as_record() {
+        Some(LoadControl::LdCtrlWriteProp(write)) if write.obj_type == Some(19) => Some(format!(
+            "{} {} {}",
+            write.prop_id,
+            write.inline_data.as_deref().unwrap_or_default(),
+            write.on_errors.len()
+        )),
+        _ => None,
+    };
+    let last = controls.iter().rposition(|control| rf(control).is_some());
+    let before_disconnect = last.is_some_and(|last| controls[last + 1].is_disconnect());
+    (controls.iter().filter_map(rf).collect(), before_disconnect)
+}
+
+#[test]
+fn hardware_that_can_retransmit_rf_frames_is_told_whether_it_does() {
+    // Every full load announces the device type first (property 51).
+    // Hardware that cannot retransmit is told nothing more.
+    assert_eq!(rf_writes(None).0, ["51 00 1"]);
+
+    // Told not to, a device may lack the switch; told to, it must have it.
+    assert_eq!(rf_writes(Some(false)), (vec!["51 00 1".to_owned(), "57 00 1".to_owned()], true));
+    assert_eq!(rf_writes(Some(true)), (vec!["51 00 1".to_owned(), "57 01 0".to_owned()], true));
+}

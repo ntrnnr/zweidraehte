@@ -7080,6 +7080,7 @@ dependencies = [
  "base64",
  "ihex",
  "insta",
+ "miniz_oxide",
  "serde",
  "serde_json",
  "sha2",

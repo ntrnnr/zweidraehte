@@ -457,6 +457,9 @@ pub(crate) struct Context<'a, 't, D: DeviceManagement> {
     /// allocated with mode 1, a cleared filter table. Writes from the image
     /// leave out runs of that value inside them.
     pub(crate) fills: Vec<(crate::location::ImageRange, u8)>,
+    /// Known factory contents after a master reset. Skip image writes that already
+    /// match these bytes.
+    pub(crate) held: Vec<(crate::location::ResourceLocation, Vec<u8>)>,
     /// Recent comparison reads in oldest-first order, keyed by location and byte
     /// count. Only controls that permit cached reads may reuse an entry.
     /// [`COMPARED_KEPT`] bounds the cache.
@@ -863,6 +866,7 @@ impl<D: DeviceManagement> Target<'_, D> {
             variables: Variables::default(),
             tolerances: Vec::new(),
             fills: Vec::new(),
+            held: Vec::new(),
             compared: Vec::new(),
         };
         let length = procedure.controls().len();
@@ -970,10 +974,20 @@ fn named_failure(number: u32) -> Option<AccessErrorKind> {
 
 async fn run<D: DeviceManagement>(context: &mut Context<'_, '_, D>, control: &Control) -> Outcome {
     let Some(record) = control.as_record() else {
-        // Internal steps are tool bookkeeping without device traffic.
-        // TODO: register factory data after a master reset.
-        if let Some(InternalAction::Tolerate { failure, scope, tolerated }) = control.as_internal() {
-            declare(&mut context.tolerances, *scope, *failure, tolerated.then_some(true));
+        match control.as_internal() {
+            Some(InternalAction::Tolerate { failure, scope, tolerated }) => {
+                declare(&mut context.tolerances, *scope, *failure, tolerated.then_some(true));
+            }
+            // The device was just reset to factory data. Where it shows
+            // that it holds that data, the data is known device content.
+            Some(InternalAction::FactoryDataOptimization { erase_code, restored }) => {
+                if memory::holds_factory_data(context, &restored.proof, *erase_code).await? {
+                    let held = restored.segments.iter().map(|segment| (*segment.location(), segment.data().to_vec()));
+                    context.held.extend(held);
+                }
+            }
+            // Reporting a credential is the caller's bookkeeping.
+            _ => {}
         }
 
         return Ok(());

@@ -110,7 +110,14 @@ fn applies_to_defaults_to_auto_and_is_validated() {
 
     assert!(matches!(Control::record(invalid), Err(ProcedureError::AppliesTo(_))));
     assert_eq!(
-        Control::internal(InternalAction::FactoryDataOptimization { erase_code: 7 }).applies_to(),
+        Control::internal(InternalAction::FactoryDataOptimization {
+            erase_code: 7,
+            restored: std::sync::Arc::new(crate::factory::Restored {
+                proof: crate::factory::FactoryProof::None,
+                segments: Vec::new(),
+            }),
+        })
+        .applies_to(),
         AppliesTo::All
     );
 }
