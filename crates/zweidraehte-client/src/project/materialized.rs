@@ -102,6 +102,9 @@ impl MaterializedDevice<Unkeyed> {
         evaluated: zweidraehte_ets_files::runtime::evaluation::EvaluatedProduct<'_>,
         installation: InstallationConfiguration,
     ) -> ConfigurationResult<Self> {
+        // TODO: a project's own code page (`provider::encode_in`). The
+        // project model names none, so text is stored as in a project
+        // that sets none either.
         let encoded = zweidraehte_download::provider::encode(&evaluated).map_err(|error| {
             let detail = match error {
                 ProviderError::ProductData(detail) | ProviderError::Unsupported(detail) => detail,

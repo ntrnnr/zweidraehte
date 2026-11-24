@@ -18,6 +18,7 @@ use zweidraehte_proto::dpt::KnxFloat16;
 
 use super::ProviderError as Error;
 use super::installation::{EncodedConfiguration, EncodedParameter, ProcedureParameter, ProcedureParameterValue};
+use super::text::{TextEncoding, TextRule};
 
 type Result<T> = core::result::Result<T, Error>;
 
@@ -30,8 +31,20 @@ type Result<T> = core::result::Result<T, Error>;
 /// unlike a seeded memory segment, its load-control data block has no other
 /// source. This holds even when segment `Data` omits defaults or a
 /// `ParameterRef` value differs from the base parameter value.
+///
+/// Text is stored as in a project that names no code page; see
+/// [`encode_in`] for one that does.
 pub fn encode(evaluated: &EvaluatedProduct<'_>) -> Result<EncodedConfiguration> {
+    encode_in(evaluated, TextEncoding::default())
+}
+
+/// [`encode`] for a device in a project whose code page is
+/// `project_code_page`: the encoding of the text parameters of a program
+/// that names none of its own, or that leaves the choice to the project.
+pub fn encode_in(evaluated: &EvaluatedProduct<'_>, project_code_page: TextEncoding) -> Result<EncodedConfiguration> {
     let mut parameters: Vec<EncodedParameter> = Vec::new();
+    let text =
+        TextRule::of(evaluated.product().programming_options(), project_code_page).map_err(Error::ProductData)?;
 
     // Product-owned and merged load procedures may branch on a ParameterRef
     // rather than on its base storage parameter. Retain those exact effective
@@ -53,7 +66,7 @@ pub fn encode(evaluated: &EvaluatedProduct<'_>) -> Result<EncodedConfiguration> 
 
         let context = if derived { "derived parameter" } else { "parameter" };
 
-        let value = encode_value(&parameter.value, parameter.parameter_type, parameter.size_bits)
+        let value = encode_value(&parameter.value, parameter.parameter_type, parameter.size_bits, text)
             .map_err(|reason| Error::ProductData(format!("{context} {}: {reason}", parameter.id)))?;
         encoded.push((parameter, value));
     }
@@ -210,6 +223,7 @@ fn encode_value(
     value: &ModelValue,
     type_def: Option<&ParameterTypeDef>,
     size_bits: u16,
+    text: TextRule,
 ) -> core::result::Result<Vec<u8>, String> {
     if let Some(ParameterTypeDef::TypeIpAddress(address)) = type_def {
         if size_bits != address.version.size_bits() {
@@ -332,23 +346,16 @@ fn encode_value(
             color.space.decode_value(s).ok_or_else(|| format!("{s:?} is not a valid {} colour", color.space.name()))
         }
         ModelValue::Text(s) => {
-            // A text field owns its full width; shorter strings are
-            // zero-padded so stale bytes cannot survive behind them. Authored
-            // defaults may exceed that width: retain only complete UTF-8
-            // characters, without growing the
-            // field into its neighbour. Zero denotes an unspecified width.
-            let width = if size_bits == 0 { s.len() } else { usize::from(size_bits.div_ceil(8)) };
+            // A text field owns its full width: the text in the program's
+            // encoding, cut back to whole characters that fit, and zeros
+            // behind it so that no stale byte survives there. Zero bits
+            // denote an unspecified width, which is then the text's own.
+            let width = match size_bits {
+                0 => text.encoding.encode(s).len() + usize::from(text.zero_terminate),
+                bits => usize::from(bits.div_ceil(8)),
+            };
 
-            let mut end = s.len().min(width);
-
-            while !s.is_char_boundary(end) {
-                end -= 1;
-            }
-
-            let mut bytes = vec![0u8; width];
-            bytes[..end].copy_from_slice(&s.as_bytes()[..end]);
-
-            Ok(bytes)
+            Ok(text.field(s, width))
         }
         ModelValue::Bytes(b) => Ok(b.clone()),
     }
@@ -357,6 +364,16 @@ fn encode_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One value in a program that stores text as UTF-8 without a
+    /// terminator.
+    fn encode_plain(
+        value: &ModelValue,
+        type_def: Option<&ParameterTypeDef>,
+        size_bits: u16,
+    ) -> core::result::Result<Vec<u8>, String> {
+        encode_value(value, type_def, size_bits, TextRule { encoding: TextEncoding::Utf8, zero_terminate: false })
+    }
     use std::sync::Arc;
     use zweidraehte_ets_files::product::SelectedProduct;
     use zweidraehte_ets_files::runtime::Device;
@@ -400,6 +417,71 @@ mod tests {
         assert_eq!(
             encoded.procedure_parameters.get("M-00FA_A-0306-02-0000_P-1_R-1"),
             Some(&ProcedureParameter { active: true, value: ProcedureParameterValue::Signed(1) })
+        );
+    }
+
+    /// The octets a text parameter of eight octets gets in a program with
+    /// `options` as its `Options` element, in a project of code page
+    /// `project`.
+    fn text_octets(options: &str, project: TextEncoding) -> Result<Vec<u8>> {
+        let xml = zweidraehte_ets_files::product::fixtures::SYSTEM7_MTXML
+            .replace(
+                "        <Parameters>",
+                r#"        <ParameterTypes>
+          <ParameterType Id="M-00FA_A-0306-02-0000_PT-1" Name="Label"><TypeText SizeInBit="64" /></ParameterType>
+        </ParameterTypes>
+        <Parameters>"#,
+            )
+            .replace(r#"Text="Mode" Value="0""#, r#"Text="Mode" Value="Küche 5€""#)
+            // The only segment with room for the text.
+            .replace(
+                r#"<Memory CodeSegment="M-00FA_A-0306-02-0000_AS-4300" Offset="2" BitOffset="0" />"#,
+                r#"<Memory CodeSegment="M-00FA_A-0306-02-0000_AS-4200" Offset="20" BitOffset="0" />"#,
+            )
+            .replace("      </Static>", &format!("        {options}\n      </Static>"));
+        let knx = zweidraehte_ets_files::runtime::parser::parse_application_program(&xml).expect("fixture parses");
+        let selected = SelectedProduct::from_document(knx, None, None).expect("product selection");
+        let mut device = Device::from_product(Arc::new(selected), None, None);
+
+        let settings = ProductConfiguration::default();
+        zweidraehte_ets_files::runtime::configuration::apply_configuration(&mut device, &settings)
+            .expect("default configuration applies");
+
+        let encoded = encode_in(&device.evaluate(&settings.objects).expect("checked configuration"), project)?;
+
+        assert_eq!(encoded.parameters.len(), 1);
+
+        Ok(encoded.parameters[0].value.clone())
+    }
+
+    #[test]
+    fn a_text_is_stored_in_the_encoding_its_program_or_its_project_names() {
+        let project = TextEncoding::Latin9;
+
+        // A program that names no encoding leaves it to the project, and a
+        // project that names none comes down to Windows-1252.
+        assert_eq!(text_octets("", project).expect("encodes"), b"K\xFCche 5\xA4");
+        assert_eq!(text_octets("", TextEncoding::default()).expect("encodes"), b"K\xFCche 5\x80");
+
+        // The program's own encoding goes before the project's. In UTF-8
+        // the text is eleven octets, so the euro sign is lost whole.
+        let utf8 = r#"<Options TextParameterEncoding="utf-8" />"#;
+        assert_eq!(text_octets(utf8, project).expect("encodes"), b"K\xC3\xBCche 5");
+
+        // Unless the program hands the choice to the project.
+        let handed_over =
+            r#"<Options TextParameterEncoding="utf-8" TextParameterEncodingSelector="UseProjectCodePage" />"#;
+
+        assert_eq!(text_octets(handed_over, project).expect("encodes"), b"K\xFCche 5\xA4");
+
+        // A terminating zero takes the last octet of a full field.
+        let terminated = r#"<Options TextParameterEncoding="iso-8859-1" TextParameterZeroTerminate="true" />"#;
+        assert_eq!(text_octets(terminated, project).expect("encodes"), b"K\xFCche 5\0");
+
+        // An encoding nobody can write is refused, not guessed at.
+        let unknown = r#"<Options TextParameterEncoding="shift_jis" />"#;
+        assert!(
+            matches!(text_octets(unknown, project), Err(Error::ProductData(message)) if message.contains("shift_jis"))
         );
     }
 
@@ -681,14 +763,14 @@ mod tests {
 
     #[test]
     fn integers_encode_big_endian_and_masked() {
-        assert_eq!(encode_value(&ModelValue::Integer(0x1234), None, 16).expect("encodes"), [0x12, 0x34]);
+        assert_eq!(encode_plain(&ModelValue::Integer(0x1234), None, 16).expect("encodes"), [0x12, 0x34]);
 
         // Negative values wrap into the field's two's complement.
-        assert_eq!(encode_value(&ModelValue::Integer(-1), None, 8).expect("encodes"), [0xFF]);
+        assert_eq!(encode_plain(&ModelValue::Integer(-1), None, 8).expect("encodes"), [0xFF]);
 
         // Sub-byte fields occupy one byte for the bit patcher.
-        assert_eq!(encode_value(&ModelValue::Integer(5), None, 4).expect("encodes"), [0x05]);
-        assert!(encode_value(&ModelValue::Integer(1), None, 0).is_err(), "no width, no encoding");
+        assert_eq!(encode_plain(&ModelValue::Integer(5), None, 4).expect("encodes"), [0x05]);
+        assert!(encode_plain(&ModelValue::Integer(1), None, 0).is_err(), "no width, no encoding");
     }
 
     #[test]
@@ -707,15 +789,15 @@ mod tests {
         };
 
         assert_eq!(
-            encode_value(&ModelValue::Integer(0), Some(&restriction(None)), 8).expect("null binary value encodes"),
+            encode_plain(&ModelValue::Integer(0), Some(&restriction(None)), 8).expect("null binary value encodes"),
             Vec::<u8>::new()
         );
         assert_eq!(
-            encode_value(&ModelValue::Integer(0), Some(&restriction(Some(String::new()))), 8)
+            encode_plain(&ModelValue::Integer(0), Some(&restriction(Some(String::new()))), 8)
                 .expect("empty binary value pads its field"),
             [0]
         );
-        assert!(encode_value(&ModelValue::Integer(1), Some(&restriction(None)), 8).is_err());
+        assert!(encode_plain(&ModelValue::Integer(1), Some(&restriction(None)), 8).is_err());
     }
 
     #[test]
@@ -731,17 +813,17 @@ mod tests {
             }],
         });
 
-        assert_eq!(encode_value(&ModelValue::Integer(7), Some(&restriction), 48).expect("binary value encodes"), [
+        assert_eq!(encode_plain(&ModelValue::Integer(7), Some(&restriction), 48).expect("binary value encodes"), [
             0x00, 0x83, 0x00, 0x00, 0x03, 0x28
         ]);
-        assert!(encode_value(&ModelValue::Integer(0), Some(&restriction), 48).is_err());
+        assert!(encode_plain(&ModelValue::Integer(0), Some(&restriction), 48).is_err());
 
         // A shorter payload fills its declared storage with trailing zeros;
         // a longer one does not fit.
-        assert_eq!(encode_value(&ModelValue::Integer(7), Some(&restriction), 64).expect("short value pads"), [
+        assert_eq!(encode_plain(&ModelValue::Integer(7), Some(&restriction), 64).expect("short value pads"), [
             0x00, 0x83, 0x00, 0x00, 0x03, 0x28, 0x00, 0x00
         ]);
-        assert!(encode_value(&ModelValue::Integer(7), Some(&restriction), 40).is_err());
+        assert!(encode_plain(&ModelValue::Integer(7), Some(&restriction), 40).is_err());
     }
 
     #[test]
@@ -750,10 +832,10 @@ mod tests {
             space: zweidraehte_ets_files::schema::ColorSpace::Rgb,
         });
 
-        assert_eq!(encode_value(&ModelValue::Text("#12ABEF".into()), Some(&color), 24).expect("colour encodes"), [
+        assert_eq!(encode_plain(&ModelValue::Text("#12ABEF".into()), Some(&color), 24).expect("colour encodes"), [
             0x12, 0xAB, 0xEF
         ]);
-        assert!(encode_value(&ModelValue::Text("red".into()), Some(&color), 24).is_err());
+        assert!(encode_plain(&ModelValue::Text("red".into()), Some(&color), 24).is_err());
     }
 
     #[test]
@@ -765,21 +847,21 @@ mod tests {
             version: IpAddressVersion::Ipv4,
         });
 
-        assert_eq!(encode_value(&ModelValue::Text("192.168.1.135".into()), Some(&ipv4), 32).expect("IPv4 encodes"), [
+        assert_eq!(encode_plain(&ModelValue::Text("192.168.1.135".into()), Some(&ipv4), 32).expect("IPv4 encodes"), [
             192, 168, 1, 135
         ]);
 
         for value in ["", "192.168.1.256", "1.2.3.4.5", "0x1G", "::1"] {
-            assert!(encode_value(&ModelValue::Text(value.into()), Some(&ipv4), 32).is_err());
+            assert!(encode_plain(&ModelValue::Text(value.into()), Some(&ipv4), 32).is_err());
         }
 
         // Abbreviated numeric forms parse too.
         for (value, expected) in [("0", [0, 0, 0, 0]), ("127.1", [127, 0, 0, 1]), ("0xC0.0250.1.1", [192, 168, 1, 1])] {
-            assert_eq!(encode_value(&ModelValue::Text(value.into()), Some(&ipv4), 32).expect("IPv4 encodes"), expected);
+            assert_eq!(encode_plain(&ModelValue::Text(value.into()), Some(&ipv4), 32).expect("IPv4 encodes"), expected);
         }
 
-        assert!(encode_value(&ModelValue::Integer(0), Some(&ipv4), 32).is_err());
-        assert!(encode_value(&ModelValue::Text("1.2.3.4".into()), Some(&ipv4), 0).is_err());
+        assert!(encode_plain(&ModelValue::Integer(0), Some(&ipv4), 32).is_err());
+        assert!(encode_plain(&ModelValue::Text("1.2.3.4".into()), Some(&ipv4), 0).is_err());
 
         let ipv6 = ParameterTypeDef::TypeIpAddress(TypeIpAddress {
             address_type: "HostAddress".into(),
@@ -787,11 +869,11 @@ mod tests {
         });
 
         assert_eq!(
-            encode_value(&ModelValue::Text("2001:db8:abcd::1234".into()), Some(&ipv6), 128).expect("IPv6 encodes"),
+            encode_plain(&ModelValue::Text("2001:db8:abcd::1234".into()), Some(&ipv6), 128).expect("IPv6 encodes"),
             [0x20, 1, 0x0d, 0xb8, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34]
         );
-        assert!(encode_value(&ModelValue::Text("1.2.3.4".into()), Some(&ipv6), 128).is_err());
-        assert!(encode_value(&ModelValue::Text("::1".into()), Some(&ipv6), 32).is_err());
+        assert!(encode_plain(&ModelValue::Text("1.2.3.4".into()), Some(&ipv6), 128).is_err());
+        assert!(encode_plain(&ModelValue::Text("::1".into()), Some(&ipv6), 32).is_err());
     }
 
     #[test]
@@ -842,16 +924,16 @@ mod tests {
             ui_hint: Some("Duration_hhmmss".to_string()),
         });
 
-        assert_eq!(encode_value(&ModelValue::Integer(86_400), Some(&time), 24).expect("time encodes"), [
+        assert_eq!(encode_plain(&ModelValue::Integer(86_400), Some(&time), 24).expect("time encodes"), [
             0x01, 0x51, 0x80
         ]);
-        assert!(encode_value(&ModelValue::Integer(691_200), Some(&time), 24).is_err());
-        assert!(encode_value(&ModelValue::Integer(60), Some(&time), 16).is_err());
+        assert!(encode_plain(&ModelValue::Integer(691_200), Some(&time), 24).is_err());
+        assert!(encode_plain(&ModelValue::Integer(60), Some(&time), 16).is_err());
     }
 
     #[test]
     fn text_pads_to_its_field_width() {
-        assert_eq!(encode_value(&ModelValue::Text("AB".to_string()), None, 32).expect("encodes"), [
+        assert_eq!(encode_plain(&ModelValue::Text("AB".to_string()), None, 32).expect("encodes"), [
             0x41, 0x42, 0x00, 0x00
         ]);
     }
@@ -870,7 +952,7 @@ mod tests {
             });
 
             assert_eq!(
-                encode_value(&ModelValue::Text(text.to_owned()), Some(&text_type), size_bits).expect("text encodes"),
+                encode_plain(&ModelValue::Text(text.to_owned()), Some(&text_type), size_bits).expect("text encodes"),
                 expected,
                 "{text:?} in {size_bits} bits"
             );
@@ -885,7 +967,7 @@ mod tests {
             max_inclusive: 100.0,
         });
 
-        let bytes = encode_value(&ModelValue::Float(21.0), Some(&t), 0).expect("encodes");
+        let bytes = encode_plain(&ModelValue::Float(21.0), Some(&t), 0).expect("encodes");
 
         assert_eq!(KnxFloat16::from_bytes([bytes[0], bytes[1]]).to_f32(), 21.0);
     }
@@ -898,7 +980,7 @@ mod tests {
             max_inclusive: 1.0e12,
         });
 
-        assert_eq!(encode_value(&ModelValue::Float(21.5), Some(&t), 0).expect("encodes"), 21.5f32.to_be_bytes());
+        assert_eq!(encode_plain(&ModelValue::Float(21.5), Some(&t), 0).expect("encodes"), 21.5f32.to_be_bytes());
     }
 
     #[test]
@@ -915,11 +997,11 @@ mod tests {
         });
 
         assert_eq!(
-            encode_value(&ModelValue::Float(21.5), Some(&single), 32).expect("single encodes"),
+            encode_plain(&ModelValue::Float(21.5), Some(&single), 32).expect("single encodes"),
             21.5f32.to_be_bytes()
         );
         assert_eq!(
-            encode_value(&ModelValue::Float(21.5), Some(&double), 64).expect("double encodes"),
+            encode_plain(&ModelValue::Float(21.5), Some(&double), 64).expect("double encodes"),
             21.5f64.to_be_bytes()
         );
     }

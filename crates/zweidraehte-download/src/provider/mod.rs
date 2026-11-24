@@ -25,11 +25,12 @@ mod application;
 mod encode;
 mod installation;
 mod security;
+mod text;
 
 pub use application::{
     Application, Fixup, Fragment, GroupTables, ProgramSegment, TableLocation, relocate_module_controls,
 };
-pub use encode::encode;
+pub use encode::{encode, encode_in};
 pub use installation::{
     EncodedConfiguration, EncodedParameter, GroupFilterConfiguration, InstallationConfiguration, MaterializedModule,
     MaterializedModuleArgument, MembershipRole, NetSecurityPolicy, ObjectMembership, ProcedureParameter,
@@ -40,6 +41,7 @@ pub use security::{
     CouplerSide, GroupObjectProtection, GroupObjectSecurity, ProxiedGroup, ProxyFirewall,
     ResolvedIpSecureConfiguration, ResolvedKeyMaterial, SecurePeer, SecurityConfig, SecurityProxyConfig,
 };
+pub use text::TextEncoding;
 
 use std::collections::BTreeMap;
 
