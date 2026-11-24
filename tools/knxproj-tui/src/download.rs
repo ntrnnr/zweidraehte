@@ -145,6 +145,10 @@ pub enum LoadQuestion {
     /// left it with. Going on writes the project's tool key and downloads
     /// in full.
     UnexpectedKey,
+    /// Another device answers at `address`, which the device is to get.
+    /// Going on gives that other device the address of a device without
+    /// one, by its serial number; it keeps everything else it holds.
+    ConflictingDevice { address: IndividualAddress },
 }
 
 impl LoadQuestion {
@@ -160,6 +164,9 @@ impl LoadQuestion {
             Self::UnexpectedKey => {
                 format!("{device} answers under another key than the one last loaded (factory reset?).")
             }
+            Self::ConflictingDevice { address } => {
+                format!("Another device answers at {address}, the address of {device}.")
+            }
         }
     }
 
@@ -169,6 +176,7 @@ impl LoadQuestion {
             Self::FullDownload => "Load it completely?",
             Self::Replacement { .. } => "Program the answering device as its replacement?",
             Self::UnexpectedKey => "Write the project's tool key and load it completely?",
+            Self::ConflictingDevice { .. } => "Take the address from the other device?",
         }
     }
 
@@ -178,6 +186,7 @@ impl LoadQuestion {
             Self::FullDownload => format!("{device}: loading completely"),
             Self::Replacement { .. } => format!("{device}: programming the replacement"),
             Self::UnexpectedKey => format!("{device}: writing the project's tool key"),
+            Self::ConflictingDevice { address } => format!("{device}: freeing {address}"),
         }
     }
 }
@@ -543,6 +552,10 @@ impl ProgrammingObserver for WorkerProgress<'_> {
         self.ask(device, LoadQuestion::UnexpectedKey).await
     }
 
+    async fn unload_conflicting_device(&mut self, device: &ProjectDeviceId, address: IndividualAddress) -> bool {
+        self.ask(device, LoadQuestion::ConflictingDevice { address }).await
+    }
+
     async fn awaiting_programming_mode(
         &mut self,
         device: &ProjectDeviceId,
@@ -625,6 +638,20 @@ mod tests {
             UnloadScope::All.task(),
             ProjectTask::Unload(DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION)
         );
+    }
+
+    #[test]
+    fn an_occupied_address_is_asked_about_by_its_address() {
+        use super::LoadQuestion;
+        use zweidraehte_client::IndividualAddress;
+        use zweidraehte_project::ProjectDeviceId;
+
+        let device = ProjectDeviceId::new("button").expect("literal is an identifier");
+        let question = LoadQuestion::ConflictingDevice { address: IndividualAddress::new(1, 1, 5) };
+
+        assert_eq!(question.finding(&device), "Another device answers at 1.1.5, the address of button.");
+        assert_eq!(question.text(), "Take the address from the other device?");
+        assert_eq!(question.accepted(&device), "button: freeing 1.1.5");
     }
 
     #[test]

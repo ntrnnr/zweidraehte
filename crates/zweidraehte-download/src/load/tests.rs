@@ -4216,3 +4216,145 @@ fn hardware_that_can_retransmit_rf_frames_is_told_whether_it_does() {
     assert_eq!(rf_writes(Some(false)), (vec!["51 00 1".to_owned(), "57 00 1".to_owned()], true));
     assert_eq!(rf_writes(Some(true)), (vec!["51 00 1".to_owned(), "57 01 0".to_owned()], true));
 }
+
+// ================================================================================
+// A device that has the address already
+// ================================================================================
+
+/// Callbacks that let the device occupying the address be unloaded.
+struct Unloading;
+
+impl LoadCallbacks for Unloading {
+    async fn access_key(&mut self, _level: u8) -> Option<u32> {
+        None
+    }
+
+    async fn confirm_full_download(&mut self) -> bool {
+        false
+    }
+
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
+        false
+    }
+
+    async fn confirm_unexpected_key(&mut self) -> bool {
+        false
+    }
+
+    async fn unload_conflicting_device(&mut self, _address: IndividualAddress) -> bool {
+        true
+    }
+}
+
+/// The serial number of the device that occupies the address.
+const OCCUPANT: [u8; 6] = [0, 0xFA, 0, 0, 0, 99];
+
+/// Address the fixture device, on a mask with interface objects, where
+/// another device may answer at its address. The one fake answers for
+/// whichever device a connection reaches.
+fn address_beside_an_occupant(
+    network: &mut Network,
+    target: &mut Fake,
+    callbacks: &mut impl LoadCallbacks,
+) -> LoadOutcome {
+    let catalog = coupler_catalog(PROGRAMMING_MODE_RESOURCE);
+    let configured = coupler_device(&catalog, false);
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::individual_address(),
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    block_on(load_device(target, network, request, DeviceProgrammingState::default(), callbacks))
+}
+
+#[test]
+fn a_device_occupying_the_address_is_unloaded_by_its_serial_number_where_the_caller_says_so() {
+    let occupied =
+        || Network { programming: vec![FACTORY], serials: HashMap::from([(OCCUPANT, TARGET)]), ..Default::default() };
+    let occupant = || {
+        let mut target = Fake::new(COUPLER_MASK);
+        target.memory.insert(0x60, 0x81);
+        target.properties.insert((0, 11), OCCUPANT.to_vec());
+
+        target
+    };
+
+    // Asked for its serial number over a plain connection, the occupant is
+    // given the address of a device without one, and the address is checked
+    // again before the configured device gets it.
+    let (mut network, mut target) = (occupied(), occupant());
+    address_beside_an_occupant(&mut network, &mut target, &mut Unloading).result.expect("the address loads");
+
+    assert_eq!(network.calls[..5], [
+        "present 1.1.23",
+        "scan",
+        "write 15.15.255 by serial",
+        "present 1.1.23",
+        "write 1.1.23"
+    ]);
+    assert_eq!(target.calls[..4], ["credential plain", "connect", "read Index(0) pid 11", "disconnect"]);
+
+    // A caller that does not say so keeps the occupant where it is.
+    let (mut network, mut target) = (occupied(), occupant());
+
+    let outcome = address_beside_an_occupant(&mut network, &mut target, &mut NoCallbacks);
+
+    assert_eq!(outcome.result, Err(LoadError::AddressOccupied { address: TARGET }));
+    assert_eq!(target.calls, [] as [&str; 0]);
+    assert!(!network.calls.iter().any(|call| call.starts_with("write")));
+}
+
+#[test]
+fn an_occupant_that_cannot_be_readdressed_by_a_serial_number_keeps_the_address() {
+    let occupied =
+        || Network { programming: vec![FACTORY], serials: HashMap::from([(OCCUPANT, TARGET)]), ..Default::default() };
+    let refused = |network: &mut Network, target: &mut Fake| {
+        let outcome = address_beside_an_occupant(network, target, &mut Unloading);
+
+        assert_eq!(outcome.result, Err(LoadError::AddressOccupied { address: TARGET }));
+        assert!(!network.calls.iter().any(|call| call.starts_with("write")), "{:?}", network.calls);
+    };
+
+    // It reports no serial number.
+    let (mut network, mut target) = (occupied(), Fake::new(COUPLER_MASK));
+    refused(&mut network, &mut target);
+
+    assert_eq!(target.calls, ["credential plain", "connect", "read Index(0) pid 11", "disconnect"]);
+
+    // Its mask has no interface objects to read one from: it is not asked.
+    let (mut network, mut target) = (occupied(), Fake::new(0x0012));
+    refused(&mut network, &mut target);
+
+    assert_eq!(target.calls, ["credential plain", "connect", "disconnect"]);
+
+    // It reports a number that names no single device.
+    let (mut network, mut target) = (occupied(), Fake::new(COUPLER_MASK));
+    target.properties.insert((0, 11), vec![0; 6]);
+    refused(&mut network, &mut target);
+
+    // It still answers at the address after it was told to leave it.
+    let mut network = Network { present: vec![TARGET], ..occupied() };
+    let mut target = Fake::new(COUPLER_MASK);
+    target.properties.insert((0, 11), OCCUPANT.to_vec());
+
+    let outcome = address_beside_an_occupant(&mut network, &mut target, &mut Unloading);
+
+    assert_eq!(outcome.result, Err(LoadError::AddressOccupied { address: TARGET }));
+    assert!(!network.calls.contains(&"write 1.1.23".to_owned()));
+}
+
+#[test]
+fn the_address_of_the_tools_own_interface_is_given_to_no_device() {
+    let mut network = Network { programming: vec![FACTORY], ..Default::default() };
+    let mut target = Fake::new(COUPLER_MASK);
+    target.interface_address = Some(TARGET);
+
+    let outcome = address_beside_an_occupant(&mut network, &mut target, &mut Unloading);
+
+    assert_eq!(outcome.result, Err(LoadError::AddressOfInterface { address: TARGET }));
+    assert!(!network.calls.iter().any(|call| call.starts_with("write")));
+}

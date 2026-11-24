@@ -379,6 +379,10 @@ pub enum LoadError {
     /// Another device answers at the address the configured one should get.
     #[error("another device answers at {address}")]
     AddressOccupied { address: IndividualAddress },
+    /// The target's configured individual address conflicts with the tool
+    /// interface's sending address.
+    #[error("{address} is the address of the interface the tool sends through")]
+    AddressOfInterface { address: IndividualAddress },
     /// The device did not report the address written to it.
     #[error("the device did not take address {address}")]
     AddressNotAccepted { address: IndividualAddress },

@@ -61,6 +61,11 @@ struct Args {
     /// one the project last loaded, as the replacement of that device
     #[arg(long, global = true)]
     accept_replacement: bool,
+    /// Take the address of a device from another device that answers at
+    /// it: that device is given the address of a device without one, by
+    /// its serial number, and keeps everything else it holds
+    #[arg(long, global = true)]
+    unload_conflicting_device: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -576,6 +581,7 @@ async fn main() -> Result<()> {
                 access_key: args.access_key,
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
+                unload_conflicting_device: args.unload_conflicting_device,
                 dump_blobs: None,
             })
             .await
@@ -593,6 +599,7 @@ async fn main() -> Result<()> {
                 access_key: args.access_key,
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
+                unload_conflicting_device: args.unload_conflicting_device,
                 dump_blobs: dump_blobs.as_deref(),
             })
             .await
@@ -610,6 +617,7 @@ async fn main() -> Result<()> {
                 access_key: args.access_key,
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
+                unload_conflicting_device: args.unload_conflicting_device,
                 dump_blobs: dump_blobs.as_deref(),
             })
             .await
@@ -624,6 +632,7 @@ async fn main() -> Result<()> {
                 access_key: args.access_key,
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
+                unload_conflicting_device: args.unload_conflicting_device,
             };
 
             run_unload(store, args.master_data.as_deref(), &args.target, &args.security, &device, options, observer)
@@ -1179,6 +1188,7 @@ struct ProgrammingRun<'a> {
     access_key: Option<u32>,
     accept_unexpected_key: bool,
     accept_replacement: bool,
+    unload_conflicting_device: bool,
     dump_blobs: Option<&'a Path>,
 }
 
@@ -1201,6 +1211,7 @@ async fn run_programming(
         access_key,
         accept_unexpected_key,
         accept_replacement,
+        unload_conflicting_device,
         dump_blobs,
     } = run;
     let (selected, selection) = programming_selection(device, affected, all, operation)
@@ -1284,6 +1295,7 @@ async fn run_programming(
             access_key,
             accept_unexpected_key,
             accept_replacement,
+            unload_conflicting_device,
         })
         .await;
 
@@ -1324,6 +1336,9 @@ struct ProgressPrinter {
     /// `--accept-replacement`: a device answering with another serial
     /// number than the one last loaded is programmed in its place.
     accept_replacement: bool,
+    /// `--unload-conflicting-device`: a device answering at the address
+    /// another one is to get is moved out of the way.
+    unload_conflicting_device: bool,
 }
 
 impl ProgrammingObserver for ProgressPrinter {
@@ -1380,6 +1395,21 @@ impl ProgrammingObserver for ProgressPrinter {
         }
 
         self.accept_replacement
+    }
+
+    async fn unload_conflicting_device(&mut self, device: &ProjectDeviceId, address: IndividualAddress) -> bool {
+        // Decided beforehand like the other answers: the occupant loses
+        // its address, which nobody at an unattended batch could take back.
+        if self.unload_conflicting_device {
+            eprintln!("warning: another device answers at {address}; unloading its address to free it for {device}");
+        } else {
+            eprintln!(
+                "{device}: another device answers at {address}; \
+                 take the address from it with --unload-conflicting-device"
+            );
+        }
+
+        self.unload_conflicting_device
     }
 
     async fn confirm_unexpected_key(&mut self, device: &ProjectDeviceId) -> bool {
@@ -1970,6 +2000,35 @@ mod tests {
             cli_unload_options(false, true).expect("scope is explicit"),
             DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION
         );
+    }
+
+    #[test]
+    fn cli_exposes_the_answer_to_an_occupied_address() {
+        // The occupant of an address keeps it unless the operator said
+        // otherwise, on whichever side of the command the flag stands.
+        let program = |arguments: &[&str]| Args::try_parse_from(arguments).expect("programming command parses");
+
+        assert!(!program(&["knx-loader", "program", "button"]).unload_conflicting_device);
+        assert!(program(&["knx-loader", "program", "button", "--unload-conflicting-device"]).unload_conflicting_device);
+        assert!(program(&["knx-loader", "--unload-conflicting-device", "address", "button"]).unload_conflicting_device);
+    }
+
+    #[tokio::test]
+    async fn an_occupied_address_is_freed_only_by_the_operators_flag() {
+        let device = ProjectDeviceId::new("button").expect("literal is an identifier");
+        let address = IndividualAddress::new(1, 1, 5);
+
+        for decided in [false, true] {
+            let mut observer = ProgressPrinter {
+                programming_mode_wait: PROGRAMMING_MODE_WAIT,
+                access_key: None,
+                accept_unexpected_key: false,
+                accept_replacement: false,
+                unload_conflicting_device: decided,
+            };
+
+            assert_eq!(observer.unload_conflicting_device(&device, address).await, decided);
+        }
     }
 
     #[test]

@@ -18,9 +18,10 @@ use zweidraehte_project::Medium;
 use zweidraehte_proto::address::IndividualAddress;
 
 use super::{LoadCallbacks, LoadError, LoadRequest, ProgrammingModeWait};
+use crate::DeviceProfile;
 use crate::access::{
-    AccessErrorKind, DeviceManagement, IpDomainAddress, NetworkConfiguration, OpenMediumDomainAddress,
-    ProgrammingModeDevice, ProgrammingModeScan, SerialDomainAddress,
+    AccessErrorKind, Credential, DeviceManagement, IpDomainAddress, NetworkConfiguration, ObjectSelector,
+    OpenMediumDomainAddress, ProgrammingModeDevice, ProgrammingModeScan, SerialDomainAddress,
 };
 use crate::options::DownloadOptions;
 use crate::path::{
@@ -108,12 +109,65 @@ pub(super) struct Broadcasts {
     mask_on_open_medium: bool,
 }
 
+/// The device object and its serial number property.
+const DEVICE_OBJECT: u16 = 0;
+const SERIAL_NUMBER: u16 = 11;
+/// The individual address of a device that has none.
+const NO_ADDRESS: IndividualAddress = IndividualAddress([0xFF, 0xFF]);
+
+/// Try to free a conflicting individual address. Read the occupant's serial
+/// number over a plaintext connection and use it to assign the unloaded address.
+/// This requires a usable serial number. Return true only if the address is free
+/// afterward.
+async fn unload_conflicting_device<D: DeviceManagement, N: NetworkConfiguration>(
+    device: &mut D,
+    network: &mut N,
+    request: LoadRequest<'_>,
+    address: IndividualAddress,
+) -> bool {
+    // The connection is to whoever answers at the address, which is where
+    // the configured device will be.
+    let serial = match device.connect(false, &Credential::Plain).await {
+        Ok(facts) => {
+            // A mask without interface objects has no serial number to
+            // read; such a device is not asked.
+            let mask = format!("MV-{:04X}", facts.descriptor);
+            let has_properties = DeviceProfile::from_master_data(request.master_data, &mask, 0, Vec::new())
+                .is_ok_and(|profile| profile.supports_interface_objects());
+
+            if has_properties {
+                device.read_property(ObjectSelector::Index(DEVICE_OBJECT), SERIAL_NUMBER, 1, 1, 6).await.ok()
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    };
+
+    if device.is_connected() {
+        let _ = device.disconnect().await;
+    }
+
+    let Some(serial) = serial.and_then(|serial| <[u8; 6]>::try_from(serial).ok()) else { return false };
+
+    // A number that names several devices would take the address from
+    // every one of them.
+    if crate::serials::is_shared(&serial) {
+        return false;
+    }
+
+    if network.write_address_by_serial(serial, NO_ADDRESS, None).await.is_err() {
+        return false;
+    }
+
+    matches!(network.is_present(address).await, Ok(false))
+}
+
 /// Give the configured device its individual address, and an RF device or a
 /// KNXnet/IP device whose IP configuration the tool manages its domain
 /// address, the couplers on the way opened as `broadcasts` says.
-// TODO: the local device of a USB interface, unloading a conflicting
-// device, and asking the caller when a key other than the recorded one
-// works.
+// TODO: the local device of a USB interface, and asking the caller when a
+// key other than the recorded one works.
 pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     device: &mut D,
     network: &mut N,
@@ -167,16 +221,25 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
         occupied = network.is_present(target).await?;
     }
 
+    // The interface the tool sends through keeps its address: a device
+    // given the same one could not be told apart from it.
+    if device.interface_address() == Some(target) {
+        return Err(LoadError::AddressOfInterface { address: target });
+    }
+
     if occupied {
         let at_target = match found.serial {
             Some(serial) => network.address_of_serial(serial).await?,
             None => Some(found.current),
         };
-        if at_target != Some(target) {
-            if callbacks.unload_conflicting_device(target).await {
-                return Err(LoadError::Unsupported("unloading the device occupying the address".into()));
-            }
 
+        // Another device has the address. It gives it up only where the
+        // caller says so and the device can be told to; anything short of
+        // that leaves the address occupied.
+        if at_target != Some(target)
+            && !(callbacks.unload_conflicting_device(target).await
+                && unload_conflicting_device(device, network, request, target).await)
+        {
             return Err(LoadError::AddressOccupied { address: target });
         }
     }
