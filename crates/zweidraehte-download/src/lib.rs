@@ -43,8 +43,8 @@ pub use error::ImageError;
 pub use image::{Image, Segment};
 pub use load::{
     ApduRestriction, DifferentialRecord, DownloadStamp, LoadCallbacks, LoadError, LoadOutcome, LoadRequest, LoadStage,
-    LoadWarning, NoCallbacks, ObjectStamp, PROGRAMMING_MODE_WAIT, ProgrammingModeWait, SegmentStamp, UnloadRequest,
-    load_device, unload_device,
+    LoadWarning, NoCallbacks, ObjectStamp, PROGRAMMING_MODE_WAIT, ProgrammingModeWait, ResetRequest, SegmentStamp,
+    UnloadRequest, load_device, reset_device, unload_device,
 };
 pub use location::{AddressSpace, ImageRange, PROPERTY_COUNT_START, ResourceLocation};
 pub use options::{AppliesTo, DownloadOptions, UnknownAppliesTo};

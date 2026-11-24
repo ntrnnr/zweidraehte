@@ -43,12 +43,17 @@ pub(crate) enum Completion {
     Acknowledgement,
     /// `None` accepts any service from the connected peer (restart responses).
     Response(Option<ApciCode>),
+    /// Send a basic restart once. A BCU 1 can restart before sending T_ACK, so
+    /// either the acknowledgement or its timeout completes the request. The client
+    /// then sends T_Disconnect as required by the restart procedure (03/05/02
+    /// §3.7.3).
+    Restart,
 }
 
 impl Completion {
     fn matches(self, peer: IndividualAddress, frame: &[u8]) -> bool {
         match self {
-            Self::Acknowledgement => false,
+            Self::Acknowledgement | Self::Restart => false,
             Self::Response(apci) => ResponseMatcher { source: Some(peer), apci }.matches(frame),
         }
     }
@@ -1196,7 +1201,8 @@ impl<C: KnxConnector> BusTask<C> {
     fn complete_acknowledged_exchange(&mut self) {
         if let Some(Pending::TlRequest(exchange)) = &self.pending
             && exchange.transmission.frame.is_none()
-            && (exchange.completion == Completion::Acknowledgement || exchange.response.is_some())
+            && (matches!(exchange.completion, Completion::Acknowledgement | Completion::Restart)
+                || exchange.response.is_some())
             && let Some(Pending::TlRequest(exchange)) = self.pending.take()
         {
             let response = exchange.response.unwrap_or_default();
@@ -1820,8 +1826,27 @@ impl<C: KnxConnector> BusTask<C> {
         {
             self.transmission_mut().expect("active ACK timer").ack_deadline = None;
 
-            let result = process_event(&mut self.tl, TlEvent::AckTimeout, TlStyle::Style3);
-            self.execute_tl(result, None).await?;
+            if self.tl_sync.is_none()
+                && let Some(Pending::TlRequest(exchange)) = &self.pending
+                && exchange.completion == Completion::Restart
+            {
+                // The device restarted without acknowledging: the restart
+                // is done, not repeated. The connection is closed from
+                // this side, with the T_Disconnect the device no longer
+                // sends.
+                let Some(Pending::TlRequest(exchange)) = self.pending.take() else {
+                    unreachable!("the pending restart was matched above")
+                };
+
+                let _ = exchange.tx.send(Ok(Vec::new()));
+                let dest = self.tl.remote_addr;
+                let result = process_event(&mut self.tl, TlEvent::RequestDisconnect { dest }, TlStyle::Style3);
+                self.execute_tl(result, None).await?;
+                self.clear_secure_state();
+            } else {
+                let result = process_event(&mut self.tl, TlEvent::AckTimeout, TlStyle::Style3);
+                self.execute_tl(result, None).await?;
+            }
         }
 
         if let Some(deadline) = self.tl_conn_deadline

@@ -37,12 +37,14 @@ mod differential;
 mod network;
 mod partial;
 mod path_apdu;
+mod reset;
 mod security;
 mod unload;
 
 pub(crate) use differential::verify as holds_stamp;
 pub use differential::{DifferentialRecord, DownloadStamp, ObjectStamp, SegmentStamp};
 pub use path_apdu::ApduRestriction;
+pub use reset::{ResetRequest, reset_device};
 pub use unload::{UnloadRequest, unload_device};
 #[cfg(test)]
 mod tests;

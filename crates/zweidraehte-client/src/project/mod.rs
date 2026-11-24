@@ -100,6 +100,9 @@ pub enum ProjectTask {
     /// Unload these parts: `APPLICATION`, and `NETWORK_CONFIGURATION` to
     /// return the device to its unloaded individual address too.
     Unload(DownloadOptions),
+    /// Restart each device. Nothing is loaded or erased, and nothing on
+    /// record about the device changes.
+    Reset,
 }
 
 impl ProjectTask {
@@ -111,7 +114,7 @@ impl ProjectTask {
             Self::Load(options) => {
                 options.intersects(DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION)
             }
-            Self::Unload(_) => false,
+            Self::Unload(_) | Self::Reset => false,
         }
     }
 }
@@ -742,6 +745,8 @@ impl ProjectPlanner<'_> {
                     options.without(DownloadOptions::NETWORK_CONFIGURATION)
                 }
                 ProjectTask::Load(options) | ProjectTask::Unload(options) => options,
+                // A restart loads and unloads no part.
+                ProjectTask::Reset => DownloadOptions::from_bits(0),
             };
 
             evaluated.insert(id.clone(), PlannedProjectDevice {

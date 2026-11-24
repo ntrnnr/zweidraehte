@@ -4358,3 +4358,79 @@ fn the_address_of_the_tools_own_interface_is_given_to_no_device() {
     assert_eq!(outcome.result, Err(LoadError::AddressOfInterface { address: TARGET }));
     assert!(!network.calls.iter().any(|call| call.starts_with("write")));
 }
+
+// ================================================================================
+// Reset
+// ================================================================================
+
+#[test]
+fn a_reset_restarts_the_device_under_the_key_it_was_left_with() {
+    let catalog = catalog("", "");
+
+    // A device that cannot be secured, on a mask that confirms no restart,
+    // gets the basic restart.
+    let configured = device(&catalog);
+
+    let mut target = Fake::new(0x0012);
+    let request = ResetRequest::new(&configured, &catalog, &DIRECT);
+    block_on(reset_device(&mut target, request, &DeviceProgrammingState::default())).expect("the device restarts");
+
+    assert_eq!(target.calls, ["credential plain", "connect", "restart", "disconnect"]);
+
+    // A secure-capable device is restarted by a master reset that erases
+    // nothing, secured under the tool key on record.
+    let configured = secure_device(&catalog, true);
+
+    let state = DeviceProgrammingState { loaded_key: LoadedKey::Key(TOOL_KEY.into()), ..Default::default() };
+    let mut target = secure_target(true, Some(TOOL_KEY));
+
+    let request = ResetRequest::new(&configured, &catalog, &DIRECT);
+    block_on(reset_device(&mut target, request, &state)).expect("the device restarts");
+
+    let key = format!("credential key {:02x}", TOOL_KEY[0]);
+    assert_eq!(target.calls, [key.as_str(), "connect", "synchronize", "master reset 1", "disconnect"]);
+
+    // A key the device does not hold ends the reset with its connection
+    // closed and nothing sent.
+    let mut target = secure_target(true, Some(FDSK));
+    let outcome = block_on(reset_device(&mut target, request, &state));
+    assert!(matches!(outcome, Err(LoadError::Access(_))), "{outcome:?}");
+    assert!(!target.open);
+    assert!(!target.calls.iter().any(|call| call.contains("reset") || call == "restart"));
+}
+
+#[test]
+fn a_secured_reset_needs_a_way_that_carries_the_restarts_answer() {
+    let catalog = catalog("", "");
+    let configured = secure_device(&catalog, true);
+
+    let state = DeviceProgrammingState { loaded_key: LoadedKey::Key(TOOL_KEY.into()), ..Default::default() };
+    let request = ResetRequest::new(&configured, &catalog, &DIRECT);
+
+    // The answer of a confirmed restart is five octets, and the envelope
+    // of a secured frame thirteen.
+    let mut target = secure_target(true, Some(TOOL_KEY));
+    target.interface_apdu = 17;
+
+    assert_eq!(
+        block_on(reset_device(&mut target, request, &state)),
+        Err(LoadError::InsufficientApduLength {
+            available: 17,
+            required: 18,
+            restricted_by: ApduRestriction::Interface
+        })
+    );
+    assert_eq!(target.calls, [] as [&str; 0]);
+
+    let mut target = secure_target(true, Some(TOOL_KEY));
+    target.interface_apdu = 18;
+    block_on(reset_device(&mut target, request, &state)).expect("the device restarts");
+
+    // A plain restart fits a standard frame.
+    let plain = device(&catalog);
+
+    let mut target = Fake::new(0x0012);
+    target.interface_apdu = 15;
+    block_on(reset_device(&mut target, ResetRequest::new(&plain, &catalog, &DIRECT), &Default::default()))
+        .expect("the device restarts");
+}

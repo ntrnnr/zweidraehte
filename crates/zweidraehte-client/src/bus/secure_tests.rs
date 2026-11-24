@@ -801,6 +801,74 @@ async fn negative_confirmation_terminates_exchange_before_reuse() {
     opened.expect("a new conversation can open");
 }
 
+/// A BCU 1 restarts on A_Restart before it sends the T_ACK. The restart is
+/// done then: it is sent once, the missing acknowledgement ends it without
+/// repetition or failure, and the client sends the T_Disconnect the device
+/// no longer can (03/05/02 §3.7.3).
+#[tokio::test(start_paused = true)]
+async fn an_unacknowledged_restart_is_done_and_closes_the_connection() {
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+    let device = tokio::spawn(async move {
+        let connect = mock.recv().await;
+        mock.confirm(&connect);
+        let restart = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(restart.as_slice()).get_apci_code(), ApciCode::Restart);
+
+        mock.confirm(&restart);
+        let disconnect = mock.recv().await;
+        assert_eq!(
+            KnxMessageBuffer::from_buffer(disconnect.as_slice()).get_tpci(),
+            Some(Tpci::Disconnect),
+            "the restart is not repeated; the connection is closed instead"
+        );
+
+        mock.confirm(&disconnect);
+
+        mock
+    });
+
+    let mut connection = bus.connect_device(device_ia()).await.expect("connection opens");
+    connection.restart().await.expect("a restart without T_ACK is done");
+
+    let mut mock = device.await.expect("mock completes");
+
+    connection.close().await.expect("closing the closed connection is harmless");
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::task::yield_now().await;
+
+    assert!(mock.from_client.try_recv().is_err(), "nothing follows the T_Disconnect");
+}
+
+/// A device that acknowledges the restart before it restarts completes it
+/// on the T_ACK, as any other request.
+#[tokio::test(start_paused = true)]
+async fn an_acknowledged_restart_completes_on_its_ack() {
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+    let device = tokio::spawn(async move {
+        let connect = mock.recv().await;
+        mock.confirm(&connect);
+        let restart = mock.recv().await;
+        mock.confirm(&restart);
+        bus_ack(&mock, 0);
+
+        mock
+    });
+
+    let mut connection = bus.connect_device(device_ia()).await.expect("connection opens");
+    tokio::time::timeout(Duration::from_secs(1), connection.restart())
+        .await
+        .expect("the T_ACK completes the restart at once")
+        .expect("an acknowledged restart is done");
+
+    let mut mock = device.await.expect("mock completes");
+
+    connection.close().await.expect("the connection closes");
+
+    let disconnect = mock.recv().await;
+
+    assert_eq!(KnxMessageBuffer::from_buffer(disconnect.as_slice()).get_tpci(), Some(Tpci::Disconnect));
+}
+
 #[tokio::test(start_paused = true)]
 async fn sequence_store_failure_reports_its_cause_without_transmitting() {
     let (bus, mut mock, store) = secure_bus(SecurityEntry::secure_with_fdsk(FDSK, SERIAL));

@@ -203,6 +203,12 @@ pub(super) fn record_outcome(
     planned: &PlannedProjectDevice,
     outcome: &LoadOutcome,
 ) -> Result<()> {
+    // A restart leaves the device as it was, and so its record: nothing is
+    // journaled, not even for a device without a record yet.
+    if planned.task() == ProjectTask::Reset {
+        return Ok(());
+    }
+
     let mut record = planned.record().cloned().unwrap_or_default();
     outcome.state.update_record(&mut record);
 
@@ -221,6 +227,7 @@ pub(super) fn record_outcome(
     match planned.task() {
         // A failed unload may have unloaded anything it names.
         ProjectTask::Unload(options) => build::record_unload(&mut record, options),
+        ProjectTask::Reset => unreachable!("a restart returned before any record was made"),
         ProjectTask::Update | ProjectTask::Load(_) => build::record_load(
             &mut record,
             planned.device().individual_address(),

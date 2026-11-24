@@ -190,6 +190,11 @@ enum Command {
         #[arg(long, conflicts_with = "all", required_unless_present = "all")]
         application: bool,
     },
+    /// Restart the selected device; nothing it holds is erased
+    Reset {
+        /// Device to restart
+        device: String,
+    },
     Sync,
     RecoverState {
         #[arg(long)]
@@ -637,6 +642,18 @@ async fn main() -> Result<()> {
 
             run_unload(store, args.master_data.as_deref(), &args.target, &args.security, &device, options, observer)
                 .await
+        }
+        Command::Reset { device } => {
+            // A restart asks none of the questions a load does; the
+            // observer only reports where it has got to.
+            let observer = ProgressPrinter {
+                programming_mode_wait: PROGRAMMING_MODE_WAIT,
+                access_key: args.access_key,
+                accept_unexpected_key: false,
+                accept_replacement: false,
+                unload_conflicting_device: false,
+            };
+            run_reset(store, args.master_data.as_deref(), &args.target, &args.security, &device, observer).await
         }
         Command::Sync => run_sync(store, args.master_data.as_deref(), &args.target, &args.security, false, None).await,
         Command::RecoverState { client_floor } => {
@@ -1343,7 +1360,12 @@ struct ProgressPrinter {
 
 impl ProgrammingObserver for ProgressPrinter {
     fn started(&mut self, device: &ProjectDeviceId, options: DownloadOptions) {
-        println!("{device}: loading {options}");
+        // A restart names no part to load.
+        if options.is_empty() {
+            println!("{device}: restarting");
+        } else {
+            println!("{device}: loading {options}");
+        }
     }
 
     fn progress(&mut self, device: &ProjectDeviceId, stage: LoadStage) {
@@ -1613,6 +1635,36 @@ async fn run_unload(
         if options.intersects(DownloadOptions::NETWORK_CONFIGURATION) { "all configuration" } else { "application" };
 
     println!("unloaded {scope} from `{device_id}`");
+
+    Ok(())
+}
+
+/// Restart one device of the project. It is reached as an unload reaches
+/// it, under the key its last load left it with, and its record stays as
+/// it is.
+async fn run_reset(
+    store: ProjectStore,
+    master_data: Option<&Path>,
+    target: &OptionalTargetArgs,
+    security: &SecurityArgs,
+    device_id: &str,
+    mut observer: ProgressPrinter,
+) -> Result<()> {
+    let selected = [ProjectDeviceId::new(device_id).context("while attempting to parse the device identifier")?];
+    let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, ProjectTask::Reset);
+    request.sources.master_data = master_data;
+    request.sources.keyring_path = security.keyring_path();
+
+    let inputs = ProjectOperationInputs::load(store, request, || security.load_keyring().map_err(Into::into))
+        .context("while attempting to acquire project reset inputs")?;
+    let programming = inputs.into_programming().context("while attempting to plan the reset")?;
+    let target = require_target(target, security).context("while attempting to select the bus interface")?;
+    programming
+        .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut observer)
+        .await
+        .context("while attempting to restart the device")?;
+
+    println!("restarted `{device_id}`");
 
     Ok(())
 }
@@ -2000,6 +2052,15 @@ mod tests {
             cli_unload_options(false, true).expect("scope is explicit"),
             DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION
         );
+    }
+
+    #[test]
+    fn cli_exposes_a_restart() {
+        assert!(matches!(
+            Args::try_parse_from(["knx-loader", "reset", "button"]).expect("restart parses").command,
+            Command::Reset { device } if device == "button"
+        ));
+        assert!(Args::try_parse_from(["knx-loader", "reset"]).is_err());
     }
 
     #[test]

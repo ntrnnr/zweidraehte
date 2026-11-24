@@ -797,11 +797,16 @@ impl DeviceConnection {
         Ok(buf[offsets::MSG_APCI + 2..].to_vec())
     }
 
-    /// Basic restart (`DM_Restart_RCo`). Resolves on the device's T_ACK;
-    /// the device then reboots, taking its transport connection with it —
-    /// [`close`](Self::close) afterwards succeeds locally regardless.
+    /// Basic restart (`DM_Restart_RCo`). Resolves on the device's T_ACK, or
+    /// after the acknowledgement timeout without one: a device may restart
+    /// before it acknowledges (a BCU 1 does), and the restart is then
+    /// neither repeated nor a failure. Without the T_ACK the connection is
+    /// closed at once; [`close`](Self::close) afterwards succeeds locally
+    /// either way.
     pub async fn restart(&mut self) -> Result<()> {
-        self.request_no_response(ApciCode::Restart, RestartParsed::BASIC_MIN_MSG_LEN, |_| {}).await
+        self.request_raw(ApciCode::Restart, RestartParsed::BASIC_MIN_MSG_LEN, |_| {}, Completion::Restart)
+            .await
+            .map(|_| ())
     }
 
     /// Master reset with an erase code (03/05/02 §3.7.1.2). Returns the

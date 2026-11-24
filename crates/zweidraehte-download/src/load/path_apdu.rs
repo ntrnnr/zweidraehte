@@ -41,6 +41,13 @@ const KEY_WRITE_APDU: u16 = 5 + 16;
 /// What the frames of a secured connection must carry: a key write inside
 /// the Data Secure envelope.
 pub(super) const SECURED_FRAME_APDU: u16 = KEY_WRITE_APDU + zweidraehte_proto::messages::apdu::secure::OVERHEAD as u16;
+/// The APDU of a confirmed restart's answer: the service's two octets, an
+/// error code and the two octets of the time the restart takes.
+const RESTART_ANSWER_APDU: u16 = 2 + 1 + 2;
+/// What a secured connection must carry where a restart is all it is
+/// opened for: the restart's answer inside the Data Secure envelope.
+pub(super) const SECURED_RESTART_APDU: u16 =
+    RESTART_ANSWER_APDU + zweidraehte_proto::messages::apdu::secure::OVERHEAD as u16;
 
 /// What keeps a path's frames as short as they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

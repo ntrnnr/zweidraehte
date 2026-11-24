@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use zweidraehte_download::path::{CommunicationPath, Domain};
 use zweidraehte_download::state::DeviceProgrammingState;
 use zweidraehte_download::{
-    DownloadOptions, LoadCallbacks, LoadOutcome, LoadRequest, LoadStage, LoadWarning, UnloadRequest,
+    DownloadOptions, LoadCallbacks, LoadOutcome, LoadRequest, LoadStage, LoadWarning, ResetRequest, UnloadRequest,
 };
 use zweidraehte_project::{
     KeyOrigin, Medium, ProjectDeviceId, ProjectEvent, ProjectKeys, ProjectStore, ProjectWriter, SenderIdentity,
@@ -244,7 +244,10 @@ impl ProjectCommissioningSession {
                 }
 
                 let planned = self.replan_queued_device(&original, &inputs)?;
-                if planned.options.is_empty() {
+
+                // Nothing to load or unload leaves the device alone. A
+                // restart names no part and is the one task that still runs.
+                if planned.options.is_empty() && planned.task != ProjectTask::Reset {
                     return Ok(None);
                 }
 
@@ -494,6 +497,14 @@ async fn run(
                 path,
             };
             zweidraehte_download::unload_device(&mut device, &mut network, request, state, &mut callbacks).await
+        }
+        ProjectTask::Reset => {
+            let request = ResetRequest::new(&configured, &master_data, path);
+            let result = zweidraehte_download::reset_device(&mut device, request, &state).await;
+
+            // The device restarts with what it holds, so the state it
+            // started from is the state it is left in.
+            LoadOutcome { state, warnings: Vec::new(), supplied_access_key: None, result }
         }
         ProjectTask::Update | ProjectTask::Load(_) => {
             // A known serial number finds the device unless its programming

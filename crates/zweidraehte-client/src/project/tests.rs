@@ -377,6 +377,86 @@ fn a_journaled_load_makes_the_device_current_and_an_unload_makes_it_stale_again(
     session.finish().expect("compact");
 }
 
+/// Verify that a restart can be planned without selecting anything to load and
+/// preserves the programming record.
+#[test]
+fn a_restart_names_no_part_and_leaves_the_record_as_it_was() {
+    use zweidraehte_download::state::DeviceProgrammingState;
+    use zweidraehte_download::{LoadError, LoadOutcome};
+
+    let fixture = secure_fixture();
+    let directory = tempfile::tempdir().expect("project directory");
+    let path = directory.path().join("project.knx");
+    std::fs::write(&path, fixture.project.source()).expect("source");
+
+    let store = ProjectStore::open(&path).expect("reader").initialize().expect("initialize");
+    let session = ProjectCommissioningSession::begin(store).expect("writer");
+
+    let id = ProjectDeviceId::new("receiver").expect("literal is an identifier");
+    let state = |session: &ProjectCommissioningSession| {
+        session.inspect(|store| store.state().cloned()).expect("store").expect("initialized state")
+    };
+    let plan = |task| {
+        let journal = state(&session);
+        ProjectPlanner::new(&fixture.project, &fixture.products)
+            .with_state(&journal)
+            .with_keyring(&fixture.keyring)
+            .with_master_data(&fixture.catalogs)
+            .plan(std::slice::from_ref(&id), BatchSelection::Selected, task)
+            .expect("plan")
+    };
+
+    let restart = plan(ProjectTask::Reset);
+    let planned = &restart.devices()[0];
+
+    assert_eq!(planned.task(), ProjectTask::Reset);
+    assert!(planned.options().is_empty());
+    assert!(planned.download_build().is_none());
+
+    // A device never loaded gets no record from being restarted, whether
+    // the restart went through or not.
+    for result in [Ok(()), Err(LoadError::Unsupported("fixture failure".into()))] {
+        let outcome = LoadOutcome {
+            state: DeviceProgrammingState::default(),
+            warnings: Vec::new(),
+            supplied_access_key: None,
+            result,
+        };
+        persistence::record_outcome(&session.store, planned, &outcome).expect("nothing to journal");
+
+        assert!(state(&session).programming(id.as_str()).is_none());
+    }
+
+    // A loaded device stays current.
+    let loaded = DeviceProgrammingState {
+        individual_address_loaded: true,
+        medium_config_loaded: true,
+        application_program_loaded: true,
+        parameters_loaded: true,
+        communication_part_loaded: true,
+        ..Default::default()
+    };
+    let update = plan(ProjectTask::Update);
+
+    let outcome = LoadOutcome { state: loaded, warnings: Vec::new(), supplied_access_key: None, result: Ok(()) };
+    persistence::record_outcome(&session.store, &update.devices()[0], &outcome).expect("journaled");
+
+    let before = state(&session).programming(id.as_str()).cloned().expect("record");
+    let restart = plan(ProjectTask::Reset);
+
+    let failed = LoadOutcome {
+        state: DeviceProgrammingState::default(),
+        warnings: Vec::new(),
+        supplied_access_key: None,
+        result: Err(LoadError::Unsupported("fixture failure".into())),
+    };
+    persistence::record_outcome(&session.store, &restart.devices()[0], &failed).expect("nothing to journal");
+
+    assert_eq!(state(&session).programming(id.as_str()), Some(&before));
+
+    session.finish().expect("compact");
+}
+
 /// Verify that the next task restores the differential baseline from the journaled
 /// stamp and saved image. Missing or mismatched image files invalidate only that
 /// baseline.
