@@ -3678,6 +3678,53 @@ fn a_plug_in_product_builds_no_application_download_but_still_unloads() {
     assert!(crate::build::build_unload(&input(DownloadOptions::APPLICATION)).is_ok());
 }
 
+#[test]
+fn a_property_based_device_that_does_not_say_how_wide_its_association_rows_are_gets_no_table() {
+    // A property-based mask whose association rows may have two octets or
+    // four: the device says which.
+    const ASSOCIATIONS: &str = r#"<Resource Name="GroupAssociationTable" Access="remote">
+      <Location AddressSpace="Property" InterfaceObjectRef="2" PropertyID="23" StartAddress="0"/>
+      <ResourceType Length="2" Flavour="AssociationTable_SystemB"/>
+      <AccessRights Read="Runtime" Write="Configuration"/></Resource>"#;
+
+    let xml = MASTER_DATA
+        .replace("{features}", "")
+        .replace("{resources}", ASSOCIATIONS)
+        .replace(r#"ManagementModel="Bcu1""#, r#"ManagementModel="PropertyBased""#);
+    let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+
+    let device = device(&catalog);
+    let profile = crate::build::device_profile(&catalog, "MV-0012", &device).expect("the fixture mask resolves");
+    assert!(profile.may_have_4_byte_association_entries());
+
+    let build = |online: OnlineFacts| {
+        crate::build(&BuildInput {
+            device: &device,
+            profile: &profile,
+            options: DownloadOptions::APPLICATION,
+            access: DeviceAccess::Remote,
+            online: &online,
+        })
+    };
+
+    // A device that was asked and did not say.
+    let unknown = build(OnlineFacts { association_entry_size_asked: true, ..Default::default() });
+    assert!(matches!(unknown, Err(crate::BuildError::Unsupported(_))), "{unknown:?}");
+
+    // One that said, either way.
+    for size in [2, 4] {
+        build(OnlineFacts {
+            association_entry_size: Some(size),
+            association_entry_size_asked: true,
+            ..Default::default()
+        })
+        .expect("the tables are built");
+    }
+
+    // Without a device to ask, the rows are the narrow ones.
+    build(OnlineFacts::default()).expect("the tables are built");
+}
+
 /// The full procedure built for the fixture program on a new-style `0x0912`
 /// coupler at 1.1.23 whose procedure loads its secondary router object,
 /// with `topology`.
@@ -4434,3 +4481,467 @@ fn a_secured_reset_needs_a_way_that_carries_the_restarts_answer() {
     block_on(reset_device(&mut target, ResetRequest::new(&plain, &catalog, &DIRECT), &Default::default()))
         .expect("the device restarts");
 }
+
+// ================================================================================
+// Compare
+// ================================================================================
+
+fn compared(catalog: &Arc<MasterData>, product_options: &str, target: &mut Fake) -> Comparison {
+    compare_configured(&device_with(catalog, product_options), catalog, target)
+}
+
+fn compare_configured(configured: &Device, catalog: &Arc<MasterData>, target: &mut Fake) -> Comparison {
+    let request = CompareRequest::new(configured, catalog, &DIRECT);
+    block_on(compare_device(target, request, &DeviceProgrammingState::default())).expect("the device answers")
+}
+
+/// The fixture device with a one-octet parameter over each of the
+/// application's octets at 101h..103h, holding what the segment holds
+/// there (2, 3, 4). The octet at 100h is the program's own data.
+fn parameterized(catalog: &Arc<MasterData>, product_options: &str) -> Device {
+    let mut configured = device_with(catalog, product_options);
+
+    for (number, address) in (0x101..=0x103u32).enumerate() {
+        configured.applications[0].parameters.push(crate::provider::Parameter {
+            id: format!("M-00FA_A-0001-01-0000_P-{}", number + 1),
+            location: crate::ResourceLocation::standard_memory(address),
+            bit_offset: 0,
+            size_bits: 8,
+            value: Some(vec![(address - 0xFF) as u8]),
+            byte_ordered: false,
+            raw_capacity: None,
+            customer_adjustable: false,
+        });
+    }
+
+    configured
+}
+
+/// A device whose application slot is in `state` and holds `program`,
+/// with the four octets of the fixture application behind it.
+fn loaded_with(state: u8, program: [u8; 5]) -> Fake {
+    let mut target = holding(state, program);
+
+    for (offset, octet) in [1, 2, 3, 4].into_iter().enumerate() {
+        target.memory.insert(0x100 + offset as u32, octet);
+    }
+
+    target
+}
+
+/// The three flags of a comparison: application program, parameters,
+/// group communication.
+fn flags(found: &Comparison) -> [Option<bool>; 3] {
+    [found.application_program_loaded, found.parameters_loaded, found.communication_part_loaded]
+}
+
+#[test]
+fn a_comparison_first_asks_which_program_the_device_holds() {
+    let catalog = catalog("", PARTIAL_RESOURCES);
+
+    // The configured program, loaded. Nothing was written, and the
+    // connection is closed again.
+    let mut target = loaded_with(1, PROGRAM);
+    let found = compared(&catalog, "", &mut target);
+    assert!(found.is_equal(), "{:?}", found.differences);
+    assert_eq!(found.application_program_loaded, Some(true));
+    assert!(!target.open);
+    assert!(!target.calls.iter().any(|call| call.starts_with("write")));
+
+    // An unloaded slot identifies nothing, so its identifier (at 104h) is
+    // not asked for, and nothing that belongs to a program is loaded.
+    let mut target = loaded_with(0, PROGRAM);
+    let found = compared(&catalog, "", &mut target);
+    assert_eq!(found.differences, [Difference::ApplicationNotLoaded { second: false }]);
+    assert_eq!(flags(&found), [Some(false); 3]);
+    assert!(!target.calls.iter().any(|call| call.starts_with("read 0x104")), "{:?}", target.calls);
+
+    // Another version of the program is another program.
+    let other = [0x00, 0xFA, 0x00, 0x01, 0x02];
+    let mut target = loaded_with(1, other);
+    let found = compared(&catalog, "", &mut target);
+    assert_eq!(found.differences, [Difference::OtherApplication {
+        second: false,
+        configured: PROGRAM,
+        reported: other.to_vec()
+    }]);
+    assert_eq!(flags(&found), [Some(false); 3]);
+    assert_eq!(
+        found.differences[0].to_string(),
+        "another application program is loaded (project 00FA000101, device 00FA000102)"
+    );
+}
+
+#[test]
+fn a_mask_that_identifies_no_program_has_its_program_taken_as_loaded() {
+    let catalog = catalog("", "");
+
+    // Nothing tells of a program at 104h or 10Bh here, and neither is read.
+    let mut target = loaded_with(0, [0; 5]);
+    let found = compared(&catalog, "", &mut target);
+
+    assert!(found.is_equal(), "{:?}", found.differences);
+    assert_eq!(found.application_program_loaded, Some(true));
+    assert!(!target.calls.iter().any(|call| call.starts_with("read 0x104") || call.starts_with("read 0x10b")));
+}
+
+#[test]
+fn a_device_of_the_configured_program_is_compared_by_what_the_project_configures() {
+    let catalog = catalog("", PARTIAL_RESOURCES);
+    let configured = parameterized(&catalog, "");
+
+    let mut target = loaded_with(1, PROGRAM);
+    let found = compare_configured(&configured, &catalog, &mut target);
+    assert_eq!(found.parameters_loaded, Some(true));
+    assert!(target.calls.contains(&"read 0x101 3".to_owned()), "{:?}", target.calls);
+
+    // The program's own data is not the project's: a device that changed
+    // it, as a running device changes its run state, is not different.
+    target.memory.insert(0x100, 0x77);
+
+    let found = compare_configured(&configured, &catalog, &mut target);
+    assert!(found.is_equal(), "{:?}", found.differences);
+
+    // A parameter's octet changed on the device is.
+    target.memory.insert(0x102, 0x30);
+
+    let found = compare_configured(&configured, &catalog, &mut target);
+    assert_eq!(found.differences, [Difference::Contents(vec![crate::interp::OctetDifference {
+        location: crate::ResourceLocation::standard_memory(0x102),
+        configured: 3,
+        device: 0x30
+    }])]);
+    assert_eq!(flags(&found), [Some(true), Some(false), None]);
+    assert!(found.differences[0].to_string().starts_with("1 octet(s) differ; "), "{}", found.differences[0]);
+
+    // The contents of another program are not asked for.
+    let mut target = loaded_with(0, PROGRAM);
+    compare_configured(&configured, &catalog, &mut target);
+
+    assert!(!target.calls.contains(&"read 0x101 3".to_owned()), "{:?}", target.calls);
+}
+
+#[test]
+fn what_a_product_says_its_device_changes_by_itself_is_not_compared() {
+    // The third octet of the application's segment is the device's own.
+    const EXCLUDED: &str = r#"<DeviceCompare>
+        <ExcludeMemory CodeSegment="M-00FA_A-0001-01-0000_AS-100" Offset="2" Size="1" />
+      </DeviceCompare>"#;
+
+    let catalog = catalog("", PARTIAL_RESOURCES);
+
+    let mut target = loaded_with(1, PROGRAM);
+    target.memory.insert(0x102, 0x30);
+
+    let found = compare_configured(&parameterized(&catalog, EXCLUDED), &catalog, &mut target);
+    assert!(found.is_equal(), "{:?}", found.differences);
+    assert_eq!(found.parameters_loaded, Some(true));
+
+    // The octets beside it are compared as ever.
+    target.memory.insert(0x103, 0x40);
+
+    let found = compare_configured(&parameterized(&catalog, EXCLUDED), &catalog, &mut target);
+    assert_eq!(found.differences, [Difference::Contents(vec![crate::interp::OctetDifference {
+        location: crate::ResourceLocation::standard_memory(0x103),
+        configured: 4,
+        device: 0x40
+    }])]);
+
+    // What the device's user may have set on the device is the user's:
+    // the second octet is a parameter of that kind here, and whatever the
+    // device holds there is not a difference. The load itself writes the
+    // project's value as ever.
+    let mut configured = parameterized(&catalog, "");
+    configured.applications[0].parameters[0].value = Some(vec![9]);
+    configured.applications[0].parameters[0].customer_adjustable = true;
+
+    let mut adjusted = loaded_with(1, PROGRAM);
+    adjusted.memory.insert(0x101, 0x55);
+
+    assert!(compare_configured(&configured, &catalog, &mut adjusted).is_equal());
+
+    configured.applications[0].parameters[0].customer_adjustable = false;
+
+    let found = compare_configured(&configured, &catalog, &mut adjusted);
+    assert_eq!(found.differences, [Difference::Contents(vec![crate::interp::OctetDifference {
+        location: crate::ResourceLocation::standard_memory(0x101),
+        configured: 9,
+        device: 0x55
+    }])]);
+
+    // Published programs name the segment by the id it had before the
+    // program was registered: the segment is the one with that id behind
+    // the program's.
+    let unregistered = EXCLUDED.replace("M-00FA_A-0001-01-0000_AS-100", "M-00FA_A-0001-01-FFFF_AS-100");
+    let mut target = loaded_with(1, PROGRAM);
+    target.memory.insert(0x102, 0x30);
+
+    assert!(compare_configured(&parameterized(&catalog, &unregistered), &catalog, &mut target).is_equal());
+
+    // An exclusion that names a segment the program does not have
+    // excludes nothing, and the product stays what it was otherwise.
+    let nowhere = EXCLUDED.replace("_AS-100", "_AS-200");
+    let found = compare_configured(&parameterized(&catalog, &nowhere), &catalog, &mut target);
+    assert_eq!(found.parameters_loaded, Some(false));
+}
+
+#[test]
+fn a_compatible_manufacturers_program_passes_where_the_product_allows_it() {
+    const GROUPS: &str = r#"<Manufacturers>
+      <Manufacturer Id="M-00FA" Name="Program" KnxManufacturerId="250" CompatibilityGroup="250"/>
+      <Manufacturer Id="M-00FB" Name="Sibling" KnxManufacturerId="251" CompatibilityGroup="250"/>
+      <Manufacturer Id="M-00FC" Name="Stranger" KnxManufacturerId="252"/>
+    </Manufacturers><MaskVersions>"#;
+    const ALLOWED: &str = r#"<Options DeviceCompareAllowCompatibleManufacturerId="true" />"#;
+
+    let xml = MASTER_DATA
+        .replace("<MaskVersions>", GROUPS)
+        .replace("{features}", "")
+        .replace("{resources}", PARTIAL_RESOURCES);
+    let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+    let sibling = [0x00, 0xFB, 0x00, 0x01, 0x01];
+    let stranger = [0x00, 0xFC, 0x00, 0x01, 0x01];
+
+    assert!(compared(&catalog, ALLOWED, &mut loaded_with(1, sibling)).is_equal());
+    assert!(!compared(&catalog, ALLOWED, &mut loaded_with(1, stranger)).is_equal());
+
+    // Without the product's word the manufacturer has to be its own.
+    assert!(!compared(&catalog, "", &mut loaded_with(1, sibling)).is_equal());
+}
+
+#[test]
+fn a_reported_identifier_of_four_octets_has_a_manufacturer_of_one() {
+    let catalog = catalog("", "");
+    let configured = device(&catalog);
+    let program = &configured.applications[0];
+    let same = |reported: &[u8]| compare::same_program(reported, program, false, &catalog);
+
+    assert!(same(&PROGRAM));
+    assert!(same(&PROGRAM[1..]));
+
+    // Number or version differ.
+    assert!(!same(&[0xFA, 0x00, 0x02, 0x01]));
+    assert!(!same(&[0xFA, 0x00, 0x01, 0x02]));
+
+    // Neither of the two lengths names a program.
+    assert!(!same(&PROGRAM[..3]));
+    assert!(!same(&[]));
+}
+
+/// The group tables of a BCU 1: the address table at a fixed place, the
+/// other two where a pointer octet of the device says.
+const TABLE_RESOURCES: &str = r#"
+<Resource Name="GroupAddressTable" Access="remote"><Location AddressSpace="StandardMemory" StartAddress="278"/>
+  <ResourceType Length="0" Flavour="AddressTable_Bcu1"/><AccessRights Read="Runtime" Write="None"/></Resource>
+<Resource Name="GroupAssociationTable" Access="remote">
+  <Location AddressSpace="Pointer" PtrResource="GroupAssociationTablePtr"/>
+  <ResourceType Length="0" Flavour="AssociationTable_Bcu1"/><AccessRights Read="Runtime" Write="None"/></Resource>
+<Resource Name="GroupAssociationTablePtr" Access="remote"><Location AddressSpace="StandardMemory" StartAddress="273"/>
+  <ResourceType Length="1" Flavour="Ptr_StandardMemory100"/><AccessRights Read="Runtime" Write="None"/></Resource>
+<Resource Name="GroupObjectTable" Access="remote">
+  <Location AddressSpace="Pointer" PtrResource="GroupObjectTablePtr"/>
+  <ResourceType Length="0" Flavour="GroupObjectTable_Bcu11"/><AccessRights Read="Runtime" Write="None"/></Resource>
+<Resource Name="GroupObjectTablePtr" Access="remote"><Location AddressSpace="StandardMemory" StartAddress="274"/>
+  <ResourceType Length="1" Flavour="Ptr_StandardMemory100"/><AccessRights Read="Runtime" Write="None"/></Resource>"#;
+
+#[test]
+fn the_tables_of_an_image_are_found_where_its_own_pointers_say() {
+    use crate::build::decode::{DecodedObject, Source};
+    use crate::build::device_profile;
+    use crate::{Image, ImageRange, ResourceLocation, Segment};
+
+    let catalog = catalog("", TABLE_RESOURCES);
+    let configured = device(&catalog);
+    let profile = device_profile(&catalog, "MV-0012", &configured).expect("the fixture mask has a profile");
+    let decode = |image: &Image| {
+        Source {
+            image,
+            procedure: None,
+            device: &configured,
+            profile: &profile,
+            style: None,
+            association_entry_size: None,
+        }
+        .decode()
+    };
+
+    // The page a device keeps its tables in. The pointers at 0111h and
+    // 0112h name 0130h and 0140h.
+    let mut page = vec![0u8; 0x100];
+    page[0x11] = 0x30;
+    page[0x12] = 0x40;
+
+    // Three addresses: the device's own, then 1/0/1 and 1/0/2.
+    page[0x16..0x1D].copy_from_slice(&[3, 0x11, 0x17, 0x08, 0x01, 0x08, 0x02]);
+
+    // Object 0 sends on the second address and listens on the first.
+    page[0x30..0x35].copy_from_slice(&[2, 2, 0, 1, 0]);
+
+    // One object of one octet: a pointer to the flags in RAM, then its
+    // value pointer, flags and type.
+    page[0x40..0x45].copy_from_slice(&[1, 0x60, 0x50, 0x5F, 0x07]);
+
+    let mut image = Image::new();
+    image.merge(Segment::unmasked(ResourceLocation::standard_memory(0x100), page));
+
+    let found = decode(&image);
+    assert_eq!(found.addresses, [0x0801, 0x0802]);
+    assert_eq!(found.objects, [DecodedObject { flags: 0x5F, size: Some(8) }]);
+    assert_eq!(found.addresses_of(0), [0x0802, 0x0801]);
+
+    // Each table as long as it says it is, and the two pointers.
+    let at = |address, size| ImageRange::new(ResourceLocation::standard_memory(address), size);
+    assert_eq!(found.ranges, [at(0x116, 7), at(0x130, 5), at(0x111, 1), at(0x140, 5), at(0x112, 1)]);
+
+    // An image that holds the page as undefined holds no table: neither
+    // a pointer nor a count of it says anything.
+    let mut image = Image::new();
+    image.merge(Segment::canvas(ResourceLocation::standard_memory(0x100), 0x100));
+
+    let found = decode(&image);
+    assert!(found.addresses.is_empty() && found.associations.is_empty() && found.objects.is_empty());
+
+    // The address table is at a fixed place, and empty.
+    assert_eq!(found.ranges, [at(0x116, 1)]);
+}
+
+/// How the fixture coupler routes group telegrams: one octet at 011Ch for
+/// both of its lines.
+const ROUTING_RESOURCE: &str = r#"<Resource Name="LcGrpConfig" Access="remote">
+  <Location AddressSpace="StandardMemory" StartAddress="284"/>
+  <ResourceType Length="1" Flavour="Lc_10"/><AccessRights Read="Runtime" Write="Configuration"/></Resource>"#;
+
+#[test]
+fn a_couplers_filter_table_is_read_and_compared_where_the_coupler_filters_by_it() {
+    use crate::provider::GroupFilterConfiguration;
+    use zweidraehte_project::CouplerRoutingPolicy;
+    use zweidraehte_proto::address::GroupAddress;
+
+    // A line coupler that passes 0/0/9 and 0/0/17 on.
+    let catalog = coupler_catalog(&format!("{FILTER_TABLE_RESOURCE}{ROUTING_RESOURCE}"));
+    let product = ProductData::from_mtxml_str(&as_coupler(PRODUCT).replace("{options}", "").replace("{secure}", ""))
+        .expect("fixture product parses")
+        .bind_master_data(Arc::clone(&catalog))
+        .expect("fixture document binds");
+
+    let mut installation = InstallationConfiguration::new(IndividualAddress::new(1, 1, 0));
+    let mut filter = GroupFilterConfiguration::new(CouplerRoutingPolicy::Filter);
+    filter.addresses.extend([GroupAddress([0, 9]), GroupAddress([0, 17])]);
+    installation.topology.group_filter = Some(filter);
+
+    let configured =
+        Device::new(&product, installation, &EncodedConfiguration::default(), ResolvedKeyMaterial::default())
+            .expect("fixture device normalizes");
+    let compare = |target: &mut Fake| {
+        let request = CompareRequest::new(&configured, &catalog, &DIRECT);
+        block_on(compare_device(target, request, &DeviceProgrammingState::default())).expect("the device answers")
+    };
+    let table_reads = |target: &Fake| target.calls.iter().filter(|call| call.starts_with("read 0x200 ")).count();
+
+    // A coupler with the four octets of the fixture application, routing
+    // as the octet at 011Ch says, with the two addresses in its table.
+    let coupler = |routing: u8| {
+        let mut target = Fake::new(COUPLER_MASK);
+        target.memory.extend([(0x100, 1), (0x101, 2), (0x102, 3), (0x103, 4)]);
+        target.memory.extend([(0x11C, routing), (0x201, 0x02), (0x202, 0x02)]);
+
+        target
+    };
+
+    // The device filters both directions by its table. How it routes is
+    // asked before the table is read.
+    let mut target = coupler(0x33);
+    let found = compare(&mut target);
+    assert!(found.is_equal(), "{:?}", found.differences);
+    assert_eq!(found.communication_part_loaded, Some(true));
+
+    let asked = target.calls.iter().position(|call| call == "read 0x11c 1").expect("the routing is asked for");
+
+    let read = target.calls.iter().position(|call| call.starts_with("read 0x200 ")).expect("the table is read");
+    assert!(asked < read, "{:?}", target.calls);
+
+    // The device passes 0/0/24 on as well: one bit more.
+    target.memory.insert(0x203, 0x01);
+
+    let found = compare(&mut target);
+    assert_eq!(found.differences, [Difference::FilterTable { differing_bits: 1 }]);
+    assert_eq!(found.communication_part_loaded, Some(false));
+    assert_eq!(found.differences[0].to_string(), "the filter table differs in 1 bit(s)");
+
+    // A device that routes neither direction by its table is not asked
+    // for the table. What the project has it pass on, it does not hold.
+    let mut target = coupler(0x12);
+    let found = compare(&mut target);
+
+    assert_eq!(table_reads(&target), 0, "{:?}", target.calls);
+    assert_eq!(found.differences, [Difference::FilterTable { differing_bits: 2 }]);
+}
+
+/// Location of the fixture coupler's group-filter enable setting.
+const FILTER_TABLE_USE_RESOURCE: &str = r#"<Resource Name="GroupFilterTableUse" Access="remote">
+  <Location AddressSpace="Property" InterfaceObjectRef="6" Occurrence="1" PropertyID="67" StartAddress="0"/>
+  <ResourceType Length="1"/><AccessRights Read="Runtime" Write="Configuration"/></Resource>"#;
+
+#[test]
+fn no_filter_table_is_built_for_a_coupler_whose_parameter_switches_the_table_off() {
+    use crate::provider::{GroupFilterConfiguration, Parameter};
+    use zweidraehte_project::CouplerRoutingPolicy;
+    use zweidraehte_proto::address::GroupAddress;
+
+    let catalog = coupler_catalog(&format!("{FILTER_TABLE_RESOURCE}{FILTER_TABLE_USE_RESOURCE}"));
+    let product = ProductData::from_mtxml_str(&as_coupler(PRODUCT).replace("{options}", "").replace("{secure}", ""))
+        .expect("fixture product parses")
+        .bind_master_data(Arc::clone(&catalog))
+        .expect("fixture document binds");
+
+    let mut installation = InstallationConfiguration::new(IndividualAddress::new(1, 1, 0));
+    let mut filter = GroupFilterConfiguration::new(CouplerRoutingPolicy::Filter);
+    filter.addresses.insert(GroupAddress([0, 9]));
+    installation.topology.group_filter = Some(filter);
+
+    let configured =
+        Device::new(&product, installation, &EncodedConfiguration::default(), ResolvedKeyMaterial::default())
+            .expect("fixture device normalizes");
+
+    // Whether the image of a full download holds the table at 200h, for
+    // the device with a parameter of `value` at `location`.
+    let table_built = |location: crate::ResourceLocation, value: Option<Vec<u8>>| {
+        let mut configured = configured.clone();
+        configured.applications[0].parameters.push(Parameter {
+            id: "M-00FA_A-0001-01-0000_P-1".into(),
+            location,
+            bit_offset: 0,
+            size_bits: 8,
+            value,
+            byte_ordered: false,
+            raw_capacity: None,
+            customer_adjustable: false,
+        });
+
+        let profile =
+            crate::build::device_profile(&catalog, "MV-0920", &configured).expect("the fixture mask resolves");
+        let built = crate::build(&BuildInput {
+            device: &configured,
+            profile: &profile,
+            options: DownloadOptions::APPLICATION,
+            access: DeviceAccess::Remote,
+            online: &OnlineFacts::default(),
+        })
+        .expect("the fixture builds");
+
+        let table = crate::ImageRange::new(crate::ResourceLocation::standard_memory(0x200), 64);
+        built.image.expect("a full download builds an image").find_covering(&table).is_some()
+    };
+
+    let switch = crate::ResourceLocation::property(6, 1, 67, 0);
+
+    // The parameter at the place the mask names decides, by being zero.
+    assert!(!table_built(switch, Some(vec![0])));
+    assert!(table_built(switch, Some(vec![1])));
+
+    // A parameter without a value says nothing, and neither does one
+    // somewhere else.
+    assert!(table_built(switch, None));
+    assert!(table_built(crate::ResourceLocation::property(6, 1, 66, 0), Some(vec![0])));
+}
+

@@ -103,19 +103,29 @@ pub enum ProjectTask {
     /// Restart each device. Nothing is loaded or erased, and nothing on
     /// record about the device changes.
     Reset,
+    /// Compare the device's current configuration with the project. Return
+    /// differences in the device report without updating the device or its
+    /// programming record.
+    Compare,
 }
 
 impl ProjectTask {
-    /// Whether the task loads application data, which needs the device's
-    /// group communication, its secure peers and its offline builds.
+    /// Whether the task loads application data.
     pub fn loads_application(self) -> bool {
         match self {
             Self::Update => true,
             Self::Load(options) => {
                 options.intersects(DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION)
             }
-            Self::Unload(_) | Self::Reset => false,
+            Self::Unload(_) | Self::Reset | Self::Compare => false,
         }
+    }
+
+    /// Whether the task works with the application data the project
+    /// configures, to load it or to compare a device with it. That needs
+    /// the device's group communication, its secure peers and its builds.
+    pub fn needs_application(self) -> bool {
+        self.loads_application() || self == Self::Compare
     }
 }
 
@@ -138,7 +148,7 @@ pub(super) fn product_scope(
 
     let mut scope = selected.iter().cloned().collect::<BTreeSet<_>>();
 
-    if !task.loads_application() {
+    if !task.needs_application() {
         return scope;
     }
 
@@ -347,17 +357,15 @@ impl PlannedProjectDevice {
         self.device.key_material().serial_number()
     }
 
-    /// Build offline what the planned load downloads: the application and
-    /// medium configuration parts of the planned options, with the
-    /// association row width of the device's record. `None` for an unload,
-    /// and for a load that downloads neither part (an address alone).
+    /// Preview the application and medium configuration selected by the planned
+    /// load, using the association-entry width in the device record. Return `None`
+    /// if the task downloads neither part, as with an address-only load.
     ///
-    /// The load task decides some things from what the device reports, such
-    /// as a full download where the device's load state is unknown, so this
-    /// is a preview of the planned build rather than a promise.
+    /// Device state can change the eventual download. For example, an unknown load
+    /// state can require a full application download.
     pub fn download_build(&self) -> Option<std::result::Result<DownloadBuild, DownloadBuildError>> {
         let options = self.options & (DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION);
-        if matches!(self.task, ProjectTask::Unload(_)) || options.is_empty() {
+        if matches!(self.task, ProjectTask::Unload(_) | ProjectTask::Compare) || options.is_empty() {
             return None;
         }
 
@@ -658,7 +666,7 @@ impl ProjectPlanner<'_> {
         let bound_only = ProjectMasterData::default();
         let master_data = master_data.unwrap_or(&bound_only);
 
-        let includes_application = task.loads_application();
+        let includes_application = task.needs_application();
         let senders = includes_application.then(|| derive_senders(project, &resolved, state));
 
         let mut evaluated = BTreeMap::new();
@@ -747,6 +755,8 @@ impl ProjectPlanner<'_> {
                 ProjectTask::Load(options) | ProjectTask::Unload(options) => options,
                 // A restart loads and unloads no part.
                 ProjectTask::Reset => DownloadOptions::from_bits(0),
+                // A comparison is of the application, all of it.
+                ProjectTask::Compare => DownloadOptions::APPLICATION,
             };
 
             evaluated.insert(id.clone(), PlannedProjectDevice {

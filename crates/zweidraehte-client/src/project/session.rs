@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex};
 use zweidraehte_download::path::{CommunicationPath, Domain};
 use zweidraehte_download::state::DeviceProgrammingState;
 use zweidraehte_download::{
-    DownloadOptions, LoadCallbacks, LoadOutcome, LoadRequest, LoadStage, LoadWarning, ResetRequest, UnloadRequest,
+    CompareRequest, Comparison, DownloadOptions, LoadCallbacks, LoadOutcome, LoadRequest, LoadStage, LoadWarning,
+    ResetRequest, UnloadRequest,
 };
 use zweidraehte_project::{
     KeyOrigin, Medium, ProjectDeviceId, ProjectEvent, ProjectKeys, ProjectStore, ProjectWriter, SenderIdentity,
@@ -34,7 +35,7 @@ use super::{
 };
 use zweidraehte_download::path::Interface;
 
-/// What one device's load or unload did.
+/// What one device's task did.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct ProjectDeviceReport {
@@ -45,6 +46,8 @@ pub struct ProjectDeviceReport {
     /// Device state established by the task, including progress before a failure.
     pub state: DeviceProgrammingState,
     pub warnings: Vec<LoadWarning>,
+    /// Comparison results, available only for a completed [`ProjectTask::Compare`].
+    pub comparison: Option<Comparison>,
 }
 
 #[derive(Debug, Default)]
@@ -257,13 +260,13 @@ impl ProjectCommissioningSession {
                 let last_valid = serial.as_deref().and_then(|serial| self.last_valid_sequence(serial));
                 let path = self.queued_path(&planned, &inputs, bus)?;
                 let images = self.recorded_images(&planned)?;
-                let outcome = run(bus, &planned, &path, &inputs, &images, last_valid, observer).await?;
+                let (outcome, comparison) = run(bus, &planned, &path, &inputs, &images, last_valid, observer).await?;
 
-                Ok(Some((planned, serial, last_valid, outcome)))
+                Ok(Some((planned, serial, last_valid, outcome, comparison)))
             }
             .await;
 
-            let (planned, serial, last_valid, outcome) = match prepared {
+            let (planned, serial, last_valid, outcome, comparison) = match prepared {
                 Ok(Some(prepared)) => prepared,
                 Ok(None) => continue,
                 Err(source) => {
@@ -301,6 +304,7 @@ impl ProjectCommissioningSession {
                 options: planned.options,
                 state: outcome.state,
                 warnings: outcome.warnings,
+                comparison,
             });
 
             match (failed, persisted) {
@@ -446,7 +450,7 @@ async fn run(
     images: &BTreeMap<String, String>,
     last_valid_sequence: Option<u64>,
     observer: &mut impl ProgrammingObserver,
-) -> Result<LoadOutcome> {
+) -> Result<(LoadOutcome, Option<Comparison>)> {
     let configured = planned
         .device
         .provider_device()
@@ -486,6 +490,7 @@ async fn run(
     let mut device = BusDeviceManagement::new(bus, address);
     let mut network = BusNetworkConfiguration::new(bus);
     let mut callbacks = DeviceCallbacks { device: &planned.id, observer };
+    let mut comparison = None;
 
     let outcome = match planned.task {
         ProjectTask::Unload(options) => {
@@ -504,6 +509,20 @@ async fn run(
 
             // The device restarts with what it holds, so the state it
             // started from is the state it is left in.
+            LoadOutcome { state, warnings: Vec::new(), supplied_access_key: None, result }
+        }
+        ProjectTask::Compare => {
+            let request = CompareRequest::new(&configured, &master_data, path);
+
+            let result = match zweidraehte_download::compare_device(&mut device, request, &state).await {
+                Ok(found) => {
+                    comparison = Some(found);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
+
+            // Nothing was written: the device is left as it was found.
             LoadOutcome { state, warnings: Vec::new(), supplied_access_key: None, result }
         }
         ProjectTask::Update | ProjectTask::Load(_) => {
@@ -532,7 +551,7 @@ async fn run(
         log::warn!("could not close the connection to {address}: {error}");
     }
 
-    Ok(outcome)
+    Ok((outcome, comparison))
 }
 
 /// The project's name for the medium of the interface's bus.

@@ -31,6 +31,8 @@ mod router;
 mod slave;
 mod tables;
 
+pub(crate) use tables::decode;
+
 pub use expand::parameter_test_matches;
 
 use zweidraehte_ets_files::schema::LoadControl;
@@ -69,6 +71,11 @@ pub struct OnlineFacts {
     /// The width of one association table entry, 2 or 4 bytes, as the
     /// device descriptor says. System B tables need it.
     pub association_entry_size: Option<u8>,
+    /// Whether a device was asked for that width. A device that was asked
+    /// and did not say has rows of an unknown width, and no table is built
+    /// for it; a build nobody asked a device for takes the narrow rows
+    /// where the mask's family has had no others.
+    pub association_entry_size_asked: bool,
     /// The medium of the interface the tool reaches the bus through. A
     /// device configured across another medium takes its open-medium domain
     /// from the procedure.

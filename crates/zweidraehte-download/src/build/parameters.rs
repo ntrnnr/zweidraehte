@@ -13,6 +13,7 @@
 use zweidraehte_ets_files::product::ParameterByteOrder;
 
 use super::{BuildError, Context};
+use crate::DownloadOptions;
 use crate::image::Segment;
 use crate::location::{AddressSpace, ImageRange, ResourceLocation};
 use crate::provider::Parameter;
@@ -32,13 +33,48 @@ pub(super) fn apply_parameters(context: &mut Context<'_>) -> Result<(), BuildErr
         };
 
         let used_bits_only = context.input.device.quirks_of(application).has(crate::Quirk::MarkOnlyUsedBitsValid);
+        let exclude_adjustable = context.options.contains(DownloadOptions::EXCLUDE_CUSTOMER_ADJUSTABLE);
 
         for parameter in &application.parameters {
-            // TODO: leave customer-adjustable parameters out when the
-            // request excludes them; the records do not carry the flag yet.
-            apply(context, parameter, little_endian, used_bits_only)?;
+            if exclude_adjustable && parameter.customer_adjustable {
+                leave_out(context, parameter)?;
+            } else {
+                apply(context, parameter, little_endian, used_bits_only)?;
+            }
         }
     }
+
+    Ok(())
+}
+
+/// Exclude a user-adjustable parameter from the expected image so a later
+/// download preserves the value set on the device.
+///
+/// A parameter with a value has the octets of its declared field marked
+/// as not held, whole octets, also where other parameters keep bits in
+/// them. A parameter applied after it marks them as held again, so what
+/// such an octet ends up as follows the order the parameters are stored
+/// in. A parameter without a value is skipped: it would only have marked
+/// its octets as held.
+///
+/// The field is its declared width here, with the four octets of a
+/// length in front of raw data in memory, where a value that is applied
+/// is as long as it is.
+fn leave_out(context: &mut Context<'_>, parameter: &Parameter) -> Result<(), BuildError> {
+    if parameter.location.space() == AddressSpace::None || parameter.value.is_none() {
+        return Ok(());
+    }
+
+    let location = context.image_location(parameter.location);
+    let framed = parameter.raw_capacity.is_some() && !location.space().is_property();
+    let length =
+        (u32::from(parameter.bit_offset) + u32::from(parameter.size_bits)).div_ceil(8) + if framed { 4 } else { 0 };
+
+    // Only what the image holds can be marked; a field outside it was
+    // never claimed.
+    let Some(index) = context.image.find_covering(&ImageRange::new(location, length)) else { return Ok(()) };
+
+    context.image.get_mut(index).expect("found segments exist").invalidate(location.start(), length)?;
 
     Ok(())
 }

@@ -66,6 +66,9 @@ impl Serialize for ProductIdentity<'_> {
             // Messages only name progress and error texts for the operator;
             // they never reach the device.
             messages: _,
+            // What a comparison leaves out says how a device is read back,
+            // not what is loaded into it.
+            compare_exclusions: _,
             segments,
             relative_segment_offsets,
             load_procedures,
@@ -77,6 +80,9 @@ impl Serialize for ProductIdentity<'_> {
             byte_unordered_types,
             raw_data_parameter_max_sizes,
             binary_restriction_parameters,
+            // Which values a user may change on the device says what a
+            // comparison overlooks, not what a download writes.
+            customer_adjustable_parameters: _,
             resolved_module_parameter_ids,
             // The roster's effect on storage is in `parameters` and the
             // resolved IDs above; its procedures are hashed with the device.

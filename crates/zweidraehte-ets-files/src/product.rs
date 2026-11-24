@@ -1035,6 +1035,9 @@ pub struct ProductData {
     /// Untranslated texts of the application's `Static/Messages`, keyed by
     /// message id. Load controls name them by `MessageRef`.
     messages: BTreeMap<String, String>,
+    /// What the application's `Static/DeviceCompare` leaves out of a
+    /// comparison; empty where the application has none.
+    compare_exclusions: crate::schema::DeviceCompare,
     segments: Vec<Segment>,
     /// Relative segment positions inside the allocation owned by their load
     /// state machine, keyed by segment id. Kept beside [`Segment`] to avoid
@@ -1069,6 +1072,9 @@ pub struct ProductData {
     raw_data_parameter_max_sizes: BTreeMap<String, u32>,
     /// Binary restrictions distinguish native null from a zero-filled payload.
     binary_restriction_parameters: BTreeSet<String>,
+    /// The ids of the parameters whose value the device's user can change
+    /// on the device itself (`Parameter/@CustomerAdjustable`).
+    customer_adjustable_parameters: BTreeSet<String>,
     resolved_module_parameter_ids: BTreeSet<String>,
     /// The active module roster [`Self::resolve_module_geometry`] resolved,
     /// sorted by instance ID. Module load procedures instantiate from this
@@ -1498,6 +1504,13 @@ impl ProductData {
         self.messages.get(id).map(String::as_str)
     }
 
+    /// The places a comparison of a device with its configuration leaves
+    /// out: what the device changes by itself while it runs. Empty where
+    /// the application excludes nothing.
+    pub fn compare_exclusions(&self) -> &crate::schema::DeviceCompare {
+        &self.compare_exclusions
+    }
+
     pub fn load_procedures(&self) -> &[LoadProcedure] {
         &self.load_procedures
     }
@@ -1572,6 +1585,27 @@ impl ProductData {
             return false;
         };
         self.binary_restriction_parameters.contains(authored_id)
+    }
+
+    /// Whether the device's user can change a stored parameter's value on
+    /// the device itself, so that the device may hold another value than
+    /// the project without having been loaded wrongly.
+    ///
+    /// Unknown ids and uninstantiated module parameters return `false`.
+    // TODO: a `ParameterRef` may say otherwise than its parameter; no
+    // product seen does, and stored values are per parameter.
+    pub fn is_customer_adjustable_parameter(&self, id: &str) -> bool {
+        let authored_id = if self.resolved_module_parameter_ids.contains(id) {
+            id.rsplit_once("::").expect("resolved module parameter has an instance prefix").1
+        } else if self.parameters.iter().any(|parameter| parameter.id == id)
+            || self.property_parameters.iter().any(|parameter| parameter.id == id)
+        {
+            id
+        } else {
+            return false;
+        };
+
+        self.customer_adjustable_parameters.contains(authored_id)
     }
 
     pub fn address_table_segment(&self) -> Option<&str> {
@@ -1787,6 +1821,7 @@ impl ProductData {
                 .flat_map(|messages| &messages.messages)
                 .map(|message| (message.id.clone(), message.text.clone()))
                 .collect(),
+            compare_exclusions: extract_compare_exclusions(program, &segments),
             segments,
             relative_segment_offsets,
             load_procedures: program
@@ -1843,6 +1878,7 @@ impl ProductData {
                 .collect(),
             raw_data_parameter_max_sizes: extract_raw_data_parameter_max_sizes(program),
             binary_restriction_parameters: extract_binary_restriction_parameters(program),
+            customer_adjustable_parameters: extract_customer_adjustable_parameters(program),
             resolved_module_parameter_ids: BTreeSet::new(),
             resolved_modules: Vec::new(),
             address_table_segment,
@@ -2033,6 +2069,34 @@ fn extract_fixups(program: &ApplicationProgram) -> Vec<FixupDef> {
             offsets: fixup.offsets.clone(),
         })
         .collect()
+}
+
+/// The program's comparison exclusions, each memory exclusion naming its
+/// code segment by the id that segment has in this program.
+///
+/// A registered program's ids carry its fingerprint
+/// (`M-000C_A-4810-11-02CF_AS-0340`), and published programs keep the
+/// unregistered id in these references (`M-000C_A-4810-11-0000_AS-0340`):
+/// 220 of 226 exclusions in one catalogue of 6246 programs do. A segment is
+/// therefore found by what follows the program's id, here `_AS-0340`. A
+/// reference that still finds none is kept as authored and names nothing.
+fn extract_compare_exclusions(program: &ApplicationProgram, segments: &[Segment]) -> crate::schema::DeviceCompare {
+    /// What follows the application program's id in one of its ids.
+    fn in_program(id: &str) -> &str {
+        id.rfind('_').map_or(id, |at| &id[at..])
+    }
+
+    let mut exclusions = program.static_section.device_compare.clone().unwrap_or_default();
+
+    for excluded in &mut exclusions.exclude_memory {
+        if let Some(segment) =
+            segments.iter().find(|segment| in_program(&segment.id) == in_program(&excluded.code_segment))
+        {
+            excluded.code_segment.clone_from(&segment.id);
+        }
+    }
+
+    exclusions
 }
 
 /// The segment facts extracted together because table declarations refer back
@@ -2433,6 +2497,41 @@ fn extract_binary_restriction_parameters(program: &ApplicationProgram) -> BTreeS
             }
         }
     }
+    ids
+}
+
+/// The ids of the parameters marked `CustomerAdjustable`, of the program
+/// and of its module definitions.
+fn extract_customer_adjustable_parameters(program: &ApplicationProgram) -> BTreeSet<String> {
+    use crate::schema::ParameterItem;
+
+    let mut ids = BTreeSet::new();
+    for parameters in program.static_section.parameters.iter().chain(
+        program
+            .module_defs
+            .iter()
+            .flat_map(|definitions| &definitions.module_defs)
+            .filter_map(|definition| definition.static_section.parameters.as_ref()),
+    ) {
+        for item in &parameters.items {
+            match item {
+                ParameterItem::Parameter(parameter) if parameter.customer_adjustable => {
+                    ids.insert(parameter.id.clone());
+                }
+                ParameterItem::Parameter(_) => {}
+                ParameterItem::Union(union) => {
+                    ids.extend(
+                        union
+                            .parameters
+                            .iter()
+                            .filter(|parameter| parameter.customer_adjustable)
+                            .map(|parameter| parameter.id.clone()),
+                    );
+                }
+            }
+        }
+    }
+
     ids
 }
 
@@ -3231,6 +3330,52 @@ pub mod fixtures {
         assert_eq!(numeric_identity["version"], 3);
         assert!(numeric_identity.get("binary_restriction_parameters").is_none());
         assert_ne!(identity, numeric_identity);
+    }
+
+    #[test]
+    fn what_a_comparison_overlooks_is_read_and_leaves_the_identity_alone() {
+        let plain = ProductData::from_mtxml_str(SYSTEM7_MTXML).expect("fixture parses");
+        assert!(!plain.is_customer_adjustable_parameter("M-00FA_A-0306-02-0000_P-1"));
+        assert!(plain.compare_exclusions().exclude_memory.is_empty());
+
+        // A parameter the device's user may change, an exclusion that
+        // names its segment by the id of the unregistered program, one
+        // that names no segment of the program, and an excluded property.
+        let xml = SYSTEM7_MTXML
+            .replacen(
+                r#"<Parameter Id="M-00FA_A-0306-02-0000_P-1""#,
+                r#"<Parameter CustomerAdjustable="true" Id="M-00FA_A-0306-02-0000_P-1""#,
+                1,
+            )
+            .replacen(
+                "<LoadProcedures>",
+                r#"<DeviceCompare>
+                  <ExcludeMemory CodeSegment="M-00FA_A-0306-02-FFFF_AS-4300" Offset="1" Size="2" />
+                  <ExcludeMemory CodeSegment="M-00FA_A-0306-02-0000_AS-5000" Offset="0" Size="1" />
+                  <ExcludeProperty ObjectType="6" Occurrence="1" PropertyId="67" Offset="0" Size="1" />
+                </DeviceCompare><LoadProcedures>"#,
+                1,
+            );
+        let product = ProductData::from_mtxml_str(&xml).expect("fixture parses");
+        assert!(product.is_customer_adjustable_parameter("M-00FA_A-0306-02-0000_P-1"));
+        assert!(!product.is_customer_adjustable_parameter("unknown"));
+
+        let exclusions = product.compare_exclusions();
+        let memory: Vec<_> = exclusions
+            .exclude_memory
+            .iter()
+            .map(|excluded| (excluded.code_segment.as_str(), excluded.offset, excluded.size))
+            .collect();
+
+        assert_eq!(memory, [("M-00FA_A-0306-02-0000_AS-4300", 1, 2), ("M-00FA_A-0306-02-0000_AS-5000", 0, 1)]);
+
+        let property = &exclusions.exclude_property[0];
+        assert_eq!((property.object_index, property.object_type, property.occurrence), (None, Some(6), Some(1)));
+        assert_eq!((property.property_id, property.offset, property.size), (67, 0, 1));
+
+        // Neither shapes what a download writes.
+        let identity = |product: &ProductData| serde_json::to_value(product.programming_identity()).expect("identity");
+        assert_eq!(identity(&product), identity(&plain));
     }
 
     #[test]

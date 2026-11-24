@@ -24,8 +24,22 @@ pub(super) fn format(context: &mut Context<'_>) -> Result<bool, BuildError> {
         return Ok(false);
     }
 
-    // TODO: suppress the table when the product's `GroupFilterTableUse`
-    // parameter switches filtering off.
+    // A mask may name a place where the device is told whether to filter by
+    // its table at all. Where the product has a parameter at that very
+    // place and its value is zero, the device does not look at the table,
+    // and none is built for it. A product without such a parameter leaves
+    // the device filtering.
+    let switch = context.resource(ResourceName::GroupFilterTableUse).and_then(|resource| resource.location);
+
+    let parameter =
+        switch.and_then(|switch| context.first().parameters.iter().find(|parameter| parameter.location == switch));
+    if parameter
+        .and_then(|parameter| parameter.value.as_deref())
+        .is_some_and(|value| value.iter().all(|byte| *byte == 0))
+    {
+        return Ok(false);
+    }
+
     let Some(resource) = context.resource(ResourceName::GroupFilterTable) else { return Ok(false) };
     let Some(location) = resource.image_or_access_location() else { return Ok(false) };
 

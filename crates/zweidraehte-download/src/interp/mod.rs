@@ -15,6 +15,10 @@ mod compare;
 mod lsm;
 mod memory;
 mod property;
+mod readback;
+
+pub use readback::OctetDifference;
+pub(crate) use readback::differing_octets;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -198,7 +202,6 @@ impl<'a, D: DeviceManagement> Target<'a, D> {
     /// property's type is looked up once, then whole elements are read
     /// through the extended service when it fits, else through the located
     /// index.
-    // TODO: user, line-coupler and relative memory resources.
     pub async fn read_resource(&mut self, location: &crate::ResourceLocation, length: u32) -> AccessResult<Vec<u8>> {
         self.read_located(location, length).await.map_err(access_error)
     }
@@ -210,12 +213,50 @@ impl<'a, D: DeviceManagement> Target<'a, D> {
             AddressSpace::StandardMemory => {
                 return Ok(self.read_memory(crate::access::MemorySpace::Standard, location.start(), length).await?);
             }
+            AddressSpace::UserMemory => {
+                return Ok(self.read_memory(crate::access::MemorySpace::User, location.start(), length).await?);
+            }
+            AddressSpace::LcFilterMemory => {
+                return Ok(self.read_memory(crate::access::MemorySpace::LcFilter, location.start(), length).await?);
+            }
+            AddressSpace::LcSlaveMemory => {
+                return Ok(self.read_memory(crate::access::MemorySpace::LcSlave, location.start(), length).await?);
+            }
+            // An object's own memory lies behind the base its table
+            // reference names.
+            AddressSpace::RelativeMemory | AddressSpace::RelativeMemoryByObjectType => {
+                let object = match location.space() {
+                    AddressSpace::RelativeMemory => ObjectSelector::Index(location.object()),
+                    _ => ObjectSelector::Type { object_type: location.object(), occurrence: location.occurrence() },
+                };
+
+                let address = self.relative_address(object, location.start()).await?;
+
+                // Beyond the first 64 KiB the memory is reached by the
+                // user memory services, unless the device has the
+                // extended ones, which reach all of it.
+                let space = if address < 0x1_0000 || self.extended_memory() {
+                    crate::access::MemorySpace::Standard
+                } else {
+                    crate::access::MemorySpace::User
+                };
+
+                return Ok(self.read_memory(space, address, length).await?);
+            }
             AddressSpace::SystemProperty => ObjectSelector::Index(location.object()),
             AddressSpace::AppProperty => {
                 ObjectSelector::Index(location.object() + u16::from(self.profile.first_app_object_index()))
             }
             AddressSpace::Property => {
                 ObjectSelector::Type { object_type: location.object(), occurrence: location.occurrence() }
+            }
+            // A constant is its own value, in as many octets as the
+            // resource has, and nothing the device is asked for.
+            AddressSpace::Constant => {
+                let value = location.start().to_be_bytes();
+                let length = (length as usize).min(value.len());
+
+                return Ok(value[value.len() - length..].to_vec());
             }
             other => return Err(Failure::unsupported(format!("reading a resource in {other:?}"))),
         };

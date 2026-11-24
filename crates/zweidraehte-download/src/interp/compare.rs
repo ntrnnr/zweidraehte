@@ -198,9 +198,12 @@ fn check(
 /// that tests one property against several values asks the device once.
 /// Only a few reads are kept, and a cached value that does not hold is not
 /// trusted a second time.
-// TODO: what is kept is what the device sent. A comparison that narrows
-// the same range by another mask therefore sees all of it; whether the
-// first comparison's mask should stick to the kept value is not settled.
+// What is kept is what the device sent. A comparison that narrows the same
+// range by another mask therefore sees all of it. Other tools keep one
+// value per range and narrow it in place by every comparison's mask, so a
+// later comparison with a wider mask sees zeros where an earlier mask cut
+// bits away. That is deliberately not done here: the device's octets are
+// the truth a comparison is about.
 async fn poll<D, F>(
     context: &mut Context<'_, '_, D>,
     check: &Check,

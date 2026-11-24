@@ -10,7 +10,7 @@ use zweidraehte_ets_files::product::{
 use zweidraehte_ets_files::schema::{CouplerCapability, LoadControl};
 
 use super::{Parameter, ProviderError};
-use crate::ResourceLocation;
+use crate::{ImageRange, ResourceLocation};
 
 /// An application program with every product reference resolved.
 #[derive(Debug, Clone)]
@@ -33,6 +33,9 @@ pub struct Application {
     /// formats that reserve a row per declared object size from this.
     pub declared_objects: Vec<u16>,
     pub options: ProductProgrammingOptions,
+    /// Device-controlled ranges to exclude when comparing the installed
+    /// configuration with the project.
+    pub compare_excluded: Vec<ImageRange>,
     /// Product-declared coupler capabilities. Empty when the product declares none.
     pub coupler_capabilities: Vec<CouplerCapability>,
     /// The hardware type a device has to report for this program, where
@@ -186,6 +189,40 @@ impl Application {
             }
         }
 
+        // What a comparison leaves out lies where the image has it: memory
+        // by its place in a code segment, as a fixup's, and a property by
+        // its object.
+        //
+        // An exclusion that names no segment of the program, or no object,
+        // excludes nothing. It is not refused as a fixup would be: it only
+        // says how a device is read back, and a product must stay loadable
+        // whatever it says there.
+        let exclusions = product.compare_exclusions();
+
+        let mut compare_excluded = Vec::new();
+        for excluded in &exclusions.exclude_memory {
+            if let Ok(location) = in_segment("a comparison exclusion", &excluded.code_segment, excluded.offset) {
+                compare_excluded.push(ImageRange::new(location, excluded.size));
+            }
+        }
+
+        for excluded in &exclusions.exclude_property {
+            let location = match (excluded.object_index, excluded.object_type) {
+                (Some(index), _) => {
+                    ResourceLocation::system_property(u16::from(index), excluded.property_id, excluded.offset)
+                }
+                (None, Some(object_type)) => ResourceLocation::property(
+                    object_type,
+                    excluded.occurrence.unwrap_or(0),
+                    excluded.property_id,
+                    excluded.offset,
+                ),
+                (None, None) => continue,
+            };
+
+            compare_excluded.push(ImageRange::new(location, excluded.size));
+        }
+
         let table = |name: &str, segment: Option<&str>, offset: u32, max_entries: Option<u32>| {
             segment
                 .map(|segment| Ok(TableLocation { location: in_segment(name, segment, offset)?, max_entries }))
@@ -264,6 +301,7 @@ impl Application {
             tables,
             declared_objects: product.com_object_numbers().to_vec(),
             options: product.programming_options().clone(),
+            compare_excluded,
             coupler_capabilities: product.coupler_capabilities().to_vec(),
             hardware_type,
             factory,

@@ -40,7 +40,7 @@ pub(super) fn memory_space(name: Option<&str>) -> Outcome<MemorySpace> {
     }
 }
 
-fn image_space(space: MemorySpace) -> AddressSpace {
+pub(super) fn image_space(space: MemorySpace) -> AddressSpace {
     match space {
         MemorySpace::Standard => AddressSpace::StandardMemory,
         MemorySpace::User => AddressSpace::UserMemory,
@@ -439,15 +439,23 @@ impl<D: DeviceManagement> Context<'_, '_, D> {
 
     /// The absolute address of `offset` in an object's relative memory.
     pub(super) async fn relative_address(&mut self, object: ObjectSelector, offset: u32) -> Outcome<u32> {
-        let index = self.target.indexed(object).await?;
+        self.target.relative_address(object, offset).await
+    }
+}
 
-        let base = match self.target.session.relative_bases.get(&index) {
+impl<D: DeviceManagement> super::Target<'_, D> {
+    /// The absolute address of `offset` in an object's relative memory:
+    /// behind the base its table reference names, which is asked once and
+    /// kept for the session.
+    pub(super) async fn relative_address(&mut self, object: ObjectSelector, offset: u32) -> Outcome<u32> {
+        let index = self.indexed(object).await?;
+
+        let base = match self.session.relative_bases.get(&index) {
             Some(base) => *base,
             None => {
-                let bytes =
-                    self.target.device.read_property(ObjectSelector::Index(index), TABLE_REFERENCE, 1, 1, 0).await?;
+                let bytes = self.device.read_property(ObjectSelector::Index(index), TABLE_REFERENCE, 1, 1, 0).await?;
                 let base = bytes.iter().fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
-                self.target.session.relative_bases.insert(index, base);
+                self.session.relative_bases.insert(index, base);
 
                 base
             }

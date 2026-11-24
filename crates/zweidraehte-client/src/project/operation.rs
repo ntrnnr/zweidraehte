@@ -197,7 +197,7 @@ async fn reconcile_serials(
     for device in &report.devices {
         let serial = match device.task {
             ProjectTask::Unload(options) if options.intersects(DownloadOptions::NETWORK_CONFIGURATION) => None,
-            ProjectTask::Unload(_) | ProjectTask::Reset => continue,
+            ProjectTask::Unload(_) | ProjectTask::Reset | ProjectTask::Compare => continue,
             ProjectTask::Update | ProjectTask::Load(_) => {
                 let Some(serial) = device.state.serial_number.filter(|serial| *serial != [0; 6]) else { continue };
 

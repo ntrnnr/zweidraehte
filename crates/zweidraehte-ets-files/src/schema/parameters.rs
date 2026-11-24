@@ -347,6 +347,7 @@ fn parse_numeric_ipv4(value: &str) -> Option<u32> {
     if leading.len() > 3 || leading.iter().any(|octet| *octet > 0xFF) {
         return None;
     }
+
     let remaining_bits = 8 * (4 - leading.len() as u32);
     if remaining_bits < 32 && *last >> remaining_bits != 0 {
         return None;
@@ -388,9 +389,12 @@ impl TypeDate {
         if self.size_bits() != 24 {
             return Err(format!("date encoding {:?} is not supported", self.encoding));
         }
+
         let date = parse_iso_date(value).ok_or_else(|| format!("{value:?} is not a YYYY-MM-DD date"))?;
         let (year, month, day) = date;
+
         let stored_year = if self.display_the_year == Some(false) { 0 } else { (year % 100) as u8 };
+
         Ok(vec![day, month, stored_year])
     }
 }
@@ -552,6 +556,7 @@ impl ColorSpace {
         if digits.len() != usize::from(self.size_bits() / 4) || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
+
         (0..digits.len()).step_by(2).map(|index| u8::from_str_radix(&digits[index..index + 2], 16).ok()).collect()
     }
 }
@@ -819,6 +824,10 @@ pub struct Parameter {
     /// diff-from-defaults download must not skip them.
     #[serde(rename = "@LegacyPatchAlways", default, skip_serializing_if = "std::ops::Not::not")]
     pub legacy_patch_always: bool,
+    /// The device's user can change this value on the device itself, so
+    /// the device may hold another one than the project.
+    #[serde(rename = "@CustomerAdjustable", default, skip_serializing_if = "std::ops::Not::not")]
+    pub customer_adjustable: bool,
 
     #[serde(rename = "Memory", alias = "M", skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryLocation>,
@@ -924,4 +933,7 @@ pub struct UnionParameter {
     pub default_union_parameter: Option<bool>,
     #[serde(rename = "@InternalDescription", skip_serializing_if = "Option::is_none")]
     pub internal_description: Option<String>,
+    /// See [`Parameter::customer_adjustable`].
+    #[serde(rename = "@CustomerAdjustable", default, skip_serializing_if = "std::ops::Not::not")]
+    pub customer_adjustable: bool,
 }

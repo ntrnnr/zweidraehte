@@ -204,8 +204,10 @@ pub(super) fn record_outcome(
     outcome: &LoadOutcome,
 ) -> Result<()> {
     // A restart leaves the device as it was, and so its record: nothing is
-    // journaled, not even for a device without a record yet.
-    if planned.task() == ProjectTask::Reset {
+    // journaled, not even for a device without a record yet. Neither does
+    // a comparison change the device, and what it found is no record of a
+    // load: a device that differs today was still loaded as recorded.
+    if matches!(planned.task(), ProjectTask::Reset | ProjectTask::Compare) {
         return Ok(());
     }
 
@@ -227,7 +229,9 @@ pub(super) fn record_outcome(
     match planned.task() {
         // A failed unload may have unloaded anything it names.
         ProjectTask::Unload(options) => build::record_unload(&mut record, options),
-        ProjectTask::Reset => unreachable!("a restart returned before any record was made"),
+        ProjectTask::Reset | ProjectTask::Compare => {
+            unreachable!("a restart or a comparison returned before any record was made")
+        }
         ProjectTask::Update | ProjectTask::Load(_) => build::record_load(
             &mut record,
             planned.device().individual_address(),

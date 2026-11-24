@@ -457,6 +457,71 @@ fn a_restart_names_no_part_and_leaves_the_record_as_it_was() {
     session.finish().expect("compact");
 }
 
+/// A comparison needs what a load of the application needs, the device's
+/// links and peers, and writes nothing: neither to the device nor into
+/// the project's record of it.
+#[test]
+fn a_comparison_is_planned_like_an_application_load_and_records_nothing() {
+    use zweidraehte_download::state::DeviceProgrammingState;
+    use zweidraehte_download::{LoadError, LoadOutcome};
+
+    let fixture = secure_fixture();
+    let directory = tempfile::tempdir().expect("project directory");
+    let path = directory.path().join("project.knx");
+    std::fs::write(&path, fixture.project.source()).expect("source");
+
+    let store = ProjectStore::open(&path).expect("reader").initialize().expect("initialize");
+    let session = ProjectCommissioningSession::begin(store).expect("writer");
+
+    let id = ProjectDeviceId::new("receiver").expect("literal is an identifier");
+    let state = |session: &ProjectCommissioningSession| {
+        session.inspect(|store| store.state().cloned()).expect("store").expect("initialized state")
+    };
+    let plan = |task| {
+        let journal = state(&session);
+        ProjectPlanner::new(&fixture.project, &fixture.products)
+            .with_state(&journal)
+            .with_keyring(&fixture.keyring)
+            .with_master_data(&fixture.catalogs)
+            .plan(std::slice::from_ref(&id), BatchSelection::Selected, task)
+            .expect("plan")
+    };
+
+    assert!(ProjectTask::Compare.needs_application());
+    assert!(!ProjectTask::Compare.loads_application());
+
+    // The whole application is compared, and nothing is built to download.
+    let comparison = plan(ProjectTask::Compare);
+    let planned = &comparison.devices()[0];
+    assert_eq!(planned.task(), ProjectTask::Compare);
+    assert_eq!(planned.options(), DownloadOptions::APPLICATION);
+    assert!(planned.download_build().is_none());
+
+    // The device is configured with its links, as for a load: without
+    // them the comparison would find every link of the device surplus.
+    let configured = planned.device().provider_device().expect("the device is configured");
+    let loaded = plan(ProjectTask::Load(DownloadOptions::APPLICATION));
+    let for_load = loaded.devices()[0].device().provider_device().expect("the device is configured");
+    assert_eq!(configured.objects, for_load.objects);
+    assert!(configured.objects.iter().any(|object| !object.links.is_empty()));
+
+    // Whatever the comparison found or failed with, a device never loaded
+    // gets no record from it.
+    for result in [Ok(()), Err(LoadError::Unsupported("fixture failure".into()))] {
+        let outcome = LoadOutcome {
+            state: DeviceProgrammingState::default(),
+            warnings: Vec::new(),
+            supplied_access_key: None,
+            result,
+        };
+        persistence::record_outcome(&session.store, planned, &outcome).expect("nothing to journal");
+
+        assert!(state(&session).programming(id.as_str()).is_none());
+    }
+
+    session.finish().expect("compact");
+}
+
 /// Verify that the next task restores the differential baseline from the journaled
 /// stamp and saved image. Missing or mismatched image files invalidate only that
 /// baseline.

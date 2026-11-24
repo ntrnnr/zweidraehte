@@ -202,7 +202,7 @@ impl<D: DeviceManagement> Target<'_, D> {
     /// A type-addressed property takes Master Data's single type for its
     /// object type before anything declared or described; an indexed one
     /// takes the declared or described type first.
-    fn known_pdt(&self, object: ObjectSelector, pid: u16) -> Option<PropertyDataType> {
+    pub(super) fn known_pdt(&self, object: ObjectSelector, pid: u16) -> Option<PropertyDataType> {
         if let ObjectSelector::Type { object_type, .. } = object
             && let Some(pdt) = self.property_types.by_type(object_type, pid)
         {

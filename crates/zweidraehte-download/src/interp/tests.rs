@@ -911,6 +911,50 @@ fn a_relative_memory_comparison_reads_the_objects_memory_where_its_table_referen
 }
 
 #[test]
+fn a_resource_in_an_objects_memory_is_read_where_its_table_reference_points() {
+    // The object's memory starts at 4100h.
+    let mut device = Recording { properties: HashMap::from([((4, 7), vec![0x41, 0x00])]), ..Default::default() };
+    device.memory.insert(0x4102, 0xC0);
+    device.memory.insert(0x4103, 0xDE);
+
+    let profile = profile("MV-07B0");
+
+    let property_types = PropertyTypes::default();
+    let mut target = Target::new(&mut device, &profile, &property_types, Session::new(Credential::Plain));
+
+    let location = crate::ResourceLocation::relative_memory(4, 2);
+
+    let read = futures_lite_block_on(target.read_resource(&location, 2)).expect("the memory is read");
+
+    assert_eq!(read, [0xC0, 0xDE]);
+
+    // The table reference is asked once for the session.
+    futures_lite_block_on(target.read_resource(&location, 2)).expect("the memory is read");
+
+    assert_eq!(device.calls, ["read Index(4) pid 7 1+1", "read 0x4102 2", "read 0x4102 2"]);
+}
+
+#[test]
+fn a_constant_resource_is_its_value_and_asks_the_device_nothing() {
+    use crate::{AddressSpace, ResourceLocation};
+
+    let mut device = Recording::default();
+    let profile = profile("MV-0020");
+
+    let property_types = PropertyTypes::default();
+    let mut target = Target::new(&mut device, &profile, &property_types, Session::new(Credential::Plain));
+
+    // A mask that keeps its address table at a fixed place says so with
+    // a pointer of the constant 0116h.
+    let pointer = ResourceLocation::memory(AddressSpace::Constant, 0x0116);
+
+    let read = futures_lite_block_on(target.read_resource(&pointer, 2)).expect("a constant is read");
+
+    assert_eq!(read, [0x01, 0x16]);
+    assert!(device.calls.is_empty(), "{:?}", device.calls);
+}
+
+#[test]
 fn a_relative_write_repeated_by_the_standard_service_looks_its_object_up_again() {
     use crate::profile::BuiltinProfile;
     use zweidraehte_ets_files::schema::LdCtrlWriteRelMem;

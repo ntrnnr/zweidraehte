@@ -294,6 +294,7 @@ expression: summary(&device)
                 ),
                 byte_ordered: true,
                 raw_capacity: None,
+                customer_adjustable: false,
             },
         ],
         [

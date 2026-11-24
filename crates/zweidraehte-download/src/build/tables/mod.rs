@@ -7,6 +7,7 @@
 //! adjusts the procedure's allocation controls to the tables' sizes.
 
 mod bcu;
+pub(crate) mod decode;
 pub(super) mod proxy;
 mod router;
 mod security;

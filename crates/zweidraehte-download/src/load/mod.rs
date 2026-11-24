@@ -32,6 +32,7 @@ use crate::provider::Device;
 use crate::state::DeviceProgrammingState;
 use zweidraehte_proto::pdt::PropertyDataType;
 
+mod compare;
 mod coupler;
 mod differential;
 mod network;
@@ -41,6 +42,7 @@ mod reset;
 mod security;
 mod unload;
 
+pub use compare::{CompareRequest, Comparison, Difference, ObjectFlags, compare_device};
 pub(crate) use differential::verify as holds_stamp;
 pub use differential::{DifferentialRecord, DownloadStamp, ObjectStamp, SegmentStamp};
 pub use path_apdu::ApduRestriction;
@@ -746,6 +748,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
 
     let online = OnlineFacts {
         association_entry_size,
+        association_entry_size_asked: true,
         local_medium: Some(request.local.medium),
         ..pre_download_checks(&mut target, request.device, request.master_data).await?
     };

@@ -119,6 +119,10 @@ pub struct Parameter {
     /// fields then carry a four-byte length prefix; property fields update
     /// the element count instead.
     pub raw_capacity: Option<u32>,
+    /// Whether the user can change this parameter on the device. With
+    /// [`crate::DownloadOptions::EXCLUDE_CUSTOMER_ADJUSTABLE`], mark its image bytes
+    /// unknown so the download preserves the on-device value.
+    pub customer_adjustable: bool,
 }
 
 /// One group object position.
@@ -312,6 +316,7 @@ fn parameters(product: &ProductData, encoded: &[EncodedParameter]) -> Result<Vec
             // and other parameters keep an empty value as a value.
             let value = (!(parameter.value.is_empty() && product.is_binary_restriction_parameter(&parameter.id)))
                 .then(|| parameter.value.clone());
+            let customer_adjustable = product.is_customer_adjustable_parameter(&parameter.id);
 
             if let Some(location) = product.parameters().iter().find(|location| location.id == parameter.id) {
                 let segment = product.segment(&location.code_segment).ok_or_else(|| {
@@ -333,6 +338,7 @@ fn parameters(product: &ProductData, encoded: &[EncodedParameter]) -> Result<Vec
                     value,
                     byte_ordered: location.byte_ordered,
                     raw_capacity,
+                    customer_adjustable,
                 });
             }
 
@@ -363,6 +369,7 @@ fn parameters(product: &ProductData, encoded: &[EncodedParameter]) -> Result<Vec
                 value,
                 byte_ordered: location.byte_ordered,
                 raw_capacity,
+                customer_adjustable,
             })
         })
         .collect()

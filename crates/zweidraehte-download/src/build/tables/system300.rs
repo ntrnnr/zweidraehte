@@ -22,9 +22,22 @@ pub(super) fn format(context: &mut Context<'_>, tables: &Tables) -> Result<(), B
     write(context, ResourceLocation::property(1, 0, 23, 0), &addresses)?;
     set_count(context, 1, 23, tables.addresses.len());
 
-    // TODO: take the width from the device descriptor; every compared
-    // property-based device uses two-byte rows.
-    let wide = context.input.online.association_entry_size == Some(4);
+    // The rows are as wide as the device says. A device that was asked and
+    // did not say, on a mask whose rows may be either, gets no table: rows
+    // of the wrong width would link every object to the wrong address.
+    // Without a device to ask, the rows are the narrow ones every
+    // property-based device seen so far has.
+    let online = context.input.online;
+
+    let wide = match online.association_entry_size {
+        Some(4) => true,
+        Some(2) => false,
+        Some(other) => return Err(BuildError::Unsupported(format!("{other}-byte association entries"))),
+        None if online.association_entry_size_asked && context.profile().may_have_4_byte_association_entries() => {
+            return Err(BuildError::Unsupported("the device's association entry size is unknown".into()));
+        }
+        None => false,
+    };
 
     let mut associations = Vec::new();
 

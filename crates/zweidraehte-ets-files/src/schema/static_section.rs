@@ -41,6 +41,8 @@ pub struct StaticSection {
     pub load_procedures: Option<LoadProcedures>,
     #[serde(rename = "Extension", skip_serializing_if = "Option::is_none")]
     pub extension: Option<Extension>,
+    #[serde(rename = "DeviceCompare", skip_serializing_if = "Option::is_none")]
+    pub device_compare: Option<DeviceCompare>,
     #[serde(rename = "Messages", skip_serializing_if = "Option::is_none")]
     pub messages: Option<Messages>,
     /// Product-supplied JavaScript containing named parameter-calculation and
@@ -169,6 +171,54 @@ impl<'a> BaggageDef<'a> {
         self.target_path = target_path;
         self
     }
+}
+
+// ============================================================================
+// Device comparison
+// ============================================================================
+
+/// What a comparison of a device with its configuration leaves out: places
+/// the device changes by itself while it runs (a counter, a stored state),
+/// which therefore never hold what was loaded.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeviceCompare {
+    #[serde(rename = "ExcludeMemory", default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_memory: Vec<ExcludeMemory>,
+    #[serde(rename = "ExcludeProperty", default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_property: Vec<ExcludeProperty>,
+}
+
+/// `size` octets of a code segment from `offset` on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExcludeMemory {
+    #[serde(rename = "@CodeSegment")]
+    pub code_segment: String,
+    #[serde(rename = "@Offset")]
+    pub offset: u32,
+    #[serde(rename = "@Size")]
+    pub size: u32,
+    #[serde(rename = "@InternalDescription", default, skip_serializing_if = "Option::is_none")]
+    pub internal_description: Option<String>,
+}
+
+/// `size` octets of a property's value from `offset` on. The property's
+/// object is named by its index or by its type and occurrence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExcludeProperty {
+    #[serde(rename = "@ObjectIndex", default, skip_serializing_if = "Option::is_none")]
+    pub object_index: Option<u8>,
+    #[serde(rename = "@ObjectType", default, skip_serializing_if = "Option::is_none")]
+    pub object_type: Option<u16>,
+    #[serde(rename = "@Occurrence", default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<u16>,
+    #[serde(rename = "@PropertyId")]
+    pub property_id: u16,
+    #[serde(rename = "@Offset")]
+    pub offset: u32,
+    #[serde(rename = "@Size")]
+    pub size: u32,
+    #[serde(rename = "@InternalDescription", default, skip_serializing_if = "Option::is_none")]
+    pub internal_description: Option<String>,
 }
 
 // ============================================================================

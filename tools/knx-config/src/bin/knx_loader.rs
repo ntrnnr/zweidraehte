@@ -21,7 +21,7 @@ use dialoguer::{Select, theme::ColorfulTheme};
 use zweidraehte_client::cli::{OptionalTargetArgs, SecurityArgs};
 use zweidraehte_client::{BusTarget, IndividualAddress, KnxBus};
 use zweidraehte_download::{
-    AddressSpace, DownloadOptions, LoadError, LoadStage, PROGRAMMING_MODE_WAIT, ProgrammingModeWait,
+    AddressSpace, Comparison, DownloadOptions, LoadError, LoadStage, PROGRAMMING_MODE_WAIT, ProgrammingModeWait,
 };
 use zweidraehte_ets_files::archive::{
     PackageCatalogLeaf, PackageCatalogOnlyReason, PackageInstantiation, PackageInstantiationBlock, PackageStore,
@@ -193,6 +193,12 @@ enum Command {
     /// Restart the selected device; nothing it holds is erased
     Reset {
         /// Device to restart
+        device: String,
+    },
+    /// Read the selected device back and compare it with the project;
+    /// nothing is written. Fails when the device differs
+    Compare {
+        /// Device to compare
         device: String,
     },
     Sync,
@@ -638,6 +644,7 @@ async fn main() -> Result<()> {
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
                 unload_conflicting_device: args.unload_conflicting_device,
+                comparing: false,
             };
 
             run_unload(store, args.master_data.as_deref(), &args.target, &args.security, &device, options, observer)
@@ -652,8 +659,21 @@ async fn main() -> Result<()> {
                 accept_unexpected_key: false,
                 accept_replacement: false,
                 unload_conflicting_device: false,
+                comparing: false,
             };
             run_reset(store, args.master_data.as_deref(), &args.target, &args.security, &device, observer).await
+        }
+        Command::Compare { device } => {
+            // A comparison asks none of a load's questions either.
+            let observer = ProgressPrinter {
+                programming_mode_wait: PROGRAMMING_MODE_WAIT,
+                access_key: args.access_key,
+                accept_unexpected_key: false,
+                accept_replacement: false,
+                unload_conflicting_device: false,
+                comparing: true,
+            };
+            run_compare(store, args.master_data.as_deref(), &args.target, &args.security, &device, observer).await
         }
         Command::Sync => run_sync(store, args.master_data.as_deref(), &args.target, &args.security, false, None).await,
         Command::RecoverState { client_floor } => {
@@ -1313,6 +1333,7 @@ async fn run_programming(
             accept_unexpected_key,
             accept_replacement,
             unload_conflicting_device,
+            comparing: false,
         })
         .await;
 
@@ -1356,6 +1377,9 @@ struct ProgressPrinter {
     /// `--unload-conflicting-device`: a device answering at the address
     /// another one is to get is moved out of the way.
     unload_conflicting_device: bool,
+    /// The task reads the device back instead of loading it, which is
+    /// what its start line says then.
+    comparing: bool,
 }
 
 impl ProgrammingObserver for ProgressPrinter {
@@ -1363,6 +1387,8 @@ impl ProgrammingObserver for ProgressPrinter {
         // A restart names no part to load.
         if options.is_empty() {
             println!("{device}: restarting");
+        } else if self.comparing {
+            println!("{device}: comparing {options}");
         } else {
             println!("{device}: loading {options}");
         }
@@ -1667,6 +1693,73 @@ async fn run_reset(
     println!("restarted `{device_id}`");
 
     Ok(())
+}
+
+/// Compare one device with the project and print what was found. A
+/// device that differs fails the command, so that a script can tell.
+// TODO: tell "differs" and "could not be compared" apart by the exit
+// status, as `cmp` does with 1 and 2.
+async fn run_compare(
+    store: ProjectStore,
+    master_data: Option<&Path>,
+    target: &OptionalTargetArgs,
+    security: &SecurityArgs,
+    device_id: &str,
+    mut observer: ProgressPrinter,
+) -> Result<()> {
+    let selected = [ProjectDeviceId::new(device_id).context("while attempting to parse the device identifier")?];
+    let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, ProjectTask::Compare);
+    request.sources.master_data = master_data;
+    request.sources.keyring_path = security.keyring_path();
+
+    let inputs = ProjectOperationInputs::load(store, request, || security.load_keyring().map_err(Into::into))
+        .context("while attempting to acquire project comparison inputs")?;
+    let programming = inputs.into_programming().context("while attempting to plan the comparison")?;
+
+    let target = require_target(target, security).context("while attempting to select the bus interface")?;
+    let report = programming
+        .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut observer)
+        .await
+        .context("while attempting to compare the device")?;
+
+    let found = report
+        .devices
+        .iter()
+        .find_map(|device| device.comparison.as_ref())
+        .context("while attempting to read the comparison of a device that was not compared")?;
+
+    for line in comparison_lines(found) {
+        println!("{device_id}: {line}");
+    }
+
+    if !found.is_equal() {
+        bail!("`{device_id}` differs from the project");
+    }
+
+    println!("`{device_id}` holds what the project configures");
+
+    Ok(())
+}
+
+/// What a comparison found, a line for each part and each difference.
+fn comparison_lines(found: &Comparison) -> Vec<String> {
+    let part = |name: &str, loaded: Option<bool>| {
+        let answer = match loaded {
+            Some(true) => "as configured",
+            Some(false) => "differs",
+            None => "not compared",
+        };
+
+        format!("{name}: {answer}")
+    };
+    let mut lines = vec![
+        part("application program", found.application_program_loaded),
+        part("parameters", found.parameters_loaded),
+        part("group communication", found.communication_part_loaded),
+    ];
+    lines.extend(found.differences.iter().map(ToString::to_string));
+
+    lines
 }
 
 async fn run_sync(
@@ -2064,6 +2157,32 @@ mod tests {
     }
 
     #[test]
+    fn cli_exposes_a_comparison() {
+        assert!(matches!(
+            Args::try_parse_from(["knx-loader", "compare", "button"]).expect("comparison parses").command,
+            Command::Compare { device } if device == "button"
+        ));
+        assert!(Args::try_parse_from(["knx-loader", "compare"]).is_err());
+    }
+
+    #[test]
+    fn a_comparison_is_told_part_by_part_and_difference_by_difference() {
+        use zweidraehte_download::Difference;
+
+        let mut found = Comparison::default();
+        found.application_program_loaded = Some(true);
+        found.parameters_loaded = Some(false);
+        found.differences.push(Difference::FilterTable { differing_bits: 3 });
+
+        assert_eq!(comparison_lines(&found), [
+            "application program: as configured",
+            "parameters: differs",
+            "group communication: not compared",
+            "the filter table differs in 3 bit(s)",
+        ]);
+    }
+
+    #[test]
     fn cli_exposes_the_answer_to_an_occupied_address() {
         // The occupant of an address keeps it unless the operator said
         // otherwise, on whichever side of the command the flag stands.
@@ -2086,6 +2205,7 @@ mod tests {
                 accept_unexpected_key: false,
                 accept_replacement: false,
                 unload_conflicting_device: decided,
+                comparing: false,
             };
 
             assert_eq!(observer.unload_conflicting_device(&device, address).await, decided);
