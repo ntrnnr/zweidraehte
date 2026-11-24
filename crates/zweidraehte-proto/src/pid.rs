@@ -541,20 +541,24 @@ pub mod rf {
 /// the const parameter of the `PropertyData` aliases in
 /// [`crate::dpt`] (`PDT_Control`, `PDT_UnsignedInt`, …); these plain
 /// `u8` names exist for code that assembles the descriptor octet
-/// directly.
+/// directly. The numbers are those of
+/// [`PropertyDataType`](crate::pdt::PropertyDataType), the one table of
+/// them.
 pub mod pdt {
+    use crate::pdt::PropertyDataType;
+
     /// `PDT_CONTROL` — the write-triggers-action control types
     /// (`PID_LOAD_STATE_CONTROL`, `PID_RUN_STATE_CONTROL`).
-    pub const CONTROL: u8 = 0x00;
+    pub const CONTROL: u8 = PropertyDataType::CONTROL.0;
 
     /// `PDT_UNSIGNED_CHAR` — unsigned 8-bit integer.
-    pub const UNSIGNED_CHAR: u8 = 0x02;
+    pub const UNSIGNED_CHAR: u8 = PropertyDataType::UNSIGNED_CHAR.0;
 
     /// `PDT_UNSIGNED_INT` — unsigned 16-bit integer, big-endian.
-    pub const UNSIGNED_INT: u8 = 0x04;
+    pub const UNSIGNED_INT: u8 = PropertyDataType::UNSIGNED_INT.0;
 
     /// `PDT_UNSIGNED_LONG` — unsigned 32-bit integer, big-endian.
-    pub const UNSIGNED_LONG: u8 = 0x09;
+    pub const UNSIGNED_LONG: u8 = PropertyDataType::UNSIGNED_LONG.0;
 }
 
 /// Bits of `PID_DEVICE_CONTROL` (03/05/01 §4.2.14, Table 11). Bits

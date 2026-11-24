@@ -137,6 +137,10 @@ pub struct ExecutionOptions {
     /// caller knows it. A coupler away from a coupler address is not asked
     /// to clear its filter table through its memory.
     pub individual_address: Option<zweidraehte_proto::address::IndividualAddress>,
+    /// Whether numbers in the device's memory have their least significant
+    /// octet first (`provider::Device::memory_little_endian`). A
+    /// comparison of memory with a range reads its number so.
+    pub memory_little_endian: bool,
 }
 
 /// How a completed procedure left the device.
@@ -507,6 +511,10 @@ pub struct Session {
     /// ([`crate::Quirk::StandardMemoryAfterFailedExtended`]). It holds for
     /// the rest of the session, across its connections.
     pub(crate) standard_memory_only: bool,
+    /// Whether numbers in the device's memory have their least significant
+    /// octet first (`provider::Device::memory_little_endian`), for a
+    /// comparison of memory with a range.
+    pub(crate) memory_little_endian: bool,
 }
 
 /// The session's management connection and who closes it.
@@ -857,6 +865,7 @@ pub async fn execute<D: DeviceManagement>(
     let mut session = Session::new(options.credential);
     session.quirks = options.quirks;
     session.individual_address = options.individual_address;
+    session.memory_little_endian = options.memory_little_endian;
 
     if let Some(facts) = options.connection {
         session.connected(facts);

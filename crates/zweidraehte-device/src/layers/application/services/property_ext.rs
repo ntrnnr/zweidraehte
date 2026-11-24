@@ -34,6 +34,8 @@ use zweidraehte_proto::messages::{
     knx::{ApciCode, KnxMessageBuffer, ServiceType},
 };
 
+use zweidraehte_proto::pdt::PropertyDataType;
+
 use crate::logging::{debug, error, warn};
 
 // ============================================================================
@@ -117,11 +119,13 @@ where
 fn handle_ext_value_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'static>>, ctx: &AlCtx<'_, D>) {
     if !matches!(ind.service_type(), ServiceType::T_Data_Ind | ServiceType::T_DataUnack_Ind) {
         warn!("AL PropertyExtValueRead unexpected service type: {:?}", ind.service_type());
+
         return;
     }
 
     let Some(hdr) = PropertyExtValueHeader::parse(ind.buf()) else {
         error!("PropertyExtValueRead message too short: {}", ind.len());
+
         return;
     };
 
@@ -133,6 +137,7 @@ fn handle_ext_value_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'stat
     // Resolve (IOT, instance) → flat object index.
     let Some(object_idx) = ctx.interface_objects.resolve_ext_object_index(hdr.object_type, hdr.object_instance) else {
         send_ext_read_error(ind, ctx, &hdr, PropertyReturnCode::AddressVoid);
+
         return;
     };
 
@@ -149,8 +154,10 @@ fn handle_ext_value_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'stat
         if is_function_pdt(desc.pdt) && !is_state_machine_control(hdr.prop_id) {
             debug!("AL PropertyExtValueRead: PDT_CONTROL/FUNCTION → type conflict");
             send_ext_read_error(ind, ctx, &hdr, PropertyReturnCode::DataTypeConflict);
+
             return;
         }
+
         // A count that could never fit one APDU is refused F4h before the
         // element-range check gets a say: 03/03/07 §3.3's
         // `E_LENGTH_EXCEEDS_MAX_APDU_LENGTH` describes the *request*, not
@@ -158,14 +165,17 @@ fn handle_ext_value_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'stat
         // reads 254 elements of a 245-element property expecting exactly
         // that precedence — FDh would claim the range was the problem.
         let elem_size = pdt_element_size(desc.pdt);
+
         if hdr.start_idx > 0 && elem_size > 0 {
             let payload_cap = ctx.base.response_payload_cap(PropertyExtValueResponse::msg_len(0));
             if hdr.count as usize * elem_size > payload_cap {
                 debug!("AL PropertyExtValueRead: requested count cannot fit an APDU");
                 send_ext_read_error(ind, ctx, &hdr, PropertyReturnCode::LengthExceedsMaxApduLength);
+
                 return;
             }
         }
+
         // A start index past the array is FDh; a count overshooting the
         // end is not — reads clamp to the available elements, the way a
         // MaC discovers an array's actual length (TSS J 3.8.2.1 reads
@@ -175,6 +185,7 @@ fn handle_ext_value_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'stat
         if hdr.start_idx > 0 && desc.max_elements > 0 && hdr.start_idx as u32 > desc.max_elements as u32 {
             debug!("AL PropertyExtValueRead: start index past max_elements");
             send_ext_read_error(ind, ctx, &hdr, PropertyReturnCode::AddressVoid);
+
             return;
         }
     }
@@ -182,6 +193,7 @@ fn handle_ext_value_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'stat
     // Per spec Figure 55: nr_of_elem must be > 0.
     if hdr.count == 0 {
         send_ext_read_error(ind, ctx, &hdr, PropertyReturnCode::AddressVoid);
+
         return;
     }
 
@@ -196,6 +208,7 @@ fn handle_ext_value_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'stat
     // the requester could act on. Data security 4.1.7 reads exactly as
     // many elements as one APDU holds, which is the case that found it.
     const DATA_SCRATCH: usize = MAX_APDU_LENGTH_EXTENDED as usize;
+
     let mut data_buf = [0u8; DATA_SCRATCH];
 
     let payload_cap = ctx.base.response_payload_cap(PropertyExtValueResponse::msg_len(0)).min(DATA_SCRATCH);
@@ -218,6 +231,7 @@ fn handle_ext_value_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'stat
         }
         Ok(data_len) => {
             let response_len = PropertyExtValueResponse::msg_len(data_len);
+
             // Per spec: if start_idx=0 (element count query), response count=1.
             let response_count = if hdr.start_idx == 0 { 1 } else { hdr.count };
 
@@ -249,13 +263,16 @@ fn handle_ext_value_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'stat
 fn handle_ext_value_write_con<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'static>>, ctx: &AlCtx<'_, D>) {
     if !matches!(ind.service_type(), ServiceType::T_Data_Ind | ServiceType::T_DataUnack_Ind) {
         warn!("AL PropertyExtValueWriteCon unexpected service type: {:?}", ind.service_type());
+
         return;
     }
 
     let Some(hdr) = PropertyExtValueHeader::parse(ind.buf()) else {
         error!("PropertyExtValueWriteCon message too short: {}", ind.len());
+
         return;
     };
+
     let data = hdr.data(ind.buf());
 
     debug!(
@@ -271,6 +288,7 @@ fn handle_ext_value_write_con<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<
     // Resolve (IOT, instance) → flat object index.
     let Some(object_idx) = ctx.interface_objects.resolve_ext_object_index(hdr.object_type, hdr.object_instance) else {
         send_ext_write_con_error(ind, ctx, &hdr, PropertyReturnCode::AddressVoid);
+
         return;
     };
 
@@ -288,22 +306,27 @@ fn handle_ext_value_write_con<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<
         if is_function_pdt(desc.pdt) && !is_state_machine_control(hdr.prop_id) {
             debug!("AL PropertyExtValueWriteCon: PDT_CONTROL/FUNCTION → type conflict");
             send_ext_write_con_error(ind, ctx, &hdr, PropertyReturnCode::DataTypeConflict);
+
             return;
         }
+
         // A state-machine-control write must be exactly the 10-octet
         // record DM_LoadStateMachineWrite defines (03/05/02 §3.31: one
         // event octet plus nine octets of event data). 4.2.10 probes 9 and
         // 11 octets and expects FEh — PDT_CONTROL has no fixed element
         // size, so the generic size check below cannot catch it.
         const LOAD_RECORD_LEN: usize = 10;
+
         if is_function_pdt(desc.pdt) && is_state_machine_control(hdr.prop_id) && data.len() != LOAD_RECORD_LEN {
             debug!("AL PropertyExtValueWriteCon: load record of {} octets (expected 10)", data.len());
             send_ext_write_con_error(ind, ctx, &hdr, PropertyReturnCode::DataTypeConflict);
+
             return;
         }
 
         // Check data size matches element count × element size.
         let elem_size = pdt_element_size(desc.pdt);
+
         if elem_size > 0 && hdr.count > 0 && hdr.start_idx > 0 {
             let expected_data_len = hdr.count as usize * elem_size;
             if data.len() != expected_data_len {
@@ -313,7 +336,9 @@ fn handle_ext_value_write_con<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<
                     hdr.count,
                     elem_size
                 );
+
                 send_ext_write_con_error(ind, ctx, &hdr, PropertyReturnCode::DataTypeConflict);
+
                 return;
             }
         }
@@ -324,6 +349,7 @@ fn handle_ext_value_write_con<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<
             if end > desc.max_elements as u32 {
                 debug!("AL PropertyExtValueWriteCon: range {}..{} > max {}", hdr.start_idx, end, desc.max_elements);
                 send_ext_write_con_error(ind, ctx, &hdr, PropertyReturnCode::AddressVoid);
+
                 return;
             }
         }
@@ -332,6 +358,7 @@ fn handle_ext_value_write_con<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<
     // Per spec Figure 55: nr_of_elem must be > 0.
     if hdr.count == 0 {
         send_ext_write_con_error(ind, ctx, &hdr, PropertyReturnCode::AddressVoid);
+
         return;
     }
 
@@ -339,6 +366,7 @@ fn handle_ext_value_write_con<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<
     if hdr.start_idx == 0 && data.len() != 2 {
         debug!("AL PropertyExtValueWriteCon: element-count write with {} data bytes (expected 2)", data.len());
         send_ext_write_con_error(ind, ctx, &hdr, PropertyReturnCode::DataTypeConflict);
+
         return;
     }
 
@@ -381,13 +409,16 @@ fn handle_ext_value_write_con<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<
 fn handle_ext_value_write_uncon<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'static>>, ctx: &AlCtx<'_, D>) {
     if !matches!(ind.service_type(), ServiceType::T_Data_Ind | ServiceType::T_DataUnack_Ind) {
         warn!("AL PropertyExtValueWriteUnCon unexpected service type: {:?}", ind.service_type());
+
         return;
     }
 
     let Some(hdr) = PropertyExtValueHeader::parse(ind.buf()) else {
         error!("PropertyExtValueWriteUnCon message too short: {}", ind.len());
+
         return;
     };
+
     let data = hdr.data(ind.buf());
 
     debug!(
@@ -403,12 +434,14 @@ fn handle_ext_value_write_uncon<D: StackDefinition>(ind: &KnxMessageBuffer<Buffe
     // Per spec: nr_of_elem must be > 0, otherwise ignore.
     if hdr.count == 0 {
         debug!("AL PropertyExtValueWriteUnCon: count=0, ignoring");
+
         return;
     }
 
     // Resolve (IOT, instance) → flat object index. Ignore if not found.
     let Some(object_idx) = ctx.interface_objects.resolve_ext_object_index(hdr.object_type, hdr.object_instance) else {
         debug!("AL PropertyExtValueWriteUnCon: object not found, ignoring");
+
         return;
     };
 
@@ -416,20 +449,26 @@ fn handle_ext_value_write_uncon<D: StackDefinition>(ind: &KnxMessageBuffer<Buffe
     if let Ok(desc) = ctx.interface_objects.property_description_read(object_idx, hdr.prop_id, 0) {
         if is_function_pdt(desc.pdt) {
             debug!("AL PropertyExtValueWriteUnCon: PDT_FUNCTION/CONTROL → ignoring");
+
             return;
         }
+
         let elem_size = pdt_element_size(desc.pdt);
+
         if elem_size > 0 && hdr.count > 0 && hdr.start_idx > 0 {
             let expected_data_len = hdr.count as usize * elem_size;
             if data.len() != expected_data_len {
                 debug!("AL PropertyExtValueWriteUnCon: data size mismatch, ignoring");
+
                 return;
             }
         }
+
         if hdr.start_idx > 0 && desc.max_elements > 0 {
             let end = hdr.start_idx as u32 + hdr.count as u32 - 1;
             if end > desc.max_elements as u32 {
                 debug!("AL PropertyExtValueWriteUnCon: range exceeds max_elements, ignoring");
+
                 return;
             }
         }
@@ -438,6 +477,7 @@ fn handle_ext_value_write_uncon<D: StackDefinition>(ind: &KnxMessageBuffer<Buffe
     // Element-count write (start_index=0): data must be exactly 2 bytes.
     if hdr.start_idx == 0 && data.len() != 2 {
         debug!("AL PropertyExtValueWriteUnCon: element-count write with {} bytes (expected 2), ignoring", data.len());
+
         return;
     }
 
@@ -449,6 +489,7 @@ fn handle_ext_value_write_uncon<D: StackDefinition>(ind: &KnxMessageBuffer<Buffe
         data,
         ctx: ctx.base.access,
     };
+
     if let Err(e) = ctx.interface_objects.property_value_write(&req) {
         debug!("AL PropertyExtValueWriteUnCon write failed (ignored): {:?}", e);
     }
@@ -515,25 +556,19 @@ fn is_state_machine_control(pid: u16) -> bool {
 /// Returns 0 for unknown/variable-size PDTs. Used both within this
 /// module and by the standard property write handler in the application
 /// layer to validate incoming data lengths before dispatch.
+///
+/// The sizes are those of the shared table
+/// ([`PropertyDataType::element_size`]). `PDT_CONTROL` is the exception
+/// and stays unsized here: one status octet is read and ten command
+/// octets are written, and the control properties check what they are
+/// given themselves.
 pub fn pdt_element_size(pdt: u8) -> usize {
-    match pdt {
-        0x01 => 1,  // PDT_CHAR
-        0x02 => 1,  // PDT_UNSIGNED_CHAR
-        0x03 => 2,  // PDT_INT
-        0x04 => 2,  // PDT_UNSIGNED_INT
-        0x06 => 4,  // PDT_FLOAT
-        0x07 => 3,  // PDT_DATE
-        0x08 => 3,  // PDT_TIME
-        0x09 => 4,  // PDT_LONG
-        0x0A => 4,  // PDT_UNSIGNED_LONG
-        0x0B => 4,  // PDT_FLOAT32
-        0x0C => 10, // PDT_CHAR_BLOCK
-        0x0E => 5,  // PDT_SHORT_CHAR_BLOCK
-        0x33 => 1,  // PDT_BITSET8
-        // PDT_GENERIC_xx: code 0x11..0x24 → size = code - 0x10
-        c @ 0x11..=0x24 => (c - 0x10) as usize,
-        _ => 0,
+    let pdt = PropertyDataType(pdt);
+    if pdt == PropertyDataType::CONTROL {
+        return 0;
     }
+
+    usize::from(pdt.element_size(false))
 }
 
 // ============================================================================
@@ -551,13 +586,16 @@ fn handle_function_property_ext_command<D: StackDefinition>(
 ) {
     if !matches!(ind.service_type(), ServiceType::T_Data_Ind | ServiceType::T_DataUnack_Ind) {
         warn!("AL FunctionPropertyExtCommand unexpected service type: {:?}", ind.service_type());
+
         return;
     }
 
     let Some(hdr) = FunctionPropertyExtHeader::parse(ind.buf()) else {
         error!("FunctionPropertyExtCommand message too short: {}", ind.len());
+
         return;
     };
+
     let data = hdr.data(ind.buf());
 
     debug!(
@@ -570,6 +608,7 @@ fn handle_function_property_ext_command<D: StackDefinition>(
 
     let Some(object_idx) = ctx.interface_objects.resolve_ext_object_index(hdr.object_type, hdr.object_instance) else {
         send_function_ext_response(ind, ctx, &hdr, PropertyReturnCode::AddressVoid.into(), &[]);
+
         return;
     };
 
@@ -581,11 +620,13 @@ fn handle_function_property_ext_command<D: StackDefinition>(
         Ok(desc) if !is_function_pdt(desc.pdt) => {
             debug!("AL FunctionPropertyExtCommand: PDT 0x{:02X} is not function/control → type conflict", desc.pdt);
             send_function_ext_response(ind, ctx, &hdr, PropertyReturnCode::DataTypeConflict.into(), &[]);
+
             return;
         }
         Err(_) => {
             // PID doesn't exist on this object.
             send_function_ext_response(ind, ctx, &hdr, PropertyReturnCode::AddressVoid.into(), &[]);
+
             return;
         }
         Ok(_) => {} // PDT_FUNCTION or PDT_CONTROL — proceed.
@@ -599,8 +640,10 @@ fn handle_function_property_ext_command<D: StackDefinition>(
         // Response data exceeds the APDU budget (spec 03/03/07 §3.3 RC 0xF4).
         warn!("AL FunctionPropertyExt result too large for APDU budget ({} bytes)", response_len);
         send_function_ext_response(ind, ctx, &hdr, PropertyReturnCode::LengthExceedsMaxApduLength.into(), &[]);
+
         return;
     }
+
     ctx.respond(ind, ApciCode::FunctionPropertyExtStateResponse, response_len, |buf| {
         FunctionPropertyExtResponse::write(
             buf,
@@ -624,13 +667,16 @@ fn handle_function_property_ext_state_read<D: StackDefinition>(
 ) {
     if !matches!(ind.service_type(), ServiceType::T_Data_Ind | ServiceType::T_DataUnack_Ind) {
         warn!("AL FunctionPropertyExtStateRead unexpected service type: {:?}", ind.service_type());
+
         return;
     }
 
     let Some(hdr) = FunctionPropertyExtHeader::parse(ind.buf()) else {
         error!("FunctionPropertyExtStateRead message too short: {}", ind.len());
+
         return;
     };
+
     let data = hdr.data(ind.buf());
 
     debug!(
@@ -643,6 +689,7 @@ fn handle_function_property_ext_state_read<D: StackDefinition>(
 
     let Some(object_idx) = ctx.interface_objects.resolve_ext_object_index(hdr.object_type, hdr.object_instance) else {
         send_function_ext_response(ind, ctx, &hdr, PropertyReturnCode::AddressVoid.into(), &[]);
+
         return;
     };
 
@@ -651,10 +698,12 @@ fn handle_function_property_ext_state_read<D: StackDefinition>(
         Ok(desc) if !is_function_pdt(desc.pdt) => {
             debug!("AL FunctionPropertyExtStateRead: PDT 0x{:02X} is not function/control → type conflict", desc.pdt);
             send_function_ext_response(ind, ctx, &hdr, PropertyReturnCode::DataTypeConflict.into(), &[]);
+
             return;
         }
         Err(_) => {
             send_function_ext_response(ind, ctx, &hdr, PropertyReturnCode::AddressVoid.into(), &[]);
+
             return;
         }
         Ok(_) => {}
@@ -664,12 +713,15 @@ fn handle_function_property_ext_state_read<D: StackDefinition>(
     let result = ctx.interface_objects.function_property_state_read(&req);
 
     let response_len = FunctionPropertyExtResponse::msg_len(result.data.len());
+
     let budget = ctx.base.effective_apdu_budget();
     if response_len > budget {
         warn!("AL FunctionPropertyExt result too large for APDU budget ({} > {})", response_len, budget);
         send_function_ext_response(ind, ctx, &hdr, PropertyReturnCode::LengthExceedsMaxApduLength.into(), &[]);
+
         return;
     }
+
     ctx.respond(ind, ApciCode::FunctionPropertyExtStateResponse, response_len, |buf| {
         FunctionPropertyExtResponse::write(
             buf,
@@ -850,6 +902,7 @@ fn handle_memory_ext_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'sta
 
     let Some(request) = MemoryExtendedAccess::parse(ind.buf()) else {
         error!("MemoryExtendedRead too short: {}", ind.len());
+
         return;
     };
 
@@ -864,6 +917,7 @@ fn handle_memory_ext_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'sta
             request.address,
             &[],
         );
+
         return;
     }
 
@@ -881,6 +935,7 @@ fn handle_memory_ext_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'sta
     // has no way to tell it apart from a region that really is that
     // short.
     let count = usize::from(request.count);
+
     let payload_cap = ctx.base.response_payload_cap(MemoryExtendedResponse::EMPTY_MSG_LEN);
 
     if count > payload_cap {
@@ -892,10 +947,12 @@ fn handle_memory_ext_read<D: StackDefinition>(ind: &KnxMessageBuffer<Buffer<'sta
             request.address,
             &[],
         );
+
         return;
     }
 
     const DATA_SCRATCH: usize = MAX_APDU_LENGTH_EXTENDED as usize;
+
     let mut data = [0u8; DATA_SCRATCH];
 
     let result = ctx.memory_map.read(ctx.base.state, request.address, &mut data[..count], ctx.base.access);

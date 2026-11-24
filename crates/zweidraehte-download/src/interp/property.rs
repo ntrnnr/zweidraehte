@@ -8,7 +8,7 @@ use zweidraehte_ets_files::schema::{
 use super::{Context, Descriptor, ExecutionErrorKind, Failure, Outcome, Target};
 use crate::access::{AccessErrorKind, DeviceManagement, ObjectSelector};
 use crate::location::{PROPERTY_COUNT_START, ResourceLocation};
-use crate::pdt::PropertyDataType;
+use zweidraehte_proto::pdt::PropertyDataType;
 
 /// The type an object of no known type reports.
 const UNKNOWN_OBJECT_TYPE: u16 = 0xFFFF;

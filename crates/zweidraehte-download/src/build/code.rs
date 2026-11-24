@@ -8,8 +8,8 @@ use zweidraehte_ets_files::schema::LoadControl;
 use super::{BuildError, Context, selector_location};
 use crate::image::Segment;
 use crate::location::{AddressSpace, ImageRange, ResourceLocation};
-use crate::pdt::PropertyDataType;
 use crate::profile::ResourceName;
+use zweidraehte_proto::pdt::PropertyDataType;
 
 /// Couplers on these masks get fixed register values over their program.
 const OLD_COUPLER_REGISTERS: [(u32, u8); 9] = [

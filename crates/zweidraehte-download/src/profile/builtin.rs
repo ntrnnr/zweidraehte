@@ -8,7 +8,7 @@
 use super::schema::{FeatureName, ResourceName};
 use super::{InterfaceObject, ResourceInfo};
 use crate::location::ResourceLocation;
-use crate::pdt::PropertyDataType;
+use zweidraehte_proto::pdt::PropertyDataType;
 
 /// Application program facts that select built-in profiles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

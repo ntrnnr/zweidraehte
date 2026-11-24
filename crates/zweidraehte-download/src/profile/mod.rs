@@ -18,11 +18,11 @@ pub use schema::{
 
 use crate::image::Segment;
 use crate::location::{AddressSpace, ResourceLocation};
-use crate::pdt::PropertyDataType;
 use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::product::LoadProcedureStyle;
 use zweidraehte_ets_files::schema::LoadControl;
 use zweidraehte_ets_files::schema::master_data::{HawkConfigurationData, Location, MaskVersion, ResourceAccess};
+use zweidraehte_proto::pdt::PropertyDataType;
 
 /// Mask version of the placeholder used while a secure device cannot yet
 /// report its descriptor.

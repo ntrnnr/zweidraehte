@@ -7,6 +7,7 @@ use super::property::{Range, property_data, range, selector};
 use super::{Context, ExecutionErrorKind, Failure, Outcome};
 use crate::access::{DeviceManagement, MemorySpace};
 use crate::location::{AddressSpace, ResourceLocation};
+use zweidraehte_proto::pdt::PropertyDataType;
 
 /// The common attributes of the comparison controls.
 struct Comparison<'a> {
@@ -26,7 +27,7 @@ enum Check {
     /// Equal masked bytes.
     Equal { expected: Vec<u8>, mask: Vec<u8> },
     /// A number within inclusive bounds.
-    Within { minimum: i128, maximum: i128, signed: bool },
+    Within { bounds: Bounds, number: Number },
 }
 
 impl Check {
@@ -36,74 +37,137 @@ impl Check {
                 expected.iter().zip(mask).zip(live).all(|((want, valid), have)| want & valid == have & valid)
                     && live.len() >= expected.len()
             }
-            Self::Within { minimum, maximum, signed } => {
-                let value = number(live, *signed);
-                *minimum <= value && value <= *maximum
-            }
+            Self::Within { bounds, number } => bounds.hold(number.of(live)),
         };
 
         holds != invert
     }
 }
 
-/// A big-endian number, sign-extended when `signed`.
-// TODO: memory in little-endian tool byte order, and sign extension by the
-// property's type rather than the range suffix.
-fn number(bytes: &[u8], signed: bool) -> i128 {
-    let unsigned = bytes.iter().fold(0u128, |value, byte| (value << 8) | u128::from(*byte));
+/// How the bytes a range comparison read make a number. This is the
+/// resource's to say and not the range's: a range marked signed still
+/// takes an unsigned property with its highest bit set for a large
+/// number, as tools do. A version or a count would otherwise fall below
+/// every lower bound once it reaches half its width.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Number {
+    /// The least significant octet comes first: memory of a program whose
+    /// parameters are little-endian. Properties are always big-endian.
+    little_endian: bool,
+    /// The highest bit is a sign: a property of a signed integer type.
+    /// Memory has no type and is never taken as signed.
+    signed: bool,
+}
 
-    if signed && !bytes.is_empty() && bytes[0] & 0x80 != 0 {
-        unsigned as i128 - (1i128 << (8 * bytes.len()))
-    } else {
-        unsigned as i128
+impl Number {
+    /// Memory of the device `context` runs against.
+    fn of_memory<D: DeviceManagement>(context: &Context<'_, '_, D>) -> Self {
+        Self { little_endian: context.target.session.memory_little_endian, signed: false }
+    }
+
+    /// A property of type `pdt`.
+    fn of_property(pdt: PropertyDataType) -> Self {
+        Self { little_endian: false, signed: pdt.is_signed_integer() }
+    }
+
+    /// Interpret `bytes` as a big-endian integer, retaining its low 64 bits.
+    fn of(self, bytes: &[u8]) -> i64 {
+        let most_significant = if self.little_endian { bytes.last() } else { bytes.first() };
+
+        let negative = self.signed && most_significant.is_some_and(|octet| octet & 0x80 != 0);
+
+        let extension: i64 = if negative { -1 } else { 0 };
+
+        let shift_in = |value: i64, octet: &u8| (value << 8) | i64::from(*octet);
+
+        if self.little_endian {
+            bytes.iter().rev().fold(extension, shift_in)
+        } else {
+            bytes.iter().fold(extension, shift_in)
+        }
+    }
+}
+
+/// The inclusive bounds of a range. An unsigned range holds its bounds and
+/// compares the number as 64 unsigned bits, so a negative number lies
+/// above every bound it could have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bounds {
+    minimum: i64,
+    maximum: i64,
+    unsigned: bool,
+}
+
+impl Bounds {
+    fn hold(self, value: i64) -> bool {
+        if self.unsigned {
+            // The same bits read without a sign, bounds and value alike.
+            let unsigned = |number: i64| number as u64;
+            unsigned(self.minimum) <= unsigned(value) && unsigned(value) <= unsigned(self.maximum)
+        } else {
+            self.minimum <= value && value <= self.maximum
+        }
     }
 }
 
 /// Parse `[min,max]`, `(min,max)` and mixed forms with an optional `s` or
 /// `u` suffix (signed by default). Open ends are unbounded.
-fn parse_range(text: &str, width: usize) -> Outcome<Check> {
+fn parse_range(text: &str) -> Outcome<Bounds> {
     let invalid = || Failure::invalid(format!("range {text}"));
 
-    let (text, signed) = match text.strip_suffix('u') {
-        Some(rest) => (rest, false),
-        None => (text.strip_suffix('s').unwrap_or(text), true),
+    let (text, unsigned) = match text.strip_suffix('u') {
+        Some(rest) => (rest, true),
+        None => (text.strip_suffix('s').unwrap_or(text), false),
     };
 
     let open = text.chars().next().ok_or_else(invalid)?;
     let close = text.chars().last().ok_or_else(invalid)?;
     let (low, high) = text.get(1..text.len() - 1).and_then(|inner| inner.split_once(',')).ok_or_else(invalid)?;
-    let bits = 8 * width as u32;
 
-    let (floor, ceiling) =
-        if signed { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) } else { (0, (1i128 << bits) - 1) };
-
-    let bound = |text: &str, default: i128| -> Outcome<i128> {
-        if text.is_empty() { Ok(default) } else { text.parse().map_err(|_| invalid()) }
+    // An unsigned bound is kept as its 64 bits, as the number is.
+    let bound = |text: &str, default: i64| -> Outcome<i64> {
+        if text.is_empty() {
+            Ok(default)
+        } else if unsigned {
+            text.parse::<u64>().map(|bound| bound as i64).map_err(|_| invalid())
+        } else {
+            text.parse().map_err(|_| invalid())
+        }
     };
+
+    let (floor, ceiling) = if unsigned { (0, u64::MAX as i64) } else { (i64::MIN, i64::MAX) };
+
     let mut minimum = bound(low, floor)?;
     let mut maximum = bound(high, ceiling)?;
 
     match open {
         '[' => {}
-        '(' if !low.is_empty() => minimum += 1,
+        '(' if !low.is_empty() => minimum = minimum.wrapping_add(1),
         '(' => {}
         _ => return Err(invalid()),
     }
 
     match close {
         ']' => {}
-        ')' if !high.is_empty() => maximum -= 1,
+        ')' if !high.is_empty() => maximum = maximum.wrapping_sub(1),
         ')' => {}
         _ => return Err(invalid()),
     }
 
-    Ok(Check::Within { minimum, maximum, signed })
+    Ok(Bounds { minimum, maximum, unsigned })
 }
 
 /// The check a comparison makes, or `None` when it compares nothing.
-fn check(comparison: &Comparison<'_>, selected: Option<super::memory::Selected>, size: u32) -> Outcome<Option<Check>> {
+/// `number` says how the bytes of a range comparison make a number.
+fn check(
+    comparison: &Comparison<'_>,
+    selected: Option<super::memory::Selected>,
+    number: Number,
+) -> Outcome<Option<Check>> {
     if let Some(range) = comparison.range {
-        return parse_range(range, size as usize).map(Some);
+        let bounds = parse_range(range)?;
+
+        return Ok(Some(Check::Within { bounds, number }));
     }
 
     let Some((expected, image_mask)) = selected else { return Ok(None) };
@@ -223,7 +287,9 @@ pub(super) async fn compare_mem<D: DeviceManagement>(
     let location = ResourceLocation::memory(image_space, control.address);
     let selected = select_data(context, &location, control.size, comparison.inline)?;
 
-    let Some(check) = check(&comparison, selected, control.size)? else { return Ok(()) };
+    let number = Number::of_memory(context);
+
+    let Some(check) = check(&comparison, selected, number)? else { return Ok(()) };
 
     let (address, size) = (control.address, control.size);
     poll(context, &check, &comparison, (location, size), async move |context: &mut Context<'_, '_, D>| {
@@ -249,7 +315,9 @@ pub(super) async fn compare_rel_mem<D: DeviceManagement>(
     let location = relative_location(object, control.offset);
     let selected = select_data(context, &location, control.size, comparison.inline)?;
 
-    let Some(check) = check(&comparison, selected, control.size)? else { return Ok(()) };
+    let number = Number::of_memory(context);
+
+    let Some(check) = check(&comparison, selected, number)? else { return Ok(()) };
 
     // The object's memory is read where its table reference says it
     // lies, as a relative image load reads it.
@@ -282,8 +350,19 @@ pub(super) async fn compare_prop<D: DeviceManagement>(
     );
 
     // The element count is two bytes; elements have the property's type.
-    let width = if start == 0 { 2 } else { context.target.pdt(object, pid).await?.element_size(false) };
+    // A range needs the type in either case, for the sign of its number.
+    // TODO: for the element count a tool asks the type only once it has
+    // the count; the order shows where the device has to describe the
+    // property first, which no product is known to need.
+    let pdt =
+        if start != 0 || comparison.range.is_some() { Some(context.target.pdt(object, pid).await?) } else { None };
 
+    let width = match pdt {
+        Some(pdt) if start != 0 => pdt.element_size(false),
+        _ => 2,
+    };
+
+    let number = pdt.map(Number::of_property).unwrap_or_default();
     let Range { location, size } = range(object, pid, start, count, width);
 
     // A property the image holds bounds what is compared: the size is
@@ -305,7 +384,7 @@ pub(super) async fn compare_prop<D: DeviceManagement>(
     let inline = comparison.inline.map(super::inline).transpose()?;
     let selected = property_data(context, &location, size, inline);
 
-    let Some(check) = check(&comparison, selected, size)? else { return Ok(()) };
+    let Some(check) = check(&comparison, selected, number)? else { return Ok(()) };
 
     poll(context, &check, &comparison, (location, size), async move |context: &mut Context<'_, '_, D>| {
         context.target.read_elements(object, pid, start, count, width).await
@@ -337,15 +416,63 @@ fn attributes<'a>(
 mod tests {
     use super::*;
 
-    #[test]
-    fn ranges_parse_bounds_brackets_and_signedness() {
-        let within = |text: &str, bytes: &[u8]| parse_range(text, bytes.len()).unwrap().holds(bytes, false);
+    const UNSIGNED: Number = Number { little_endian: false, signed: false };
+    const SIGNED: Number = Number { little_endian: false, signed: true };
 
-        assert!(within("[1,3]", &[3]) && !within("[1,3]", &[4]));
-        assert!(!within("(1,3)", &[3]) && within("(1,3)", &[2]));
-        assert!(within("[,0]", &[0xFF]), "signed by default: FF is -1");
-        assert!(!within("[,0]u", &[0xFF]));
-        assert!(within("[200,]u", &[0xC8]));
-        assert!(parse_range("1,3", 1).is_err());
+    fn within(text: &str, number: Number, bytes: &[u8]) -> bool {
+        parse_range(text).expect("a range").hold(number.of(bytes))
+    }
+
+    #[test]
+    fn ranges_parse_bounds_and_brackets() {
+        assert!(within("[1,3]", UNSIGNED, &[3]) && !within("[1,3]", UNSIGNED, &[4]));
+        assert!(!within("(1,3)", UNSIGNED, &[3]) && within("(1,3)", UNSIGNED, &[2]));
+        assert!(!within("(1,3)", UNSIGNED, &[1]) && within("[1,3)", UNSIGNED, &[1]));
+        assert!(within("[200,]u", UNSIGNED, &[0xC8]));
+        assert!(within("[-3,-1]", SIGNED, &[0xFE]) && within("[-3,-1]s", SIGNED, &[0xFE]));
+        assert!(parse_range("1,3").is_err());
+        assert!(parse_range("[1;3]").is_err());
+
+        // An unsigned range has no negative bound.
+        assert!(parse_range("[-1,3]u").is_err());
+    }
+
+    #[test]
+    fn the_resource_and_not_the_range_says_whether_a_number_is_negative() {
+        // An unsigned resource with its highest bit set is a large number
+        // under a range that is signed by default: a two-octet version of
+        // 8000h is at least 16, not below every bound.
+        assert!(within("[16,]", UNSIGNED, &[0x80, 0x00]));
+        assert!(!within("[,0]", UNSIGNED, &[0xFF]));
+
+        // A signed property is negative there.
+        assert!(within("[,0]", SIGNED, &[0xFF]));
+        assert!(!within("[16,]", SIGNED, &[0x80, 0x00]));
+
+        // An unsigned range reads a negative number as the 64 bits it is.
+        assert!(!within("[,200]u", SIGNED, &[0xFF]));
+        assert!(within("[200,]u", SIGNED, &[0xFF]));
+    }
+
+    #[test]
+    fn only_the_signed_integer_types_make_a_property_signed() {
+        let signed = |name| Number::of_property(PropertyDataType::from_name(name).expect("a type")).signed;
+
+        assert!(signed("PDT_CHAR") && signed("PDT_INT") && signed("PDT_LONG"));
+        assert!(!signed("PDT_UNSIGNED_CHAR") && !signed("PDT_UNSIGNED_INT") && !signed("PDT_UNSIGNED_LONG"));
+        assert!(!signed("PDT_VERSION") && !signed("PDT_GENERIC_02") && !signed("PDT_KNX_FLOAT"));
+    }
+
+    #[test]
+    fn memory_is_read_in_the_byte_order_of_the_programs_parameters() {
+        let little = Number { little_endian: true, signed: false };
+
+        assert_eq!(UNSIGNED.of(&[0x12, 0x34]), 0x1234);
+        assert_eq!(little.of(&[0x12, 0x34]), 0x3412);
+        assert!(within("[13330,13330]", little, &[0x12, 0x34]));
+
+        // The sign is that of the most significant octet, wherever it lies.
+        assert_eq!(Number { little_endian: true, signed: true }.of(&[0x00, 0x80]), -32768);
+        assert_eq!(SIGNED.of(&[0x00, 0x80]), 0x80);
     }
 }

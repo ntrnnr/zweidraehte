@@ -27,10 +27,10 @@ use crate::interp::{ExecutionError, PropertyTypes, Session, Target};
 use crate::location::AddressSpace;
 use crate::options::DownloadOptions;
 use crate::path::{CommunicationPath, Domain};
-use crate::pdt::PropertyDataType;
 use crate::profile::{DeviceAccess, DeviceProfile, ProfileError, ResourceFlavour, ResourceName};
 use crate::provider::Device;
 use crate::state::DeviceProgrammingState;
+use zweidraehte_proto::pdt::PropertyDataType;
 
 mod coupler;
 mod differential;
@@ -714,6 +714,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     session.quirks = quirks.clone();
     session.access_key = request.access_key;
     session.individual_address = Some(request.device.individual_address);
+    session.memory_little_endian = request.device.memory_little_endian();
 
     let property_types = PropertyTypes::from_master_data(request.master_data);
     let mut target = Target::new(device, &profile, &property_types, session);

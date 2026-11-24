@@ -1,4 +1,15 @@
 //! Property data types and their element widths.
+//!
+//! This is the one table of what a property data type's number means
+//! (03/05/01 §4.10, the type octet of a property description). Everything
+//! that sizes a property by a type known only at run time goes by it: a
+//! device checking the length of a write, a tool reading a property a
+//! device describes to it.
+//!
+//! The typed values a device declares its properties with
+//! ([`crate::dpt`], `PDT_UnsignedInt` and its siblings) carry the same
+//! numbers and widths as const parameters, where the compiler needs them;
+//! a test there holds the two together.
 
 /// A property data type by its KNX number (`PDT_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -6,10 +17,22 @@ pub struct PropertyDataType(pub u8);
 
 impl PropertyDataType {
     pub const CONTROL: Self = Self(0);
+    pub const CHAR: Self = Self(1);
+    pub const UNSIGNED_CHAR: Self = Self(2);
+    pub const INT: Self = Self(3);
+    pub const UNSIGNED_INT: Self = Self(4);
+    pub const LONG: Self = Self(8);
+    pub const UNSIGNED_LONG: Self = Self(9);
     pub const GENERIC_02: Self = Self(18);
     pub const GENERIC_04: Self = Self(20);
     pub const GENERIC_10: Self = Self(26);
     pub const FUNCTION: Self = Self(62);
+
+    /// Whether the type is an integer whose highest bit is a sign
+    /// (`PDT_CHAR`, `PDT_INT`, `PDT_LONG`).
+    pub const fn is_signed_integer(self) -> bool {
+        matches!(self.0, 1 | 3 | 8)
+    }
 
     /// The type named `name` in Master Data spelling, e.g. `PDT_UNSIGNED_CHAR`.
     pub fn from_name(name: &str) -> Option<Self> {

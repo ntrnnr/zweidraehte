@@ -150,6 +150,7 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     session.management_style = management_style;
     session.quirks = quirks.clone();
     session.access_key = request.access_key;
+    session.memory_little_endian = request.device.memory_little_endian();
 
     let property_types = PropertyTypes::from_master_data(request.master_data);
     let mut target = Target::new(device, &profile, &property_types, session);

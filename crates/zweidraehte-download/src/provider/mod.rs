@@ -250,8 +250,6 @@ impl Device {
         })
     }
 
-    /// The quirks this device has by what its product says of it, before
-    /// anything is read from the device.
     /// Whether the tool manages the device's IP configuration: the
     /// device has one, and its product does not configure it by its own
     /// parameters.
@@ -262,6 +260,19 @@ impl Device {
             })
     }
 
+    /// Whether numbers in the device's memory have their least significant
+    /// octet first: the byte order of its first program's parameters. A
+    /// procedure's range comparison of memory reads its number so. A
+    /// device without a program, or with an order the build refuses, is
+    /// big-endian.
+    pub fn memory_little_endian(&self) -> bool {
+        self.applications.first().is_some_and(|first| {
+            first.options.parameter_byte_order().value
+                == zweidraehte_ets_files::product::ParameterByteOrder::LittleEndian
+        })
+    }
+
+    /// Select quirks using product metadata before connecting to the device.
     pub fn product_quirks(&self) -> crate::QuirkSet {
         self.quirks.select(&self.quirk_subject())
     }

@@ -802,7 +802,7 @@ pub type PDT_Generic17 = PropertyData<[u8; 17], 0x21, 17>;
 pub type PDT_Generic18 = PropertyData<[u8; 18], 0x22, 18>;
 pub type PDT_Generic19 = PropertyData<[u8; 19], 0x23, 19>;
 pub type PDT_Generic20 = PropertyData<[u8; 20], 0x24, 20>;
-// TODO: PDT_UTF8 (0x25) — variable-length UTF-8, not representable as fixed PropertyData
+// TODO: PDT_UTF8 (0x2F) — variable-length UTF-8, not representable as fixed PropertyData
 pub type PDT_Version = PropertyData<KNXVersion, 0x30, 2>;
 pub type PDT_AlarmInfo = PropertyData<KnxAlarmInfo, 0x31, 6>;
 pub type PDT_BinaryInformation = PropertyData<bool, 0x32, 1>;
@@ -1761,6 +1761,7 @@ impl core::fmt::Debug for DPT_SceneControl {
         let value: u8 = self.backing.into();
         let scene = (value & 0x3F) + 1;
         let learn = (value & 0x80) != 0;
+
         if learn { write!(f, "Learn scene {}", scene) } else { write!(f, "Activate scene {}", scene) }
     }
 }
@@ -2453,6 +2454,54 @@ const impl PropertyDataDefinition for MaxRetryCount {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// The typed property data carries its number and width as const
+    /// parameters, the table of [`crate::pdt`] holds them for a type known
+    /// at run time. A device declares with the one and checks lengths by
+    /// the other, so they must not drift apart.
+    #[test]
+    fn the_typed_property_data_agrees_with_the_table_of_types() {
+        use crate::pdt::PropertyDataType;
+
+        fn agrees<P: PropertyDataDefinition>(name: &str) {
+            let table = PropertyDataType::from_name(name).expect("the table knows the name");
+
+            assert_eq!(P::ID, table.0, "{name}: number");
+
+            // A typed value is as wide as what is written: the ten command
+            // octets of a control, where the two directions differ.
+            assert_eq!(P::SIZE, usize::from(table.element_size(true)), "{name}: width");
+        }
+
+        agrees::<PDT_Control>("PDT_CONTROL");
+        agrees::<PDT_Char>("PDT_CHAR");
+        agrees::<PDT_UnsignedChar>("PDT_UNSIGNED_CHAR");
+        agrees::<PDT_Int>("PDT_INT");
+        agrees::<PDT_UnsignedInt>("PDT_UNSIGNED_INT");
+        agrees::<PDT_KNXFloat>("PDT_KNX_FLOAT");
+        agrees::<PDT_Date>("PDT_DATE");
+        agrees::<PDT_Time>("PDT_TIME");
+        agrees::<PDT_Long>("PDT_LONG");
+        agrees::<PDT_UnsignedLong>("PDT_UNSIGNED_LONG");
+        agrees::<PDT_Float>("PDT_FLOAT");
+        agrees::<PDT_Double>("PDT_DOUBLE");
+        agrees::<PDT_CharBlock>("PDT_CHAR_BLOCK");
+        agrees::<PDT_PollGroupSettings>("PDT_POLL_GROUP_SETTINGS");
+        agrees::<PDT_ShortCharBlock>("PDT_SHORT_CHAR_BLOCK");
+        agrees::<PDT_DateTime>("PDT_DATE_TIME");
+        agrees::<PDT_Generic01>("PDT_GENERIC_01");
+        agrees::<PDT_Generic06>("PDT_GENERIC_06");
+        agrees::<PDT_Generic10>("PDT_GENERIC_10");
+        agrees::<PDT_Generic20>("PDT_GENERIC_20");
+        agrees::<PDT_Version>("PDT_VERSION");
+        agrees::<PDT_AlarmInfo>("PDT_ALARM_INFO");
+        agrees::<PDT_BinaryInformation>("PDT_BINARY_INFORMATION");
+        agrees::<PDT_Bitset8>("PDT_BITSET8");
+        agrees::<PDT_Bitset16>("PDT_BITSET16");
+        agrees::<PDT_Enum8>("PDT_ENUM8");
+        agrees::<PDT_Scaling>("PDT_SCALING");
+        agrees::<PDT_Function>("PDT_FUNCTION");
+    }
 
     #[test]
     fn poll_group_settings_use_disable_and_slot_bits() {
