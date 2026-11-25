@@ -51,8 +51,10 @@ impl NetworkParameterInfoReport {
         if buf.len() < Self::MIN_MSG_LEN {
             return None;
         }
+
         let object_type = u16::from_be_bytes([buf[offsets::MSG_APCI + 2], buf[offsets::MSG_APCI + 3]]);
         let property_id = buf[offsets::MSG_APCI + 4];
+
         Some(Self { object_type, property_id })
     }
 
@@ -80,9 +82,46 @@ impl NetworkParameterInfoReport {
     }
 }
 
+// ============================================================================
+// NetworkParameter Read
+// ============================================================================
+
+/// `A_NetworkParameter_Read` (APCI 0x3DA): the layout of the report up to
+/// the PID, followed by the test info alone.
+///
+/// The answer is an `A_NetworkParameter_Response`, which shares the
+/// report's APCI and layout: it repeats the request's test info and adds
+/// the test result behind it, so [`NetworkParameterInfoReport`] parses it.
+pub struct NetworkParameterRead;
+
+impl NetworkParameterRead {
+    /// Total message length for a given test info size.
+    pub const fn msg_len(test_info_len: usize) -> usize {
+        NetworkParameterInfoReport::msg_len(test_info_len)
+    }
+
+    /// Write the request.
+    pub fn write(buf: &mut [u8], object_type: u16, property_id: u8, test_info: &[u8]) {
+        NetworkParameterInfoReport::write(buf, object_type, property_id, test_info);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A read and its answer lay their fields out alike, so one parser
+    /// reads both.
+    #[test]
+    fn a_read_is_laid_out_as_its_answer_without_the_result() {
+        let mut buf = [0u8; NetworkParameterRead::msg_len(3)];
+        NetworkParameterRead::write(&mut buf, 0x0006, 1, &[0x01, 0x01, 0x00]);
+
+        let parsed = NetworkParameterInfoReport::parse(&buf).expect("a read parses as a report");
+
+        assert_eq!((parsed.object_type, parsed.property_id), (0x0006, 1));
+        assert_eq!(parsed.payload(&buf), &[0x01, 0x01, 0x00]);
+    }
 
     /// Security Report per 03/05/01 §6.3.11.4:
     /// object_type = 0x0011 (Security IO), PID = 57, test_info = 0x00,

@@ -17,7 +17,9 @@ use zweidraehte_download::path::{CouplerAction, OpenedPath, PathCoupler};
 use zweidraehte_proto::address::IndividualAddress;
 
 use crate::bus::driver::LinkCredential;
-use crate::bus::{DeviceConnection, FunctionPropertyResult, KnxBus, NetworkManagement, PropertyAddress, Result};
+use crate::bus::{
+    DeviceConnection, FunctionPropertyResult, KnxBus, NetworkManagement, PropertyAddress, Result, SegmentRegistration,
+};
 use crate::security::{DeviceSecurityMode, SecurityEntry};
 use crate::{BusError, InterfaceObjectType, pid};
 
@@ -93,11 +95,18 @@ struct Open {
 pub(super) struct OpenCouplers<'a> {
     bus: &'a KnxBus,
     open: Vec<Open>,
+    /// Optional registration with the segment coupler upstream of the tool.
+    registration: Option<&'a SegmentRegistration>,
 }
 
 impl<'a> OpenCouplers<'a> {
     pub(super) fn new(bus: &'a KnxBus) -> Self {
-        Self { bus, open: Vec::new() }
+        Self { bus, open: Vec::new(), registration: None }
+    }
+
+    /// Refresh this segment registration along with the open couplers.
+    pub(super) fn below(&mut self, registration: Option<&'a SegmentRegistration>) {
+        self.registration = registration;
     }
 
     /// Refresh the segment registration and any coupler whose last command was at
@@ -106,6 +115,12 @@ impl<'a> OpenCouplers<'a> {
     /// Refresh runs between services to avoid competing with the load. Log a failed
     /// coupler refresh and let the service proceed.
     pub(super) async fn bus(&mut self) -> &'a KnxBus {
+        // A network service opens and ends the connectionless session
+        // within itself, so between two of them it is free.
+        if let Some(registration) = self.registration {
+            registration.keep(self.bus, true).await;
+        }
+
         for open in &mut self.open {
             if open.told.elapsed() < RETRIGGER {
                 continue;
@@ -121,15 +136,25 @@ impl<'a> OpenCouplers<'a> {
         self.bus
     }
 
-    /// Tell every coupler of `path` with an action to pass what it asks for.
-    /// A coupler that cannot be told fails the opening; the ones told before
-    /// it stay open until [`close`](Self::close).
+    /// Enable broadcast forwarding on each coupler that has an action in `path`.
+    ///
+    /// If a command fails, try to disable forwarding on every previously opened
+    /// coupler in reverse order. Log any cleanup error and return the original
+    /// error. Without cleanup, those couplers could continue forwarding broadcasts
+    /// for ten minutes.
     pub(super) async fn open(&mut self, path: &OpenedPath) -> Result<()> {
         for opened in &path.couplers {
             let Some(action) = opened.action else { continue };
 
             let mut open = Open { coupler: opened.coupler.clone(), action, property: None, told: Instant::now() };
-            tell(self.bus, &mut open, Some(action)).await?;
+            if let Err(error) = tell(self.bus, &mut open, Some(action)).await {
+                if let Err(closing) = self.close().await {
+                    log::warn!("could not close the couplers of a path that did not open: {closing}");
+                }
+
+                return Err(error);
+            }
+
             self.open.push(open);
         }
 
@@ -506,6 +531,47 @@ mod bus_tests {
             // The router object is not looked for again.
             "session 1.1.0",
             "command 3/112 [0]",
+            "end",
+        ]);
+    }
+
+    #[tokio::test]
+    async fn a_path_that_does_not_open_leaves_no_coupler_open() {
+        let (bus, rx) = KnxBus::scripted(ConnectorInfo::new(TOOL, 64));
+
+        // No interface object answers, so a coupler that has to be searched
+        // for its router object cannot be told.
+        let peer = tokio::spawn(peer(rx, Vec::new()));
+
+        let mut couplers = OpenCouplers::new(&bus);
+        let told_by_type = CouplerFeatures { extended_property_services: true, ..Default::default() };
+        let mut searched = coupler(Medium::Tp1, Medium::Rf, CouplerFeatures::default());
+        searched.address = IndividualAddress::new(1, 2, 0);
+
+        let opened = OpenedPath {
+            couplers: vec![
+                OpenedCoupler {
+                    coupler: coupler(Medium::Ip, Medium::Tp1, told_by_type),
+                    action: Some(CouplerAction::SystemBroadcast),
+                },
+                OpenedCoupler { coupler: searched, action: Some(CouplerAction::SystemBroadcast) },
+            ],
+        };
+        couplers.open(&opened).await.expect_err("the second coupler cannot be told");
+
+        // Nothing is left for the caller to close.
+        couplers.close().await.expect("nothing to close");
+        drop(bus);
+
+        assert_eq!(peer.await.expect("peer runs"), [
+            "session 1.1.0",
+            "command 6#1/120 [0, 0, 1]",
+            "end",
+            "session 1.2.0",
+            "object type of 0",
+            "end",
+            "session 1.1.0",
+            "command 6#1/120 [0, 0, 0]",
             "end",
         ]);
     }

@@ -259,6 +259,7 @@ create_protocol_enum!(
         PropertyDescriptionRead,    0xd8,   "A_PropertyDescription_Read";
         PropertyDescriptionResponse, 0xd9,  "A_PropertyDescription_Response";
 
+        NetworkParameterRead,                   0xda,   "A_NetworkParameter_Read";
         NetworkParameterInfoReport,             0xdb,   "A_NetworkParameter_InfoReport";
 
         IndividualAddressSerialNumberRead,      0xdc,   "A_IndividualAddressSerialNumber_Read";
@@ -1547,6 +1548,7 @@ impl<B: MessageBuffer> KnxMessageBuffer<B, InternalFormat> {
                 available: headroom,
             }));
         }
+
         Ok(self.into_cemi())
     }
 }

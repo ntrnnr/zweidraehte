@@ -125,6 +125,25 @@ pub fn build_broadcast_frame(
     msg.into_inner()
 }
 
+/// Build a broadcast application frame that stays on the sender's own
+/// segment: its hop count is zero, so no coupler passes it on. A service
+/// that asks which couplers are next to the sender needs that.
+pub fn build_local_broadcast_frame(
+    source: IndividualAddress,
+    apci: ApciCode,
+    msg_len: usize,
+    data_writer: impl FnOnce(&mut [u8]),
+) -> Vec<u8> {
+    let mut msg = new_frame(msg_len, Priority::System);
+    msg.set_hop_count(0);
+    msg.set_source_addr(source);
+    msg.set_dest_addr(DestinationAddress::Broadcast);
+    msg.set_tpci(Tpci::DataBroadcast);
+    msg.set_apci_code(apci);
+    data_writer(msg.buf_mut());
+    msg.into_inner()
+}
+
 /// Build a system-broadcast application frame. Data Secure commissioning
 /// uses this form for the serial-number IA write after the FDSK sync selected
 /// the factory device.

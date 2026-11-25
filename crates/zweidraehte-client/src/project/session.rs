@@ -7,7 +7,7 @@
 //! next device starts, also after a failure.
 
 use crate::KnxBus;
-use crate::bus::{BusDeviceManagement, BusNetworkConfiguration};
+use crate::bus::{BusDeviceManagement, BusNetworkConfiguration, SegmentRegistration};
 use crate::project::error::{Error, Result};
 use crate::security::{Keyring, SecurityStore};
 use std::collections::BTreeMap;
@@ -33,7 +33,7 @@ use super::{
     BatchSelection, PlannedProjectDevice, ProgrammingBatchPlan, ProgrammingObserver, ProjectBatchFailureStage,
     ProjectPlanner, ProjectTask,
 };
-use zweidraehte_download::path::Interface;
+use zweidraehte_download::path::{Interface, segment_is_open};
 
 /// What one device's task did.
 #[derive(Debug)]
@@ -51,6 +51,24 @@ pub struct ProjectDeviceReport {
     /// Device information from a completed [`ProjectTask::Info`]. Other tasks and
     /// incomplete reads return `None`.
     pub info: Option<DeviceInfo>,
+}
+
+/// The segment coupler the tool's interface was found below.
+struct Below {
+    coupler: IndividualAddress,
+    /// Optional registration with the upstream segment coupler. If registration
+    /// fails, route planning still uses the discovered coupler.
+    registration: Option<SegmentRegistration>,
+}
+
+/// How a device is reached from the tool's interface.
+#[derive(Clone, Copy)]
+struct Way<'a> {
+    /// The couplers between the two.
+    path: &'a CommunicationPath,
+    /// The tool's registration at the segment coupler above it, which
+    /// the task keeps alive while it runs.
+    registration: Option<&'a SegmentRegistration>,
 }
 
 /// What a task that writes nothing found out about a device.
@@ -245,6 +263,110 @@ impl ProjectCommissioningSession {
             })?;
         }
 
+        // A tool below a segment coupler has that coupler pass its frames
+        // on before the first device is reached, and gives the address
+        // back when the queue is through, however it ended.
+        let below = self.below_segment_coupler(bus, &inputs).await;
+        let result = self.program_planned(bus, initial, inputs, observer, below.as_ref()).await;
+
+        if let Some(registration) = below.and_then(|below| below.registration) {
+            let coupler = registration.coupler();
+
+            if let Err(error) = registration.clear(bus).await {
+                log::warn!("could not clear the tool's address in segment coupler {coupler}: {error}");
+            }
+        }
+
+        result
+    }
+
+    /// Discover the tool's upstream segment coupler and register the tool's address
+    /// for forwarding.
+    ///
+    /// Probe the bus only when the interface's line contains several segments and
+    /// its address does not identify a project device. KNXnet/IP routing places the
+    /// tool on the backbone.
+    ///
+    /// Log discovery or registration failures and continue the queue. An unreachable
+    /// target then reports its own communication failure.
+    async fn below_segment_coupler(&self, bus: &KnxBus, inputs: &ProjectProgrammingInputs<'_>) -> Option<Below> {
+        if bus.is_routing() {
+            return None;
+        }
+
+        let address = bus.assigned_address();
+        if !self.inspect(|store| segment_is_open(store.authored(), address)).unwrap_or(false) {
+            return None;
+        }
+
+        let coupler = match bus.network_management().outbound_segment_coupler().await {
+            Ok(Some(coupler)) => coupler,
+            Ok(None) => return None,
+            Err(error) => {
+                log::warn!("could not ask for a segment coupler above the interface: {error}");
+
+                return None;
+            }
+        };
+
+        log::info!("the interface is below segment coupler {}", coupler.address);
+
+        // The coupler's management is secured under the key it was last
+        // left with, which is the project's to know.
+        let tool_key = self.loaded_tool_key(inputs, address, coupler.address).unwrap_or_else(|error| {
+            log::warn!("could not look up the key of segment coupler {}: {error}", coupler.address);
+            None
+        });
+
+        let registration = match SegmentRegistration::register(bus, &coupler, tool_key).await {
+            Ok(registration) => Some(registration),
+            Err(error) => {
+                log::warn!(
+                    "could not register at segment coupler {}: {error}; devices beyond it will not be reached",
+                    coupler.address
+                );
+
+                None
+            }
+        };
+
+        Some(Below { coupler: coupler.address, registration })
+    }
+
+    /// Look up the last programmed tool key for the segment coupler in the
+    /// interface's line. Return `None` if the project has no matching coupler or
+    /// key.
+    fn loaded_tool_key(
+        &self,
+        inputs: &ProjectProgrammingInputs<'_>,
+        interface: IndividualAddress,
+        coupler: IndividualAddress,
+    ) -> Result<Option<[u8; 16]>> {
+        self.inspect(|store| {
+            let Some(router) = super::path::segment_router(store.authored(), interface, coupler) else {
+                return Ok(None);
+            };
+
+            let plan = ProjectPlanner::for_store(store.authored(), store, inputs.products, inputs.keyring)
+                .with_master_data(inputs.master_data)
+                .plan(std::slice::from_ref(&router), BatchSelection::Selected, ProjectTask::Update)?;
+            let planned = plan.device(&router).expect("the router was planned");
+
+            Ok(starting_state(planned, &BTreeMap::new()).loaded_key.key().copied())
+        })?
+    }
+
+    /// Run the planned queue using `below` as the tool's upstream segment coupler,
+    /// if present.
+    async fn program_planned(
+        &self,
+        bus: &KnxBus,
+        initial: ProgrammingBatchPlan,
+        inputs: ProjectProgrammingInputs<'_>,
+        observer: &mut impl ProgrammingObserver,
+        below: Option<&Below>,
+    ) -> Result<ProjectBatchReport> {
+        let registration = below.and_then(|below| below.registration.as_ref());
         let mut reports = Vec::new();
         for original in initial.devices {
             let id = original.id.clone();
@@ -268,9 +390,23 @@ impl ProjectCommissioningSession {
 
                 let serial = planned.serial_number().map(|serial| format_serial(&serial));
                 let last_valid = serial.as_deref().and_then(|serial| self.last_valid_sequence(serial));
-                let path = self.queued_path(&planned, &inputs, bus)?;
+                let path = self.queued_path(&planned, &inputs, bus, below.map(|below| below.coupler))?;
                 let images = self.recorded_images(&planned)?;
-                let (outcome, findings) = run(bus, &planned, &path, &inputs, &images, last_valid, observer).await?;
+
+                let way = Way { path: &path, registration };
+                let (outcome, findings) = run(bus, &planned, way, &inputs, &images, last_valid, observer).await?;
+
+                // The coupler the tool is registered at was itself the
+                // device: a restart has dropped the tool's address, and
+                // what the coupler was left with secures its management
+                // from here on. A task that only reads changes neither.
+                if let Some(registration) = registration
+                    && registration.coupler() == planned.device.individual_address()
+                    && !matches!(planned.task, ProjectTask::Compare | ProjectTask::Info)
+                    && let Err(error) = registration.rekey(bus, outcome.state.loaded_key.key().copied()).await
+                {
+                    log::warn!("could not register again at segment coupler {}: {error}", registration.coupler());
+                }
 
                 Ok(Some((planned, serial, last_valid, outcome, findings)))
             }
@@ -384,13 +520,14 @@ impl ProjectCommissioningSession {
         })
     }
 
-    /// The couplers between `bus`'s interface and `planned`'s device, from
-    /// the project as it stands now.
+    /// Resolve the current route from the interface to the planned device, using the
+    /// upstream segment coupler identified by `below`, if any.
     fn queued_path(
         &self,
         planned: &PlannedProjectDevice,
         inputs: &ProjectProgrammingInputs<'_>,
         bus: &KnxBus,
+        below: Option<IndividualAddress>,
     ) -> Result<CommunicationPath> {
         let interface = Interface {
             address: bus.assigned_address(),
@@ -398,6 +535,7 @@ impl ProjectCommissioningSession {
             // TODO: the domain of RF and PL110 interfaces that report one.
             domain: None,
             routing: bus.is_routing(),
+            below,
         };
 
         self.inspect(|store| {
@@ -456,12 +594,13 @@ pub(super) fn starting_state(
 async fn run(
     bus: &KnxBus,
     planned: &PlannedProjectDevice,
-    path: &CommunicationPath,
+    way: Way<'_>,
     inputs: &ProjectProgrammingInputs<'_>,
     images: &BTreeMap<String, String>,
     last_valid_sequence: Option<u64>,
     observer: &mut impl ProgrammingObserver,
 ) -> Result<(LoadOutcome, Findings)> {
+    let Way { path, registration } = way;
     let configured = planned
         .device
         .provider_device()
@@ -498,8 +637,12 @@ async fn run(
     }
 
     let address = planned.device.individual_address();
-    let mut device = BusDeviceManagement::new(bus, address);
-    let mut network = BusNetworkConfiguration::new(bus);
+
+    // Below a segment coupler both keep the tool's registration there
+    // alive between their services, for as long as the task takes.
+    let mut device = BusDeviceManagement::new(bus, address).below(registration);
+    let mut network = BusNetworkConfiguration::new(bus).below(registration);
+
     let mut callbacks = DeviceCallbacks { device: &planned.id, observer };
     let mut findings = Findings::default();
 

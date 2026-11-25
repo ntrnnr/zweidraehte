@@ -329,6 +329,11 @@ pub mod router {
     /// Filter Table Use (PID 67) - Flag if filter table is in use
     pub const FILTER_TABLE_USE: u16 = 67;
 
+    /// Temporary Device Address Filter Control (PID 69, AN195) - function
+    /// property of a secondary router object by which a tool in the
+    /// sub-segment has frames to itself passed on for a minute
+    pub const TEMP_DA_FILTER_CONTROL: u16 = 69;
+
     /// PL110 System Broadcast Control (PID 104)
     pub const PL110_SBC_CONTROL: u16 = 104;
 

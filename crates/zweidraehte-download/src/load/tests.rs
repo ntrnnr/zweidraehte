@@ -142,6 +142,8 @@ struct Fake {
     device_key: Option<[u8; 16]>,
     fdsk: Option<[u8; 16]>,
     credential: Credential,
+    /// Whether the device has no security object to ask the mode of.
+    no_security_object: bool,
     /// Simulate an absent device at the target address.
     absent: bool,
     open: bool,
@@ -181,6 +183,7 @@ impl Fake {
             fdsk: None,
             credential: Credential::Plain,
             absent: false,
+            no_security_object: false,
             open: false,
             max_apdu: 15,
             interface_apdu: 254,
@@ -477,6 +480,10 @@ impl DeviceManagement for Fake {
 
         if read {
             self.calls.push("mode?".into());
+
+            if self.no_security_object {
+                return Err(unavailable("the security object".to_string()));
+            }
 
             return Ok(vec![0, 0, u8::from(self.security_on)]);
         }
@@ -1694,6 +1701,50 @@ fn a_secured_device_under_its_known_key_is_identified_and_checked_under_it() {
         "connect",
         "synchronize",
         "mode?",
+        "disconnect"
+    ]);
+    assert_eq!(outcome.state.loaded_key, LoadedKey::Key(TOOL_KEY.into()));
+}
+
+#[test]
+fn a_mode_that_cannot_be_read_ends_the_load_of_a_device_to_be_secured_at_the_first_read() {
+    let mut target = secure_target(true, Some(TOOL_KEY));
+    target.no_security_object = true;
+
+    let state = DeviceProgrammingState { loaded_key: LoadedKey::Key(TOOL_KEY.into()), ..Default::default() };
+    let outcome = load_secure(true, &mut target, state, &mut NoCallbacks);
+
+    assert!(matches!(outcome.result, Err(LoadError::Access(_))), "{:?}", outcome.result);
+
+    // One connection identifies the device and one asks its mode; the mode
+    // is not asked again on a connection of its own.
+    assert_eq!(target.calls, [
+        "credential key 70",
+        "connect",
+        "synchronize",
+        "read Index(0) pid 11",
+        "disconnect",
+        "credential key 70",
+        "connect",
+        "synchronize",
+        "mode?",
+        "disconnect",
+    ]);
+}
+
+#[test]
+fn a_changed_tool_key_is_written_on_the_connection_that_reads_the_mode() {
+    let mut target = secure_target(true, Some([0x33; 16]));
+    let state = DeviceProgrammingState { loaded_key: LoadedKey::Key([0x33; 16].into()), ..Default::default() };
+    let outcome = load_secure(true, &mut target, state, &mut NoCallbacks);
+    outcome.result.expect("the secured download completes");
+
+    assert_eq!(reconciliation(&target)[5..], [
+        "credential key 33",
+        "connect",
+        "synchronize",
+        "mode?",
+        "tool key 70",
         "disconnect"
     ]);
     assert_eq!(outcome.state.loaded_key, LoadedKey::Key(TOOL_KEY.into()));

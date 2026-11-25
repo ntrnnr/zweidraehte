@@ -30,10 +30,12 @@ pub use device_management::BusDeviceManagement;
 pub use error::{BusError, BusResult};
 pub use management::{FunctionPropertyResult, PropertyAddress, PropertyDescription};
 pub use network::{
-    AddressTarget, BroadcastForm, NetworkManagement, ProgrammingModeDevice, Protection, SerialAddressAssignment,
+    AddressTarget, BroadcastForm, NetworkManagement, ProgrammingModeDevice, Protection, ScannedCoupler,
+    SerialAddressAssignment,
 };
 #[cfg(feature = "download")]
 pub use network_configuration::BusNetworkConfiguration;
+pub use segment::SegmentRegistration;
 
 /// Options for opening a [`KnxBus`], from [`KnxBus::builder`].
 ///
@@ -380,6 +382,7 @@ mod network_configuration;
 pub(crate) mod reads;
 #[cfg(test)]
 mod secure_tests;
+mod segment;
 
 #[cfg(all(test, feature = "project"))]
 mod scripted {

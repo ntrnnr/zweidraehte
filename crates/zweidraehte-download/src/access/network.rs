@@ -44,10 +44,12 @@ impl ProgrammingModeDevice {
 /// peers.
 #[allow(async_fn_in_trait)]
 pub trait NetworkConfiguration {
-    /// Open each coupler of `path` that has an action for it, and keep it
-    /// open until [`close_path`]: a coupler switches the forwarding off by
-    /// itself after ten minutes, so the enable is repeated while the path
-    /// is open. Called only for a path that opens a coupler.
+    /// Enable the forwarding action specified for each coupler in `path`. Refresh
+    /// forwarding while the path is open because couplers disable it ten minutes
+    /// after the last command. [`close_path`] ends forwarding.
+    ///
+    /// An opening that fails leaves no coupler open: the task is refused
+    /// its path as a whole and does not call [`close_path`] for it.
     ///
     /// [`close_path`]: Self::close_path
     async fn open_path(&mut self, path: &OpenedPath) -> AccessResult<()>;

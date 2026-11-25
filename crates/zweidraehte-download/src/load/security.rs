@@ -78,19 +78,12 @@ struct Wanted {
     tool_key: Option<[u8; 16]>,
 }
 
-/// The credential a device was identified under, and the key in it if the
-/// device answered under one.
-struct Identified {
-    key: Option<[u8; 16]>,
-    credential: Credential,
-}
-
 /// Reconcile the device's security with the project's, leaving the
 /// connection closed, and say how the download connects.
 ///
 /// Four phases, each of which may end the reconciliation: identify the
-/// device, settle one that already is as wanted, find the key another one
-/// answers to, and switch its mode and key.
+/// device, settle one that runs plainly as wanted, find the key another one
+/// answers to, and switch its mode and key where they differ.
 // TODO: network downloads' own initialization order, IP Secure, and access
 // keys on secured connections.
 pub(super) async fn reconcile<D: DeviceManagement, C: LoadCallbacks>(
@@ -136,7 +129,8 @@ pub(super) async fn reconcile<D: DeviceManagement, C: LoadCallbacks>(
     Ok(reconciled)
 }
 
-/// Phase 1: identify the device connectionlessly.
+/// Phase 1: identify the device connectionlessly, and say under which
+/// credential it was asked.
 ///
 /// Under the key it was left with, where the project knows one, since a
 /// device in secure mode answers only under its key; otherwise plainly. A
@@ -153,7 +147,7 @@ async fn identify<D: DeviceManagement, C: LoadCallbacks>(
     state: &mut DeviceProgrammingState,
     secure: bool,
     callbacks: &mut C,
-) -> Result<Identified, LoadError> {
+) -> Result<Credential, LoadError> {
     let recorded = state.loaded_key.key().copied();
 
     let credential = match recorded {
@@ -161,9 +155,9 @@ async fn identify<D: DeviceManagement, C: LoadCallbacks>(
         None => Credential::Plain,
     };
 
-    let (key, serial) = match reach(device, request, true, &credential).await {
-        Ok(()) => (recorded, read_serial(device).await.ok().flatten()),
-        Err(error) if error.kind == AccessErrorKind::NoSecureResponse => (None, None),
+    let serial = match reach(device, request, true, &credential).await {
+        Ok(()) => read_serial(device).await.ok().flatten(),
+        Err(error) if error.kind == AccessErrorKind::NoSecureResponse => None,
         Err(error) => return Err(error.into()),
     };
 
@@ -187,30 +181,36 @@ async fn identify<D: DeviceManagement, C: LoadCallbacks>(
         state.serial_number = serial;
     }
 
-    Ok(Identified { key, credential })
+    Ok(credential)
 }
 
-/// Phase 2: settle a device the credential that identified it reaches as
-/// wanted. `None` when the device needs a key found or more than its mode
-/// switched.
+/// Phase 2: settle a device that is to run plainly and does. `None` when
+/// the device needs a key found.
 ///
-/// Such a device needs at most its mode switched on: it runs plainly when
-/// it should, or is secured under the wanted tool key, the mode switched
-/// on over the same connection.
+/// Only a device that is to run plainly is asked its mode here, under the
+/// credential that identified it: with the mode off nothing is left to do,
+/// and no key has to be found for it. A mode that cannot be read settles
+/// nothing, whatever the reason; the key trials follow.
+///
+/// A device that is to be secured is not asked here. The key trials reach
+/// it under the key it was left with first, and the connection that finds
+/// the key reads the mode once ([`switch`]), where a read that fails ends
+/// the load. Asking here too would read the mode twice, on two connections
+/// under the same key.
 async fn settle<D: DeviceManagement>(
     device: &mut D,
     request: LoadRequest<'_>,
     state: &mut DeviceProgrammingState,
-    identified: &Identified,
+    identified: &Credential,
     wanted: Wanted,
 ) -> Result<Option<Reconciled>, LoadError> {
-    if identified.key.is_none() && wanted.secure {
+    if wanted.secure {
         return Ok(None);
     }
 
     // A device that did not answer its recorded key at its identification
     // does not answer it here either; the key trials follow.
-    match reach_for_security(device, request, &identified.credential).await {
+    match reach_for_security(device, request, identified).await {
         Ok(()) => {}
         Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {
             device.disconnect().await?;
@@ -220,35 +220,17 @@ async fn settle<D: DeviceManagement>(
         Err(error) => return Err(error.into()),
     }
 
-    let mode = security_mode(device).await;
-
-    let settled = match (mode, identified.key) {
-        (Ok(false), _) if !wanted.secure => Some(None),
-        (Ok(on), Some(key)) if wanted.secure && wanted.tool_key.is_none_or(|wanted_key| wanted_key == key) => {
-            if !on {
-                set_security_mode(device, true).await?;
-            }
-
-            Some(Some(key))
-        }
-        _ => None,
-    };
+    let off = matches!(security_mode(device).await, Ok(false));
 
     device.disconnect().await?;
 
-    Ok(match settled {
-        Some(None) => {
-            state.loaded_key = LoadedKey::None;
-            Some(PLAIN)
-        }
-        Some(Some(key)) => {
-            state.loaded_key = LoadedKey::Key(SecretBytes::from(key));
-            device.delay(SYNC_SPACING_MS).await;
+    if !off {
+        return Ok(None);
+    }
 
-            Some(Reconciled { credential: identified.credential.clone(), reload_in_full: false })
-        }
-        None => None,
-    })
+    state.loaded_key = LoadedKey::None;
+
+    Ok(Some(PLAIN))
 }
 
 /// Phase 3: find the key the device answers to, leaving the connection

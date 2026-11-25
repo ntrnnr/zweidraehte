@@ -6,11 +6,26 @@ use zweidraehte_download::path::{
     CommunicationPath, CouplerFeatures, Interface, RouterFacts, communication_path_with, local_segment,
 };
 use zweidraehte_project::{AuthoredProject, Medium, ProjectDeviceId};
+use zweidraehte_proto::address::IndividualAddress;
 
 use super::{BatchSelection, ProjectPlanner, ProjectTask, Result};
 
 /// The mask of a KNXnet/IP router, whose primary side is the IP network.
 const IP_ROUTER_MASK: &str = "MV-091A";
+
+/// The project device of the segment coupler at `coupler`: the router of a
+/// sub-segment of the line a tool at `interface` is in. `None` for an
+/// address the project places no such coupler at.
+pub(super) fn segment_router(
+    project: &AuthoredProject,
+    interface: IndividualAddress,
+    coupler: IndividualAddress,
+) -> Option<ProjectDeviceId> {
+    project.segments_at(interface).candidates.into_iter().find_map(|at| {
+        let router = project.segment(at)?.router?;
+        (project.devices.get(&router)?.address == coupler).then_some(router)
+    })
+}
 
 /// The couplers between `interface` and `target`, tool side first, each
 /// described by its own project device: the project session plans it.

@@ -11,7 +11,7 @@ use zweidraehte_proto::messages::apdu::device::{OpenMediumDomainAddress, SerialD
 
 use crate::bus::couplers::OpenCouplers;
 use crate::bus::driver::LinkCredential;
-use crate::bus::{AddressTarget, BroadcastForm, BusError, KnxBus, Protection};
+use crate::bus::{AddressTarget, BroadcastForm, BusError, KnxBus, Protection, SegmentRegistration};
 use crate::security::{DeviceSecurityMode, SecurityEntry, SerialSync};
 
 /// Time allowed for responses to one broadcast scan.
@@ -31,6 +31,13 @@ pub struct BusNetworkConfiguration<'a> {
 impl<'a> BusNetworkConfiguration<'a> {
     pub fn new(bus: &'a KnxBus) -> Self {
         Self { synchronized: None, couplers: OpenCouplers::new(bus) }
+    }
+
+    /// Renew the upstream segment registration between network services.
+    #[must_use]
+    pub fn below(mut self, registration: Option<&'a SegmentRegistration>) -> Self {
+        self.couplers.below(registration);
+        self
     }
 }
 

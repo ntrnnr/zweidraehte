@@ -20,7 +20,7 @@ use zweidraehte_proto::messages::apdu::secure;
 use zweidraehte_proto::pid;
 
 use crate::bus::driver::LinkCredential;
-use crate::bus::{BusError, DeviceConnection, KnxBus, MemorySpace, PropertyAddress, WriteCheck};
+use crate::bus::{BusError, DeviceConnection, KnxBus, MemorySpace, PropertyAddress, SegmentRegistration, WriteCheck};
 use crate::security::{DeviceSecurityMode, SecurityEntry};
 
 /// Standard-frame APDU size, supported by every device and coupler on the path.
@@ -68,9 +68,29 @@ pub struct BusDeviceManagement<'a> {
     /// Whether the device echoes written bytes, according to the last verify-mode
     /// setting written by the procedure.
     verify_mode: bool,
+    /// Upstream segment registration to renew between management services.
+    registration: Option<&'a SegmentRegistration>,
 }
 
 impl<'a> BusDeviceManagement<'a> {
+    /// Renew the tool's segment registration between management services.
+    #[must_use]
+    pub fn below(mut self, registration: Option<&'a SegmentRegistration>) -> Self {
+        self.registration = registration;
+        self
+    }
+
+    /// Refresh the tool's segment registration before a service if renewal is due.
+    ///
+    /// Secure renewal needs the bus's single connectionless session. Defer it while
+    /// the target device or a coupler is using that session.
+    async fn keep_registered(&self) {
+        if let Some(registration) = self.registration {
+            let session_free = !self.is_connectionless() && self.coupler.is_none();
+            registration.keep(self.bus, session_free).await;
+        }
+    }
+
     /// The services of the device at `address`.
     pub fn new(bus: &'a KnxBus, address: IndividualAddress) -> Self {
         Self {
@@ -83,6 +103,7 @@ impl<'a> BusDeviceManagement<'a> {
             max_apdu: SHORT_FRAME_APDU,
             coupler: None,
             verify_mode: false,
+            registration: None,
         }
     }
 
@@ -270,6 +291,8 @@ impl DeviceManagement for BusDeviceManagement<'_> {
     /// identified, and its frame length asked, before its key is used.
     /// `synchronize` then secures it.
     async fn connect(&mut self, connectionless: bool, credential: &Credential) -> AccessResult<ConnectionFacts> {
+        self.keep_registered().await;
+
         let under = link_credential(credential)?;
         let short = |descriptor: &[u8]| match descriptor {
             [high, low, ..] => Ok(u16::from_be_bytes([*high, *low])),
@@ -340,6 +363,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
     /// read. This leaves the bus's transport connection available for the target
     /// device.
     async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {
+        self.keep_registered().await;
         let descriptor =
             self.bus.network_management().device_descriptor_read(coupler, 0).await.map_err(access_error)?;
 
@@ -383,6 +407,8 @@ impl DeviceManagement for BusDeviceManagement<'_> {
     /// unanswered plaintext request already closed it, reopen it with the secure
     /// credential.
     async fn synchronize(&mut self) -> AccessResult<()> {
+        self.keep_registered().await;
+
         let Some(under) = self.securing.take() else { return Ok(()) };
 
         let secured = match &mut self.link {
@@ -409,6 +435,8 @@ impl DeviceManagement for BusDeviceManagement<'_> {
     }
 
     async fn read_memory(&mut self, space: Space, address: u32, count: u32, extended: bool) -> AccessResult<Vec<u8>> {
+        self.keep_registered().await;
+
         let space = memory_space(space, extended);
         let chunk = DeviceConnection::memory_payload(space, self.max_apdu).max(1) as u32;
         let connection = self.connection()?;
@@ -440,6 +468,8 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         verify: bool,
         extended: bool,
     ) -> AccessResult<()> {
+        self.keep_registered().await;
+
         let space = memory_space(space, extended);
 
         // A device in verify mode answers each write with its bytes; others
@@ -474,6 +504,8 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         count: u16,
         element_size: u16,
     ) -> AccessResult<Vec<u8>> {
+        self.keep_registered().await;
+
         let property = property_address(object, pid)?;
 
         // Connectionless reads are single requests.
@@ -516,6 +548,8 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         data: &[u8],
         _verify: bool,
     ) -> AccessResult<()> {
+        self.keep_registered().await;
+
         let property = property_address(object, pid)?;
 
         let element_size = match count {
@@ -559,6 +593,8 @@ impl DeviceManagement for BusDeviceManagement<'_> {
     }
 
     async fn describe_property(&mut self, object: ObjectSelector, pid: u16) -> AccessResult<Description> {
+        self.keep_registered().await;
+
         let property = property_address(object, pid)?;
 
         let description = self.connection()?.property_description_read(property).await.map_err(access_error)?;
@@ -581,6 +617,8 @@ impl DeviceManagement for BusDeviceManagement<'_> {
     /// write returns a status code, so read the property separately to obtain its
     /// state.
     async fn control_property(&mut self, object: ObjectSelector, pid: u16, data: &[u8]) -> AccessResult<u8> {
+        self.keep_registered().await;
+
         let property = property_address(object, pid)?;
         let connection = self.connection()?;
         let mut answer = connection.property_write_answer(property, 1, 1, data).await.map_err(access_error)?;
@@ -604,6 +642,8 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         data: &[u8],
         read: bool,
     ) -> AccessResult<Vec<u8>> {
+        self.keep_registered().await;
+
         let property = property_address(object, pid)?;
 
         if self.is_connectionless() {
@@ -638,6 +678,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
     }
 
     async fn master_reset(&mut self, erase_code: u8, channel: u8) -> AccessResult<u16> {
+        self.keep_registered().await;
         let acknowledgement =
             self.connection()?.master_reset(EraseCode::from(erase_code), channel).await.map_err(access_error)?;
 
@@ -645,6 +686,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
     }
 
     async fn authorize(&mut self, key: u32) -> AccessResult<u8> {
+        self.keep_registered().await;
         self.connection()?.authorize(&key.to_be_bytes()).await.map_err(access_error)
     }
 
@@ -669,10 +711,13 @@ impl DeviceManagement for BusDeviceManagement<'_> {
     }
 
     async fn read_adc(&mut self, channel: u8, count: u8) -> AccessResult<u16> {
+        self.keep_registered().await;
         self.connection()?.adc_read(channel, count).await.map_err(access_error)
     }
 
     async fn delay(&mut self, milliseconds: u32) {
+        // A wait is where a registration runs out unnoticed.
+        self.keep_registered().await;
         tokio::time::sleep(Duration::from_millis(u64::from(milliseconds))).await;
     }
 }

@@ -13,6 +13,7 @@ use zweidraehte_proto::messages::apdu::device::{
     IndividualAddressSerialNumberWrite, IndividualAddressWrite, IpDomainAddress, OpenMediumDomainAddress,
 };
 use zweidraehte_proto::messages::apdu::function_property::FunctionPropertyHeader;
+use zweidraehte_proto::messages::apdu::network_parameter::{NetworkParameterInfoReport, NetworkParameterRead};
 use zweidraehte_proto::messages::apdu::property::{PropertyValueHeader, PropertyValueResponse};
 use zweidraehte_proto::messages::apdu::property_ext::{FunctionPropertyExtRequest, PropertyExtValueRequest};
 use zweidraehte_proto::messages::apdu::system_network_parameter::{
@@ -53,6 +54,25 @@ pub struct SerialAddressAssignment {
 pub struct ProgrammingModeDevice {
     pub address: IndividualAddress,
     pub serial_number: [u8; 6],
+}
+
+/// A coupler's answer to the scan of the tool's own segment
+/// ([`NetworkManagement::scan_couplers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ScannedCoupler {
+    pub address: IndividualAddress,
+    /// The index of the router object of its primary side.
+    pub primary_object: u8,
+    /// The index of the router object of its secondary side.
+    pub secondary_object: u8,
+    /// Its `PID_COUPLER_TYPE`: 0 a TP1 bridge, 1 a TP1 repeater, 2 a
+    /// segment coupler. It says nothing of a coupler at a device address
+    /// of zero, which is a line or backbone coupler.
+    pub coupler_type: u8,
+    /// Whether it heard the scan on its secondary side: the tool is below
+    /// it then.
+    pub heard_on_secondary: bool,
 }
 
 /// Which devices a network-management request selects.
@@ -271,6 +291,97 @@ impl<'bus> NetworkManagement<'bus> {
                 Ok(ProgrammingModeDevice { address, serial_number })
             })
             .collect()
+    }
+
+    // ========================================================================
+    // Couplers next to the tool (NM_Coupler_Scan_Directed)
+    // ========================================================================
+
+    /// Ask every coupler on the tool's own segment which side it hears the
+    /// tool on (`NM_Coupler_Scan_Directed`, AN195 §2.5.1.3).
+    ///
+    /// The request is a broadcast with hop count zero, so only couplers
+    /// directly on the segment get it, and they are told to answer with
+    /// hop count zero as well. Each answers after a random delay of up to
+    /// a second; answers are collected for that second and a margin.
+    /// Whatever else answers with the same service in that time (a
+    /// device's spontaneous report) is not a coupler's answer and is left
+    /// out.
+    pub async fn scan_couplers(&self) -> Result<Vec<ScannedCoupler>> {
+        /// The scan's sub-service, the longest random delay of an answer
+        /// in seconds, and the hop count type of the answer (zero).
+        const TEST_INFO: [u8; 3] = [0x01, 0x01, 0x00];
+        /// The random delay and a margin for the answers to arrive in.
+        const WINDOW: Duration = Duration::from_millis(1600);
+
+        let object_type: u16 = InterfaceObjectType::Router.into();
+        let property_id = u8::try_from(pid::OBJECT_TYPE).expect("PID_OBJECT_TYPE fits one octet");
+        let frame = frames::build_local_broadcast_frame(
+            self.source,
+            ApciCode::NetworkParameterRead,
+            NetworkParameterRead::msg_len(TEST_INFO.len()),
+            |buf| NetworkParameterRead::write(buf, object_type, property_id, &TEST_INFO),
+        );
+
+        // The answer shares its APCI with the spontaneous report.
+        let matcher = ResponseMatcher { source: None, apci: Some(ApciCode::NetworkParameterInfoReport) };
+
+        let mut couplers = self
+            .scan(frame, matcher, WINDOW)
+            .await?
+            .into_iter()
+            .filter_map(|internal| {
+                let answer = NetworkParameterInfoReport::parse(&internal)?;
+                if answer.object_type != object_type || answer.property_id != property_id {
+                    return None;
+                }
+
+                // The answer repeats the test info and adds the indices
+                // of the two router objects, the coupler type and the
+                // side the request came in on.
+                let [primary_object, secondary_object, coupler_type, side] =
+                    *answer.payload(&internal).strip_prefix(&TEST_INFO)?
+                else {
+                    return None;
+                };
+
+                Some(ScannedCoupler {
+                    address: KnxMessageBuffer::from_buffer(internal.as_slice()).get_source_addr(),
+                    primary_object,
+                    secondary_object,
+                    coupler_type,
+                    heard_on_secondary: side & 0x0F == 2,
+                })
+            })
+            .collect::<Vec<_>>();
+
+        // A repeated answer is one coupler still.
+        couplers.sort_by_key(|coupler| coupler.address.0);
+        couplers.dedup_by_key(|coupler| coupler.address);
+
+        Ok(couplers)
+    }
+
+    /// Find the segment coupler that receives the tool's traffic on its secondary
+    /// side within the tool's line.
+    ///
+    /// `None` where the tool is on the main segment of its line or the
+    /// line has no segment coupler. A coupler at a device address of zero
+    /// is a line or backbone coupler whatever type it reports (AN195
+    /// §2.5.1.3.3), and one that reports another type than segment
+    /// coupler filters no device addresses.
+    pub async fn outbound_segment_coupler(&self) -> Result<Option<ScannedCoupler>> {
+        /// `PID_COUPLER_TYPE` of a segment coupler.
+        const SEGMENT_COUPLER: u8 = 2;
+
+        let local = self.source;
+
+        Ok(self.scan_couplers().await?.into_iter().find(|coupler| {
+            coupler.heard_on_secondary
+                && coupler.coupler_type == SEGMENT_COUPLER
+                && coupler.address.device() != 0
+                && (coupler.address.area(), coupler.address.line()) == (local.area(), local.line())
+        }))
     }
 
     /// Assign `new_addr` to the devices `target` selects
