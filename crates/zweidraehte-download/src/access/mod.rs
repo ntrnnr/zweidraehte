@@ -79,6 +79,10 @@ pub enum AccessErrorKind {
     /// A secured connection got no answer to its synchronisation: the key
     /// is not the device's, or the device is not reachable.
     NoSecureResponse,
+    /// No device answered at the target address during
+    /// [`DeviceManagement::connect`]. A timeout after connection setup is a service
+    /// failure and does not establish that the device is absent.
+    DeviceNotFound,
     /// Any other negative response or transport failure.
     Failed,
 }
@@ -149,10 +153,13 @@ impl fmt::Debug for Credential {
 /// object types), so there is no discovery service.
 #[allow(async_fn_in_trait)]
 pub trait DeviceManagement {
-    /// Open a connection that `credential` is to secure. The connection is
-    /// not secured yet: what is asked before
-    /// [`synchronize`](Self::synchronize) goes out in plain, which is how a
-    /// device is identified and asked how it is managed.
+    /// Open a management link for `credential`. Initial identification requests can
+    /// use plaintext before [`synchronize`](Self::synchronize) establishes the
+    /// secure channel.
+    ///
+    /// Where nothing answers at the device's address the failure is
+    /// [`AccessErrorKind::DeviceNotFound`], which a task may report as a
+    /// finding about the installation instead of as its own failure.
     async fn connect(&mut self, connectionless: bool, credential: &Credential) -> AccessResult<ConnectionFacts>;
 
     async fn disconnect(&mut self) -> AccessResult<()>;

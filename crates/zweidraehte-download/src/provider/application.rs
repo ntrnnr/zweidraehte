@@ -33,6 +33,9 @@ pub struct Application {
     /// formats that reserve a row per declared object size from this.
     pub declared_objects: Vec<u16>,
     pub options: ProductProgrammingOptions,
+    /// Optional product message explaining why its application cannot be loaded over
+    /// the bus.
+    pub not_loadable_message: Option<String>,
     /// Device-controlled ranges to exclude when comparing the installed
     /// configuration with the project.
     pub compare_excluded: Vec<ImageRange>,
@@ -301,6 +304,11 @@ impl Application {
             tables,
             declared_objects: product.com_object_numbers().to_vec(),
             options: product.programming_options().clone(),
+            not_loadable_message: product
+                .programming_options()
+                .not_loadable_message_ref()
+                .and_then(|message| product.message_text(message))
+                .map(str::to_owned),
             compare_excluded,
             coupler_capabilities: product.coupler_capabilities().to_vec(),
             hardware_type,

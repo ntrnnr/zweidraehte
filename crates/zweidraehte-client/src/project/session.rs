@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use zweidraehte_download::path::{CommunicationPath, Domain};
 use zweidraehte_download::state::DeviceProgrammingState;
 use zweidraehte_download::{
-    CompareRequest, Comparison, DownloadOptions, LoadCallbacks, LoadOutcome, LoadRequest, LoadStage, LoadWarning,
-    ResetRequest, UnloadRequest,
+    CompareRequest, Comparison, DeviceInfo, DownloadOptions, InfoRequest, LoadCallbacks, LoadOutcome, LoadRequest,
+    LoadStage, LoadWarning, ResetRequest, UnloadRequest,
 };
 use zweidraehte_project::{
     KeyOrigin, Medium, ProjectDeviceId, ProjectEvent, ProjectKeys, ProjectStore, ProjectWriter, SenderIdentity,
@@ -48,6 +48,16 @@ pub struct ProjectDeviceReport {
     pub warnings: Vec<LoadWarning>,
     /// Comparison results, available only for a completed [`ProjectTask::Compare`].
     pub comparison: Option<Comparison>,
+    /// Device information from a completed [`ProjectTask::Info`]. Other tasks and
+    /// incomplete reads return `None`.
+    pub info: Option<DeviceInfo>,
+}
+
+/// What a task that writes nothing found out about a device.
+#[derive(Debug, Default)]
+struct Findings {
+    comparison: Option<Comparison>,
+    info: Option<DeviceInfo>,
 }
 
 #[derive(Debug, Default)]
@@ -249,8 +259,8 @@ impl ProjectCommissioningSession {
                 let planned = self.replan_queued_device(&original, &inputs)?;
 
                 // Nothing to load or unload leaves the device alone. A
-                // restart names no part and is the one task that still runs.
-                if planned.options.is_empty() && planned.task != ProjectTask::Reset {
+                // restart and a device info name no part and still run.
+                if planned.options.is_empty() && !matches!(planned.task, ProjectTask::Reset | ProjectTask::Info) {
                     return Ok(None);
                 }
 
@@ -260,13 +270,13 @@ impl ProjectCommissioningSession {
                 let last_valid = serial.as_deref().and_then(|serial| self.last_valid_sequence(serial));
                 let path = self.queued_path(&planned, &inputs, bus)?;
                 let images = self.recorded_images(&planned)?;
-                let (outcome, comparison) = run(bus, &planned, &path, &inputs, &images, last_valid, observer).await?;
+                let (outcome, findings) = run(bus, &planned, &path, &inputs, &images, last_valid, observer).await?;
 
-                Ok(Some((planned, serial, last_valid, outcome, comparison)))
+                Ok(Some((planned, serial, last_valid, outcome, findings)))
             }
             .await;
 
-            let (planned, serial, last_valid, outcome, comparison) = match prepared {
+            let (planned, serial, last_valid, outcome, findings) = match prepared {
                 Ok(Some(prepared)) => prepared,
                 Ok(None) => continue,
                 Err(source) => {
@@ -304,7 +314,8 @@ impl ProjectCommissioningSession {
                 options: planned.options,
                 state: outcome.state,
                 warnings: outcome.warnings,
-                comparison,
+                comparison: findings.comparison,
+                info: findings.info,
             });
 
             match (failed, persisted) {
@@ -450,7 +461,7 @@ async fn run(
     images: &BTreeMap<String, String>,
     last_valid_sequence: Option<u64>,
     observer: &mut impl ProgrammingObserver,
-) -> Result<(LoadOutcome, Option<Comparison>)> {
+) -> Result<(LoadOutcome, Findings)> {
     let configured = planned
         .device
         .provider_device()
@@ -490,7 +501,7 @@ async fn run(
     let mut device = BusDeviceManagement::new(bus, address);
     let mut network = BusNetworkConfiguration::new(bus);
     let mut callbacks = DeviceCallbacks { device: &planned.id, observer };
-    let mut comparison = None;
+    let mut findings = Findings::default();
 
     let outcome = match planned.task {
         ProjectTask::Unload(options) => {
@@ -516,13 +527,27 @@ async fn run(
 
             let result = match zweidraehte_download::compare_device(&mut device, request, &state).await {
                 Ok(found) => {
-                    comparison = Some(found);
+                    findings.comparison = Some(found);
                     Ok(())
                 }
                 Err(error) => Err(error),
             };
 
             // Nothing was written: the device is left as it was found.
+            LoadOutcome { state, warnings: Vec::new(), supplied_access_key: None, result }
+        }
+        ProjectTask::Info => {
+            let request = InfoRequest::new(&configured, &master_data, path);
+
+            let result = match zweidraehte_download::device_info(&mut device, request, &state).await {
+                Ok(found) => {
+                    findings.info = Some(found);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
+
+            // Nothing was written here either.
             LoadOutcome { state, warnings: Vec::new(), supplied_access_key: None, result }
         }
         ProjectTask::Update | ProjectTask::Load(_) => {
@@ -551,7 +576,7 @@ async fn run(
         log::warn!("could not close the connection to {address}: {error}");
     }
 
-    Ok((outcome, comparison))
+    Ok((outcome, findings))
 }
 
 /// The project's name for the medium of the interface's bus.

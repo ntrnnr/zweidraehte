@@ -519,6 +519,26 @@ fn a_comparison_is_planned_like_an_application_load_and_records_nothing() {
         assert!(state(&session).programming(id.as_str()).is_none());
     }
 
+    // Asking a device what it holds needs nothing of the application,
+    // names no part, and records as little.
+    assert!(!ProjectTask::Info.needs_application());
+
+    let info = plan(ProjectTask::Info);
+    let planned = &info.devices()[0];
+    assert_eq!(planned.task(), ProjectTask::Info);
+    assert!(planned.options().is_empty());
+    assert!(planned.download_build().is_none());
+
+    let outcome = LoadOutcome {
+        state: DeviceProgrammingState::default(),
+        warnings: Vec::new(),
+        supplied_access_key: None,
+        result: Ok(()),
+    };
+    persistence::record_outcome(&session.store, planned, &outcome).expect("nothing to journal");
+
+    assert!(state(&session).programming(id.as_str()).is_none());
+
     session.finish().expect("compact");
 }
 

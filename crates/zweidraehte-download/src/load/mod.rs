@@ -35,6 +35,7 @@ use zweidraehte_proto::pdt::PropertyDataType;
 mod compare;
 mod coupler;
 mod differential;
+mod info;
 mod network;
 mod partial;
 mod path_apdu;
@@ -45,6 +46,9 @@ mod unload;
 pub use compare::{CompareRequest, Comparison, Difference, ObjectFlags, compare_device};
 pub(crate) use differential::verify as holds_stamp;
 pub use differential::{DifferentialRecord, DownloadStamp, ObjectStamp, SegmentStamp};
+pub use info::{
+    CouplerKind, DeviceInfo, InfoItem, InfoRequest, InfoSection, InfoValue, SecuredServiceFamily, device_info,
+};
 pub use path_apdu::ApduRestriction;
 pub use reset::{ResetRequest, reset_device};
 pub use unload::{UnloadRequest, unload_device};
@@ -408,6 +412,10 @@ pub enum LoadError {
     /// partial one.
     #[error("the full download was declined")]
     Cancelled,
+    /// The product marks its program as unavailable for bus download and requests
+    /// that the tool display a message. Use the product's message when supplied.
+    #[error("{}", message.as_deref().unwrap_or("the product is not loaded over the bus"))]
+    NotLoadable { message: Option<String> },
     #[error(transparent)]
     Build(#[from] BuildError),
     #[error(transparent)]
@@ -519,6 +527,14 @@ pub async fn load_device<D: DeviceManagement, N: NetworkConfiguration, C: LoadCa
         return record.ended(Ok(()));
     }
 
+    if let Some(reason) = request.device.programmability.unreachable() {
+        return record.ended(Err(BuildError::Unprogrammable(reason).into()));
+    }
+
+    if let Some(ended) = not_loadable(request.device, &mut record.state) {
+        return record.ended(ended);
+    }
+
     // Every connection the load opens is bounded by what the couplers on
     // the way to the device pass on. A tool in the device's own RF domain
     // reaches it by radio, past whatever the project puts between them.
@@ -535,6 +551,40 @@ pub async fn load_device<D: DeviceManagement, N: NetworkConfiguration, C: LoadCa
     }
 
     record.ended(result)
+}
+
+/// How a load of a product marked as not loadable ends, before anything is
+/// sent; `None` for every other product.
+///
+/// Such a product is configured some other way than over the bus (by its
+/// own software, or not at all), and says what a load of it shall do:
+/// pass silently, or fail with the product's word for it. Either way the
+/// device is recorded as loaded in full. Nothing of the project is then
+/// pending for it, so a load of everything that changed does not come
+/// back to it.
+///
+/// Whatever the load was asked for is answered so, the address alone
+/// included. Only a load is: the other tasks treat the product as any
+/// other.
+fn not_loadable(device: &Device, state: &mut DeviceProgrammingState) -> Option<Result<(), LoadError>> {
+    use zweidraehte_ets_files::product::NotLoadableBehavior;
+
+    let first = device.applications.first()?;
+    let behavior = first.options.not_loadable()?;
+
+    state.individual_address_loaded = true;
+    state.medium_config_loaded = true;
+    state.application_program_loaded = true;
+    state.parameters_loaded = true;
+    state.communication_part_loaded = true;
+
+    Some(match behavior {
+        NotLoadableBehavior::SkipSilently => Ok(()),
+        // A behaviour this crate does not know is not a silent one.
+        NotLoadableBehavior::DisplayError | NotLoadableBehavior::Unknown(_) => {
+            Err(LoadError::NotLoadable { message: first.not_loadable_message.clone() })
+        }
+    })
 }
 
 async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(

@@ -87,6 +87,10 @@ pub async fn unload_device<D: DeviceManagement, N: NetworkConfiguration, C: Load
     // not report the ones it acted on.
     let mut record = Record::starting_from(state, request.device.product_quirks());
 
+    if let Some(reason) = request.device.programmability.unreachable() {
+        return record.ended(Err(crate::BuildError::Unprogrammable(reason).into()));
+    }
+
     // The unload's connections are bounded by the path as a load's are.
     // TODO: a tool in the device's own RF domain; the request names no
     // interface domain.

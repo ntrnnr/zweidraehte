@@ -18,7 +18,7 @@
 //! could not determine the result.
 
 use super::{LoadError, Target, association_entry_size, path_apdu, read_resource};
-use crate::access::{Credential, DeviceManagement};
+use crate::access::{AccessErrorKind, Credential, DeviceManagement};
 use crate::build::decode::{DecodedTables, Source, filter_table_in_use};
 use crate::build::{BuildInput, OnlineFacts};
 use crate::interp::{OctetDifference, PropertyTypes, Session, differing_octets};
@@ -48,14 +48,18 @@ impl<'a> CompareRequest<'a> {
     }
 }
 
-/// What a comparison found.
+/// Device configuration checks and the differences they found.
 ///
-/// The three flags say what the device was found to hold, in the terms a
-/// project records a load in. `None` is "not looked at", which is what a
-/// part stays that the task did not get to.
+/// Load-state flags use the same categories as a programming record. `None` means
+/// the task did not check that part.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct Comparison {
+    /// Whether the device responded at the configured address. The comparison uses
+    /// the same reachability check for individual-address and medium-configuration
+    /// status.
+    pub individual_address_loaded: Option<bool>,
+    pub medium_config_loaded: Option<bool>,
     pub application_program_loaded: Option<bool>,
     pub parameters_loaded: Option<bool>,
     pub communication_part_loaded: Option<bool>,
@@ -67,6 +71,17 @@ impl Comparison {
     /// Whether the checked portions of the device configuration match the project.
     pub fn is_equal(&self) -> bool {
         self.differences.is_empty()
+    }
+
+    /// Record an unanswered configured address. Mark the address as unloaded and
+    /// leave the remaining checks unknown.
+    fn device_not_found() -> Self {
+        Self {
+            individual_address_loaded: Some(false),
+            medium_config_loaded: Some(false),
+            differences: vec![Difference::DeviceNotFound],
+            ..Self::default()
+        }
     }
 
     /// Record an application mismatch. Parameters and group communication belonging
@@ -83,6 +98,8 @@ impl Comparison {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Difference {
+    /// No device answers at the configured address.
+    DeviceNotFound,
     /// The device reports no loaded application program. `second` names
     /// the product's second program (the PEI program).
     ApplicationNotLoaded { second: bool },
@@ -146,6 +163,7 @@ impl fmt::Display for Difference {
         let which = |second: &bool| if *second { "second application program" } else { "application program" };
 
         match self {
+            Self::DeviceNotFound => formatter.write_str("no device answers at the address"),
             Self::ApplicationNotLoaded { second } => write!(formatter, "the {} is not loaded", which(second)),
             Self::OtherApplication { second, configured, reported } => {
                 write!(formatter, "another {} is loaded (project ", which(second))?;
@@ -198,10 +216,13 @@ fn hex(formatter: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
 /// Compare the device behind `device` with `request`'s configuration.
 /// `state` says how to reach it.
 ///
+/// A device that does not answer at its address is a finding like any
+/// other: the installation differs from the project in that device.
+///
 /// # Errors
 ///
-/// Any failure of the connection or of a read the comparison cannot do
-/// without. A profile that does not exist for the device's mask.
+/// Any other failure of the connection, or of a read the comparison cannot
+/// do without. A profile that does not exist for the device's mask.
 // TODO: parameters a customer adjusts on the device itself are asked to be
 // left out (`EXCLUDE_CUSTOMER_ADJUSTABLE`), which no build honours yet.
 pub async fn compare_device<D: DeviceManagement>(
@@ -209,6 +230,10 @@ pub async fn compare_device<D: DeviceManagement>(
     request: CompareRequest<'_>,
     state: &DeviceProgrammingState,
 ) -> Result<Comparison, LoadError> {
+    if let Some(reason) = request.device.programmability.unreachable() {
+        return Err(crate::BuildError::Unprogrammable(reason).into());
+    }
+
     // The connection is bounded by the path as a load's is. No frame
     // length is demanded beforehand: a comparison sends nothing long, and
     // reads as much at a time as the way to the device carries.
@@ -234,7 +259,12 @@ async fn compare<D: DeviceManagement>(
     let credential =
         state.loaded_key.key().map_or(Credential::Plain, |key| Credential::secure(*key, state.serial_number));
 
-    let facts = device.connect(false, &credential).await?;
+    let facts = match device.connect(false, &credential).await {
+        Ok(facts) => facts,
+        Err(error) if error.kind == AccessErrorKind::DeviceNotFound => return Ok(Comparison::device_not_found()),
+        Err(error) => return Err(error.into()),
+    };
+
     let mask = crate::interp::device_mask_id(device, facts).await?;
     let profile = crate::build::device_profile(request.master_data, &mask, request.device)
         .map_err(|source| LoadError::Profile { mask: mask.clone(), source })?;
@@ -259,7 +289,9 @@ async fn compare<D: DeviceManagement>(
     // depends on it.
     let association_entry_size = association_entry_size(&mut target).await?;
 
-    let mut comparison = Comparison::default();
+    // The device answered where the project has it.
+    let mut comparison =
+        Comparison { individual_address_loaded: Some(true), medium_config_loaded: Some(true), ..Comparison::default() };
     application_check(&mut target, request.device, request.master_data, &mut comparison).await?;
 
     // Another program's memory is not this configuration's to compare.

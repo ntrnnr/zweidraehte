@@ -107,6 +107,9 @@ pub enum ProjectTask {
     /// differences in the device report without updating the device or its
     /// programming record.
     Compare,
+    /// Read device identity, application information, and load state into the
+    /// report. Leave the device and programming record unchanged.
+    Info,
 }
 
 impl ProjectTask {
@@ -117,7 +120,7 @@ impl ProjectTask {
             Self::Load(options) => {
                 options.intersects(DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION)
             }
-            Self::Unload(_) | Self::Reset | Self::Compare => false,
+            Self::Unload(_) | Self::Reset | Self::Compare | Self::Info => false,
         }
     }
 
@@ -753,8 +756,9 @@ impl ProjectPlanner<'_> {
                     options.without(DownloadOptions::NETWORK_CONFIGURATION)
                 }
                 ProjectTask::Load(options) | ProjectTask::Unload(options) => options,
-                // A restart loads and unloads no part.
-                ProjectTask::Reset => DownloadOptions::from_bits(0),
+                // A restart loads and unloads no part, and neither does
+                // asking a device what it holds.
+                ProjectTask::Reset | ProjectTask::Info => DownloadOptions::from_bits(0),
                 // A comparison is of the application, all of it.
                 ProjectTask::Compare => DownloadOptions::APPLICATION,
             };

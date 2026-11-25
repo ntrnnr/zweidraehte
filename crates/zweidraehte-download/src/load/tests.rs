@@ -126,6 +126,9 @@ fn device_with(catalog: &Arc<MasterData>, options: &str) -> Device {
     .expect("fixture device normalizes")
 }
 
+/// Analogue input value returned on every channel by the simulated device.
+const ADC_SUM: u16 = 1570;
+
 /// A device that answers from maps and records each service.
 struct Fake {
     descriptor: u16,
@@ -139,6 +142,8 @@ struct Fake {
     device_key: Option<[u8; 16]>,
     fdsk: Option<[u8; 16]>,
     credential: Credential,
+    /// Simulate an absent device at the target address.
+    absent: bool,
     open: bool,
     /// The APDU length a connection to the device reports.
     max_apdu: u16,
@@ -175,6 +180,7 @@ impl Fake {
             device_key: None,
             fdsk: None,
             credential: Credential::Plain,
+            absent: false,
             open: false,
             max_apdu: 15,
             interface_apdu: 254,
@@ -221,6 +227,11 @@ impl DeviceManagement for Fake {
             Credential::Secure { key, .. } => format!("credential key {:02x}", key.as_slice()[0]),
         });
         self.calls.push("connect".into());
+
+        if self.absent {
+            return Err(AccessError::new(AccessErrorKind::DeviceNotFound, "nothing answers"));
+        }
+
         self.credential = credential.clone();
         self.open = true;
         self.sending = self.max_apdu;
@@ -510,8 +521,9 @@ impl DeviceManagement for Fake {
         Ok(level)
     }
 
-    async fn read_adc(&mut self, _channel: u8, _count: u8) -> AccessResult<u16> {
-        Ok(0)
+    async fn read_adc(&mut self, channel: u8, count: u8) -> AccessResult<u16> {
+        self.calls.push(format!("adc {channel} {count}"));
+        Ok(ADC_SUM)
     }
 
     async fn delay(&mut self, milliseconds: u32) {
@@ -4517,6 +4529,31 @@ fn parameterized(catalog: &Arc<MasterData>, product_options: &str) -> Device {
     configured
 }
 
+#[test]
+fn a_device_that_does_not_answer_is_found_to_differ_in_its_address() {
+    let catalog = catalog("", "");
+    let mut target = Fake::new(0x0012);
+    target.absent = true;
+
+    let found = compared(&catalog, "", &mut target);
+
+    // The installation differs from the project in this device; nothing
+    // of what it would hold was looked at.
+    assert!(!found.is_equal());
+    assert_eq!(found.differences, [Difference::DeviceNotFound]);
+    assert_eq!(found.individual_address_loaded, Some(false));
+    assert_eq!(found.medium_config_loaded, Some(false));
+    assert_eq!(found.application_program_loaded, None);
+    assert_eq!(found.parameters_loaded, None);
+    assert_eq!(found.communication_part_loaded, None);
+    assert_eq!(target.calls, ["credential plain", "connect"]);
+
+    // A device that answers has its address, whatever else it holds.
+    let found = compared(&catalog, "", &mut Fake::new(0x0012));
+    assert_eq!(found.individual_address_loaded, Some(true));
+    assert_eq!(found.medium_config_loaded, Some(true));
+}
+
 /// A device whose application slot is in `state` and holds `program`,
 /// with the four octets of the fixture application behind it.
 fn loaded_with(state: u8, program: [u8; 5]) -> Fake {
@@ -4945,3 +4982,347 @@ fn no_filter_table_is_built_for_a_coupler_whose_parameter_switches_the_table_off
     assert!(table_built(crate::ResourceLocation::property(6, 1, 66, 0), Some(vec![0])));
 }
 
+
+// ================================================================================
+// Device info
+// ================================================================================
+
+/// The bus voltage as the analogue input it is measured at.
+const VOLTAGE_RESOURCE: &str = r#"<Resource Name="DeviceBusVoltage" Access="remote">
+  <Location AddressSpace="ADC" StartAddress="1"/>
+  <ResourceType Length="2" Flavour="Voltage_Adc"/><AccessRights Read="Runtime" Write="None"/></Resource>"#;
+
+fn asked(catalog: &Arc<MasterData>, configured: &Device, target: &mut Fake) -> DeviceInfo {
+    let request = InfoRequest::new(configured, catalog, &DIRECT);
+    block_on(device_info(target, request, &DeviceProgrammingState::default())).expect("the device answers")
+}
+
+/// The resources an info holds, by section.
+fn resources(info: &DeviceInfo, section: InfoSection) -> Vec<(ResourceName, &[u8])> {
+    info.items
+        .iter()
+        .filter(|item| item.section == section)
+        .filter_map(|item| match &item.value {
+            InfoValue::Resource { name, octets, .. } => Some((*name, octets.as_slice())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_device_is_asked_for_what_its_mask_names_section_by_section() {
+    let catalog = catalog("", &[PARTIAL_RESOURCES, SERIAL_RESOURCE, VOLTAGE_RESOURCE].concat());
+    let configured = device(&catalog);
+    let mut target = holding(1, PROGRAM);
+    target.properties.insert((0, 11), vec![0, 0xFA, 1, 2, 3, 4]);
+
+    let info = asked(&catalog, &configured, &mut target);
+    assert_eq!(info.mask_version, 0x0012);
+    assert_eq!(info.individual_address, IndividualAddress::new(1, 1, 23));
+
+    // The address is the one the device was reached at, which no mask
+    // has to name a place for. The voltage is the sum the input gave.
+    assert_eq!(resources(&info, InfoSection::General), [
+        (ResourceName::IndividualAddress, &[0x11, 23][..]),
+        (ResourceName::DeviceSerialNumber, &[0, 0xFA, 1, 2, 3, 4][..]),
+        (ResourceName::DeviceBusVoltage, &ADC_SUM.to_be_bytes()[..]),
+    ]);
+    assert_eq!(resources(&info, InfoSection::Application), [
+        (ResourceName::ApplicationId, &PROGRAM[..]),
+        (ResourceName::ApplicationLoadStatus, &[1][..])
+    ]);
+    assert_eq!(info.resource(ResourceName::ApplicationLoadStatus), Some(&[1][..]));
+
+    // Nothing the mask has no place for, and no coupler's kind of a
+    // device that is none.
+    assert_eq!(info.items.len(), 5, "{:?}", info.items);
+
+    // Nothing was written, and the connection is closed again.
+    assert!(!target.open);
+    assert!(!target.calls.iter().any(|call| call.starts_with("write")), "{:?}", target.calls);
+
+    // The device itself comes before its application program.
+    let position = |call: &str| target.calls.iter().position(|made| made == call).expect(call);
+    assert!(position("adc 1 8") < position("read 0x104 5"), "{:?}", target.calls);
+}
+
+#[test]
+fn an_item_a_device_does_not_give_is_left_out() {
+    let catalog = catalog("", &[PARTIAL_RESOURCES, SERIAL_RESOURCE].concat());
+    let configured = device(&catalog);
+
+    // The device has no serial number to give.
+    let mut target = holding(1, PROGRAM);
+
+    let info = asked(&catalog, &configured, &mut target);
+
+    assert_eq!(info.resource(ResourceName::DeviceSerialNumber), None);
+    assert_eq!(info.resource(ResourceName::ApplicationId), Some(&PROGRAM[..]));
+}
+
+#[test]
+fn a_product_made_to_be_secured_is_asked_for_the_state_of_its_security() {
+    let catalog = coupler_catalog(PARTIAL_RESOURCES);
+    let states_of = |secure: bool, max_apdu: u16, program: [u8; 5]| {
+        let configured = coupler_device(&catalog, secure);
+        let mut target = Fake::new(COUPLER_MASK);
+        target.max_apdu = max_apdu;
+        target.security_on = true;
+
+        for (offset, octet) in program.into_iter().enumerate() {
+            target.memory.insert(260 + offset as u32, octet);
+        }
+
+        target.properties.insert((0, 1), vec![0, 0]);
+        target.properties.insert((1, 1), vec![0, 17]);
+
+        let info = asked(&catalog, &configured, &mut target);
+        let states = info
+            .items
+            .into_iter()
+            .filter(|item| item.section == InfoSection::Security)
+            .map(|item| item.value)
+            .collect::<Vec<_>>();
+        (states, target.calls)
+    };
+    let states = |secure, max_apdu| states_of(secure, max_apdu, PROGRAM);
+
+    // The fake knows one state, and it by its object's type alone: the
+    // other two it refuses, and they are left out.
+    let (found, _) = states(true, 200);
+
+    assert_eq!(found, [InfoValue::FunctionState {
+        object_type: 17,
+        occurrence: 0,
+        property: 51,
+        input: vec![0, 0],
+        octets: vec![0, 1],
+    }]);
+
+    // A frame too short for the type names the object by its index.
+    let (found, calls) = states(true, 15);
+
+    assert_eq!(found, []);
+    assert!(!calls.iter().any(|call| call == "mode?"), "{calls:?}");
+
+    // Another product is not asked, whatever objects the device has.
+    let (found, calls) = states(false, 200);
+
+    assert_eq!(found, []);
+    assert!(!calls.iter().any(|call| call == "mode?"), "{calls:?}");
+
+    // Neither is a device that says it holds another program: it is not
+    // the device the product describes.
+    let (found, calls) = states_of(true, 200, [0x00, 0xFA, 0x00, 0x02, 0x01]);
+
+    assert_eq!(found, []);
+    assert!(!calls.iter().any(|call| call == "mode?"), "{calls:?}");
+}
+
+#[test]
+fn a_search_for_an_object_ends_behind_index_254_on_a_device_that_answers_at_every_index() {
+    let catalog = coupler_catalog("");
+    let configured = coupler_device(&catalog, false);
+
+    let mut target = Fake::new(COUPLER_MASK);
+
+    // Every index holds an object of no known type, also those no device
+    // has.
+    for index in 0..=300 {
+        target.properties.insert((index, 1), vec![0xFF, 0xFF]);
+    }
+
+    let info = asked(&catalog, &configured, &mut target);
+
+    // None of the objects a section belongs to was found.
+    assert!(info.items.iter().all(|item| item.section != InfoSection::Ip), "{:?}", info.items);
+    assert!(target.calls.iter().any(|call| call == "read Index(254) pid 1"));
+    assert!(!target.calls.iter().any(|call| call == "read Index(255) pid 1"));
+}
+
+#[test]
+fn a_coupler_says_its_kind_by_its_address_or_is_asked_for_it() {
+    // A coupler that `declares` a kind has a router object to say it in.
+    let asked_at = |mask: &str, descriptor: u16, address: IndividualAddress, declares: Option<u8>| {
+        let xml = MASTER_DATA
+            .replace("MV-0012", mask)
+            .replace(r#"MaskVersion="18""#, &format!(r#"MaskVersion="{descriptor}""#))
+            .replace("{features}", "")
+            .replace("{resources}", "");
+        let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+
+        let product = ProductData::from_mtxml_str(
+            &PRODUCT.replace("MV-0012", mask).replace("{options}", "").replace("{secure}", ""),
+        )
+        .expect("fixture product parses")
+        .bind_master_data(Arc::clone(&catalog))
+        .expect("fixture document binds");
+        let configured = Device::new(
+            &product,
+            InstallationConfiguration::new(address),
+            &EncodedConfiguration::default(),
+            ResolvedKeyMaterial::default(),
+        )
+        .expect("fixture device normalizes");
+        let mut target = Fake::new(descriptor);
+
+        if let Some(declared) = declares {
+            target.properties.insert((0, 1), vec![0, 0]);
+            target.properties.insert((1, 1), vec![0, 6]);
+            target.properties.insert((1, 59), vec![declared]);
+        }
+
+        let info = asked(&catalog, &configured, &mut target);
+        let kind = info.items.iter().find_map(|item| match item.value {
+            InfoValue::Coupler(kind) => Some(kind),
+            _ => None,
+        });
+        (kind, target.calls)
+    };
+    let kind = |mask, descriptor, address| asked_at(mask, descriptor, address, None).0;
+
+    // A coupler address says what the coupler couples.
+    assert_eq!(kind("MV-0910", 0x0910, IndividualAddress::new(1, 1, 0)), Some(CouplerKind::Line));
+    assert_eq!(kind("MV-0910", 0x0910, IndividualAddress::new(1, 0, 0)), Some(CouplerKind::Backbone));
+
+    // A device that is no coupler has no kind.
+    assert_eq!(kind("MV-0012", 0x0012, IndividualAddress::new(1, 1, 0)), None);
+
+    // At a device address the coupler is asked.
+    let device_address = IndividualAddress::new(1, 1, 23);
+    let (kind, _) = asked_at("MV-0920", COUPLER_MASK, device_address, Some(2));
+
+    assert_eq!(kind, Some(CouplerKind::Declared(2)));
+
+    // Also one whose mask knows no objects, which has no kind to give.
+    let (kind, calls) = asked_at("MV-0910", 0x0910, device_address, None);
+
+    assert_eq!(kind, None);
+    assert!(calls.iter().any(|call| call == "read Index(0) pid 1"), "{calls:?}");
+}
+
+// ================================================================================
+// Products nothing is loaded into
+// ================================================================================
+
+/// The fixture device with `options` in its program, on hardware that has
+/// an individual address or none.
+fn device_on_hardware(catalog: &Arc<MasterData>, options: &str, has_individual_address: bool) -> Device {
+    let product = ProductData::from_mtxml_str(&PRODUCT.replace("{options}", options).replace("{secure}", ""))
+        .expect("fixture product parses")
+        .bind_master_data(Arc::clone(catalog))
+        .expect("fixture document binds")
+        .bind_hardware_individual_address(has_individual_address);
+
+    Device::new(
+        &product,
+        InstallationConfiguration::new(IndividualAddress::new(1, 1, 23)),
+        &EncodedConfiguration::default(),
+        ResolvedKeyMaterial::default(),
+    )
+    .expect("fixture device normalizes")
+}
+
+fn load_configured(catalog: &Arc<MasterData>, configured: &Device, options: DownloadOptions) -> (LoadOutcome, Fake) {
+    let mut target = Fake::new(0x0012);
+    let request = LoadRequest {
+        device: configured,
+        master_data: catalog,
+        options,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    let state = DeviceProgrammingState::default();
+    let outcome = block_on(load_device(&mut target, &mut NoNetwork, request, state, &mut NoCallbacks));
+    (outcome, target)
+}
+
+#[test]
+fn hardware_without_an_individual_address_is_sent_nothing_by_any_task() {
+    let catalog = catalog("", "");
+    let passive = device_on_hardware(&catalog, "", false);
+    let refused = || LoadError::Build(crate::BuildError::Unprogrammable(crate::Unprogrammable::NoIndividualAddress));
+
+    let state = DeviceProgrammingState::default();
+
+    // The address alone is refused as the application is: there is no
+    // device to give it to.
+    for options in [DownloadOptions::APPLICATION, DownloadOptions::individual_address()] {
+        let (outcome, target) = load_configured(&catalog, &passive, options);
+
+        assert_eq!(outcome.result, Err(refused()), "{options}");
+        assert_eq!(outcome.state, state, "{options}");
+        assert!(target.calls.is_empty(), "{:?}", target.calls);
+    }
+
+    let mut target = Fake::new(0x0012);
+    let request = UnloadRequest {
+        device: &passive,
+        master_data: &catalog,
+        options: DownloadOptions::APPLICATION,
+        access_key: None,
+        path: &DIRECT,
+    };
+    let unloaded = block_on(unload_device(&mut target, &mut NoNetwork, request, loaded(), &mut NoCallbacks));
+    assert_eq!(unloaded.result, Err(refused()));
+    assert_eq!(unloaded.state, loaded());
+
+    let reset = block_on(reset_device(&mut target, ResetRequest::new(&passive, &catalog, &DIRECT), &state));
+    assert_eq!(reset, Err(refused()));
+
+    let compared = block_on(compare_device(&mut target, CompareRequest::new(&passive, &catalog, &DIRECT), &state));
+    assert_eq!(compared.err(), Some(refused()));
+
+    let asked = block_on(device_info(&mut target, InfoRequest::new(&passive, &catalog, &DIRECT), &state));
+    assert_eq!(asked.err(), Some(refused()));
+    assert!(target.calls.is_empty(), "{:?}", target.calls);
+
+    // Hardware with an address is loaded as ever.
+    let (outcome, target) =
+        load_configured(&catalog, &device_on_hardware(&catalog, "", true), DownloadOptions::APPLICATION);
+    outcome.result.expect("the download completes");
+
+    assert!(!target.calls.is_empty());
+}
+
+#[test]
+fn a_product_marked_as_not_loadable_is_sent_nothing_and_recorded_as_loaded() {
+    let catalog = catalog("", "");
+    let message = r#"<Messages><Message Id="M-00FA_A-0001-01-0000_MSG-1" Name="NotLoadable" Text="Use the vendor's tool." /></Messages>"#;
+
+    // A product that wants its load skipped silently: the load passes.
+    let silent = device_with(&catalog, r#"<Options NotLoadable="SkipSilently" />"#);
+
+    for options in [DownloadOptions::APPLICATION, DownloadOptions::individual_address()] {
+        let (outcome, target) = load_configured(&catalog, &silent, options);
+
+        assert_eq!(outcome.result, Ok(()), "{options}");
+
+        // Nothing is left pending for the device, whatever was asked for.
+        assert_eq!(outcome.state, loaded(), "{options}");
+        assert!(target.calls.is_empty(), "{:?}", target.calls);
+    }
+
+    // One that wants it said fails the load, in its own words where it has
+    // some, and is recorded as loaded all the same.
+    let named = format!(
+        r#"{message}<Options NotLoadable="DisplayError" NotLoadableMessageRef="M-00FA_A-0001-01-0000_MSG-1" />"#
+    );
+
+    for (options, expected) in
+        [(named.as_str(), Some("Use the vendor's tool.")), (r#"<Options NotLoadable="DisplayError" />"#, None)]
+    {
+        let (outcome, target) =
+            load_configured(&catalog, &device_with(&catalog, options), DownloadOptions::APPLICATION);
+
+        assert_eq!(outcome.result, Err(LoadError::NotLoadable { message: expected.map(str::to_owned) }));
+        assert_eq!(outcome.state, loaded());
+        assert!(target.calls.is_empty(), "{:?}", target.calls);
+    }
+
+    let unnamed = LoadError::NotLoadable { message: None };
+
+    assert_eq!(unnamed.to_string(), "the product is not loaded over the bus");
+}

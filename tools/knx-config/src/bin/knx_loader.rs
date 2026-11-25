@@ -20,8 +20,10 @@ use dialoguer::{Select, theme::ColorfulTheme};
 
 use zweidraehte_client::cli::{OptionalTargetArgs, SecurityArgs};
 use zweidraehte_client::{BusTarget, IndividualAddress, KnxBus};
+use zweidraehte_download::profile::ResourceName;
 use zweidraehte_download::{
-    AddressSpace, Comparison, DownloadOptions, LoadError, LoadStage, PROGRAMMING_MODE_WAIT, ProgrammingModeWait,
+    AddressSpace, Comparison, CouplerKind, DeviceInfo, DownloadOptions, InfoSection, InfoValue, LoadError, LoadStage,
+    PROGRAMMING_MODE_WAIT, ProgrammingModeWait,
 };
 use zweidraehte_ets_files::archive::{
     PackageCatalogLeaf, PackageCatalogOnlyReason, PackageInstantiation, PackageInstantiationBlock, PackageStore,
@@ -196,9 +198,17 @@ enum Command {
         device: String,
     },
     /// Read the selected device back and compare it with the project;
-    /// nothing is written. Fails when the device differs
+    /// nothing is written. Exits with 1 when the device differs, a device
+    /// that does not answer included, and with 2 when it could not be
+    /// compared
     Compare {
         /// Device to compare
+        device: String,
+    },
+    /// Ask the selected device what it holds and print it; nothing is
+    /// written
+    Info {
+        /// Device to ask
         device: String,
     },
     Sync,
@@ -644,7 +654,7 @@ async fn main() -> Result<()> {
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
                 unload_conflicting_device: args.unload_conflicting_device,
-                comparing: false,
+                reading: false,
             };
 
             run_unload(store, args.master_data.as_deref(), &args.target, &args.security, &device, options, observer)
@@ -659,7 +669,7 @@ async fn main() -> Result<()> {
                 accept_unexpected_key: false,
                 accept_replacement: false,
                 unload_conflicting_device: false,
-                comparing: false,
+                reading: false,
             };
             run_reset(store, args.master_data.as_deref(), &args.target, &args.security, &device, observer).await
         }
@@ -671,9 +681,35 @@ async fn main() -> Result<()> {
                 accept_unexpected_key: false,
                 accept_replacement: false,
                 unload_conflicting_device: false,
-                comparing: true,
+                reading: true,
             };
-            run_compare(store, args.master_data.as_deref(), &args.target, &args.security, &device, observer).await
+
+            // A script gets the three answers apart as `cmp` gives them: 0
+            // for a device that holds what the project configures, 1 for
+            // one that differs, 2 where the comparison could not be made.
+            let compared =
+                run_compare(store, args.master_data.as_deref(), &args.target, &args.security, &device, observer).await;
+
+            match compared {
+                Ok(true) => Ok(()),
+                Ok(false) => std::process::exit(1),
+                Err(error) => {
+                    eprintln!("Error: {error:?}");
+                    std::process::exit(2)
+                }
+            }
+        }
+        Command::Info { device } => {
+            // Neither does asking a device what it holds.
+            let observer = ProgressPrinter {
+                programming_mode_wait: PROGRAMMING_MODE_WAIT,
+                access_key: args.access_key,
+                accept_unexpected_key: false,
+                accept_replacement: false,
+                unload_conflicting_device: false,
+                reading: true,
+            };
+            run_info(store, args.master_data.as_deref(), &args.target, &args.security, &device, observer).await
         }
         Command::Sync => run_sync(store, args.master_data.as_deref(), &args.target, &args.security, false, None).await,
         Command::RecoverState { client_floor } => {
@@ -1333,7 +1369,7 @@ async fn run_programming(
             accept_unexpected_key,
             accept_replacement,
             unload_conflicting_device,
-            comparing: false,
+            reading: false,
         })
         .await;
 
@@ -1377,17 +1413,20 @@ struct ProgressPrinter {
     /// `--unload-conflicting-device`: a device answering at the address
     /// another one is to get is moved out of the way.
     unload_conflicting_device: bool,
-    /// The task reads the device back instead of loading it, which is
-    /// what its start line says then.
-    comparing: bool,
+    /// The task reads the device instead of loading it, which is what
+    /// its start line says then.
+    reading: bool,
 }
 
 impl ProgrammingObserver for ProgressPrinter {
     fn started(&mut self, device: &ProjectDeviceId, options: DownloadOptions) {
-        // A restart names no part to load.
-        if options.is_empty() {
+        // A device asked what it holds is read without a part being
+        // named, and a restart names no part to load.
+        if options.is_empty() && self.reading {
+            println!("{device}: asking what it holds");
+        } else if options.is_empty() {
             println!("{device}: restarting");
-        } else if self.comparing {
+        } else if self.reading {
             println!("{device}: comparing {options}");
         } else {
             println!("{device}: loading {options}");
@@ -1695,10 +1734,9 @@ async fn run_reset(
     Ok(())
 }
 
-/// Compare one device with the project and print what was found. A
-/// device that differs fails the command, so that a script can tell.
-// TODO: tell "differs" and "could not be compared" apart by the exit
-// status, as `cmp` does with 1 and 2.
+/// Compare one device with the project and print what was found. Returns
+/// whether the device holds what the project configures; an error is a
+/// comparison that could not be made, which says nothing about the device.
 async fn run_compare(
     store: ProjectStore,
     master_data: Option<&Path>,
@@ -1706,7 +1744,7 @@ async fn run_compare(
     security: &SecurityArgs,
     device_id: &str,
     mut observer: ProgressPrinter,
-) -> Result<()> {
+) -> Result<bool> {
     let selected = [ProjectDeviceId::new(device_id).context("while attempting to parse the device identifier")?];
     let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, ProjectTask::Compare);
     request.sources.master_data = master_data;
@@ -1732,13 +1770,13 @@ async fn run_compare(
         println!("{device_id}: {line}");
     }
 
-    if !found.is_equal() {
-        bail!("`{device_id}` differs from the project");
+    if found.is_equal() {
+        println!("`{device_id}` holds what the project configures");
+    } else {
+        println!("`{device_id}` differs from the project");
     }
 
-    println!("`{device_id}` holds what the project configures");
-
-    Ok(())
+    Ok(found.is_equal())
 }
 
 /// What a comparison found, a line for each part and each difference.
@@ -1758,6 +1796,122 @@ fn comparison_lines(found: &Comparison) -> Vec<String> {
         part("group communication", found.communication_part_loaded),
     ];
     lines.extend(found.differences.iter().map(ToString::to_string));
+
+    lines
+}
+
+/// Ask one device what it holds and print what it said.
+async fn run_info(
+    store: ProjectStore,
+    master_data: Option<&Path>,
+    target: &OptionalTargetArgs,
+    security: &SecurityArgs,
+    device_id: &str,
+    mut observer: ProgressPrinter,
+) -> Result<()> {
+    let selected = [ProjectDeviceId::new(device_id).context("while attempting to parse the device identifier")?];
+    let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, ProjectTask::Info);
+    request.sources.master_data = master_data;
+    request.sources.keyring_path = security.keyring_path();
+
+    let inputs = ProjectOperationInputs::load(store, request, || security.load_keyring().map_err(Into::into))
+        .context("while attempting to acquire project inputs for the device info")?;
+    let programming = inputs.into_programming().context("while attempting to plan the device info")?;
+
+    let target = require_target(target, security).context("while attempting to select the bus interface")?;
+    let report = programming
+        .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut observer)
+        .await
+        .context("while attempting to ask the device what it holds")?;
+
+    let found = report
+        .devices
+        .iter()
+        .find_map(|device| device.info.as_ref())
+        .context("while attempting to read the info of a device that was not asked")?;
+
+    for line in info_lines(found) {
+        println!("{device_id}: {line}");
+    }
+
+    Ok(())
+}
+
+/// What a device said about itself: a heading for each section and a line
+/// for each item under it.
+///
+/// A value is printed as the octets the device gave. What they mean
+/// depends on the device's mask, and wording them takes tables this tool
+/// does not hold.
+// TODO: word the values a reader looks for first: the manufacturer's
+// name, a load state, the bus voltage, a text property.
+fn info_lines(found: &DeviceInfo) -> Vec<String> {
+    let hex = |octets: &[u8]| octets.iter().map(|octet| format!("{octet:02X}")).collect::<String>();
+    let mut lines = vec![format!("mask version {:04X}", found.mask_version)];
+    let mut section = None;
+
+    for item in &found.items {
+        let line = match &item.value {
+            // The address is the one the device was reached at.
+            InfoValue::Resource { name: ResourceName::IndividualAddress, .. } => {
+                format!("IndividualAddress: {}", found.individual_address)
+            }
+            InfoValue::Resource { name, octets, .. } => format!("{}: {}", name.as_str(), hex(octets)),
+            InfoValue::Property { object_type, occurrence, property, octets, .. } => {
+                format!("object type {object_type} #{occurrence} property {property}: {}", hex(octets))
+            }
+            InfoValue::FunctionState { object_type, occurrence, property, input, octets } => format!(
+                "object type {object_type} #{occurrence} function {property} asked with {}: {}",
+                hex(input),
+                hex(octets)
+            ),
+            InfoValue::SecuredServices(families) => {
+                let families = families
+                    .iter()
+                    .map(|answered| {
+                        let family = match answered.family {
+                            3 => "device management".to_owned(),
+                            4 => "tunnelling".to_owned(),
+                            5 => "routing".to_owned(),
+                            other => format!("family {other}"),
+                        };
+
+                        match answered.version {
+                            0 => format!("{family} not secured"),
+                            version => format!("{family} secured (version {version})"),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                format!("service families: {}", families.join(", "))
+            }
+            InfoValue::Coupler(CouplerKind::Backbone) => "coupler: backbone coupler".to_owned(),
+            InfoValue::Coupler(CouplerKind::Line) => "coupler: line coupler".to_owned(),
+            InfoValue::Coupler(CouplerKind::Declared(kind)) => format!("coupler: type {kind}"),
+            // A value this tool was written before.
+            _ => continue,
+        };
+
+        // A section is named once, above its first item.
+        if section != Some(item.section) {
+            section = Some(item.section);
+            lines.push(
+                match item.section {
+                    InfoSection::General => "device:",
+                    InfoSection::Ip => "IP:",
+                    InfoSection::Coupler => "coupler:",
+                    InfoSection::Application => "application program:",
+                    InfoSection::SecondApplication => "second application program:",
+                    InfoSection::Security => "security:",
+                    InfoSection::GroupCommunication => "group communication:",
+                    InfoSection::RadioFrequency => "radio frequency:",
+                    _ => "other:",
+                }
+                .to_owned(),
+            );
+        }
+
+        lines.push(format!("  {line}"));
+    }
 
     lines
 }
@@ -2183,6 +2337,47 @@ mod tests {
     }
 
     #[test]
+    fn a_device_info_is_told_section_by_section() {
+        use zweidraehte_download::{InfoItem, SecuredServiceFamily};
+
+        let resource = |section, name, octets: &[u8]| {
+            InfoItem::new(section, InfoValue::Resource { name, flavour: None, octets: octets.to_vec() })
+        };
+        let found = DeviceInfo::new(0x091A, IndividualAddress::new(1, 1, 23), vec![
+            resource(InfoSection::General, ResourceName::IndividualAddress, &[0x11, 23]),
+            resource(InfoSection::General, ResourceName::DeviceManufacturerId, &[0x00, 0xFA]),
+            InfoItem::new(
+                InfoSection::Ip,
+                InfoValue::SecuredServices(vec![SecuredServiceFamily::new(5, 1), SecuredServiceFamily::new(4, 0)]),
+            ),
+            InfoItem::new(InfoSection::Coupler, InfoValue::Coupler(CouplerKind::Declared(2))),
+            resource(InfoSection::Application, ResourceName::ApplicationLoadStatus, &[1]),
+        ]);
+
+        assert_eq!(info_lines(&found), [
+            "mask version 091A",
+            "device:",
+            "  IndividualAddress: 1.1.23",
+            "  DeviceManufacturerId: 00FA",
+            "IP:",
+            "  service families: routing secured (version 1), tunnelling not secured",
+            "coupler:",
+            "  coupler: type 2",
+            "application program:",
+            "  ApplicationLoadStatus: 01",
+        ]);
+    }
+
+    #[test]
+    fn cli_exposes_a_device_info() {
+        assert!(matches!(
+            Args::try_parse_from(["knx-loader", "info", "button"]).expect("device info parses").command,
+            Command::Info { device } if device == "button"
+        ));
+        assert!(Args::try_parse_from(["knx-loader", "info"]).is_err());
+    }
+
+    #[test]
     fn cli_exposes_the_answer_to_an_occupied_address() {
         // The occupant of an address keeps it unless the operator said
         // otherwise, on whichever side of the command the flag stands.
@@ -2205,7 +2400,7 @@ mod tests {
                 accept_unexpected_key: false,
                 accept_replacement: false,
                 unload_conflicting_device: decided,
-                comparing: false,
+                reading: false,
             };
 
             assert_eq!(observer.unload_conflicting_device(&device, address).await, decided);

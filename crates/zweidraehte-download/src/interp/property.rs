@@ -12,6 +12,8 @@ use zweidraehte_proto::pdt::PropertyDataType;
 
 /// The type an object of no known type reports.
 const UNKNOWN_OBJECT_TYPE: u16 = 0xFFFF;
+/// Exclusive upper bound on the object index used during enumeration.
+const OBJECT_INDEX_END: u16 = 255;
 
 /// The RF medium object and its mode property.
 const RF_MEDIUM: u16 = 19;
@@ -100,6 +102,13 @@ impl<D: DeviceManagement> Target<'_, D> {
         let mut seen = 0;
 
         loop {
+            // The search ends behind index 254 at the latest. A device
+            // ends it earlier by having no object at an index; one that
+            // answers at every index would never end it.
+            if index >= OBJECT_INDEX_END {
+                return Err(missing_object(object_type, occurrence));
+            }
+
             // Each index's type is read once; later searches walk the
             // scanned indices again without asking the device. An object
             // of unknown type (FFFFh) is asked again every time.

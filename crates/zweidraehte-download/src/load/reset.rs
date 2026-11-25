@@ -47,6 +47,10 @@ pub async fn reset_device<D: DeviceManagement>(
     request: ResetRequest<'_>,
     state: &DeviceProgrammingState,
 ) -> Result<(), LoadError> {
+    if let Some(reason) = request.device.programmability.unreachable() {
+        return Err(crate::BuildError::Unprogrammable(reason).into());
+    }
+
     let mut bounded =
         path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device.max_apdu, false);
     let result = reset(&mut bounded, request, state).await;

@@ -244,6 +244,23 @@ fn access_error(error: BusError) -> AccessError {
     AccessError::new(kind, error.to_string())
 }
 
+/// Classify failures during connection and the initial descriptor read. An
+/// unacknowledged connect or unanswered descriptor read can indicate an absent
+/// device, as in
+/// [`NetworkManagement::is_device_present`](crate::bus::NetworkManagement::is_device_present).
+/// A disconnect from the peer shows that it is present.
+fn link_error(error: BusError) -> AccessError {
+    let absent =
+        matches!(error, BusError::Timeout | BusError::NegativeConfirmation | BusError::TransportConnectFailed(_));
+    let mut error = access_error(error);
+
+    if absent {
+        error.kind = AccessErrorKind::DeviceNotFound;
+    }
+
+    error
+}
+
 // ================================================================================
 // Services
 // ================================================================================
@@ -264,7 +281,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
 
             // No session of an earlier link may secure this one's requests.
             network.close_session().await.map_err(access_error)?;
-            let descriptor = network.device_descriptor_read(self.address, 0).await.map_err(access_error)?;
+            let descriptor = network.device_descriptor_read(self.address, 0).await.map_err(link_error)?;
             let descriptor = short(&descriptor)?;
 
             self.link = Link::Connectionless;
@@ -277,10 +294,9 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         }
 
         let mut connection =
-            self.bus.connect_device_under(self.address, LinkCredential::Plain, false).await.map_err(access_error)?;
+            self.bus.connect_device_under(self.address, LinkCredential::Plain, false).await.map_err(link_error)?;
 
-        let descriptor = match connection.device_descriptor_read(0).await.map_err(access_error).and_then(|d| short(&d))
-        {
+        let descriptor = match connection.device_descriptor_read(0).await.map_err(link_error).and_then(|d| short(&d)) {
             Ok(descriptor) => descriptor,
             Err(error) => {
                 let _ = connection.close().await;
@@ -737,5 +753,20 @@ mod tests {
         assert_eq!(kind(BusError::VerifyMismatch { address: 0x4000 }), AccessErrorKind::VerificationMismatch);
         assert_eq!(kind(BusError::SecuritySyncTimeout), AccessErrorKind::NoSecureResponse);
         assert_eq!(kind(BusError::Timeout), AccessErrorKind::Failed);
+    }
+
+    #[test]
+    fn a_link_nothing_answers_is_a_device_that_is_not_there() {
+        let kind = |error| link_error(error).kind;
+        let absent = IndividualAddress::new(1, 1, 23);
+
+        assert_eq!(kind(BusError::Timeout), AccessErrorKind::DeviceNotFound);
+        assert_eq!(kind(BusError::NegativeConfirmation), AccessErrorKind::DeviceNotFound);
+        assert_eq!(kind(BusError::TransportConnectFailed(absent)), AccessErrorKind::DeviceNotFound);
+
+        // A device that closes the connection is there, and the bus itself
+        // failing says nothing about the device.
+        assert_eq!(kind(BusError::TransportClosed), AccessErrorKind::Failed);
+        assert_eq!(kind(BusError::Disconnected), AccessErrorKind::Failed);
     }
 }

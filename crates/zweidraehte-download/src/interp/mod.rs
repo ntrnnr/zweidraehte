@@ -206,6 +206,19 @@ impl<'a, D: DeviceManagement> Target<'a, D> {
         self.read_located(location, length).await.map_err(access_error)
     }
 
+    /// Read `count` elements of property `pid` of `object` from `start`,
+    /// by the service a procedure's own reads take; `start` 0 is the
+    /// element count, two octets.
+    pub(crate) async fn read_property_elements(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        start: u16,
+        count: u16,
+    ) -> AccessResult<Vec<u8>> {
+        self.read_elements(object, pid, start, count, 0).await.map_err(access_error)
+    }
+
     async fn read_located(&mut self, location: &crate::ResourceLocation, length: u32) -> Outcome<Vec<u8>> {
         use crate::AddressSpace;
 
@@ -257,6 +270,16 @@ impl<'a, D: DeviceManagement> Target<'a, D> {
                 let length = (length as usize).min(value.len());
 
                 return Ok(value[value.len() - length..].to_vec());
+            }
+            // An analogue input is its channel's value, summed over as
+            // many conversions as a tool asks for to even a reading out.
+            AddressSpace::Adc => {
+                const CONVERSIONS: u8 = 8;
+
+                let channel = u8::try_from(location.start())
+                    .map_err(|_| Failure::invalid(format!("an analogue channel {}", location.start())))?;
+
+                return Ok(self.device.read_adc(channel, CONVERSIONS).await?.to_be_bytes().to_vec());
             }
             other => return Err(Failure::unsupported(format!("reading a resource in {other:?}"))),
         };

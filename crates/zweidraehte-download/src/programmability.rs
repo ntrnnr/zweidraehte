@@ -55,6 +55,11 @@ pub enum Unprogrammable {
     /// fills part of it, so the download cannot be built from the first
     /// program alone.
     SecondApplicationMissing,
+    /// The product's hardware has no individual address
+    /// (`HasIndividualAddress="false"`: a passive power supply, a choke).
+    /// Nothing on the bus answers for it, so no task reaches it, whatever
+    /// address a project gives it.
+    NoIndividualAddress,
 }
 
 impl Unprogrammable {
@@ -68,6 +73,7 @@ impl Unprogrammable {
             Self::ProcedureStartsWithDisconnect => "procedure_starts_with_disconnect",
             Self::MissingAssociationTable => "missing_association_table",
             Self::SecondApplicationMissing => "second_application_missing",
+            Self::NoIndividualAddress => "no_individual_address",
         }
     }
 
@@ -93,6 +99,7 @@ impl Unprogrammable {
                 "the System 7 application has no association table for its group communication"
             }
             Self::SecondApplicationMissing => "the product's second application program was not loaded with it",
+            Self::NoIndividualAddress => "the product's hardware has no individual address",
         }
     }
 }
@@ -119,10 +126,13 @@ pub fn mask_unprogrammable(mask: &MaskVersion) -> Option<Unprogrammable> {
     None
 }
 
-/// What keeps a product's downloads from being built, settled from the
-/// product and its mask alone.
+/// Product and mask restrictions on device access or download construction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Programmability {
+    /// Whether the product's hardware has no individual address. Hardware
+    /// nobody said anything about (a product bound to no hardware relation)
+    /// is taken to have one, as nearly all hardware does.
+    unaddressable: bool,
     /// The primary application's refusals.
     first: Refusals,
     /// The secondary application's (a PEI program), which apply only to a
@@ -182,11 +192,27 @@ impl Programmability {
             first.download = first.download.or(Some(Unprogrammable::SecondApplicationMissing));
         }
 
-        Self { first, second }
+        Self { unaddressable: product.hardware_has_individual_address() == Some(false), first, second }
+    }
+
+    /// Reason the product cannot be reached for any device task, including read-only
+    /// tasks.
+    ///
+    /// Every task checks this before it touches the bus. Sending to the
+    /// address a project happens to give such a device would reach
+    /// whatever else answers there.
+    pub fn unreachable(self) -> Option<Unprogrammable> {
+        self.unaddressable.then_some(Unprogrammable::NoIndividualAddress)
     }
 
     /// The first reason a download with `options` cannot be built.
     pub fn refusal(self, options: DownloadOptions) -> Option<Unprogrammable> {
+        // A device nothing reaches has no download of any kind, the
+        // address alone included.
+        if let Some(reason) = self.unreachable() {
+            return Some(reason);
+        }
+
         // Only an application download reads the data that the refusals are
         // about. The IP configuration bit belongs to the medium
         // configuration, which reads none of it.
@@ -291,14 +317,14 @@ mod tests {
     #[test]
     fn a_second_application_refuses_only_downloads_that_include_it() {
         let plugin = Refusals { download: Some(Unprogrammable::ManufacturerPlugin), group_communication: None };
-        let programmability = Programmability { first: Refusals::default(), second: plugin };
+        let programmability = Programmability { first: Refusals::default(), second: plugin, ..Default::default() };
         assert_eq!(programmability.refusal(FULL), Some(Unprogrammable::ManufacturerPlugin));
         assert_eq!(programmability.refusal(FULL.without(DownloadOptions::SECOND_APPLICATION)), None);
         assert_eq!(programmability.refusal(DownloadOptions::PARAMETERS), None);
 
         // The primary's refusal wins.
         let external = Refusals { download: Some(Unprogrammable::ExternalSoftware), group_communication: None };
-        let programmability = Programmability { first: external, second: plugin };
+        let programmability = Programmability { first: external, second: plugin, ..Default::default() };
         assert_eq!(programmability.refusal(FULL), Some(Unprogrammable::ExternalSoftware));
     }
 
@@ -429,6 +455,26 @@ mod tests {
 
         // Other management models place their tables differently.
         assert_eq!(unprogrammable(&product, master.get_mask_version("MV-0300"), FULL), None);
+    }
+
+    #[test]
+    fn hardware_without_an_individual_address_is_reached_by_no_task() {
+        let master = master_data();
+        let mask = master.get_mask_version("MV-0705");
+
+        let addressed = product(SYSTEM7_MTXML).bind_hardware_individual_address(true);
+        assert_eq!(Programmability::of(&addressed, mask).unreachable(), None);
+
+        // Hardware nobody said anything about is taken to have an address.
+        assert_eq!(Programmability::of(&product(SYSTEM7_MTXML), mask).unreachable(), None);
+
+        let passive = Programmability::of(&product(SYSTEM7_MTXML).bind_hardware_individual_address(false), mask);
+        assert_eq!(passive.unreachable(), Some(Unprogrammable::NoIndividualAddress));
+
+        // No download is built for it either, the address alone included.
+        for options in [FULL, DownloadOptions::PARAMETERS, DownloadOptions::INDIVIDUAL_ADDRESS] {
+            assert_eq!(passive.refusal(options), Some(Unprogrammable::NoIndividualAddress), "{options}");
+        }
     }
 
     #[test]
