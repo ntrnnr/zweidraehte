@@ -27,13 +27,15 @@ pub(super) fn segment_router(
     })
 }
 
-/// The couplers between `interface` and `target`, tool side first, each
-/// described by its own project device: the project session plans it.
+/// Resolve the path from `interface` to `target` in tool-to-device order. Use the
+/// project session to resolve each coupler and `reported` for APDU limits learned by
+/// previous tasks.
 pub(super) fn communication_path(
     project: &AuthoredProject,
     planner: &ProjectPlanner<'_>,
     interface: Interface,
     target: &ProjectDeviceId,
+    reported: &std::collections::BTreeMap<String, u16>,
 ) -> Result<CommunicationPath> {
     if local_segment(project, interface).is_none() {
         log::warn!(
@@ -46,6 +48,7 @@ pub(super) fn communication_path(
     }
 
     communication_path_with(project, interface, target, |router| {
+        let told = reported.get(router.as_str()).copied();
         let plan = planner.plan(std::slice::from_ref(router), BatchSelection::Selected, ProjectTask::Update)?;
         let router = plan.device(router).expect("the router was planned");
         let product = router.device().product();
@@ -63,6 +66,11 @@ pub(super) fn communication_path(
             },
             tool_key: router.device().key_material().tool_key().copied(),
             access_key: router.access_key(),
+            // What the coupler itself reported comes before what its
+            // product declares: a device may pass on less than its product
+            // allows, and a product that declares nothing is the rule.
+            routing_apdu: told
+                .or_else(|| options.max_routing_apdu_length().and_then(|declared| u16::try_from(declared).ok())),
         })
     })
 }

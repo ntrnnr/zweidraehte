@@ -308,10 +308,12 @@ impl ProjectOperation {
 
             report.access = Some(access);
 
-            let target_max = connection.read_max_apdu(self.bus().max_apdu()).await;
-            report.target_max_apdu = Some(target_max);
-
             let result = async {
+                // A connection lost under the probe ends the read there,
+                // with what is reported so far and the connection closed.
+                let target_max = connection.read_max_apdu(self.bus().max_apdu()).await?;
+                report.target_max_apdu = Some(target_max);
+
                 for (address, length) in ranges {
                     let bytes =
                         connection.read_memory_range(address, length, self.bus().max_apdu(), target_max).await?;
@@ -422,47 +424,19 @@ async fn recover_device_state(
         target.serial_number().ok_or_else(|| ProjectSetupRequirement::DeviceSerial { device: target.id.clone() })?;
     let serial = format_serial(&serial);
 
-    let bytes = connection
-        .property_read(
-            PropertyAddress::Extended {
-                object_type: InterfaceObjectType::Security,
-                object_instance: 1,
-                property_id: pid::security::SEQUENCE_NUMBER_SENDING,
-            },
-            1,
-            1,
-        )
-        .await?;
+    let security = |property_id| PropertyAddress::extended(InterfaceObjectType::Security, 1, property_id);
+    let bytes = connection.property_read(security(pid::security::SEQUENCE_NUMBER_SENDING)?, 1, 1).await?;
 
     let next = decode_u48(&bytes)?;
     observed.outgoing_next = Some(next);
     session.observe_device_outgoing(serial.clone(), next)?;
 
-    let count = connection
-        .property_read(
-            PropertyAddress::Extended {
-                object_type: InterfaceObjectType::Security,
-                object_instance: 1,
-                property_id: pid::security::SECURITY_INDIVIDUAL_ADDRESS_TABLE,
-            },
-            0,
-            1,
-        )
-        .await?;
+    let table = security(pid::security::SECURITY_INDIVIDUAL_ADDRESS_TABLE)?;
+    let count = connection.property_read(table, 0, 1).await?;
     let count = u16::from_be_bytes(count.try_into().map_err(|_| BusError::Parse("SIAT count is not two octets"))?);
 
     for index in 1..=count {
-        let row = connection
-            .property_read(
-                PropertyAddress::Extended {
-                    object_type: InterfaceObjectType::Security,
-                    object_instance: 1,
-                    property_id: pid::security::SECURITY_INDIVIDUAL_ADDRESS_TABLE,
-                },
-                index,
-                1,
-            )
-            .await?;
+        let row = connection.property_read(table, index, 1).await?;
         if row.len() != 8 {
             return Err(BusError::Parse("SIAT row is not eight octets").into());
         }

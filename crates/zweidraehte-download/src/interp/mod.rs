@@ -175,12 +175,24 @@ fn access_error(failure: Failure) -> AccessError {
 }
 
 impl<'a, D: DeviceManagement> Target<'a, D> {
+    /// A target for the device behind `device`, which is known by now:
+    /// `profile` is its mask's, and `session` holds its quirks.
+    ///
+    /// Knowing the device settles how much memory one service carries. A
+    /// mask without long memory services is served 12 octets at a time
+    /// however long a frame its connection carries for other services,
+    /// and so are the few products that need it on a mask that has them.
+    /// It is said here, once, for every connection the target opens.
     pub fn new(
         device: &'a mut D,
         profile: &'a DeviceProfile,
         property_types: &'a PropertyTypes,
         session: Session,
     ) -> Self {
+        let short =
+            !profile.may_support_long_memory_services() || session.quirks.applies(crate::Quirk::ShortMemoryServices);
+        device.limit_memory_services(short.then_some(SHORT_MEMORY_SERVICE));
+
         Self { device, profile, property_types, session }
     }
 
@@ -648,6 +660,10 @@ impl Session {
     }
 }
 
+/// Maximum data in a standard memory-service APDU. Its three-byte service header
+/// leaves 12 data bytes.
+pub(crate) const SHORT_MEMORY_SERVICE: u16 = 12;
+
 /// The key every level of an unprotected device holds: it grants such a
 /// device's best access level.
 pub(crate) const NO_ACCESS_KEY: u32 = 0xFFFF_FFFF;
@@ -798,8 +814,9 @@ impl<D: DeviceManagement> Target<'_, D> {
     /// Close the connection. What was learned about the device through it
     /// is forgotten: object types, descriptions by index, the IO list,
     /// relative bases and device control. Descriptions by type remain.
-    // TODO: authorize again on the next connect with the last key, for
-    // masks with access levels.
+    /// The access level goes with the connection too: the next connect
+    /// authorizes again, for every device and not only the products known
+    /// to need it.
     pub(crate) async fn disconnect(&mut self) -> Outcome {
         // A device still restarting keeps its wait: nothing is open.
         if self.session.is_connected() {
@@ -821,6 +838,23 @@ impl<D: DeviceManagement> Target<'_, D> {
     pub(crate) fn max_apdu(&self) -> u16 {
         let opened = self.session.connection.facts().map_or(15, |facts| facts.max_apdu);
         self.device.carried_apdu().map_or(opened, |carried| carried.min(opened))
+    }
+
+    /// The length a service is chosen by: the connection's frames before
+    /// any security envelope.
+    ///
+    /// The choice between services (extended property services or a
+    /// located index, a standard or a long frame) is sized by the length
+    /// the device and the way take, which on a secured connection still
+    /// holds the envelope. Chosen by what is left inside it, a secured
+    /// device on a 40-octet frame would have its 18-octet key table
+    /// elements written at a located index rather than by type. What is
+    /// sent is still sized by
+    /// [`max_apdu`](Self::max_apdu).
+    pub(crate) fn service_apdu(&self) -> u16 {
+        let carried = self.max_apdu();
+
+        if carried <= 15 { carried } else { carried + self.device.envelope() }
     }
 
     /// Read device memory by the service this device and connection call

@@ -100,6 +100,8 @@ pub async fn unload_device<D: DeviceManagement, N: NetworkConfiguration, C: Load
         return record.ended(Err(crate::BuildError::Unprogrammable(reason).into()));
     }
 
+    super::prepare_bus(device, &record.quirks).await;
+
     // The unload's connections are bounded by the path as a load's are.
     // TODO: a tool in the device's own RF domain; the request names no
     // interface domain.
@@ -123,6 +125,8 @@ pub async fn unload_device<D: DeviceManagement, N: NetworkConfiguration, C: Load
         Err(error) => Err(error),
     };
 
+    record.coupler_lengths = bounded.take_reported();
+
     // A failed unload leaves the device's connection closed, as a completed
     // one does.
     if result.is_err() && device.is_connected() {
@@ -141,7 +145,15 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
 ) -> Result<(), LoadError> {
     // An unload raises no warnings.
     // Nor does it look for a key, so it asks for no certificate.
-    let Record { state, supplied_access_key, supplied_fdsk: _, warnings: _, serial_unrecorded: _, quirks } = record;
+    let Record {
+        state,
+        supplied_access_key,
+        supplied_fdsk: _,
+        coupler_lengths: _,
+        warnings: _,
+        serial_unrecorded: _,
+        quirks,
+    } = record;
 
     // A device left with a tool key is managed securely under it.
     let credential =

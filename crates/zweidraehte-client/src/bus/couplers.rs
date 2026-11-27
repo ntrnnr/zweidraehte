@@ -248,11 +248,9 @@ async fn command(session: &mut Session<'_>, open: &mut Open, action: Option<Coup
 
     let property = match open.property {
         Some(property) => property,
-        None if open.coupler.features.extended_property_services => PropertyAddress::Extended {
-            object_type: InterfaceObjectType::Router,
-            object_instance: object.instance,
-            property_id: object.property_id,
-        },
+        None if open.coupler.features.extended_property_services => {
+            PropertyAddress::extended(InterfaceObjectType::Router, object.instance, object.property_id)?
+        }
         None => locate(session, object).await?,
     };
 
@@ -350,6 +348,7 @@ mod tests {
             segment_coupler: false,
             tool_key: None,
             access_key: None,
+            routing_apdu: None,
         }
     }
 
@@ -405,6 +404,7 @@ mod bus_tests {
             segment_coupler: false,
             tool_key: None,
             access_key: None,
+            routing_apdu: None,
         }
     }
 

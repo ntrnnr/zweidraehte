@@ -19,6 +19,8 @@ struct Recording {
     load_state: u8,
     /// The connection's maximum APDU length; `None` is a standard frame.
     max_apdu: Option<u16>,
+    /// The octets the connection's security adds around each APDU.
+    envelope: u16,
     open: bool,
     /// Whether the device leaves a synchronisation unanswered, as one
     /// that does not hold the key.
@@ -53,6 +55,10 @@ impl DeviceManagement for Recording {
 
     fn is_connected(&self) -> bool {
         self.open
+    }
+
+    fn envelope(&self) -> u16 {
+        self.envelope
     }
 
     async fn synchronize(&mut self) -> AccessResult<()> {
@@ -1224,4 +1230,51 @@ fn a_property_addressed_by_type_is_described_once_for_every_instance() {
         Session::descriptor_key(ObjectSelector::Index(1), 207),
         Session::descriptor_key(ObjectSelector::Index(2), 207)
     );
+}
+
+/// A secured connection on 40-octet frames carries 27 octets inside its
+/// envelope. The service is still chosen by the 40: an 18-octet
+/// security key table element is written by the object's type over the
+/// extended services, and the object is not
+/// looked for by index, which a device that refuses one object's type
+/// would end.
+#[test]
+fn a_secured_connection_chooses_its_service_by_the_frame_before_the_envelope() {
+    use crate::profile::BuiltinProfile;
+    use zweidraehte_ets_files::schema::LdCtrlWriteProp;
+
+    let write = LoadControl::LdCtrlWriteProp(LdCtrlWriteProp {
+        obj_type: Some(17),
+        prop_id: 53,
+        count: Some(1),
+        inline_data: Some("00".repeat(18)),
+        ..Default::default()
+    });
+    let master: MasterData = MASTER_DATA.parse().expect("fixture Master Data parses");
+    let profile = DeviceProfile::from_master_data(&master, "MV-07B0", 0, vec![BuiltinProfile::DataSecurity])
+        .expect("fixture profile resolves");
+
+    for (envelope, by_type) in [(13, true), (0, false)] {
+        let mut device = Recording { max_apdu: Some(27), envelope, ..Default::default() };
+        let outcome = futures_lite_block_on(execute(
+            &procedure(vec![write.clone()]),
+            &mut Image::new(),
+            &profile,
+            // PDT_GENERIC_18, as Master Data defines PID 53 of the
+            // security object.
+            &PropertyTypes { definitions: vec![(Some(17), 53, Some(0x22))] },
+            &mut device,
+            ExecutionOptions::default(),
+        ));
+
+        // Without the envelope the object is looked for, and this device
+        // has none of the type.
+        assert_eq!(outcome.is_ok(), by_type, "envelope {envelope}: {:?}", outcome.err());
+
+        let written = device.calls.iter().any(|call| call.starts_with("write Type { object_type: 17"));
+        assert_eq!(written, by_type, "envelope {envelope}: {:?}", device.calls);
+
+        let scanned = device.calls.iter().any(|call| call.contains("pid 1 "));
+        assert_eq!(scanned, !by_type, "envelope {envelope}: {:?}", device.calls);
+    }
 }

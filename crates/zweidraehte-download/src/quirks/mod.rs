@@ -86,6 +86,15 @@ pub enum Quirk {
     /// function of the first application object (PID 52, argument 10h or
     /// 04h). The device does not restart for it and stays connected.
     MasterResetAsApplicationFunction,
+    /// A memory service carries at most 12 octets of memory, although the
+    /// device's mask has long memory services and its connection may
+    /// carry long frames. Every device on a mask without long memory
+    /// services is served so; these are on one that has them.
+    ShortMemoryServices,
+    /// A frame to the device is taken as sent although the bus reported
+    /// no acknowledgement for it: the device acts on frames it does not
+    /// acknowledge.
+    UnacknowledgedFramesAccepted,
 }
 
 // ================================================================================
@@ -396,6 +405,13 @@ mod tests {
         let unknown = Subject::of_product("something else", "MV-07B0");
         assert_eq!((unknown.manufacturer, unknown.application_number, unknown.application_version), (None, None, None));
         assert!(!catalog.select(&unknown).has(Quirk::StandardMemoryAfterFailedExtended));
+
+        // The two quirks of how a device is talked to on the bus.
+        let has = |id: &str, quirk| catalog.select(&Subject::of_product(id, "MV-07B0")).has(quirk);
+        assert!(has("M-0083_A-006A-10-1234", Quirk::ShortMemoryServices));
+        assert!(!has("M-0083_A-0068-10-1234", Quirk::ShortMemoryServices), "another program of the manufacturer");
+        assert!(has("M-0009_A-2077-11-0000", Quirk::UnacknowledgedFramesAccepted));
+        assert!(!has("M-0009_A-2079-11-0000", Quirk::UnacknowledgedFramesAccepted));
 
         // A rule may list the programs it is about by how their IDs begin.
         let never = |id: &str| catalog.select(&Subject::of_product(id, "MV-07B0")).has(Quirk::NeverReadSerialNumber);

@@ -95,6 +95,10 @@ pub struct PathCoupler {
     /// The keys the tool reaches the coupler itself under.
     pub tool_key: Option<[u8; 16]>,
     pub access_key: Option<u32>,
+    /// Known routing APDU limit, from an earlier task or the product declaration.
+    /// Query an unknown limit only when a connection through the coupler could use
+    /// extended frames.
+    pub routing_apdu: Option<u16>,
 }
 
 /// The couplers between the tool and the device, tool side first; empty
@@ -334,6 +338,8 @@ pub struct RouterFacts {
     pub features: CouplerFeatures,
     pub tool_key: Option<[u8; 16]>,
     pub access_key: Option<u32>,
+    /// See [`PathCoupler::routing_apdu`].
+    pub routing_apdu: Option<u16>,
 }
 
 /// Whether the project leaves open which segment of its line a tool at
@@ -450,6 +456,7 @@ pub fn communication_path_with<E>(
             segment_coupler: hop.role == RouterRole::Segment,
             tool_key: facts.tool_key,
             access_key: facts.access_key,
+            routing_apdu: facts.routing_apdu,
         });
     }
 
@@ -477,6 +484,7 @@ mod tests {
             segment_coupler: false,
             tool_key: None,
             access_key: None,
+            routing_apdu: None,
         }
     }
 

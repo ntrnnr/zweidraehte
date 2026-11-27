@@ -534,11 +534,7 @@ impl DeviceConnection {
     /// the object identity and function-property payload here prevents each
     /// programming entry point from spelling the protocol record itself.
     pub async fn enable_security_mode(&mut self) -> Result<()> {
-        let security_mode = PropertyAddress::Extended {
-            object_type: InterfaceObjectType::Security,
-            object_instance: 1,
-            property_id: pid::security::SECURITY_MODE,
-        };
+        let security_mode = PropertyAddress::extended(InterfaceObjectType::Security, 1, pid::security::SECURITY_MODE)?;
 
         let result = self.function_property_command(security_mode, &[0, 0, 1]).await?;
         if result.return_code != 0 {

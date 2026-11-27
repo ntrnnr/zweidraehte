@@ -46,14 +46,17 @@ pub async fn reset_device<D: DeviceManagement>(
     device: &mut D,
     request: ResetRequest<'_>,
     state: &DeviceProgrammingState,
-) -> Result<(), LoadError> {
+) -> super::TaskOutcome<()> {
     if let Some(reason) = request.device.programmability.unreachable() {
-        return Err(crate::BuildError::Unprogrammable(reason).into());
+        return super::TaskOutcome::unsent(Err(crate::BuildError::Unprogrammable(reason).into()));
     }
+
+    super::prepare_bus(device, &request.device.product_quirks()).await;
 
     let mut bounded =
         path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device.max_apdu, false);
     let result = reset(&mut bounded, request, state).await;
+    let coupler_lengths = bounded.take_reported();
 
     // A failed reset leaves the device's connection closed, as a completed
     // one does.
@@ -61,7 +64,7 @@ pub async fn reset_device<D: DeviceManagement>(
         let _ = device.disconnect().await;
     }
 
-    result
+    super::TaskOutcome { result, coupler_lengths }
 }
 
 async fn reset<D: DeviceManagement>(

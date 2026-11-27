@@ -83,19 +83,23 @@ pub async fn read_device<D: DeviceManagement>(
     device: &mut D,
     request: ReadRequest<'_>,
     state: &DeviceProgrammingState,
-) -> Result<Vec<AdjustedParameter>, LoadError> {
+) -> super::TaskOutcome<Vec<AdjustedParameter>> {
     if let Some(reason) = request.device.programmability.unreachable() {
-        return Err(crate::BuildError::Unprogrammable(reason).into());
+        return super::TaskOutcome::unsent(Err(crate::BuildError::Unprogrammable(reason).into()));
     }
 
     let adjustable = adjustable_parameters(request.device);
     if adjustable.is_empty() {
-        return Ok(Vec::new());
+        return super::TaskOutcome::unsent(Ok(Vec::new()));
     }
+
+    super::prepare_bus(device, &request.device.product_quirks()).await;
 
     let mut bounded =
         path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device.max_apdu, false);
     let result = read(&mut bounded, request, state, &adjustable).await;
+
+    let coupler_lengths = bounded.take_reported();
 
     // A failed read leaves the device's connection closed, as a completed
     // one does.
@@ -103,7 +107,7 @@ pub async fn read_device<D: DeviceManagement>(
         let _ = device.disconnect().await;
     }
 
-    result
+    super::TaskOutcome { result, coupler_lengths }
 }
 
 /// Select adjustable parameters from the first application in storage order when the

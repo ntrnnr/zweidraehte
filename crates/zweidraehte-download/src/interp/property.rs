@@ -185,7 +185,7 @@ impl<D: DeviceManagement> Target<'_, D> {
         // every lookup and the description cached by index.
         let target = match object {
             ObjectSelector::Type { object_type, occurrence }
-                if self.max_apdu() <= 15 || !self.profile.supports_property_extended_services() =>
+                if self.service_apdu() <= 15 || !self.profile.supports_property_extended_services() =>
             {
                 let indexed = ObjectSelector::Index(self.locate(object_type, occurrence).await?);
                 if let Some(pdt) = self.known_pdt(indexed, pid) {
@@ -276,7 +276,7 @@ impl<D: DeviceManagement> Target<'_, D> {
     pub(super) fn extended_property(&self, object: ObjectSelector, width: u16) -> bool {
         matches!(object, ObjectSelector::Type { .. })
             && self.profile.supports_property_extended_services()
-            && (width == 0 || self.max_apdu() > width + 9)
+            && (width == 0 || self.service_apdu() > width + 9)
     }
 
     /// The element width a type-addressed transfer is sized with. Every
@@ -614,7 +614,7 @@ async fn call_function<D: DeviceManagement>(
 ) -> Outcome<Vec<u8>> {
     let extended = matches!(object, ObjectSelector::Type { .. })
         && context.target.profile.supports_property_extended_services()
-        && context.target.max_apdu() > 15;
+        && context.target.service_apdu() > 15;
 
     let target = if extended { object } else { ObjectSelector::Index(context.target.indexed(object).await?) };
 

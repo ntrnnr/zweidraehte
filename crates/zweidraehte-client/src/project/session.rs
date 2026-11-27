@@ -483,6 +483,7 @@ impl ProjectCommissioningSession {
                     Some(fdsk) => self.persist_supplied_fdsk(&id, fdsk),
                     None => Ok(()),
                 })
+                .and_then(|()| self.persist_coupler_lengths(&outcome.coupler_lengths))
                 .and_then(|()| {
                     // Commissioning security may have raised the device's sending
                     // sequence number; its receivers' floors follow it.
@@ -612,8 +613,44 @@ impl ProjectCommissioningSession {
         self.inspect(|store| {
             let planner = ProjectPlanner::for_store(store.authored(), store, inputs.products, inputs.keyring)
                 .with_master_data(inputs.master_data);
-            super::path::communication_path(store.authored(), &planner, interface, &planned.id)
+
+            // What couplers told earlier tasks they pass on is not asked
+            // for again.
+            let none = BTreeMap::new();
+            let reported = store.state().map_or(&none, |state| &state.routing_apdu_lengths);
+            super::path::communication_path(store.authored(), &planner, interface, &planned.id, reported)
         })?
+    }
+
+    /// Save each reported APDU limit against the coupler's project device. Skip
+    /// unmapped addresses and avoid writing a duplicate journal entry for an
+    /// unchanged limit.
+    pub(super) fn persist_coupler_lengths(&self, lengths: &[(IndividualAddress, u16)]) -> Result<()> {
+        if lengths.is_empty() {
+            return Ok(());
+        }
+
+        let mut store = self.store.lock().map_err(|_| Error::ProjectStorePoisoned)?;
+
+        for (address, length) in lengths {
+            let Some(device) = store
+                .authored()
+                .devices
+                .iter()
+                .find(|(_, device)| device.address == *address)
+                .map(|(id, _)| id.to_string())
+            else {
+                continue;
+            };
+
+            if store.state().and_then(|state| state.routing_apdu_lengths.get(&device)) == Some(length) {
+                continue;
+            }
+
+            store.record(ProjectEvent::ObserveRoutingApduLength { device, length: *length })?;
+        }
+
+        Ok(())
     }
 
     /// Replan the device using the latest journal, preserving its task and
@@ -730,16 +767,24 @@ async fn run(
         }
         ProjectTask::Reset => {
             let request = ResetRequest::new(&configured, &master_data, path);
-            let result = zweidraehte_download::reset_device(&mut device, request, &state).await;
+            let reset = zweidraehte_download::reset_device(&mut device, request, &state).await;
 
             // The device restarts with what it holds, so the state it
             // started from is the state it is left in.
-            LoadOutcome { state, warnings: Vec::new(), supplied_access_key: None, supplied_fdsk: None, result }
+            LoadOutcome {
+                state,
+                warnings: Vec::new(),
+                supplied_access_key: None,
+                supplied_fdsk: None,
+                coupler_lengths: reset.coupler_lengths,
+                result: reset.result,
+            }
         }
         ProjectTask::Compare => {
             let request = CompareRequest::new(&configured, &master_data, path);
+            let compared = zweidraehte_download::compare_device(&mut device, request, &state).await;
 
-            let result = match zweidraehte_download::compare_device(&mut device, request, &state).await {
+            let result = match compared.result {
                 Ok(found) => {
                     findings.comparison = Some(found);
                     Ok(())
@@ -748,12 +793,20 @@ async fn run(
             };
 
             // Nothing was written: the device is left as it was found.
-            LoadOutcome { state, warnings: Vec::new(), supplied_access_key: None, supplied_fdsk: None, result }
+            LoadOutcome {
+                state,
+                warnings: Vec::new(),
+                supplied_access_key: None,
+                supplied_fdsk: None,
+                coupler_lengths: compared.coupler_lengths,
+                result,
+            }
         }
         ProjectTask::Info => {
             let request = InfoRequest::new(&configured, &master_data, path);
+            let asked = zweidraehte_download::device_info(&mut device, request, &state).await;
 
-            let result = match zweidraehte_download::device_info(&mut device, request, &state).await {
+            let result = match asked.result {
                 Ok(found) => {
                     findings.info = Some(found);
                     Ok(())
@@ -762,12 +815,20 @@ async fn run(
             };
 
             // Nothing was written here either.
-            LoadOutcome { state, warnings: Vec::new(), supplied_access_key: None, supplied_fdsk: None, result }
+            LoadOutcome {
+                state,
+                warnings: Vec::new(),
+                supplied_access_key: None,
+                supplied_fdsk: None,
+                coupler_lengths: asked.coupler_lengths,
+                result,
+            }
         }
         ProjectTask::Read => {
             let request = ReadRequest::new(&configured, &master_data, path);
+            let read_out = zweidraehte_download::read_device(&mut device, request, &state).await;
 
-            let result = match zweidraehte_download::read_device(&mut device, request, &state).await {
+            let result = match read_out.result {
                 Ok(read) => {
                     findings.adjusted = Some(read_parameters(product, &configured, read));
                     Ok(())
@@ -782,6 +843,7 @@ async fn run(
                 warnings: Vec::new(),
                 supplied_access_key: None,
                 supplied_fdsk: None,
+                coupler_lengths: read_out.coupler_lengths,
                 result,
             }
         }

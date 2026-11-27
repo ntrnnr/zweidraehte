@@ -970,6 +970,49 @@ async fn foreign_negative_confirmation_cannot_fail_our_exchange() {
     drop(device.await.expect("mock completes"));
 }
 
+#[cfg(feature = "download")]
+#[tokio::test(start_paused = true)]
+async fn a_device_known_not_to_acknowledge_its_frames_is_connected_and_written_all_the_same() {
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+
+    // A connect the interface confirms negatively fails, as for any device.
+    let device = tokio::spawn(async move {
+        let connect = mock.recv().await;
+        mock.reject(&connect);
+
+        mock
+    });
+
+    assert!(matches!(bus.connect_device(device_ia()).await, Err(Error::TransportConnectFailed(_))));
+
+    let mut mock = device.await.expect("mock completes");
+
+    // Told that this device acts on frames it does not acknowledge, the
+    // bus takes its connection's frames as sent. Whether the device got
+    // them shows as ever, by its own acknowledgement on the connection.
+    bus.accept_unacknowledged(device_ia()).await;
+
+    let device = tokio::spawn(async move {
+        let connect = mock.recv().await;
+
+        assert_eq!(KnxMessageBuffer::from_buffer(connect.as_slice()).get_tpci(), Some(Tpci::Connect));
+
+        mock.reject(&connect);
+        let request = mock.recv().await;
+        mock.reject(&request);
+        bus_ack(&mock, 0);
+
+        mock
+    });
+
+    let mut connection = bus.connect_device(device_ia()).await.expect("the connection opens");
+    connection
+        .memory_write(MemorySpace::Standard, 0x100, &[1], WriteCheck::Acknowledged)
+        .await
+        .expect("the device's own acknowledgement completes the write");
+    drop(device.await.expect("mock completes"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn tool_key_write_uses_old_key_for_request_and_new_key_for_response_and_reconnect() {
     const NEW_KEY: [u8; 16] = [0x5A; 16];

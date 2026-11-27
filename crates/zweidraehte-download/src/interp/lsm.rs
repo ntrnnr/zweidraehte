@@ -181,9 +181,9 @@ async fn property_mapped<D: DeviceManagement>(context: &mut Context<'_, '_, D>, 
     // machines, and any machine on a standard frame, take a control write
     // at their (located) index.
     let function = match object {
-        ObjectSelector::Type { object_type: SECURITY_OBJECT, .. } => context.target.max_apdu() >= 16,
+        ObjectSelector::Type { object_type: SECURITY_OBJECT, .. } => context.target.service_apdu() >= 16,
         ObjectSelector::Type { .. } => {
-            context.target.profile.supports_property_extended_services() && context.target.max_apdu() >= 16
+            context.target.profile.supports_property_extended_services() && context.target.service_apdu() >= 16
         }
         ObjectSelector::Index(_) => false,
     };

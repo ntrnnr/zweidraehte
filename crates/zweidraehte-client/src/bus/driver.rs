@@ -165,6 +165,10 @@ pub(crate) enum BusCommand {
     },
     /// Close the transport connection.
     TlClose { connection: ConnectionId, tx: oneshot::Sender<Result<()>> },
+    /// Take connected frames to `dest` as sent although the interface
+    /// confirmed them negatively, for as long as the bus is open: the
+    /// device there acts on frames it does not acknowledge.
+    AcceptUnacknowledged { dest: IndividualAddress, tx: oneshot::Sender<()> },
     /// Register or replace a device's Data Secure keyring entry.
     SetDeviceSecurity { ia: IndividualAddress, entry: SecurityEntry, tx: oneshot::Sender<()> },
     /// Move a device entry after serial-number IA assignment.
@@ -371,6 +375,9 @@ pub(crate) struct BusTask<C: KnxConnector> {
     /// The S-A_Sync in flight, for the transport connection or the
     /// connectionless session.
     tl_sync: Option<SyncPending>,
+    /// Devices that act on connected frames even when the interface reports a
+    /// negative confirmation.
+    unacknowledged_accepted: Vec<IndividualAddress>,
 }
 
 impl<C: KnxConnector> BusTask<C> {
@@ -395,6 +402,7 @@ impl<C: KnxConnector> BusTask<C> {
             tl_entry: None,
             connectionless: None,
             tl_sync: None,
+            unacknowledged_accepted: Vec::new(),
         }
     }
 
@@ -584,6 +592,14 @@ impl<C: KnxConnector> BusTask<C> {
 
             BusCommand::ConnectionlessClose { tx } => {
                 self.close_connectionless();
+
+                let _ = tx.send(());
+            }
+
+            BusCommand::AcceptUnacknowledged { dest, tx } => {
+                if !self.unacknowledged_accepted.contains(&dest) {
+                    self.unacknowledged_accepted.push(dest);
+                }
 
                 let _ = tx.send(());
             }
@@ -866,7 +882,19 @@ impl<C: KnxConnector> BusTask<C> {
     /// L_Data.con: the interface's confirmation of a frame we sent.
     async fn handle_confirmation(&mut self, internal: &[u8]) -> Result<()> {
         let msg = KnxMessageBuffer::from_buffer(internal);
-        let negative = (internal[offsets::MSG_CONTROL] & 0x01) != 0;
+        let mut negative = (internal[offsets::MSG_CONTROL] & 0x01) != 0;
+
+        // A device known to act on frames it does not acknowledge has its
+        // connection's frames taken as sent. Only the transport
+        // connection to it: whether it answers is then for the transport
+        // layer's own timers to find out, as for any frame that was sent.
+        if negative
+            && matches!(msg.get_tpci(), Some(Tpci::Connect | Tpci::DataConnected(_)))
+            && self.unacknowledged_accepted.contains(&self.tl.remote_addr)
+            && msg.get_dest_addr() == DestinationAddress::Individual(self.tl.remote_addr)
+        {
+            negative = false;
+        }
 
         // A confirmed T_Connect is the state machine's E19/E20 (the
         // N_Data_Individual.con for our T_CONNECT_REQ_PDU).

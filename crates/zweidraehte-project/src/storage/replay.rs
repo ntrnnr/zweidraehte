@@ -65,6 +65,9 @@ impl MutableProjectState {
 
                 self.inconsistent_devices.sort();
             }
+            ProjectEvent::ObserveRoutingApduLength { device, length } => {
+                self.routing_apdu_lengths.insert(device.clone(), *length);
+            }
             ProjectEvent::BeginRecovery => self.recovery_required = true,
             ProjectEvent::CompleteRecovery => self.recovery_required = false,
         }
@@ -99,6 +102,35 @@ mod tests {
 
         assert!(state.validate_event(&record(vec![group_key(7)])).is_ok());
         assert!(state.validate_event(&record(vec![group_key(8)])).is_err());
+    }
+
+    #[test]
+    fn a_couplers_last_report_of_what_it_passes_on_stands() {
+        let mut state = MutableProjectState::new("state".into());
+        let observe = |length| ProjectEvent::ObserveRoutingApduLength { device: "coupler".into(), length };
+        state.apply(&observe(254));
+        state.apply(&observe(55));
+
+        assert_eq!(state.routing_apdu_lengths.get("coupler"), Some(&55));
+
+        // It makes no programming record: nothing is known to be loaded
+        // into a coupler that was only asked.
+        assert!(state.programming("coupler").is_none());
+
+        // A state written before couplers were remembered has none.
+        let mut encoded = serde_json::to_value(MutableProjectState::new("old".into())).expect("state serializes");
+        assert!(encoded.get("routing_apdu_lengths").is_none());
+
+        encoded.as_object_mut().expect("a state is an object").remove("routing_apdu_lengths");
+
+        let decoded: MutableProjectState = serde_json::from_value(encoded).expect("an older state reads");
+
+        assert!(decoded.routing_apdu_lengths.is_empty());
+
+        // And the event reads back as it is journaled.
+        let journaled = serde_json::to_string(&observe(55)).expect("the event serializes");
+        assert_eq!(journaled, r#"{"event":"observe_routing_apdu_length","device":"coupler","length":55}"#);
+        assert_eq!(serde_json::from_str::<ProjectEvent>(&journaled).expect("the event reads"), observe(55));
     }
 
     #[test]

@@ -10,8 +10,10 @@
 //! reset, is downloaded as it is.
 
 use super::LoadRequest;
+use super::network::device_domains;
 use crate::access::{Credential, DeviceManagement, ObjectSelector};
 use crate::interp::{PropertyTypes, Session, Target};
+use crate::path::{Domain, Medium};
 
 /// The router object and its coupler type property.
 const ROUTER: u16 = 6;
@@ -30,8 +32,8 @@ pub(super) async fn verify_coupler_type<D: DeviceManagement>(
     credential: &Credential,
 ) -> bool {
     // Only couplers can be reset into another type, and only secure-capable
-    // products offer the reset. A coupler at a line's address zero, or a
-    // line coupler joining an open-medium domain, keeps the type it has.
+    // products offer the reset. A coupler at a line's address zero keeps
+    // the type it has.
     let configured = request.device;
 
     let Some(application) = configured.applications.first() else { return false };
@@ -53,12 +55,22 @@ pub(super) async fn verify_coupler_type<D: DeviceManagement>(
         return false;
     }
 
+    // A coupler that serves no sub-segment is a line coupler where both of
+    // its sides are twisted pair. One with another medium on either side
+    // (an open-medium line, or the KNX/IP side of a KNXnet/IP router) has
+    // no such type to run as and keeps what it holds.
     let expected = if configured.topology.segment_coupler.is_some() {
         SEGMENT_COUPLER
-    } else if configured.topology.domain_address.is_none() {
-        LINE_COUPLER
     } else {
-        return false;
+        let domains = device_domains(configured, Some(&profile));
+
+        let twisted_pair = |domain: &Domain| domain.medium == Medium::Tp1;
+
+        if !twisted_pair(&domains.domain) || !domains.second.as_ref().is_none_or(twisted_pair) {
+            return false;
+        }
+
+        LINE_COUPLER
     };
 
     let Ok(facts) = device.connect(!request.authorizes(), credential).await else {

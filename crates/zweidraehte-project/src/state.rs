@@ -240,6 +240,16 @@ pub struct MutableProjectState {
     pub programming: BTreeMap<String, DeviceProgrammingRecord>,
     #[serde(default)]
     pub inconsistent_devices: Vec<String>,
+    /// How long an APDU each coupler passes on, by project device, as the
+    /// coupler last reported: when it was loaded, or when it was asked on
+    /// the way to a device behind it. A task that passes a coupler listed
+    /// here does not ask it again.
+    ///
+    /// Kept beside the programming records and not in them: a coupler
+    /// that was only asked has no record, and a record with nothing loaded
+    /// would say something about it that nobody found out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub routing_apdu_lengths: BTreeMap<String, u16>,
 }
 
 impl MutableProjectState {
@@ -253,6 +263,7 @@ impl MutableProjectState {
             devices: BTreeMap::new(),
             programming: BTreeMap::new(),
             inconsistent_devices: Vec::new(),
+            routing_apdu_lengths: BTreeMap::new(),
         }
     }
 
@@ -291,6 +302,13 @@ pub enum ProjectEvent {
     },
     MarkInconsistent {
         devices: Vec<String>,
+    },
+    /// The coupler `device` reported how long an APDU it passes on. The
+    /// last report stands: a coupler may be replaced by one that passes
+    /// on less.
+    ObserveRoutingApduLength {
+        device: String,
+        length: u16,
     },
     BeginRecovery,
     CompleteRecovery,

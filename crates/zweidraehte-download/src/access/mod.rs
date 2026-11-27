@@ -292,6 +292,31 @@ pub trait DeviceManagement {
         None
     }
 
+    /// Size in bytes of the security envelope added to a service APDU, or zero for
+    /// plaintext. Connection capabilities report the size available inside the
+    /// envelope.
+    fn envelope(&self) -> u16 {
+        0
+    }
+
+    /// Carry at most `octets` of memory in one memory service, on the open
+    /// connection and every later one, however long a frame they carry;
+    /// `None` lifts the limit. A task says this once it knows the device:
+    /// a device whose mask has no long memory services answers them
+    /// wrongly although its connection may carry long frames for other
+    /// services, and so do a few products on masks that have them.
+    ///
+    /// It is the implementation's to honour because the implementation
+    /// splits a transfer into services. The default splits as before.
+    fn limit_memory_services(&mut self, _octets: Option<u16>) {}
+
+    /// Take a frame to this device as sent although the bus reported no
+    /// acknowledgement for it, from now on. A few products do not
+    /// acknowledge frames they nevertheless act on; without this their
+    /// connection fails as it opens. Said before the first connection.
+    /// The default changes nothing.
+    async fn accept_unacknowledged_frames(&mut self) {}
+
     /// Query `coupler` using plaintext management while keeping the target's
     /// transport connection open. The default implementation provides no coupler
     /// access.

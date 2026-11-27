@@ -287,6 +287,16 @@ impl KnxBus {
         ))
     }
 
+    /// Take connected frames to the device at `addr` as sent although the
+    /// interface reports them unacknowledged, for as long as this bus is
+    /// open. For the few products that act on frames they do not
+    /// acknowledge: a connection to one fails as it opens otherwise.
+    #[cfg(feature = "download")]
+    pub(crate) async fn accept_unacknowledged(&self, addr: IndividualAddress) {
+        // A bus whose task is gone fails the connect that follows.
+        let _ = driver::request(&self.cmd_tx, |tx| BusCommand::AcceptUnacknowledged { dest: addr, tx }).await;
+    }
+
     /// Network-management operations (NM_*: programming-mode addressing,
     /// scanning, connectionless management).
     pub fn network_management(&self) -> NetworkManagement<'_> {

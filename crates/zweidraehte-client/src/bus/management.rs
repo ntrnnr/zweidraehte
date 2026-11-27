@@ -63,6 +63,17 @@ impl PropertyAddress {
         Ok(Self::Indexed { object_index, property_id })
     }
 
+    /// Extended addressing of a property by its object's type and
+    /// one-based instance. The instance and the property identifier are
+    /// twelve bits each on the wire and no object has instance zero, so
+    /// anything else is refused here, where the address is made, rather
+    /// than by the service that would have to send it.
+    pub fn extended(object_type: InterfaceObjectType, object_instance: u16, property_id: u16) -> Result<Self> {
+        validate_extended_target(object_instance, property_id)?;
+
+        Ok(Self::Extended { object_type, object_instance, property_id })
+    }
+
     /// Bytes of a property request's APDU that precede its data.
     pub const fn overhead(self) -> u16 {
         match self {

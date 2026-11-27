@@ -229,10 +229,12 @@ pub async fn compare_device<D: DeviceManagement>(
     device: &mut D,
     request: CompareRequest<'_>,
     state: &DeviceProgrammingState,
-) -> Result<Comparison, LoadError> {
+) -> super::TaskOutcome<Comparison> {
     if let Some(reason) = request.device.programmability.unreachable() {
-        return Err(crate::BuildError::Unprogrammable(reason).into());
+        return super::TaskOutcome::unsent(Err(crate::BuildError::Unprogrammable(reason).into()));
     }
+
+    super::prepare_bus(device, &request.device.product_quirks()).await;
 
     // The connection is bounded by the path as a load's is. No frame
     // length is demanded beforehand: a comparison sends nothing long, and
@@ -240,6 +242,7 @@ pub async fn compare_device<D: DeviceManagement>(
     let mut bounded =
         path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device.max_apdu, false);
     let result = compare(&mut bounded, request, state).await;
+    let coupler_lengths = bounded.take_reported();
 
     // A failed comparison leaves the device's connection closed, as a
     // completed one does.
@@ -247,7 +250,7 @@ pub async fn compare_device<D: DeviceManagement>(
         let _ = device.disconnect().await;
     }
 
-    result
+    super::TaskOutcome { result, coupler_lengths }
 }
 
 async fn compare<D: DeviceManagement>(

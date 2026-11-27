@@ -340,6 +340,7 @@ fn a_journaled_load_makes_the_device_current_and_an_unload_makes_it_stale_again(
         warnings: Vec::new(),
         supplied_access_key: None,
         supplied_fdsk: None,
+        coupler_lengths: Vec::new(),
         result: Ok(()),
     };
     persistence::record_outcome(&session.store, planned, &outcome).expect("journaled");
@@ -356,6 +357,7 @@ fn a_journaled_load_makes_the_device_current_and_an_unload_makes_it_stale_again(
         warnings: Vec::new(),
         supplied_access_key: None,
         supplied_fdsk: None,
+        coupler_lengths: Vec::new(),
         result: Err(LoadError::Unsupported("fixture failure".into())),
     };
     persistence::record_outcome(&session.store, &parameters.devices()[0], &failed).expect("journaled");
@@ -371,6 +373,7 @@ fn a_journaled_load_makes_the_device_current_and_an_unload_makes_it_stale_again(
         warnings: Vec::new(),
         supplied_access_key: None,
         supplied_fdsk: None,
+        coupler_lengths: Vec::new(),
         result: Ok(()),
     };
     persistence::record_outcome(&session.store, &unload.devices()[0], &unloaded).expect("journaled");
@@ -428,6 +431,7 @@ fn a_restart_names_no_part_and_leaves_the_record_as_it_was() {
             warnings: Vec::new(),
             supplied_access_key: None,
             supplied_fdsk: None,
+            coupler_lengths: Vec::new(),
             result,
         };
         persistence::record_outcome(&session.store, planned, &outcome).expect("nothing to journal");
@@ -451,6 +455,7 @@ fn a_restart_names_no_part_and_leaves_the_record_as_it_was() {
         warnings: Vec::new(),
         supplied_access_key: None,
         supplied_fdsk: None,
+        coupler_lengths: Vec::new(),
         result: Ok(()),
     };
     persistence::record_outcome(&session.store, &update.devices()[0], &outcome).expect("journaled");
@@ -463,6 +468,7 @@ fn a_restart_names_no_part_and_leaves_the_record_as_it_was() {
         warnings: Vec::new(),
         supplied_access_key: None,
         supplied_fdsk: None,
+        coupler_lengths: Vec::new(),
         result: Err(LoadError::Unsupported("fixture failure".into())),
     };
     persistence::record_outcome(&session.store, &restart.devices()[0], &failed).expect("nothing to journal");
@@ -528,6 +534,7 @@ fn a_comparison_is_planned_like_an_application_load_and_records_nothing() {
             warnings: Vec::new(),
             supplied_access_key: None,
             supplied_fdsk: None,
+            coupler_lengths: Vec::new(),
             result,
         };
         persistence::record_outcome(&session.store, planned, &outcome).expect("nothing to journal");
@@ -550,6 +557,7 @@ fn a_comparison_is_planned_like_an_application_load_and_records_nothing() {
         warnings: Vec::new(),
         supplied_access_key: None,
         supplied_fdsk: None,
+        coupler_lengths: Vec::new(),
         result: Ok(()),
     };
     persistence::record_outcome(&session.store, planned, &outcome).expect("nothing to journal");
@@ -643,6 +651,7 @@ fn a_recorded_differential_image_is_what_the_next_task_starts_from() {
         warnings: Vec::new(),
         supplied_access_key: None,
         supplied_fdsk: None,
+        coupler_lengths: Vec::new(),
         result: Ok(()),
     };
     persistence::record_outcome(&session.store, &first.devices()[0], &outcome).expect("journaled");
@@ -676,6 +685,7 @@ fn a_recorded_differential_image_is_what_the_next_task_starts_from() {
         warnings: Vec::new(),
         supplied_access_key: None,
         supplied_fdsk: None,
+        coupler_lengths: Vec::new(),
         result: Ok(()),
     };
     persistence::record_outcome(&session.store, &again.devices()[0], &outcome).expect("journaled");
@@ -759,4 +769,28 @@ fn a_device_access_key_wins_over_the_projects_and_a_granted_key_is_kept() {
             assert_eq!(keys.read(&id, None).expect("key reads").expect("key exists").value.as_slice(), fdsk);
         })
         .expect("store");
+
+    // What a coupler reported it passes on is kept with the project device
+    // at its address, without a programming record of its own, and its
+    // last report stands. A report from an address the project places no
+    // device at has nowhere to go.
+    let address = fixture.project.devices[&id].address;
+    let lengths = || {
+        session
+            .inspect(|store| store.state().map(|state| state.routing_apdu_lengths.clone()).unwrap_or_default())
+            .expect("store")
+    };
+    let record = || {
+        session.inspect(|store| store.state().and_then(|state| state.programming("receiver").cloned())).expect("store")
+    };
+    let recorded = record();
+
+    session.persist_coupler_lengths(&[(address, 100), (IndividualAddress::new(9, 9, 9), 60)]).expect("kept");
+
+    assert_eq!(lengths(), BTreeMap::from([("receiver".to_owned(), 100)]));
+
+    session.persist_coupler_lengths(&[(address, 55)]).expect("kept");
+
+    assert_eq!(lengths(), BTreeMap::from([("receiver".to_owned(), 55)]));
+    assert_eq!(record(), recorded);
 }

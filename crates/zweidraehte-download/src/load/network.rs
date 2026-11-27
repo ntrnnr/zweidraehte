@@ -412,7 +412,10 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
 /// PL110, RF or KNX/IP domain, else the medium its mask names, and the IP
 /// side of a KNXnet/IP router as its second domain.
 // TODO: the segment's medium from the topology rather than the mask.
-fn device_domains(device: &crate::provider::Device, profile: Option<&crate::DeviceProfile>) -> DeviceDomains {
+pub(super) fn device_domains(
+    device: &crate::provider::Device,
+    profile: Option<&crate::DeviceProfile>,
+) -> DeviceDomains {
     let medium = match device.topology.domain_address {
         Some(DomainAddress::Pl(_)) => Medium::Pl110,
         Some(DomainAddress::Rf(_)) => Medium::Rf,

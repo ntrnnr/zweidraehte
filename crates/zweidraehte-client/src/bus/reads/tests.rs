@@ -70,9 +70,12 @@ async fn target_apdu_probe_uses_standard_capacity_on_bad_or_missing_values() {
             let BusCommand::TlRequest { frame, tx, .. } = rx.recv().await.expect("APDU probe") else {
                 panic!("property read");
             };
+
             let request = KnxMessageBuffer::from_buffer(frame);
             let header = PropertyValueHeader::parse(request.buf()).expect("property header");
+
             assert_eq!((header.object_idx, header.prop_id), (0, pid::device::MAX_APDU_LENGTH));
+
             let response = reply.map_or(Err(BusError::Timeout), |bytes| {
                 Ok(frames::build_individual_frame(
                     address,
@@ -86,6 +89,34 @@ async fn target_apdu_probe_uses_standard_capacity_on_bad_or_missing_values() {
             tx.send(response).expect("probe receiver");
         };
         let (limit, ()) = tokio::join!(connection.read_max_apdu(64), peer);
-        assert_eq!(limit, expected);
+
+        assert_eq!(limit.expect("the device's answer, or its silence"), expected);
     }
+}
+
+/// A device that says nothing of its APDU length, or refuses to, sends
+/// standard frames. A way to the device that failed is not an answer.
+#[tokio::test]
+async fn target_apdu_probe_tells_a_devices_refusal_from_a_lost_connection() {
+    let probe = async |failure: BusError| {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut connection =
+            DeviceConnection::new(IndividualAddress::new(1, 1, 10), tx, false, None, ConnectionId::TEST);
+        let peer = async {
+            let BusCommand::TlRequest { tx, .. } = rx.recv().await.expect("APDU probe") else {
+                panic!("property read");
+            };
+
+            tx.send(Err(failure)).expect("probe receiver");
+        };
+
+        tokio::join!(connection.read_max_apdu(64), peer).0
+    };
+
+    let refused = BusError::PropertyValueUnavailable { object_index: 0, property_id: pid::device::MAX_APDU_LENGTH };
+
+    assert!(matches!(probe(refused).await, Ok(15)));
+    assert!(matches!(probe(BusError::DeviceError(0x05)).await, Ok(15)));
+    assert!(matches!(probe(BusError::TransportClosed).await, Err(BusError::TransportClosed)));
+    assert!(matches!(probe(BusError::WorkerGone).await, Err(BusError::WorkerGone)));
 }

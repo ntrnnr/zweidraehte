@@ -204,3 +204,22 @@ match = { programs = [
     "M-006C_A-0305-",
 ] }
 quirks = [{ kind = "master_reset_as_application_function" }]
+
+[[rule]]
+id = "short-memory-services"
+reason = "Devices running these programs are read and written 12 octets of memory at a time, although their mask has long memory services."
+match = { programs = [
+    "M-0083_A-0064-",
+    "M-0083_A-0065-",
+    "M-0083_A-0066-",
+    "M-0083_A-0067-",
+    "M-0083_A-006A-",
+    "M-0083_A-006B-",
+] }
+quirks = [{ kind = "short_memory_services" }]
+
+[[rule]]
+id = "unacknowledged-frames-accepted"
+reason = "Devices running these programs act on frames the bus reports as not acknowledged."
+match = { programs = ["M-0009_A-2077-", "M-0009_A-2078-"] }
+quirks = [{ kind = "unacknowledged_frames_accepted" }]

@@ -665,20 +665,25 @@ const ROUTING_LENGTH_RESOURCE: &str = r#"<Resource Name="MaxRoutingApduLength" A
 /// Load the fixture device behind `couplers`, tool side first, with
 /// `ceiling` as its project's APDU ceiling.
 fn load_behind(target: &mut Fake, couplers: &[IndividualAddress], ceiling: Option<u16>) -> LoadOutcome {
+    let path = CommunicationPath {
+        couplers: couplers.iter().map(|address| path_coupler(*address, Medium::Tp1, Medium::Tp1, true)).collect(),
+    };
+    load_past(target, &path, ceiling)
+}
+
+/// Load the fixture device at the end of `path`.
+fn load_past(target: &mut Fake, path: &CommunicationPath, ceiling: Option<u16>) -> LoadOutcome {
     let catalog = catalog("", ROUTING_LENGTH_RESOURCE);
     let mut configured = device(&catalog);
     configured.max_apdu = ceiling;
 
-    let path = CommunicationPath {
-        couplers: couplers.iter().map(|address| path_coupler(*address, Medium::Tp1, Medium::Tp1, true)).collect(),
-    };
     let request = LoadRequest {
         device: &configured,
         master_data: &catalog,
         options: DownloadOptions::APPLICATION,
         access_key: None,
         local: Domain::new(Medium::Tp1, None),
-        path: &path,
+        path,
         ip_routing: false,
     };
     block_on(load_device(target, &mut NoNetwork, request, DeviceProgrammingState::default(), &mut NoCallbacks))
@@ -686,6 +691,111 @@ fn load_behind(target: &mut Fake, couplers: &[IndividualAddress], ceiling: Optio
 
 const LINE_COUPLER: IndividualAddress = IndividualAddress::new(1, 2, 0);
 const SEGMENT_COUPLER: IndividualAddress = IndividualAddress::new(1, 1, 100);
+
+#[test]
+fn a_coupler_is_asked_once_and_for_all_not_once_a_task() {
+    let couplers = || {
+        Fake::new(0x0012)
+            .with_coupler(LINE_COUPLER, &[(58, &[0, 100])])
+            .with_coupler(SEGMENT_COUPLER, &[(58, &[0, 60])])
+    };
+    let path = |known: [Option<u16>; 2]| CommunicationPath {
+        couplers: [LINE_COUPLER, SEGMENT_COUPLER]
+            .into_iter()
+            .zip(known)
+            .map(|(address, routing_apdu)| PathCoupler {
+                routing_apdu,
+                ..path_coupler(address, Medium::Tp1, Medium::Tp1, true)
+            })
+            .collect(),
+    };
+
+    // A first task asks both and says what each reported.
+    let mut target = couplers();
+    target.max_apdu = 200;
+
+    let outcome = load_past(&mut target, &path([None, None]), None);
+    outcome.result.expect("the download completes");
+
+    assert_eq!(outcome.coupler_lengths, [(LINE_COUPLER, 100), (SEGMENT_COUPLER, 60)]);
+
+    // Handed that, the next task asks neither, is bounded as the first
+    // was, and has nothing new to report.
+    let mut target = couplers();
+    target.max_apdu = 200;
+
+    let outcome = load_past(&mut target, &path([Some(100), Some(60)]), None);
+
+    assert_eq!(target.path_calls(), ["limit 60"]);
+    assert_eq!(outcome.state.used_max_apdu, Some(60));
+    assert!(outcome.coupler_lengths.is_empty());
+
+    // One known coupler that already passes only standard frames spares
+    // asking the unknown one behind it, as it did within one task.
+    let mut target = couplers();
+    target.max_apdu = 200;
+
+    let outcome = load_past(&mut target, &path([None, Some(15)]), None);
+
+    assert_eq!(target.path_calls(), ["limit 15"]);
+    assert!(outcome.coupler_lengths.is_empty());
+
+    // A length no frame can have is no knowledge: the coupler is asked.
+    let mut target = couplers();
+    target.max_apdu = 200;
+
+    let outcome = load_past(&mut target, &path([Some(0), Some(60)]), None);
+    assert_eq!(outcome.coupler_lengths, [(LINE_COUPLER, 100)]);
+
+    // A coupler that cannot be reached, or is reached and fails to answer,
+    // bounds this task as before and is not reported: the next task asks
+    // it again.
+    let mut target = Fake::new(0x0012).with_coupler(SEGMENT_COUPLER, &[(58, &[0, 60])]);
+    target.max_apdu = 200;
+
+    let outcome = load_past(&mut target, &path([None, None]), None);
+    assert_eq!(outcome.coupler_lengths, [(SEGMENT_COUPLER, 60)]);
+}
+
+#[test]
+fn a_loaded_coupler_reports_what_it_passes_on_to_the_devices_behind_it() {
+    // The fixture as a coupler whose device object holds its routing
+    // length, loaded at its own address.
+    let catalog = coupler_catalog(ROUTING_LENGTH_RESOURCE);
+    let configured = coupler_device(&catalog, false);
+
+    let mut target = Fake::new(COUPLER_MASK);
+    target.properties.insert((0, 58), vec![0, 55]);
+
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::APPLICATION,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    let outcome = block_on(load_device(
+        &mut target,
+        &mut NoNetwork,
+        request,
+        DeviceProgrammingState::default(),
+        &mut NoCallbacks,
+    ));
+    outcome.result.expect("the download completes");
+
+    assert_eq!(outcome.coupler_lengths, [(configured.individual_address, 55)]);
+
+    // A device that is no coupler reports nothing, whatever it holds there.
+    let mut target = Fake::new(0x0012);
+    target.properties.insert((0, 58), vec![0, 55]);
+
+    let outcome = load_past(&mut target, &DIRECT, None);
+    outcome.result.expect("the download completes");
+
+    assert!(outcome.coupler_lengths.is_empty());
+}
 
 #[test]
 fn a_long_connection_is_bounded_by_what_each_coupler_on_its_way_passes() {
@@ -2687,6 +2797,7 @@ fn path_coupler(address: IndividualAddress, primary: Medium, secondary: Medium, 
         segment_coupler: false,
         tool_key: None,
         access_key: None,
+        routing_apdu: None,
     }
 }
 
@@ -3144,10 +3255,37 @@ fn an_rf_coupler_configured_online_from_another_medium_gets_its_domain_before_di
 /// A plain, secure-capable coupler whose router object (index 1) reports
 /// coupler type `running`, loaded as the line coupler it is configured as.
 fn load_coupler(running: u8) -> Fake {
-    let catalog = coupler_catalog("");
-    let configured = coupler_device(&catalog, true);
+    load_coupler_of_mask(COUPLER_MASK, running)
+}
 
-    let mut target = Fake::new(COUPLER_MASK);
+/// The same under `mask` in place of the fixture's coupler mask.
+fn load_coupler_of_mask(mask: u16, running: u8) -> Fake {
+    let of_mask = |xml: &str| {
+        as_coupler(xml)
+            .replace("MV-0920", &format!("MV-{mask:04X}"))
+            .replace(r#"MaskVersion="2336""#, &format!(r#"MaskVersion="{mask}""#))
+    };
+    let catalog: Arc<MasterData> = Arc::new(
+        of_mask(MASTER_DATA)
+            .replace("{features}", "")
+            .replace("{resources}", "")
+            .parse()
+            .expect("fixture Master Data parses"),
+    );
+    let product = ProductData::from_mtxml_str(
+        &of_mask(PRODUCT).replace("{options}", "").replace("{secure}", r#" IsSecureEnabled="true""#),
+    )
+    .expect("fixture product parses")
+    .bind_master_data(Arc::clone(&catalog))
+    .expect("fixture document binds");
+    let configured = Device::new(
+        &product,
+        InstallationConfiguration::new(IndividualAddress::new(1, 1, 23)),
+        &EncodedConfiguration::default(),
+        ResolvedKeyMaterial::default(),
+    )
+    .expect("fixture device normalizes");
+    let mut target = Fake::new(mask);
     target.properties.insert((0, 1), vec![0, 0]);
     target.properties.insert((1, 1), vec![0, 6]);
     target.properties.insert((1, 59), vec![running]);
@@ -3181,6 +3319,16 @@ fn a_coupler_running_as_another_coupler_type_is_reset_before_the_download() {
     let target = load_coupler(1);
     let calls = reconciliation(&target);
     assert_eq!(calls[calls.len() - check.len() - 1..], [&check[..], &["disconnect"]].concat());
+}
+
+/// A KNXnet/IP router has KNX/IP on its other side, so at a device
+/// address it is no line coupler of two twisted-pair lines: whatever
+/// coupler type it reports, it is not asked and not reset.
+#[test]
+fn a_coupler_with_another_medium_on_its_other_side_keeps_its_coupler_type() {
+    let target = load_coupler_of_mask(0x091A, 0);
+
+    assert!(!target.calls.iter().any(|call| call.contains("pid 59") || call.starts_with("master reset")));
 }
 
 #[test]
@@ -4740,7 +4888,9 @@ fn a_reset_restarts_the_device_under_the_key_it_was_left_with() {
 
     let mut target = Fake::new(0x0012);
     let request = ResetRequest::new(&configured, &catalog, &DIRECT);
-    block_on(reset_device(&mut target, request, &DeviceProgrammingState::default())).expect("the device restarts");
+    block_on(reset_device(&mut target, request, &DeviceProgrammingState::default()))
+        .result
+        .expect("the device restarts");
 
     assert_eq!(target.calls, ["credential plain", "connect", "restart", "disconnect"]);
 
@@ -4752,7 +4902,7 @@ fn a_reset_restarts_the_device_under_the_key_it_was_left_with() {
     let mut target = secure_target(true, Some(TOOL_KEY));
 
     let request = ResetRequest::new(&configured, &catalog, &DIRECT);
-    block_on(reset_device(&mut target, request, &state)).expect("the device restarts");
+    block_on(reset_device(&mut target, request, &state)).result.expect("the device restarts");
 
     let key = format!("credential key {:02x}", TOOL_KEY[0]);
     assert_eq!(target.calls, [key.as_str(), "connect", "synchronize", "master reset 1", "disconnect"]);
@@ -4760,7 +4910,7 @@ fn a_reset_restarts_the_device_under_the_key_it_was_left_with() {
     // A key the device does not hold ends the reset with its connection
     // closed and nothing sent.
     let mut target = secure_target(true, Some(FDSK));
-    let outcome = block_on(reset_device(&mut target, request, &state));
+    let outcome = block_on(reset_device(&mut target, request, &state)).result;
     assert!(matches!(outcome, Err(LoadError::Access(_))), "{outcome:?}");
     assert!(!target.open);
     assert!(!target.calls.iter().any(|call| call.contains("reset") || call == "restart"));
@@ -4780,7 +4930,7 @@ fn a_secured_reset_needs_a_way_that_carries_the_restarts_answer() {
     target.interface_apdu = 17;
 
     assert_eq!(
-        block_on(reset_device(&mut target, request, &state)),
+        block_on(reset_device(&mut target, request, &state)).result,
         Err(LoadError::InsufficientApduLength {
             available: 17,
             required: 18,
@@ -4791,7 +4941,7 @@ fn a_secured_reset_needs_a_way_that_carries_the_restarts_answer() {
 
     let mut target = secure_target(true, Some(TOOL_KEY));
     target.interface_apdu = 18;
-    block_on(reset_device(&mut target, request, &state)).expect("the device restarts");
+    block_on(reset_device(&mut target, request, &state)).result.expect("the device restarts");
 
     // A plain restart fits a standard frame.
     let plain = device(&catalog);
@@ -4799,7 +4949,41 @@ fn a_secured_reset_needs_a_way_that_carries_the_restarts_answer() {
     let mut target = Fake::new(0x0012);
     target.interface_apdu = 15;
     block_on(reset_device(&mut target, ResetRequest::new(&plain, &catalog, &DIRECT), &Default::default()))
+        .result
         .expect("the device restarts");
+}
+
+/// A task that records nothing else of the device still says what the
+/// couplers on its way reported, so that the next task need not ask them.
+#[test]
+fn a_task_that_only_asks_reports_the_couplers_on_its_way_too() {
+    let catalog = catalog("", ROUTING_LENGTH_RESOURCE);
+    let configured = device(&catalog);
+
+    let path = CommunicationPath { couplers: vec![path_coupler(LINE_COUPLER, Medium::Tp1, Medium::Tp1, true)] };
+    let behind_a_coupler = || {
+        let mut target = Fake::new(0x0012).with_coupler(LINE_COUPLER, &[(58, &[0, 100])]);
+        target.max_apdu = 200;
+
+        target
+    };
+
+    let state = DeviceProgrammingState::default();
+    let reported = [(LINE_COUPLER, 100)];
+
+    let reset =
+        block_on(reset_device(&mut behind_a_coupler(), ResetRequest::new(&configured, &catalog, &path), &state));
+    reset.result.expect("the device restarts");
+
+    assert_eq!(reset.coupler_lengths, reported);
+
+    let asked = block_on(device_info(&mut behind_a_coupler(), InfoRequest::new(&configured, &catalog, &path), &state));
+    assert_eq!(asked.coupler_lengths, reported);
+
+    let compared =
+        block_on(compare_device(&mut behind_a_coupler(), CompareRequest::new(&configured, &catalog, &path), &state));
+
+    assert_eq!(compared.coupler_lengths, reported);
 }
 
 // ================================================================================
@@ -4812,7 +4996,7 @@ fn compared(catalog: &Arc<MasterData>, product_options: &str, target: &mut Fake)
 
 fn compare_configured(configured: &Device, catalog: &Arc<MasterData>, target: &mut Fake) -> Comparison {
     let request = CompareRequest::new(configured, catalog, &DIRECT);
-    block_on(compare_device(target, request, &DeviceProgrammingState::default())).expect("the device answers")
+    block_on(compare_device(target, request, &DeviceProgrammingState::default())).result.expect("the device answers")
 }
 
 /// The fixture device with a one-octet parameter over each of the
@@ -5179,7 +5363,9 @@ fn a_couplers_filter_table_is_read_and_compared_where_the_coupler_filters_by_it(
             .expect("fixture device normalizes");
     let compare = |target: &mut Fake| {
         let request = CompareRequest::new(&configured, &catalog, &DIRECT);
-        block_on(compare_device(target, request, &DeviceProgrammingState::default())).expect("the device answers")
+        block_on(compare_device(target, request, &DeviceProgrammingState::default()))
+            .result
+            .expect("the device answers")
     };
     let table_reads = |target: &Fake| target.calls.iter().filter(|call| call.starts_with("read 0x200 ")).count();
 
@@ -5301,7 +5487,7 @@ const VOLTAGE_RESOURCE: &str = r#"<Resource Name="DeviceBusVoltage" Access="remo
 
 fn asked(catalog: &Arc<MasterData>, configured: &Device, target: &mut Fake) -> DeviceInfo {
     let request = InfoRequest::new(configured, catalog, &DIRECT);
-    block_on(device_info(target, request, &DeviceProgrammingState::default())).expect("the device answers")
+    block_on(device_info(target, request, &DeviceProgrammingState::default())).result.expect("the device answers")
 }
 
 /// The resources an info holds, by section.
@@ -5547,7 +5733,7 @@ fn a_device_is_read_for_what_its_user_may_have_set_where_its_product_asks_for_th
         target.memory.extend([(0x101, 0x5A), (0x102, 0xC7)]);
 
         let request = ReadRequest::new(configured, &catalog, &DIRECT);
-        let found = block_on(read_device(&mut target, request, &DeviceProgrammingState::default()));
+        let found = block_on(read_device(&mut target, request, &DeviceProgrammingState::default())).result;
         (found.expect("the device answers"), target.calls)
     };
 
@@ -5641,13 +5827,15 @@ fn hardware_without_an_individual_address_is_sent_nothing_by_any_task() {
     assert_eq!(unloaded.result, Err(refused()));
     assert_eq!(unloaded.state, loaded());
 
-    let reset = block_on(reset_device(&mut target, ResetRequest::new(&passive, &catalog, &DIRECT), &state));
+    let reset = block_on(reset_device(&mut target, ResetRequest::new(&passive, &catalog, &DIRECT), &state)).result;
     assert_eq!(reset, Err(refused()));
 
-    let compared = block_on(compare_device(&mut target, CompareRequest::new(&passive, &catalog, &DIRECT), &state));
+    let compared =
+        block_on(compare_device(&mut target, CompareRequest::new(&passive, &catalog, &DIRECT), &state)).result;
+
     assert_eq!(compared.err(), Some(refused()));
 
-    let asked = block_on(device_info(&mut target, InfoRequest::new(&passive, &catalog, &DIRECT), &state));
+    let asked = block_on(device_info(&mut target, InfoRequest::new(&passive, &catalog, &DIRECT), &state)).result;
     assert_eq!(asked.err(), Some(refused()));
     assert!(target.calls.is_empty(), "{:?}", target.calls);
 

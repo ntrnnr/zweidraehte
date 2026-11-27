@@ -14,9 +14,13 @@
 //! the tool sees its request go unanswered. An extended memory or property
 //! service that fails so is therefore repeated once over frames of
 //! [`FALLBACK_APDU`], which the connection then keeps.
-// TODO: carry what the project already knows a coupler to pass on (read by
-// an earlier load, or declared by its product) and hand what was read back
-// to the caller; every task asks every coupler anew.
+//!
+//! A coupler is asked once and for all, not once per task: what it
+//! reports goes back to the caller ([`super::LoadOutcome::coupler_lengths`]),
+//! who keeps it with the coupler and hands it in again
+//! ([`PathCoupler::routing_apdu`]), together with what a coupler's product
+//! declares. The tasks that record nothing else report the same
+//! ([`super::TaskOutcome::coupler_lengths`]).
 
 use std::collections::HashMap;
 
@@ -89,8 +93,13 @@ pub(super) struct Bounded<'a, D> {
     /// Additional upper bound on APDU size, applied even when the route supports
     /// longer frames.
     ceiling: Option<u16>,
-    /// What each coupler asked so far passes on.
+    /// Routing APDU limits by coupler, including prior project observations and
+    /// limits observed or assumed during this task.
     lengths: HashMap<IndividualAddress, u16>,
+    /// Routing APDU sizes actually reported during this task, in observation order.
+    /// Include the target when it reports a coupler limit. Assumed limits are local
+    /// to the task.
+    reported: Vec<(IndividualAddress, u16)>,
     /// Whether the tool reaches the device by radio, in the device's own RF
     /// domain, past whatever the project's topology puts between them: no
     /// coupler is asked then.
@@ -118,7 +127,16 @@ impl<'a, D: DeviceManagement> Bounded<'a, D> {
             couplers,
             master_data,
             ceiling,
-            lengths: HashMap::new(),
+            // What the project already knows a coupler to pass on is not
+            // asked for again. A length no frame can have is no knowledge.
+            lengths: couplers
+                .iter()
+                .filter_map(|coupler| {
+                    let known = coupler.routing_apdu.filter(|known| (STANDARD_APDU..=LONGEST_APDU).contains(known))?;
+                    Some((coupler.address, known))
+                })
+                .collect(),
+            reported: Vec::new(),
             by_radio,
             bound: true,
             carried: STANDARD_APDU,
@@ -213,7 +231,25 @@ impl<'a, D: DeviceManagement> Bounded<'a, D> {
 
         let length = self.coupler_length(facts).await;
         let _ = self.inner.disconnect_coupler().await;
+
+        if let Ok(length) = length {
+            self.report(coupler, length);
+        }
+
         length.unwrap_or(STANDARD_APDU)
+    }
+
+    /// Record the most recent routing APDU limit reported by `coupler` for later
+    /// tasks. This can include the target when it is itself a coupler.
+    pub(super) fn report(&mut self, coupler: IndividualAddress, length: u16) {
+        self.reported.retain(|(reported, _)| *reported != coupler);
+        self.reported.push((coupler, length));
+    }
+
+    /// Take the routing APDU limits learned during this task, indexed by coupler
+    /// address.
+    pub(super) fn take_reported(&mut self) -> Vec<(IndividualAddress, u16)> {
+        std::mem::take(&mut self.reported)
     }
 
     /// The routing length of the coupler that has just been reached. The
@@ -437,6 +473,10 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
         self.shortened
     }
 
+    fn envelope(&self) -> u16 {
+        self.inner.envelope()
+    }
+
     fn is_connected(&self) -> bool {
         self.inner.is_connected()
     }
@@ -571,6 +611,14 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
         self.carried = self.inner.limit_apdu(max_apdu);
         self.carried
+    }
+
+    fn limit_memory_services(&mut self, octets: Option<u16>) {
+        self.inner.limit_memory_services(octets);
+    }
+
+    async fn accept_unacknowledged_frames(&mut self) {
+        self.inner.accept_unacknowledged_frames().await;
     }
 
     async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {

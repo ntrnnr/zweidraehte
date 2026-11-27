@@ -70,6 +70,9 @@ pub struct BusDeviceManagement<'a> {
     verify_mode: bool,
     /// Upstream segment registration to renew between management services.
     registration: Option<&'a SegmentRegistration>,
+    /// Optional task-specific limit on memory bytes per service, in addition to the
+    /// frame-size limit.
+    memory_service_limit: Option<usize>,
 }
 
 impl<'a> BusDeviceManagement<'a> {
@@ -104,7 +107,15 @@ impl<'a> BusDeviceManagement<'a> {
             coupler: None,
             verify_mode: false,
             registration: None,
+            memory_service_limit: None,
         }
+    }
+
+    /// Maximum bytes per memory transfer in `space`, after applying frame and task
+    /// limits.
+    fn memory_chunk(&self, space: MemorySpace) -> usize {
+        let fitting = DeviceConnection::memory_payload(space, self.max_apdu).max(1);
+        self.memory_service_limit.map_or(fitting, |limit| fitting.min(limit.max(1)))
     }
 
     /// Compute the service APDU limit after accounting for the security envelope.
@@ -224,11 +235,12 @@ fn property_address(object: ObjectSelector, pid: u16) -> AccessResult<PropertyAd
             object_index: u8::try_from(index).map_err(|_| out_of_range())?,
             property_id: u8::try_from(pid).map_err(|_| out_of_range())?,
         },
-        ObjectSelector::Type { object_type, occurrence } => PropertyAddress::Extended {
-            object_type: InterfaceObjectType::from(object_type),
-            object_instance: occurrence.checked_add(1).ok_or_else(out_of_range)?,
-            property_id: pid,
-        },
+        ObjectSelector::Type { object_type, occurrence } => PropertyAddress::extended(
+            InterfaceObjectType::from(object_type),
+            occurrence.checked_add(1).ok_or_else(out_of_range)?,
+            pid,
+        )
+        .map_err(|_| out_of_range())?,
     })
 }
 
@@ -353,6 +365,14 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         Some(self.bus.assigned_address())
     }
 
+    fn limit_memory_services(&mut self, octets: Option<u16>) {
+        self.memory_service_limit = octets.map(usize::from);
+    }
+
+    async fn accept_unacknowledged_frames(&mut self) {
+        self.bus.accept_unacknowledged(self.address).await;
+    }
+
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
         self.frame_apdu = self.frame_apdu.min(max_apdu).max(SHORT_FRAME_APDU);
         self.max_apdu = self.carried();
@@ -438,7 +458,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         self.keep_registered().await;
 
         let space = memory_space(space, extended);
-        let chunk = DeviceConnection::memory_payload(space, self.max_apdu).max(1) as u32;
+        let chunk = self.memory_chunk(space) as u32;
         let connection = self.connection()?;
 
         if space == MemorySpace::FilterTable {
@@ -481,7 +501,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
             (true, false) => WriteCheck::ReadBack,
         };
 
-        let chunk = DeviceConnection::memory_payload(space, self.max_apdu).max(1);
+        let chunk = self.memory_chunk(space);
         let connection = self.connection()?;
 
         if space == MemorySpace::FilterTable {
@@ -813,5 +833,36 @@ mod tests {
         // failing says nothing about the device.
         assert_eq!(kind(BusError::TransportClosed), AccessErrorKind::Failed);
         assert_eq!(kind(BusError::Disconnected), AccessErrorKind::Failed);
+    }
+
+    #[cfg(feature = "project")]
+    #[tokio::test]
+    async fn a_task_bounds_how_much_memory_one_service_carries() {
+        let (bus, _commands) = KnxBus::scripted(crate::ConnectorInfo::new(IndividualAddress::new(1, 1, 250), 254));
+        let mut device = BusDeviceManagement::new(&bus, IndividualAddress::new(1, 1, 23));
+
+        // A connection of long frames carries what fits them.
+        device.max_apdu = 55;
+        let fitting = device.memory_chunk(MemorySpace::Standard);
+
+        assert!(fitting > 12, "{fitting}");
+
+        // Bounded, a service carries 12 octets by whichever memory
+        // service, and a connection whose frames take less is not widened.
+        device.limit_memory_services(Some(12));
+
+        assert_eq!(device.memory_chunk(MemorySpace::Standard), 12);
+        assert_eq!(device.memory_chunk(MemorySpace::Extended), 12);
+        assert_eq!(device.memory_chunk(MemorySpace::User), 12);
+
+        device.max_apdu = 10;
+
+        assert!(device.memory_chunk(MemorySpace::Standard) < 12);
+
+        // The bound is the task's to lift again.
+        device.max_apdu = 55;
+        device.limit_memory_services(None);
+
+        assert_eq!(device.memory_chunk(MemorySpace::Standard), fitting);
     }
 }

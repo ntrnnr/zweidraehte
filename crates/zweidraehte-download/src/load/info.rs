@@ -323,16 +323,19 @@ pub async fn device_info<D: DeviceManagement>(
     device: &mut D,
     request: InfoRequest<'_>,
     state: &DeviceProgrammingState,
-) -> Result<DeviceInfo, LoadError> {
+) -> super::TaskOutcome<DeviceInfo> {
     if let Some(reason) = request.device.programmability.unreachable() {
-        return Err(crate::BuildError::Unprogrammable(reason).into());
+        return super::TaskOutcome::unsent(Err(crate::BuildError::Unprogrammable(reason).into()));
     }
+
+    super::prepare_bus(device, &request.device.product_quirks()).await;
 
     // The connection is bounded by the path as a load's is; nothing long
     // is sent, and reads take what the way to the device carries.
     let mut bounded =
         path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device.max_apdu, false);
     let result = info(&mut bounded, request, state).await;
+    let coupler_lengths = bounded.take_reported();
 
     // A failed task leaves the device's connection closed, as a completed
     // one does.
@@ -340,7 +343,7 @@ pub async fn device_info<D: DeviceManagement>(
         let _ = device.disconnect().await;
     }
 
-    result
+    super::TaskOutcome { result, coupler_lengths }
 }
 
 async fn info<D: DeviceManagement>(

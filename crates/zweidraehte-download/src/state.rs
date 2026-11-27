@@ -33,9 +33,9 @@ pub struct DeviceProgrammingState {
     /// The stamp and image the last download that loaded parameters
     /// recorded, where the device's mask keeps a download stamp.
     pub differential: Option<crate::load::DifferentialRecord>,
-    // TODO: the device's own
-    // maximum APDU, MAC and routing APDU and the last download time, as
-    // later stages read them.
+    // TODO: the device's own maximum APDU and MAC and the last download
+    // time, as later stages read them. What it passes on as a coupler is
+    // reported with a load's outcome (`LoadOutcome::coupler_lengths`).
 }
 
 /// Recorded state of the device's Data Secure tool key.

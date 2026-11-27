@@ -100,6 +100,26 @@ impl LoadRequest<'_> {
     }
 }
 
+/// What a task gives back that leaves the project's record of the device
+/// as it was (a restart, a comparison, a device info, a read): its result,
+/// and how long an APDU each coupler passes on that reported it while the
+/// task ran. The caller keeps those with the couplers, as it keeps a
+/// load's ([`LoadOutcome::coupler_lengths`]), so that no later task asks
+/// them again.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct TaskOutcome<T> {
+    pub result: Result<T, LoadError>,
+    pub coupler_lengths: Vec<(IndividualAddress, u16)>,
+}
+
+impl<T> TaskOutcome<T> {
+    /// A task that ended before it reached the bus.
+    pub(crate) fn unsent(result: Result<T, LoadError>) -> Self {
+        Self { result, coupler_lengths: Vec::new() }
+    }
+}
+
 /// Current load or unload stage for progress reporting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -456,6 +476,11 @@ pub struct LoadOutcome {
     /// under. It is the device's for good, so the caller keeps it, also
     /// where the load failed afterwards.
     pub supplied_fdsk: Option<zweidraehte_util::secret::SecretBytes>,
+    /// Reported routing APDU limits by coupler address, including the target if it
+    /// is a coupler. Pass these observations back in
+    /// [`crate::path::PathCoupler::routing_apdu`] to avoid repeat queries.
+    /// Unanswered reads are omitted.
+    pub coupler_lengths: Vec<(IndividualAddress, u16)>,
     pub result: Result<(), LoadError>,
 }
 
@@ -467,6 +492,9 @@ pub(super) struct Record {
     pub(super) warnings: Vec<LoadWarning>,
     pub(super) supplied_access_key: Option<u32>,
     pub(super) supplied_fdsk: Option<zweidraehte_util::secret::SecretBytes>,
+    /// What the couplers asked on the way reported; set when the task is
+    /// over, from the access that asked them.
+    pub(super) coupler_lengths: Vec<(IndividualAddress, u16)>,
     /// Whether the application stages began for a device with no serial
     /// number on record. What they read of it is for their own use until
     /// they complete; the number the address stage found the device by is
@@ -484,6 +512,7 @@ impl Record {
             warnings: Vec::new(),
             supplied_access_key: None,
             supplied_fdsk: None,
+            coupler_lengths: Vec::new(),
             serial_unrecorded: false,
             quirks,
         }
@@ -511,6 +540,7 @@ impl Record {
             warnings: self.warnings,
             supplied_access_key: self.supplied_access_key,
             supplied_fdsk: self.supplied_fdsk,
+            coupler_lengths: self.coupler_lengths,
             result,
         }
     }
@@ -574,9 +604,13 @@ pub async fn load_device<D: DeviceManagement, N: NetworkConfiguration, C: LoadCa
     // reaches it by radio, past whatever the project puts between them.
     let domain = request.device.topology.domain_address;
     let by_radio = matches!(domain, Some(zweidraehte_project::DomainAddress::Rf(_))) && request.local.address == domain;
+    prepare_bus(device, &record.quirks).await;
+
     let mut bounded =
         path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device.max_apdu, by_radio);
     let result = load(&mut bounded, network, request, &mut record, callbacks).await;
+
+    record.coupler_lengths = bounded.take_reported();
 
     // A failed load leaves the device's connection closed, as a completed
     // one does.
@@ -585,6 +619,17 @@ pub async fn load_device<D: DeviceManagement, N: NetworkConfiguration, C: LoadCa
     }
 
     record.ended(result)
+}
+
+/// Tell the bus what a product's quirks say of how its device is talked
+/// to, before a task opens its first connection to it.
+///
+/// What depends on the device's mask is said once the mask is known
+/// ([`Target::new`]); this is what has to hold for the very first frame.
+pub(super) async fn prepare_bus<D: DeviceManagement>(device: &mut D, quirks: &crate::QuirkSet) {
+    if quirks.applies(crate::Quirk::UnacknowledgedFramesAccepted) {
+        device.accept_unacknowledged_frames().await;
+    }
 }
 
 /// How a load of a product marked as not loadable ends, before anything is
@@ -628,7 +673,8 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     record: &mut Record,
     callbacks: &mut C,
 ) -> Result<(), LoadError> {
-    let Record { state, warnings, supplied_access_key, supplied_fdsk, serial_unrecorded, quirks } = record;
+    let Record { state, warnings, supplied_access_key, supplied_fdsk, coupler_lengths: _, serial_unrecorded, quirks } =
+        record;
 
     // The stages below widen or narrow what is loaded as they learn about
     // the device; `request.options` is always what is still to be done.
@@ -835,7 +881,9 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         state.serial_number = Some(serial);
     }
 
-    read_routing_apdu_length(&mut target, facts.descriptor).await;
+    if let Some(passes) = read_routing_apdu_length(&mut target, facts.descriptor).await {
+        target.device.report(request.device.individual_address, passes);
+    }
 
     let options = choose_options(&mut target, request, warnings, callbacks).await?;
 
@@ -1189,7 +1237,9 @@ async fn address_session<D: DeviceManagement>(
         target.read_resource(&crate::ResourceLocation::property(IP_OBJECT, 0, MAC_ADDRESS, 0), 6).await?;
     }
 
-    read_routing_apdu_length(&mut target, facts.descriptor).await;
+    if let Some(passes) = read_routing_apdu_length(&mut target, facts.descriptor).await {
+        target.device.report(request.device.individual_address, passes);
+    }
 
     if request.options.contains(DownloadOptions::PL_REPEATER_CONFIGURATION) {
         load_pl_repeater_configuration(&mut target, &request.device.topology).await?;
@@ -1307,13 +1357,17 @@ async fn read_serial_number<D: DeviceManagement>(target: &mut Target<'_, D>) -> 
 /// Read how long a frame the device passes on: a coupler is asked what it
 /// will pass on for the devices behind it, and one whose mask places no
 /// routing length is asked for its own length instead. No other device is
-/// asked, whatever its mask names. Nothing depends on the answer here, so
-/// a failed read is not the load's.
-// TODO: keep the length for the loads that pass this coupler.
-async fn read_routing_apdu_length<D: DeviceManagement>(target: &mut Target<'_, D>, descriptor: u16) {
-    if target.profile.is_coupler() {
-        let _ = path_apdu::routing_apdu_length(target, descriptor, true).await;
+/// asked, whatever its mask names.
+///
+/// The answer is kept for the tasks that pass this coupler on their way to
+/// another device. Nothing of this load depends on it, so a failed read is
+/// not the load's: it leaves what was known before.
+async fn read_routing_apdu_length<D: DeviceManagement>(target: &mut Target<'_, D>, descriptor: u16) -> Option<u16> {
+    if !target.profile.is_coupler() {
+        return None;
     }
+
+    path_apdu::routing_apdu_length(target, descriptor, true).await.ok()
 }
 
 /// The medium nibble of a KNX/IP mask (5xxx).
