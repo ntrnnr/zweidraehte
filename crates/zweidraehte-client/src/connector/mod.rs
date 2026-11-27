@@ -16,6 +16,7 @@ use zweidraehte_proto::address::IndividualAddress;
 
 use crate::bus::BusResult as Result;
 
+mod discovery;
 mod ip_routing;
 mod ip_secure;
 mod ip_tunnel;
@@ -23,6 +24,9 @@ mod target;
 #[cfg(feature = "usb")]
 mod usb;
 
+#[cfg(feature = "usb")]
+pub use discovery::search_usb;
+pub use discovery::{FoundInterface, InterfaceAccess, IpSearch, search_ip};
 #[cfg(feature = "keyring")]
 pub use ip_routing::KeyringRoutingError;
 pub use ip_routing::{IpRoutingConnector, RoutingSecurity, RoutingTarget};
@@ -32,7 +36,7 @@ pub use ip_secure::{IpSecureTunnelConnector, SecureCredentials, SecureError, Sec
 pub use ip_tunnel::IpTunnelConnector;
 pub use target::BusTarget;
 #[cfg(feature = "usb")]
-pub use usb::{UsbConnector, UsbSelector};
+pub use usb::{UsbConnector, UsbSelector, readdress as readdress_usb_interface};
 
 /// What the driver learns from a connector once it is open.
 #[derive(Debug, Clone, Copy)]

@@ -23,7 +23,8 @@ use zweidraehte_proto::address::GroupAddress;
 mod editor;
 mod operations;
 pub use operations::{
-    AssignmentPrompt, DeviceOperation, DownloadContext, DownloadUi, OperationUi, ProgrammingDialog, ProgrammingTarget,
+    AssignmentPrompt, DeviceOperation, DownloadContext, DownloadUi, InterfaceMenu, OperationUi, ProgrammingDialog,
+    ProgrammingTarget,
 };
 mod project;
 use project::{ProjectEditor, StartupStatusUi};
@@ -2169,7 +2170,9 @@ impl App {
         }
 
         if self.operations.download_context.as_ref().and_then(|context| context.target.as_ref()).is_none() {
-            self.navigation.status_message = Some("Start the TUI with --server or --usb to program the device".into());
+            self.navigation.status_message =
+                Some("Press i to choose an interface to program the device through".into());
+
             return;
         }
 
@@ -2192,6 +2195,7 @@ impl App {
             overwrite_address_input: None,
             overwrite_address_error: None,
         });
+
         if let Some(error) = status_error {
             self.navigation.status_message = Some(format!("Cannot calculate exact device programming status: {error}"));
         }
@@ -2396,6 +2400,65 @@ impl App {
         self.start_unload(scope);
     }
 
+    /// Open the chooser of the interface the bus is reached through and
+    /// start the search that fills it. Nothing is opened and nothing
+    /// reaches a bus: the search asks the local network which KNXnet/IP
+    /// servers are there and lists the machine's KNX USB interfaces.
+    pub fn open_interface_menu(&mut self) {
+        if self.operations.download().is_some_and(|download| download.result.is_none()) {
+            return;
+        }
+
+        if self.operations.download_context.is_none() {
+            self.navigation.status_message = Some("No project is open to choose an interface for".into());
+
+            return;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::download::spawn_interface_search(tx);
+        self.operations.set_interface_menu(InterfaceMenu::new(rx));
+    }
+
+    /// Search again, keeping the chooser open.
+    pub fn refresh_interface_menu(&mut self) {
+        if self.operations.interface_menu.as_ref().is_some_and(|menu| !menu.searching()) {
+            self.operations.interface_menu = None;
+            self.open_interface_menu();
+        }
+    }
+
+    /// Take the highlighted interface as the one every later task reaches
+    /// the bus through. One that cannot be opened by what the search told
+    /// stays in the chooser with the reason.
+    pub fn confirm_interface(&mut self) {
+        let Some(found) = self.operations.interface_menu.as_ref().and_then(|menu| menu.highlighted()).cloned() else {
+            return;
+        };
+        let Some(target) = found.target() else {
+            self.navigation.status_message =
+                Some("This interface only routes: start the TUI with --routing and an address of its own".into());
+
+            return;
+        };
+
+        let label = crate::download::target_label(&target);
+
+        if let Some(context) = &mut self.operations.download_context {
+            context.target = Some(target);
+        }
+
+        self.operations.interface_menu = None;
+        self.navigation.status_message = Some(format!("Interface: {label}"));
+    }
+
+    /// The interface in use, as the chooser names it. `None` where none is
+    /// chosen.
+    pub fn interface_in_use(&self) -> Option<String> {
+        let target = self.operations.download_context.as_ref()?.target.as_ref()?;
+        Some(crate::download::target_label(target))
+    }
+
     /// Open the menu of what the selected device can be asked or told
     /// without loading it: a comparison, a device info, a restart.
     pub fn open_device_task_menu(&mut self) {
@@ -2404,7 +2467,7 @@ impl App {
         }
 
         if self.operations.download_context.as_ref().and_then(|context| context.target.as_ref()).is_none() {
-            self.navigation.status_message = Some("Start the TUI with --server or --usb to reach the device".into());
+            self.navigation.status_message = Some("Press i to choose an interface to reach the device through".into());
 
             return;
         }
@@ -2469,7 +2532,7 @@ impl App {
 
     fn start_device_task(&mut self, task: crate::download::DeviceTask) {
         let Some(target) = self.operations.download_context.as_ref().and_then(|context| context.target.clone()) else {
-            self.navigation.status_message = Some("Start the TUI with --server or --usb to reach the device".into());
+            self.navigation.status_message = Some("Press i to choose an interface to reach the device through".into());
 
             return;
         };
@@ -4573,6 +4636,100 @@ mod project_editor_tests {
         app.operations.start(DeviceOperation::Task(DeviceTask::Info), receiver, control);
 
         assert!(app.operations.read_parameters().is_none());
+    }
+
+    #[test]
+    fn the_interface_chooser_takes_what_a_search_found_and_uses_the_chosen_one() {
+        use crate::app::InterfaceMenu;
+        use crate::download::InterfaceSearch;
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        use zweidraehte_client::{BusTarget, FoundInterface, InterfaceAccess};
+
+        /// The security arguments of a command line that names none.
+        #[derive(clap::Parser)]
+        struct NoArguments {
+            #[command(flatten)]
+            security: zweidraehte_client::cli::SecurityArgs,
+        }
+        use clap::Parser as _;
+
+        let mut app = parameter_ref_default_app();
+        app.operations.download_context = Some(DownloadContext {
+            target: None,
+            master_data: None,
+            security: NoArguments::parse_from(["tui"]).security,
+        });
+
+        assert_eq!(app.interface_in_use(), None);
+
+        // The chooser is open and empty while the search runs; nothing can
+        // be chosen yet.
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        app.operations.interface_menu = Some(InterfaceMenu::new(rx));
+
+        assert!(app.operations.interface_search_active());
+        assert!(!app.operations.poll_interface_search());
+
+        app.confirm_interface();
+
+        assert!(app.operations.interface_menu_active());
+
+        // A router that only routes, then a tunnel.
+        let control = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
+        let router = FoundInterface::new("Router", InterfaceAccess::Ip {
+            control,
+            tunnelling: false,
+            routing: Some(Ipv4Addr::new(224, 0, 23, 12)),
+        });
+        let tunnel = FoundInterface::new("Line 1", InterfaceAccess::Ip { control, tunnelling: true, routing: None });
+        tx.send(InterfaceSearch { found: vec![router, tunnel], errors: vec!["USB: no access".to_owned()] })
+            .expect("the chooser listens");
+
+        assert!(app.operations.poll_interface_search());
+        assert!(!app.operations.interface_search_active());
+
+        // What was taken once is not asked for again.
+        assert!(!app.operations.poll_interface_search());
+
+        let menu = app.operations.interface_menu().expect("the chooser is open");
+        assert_eq!((menu.found().len(), menu.errors().len(), menu.selected()), (2, 1, 0));
+
+        // An interface that cannot be opened by what the search told is
+        // not taken, and the chooser stays.
+        app.confirm_interface();
+
+        assert!(app.operations.interface_menu_active());
+        assert_eq!(app.interface_in_use(), None);
+
+        // The selection stops at the ends of the list.
+        app.operations.move_interface_selection(10);
+
+        assert_eq!(app.operations.interface_menu().expect("open").selected(), 1);
+
+        app.confirm_interface();
+
+        assert!(!app.operations.interface_menu_active());
+        assert_eq!(app.interface_in_use().as_deref(), Some("KNX/IP tunnel 192.168.1.20:3671"));
+        assert!(matches!(
+            app.operations.download_context.as_ref().and_then(|context| context.target.as_ref()),
+            Some(BusTarget::Ip(target)) if *target == control
+        ));
+
+        // A search whose worker died says so and does not search for ever.
+        let (tx, rx) = std::sync::mpsc::channel::<InterfaceSearch>();
+        drop(tx);
+        app.operations.interface_menu = Some(InterfaceMenu::new(rx));
+
+        assert!(app.operations.poll_interface_search());
+
+        let menu = app.operations.interface_menu().expect("the chooser is open");
+        assert!(menu.found().is_empty());
+        assert_eq!(menu.errors().len(), 1);
+
+        app.operations.cancel_interface_menu();
+
+        assert!(!app.operations.interface_menu_active());
     }
 
     #[test]

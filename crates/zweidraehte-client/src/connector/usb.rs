@@ -303,6 +303,48 @@ impl UsbConnector {
         Ok(())
     }
 
+    // ========================================================================
+    // The interface's own address
+    // ========================================================================
+
+    /// Give the interface `address` as its own individual address.
+    ///
+    /// A USB interface is a device of its own, and it is the one device a
+    /// tool cannot address through the bus: it is not found by its
+    /// programming mode through itself. Its address is the two halves of
+    /// it in the interface's device object, written locally.
+    ///
+    /// Both halves are written and read back. An interface that confirms
+    /// a write it did not carry out, or that holds another address
+    /// afterwards, is an error; it may then hold either half.
+    ///
+    /// Whoever holds this connector as an open bus still sends from the
+    /// address the interface had when it was opened: the bus is to be
+    /// closed and opened again ([`readdress`] does both).
+    pub async fn set_individual_address(&mut self, address: IndividualAddress) -> Result<()> {
+        let [subnet, device] = address.0;
+
+        for (property, octet) in [(interface::PID_SUBNET_ADDR, subnet), (interface::PID_DEVICE_ADDR, device)] {
+            let mut request = vec![0xF6, 0x00, interface::DEVICE_OBJECT, 0x01, property, 0x10, 0x01];
+            request.push(octet);
+
+            let confirmation = self.local_mgmt_request(&request, 0xF5).await?;
+            if !property_written(&confirmation) {
+                return Err(Error::Usb(format!("the interface refused to write property {property} of its address")));
+            }
+        }
+
+        let held = [
+            self.prop_read(interface::DEVICE_OBJECT, interface::PID_SUBNET_ADDR).await?,
+            self.prop_read(interface::DEVICE_OBJECT, interface::PID_DEVICE_ADDR).await?,
+        ];
+        if held[0].first() != Some(&subnet) || held[1].first() != Some(&device) {
+            return Err(Error::Usb(format!("the interface does not hold {address} after it was written")));
+        }
+
+        Ok(())
+    }
+
     /// Send a local-management cEMI frame and wait for the confirmation
     /// with the given message code.
     async fn local_mgmt_request(&mut self, cemi: &[u8], expected_con: u8) -> Result<Vec<u8>> {
@@ -395,6 +437,53 @@ impl UsbConnector {
 enum FrameKind {
     Cemi,
     BusAccess,
+}
+
+/// Whether an M_PropWrite.con confirms the write. A confirmation has the
+/// request's header: message code, object type, instance, property, then
+/// the number of elements in the high nibble before the start index. A
+/// write that failed is confirmed with no element and an error code.
+fn property_written(confirmation: &[u8]) -> bool {
+    confirmation.get(5).is_some_and(|counted| counted >> 4 != 0)
+}
+
+/// Open the USB interface `selector` picks, give it `address` as its own
+/// individual address, and close it again. Returns the address it had.
+///
+/// Nothing is sent to the bus: the address is written locally
+/// ([`UsbConnector::set_individual_address`]). The interface answers at
+/// `address` from then on, and a bus opened through it sends from there.
+///
+/// # Errors
+///
+/// No such interface, one that does not come up, and a write the
+/// interface refused or did not keep.
+pub async fn readdress(selector: &UsbSelector, address: IndividualAddress) -> Result<IndividualAddress> {
+    let (mut connector, info) = UsbConnector::connect(selector).await?;
+    let written = connector.set_individual_address(address).await;
+
+    // The interface is closed whatever became of the write.
+    let closed = connector.close().await;
+    written.and(closed)?;
+
+    Ok(info.assigned_address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_property_write_is_confirmed_by_the_element_it_counts() {
+        // One element at index 1 of PID 57: written.
+        assert!(property_written(&[0xF5, 0x00, 0x00, 0x01, 0x39, 0x10, 0x01]));
+
+        // No element, and the error code that says why: refused.
+        assert!(!property_written(&[0xF5, 0x00, 0x00, 0x01, 0x39, 0x00, 0x01, 0x05]));
+
+        // Too short to say anything is no confirmation of a write.
+        assert!(!property_written(&[0xF5, 0x00, 0x00]));
+    }
 }
 
 impl KnxConnector for UsbConnector {

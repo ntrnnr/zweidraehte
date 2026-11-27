@@ -574,6 +574,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
     loop {
         needs_redraw |= app.poll_startup_status();
         app.poll_download();
+        needs_redraw |= app.operations_mut().poll_interface_search();
         needs_redraw |= app.poll_status_message();
 
         if needs_redraw || app.startup_status_active() || app.operations().download_active() {
@@ -778,6 +779,19 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         return;
     }
 
+    if app.operations().interface_menu_active() {
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => app.operations_mut().cancel_interface_menu(),
+            KeyCode::Up => app.operations_mut().move_interface_selection(-1),
+            KeyCode::Down => app.operations_mut().move_interface_selection(1),
+            KeyCode::Char('r') => app.refresh_interface_menu(),
+            KeyCode::Enter => app.confirm_interface(),
+            _ => {}
+        }
+
+        return;
+    }
+
     if app.operations().device_task_menu_active() {
         match code {
             KeyCode::Esc | KeyCode::Char('q') => app.operations_mut().cancel_device_task_menu(),
@@ -879,6 +893,9 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         }
         KeyCode::Char('t') if !in_edit_mode => {
             app.open_device_task_menu();
+        }
+        KeyCode::Char('i') if !in_edit_mode => {
+            app.open_interface_menu();
         }
         KeyCode::Esc if in_edit_mode => {
             app.cancel_edit();

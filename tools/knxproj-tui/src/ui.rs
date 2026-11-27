@@ -95,6 +95,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_device_task_menu(frame, app);
     }
 
+    if let Some(menu) = app.operations().interface_menu() {
+        render_interface_menu(frame, menu, app.interface_in_use());
+    }
+
     // The download popup outranks everything.
     if app.operations().download().is_some() {
         render_download_popup(frame, app);
@@ -2007,7 +2011,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
             "↑/↓: Navigate | Enter: Open/details | a/+: Add device | r: Rename GA | Ctrl+arrows: Resize | Tab: Focus | q: Quit"
         }
         (EditMode::None, _, Focus::Tabs) => {
-            "←/→: Tab | Tab: Focus | a/+: Add device | p: Program | A: All affected | u: Unload | t: Compare/Info/Restart | o: Project | K: Keys | q: Quit"
+            "←/→: Tab | Tab: Focus | a/+: Add device | p: Program | A: All affected | u: Unload | t: Compare/Info/Read/Restart | i: Interface | o: Project | K: Keys | q: Quit"
         }
         (EditMode::None, MainTab::Parameters, Focus::Sidebar) => {
             "↑/↓: Navigate | Enter: Expand | h: Changes | Ctrl+←/→: Width | Tab/Shift+Tab: Focus | q: Quit"
@@ -2211,6 +2215,68 @@ fn render_device_task_menu(frame: &mut Frame, app: &App) {
     );
     frame.render_widget(
         Paragraph::new("↑/↓ or 1–4: Select | Enter: Start | Esc: Cancel")
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(Color::Cyan)),
+        chunks[3],
+    );
+}
+
+/// The chooser of the interface the bus is reached through: the one in
+/// use, then what the search found, one line each.
+fn render_interface_menu(frame: &mut Frame, menu: &crate::app::InterfaceMenu, in_use: Option<String>) {
+    // A line for each interface and each search that failed, at least one
+    // for the search's own state, and never more than the screen holds.
+    let rows = (menu.found().len() + menu.errors().len()).clamp(1, 12) as u16;
+    let area = fixed_centered_rect(84, rows + 6, frame.area());
+
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::default().style(Style::default().bg(Color::Black)), area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+        .title(" Interface ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let chunks =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+
+    let in_use = in_use.unwrap_or_else(|| "none".to_owned());
+    frame.render_widget(Paragraph::new(format!("In use: {in_use}")).style(Style::default().fg(Color::Gray)), chunks[0]);
+
+    let mut items: Vec<ListItem> = menu
+        .found()
+        .iter()
+        .enumerate()
+        .map(|(index, interface)| {
+            let active = index == menu.selected();
+
+            let marker = if active { "▶ " } else { "  " };
+            let style = if active {
+                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+
+            ListItem::new(format!("{marker}{}", crate::download::interface_label(interface))).style(style)
+        })
+        .collect();
+
+    if menu.searching() {
+        items.push(ListItem::new("  Searching the local network and USB…").style(Style::default().fg(Color::Yellow)));
+    } else if menu.found().is_empty() && menu.errors().is_empty() {
+        items.push(ListItem::new("  No interface found").style(Style::default().fg(Color::Yellow)));
+    }
+
+    items.extend(
+        menu.errors().iter().map(|error| ListItem::new(format!("  {error}")).style(Style::default().fg(Color::Red))),
+    );
+    frame.render_widget(List::new(items), chunks[2]);
+
+    frame.render_widget(
+        Paragraph::new("↑/↓: Select | Enter: Use | r: Search again | Esc: Cancel")
             .alignment(Alignment::Center)
             .style(Style::default().fg(Color::Cyan)),
         chunks[3],
@@ -2795,6 +2861,53 @@ mod layout_tests {
         assert!(text.contains("2026-08-31"));
         assert!(!text.contains("signature"));
         assert!(!text.contains("Package envelope"));
+    }
+
+    #[test]
+    fn the_interface_chooser_shows_the_search_and_then_what_it_found() {
+        use crate::app::InterfaceMenu;
+        use crate::download::InterfaceSearch;
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        use zweidraehte_client::{FoundInterface, InterfaceAccess};
+
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let mut operations = crate::app::OperationUi::default();
+        operations.set_interface_menu(InterfaceMenu::new(rx));
+
+        let mut terminal = Terminal::new(TestBackend::new(96, 28)).expect("test terminal initializes");
+        let mut draw = |operations: &crate::app::OperationUi, in_use: Option<String>| {
+            let menu = operations.interface_menu().expect("the chooser is open");
+            terminal.draw(|frame| render_interface_menu(frame, menu, in_use)).expect("the chooser renders");
+            rendered_text(&terminal)
+        };
+
+        let searching = draw(&operations, None);
+        assert!(searching.contains("In use: none"));
+        assert!(searching.contains("Searching the local network and USB"));
+
+        let control = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
+        let tunnel = FoundInterface::new("Line 1", InterfaceAccess::Ip { control, tunnelling: true, routing: None });
+        let usb = FoundInterface::new("Stick", InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120 });
+        tx.send(InterfaceSearch { found: vec![tunnel, usb], errors: vec!["USB: no access".to_owned()] })
+            .expect("the chooser listens");
+
+        assert!(operations.poll_interface_search());
+
+        let found = draw(&operations, Some("USB interface".to_owned()));
+        assert!(found.contains("In use: USB interface"));
+        assert!(found.contains("▶ Line 1 — KNX/IP tunnel 192.168.1.20:3671"));
+        assert!(found.contains("Stick — USB 147B:5120"));
+        assert!(found.contains("USB: no access"));
+        assert!(!found.contains("Searching"));
+
+        // A search that found nothing says so.
+        let (tx, rx) = std::sync::mpsc::channel();
+        operations.set_interface_menu(InterfaceMenu::new(rx));
+        tx.send(InterfaceSearch::default()).expect("the chooser listens");
+
+        assert!(operations.poll_interface_search());
+        assert!(draw(&operations, None).contains("No interface found"));
     }
 
     #[test]

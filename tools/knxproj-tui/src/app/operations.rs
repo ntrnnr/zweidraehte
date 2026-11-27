@@ -109,6 +109,45 @@ pub struct DownloadContext {
     pub security: zweidraehte_client::cli::SecurityArgs,
 }
 
+/// The chooser of the interface the bus is reached through: what a search
+/// found, and which of it is highlighted.
+pub struct InterfaceMenu {
+    /// `None` while the search runs.
+    search: Option<crate::download::InterfaceSearch>,
+    selected: usize,
+    receiver: std::sync::mpsc::Receiver<crate::download::InterfaceSearch>,
+}
+
+impl InterfaceMenu {
+    pub(crate) fn new(receiver: std::sync::mpsc::Receiver<crate::download::InterfaceSearch>) -> Self {
+        Self { search: None, selected: 0, receiver }
+    }
+
+    /// Whether the search is still running.
+    pub fn searching(&self) -> bool {
+        self.search.is_none()
+    }
+
+    /// The interfaces found so far: none while the search runs.
+    pub fn found(&self) -> &[zweidraehte_client::FoundInterface] {
+        self.search.as_ref().map_or(&[], |search| &search.found)
+    }
+
+    /// What kept a search from running.
+    pub fn errors(&self) -> &[String] {
+        self.search.as_ref().map_or(&[], |search| &search.errors)
+    }
+
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// The highlighted interface.
+    pub fn highlighted(&self) -> Option<&zweidraehte_client::FoundInterface> {
+        self.found().get(self.selected)
+    }
+}
+
 /// Operation dialogs and worker progress, independent of product selection.
 /// Bus execution remains owned by the client operation on the worker.
 #[derive(Default)]
@@ -118,6 +157,8 @@ pub struct OperationUi {
     pub(super) unload_confirmation: Option<crate::download::UnloadScope>,
     /// The task highlighted in the open device task menu.
     pub(super) device_task_menu: Option<crate::download::DeviceTask>,
+    /// The open interface chooser.
+    pub(super) interface_menu: Option<InterfaceMenu>,
     download: Option<DownloadUi>,
 }
 
@@ -537,5 +578,61 @@ impl OperationUi {
 
     pub fn cancel_device_task_menu(&mut self) {
         self.device_task_menu = None;
+    }
+
+    /// Open the chooser on a search that is under way.
+    pub(crate) fn set_interface_menu(&mut self, menu: InterfaceMenu) {
+        self.interface_menu = Some(menu);
+    }
+
+    pub fn interface_menu(&self) -> Option<&InterfaceMenu> {
+        self.interface_menu.as_ref()
+    }
+
+    pub fn interface_menu_active(&self) -> bool {
+        self.interface_menu.is_some()
+    }
+
+    /// Whether an interface search is running, which the chooser shows by
+    /// a line that has to be drawn again when the search ends.
+    pub fn interface_search_active(&self) -> bool {
+        self.interface_menu.as_ref().is_some_and(InterfaceMenu::searching)
+    }
+
+    /// Take what the search sent, if it is through. Returns whether the
+    /// chooser changed.
+    pub fn poll_interface_search(&mut self) -> bool {
+        let Some(menu) = &mut self.interface_menu else { return false };
+
+        if menu.search.is_some() {
+            return false;
+        }
+
+        match menu.receiver.try_recv() {
+            Ok(search) => {
+                menu.search = Some(search);
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            // A search that died says so instead of searching for ever.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                menu.search = Some(crate::download::InterfaceSearch {
+                    found: Vec::new(),
+                    errors: vec!["the search ended without an answer".to_owned()],
+                });
+                true
+            }
+        }
+    }
+
+    pub fn move_interface_selection(&mut self, delta: isize) {
+        let Some(menu) = &mut self.interface_menu else { return };
+
+        let last = menu.found().len().saturating_sub(1);
+        menu.selected = menu.selected.saturating_add_signed(delta).min(last);
+    }
+
+    pub fn cancel_interface_menu(&mut self) {
+        self.interface_menu = None;
     }
 }

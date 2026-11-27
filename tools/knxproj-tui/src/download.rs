@@ -394,6 +394,84 @@ fn device_task_summary(task: DeviceTask, device: &ProjectDeviceId, report: &Proj
     lines.join("\n")
 }
 
+// ================================================================================
+// Interface search
+// ================================================================================
+
+/// What a search for interfaces came back with: the interfaces found, and
+/// what kept either search from running. A search that failed leaves the
+/// other's findings standing.
+#[derive(Debug, Default)]
+pub struct InterfaceSearch {
+    pub found: Vec<zweidraehte_client::FoundInterface>,
+    pub errors: Vec<String>,
+}
+
+/// Search for interfaces on a thread of its own and send what was found.
+/// Nothing is opened: the search asks the local network who is there and
+/// lists the machine's USB devices.
+pub fn spawn_interface_search(tx: Sender<InterfaceSearch>) {
+    std::thread::spawn(move || {
+        let search = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => runtime.block_on(async {
+                use zweidraehte_client::{IpSearch, search_ip, search_usb};
+
+                // Neither search waits for the other.
+                let (ip, usb) = tokio::join!(search_ip(IpSearch::new()), search_usb());
+
+                let mut search = InterfaceSearch::default();
+                for (medium, result) in [("KNXnet/IP", ip), ("USB", usb)] {
+                    match result {
+                        Ok(found) => search.found.extend(found),
+                        Err(error) => search.errors.push(format!("{medium}: {error}")),
+                    }
+                }
+
+                search
+            }),
+            Err(error) => {
+                InterfaceSearch { found: Vec::new(), errors: vec![format!("starting the async runtime: {error}")] }
+            }
+        };
+
+        let _ = tx.send(search);
+    });
+}
+
+/// One found interface as a line of the chooser: its name, its address
+/// and medium where it says them, and how it is reached.
+pub fn interface_label(interface: &zweidraehte_client::FoundInterface) -> String {
+    use zweidraehte_client::InterfaceAccess;
+
+    let access = match &interface.access {
+        InterfaceAccess::Ip { control, tunnelling, routing } => match (tunnelling, routing) {
+            (true, _) => format!("KNX/IP tunnel {control}"),
+            (false, Some(group)) => format!("KNX/IP router {control}, routes on {group}"),
+            (false, None) => format!("KNX/IP {control}, no bus access"),
+        },
+        InterfaceAccess::Usb { vendor_id, product_id } => format!("USB {vendor_id:04X}:{product_id:04X}"),
+        _ => "unknown".to_owned(),
+    };
+
+    let name = if interface.name.is_empty() { "(unnamed)" } else { interface.name.as_str() };
+
+    let address = interface.individual_address.map(|address| format!(" {address}")).unwrap_or_default();
+    let medium = interface.medium.map(|medium| format!(" {medium:?}")).unwrap_or_default();
+    format!("{name}{address}{medium} — {access}")
+}
+
+/// The interface in use, as the chooser names it. Written out and not
+/// printed from the target: a secure tunnel's target holds its password.
+pub fn target_label(target: &BusTarget) -> String {
+    match target {
+        BusTarget::Ip(server) => format!("KNX/IP tunnel {server}"),
+        BusTarget::IpRouting(routing) => format!("KNX/IP routing on {} as {}", routing.group, routing.address),
+        BusTarget::IpSecureTunnel(tunnel) => format!("secure KNX/IP tunnel {}", tunnel.server),
+        BusTarget::Usb(_) => "USB interface".to_owned(),
+        _ => "interface".to_owned(),
+    }
+}
+
 pub fn spawn(job: DownloadJob, tx: Sender<DownloadMsg>) {
     std::thread::spawn(move || {
         let outcome = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -844,6 +922,37 @@ mod tests {
         assert_eq!(device_task_summary(DeviceTask::Compare, &device, &nothing), "button was not compared");
         assert_eq!(device_task_summary(DeviceTask::Info, &device, &nothing), "button said nothing");
         assert_eq!(device_task_summary(DeviceTask::Read, &device, &nothing), "button was not read");
+    }
+
+    #[test]
+    fn an_interface_is_named_by_what_the_search_told() {
+        use super::{interface_label, target_label};
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        use zweidraehte_client::{BusMedium, BusTarget, FoundInterface, IndividualAddress, InterfaceAccess};
+
+        let control = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
+        assert_eq!(target_label(&BusTarget::Ip(control)), "KNX/IP tunnel 192.168.1.20:3671");
+
+        // A server says its address and medium; a USB interface says
+        // neither before it is opened.
+        let mut tunnel =
+            FoundInterface::new("Line 1", InterfaceAccess::Ip { control, tunnelling: true, routing: None });
+        tunnel.individual_address = Some(IndividualAddress::new(1, 1, 0));
+        tunnel.medium = Some(BusMedium::Tp1);
+
+        assert_eq!(interface_label(&tunnel), "Line 1 1.1.0 Tp1 — KNX/IP tunnel 192.168.1.20:3671");
+
+        let usb = FoundInterface::new("", InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120 });
+        assert_eq!(interface_label(&usb), "(unnamed) — USB 147B:5120");
+
+        let router = FoundInterface::new("Router", InterfaceAccess::Ip {
+            control,
+            tunnelling: false,
+            routing: Some(Ipv4Addr::new(224, 0, 23, 12)),
+        });
+
+        assert_eq!(interface_label(&router), "Router — KNX/IP router 192.168.1.20:3671, routes on 224.0.23.12");
+        assert!(router.target().is_none());
     }
 
     #[test]

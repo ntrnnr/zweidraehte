@@ -89,6 +89,26 @@ fn parse_access_key_arg(value: &str) -> std::result::Result<u32, String> {
 
 #[derive(Subcommand)]
 enum Command {
+    /// List the interfaces found: the KNXnet/IP servers that answer a
+    /// search on the local network and the KNX USB interfaces plugged in.
+    /// Needs no project and opens none of them
+    Interfaces {
+        /// Seconds to wait for the answers of KNXnet/IP servers
+        #[arg(long, value_name = "SECONDS", default_value_t = 3)]
+        wait: u64,
+        /// Local IPv4 address to search from, on a machine with several
+        /// networks
+        #[arg(long, value_name = "ADDRESS")]
+        from: Option<std::net::Ipv4Addr>,
+    },
+    /// Give the USB interface selected by --usb another individual address
+    /// of its own. The address is written to the interface locally; nothing
+    /// is sent to the bus, and no project is read or changed
+    InterfaceAddress {
+        /// The address the interface is to have
+        #[arg(value_parser = zweidraehte_client::cli::parse_ia)]
+        address: zweidraehte_client::IndividualAddress,
+    },
     /// Create an empty project and its matching key/sequence state
     Init,
     /// Index and retain a project-local `.knxprod` without adding a device
@@ -577,6 +597,10 @@ async fn main() -> Result<()> {
     let args = Args::parse();
 
     match &args.command {
+        Command::Interfaces { wait, from } => return run_interfaces(Duration::from_secs(*wait), *from).await,
+        Command::InterfaceAddress { address } => {
+            return run_interface_address(&args.target, &args.security, *address).await;
+        }
         Command::Init => return run_init(&args.project),
         Command::ImportProduct { product } => return run_import_product(&args.project, product),
         Command::Add { device, product, address, serial, fdsk, max_apdu, data_secure, topology, catalog_item } => {
@@ -600,8 +624,12 @@ async fn main() -> Result<()> {
         .with_context(|| format!("while attempting to open {}", args.project.display()))?;
 
     match args.command {
-        Command::Init | Command::ImportProduct { .. } | Command::Add { .. } => {
-            unreachable!("authoring commands return before opening the project")
+        Command::Interfaces { .. }
+        | Command::InterfaceAddress { .. }
+        | Command::Init
+        | Command::ImportProduct { .. }
+        | Command::Add { .. } => {
+            unreachable!("commands that need no open project return before one is opened")
         }
         Command::Status => print_status(&store, args.master_data.as_deref(), &args.security),
         Command::ImportKeyring => run_import_keyring(store, &args.security),
@@ -1806,6 +1834,78 @@ async fn run_reset(
     Ok(())
 }
 
+/// Print the interfaces a search finds, a line each: how it is reached, its
+/// individual address and medium where it says them, and its name.
+async fn run_interfaces(wait: Duration, from: Option<std::net::Ipv4Addr>) -> Result<()> {
+    use zweidraehte_client::connector::{InterfaceAccess, IpSearch, search_ip, search_usb};
+
+    let mut search = IpSearch::new().waiting(wait);
+
+    if let Some(from) = from {
+        search = search.from_interface(from);
+    }
+
+    // The two searches do not wait for each other.
+    let (ip, usb) = tokio::join!(search_ip(search), search_usb());
+    let mut found = ip.context("while attempting to search for KNXnet/IP servers")?;
+    found.extend(usb.context("while attempting to list the KNX USB interfaces")?);
+
+    if found.is_empty() {
+        println!("no interface found");
+    }
+
+    for interface in found {
+        let access = match interface.access {
+            InterfaceAccess::Ip { control, tunnelling, routing } => {
+                let services = match (tunnelling, routing) {
+                    (true, Some(group)) => format!("tunnelling, routing on {group}"),
+                    (true, None) => "tunnelling".to_owned(),
+                    (false, Some(group)) => format!("routing on {group}"),
+                    (false, None) => "no bus access".to_owned(),
+                };
+
+                format!("--server={control} ({services})")
+            }
+            InterfaceAccess::Usb { vendor_id, product_id } => format!("--usb={vendor_id:04X}:{product_id:04X}"),
+            _ => "unknown".to_owned(),
+        };
+
+        let address = interface.individual_address.map_or_else(|| "-".to_owned(), |address| address.to_string());
+        let medium = interface.medium.map_or_else(|| "-".to_owned(), |medium| format!("{medium:?}"));
+        println!("{access}  {address}  {medium}  {}", interface.name);
+    }
+
+    Ok(())
+}
+
+/// Give the selected USB interface `address` as its own.
+///
+/// Only a USB interface is addressed this way. A KNX/IP interface is a
+/// device like any other behind its own tunnel, and gets its address by a
+/// load through that tunnel.
+// TODO: tell the project that one of its devices is this interface, so
+// that the device's address counts as loaded.
+async fn run_interface_address(
+    target: &OptionalTargetArgs,
+    security: &SecurityArgs,
+    address: zweidraehte_client::IndividualAddress,
+) -> Result<()> {
+    let target = require_target(target, security).context("while attempting to select the interface")?;
+
+    let BusTarget::Usb(selector) = &target else {
+        anyhow::bail!(
+            "only a USB interface is given its address locally; load a KNX/IP interface as the device it is, through its tunnel"
+        );
+    };
+
+    let previous = zweidraehte_client::readdress_usb_interface(selector, address)
+        .await
+        .context("while attempting to write the interface's address")?;
+    println!("interface readdressed from {previous} to {address}");
+
+    Ok(())
+}
+
 /// Compare one device with the project and print what was found. Returns
 /// whether the device holds what the project configures; an error is a
 /// comparison that could not be made, which says nothing about the device.
@@ -2318,6 +2418,32 @@ mod tests {
             Command::Reset { device } if device == "button"
         ));
         assert!(Args::try_parse_from(["knx-loader", "reset"]).is_err());
+    }
+
+    #[test]
+    fn cli_exposes_the_search_for_interfaces() {
+        assert!(matches!(
+            Args::try_parse_from(["knx-loader", "interfaces"]).expect("search parses").command,
+            Command::Interfaces { wait: 3, from: None }
+        ));
+        assert!(matches!(
+            Args::try_parse_from(["knx-loader", "interfaces", "--wait", "1", "--from", "192.168.1.5"])
+                .expect("search parses")
+                .command,
+            Command::Interfaces { wait: 1, from: Some(from) } if from == std::net::Ipv4Addr::new(192, 168, 1, 5)
+        ));
+    }
+
+    #[test]
+    fn cli_exposes_the_address_of_the_interface() {
+        let parsed = Args::try_parse_from(["knx-loader", "--usb", "interface-address", "1.1.250"]).expect("parses");
+
+        assert!(matches!(
+            parsed.command,
+            Command::InterfaceAddress { address } if address == zweidraehte_client::IndividualAddress::new(1, 1, 250)
+        ));
+        assert!(Args::try_parse_from(["knx-loader", "interface-address"]).is_err());
+        assert!(Args::try_parse_from(["knx-loader", "interface-address", "nowhere"]).is_err());
     }
 
     #[test]

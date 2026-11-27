@@ -87,12 +87,15 @@ pub use bus::{
 };
 #[cfg(feature = "download")]
 pub use bus::{BusDeviceManagement, BusNetworkConfiguration};
+#[cfg(feature = "usb")]
+pub use connector::search_usb;
 pub use connector::{
-    BusMedium, BusTarget, ConnectorInfo, IpRoutingConnector, IpSecureTunnelConnector, IpTunnelConnector, KnxConnector,
-    RoutingSecurity, RoutingTarget, SecureCredentials, SecureError, SecureTunnelTarget,
+    BusMedium, BusTarget, ConnectorInfo, FoundInterface, InterfaceAccess, IpRoutingConnector, IpSearch,
+    IpSecureTunnelConnector, IpTunnelConnector, KnxConnector, RoutingSecurity, RoutingTarget, SecureCredentials,
+    SecureError, SecureTunnelTarget, search_ip,
 };
 #[cfg(feature = "usb")]
-pub use connector::{UsbConnector, UsbSelector};
+pub use connector::{UsbConnector, UsbSelector, readdress_usb_interface};
 pub use security::{DeviceSecurityMode, SecurityEntry, SecurityStore, SeqNumberStore, SerialSync};
 /// Re-export commonly used proto types for convenience.
 pub use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
