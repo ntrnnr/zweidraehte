@@ -22,6 +22,7 @@
 //! bits, applies the product's byte order and frames raw data.
 
 mod application;
+mod decode;
 mod encode;
 mod installation;
 mod security;
@@ -30,6 +31,7 @@ mod text;
 pub use application::{
     Application, Fixup, Fragment, GroupTables, ProgramSegment, TableLocation, relocate_module_controls,
 };
+pub use decode::{decode_value, decode_value_in};
 pub use encode::{encode, encode_in};
 pub use installation::{
     EncodedConfiguration, EncodedParameter, GroupFilterConfiguration, InstallationConfiguration, MaterializedModule,

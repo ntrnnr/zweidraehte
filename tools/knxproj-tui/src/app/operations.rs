@@ -239,6 +239,24 @@ impl OperationUi {
         self.download.as_ref().is_some_and(|download| download.result.is_some())
     }
 
+    /// What a finished read task read from its device. `None` for any
+    /// other task, and for a read that failed.
+    pub fn read_parameters(&self) -> Option<&[zweidraehte_client::project::ReadParameter]> {
+        let download = self.download.as_ref()?;
+        if download.operation != DeviceOperation::Task(crate::download::DeviceTask::Read) {
+            return None;
+        }
+
+        download.execution.as_ref()?.as_ref().ok()?.devices.first()?.adjusted.as_deref()
+    }
+
+    /// Whether the result shown holds a value the project does not: what
+    /// taking over would change.
+    pub fn read_differs(&self) -> bool {
+        self.read_parameters()
+            .is_some_and(|read| read.iter().any(|parameter| parameter.differs && parameter.value.is_ok()))
+    }
+
     /// Move through a finished download result. The renderer owns the
     /// viewport-dependent upper bound and clamps this value on the next draw.
     pub fn scroll_download_result(&mut self, delta: i16) {

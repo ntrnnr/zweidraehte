@@ -111,6 +111,14 @@ pub enum ProjectTask {
     /// Read device identity, application information, and load state into the
     /// report. Leave the device and programming record unchanged.
     Info,
+    /// Read user-adjustable parameters when the product requests readback. Return
+    /// the values in the device report for the caller to review. Reading leaves the
+    /// device, project and programming record unchanged.
+    // TODO: take the values over into the authored project here. A value
+    // is read for a stored parameter and belongs to every reference the
+    // configuration shows of it; an editor that holds the configuration
+    // can set them, the authored project has no edit of one parameter.
+    Read,
 }
 
 impl ProjectTask {
@@ -121,7 +129,7 @@ impl ProjectTask {
             Self::Load(options) => {
                 options.intersects(DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION)
             }
-            Self::Unload(_) | Self::Reset | Self::Compare | Self::Info => false,
+            Self::Unload(_) | Self::Reset | Self::Compare | Self::Info | Self::Read => false,
         }
     }
 
@@ -759,7 +767,7 @@ impl ProjectPlanner<'_> {
                 ProjectTask::Load(options) | ProjectTask::Unload(options) => options,
                 // A restart loads and unloads no part, and neither does
                 // asking a device what it holds.
-                ProjectTask::Reset | ProjectTask::Info => DownloadOptions::from_bits(0),
+                ProjectTask::Reset | ProjectTask::Info | ProjectTask::Read => DownloadOptions::from_bits(0),
                 // A comparison is of the application, all of it.
                 ProjectTask::Compare => DownloadOptions::APPLICATION,
             };
@@ -1025,4 +1033,5 @@ pub use sequence::ProjectSeqStore;
 pub(crate) use session::ProjectProgrammingInputs;
 pub use session::{
     PreparedProjectSecurity, ProjectBatchFailure, ProjectBatchReport, ProjectCommissioningSession, ProjectDeviceReport,
+    ReadParameter,
 };

@@ -19,7 +19,7 @@ use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use dialoguer::{Select, theme::ColorfulTheme};
 
 use zweidraehte_client::cli::{OptionalTargetArgs, SecurityArgs};
-use zweidraehte_client::project::report::{comparison_lines, info_lines};
+use zweidraehte_client::project::report::{comparison_lines, info_lines, read_lines};
 use zweidraehte_client::{BusTarget, IndividualAddress, KnxBus};
 use zweidraehte_download::{
     AddressSpace, DownloadOptions, LoadError, LoadStage, PROGRAMMING_MODE_WAIT, ProgrammingModeWait,
@@ -220,6 +220,13 @@ enum Command {
     /// written
     Info {
         /// Device to ask
+        device: String,
+    },
+    /// Read from the selected device the parameters its user can change
+    /// on the device itself and print them; nothing is written, to the
+    /// device or to the project
+    ReadParameters {
+        /// Device to read
         device: String,
     },
     Sync,
@@ -728,6 +735,21 @@ async fn main() -> Result<()> {
                 reading: true,
             };
             run_info(store, args.master_data.as_deref(), &args.target, &args.security, &device, observer).await
+        }
+        Command::ReadParameters { device } => {
+            // Nor does reading what its user set on it.
+            let observer = ProgressPrinter {
+                programming_mode_wait: PROGRAMMING_MODE_WAIT,
+                access_key: args.access_key,
+                device_certificate: args.device_certificate.clone(),
+                accept_unexpected_key: false,
+                accept_replacement: false,
+                unload_conflicting_device: false,
+                reading: true,
+            };
+
+            run_read_parameters(store, args.master_data.as_deref(), &args.target, &args.security, &device, observer)
+                .await
         }
         Command::Sync => run_sync(store, args.master_data.as_deref(), &args.target, &args.security, false, None).await,
         Command::RecoverState { client_floor } => {
@@ -1866,6 +1888,44 @@ async fn run_info(
     Ok(())
 }
 
+/// Read from one device the parameters its user can change on the device
+/// itself and print what it holds for each.
+async fn run_read_parameters(
+    store: ProjectStore,
+    master_data: Option<&Path>,
+    target: &OptionalTargetArgs,
+    security: &SecurityArgs,
+    device_id: &str,
+    mut observer: ProgressPrinter,
+) -> Result<()> {
+    let selected = [ProjectDeviceId::new(device_id).context("while attempting to parse the device identifier")?];
+    let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, ProjectTask::Read);
+    request.sources.master_data = master_data;
+    request.sources.keyring_path = security.keyring_path();
+
+    let inputs = ProjectOperationInputs::load(store, request, || security.load_keyring().map_err(Into::into))
+        .context("while attempting to acquire project inputs for the read")?;
+    let programming = inputs.into_programming().context("while attempting to plan the read")?;
+
+    let target = require_target(target, security).context("while attempting to select the bus interface")?;
+    let report = programming
+        .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut observer)
+        .await
+        .context("while attempting to read the device")?;
+
+    let read = report
+        .devices
+        .iter()
+        .find_map(|device| device.adjusted.as_deref())
+        .context("while attempting to read the parameters of a device that was not read")?;
+
+    for line in read_lines(read) {
+        println!("{device_id}: {line}");
+    }
+
+    Ok(())
+}
+
 async fn run_sync(
     store: ProjectStore,
     master_data: Option<&Path>,
@@ -2276,6 +2336,15 @@ mod tests {
             Command::Info { device } if device == "button"
         ));
         assert!(Args::try_parse_from(["knx-loader", "info"]).is_err());
+    }
+
+    #[test]
+    fn cli_exposes_a_read_of_adjusted_parameters() {
+        assert!(matches!(
+            Args::try_parse_from(["knx-loader", "read-parameters", "button"]).expect("read parses").command,
+            Command::ReadParameters { device } if device == "button"
+        ));
+        assert!(Args::try_parse_from(["knx-loader", "read-parameters"]).is_err());
     }
 
     #[test]

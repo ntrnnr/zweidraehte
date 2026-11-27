@@ -120,6 +120,27 @@ impl TextEncoding {
             _ => text.chars().map(|character| self.octet(character)).collect(),
         }
     }
+
+    /// The text `octets` are in this encoding: [`Self::encode`] the other
+    /// way. Octets that are no character of the encoding become the
+    /// replacement character, U+FFFD.
+    pub fn decode(self, octets: &[u8]) -> String {
+        let from_table = |table: &[(u8, char)], octet: u8| {
+            table.iter().find(|(replaced, _)| *replaced == octet).map_or(char::from(octet), |(_, character)| *character)
+        };
+
+        match self {
+            Self::Utf8 => String::from_utf8_lossy(octets).into_owned(),
+            Self::UsAscii => octets
+                .iter()
+                .map(|octet| if octet.is_ascii() { char::from(*octet) } else { char::REPLACEMENT_CHARACTER })
+                .collect(),
+            // An octet of ISO 8859-1 is the character of that number.
+            Self::Latin1 => octets.iter().map(|octet| char::from(*octet)).collect(),
+            Self::Latin9 => octets.iter().map(|octet| from_table(&LATIN9, *octet)).collect(),
+            Self::Windows1252 => octets.iter().map(|octet| from_table(&WINDOWS_1252, *octet)).collect(),
+        }
+    }
 }
 
 /// How a program's text parameters are stored.
@@ -197,6 +218,24 @@ mod tests {
         assert_eq!(TextEncoding::Latin1.encode(text), b"K\xFCche 5?");
         assert_eq!(TextEncoding::Latin9.encode(text), b"K\xFCche 5\xA4");
         assert_eq!(TextEncoding::Windows1252.encode(text), b"K\xFCche 5\x80");
+    }
+
+    #[test]
+    fn octets_are_read_back_as_the_text_they_were_written_from() {
+        let text = "Küche 5€ Šœ";
+
+        for encoding in [TextEncoding::Utf8, TextEncoding::Latin9, TextEncoding::Windows1252] {
+            assert_eq!(encoding.decode(&encoding.encode(text)), text, "{encoding:?}");
+        }
+
+        assert_eq!(TextEncoding::Latin1.decode(b"K\xFCche"), "Küche");
+
+        // What an encoding has no character for is marked, not guessed.
+        assert_eq!(TextEncoding::UsAscii.decode(b"K\xFCche"), "K\u{FFFD}che");
+        assert_eq!(TextEncoding::Utf8.decode(b"K\xFCche"), "K\u{FFFD}che");
+
+        // The octets Windows-1252 leaves undefined stay control characters.
+        assert_eq!(TextEncoding::Windows1252.decode(&[0x81]), "\u{81}");
     }
 
     #[test]

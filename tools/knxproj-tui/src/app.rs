@@ -2418,6 +2418,55 @@ impl App {
         self.start_device_task(task);
     }
 
+    /// Take the values a read task found on the device over into the
+    /// editor, where they differ from the project's, and close its result.
+    ///
+    /// A value goes to every reference the configuration shows of the
+    /// stored parameter it was read for, as an edit like any other: the
+    /// device is saved, or not, by the user. A parameter no shown
+    /// reference has, and a value that could not be read, are counted
+    /// and left alone.
+    pub fn take_over_read_parameters(&mut self) {
+        let Some(read) = self.operations.read_parameters() else { return };
+
+        let differing: Vec<_> = read
+            .iter()
+            .filter(|parameter| parameter.differs)
+            .filter_map(|parameter| Some((parameter.id.clone(), parameter.value.clone().ok()?)))
+            .collect();
+        let unread = read.iter().filter(|parameter| parameter.value.is_err()).count();
+        let (mut taken, mut unshown) = (0usize, 0usize);
+
+        for (stored, value) in differing {
+            let references = self.product.visible_references_of(&stored);
+            if references.is_empty() {
+                unshown += 1;
+
+                continue;
+            }
+
+            for reference in references {
+                self.product.set_parameter(&mut self.navigation, &reference, value.clone());
+            }
+
+            taken += 1;
+        }
+
+        self.operations.dismiss_download();
+
+        let mut message = format!("{taken} value(s) taken over from the device; save the device to keep them");
+
+        if unshown > 0 {
+            message.push_str(&format!(", {unshown} not shown by this configuration"));
+        }
+
+        if unread > 0 {
+            message.push_str(&format!(", {unread} not read"));
+        }
+
+        self.navigation.status_message = Some(message);
+    }
+
     fn start_device_task(&mut self, task: crate::download::DeviceTask) {
         let Some(target) = self.operations.download_context.as_ref().and_then(|context| context.target.clone()) else {
             self.navigation.status_message = Some("Start the TUI with --server or --usb to reach the device".into());
@@ -4441,6 +4490,10 @@ mod project_editor_tests {
 
         app.operations.select_device_task(2);
 
+        assert_eq!(app.operations.device_task_menu(), Some(DeviceTask::Read));
+
+        app.operations.select_device_task(3);
+
         assert_eq!(app.operations.device_task_menu(), Some(DeviceTask::Restart));
 
         app.operations.select_device_task(9);
@@ -4450,6 +4503,76 @@ mod project_editor_tests {
         app.operations.cancel_device_task_menu();
 
         assert!(!app.operations.device_task_menu_active());
+    }
+
+    #[test]
+    fn what_a_read_found_differing_is_taken_over_into_the_shown_references() {
+        use crate::download::DeviceTask;
+        use zweidraehte_client::project::{ProjectBatchReport, ProjectDeviceReport, ProjectTask, ReadParameter};
+        use zweidraehte_project::ProjectDeviceId;
+
+        const SHOWN: &str = "M-00FA_A-1_P-1_R-1";
+
+        let mut app = parameter_ref_default_app();
+
+        assert_eq!(app.product.view().device.get_parameter_value(SHOWN), Some(&ParameterValue::Integer(60)));
+        assert_eq!(app.product.visible_references_of("M-00FA_A-1_P-1"), [SHOWN]);
+        assert!(app.product.visible_references_of("M-00FA_A-1_P-9").is_empty());
+
+        // A finished read: one parameter the device holds another value
+        // of, one it holds the project's value of, one no reference shows,
+        // and one whose octets were no value.
+        let finish = |app: &mut App, read: Vec<ReadParameter>| {
+            let (_tx, receiver) = std::sync::mpsc::channel();
+            let (control, _answers) = tokio::sync::mpsc::unbounded_channel();
+            app.operations.start(DeviceOperation::Task(DeviceTask::Read), receiver, control);
+
+            let device = ProjectDeviceId::new("button").expect("literal is an identifier");
+            let mut found = ProjectDeviceReport::new(device, ProjectTask::Read);
+            found.adjusted = Some(read);
+
+            let mut report = ProjectBatchReport::default();
+            report.devices.push(found);
+            app.operations.complete(Ok("read".to_owned()), Some(Ok(report)));
+        };
+        finish(&mut app, vec![
+            ReadParameter::new("M-00FA_A-1_P-1", Ok(ParameterValue::Integer(42)), true),
+            ReadParameter::new("M-00FA_A-1_UP-570", Ok(ParameterValue::Integer(7)), false),
+            ReadParameter::new("M-00FA_A-1_P-9", Ok(ParameterValue::Integer(3)), true),
+            ReadParameter::new("M-00FA_A-1_P-8", Err("no value".to_owned()), false),
+        ]);
+
+        assert!(app.operations.read_differs());
+
+        app.take_over_read_parameters();
+
+        assert!(app.operations.download().is_none());
+        assert_eq!(app.product.view().device.get_parameter_value(SHOWN), Some(&ParameterValue::Integer(42)));
+
+        // What the device holds as the project does is left untouched.
+        assert_eq!(
+            app.product.view().device.get_parameter_value("M-00FA_A-1_UP-570_R-2"),
+            Some(&ParameterValue::Integer(1))
+        );
+        assert_eq!(
+            app.navigation().status_message.as_deref(),
+            Some(
+                "1 value(s) taken over from the device; save the device to keep them, 1 not shown by this \
+                 configuration, 1 not read"
+            )
+        );
+
+        // A read that found the project's values offers nothing to take.
+        finish(&mut app, vec![ReadParameter::new("M-00FA_A-1_P-1", Ok(ParameterValue::Integer(42)), false)]);
+
+        assert!(!app.operations.read_differs());
+
+        // Neither does a task that is no read.
+        let (_tx, receiver) = std::sync::mpsc::channel();
+        let (control, _answers) = tokio::sync::mpsc::unbounded_channel();
+        app.operations.start(DeviceOperation::Task(DeviceTask::Info), receiver, control);
+
+        assert!(app.operations.read_parameters().is_none());
     }
 
     #[test]

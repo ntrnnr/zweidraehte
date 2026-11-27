@@ -219,7 +219,7 @@ fn collect_choice_parameter_ids(controls: &[LoadControl], ids: &mut std::collect
 ///
 /// Big-endian throughout: multi-byte parameters are stored that way, and
 /// the builder reorders numeric values for a little-endian product.
-fn encode_value(
+pub(super) fn encode_value(
     value: &ModelValue,
     type_def: Option<&ParameterTypeDef>,
     size_bits: u16,

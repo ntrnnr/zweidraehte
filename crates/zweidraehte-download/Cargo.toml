@@ -28,4 +28,5 @@ zweidraehte-util = { version = "0.1.0", path = "../zweidraehte-util", default-fe
 
 [dev-dependencies]
 insta = "1.48.0"
+quick-xml.workspace = true
 zweidraehte-ets-files = { path = "../zweidraehte-ets-files", default-features = false, features = ["test-fixtures"] }

@@ -242,6 +242,33 @@ impl ProductEditor {
         &self.view
     }
 
+    /// The visible references that show the stored parameter `stored`, by
+    /// the IDs an edit names them with.
+    ///
+    /// A value read from a device is the value of a stored parameter, and
+    /// a configuration sets values on references. Every reference the
+    /// configuration shows of that parameter takes the value, and one it
+    /// has switched off takes none: it is not what the device was read
+    /// for. A parameter of a module instance is `instance::parameter`,
+    /// and so are its references.
+    pub(super) fn visible_references_of(&self, stored: &str) -> Vec<String> {
+        let device = &self.view.device;
+
+        match stored.split_once("::") {
+            Some((instance, parameter)) => device
+                .visible_module_parameter_refs()
+                .into_iter()
+                .filter(|shown| shown.module.instance_id == instance && shown.reference.ref_id == parameter)
+                .map(|shown| format!("{instance}::{}", shown.reference.id))
+                .collect(),
+            None => device
+                .visible_param_refs()
+                .filter(|reference| reference.ref_id == stored)
+                .map(|reference| reference.id.clone())
+                .collect(),
+        }
+    }
+
     /// Set a parameter value, handling both regular and module parameters.
     pub(super) fn set_parameter(
         &mut self,

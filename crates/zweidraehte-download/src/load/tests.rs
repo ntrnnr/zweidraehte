@@ -5509,6 +5509,71 @@ fn a_coupler_says_its_kind_by_its_address_or_is_asked_for_it() {
 }
 
 // ================================================================================
+// Read
+// ================================================================================
+
+#[test]
+fn a_device_is_read_for_what_its_user_may_have_set_where_its_product_asks_for_that() {
+    use crate::provider::Parameter;
+
+    const SYNC: &str = r#"<Options CustomerAdjustableParameters="Sync" />"#;
+
+    let catalog = catalog("", "");
+    let parameter = |id: &str, start: u32, bit_offset: u8, size_bits: u16, customer_adjustable: bool| Parameter {
+        id: id.into(),
+        location: crate::ResourceLocation::standard_memory(start),
+        bit_offset,
+        size_bits,
+        value: Some(vec![0]),
+        byte_ordered: false,
+        raw_capacity: None,
+        customer_adjustable,
+    };
+
+    // The second and third octet of the segment are the user's: one whole,
+    // the other in its low nibble. The first is the project's alone.
+    let configured = |options: &str| {
+        let mut configured = device_with(&catalog, options);
+        configured.applications[0].parameters.extend([
+            parameter("fixed", 0x100, 0, 8, false),
+            parameter("level", 0x102, 4, 4, true),
+            parameter("mode", 0x101, 0, 8, true),
+        ]);
+
+        configured
+    };
+    let read = |configured: &Device| {
+        let mut target = loaded_with(1, PROGRAM);
+        target.memory.extend([(0x101, 0x5A), (0x102, 0xC7)]);
+
+        let request = ReadRequest::new(configured, &catalog, &DIRECT);
+        let found = block_on(read_device(&mut target, request, &DeviceProgrammingState::default()));
+        (found.expect("the device answers"), target.calls)
+    };
+
+    // Both in one read, by place; nothing is written, and the connection
+    // is closed again.
+    let (found, calls) = read(&configured(SYNC));
+
+    let values: Vec<(&str, &[u8])> =
+        found.iter().map(|parameter| (parameter.id.as_str(), parameter.value.as_slice())).collect();
+
+    assert_eq!(values, [("mode", &[0x5A][..]), ("level", &[0x07][..])]);
+    assert_eq!(calls, ["credential plain", "connect", "read 0x101 2", "disconnect"]);
+
+    // A product that does not ask to be read is sent nothing, whatever it
+    // marks, and neither is one that marks nothing.
+    for options in ["", r#"<Options CustomerAdjustableParameters="Write" />"#] {
+        let (found, calls) = read(&configured(options));
+        assert!(found.is_empty() && calls.is_empty(), "{options}: {calls:?}");
+    }
+
+    let (found, calls) = read(&device_with(&catalog, SYNC));
+
+    assert!(found.is_empty() && calls.is_empty(), "{calls:?}");
+}
+
+// ================================================================================
 // Products nothing is loaded into
 // ================================================================================
 

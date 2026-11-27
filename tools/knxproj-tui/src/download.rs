@@ -100,22 +100,24 @@ impl UnloadScope {
 }
 
 /// What a device can be asked or told without anything being loaded into
-/// it. The two that only read come first: they are the ones reached for
+/// it. The three that only read come first: they are the ones reached for
 /// without a second thought.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceTask {
     Compare,
     Info,
+    Read,
     Restart,
 }
 
 impl DeviceTask {
-    pub const ALL: [Self; 3] = [Self::Compare, Self::Info, Self::Restart];
+    pub const ALL: [Self; 4] = [Self::Compare, Self::Info, Self::Read, Self::Restart];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Compare => "Compare with the project",
             Self::Info => "Device info",
+            Self::Read => "Read adjusted parameters",
             Self::Restart => "Restart",
         }
     }
@@ -124,6 +126,10 @@ impl DeviceTask {
         match self {
             Self::Compare => "Reads the device back and says where it differs from the project. Nothing is written.",
             Self::Info => "Asks the device what it holds and shows what it says. Nothing is written.",
+            Self::Read => {
+                "Reads the parameters that can be changed on the device itself and shows them. Nothing is written, \
+                 to the device or to the project."
+            }
             Self::Restart => "Restarts the device. It keeps everything it holds; its application starts anew.",
         }
     }
@@ -132,6 +138,7 @@ impl DeviceTask {
         match self {
             Self::Compare => ProjectTask::Compare,
             Self::Info => ProjectTask::Info,
+            Self::Read => ProjectTask::Read,
             Self::Restart => ProjectTask::Reset,
         }
     }
@@ -346,7 +353,7 @@ async fn run_device_task(mut job: DeviceTaskJob, tx: &Sender<DownloadMsg>) -> Re
 
 /// What `task` found on `device`, as the lines the result view shows.
 fn device_task_summary(task: DeviceTask, device: &ProjectDeviceId, report: &ProjectBatchReport) -> String {
-    use zweidraehte_client::project::report::{comparison_lines, info_lines};
+    use zweidraehte_client::project::report::{comparison_lines, info_lines, read_lines};
 
     let found = report.devices.first();
 
@@ -373,6 +380,14 @@ fn device_task_summary(task: DeviceTask, device: &ProjectDeviceId, report: &Proj
                 lines.extend(info_lines(info));
             }
             None => lines.push(format!("{device} said nothing")),
+        },
+        DeviceTask::Read => match found.and_then(|found| found.adjusted.as_deref()) {
+            Some(read) => {
+                lines.push(format!("{device} holds:"));
+                lines.push(String::new());
+                lines.extend(read_lines(read));
+            }
+            None => lines.push(format!("{device} was not read")),
         },
     }
 
@@ -817,6 +832,7 @@ mod tests {
 
         assert_eq!(DeviceTask::Compare.task(), ProjectTask::Compare);
         assert_eq!(DeviceTask::Info.task(), ProjectTask::Info);
+        assert_eq!(DeviceTask::Read.task(), ProjectTask::Read);
         assert_eq!(DeviceTask::Restart.task(), ProjectTask::Reset);
 
         // A report that names no device has nothing to word: the task ran
@@ -827,6 +843,7 @@ mod tests {
         assert_eq!(device_task_summary(DeviceTask::Restart, &device, &nothing), "Restarted button");
         assert_eq!(device_task_summary(DeviceTask::Compare, &device, &nothing), "button was not compared");
         assert_eq!(device_task_summary(DeviceTask::Info, &device, &nothing), "button said nothing");
+        assert_eq!(device_task_summary(DeviceTask::Read, &device, &nothing), "button was not read");
     }
 
     #[test]

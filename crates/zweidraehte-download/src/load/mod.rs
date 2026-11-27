@@ -39,6 +39,7 @@ mod info;
 mod network;
 mod partial;
 mod path_apdu;
+mod read;
 mod reset;
 mod security;
 mod unload;
@@ -50,6 +51,7 @@ pub use info::{
     CouplerKind, DeviceInfo, InfoItem, InfoRequest, InfoSection, InfoValue, SecuredServiceFamily, device_info,
 };
 pub use path_apdu::ApduRestriction;
+pub use read::{AdjustedParameter, ReadRequest, read_device};
 pub use reset::{ResetRequest, reset_device};
 pub use unload::{UnloadRequest, unload_device};
 #[cfg(test)]

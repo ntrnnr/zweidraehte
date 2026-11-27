@@ -556,6 +556,20 @@ fn a_comparison_is_planned_like_an_application_load_and_records_nothing() {
 
     assert!(state(&session).programming(id.as_str()).is_none());
 
+    // Reading what a device's user set on it is the same again: it runs
+    // without naming a part, and what it read is no record of a load.
+    assert!(!ProjectTask::Read.needs_application());
+
+    let read = plan(ProjectTask::Read);
+    let planned = &read.devices()[0];
+    assert_eq!(planned.task(), ProjectTask::Read);
+    assert!(planned.options().is_empty());
+    assert!(planned.download_build().is_none());
+
+    persistence::record_outcome(&session.store, planned, &outcome).expect("nothing to journal");
+
+    assert!(state(&session).programming(id.as_str()).is_none());
+
     session.finish().expect("compact");
 }
 

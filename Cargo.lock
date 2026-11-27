@@ -7081,6 +7081,7 @@ dependencies = [
  "ihex",
  "insta",
  "miniz_oxide",
+ "quick-xml",
  "serde",
  "serde_json",
  "sha2",

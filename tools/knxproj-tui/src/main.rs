@@ -705,10 +705,14 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
                 KeyCode::PageDown => app.operations_mut().scroll_download_result(10),
                 KeyCode::Home => app.operations_mut().reset_download_result_scroll(),
                 KeyCode::End => app.operations_mut().scroll_download_result_to_end(),
+                // What a read found differing is taken over on request,
+                // never by closing the result.
+                KeyCode::Char('a') if app.operations().read_differs() => app.take_over_read_parameters(),
                 KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => app.operations_mut().dismiss_download(),
                 _ => {}
             }
         }
+
         return;
     }
 
@@ -782,6 +786,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
             KeyCode::Char('1') => app.operations_mut().select_device_task(0),
             KeyCode::Char('2') => app.operations_mut().select_device_task(1),
             KeyCode::Char('3') => app.operations_mut().select_device_task(2),
+            KeyCode::Char('4') => app.operations_mut().select_device_task(3),
             KeyCode::Enter => app.confirm_device_task(),
             _ => {}
         }

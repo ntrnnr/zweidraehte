@@ -208,7 +208,7 @@ pub(super) fn record_outcome(
     // a comparison change the device, and what it found is no record of a
     // load: a device that differs today was still loaded as recorded. The
     // same holds for what a device says when asked what it holds.
-    if matches!(planned.task(), ProjectTask::Reset | ProjectTask::Compare | ProjectTask::Info) {
+    if matches!(planned.task(), ProjectTask::Reset | ProjectTask::Compare | ProjectTask::Info | ProjectTask::Read) {
         return Ok(());
     }
 
@@ -230,7 +230,7 @@ pub(super) fn record_outcome(
     match planned.task() {
         // A failed unload may have unloaded anything it names.
         ProjectTask::Unload(options) => build::record_unload(&mut record, options),
-        ProjectTask::Reset | ProjectTask::Compare | ProjectTask::Info => {
+        ProjectTask::Reset | ProjectTask::Compare | ProjectTask::Info | ProjectTask::Read => {
             unreachable!("a task that writes nothing returned before any record was made")
         }
         ProjectTask::Update | ProjectTask::Load(_) => build::record_load(

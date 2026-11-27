@@ -2162,12 +2162,12 @@ fn render_programming_dialog(frame: &mut Frame, app: &App) {
     );
 }
 
-/// The menu of tasks that load nothing. Two of them only read, so the
+/// The menu of tasks that load nothing. Most of them only read, so the
 /// dialog is drawn as a choice, not as the warning an unload is.
 fn render_device_task_menu(frame: &mut Frame, app: &App) {
     let Some(selected) = app.operations().device_task_menu() else { return };
 
-    let area = fixed_centered_rect(72, 11, frame.area());
+    let area = fixed_centered_rect(72, 12, frame.area());
 
     frame.render_widget(Clear, area);
     frame.render_widget(Block::default().style(Style::default().bg(Color::Black)), area);
@@ -2210,7 +2210,7 @@ fn render_device_task_menu(frame: &mut Frame, app: &App) {
         chunks[2],
     );
     frame.render_widget(
-        Paragraph::new("↑/↓ or 1–3: Select | Enter: Start | Esc: Cancel")
+        Paragraph::new("↑/↓ or 1–4: Select | Enter: Start | Esc: Cancel")
             .alignment(Alignment::Center)
             .style(Style::default().fg(Color::Cyan)),
         chunks[3],
@@ -2300,15 +2300,17 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
         DeviceOperation::Unloading => "Unloading",
         DeviceOperation::Task(DeviceTask::Compare) => "Comparing",
         DeviceOperation::Task(DeviceTask::Info) => "Asking",
+        DeviceOperation::Task(DeviceTask::Read) => "Reading",
         DeviceOperation::Task(DeviceTask::Restart) => "Restarting",
     };
 
     let (border, title) = match (&download.result, download.operation) {
         (None, _) => (Color::Cyan, format!(" ⚡ {operation} device ")),
-        // What a comparison or a device info found is the result itself,
-        // and is titled by what it is.
+        // What a comparison, a device info or a read found is the result
+        // itself, and is titled by what it is.
         (Some(Ok(_)), DeviceOperation::Task(DeviceTask::Compare)) => (Color::Green, " ✔ Comparison ".to_owned()),
         (Some(Ok(_)), DeviceOperation::Task(DeviceTask::Info)) => (Color::Green, " ✔ Device info ".to_owned()),
+        (Some(Ok(_)), DeviceOperation::Task(DeviceTask::Read)) => (Color::Green, " ✔ Adjusted parameters ".to_owned()),
         (Some(Ok(_)), _) => (Color::Green, format!(" ✔ {operation} complete ")),
         (Some(Err(_)), _) => (Color::Red, format!(" ✘ {operation} failed ")),
     };
@@ -2487,6 +2489,10 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
         (None, DeviceOperation::Programming) => "programming — hands off the keyboard",
         (None, DeviceOperation::Unloading) => "unloading — hands off the keyboard",
         (None, DeviceOperation::Task(_)) => "talking to the device — hands off the keyboard",
+        // A read that found the device holding other values offers them.
+        (Some(_), _) if app.operations().read_differs() => {
+            "a: take the differing values over | ↑/↓: scroll | Enter/Esc: close"
+        }
         (Some(_), _) if maximum_result_scroll > 0 && inner.width >= 54 => {
             "↑/↓ PgUp/PgDn Home/End: scroll | Enter/Esc: close"
         }

@@ -15,9 +15,11 @@ use std::sync::{Arc, Mutex};
 use zweidraehte_download::path::{CommunicationPath, Domain};
 use zweidraehte_download::state::DeviceProgrammingState;
 use zweidraehte_download::{
-    CompareRequest, Comparison, DeviceInfo, DownloadOptions, InfoRequest, LoadCallbacks, LoadOutcome, LoadRequest,
-    LoadStage, LoadWarning, ResetRequest, UnloadRequest,
+    AdjustedParameter, CompareRequest, Comparison, DeviceInfo, DownloadOptions, InfoRequest, LoadCallbacks,
+    LoadOutcome, LoadRequest, LoadStage, LoadWarning, ReadRequest, ResetRequest, UnloadRequest,
 };
+use zweidraehte_ets_files::product::ProductData;
+use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
     KeyOrigin, Medium, ProjectDeviceId, ProjectEvent, ProjectKeys, ProjectStore, ProjectWriter, SenderIdentity,
     format_serial,
@@ -51,6 +53,49 @@ pub struct ProjectDeviceReport {
     /// Device information from a completed [`ProjectTask::Info`]. Other tasks and
     /// incomplete reads return `None`.
     pub info: Option<DeviceInfo>,
+    /// Parameters returned by [`ProjectTask::Read`], in storage order. A successful
+    /// read can return an empty list if the product has no adjustable parameters or
+    /// does not request readback. Other tasks and failed reads return `None`.
+    pub adjusted: Option<Vec<ReadParameter>>,
+}
+
+impl ProjectDeviceReport {
+    /// The report of a `task` on `id` that found nothing and left the
+    /// device as a project without a record has it, for frontends that
+    /// replay or simulate a batch.
+    pub fn new(id: ProjectDeviceId, task: ProjectTask) -> Self {
+        Self {
+            id,
+            task,
+            options: DownloadOptions::from_bits(0),
+            state: DeviceProgrammingState::default(),
+            warnings: Vec::new(),
+            comparison: None,
+            info: None,
+            adjusted: None,
+        }
+    }
+}
+
+/// User-adjustable parameter returned by [`ProjectTask::Read`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ReadParameter {
+    /// The stored parameter's ID in the product. Several references of the
+    /// product may show this one parameter.
+    pub id: String,
+    /// Decoded device value or the reason the stored bytes cannot represent a value
+    /// of this type.
+    pub value: std::result::Result<ParameterValue, String>,
+    /// Whether the device's value differs from the configured value.
+    pub differs: bool,
+}
+
+impl ReadParameter {
+    /// A read parameter, for frontends that replay or simulate a read.
+    pub fn new(id: impl Into<String>, value: std::result::Result<ParameterValue, String>, differs: bool) -> Self {
+        Self { id: id.into(), value, differs }
+    }
 }
 
 /// The segment coupler the tool's interface was found below.
@@ -76,6 +121,7 @@ struct Way<'a> {
 struct Findings {
     comparison: Option<Comparison>,
     info: Option<DeviceInfo>,
+    adjusted: Option<Vec<ReadParameter>>,
 }
 
 #[derive(Debug, Default)]
@@ -382,7 +428,9 @@ impl ProjectCommissioningSession {
 
                 // Nothing to load or unload leaves the device alone. A
                 // restart and a device info name no part and still run.
-                if planned.options.is_empty() && !matches!(planned.task, ProjectTask::Reset | ProjectTask::Info) {
+                if planned.options.is_empty()
+                    && !matches!(planned.task, ProjectTask::Reset | ProjectTask::Info | ProjectTask::Read)
+                {
                     return Ok(None);
                 }
 
@@ -402,7 +450,7 @@ impl ProjectCommissioningSession {
                 // from here on. A task that only reads changes neither.
                 if let Some(registration) = registration
                     && registration.coupler() == planned.device.individual_address()
-                    && !matches!(planned.task, ProjectTask::Compare | ProjectTask::Info)
+                    && !matches!(planned.task, ProjectTask::Compare | ProjectTask::Info | ProjectTask::Read)
                     && let Err(error) = registration.rekey(bus, outcome.state.loaded_key.key().copied()).await
                 {
                     log::warn!("could not register again at segment coupler {}: {error}", registration.coupler());
@@ -456,6 +504,7 @@ impl ProjectCommissioningSession {
                 warnings: outcome.warnings,
                 comparison: findings.comparison,
                 info: findings.info,
+                adjusted: findings.adjusted,
             });
 
             match (failed, persisted) {
@@ -715,6 +764,27 @@ async fn run(
             // Nothing was written here either.
             LoadOutcome { state, warnings: Vec::new(), supplied_access_key: None, supplied_fdsk: None, result }
         }
+        ProjectTask::Read => {
+            let request = ReadRequest::new(&configured, &master_data, path);
+
+            let result = match zweidraehte_download::read_device(&mut device, request, &state).await {
+                Ok(read) => {
+                    findings.adjusted = Some(read_parameters(product, &configured, read));
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
+
+            // Nor here: the project is not changed by what was read, which
+            // is the caller's to take over or to leave.
+            LoadOutcome {
+                state,
+                warnings: Vec::new(),
+                supplied_access_key: None,
+                supplied_fdsk: None,
+                result,
+            }
+        }
         ProjectTask::Update | ProjectTask::Load(_) => {
             // A known serial number finds the device unless its programming
             // button is to be used.
@@ -742,6 +812,33 @@ async fn run(
     }
 
     Ok((outcome, findings))
+}
+
+/// Decode the returned parameter values and compare them with the configured values.
+// TODO: a project's own code page for a text (`provider::decode_value_in`),
+// as for encoding one.
+fn read_parameters(
+    product: &ProductData,
+    configured: &zweidraehte_download::provider::Device,
+    read: Vec<AdjustedParameter>,
+) -> Vec<ReadParameter> {
+    let stored = configured.applications.first().map_or(&[][..], |first| &first.parameters[..]);
+    read.into_iter()
+        .map(|found| {
+            let value = zweidraehte_download::provider::decode_value(product, &found.id, &found.value)
+                .map_err(|error| error.to_string());
+
+            // The project configures the octets a download would store;
+            // a parameter it configures no value for differs from nothing.
+            let differs = stored
+                .iter()
+                .rfind(|parameter| parameter.id == found.id)
+                .and_then(|parameter| parameter.value.as_deref())
+                .is_some_and(|configured| configured != found.value);
+
+            ReadParameter { id: found.id, value, differs }
+        })
+        .collect()
 }
 
 /// The project's name for the medium of the interface's bus.

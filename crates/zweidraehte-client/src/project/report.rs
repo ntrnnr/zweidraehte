@@ -1,12 +1,14 @@
-//! What a task found, as lines of text a frontend shows.
+//! Format device task results for display in a frontend.
 //!
-//! A comparison and a device info return what they found as data
-//! ([`Comparison`], [`DeviceInfo`]). Every frontend has to word it, and
+//! A comparison, a device info and a read return what they found as data
+//! ([`Comparison`], [`DeviceInfo`], [`ReadParameter`]). Every frontend has to word it, and
 //! should word it alike: the command line prints these lines, the terminal
 //! interface shows them in its result view.
 
+use super::ReadParameter;
 use zweidraehte_download::profile::ResourceName;
 use zweidraehte_download::{Comparison, CouplerKind, DeviceInfo, InfoSection, InfoValue};
+use zweidraehte_ets_files::runtime::model::ParameterValue;
 
 /// Format a comparison report with a line for each part and each difference.
 pub fn comparison_lines(found: &Comparison) -> Vec<String> {
@@ -107,10 +109,58 @@ pub fn info_lines(found: &DeviceInfo) -> Vec<String> {
     lines
 }
 
+/// Format each parameter's ID and observed value, indicating whether it differs from
+/// the project's value.
+///
+/// A parameter is named by its ID in the product. Its name there belongs
+/// to the reference that shows it, of which a product may have several.
+pub fn read_lines(read: &[ReadParameter]) -> Vec<String> {
+    if read.is_empty() {
+        return vec!["no parameter to read from the device".to_owned()];
+    }
+
+    read.iter()
+        .map(|parameter| {
+            let value = match &parameter.value {
+                Ok(ParameterValue::Integer(value)) => value.to_string(),
+                Ok(ParameterValue::Float(value)) => value.to_string(),
+                Ok(ParameterValue::Text(value)) => format!("{value:?}"),
+                Ok(ParameterValue::Bytes(octets)) => {
+                    octets.iter().map(|octet| format!("{octet:02X}")).collect::<String>()
+                }
+                Err(reason) => format!("not read ({reason})"),
+            };
+
+            let against = if parameter.differs { " (differs from the project)" } else { "" };
+
+            format!("{}: {value}{against}", parameter.id)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::IndividualAddress;
+
+    #[test]
+    fn a_read_is_told_parameter_by_parameter() {
+        assert_eq!(read_lines(&[]), ["no parameter to read from the device"]);
+
+        let read = [
+            ReadParameter::new("P-1", Ok(ParameterValue::Integer(-3)), false),
+            ReadParameter::new("P-2", Ok(ParameterValue::Float(21.5)), true),
+            ReadParameter::new("P-3", Ok(ParameterValue::Text("Küche".to_owned())), true),
+            ReadParameter::new("P-4", Err("no date".to_owned()), false),
+        ];
+
+        assert_eq!(read_lines(&read), [
+            "P-1: -3",
+            "P-2: 21.5 (differs from the project)",
+            "P-3: \"Küche\" (differs from the project)",
+            "P-4: not read (no date)",
+        ]);
+    }
 
     #[test]
     fn a_comparison_is_told_part_by_part_and_difference_by_difference() {
