@@ -182,8 +182,8 @@ impl Fake {
             device_key: None,
             fdsk: None,
             credential: Credential::Plain,
-            absent: false,
             no_security_object: false,
+            absent: false,
             open: false,
             max_apdu: 15,
             interface_apdu: 254,
@@ -1763,6 +1763,192 @@ fn a_device_answering_no_key_fails_after_trying_each_once() {
     assert!(!target.calls.iter().any(|call| call.starts_with("write") || call.starts_with("tool key")));
 }
 
+/// Test observer that can supply a device certificate and decide whether to accept a
+/// replacement.
+struct Certified {
+    certificate: Option<[u8; 16]>,
+    go_on: bool,
+    /// Device serial numbers for which the test observer received a certificate
+    /// request.
+    asked: Vec<[u8; 6]>,
+}
+
+impl Certified {
+    fn holding(certificate: Option<[u8; 16]>, go_on: bool) -> Self {
+        Self { certificate, go_on, asked: Vec::new() }
+    }
+}
+
+impl LoadCallbacks for Certified {
+    fn now(&mut self) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + Duration::from_secs(1_515_110_400) + Duration::from_millis(PINNED_SEQUENCE)
+    }
+
+    async fn access_key(&mut self, _level: u8) -> Option<u32> {
+        None
+    }
+
+    async fn confirm_full_download(&mut self) -> bool {
+        false
+    }
+
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
+        false
+    }
+
+    async fn confirm_unexpected_key(&mut self) -> bool {
+        self.go_on
+    }
+
+    async fn device_certificate(&mut self, serial: [u8; 6]) -> Option<[u8; 16]> {
+        self.asked.push(serial);
+        self.certificate
+    }
+
+    async fn unload_conflicting_device(&mut self, _address: IndividualAddress) -> bool {
+        false
+    }
+}
+
+/// Load the fixture device as one to be secured under the project's tool
+/// key, by a project that holds no FDSK for it.
+fn load_without_an_fdsk(
+    options: DownloadOptions,
+    network: &mut impl NetworkConfiguration,
+    target: &mut Fake,
+    state: DeviceProgrammingState,
+    callbacks: &mut impl LoadCallbacks,
+) -> LoadOutcome {
+    let catalog = catalog("", "");
+    let product = ProductData::from_mtxml_str(
+        &PRODUCT.replace("{options}", "").replace("{secure}", r#" IsSecureEnabled="true""#),
+    )
+    .expect("fixture product parses")
+    .bind_master_data(Arc::clone(&catalog))
+    .expect("fixture document binds");
+
+    let keys = ResolvedKeyMaterial::default()
+        .with_serial_number(SERIAL)
+        .with_tool_key(TOOL_KEY)
+        .with_application_security(SecurityConfig::new(Vec::new(), Vec::new(), Vec::new()));
+    let configured = Device::new(
+        &product,
+        InstallationConfiguration::new(IndividualAddress::new(1, 1, 23)),
+        &EncodedConfiguration::default(),
+        keys,
+    )
+    .expect("fixture device normalizes");
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+    };
+    block_on(load_device(target, network, request, state, callbacks))
+}
+
+#[test]
+fn a_device_reset_to_its_factory_state_is_opened_by_the_certificate_the_caller_holds() {
+    // The device was loaded under the project's tool key and reset since:
+    // it answers its FDSK alone, which the project does not have.
+    let reset = || secure_target(false, Some(FDSK));
+    let recorded = || DeviceProgrammingState {
+        serial_number: Some(SERIAL),
+        loaded_key: LoadedKey::Key(TOOL_KEY.into()),
+        ..Default::default()
+    };
+    let application = DownloadOptions::APPLICATION;
+
+    // Nobody has the certificate: no key works, as before.
+    let mut nobody = Certified::holding(None, true);
+    let outcome = load_without_an_fdsk(application, &mut NoNetwork, &mut reset(), recorded(), &mut nobody);
+    assert_eq!(outcome.result, Err(LoadError::KeyDidNotWork));
+    assert_eq!(nobody.asked, [SERIAL]);
+    assert_eq!(outcome.supplied_fdsk, None);
+
+    // The caller has it. The device answers under it, which is not the
+    // key on record, so the caller is asked that too; going on secures
+    // the device under the project's key on that same connection.
+    let mut target = reset();
+    let mut holder = Certified::holding(Some(FDSK), true);
+    let outcome = load_without_an_fdsk(application, &mut NoNetwork, &mut target, recorded(), &mut holder);
+    outcome.result.expect("the secured download completes");
+
+    assert_eq!(holder.asked, [SERIAL]);
+    assert_eq!(outcome.supplied_fdsk, Some(FDSK.into()));
+    assert_eq!(outcome.state.loaded_key, LoadedKey::Key(TOOL_KEY.into()));
+
+    let opened = target.calls.iter().rposition(|call| call == "credential key f0").expect("the FDSK is tried");
+    assert_eq!(target.calls[opened..opened + 6], [
+        "credential key f0",
+        "connect",
+        "synchronize",
+        "mode?",
+        "mode on",
+        "tool key 70"
+    ]);
+
+    // The certificate is the device's whatever comes of the load: a
+    // caller who then declines to go on has still learnt it.
+    let mut declining = Certified::holding(Some(FDSK), false);
+    let outcome = load_without_an_fdsk(application, &mut NoNetwork, &mut reset(), recorded(), &mut declining);
+    assert_eq!(outcome.result, Err(LoadError::UnexpectedKeyDeclined));
+    assert_eq!(outcome.supplied_fdsk, Some(FDSK.into()));
+
+    // A wrong certificate opens nothing and is not reported back.
+    let mut wrong = Certified::holding(Some([0x11; 16]), true);
+    let outcome = load_without_an_fdsk(application, &mut NoNetwork, &mut reset(), recorded(), &mut wrong);
+    assert_eq!(outcome.result, Err(LoadError::KeyDidNotWork));
+    assert_eq!(outcome.supplied_fdsk, None);
+
+    // A device that answers the key on record is not asked about.
+    let mut unasked = Certified::holding(Some(FDSK), true);
+    let mut loaded = secure_target(true, Some(TOOL_KEY));
+    load_without_an_fdsk(application, &mut NoNetwork, &mut loaded, recorded(), &mut unasked)
+        .result
+        .expect("the secured download completes");
+
+    assert!(unasked.asked.is_empty());
+}
+
+#[test]
+fn a_new_device_without_a_certificate_on_file_is_addressed_under_the_one_the_caller_holds() {
+    let options = DownloadOptions::APPLICATION
+        | DownloadOptions::INDIVIDUAL_ADDRESS
+        | DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID;
+    let network =
+        || Network { serials: HashMap::from([(SERIAL, TARGET)]), sync_keys: vec![FDSK], ..Default::default() };
+
+    // Fresh from the factory, with nothing on record but what the project
+    // configures.
+    let mut nobody = Certified::holding(None, true);
+    let outcome = load_without_an_fdsk(
+        options,
+        &mut network(),
+        &mut secure_target(false, Some(FDSK)),
+        Default::default(),
+        &mut nobody,
+    );
+
+    assert_eq!(outcome.result, Err(LoadError::KeyDidNotWork));
+    assert_eq!(nobody.asked, [SERIAL]);
+
+    let mut target = secure_target(false, Some(FDSK));
+    let mut holder = Certified::holding(Some(FDSK), true);
+    let outcome = load_without_an_fdsk(options, &mut network(), &mut target, Default::default(), &mut holder);
+    outcome.result.expect("the secured download completes");
+
+    assert_eq!(holder.asked, [SERIAL]);
+    assert_eq!(outcome.supplied_fdsk, Some(FDSK.into()));
+
+    // The address session ran under the FDSK and left the project's key.
+    assert_eq!(outcome.state.loaded_key, LoadedKey::Key(TOOL_KEY.into()));
+    assert!(target.calls.contains(&"tool key 70".to_owned()), "{:?}", target.calls);
+}
+
 #[test]
 fn switching_security_off_resets_the_device_to_its_fdsk_and_reloads_in_full() {
     let mut target = secure_target(true, Some(TOOL_KEY));
@@ -2768,6 +2954,7 @@ fn ip_domain_load_over(
         request,
         &super::network::broadcasts(&request),
         &mut state,
+        &mut None,
         true,
         &mut NoCallbacks,
     ))
@@ -3426,6 +3613,76 @@ fn unload_over(
     let configured = device(catalog);
     let request = UnloadRequest { device: &configured, master_data: catalog, options, access_key: None, path };
     block_on(unload_device(target, network, request, loaded(), &mut Key(None)))
+}
+
+#[test]
+fn an_unload_takes_a_devices_access_keys_away_when_told_to_or_when_the_key_had_to_be_supplied() {
+    const KEY: u32 = 0x1234_5678;
+
+    // A mask of three access levels, and a device that lets its key in at
+    // the second of them.
+    let xml = MASTER_DATA
+        .replace("{features}", r#"<Feature Name="AuthorizeLevels" Value="3" />"#)
+        .replace("{resources}", "")
+        .replace(
+            "</Procedures>",
+            r#"<Procedure ProcedureType="Unload" ProcedureSubType="all" Access="remote">
+                <LdCtrlConnect />
+                <LdCtrlDisconnect />
+              </Procedure>
+            </Procedures>"#,
+        );
+    let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+
+    let configured = device(&catalog);
+    let key_writes = |options: DownloadOptions, project_key: Option<u32>, supplied: Option<u32>| {
+        let mut target = Fake::new(0x0012);
+        target.keys.insert(KEY, 1);
+
+        let request = UnloadRequest {
+            device: &configured,
+            master_data: &catalog,
+            options,
+            access_key: project_key,
+            path: &DIRECT,
+        };
+        let outcome =
+            block_on(unload_device(&mut target, &mut Network::default(), request, loaded(), &mut Key(supplied)));
+        outcome.result.expect("the unload succeeds");
+
+        let writes: Vec<String> = target.calls.into_iter().filter(|call| call.starts_with("key ")).collect();
+        writes
+    };
+    let application = DownloadOptions::APPLICATION;
+
+    // The project's key lets the tool in, and the device keeps it.
+    assert!(key_writes(application, Some(KEY), None).is_empty());
+
+    // Told to, the task gives every level from the granted one down the
+    // unset key. The level above the granted one is not its to change.
+    let freed = ["key 1 ffffffff", "key 2 ffffffff"];
+    assert_eq!(key_writes(application | DownloadOptions::LOCK_DEVICE, Some(KEY), None), freed);
+
+    // A key the caller had to supply is not on record anywhere: it goes
+    // too, asked or not.
+    assert_eq!(key_writes(application, None, Some(KEY)), freed);
+
+    // A device that needs no key has none to lose.
+    let mut open = Fake::new(0x0012);
+    open.keys.insert(NO_KEY, 0);
+
+    let request = UnloadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: application | DownloadOptions::LOCK_DEVICE,
+        access_key: None,
+        path: &DIRECT,
+    };
+    block_on(unload_device(&mut open, &mut Network::default(), request, loaded(), &mut Key(None)))
+        .result
+        .expect("the unload succeeds");
+
+    assert!(!open.calls.iter().any(|call| call.starts_with("key ")), "{:?}", open.calls);
 }
 
 #[test]
@@ -5032,7 +5289,6 @@ fn no_filter_table_is_built_for_a_coupler_whose_parameter_switches_the_table_off
     assert!(table_built(switch, None));
     assert!(table_built(crate::ResourceLocation::property(6, 1, 66, 0), Some(vec![0])));
 }
-
 
 // ================================================================================
 // Device info

@@ -99,6 +99,44 @@ impl UnloadScope {
     }
 }
 
+/// What a device can be asked or told without anything being loaded into
+/// it. The two that only read come first: they are the ones reached for
+/// without a second thought.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceTask {
+    Compare,
+    Info,
+    Restart,
+}
+
+impl DeviceTask {
+    pub const ALL: [Self; 3] = [Self::Compare, Self::Info, Self::Restart];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compare => "Compare with the project",
+            Self::Info => "Device info",
+            Self::Restart => "Restart",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Compare => "Reads the device back and says where it differs from the project. Nothing is written.",
+            Self::Info => "Asks the device what it holds and shows what it says. Nothing is written.",
+            Self::Restart => "Restarts the device. It keeps everything it holds; its application starts anew.",
+        }
+    }
+
+    fn task(self) -> ProjectTask {
+        match self {
+            Self::Compare => ProjectTask::Compare,
+            Self::Info => ProjectTask::Info,
+            Self::Restart => ProjectTask::Reset,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum DownloadMsg {
     Task(String, usize, usize),
@@ -111,6 +149,13 @@ pub enum DownloadMsg {
     AccessKeyRequest {
         device: ProjectDeviceId,
         level: u8,
+    },
+    /// The load asks for the certificate of `device`, whose serial number
+    /// is `serial`: it answers none of the project's keys, and the project
+    /// has no FDSK for it. Answer with [`DownloadControl::Certificate`].
+    CertificateRequest {
+        device: ProjectDeviceId,
+        serial: [u8; 6],
     },
     /// The load asks `question` about `device` and waits. Answer with
     /// [`DownloadControl::Answer`].
@@ -127,6 +172,9 @@ pub enum DownloadControl {
     Cancel,
     /// The operator's answer to an access-key request; `None` declines.
     AccessKey(Option<u32>),
+    /// The FDSK of the certificate the operator entered for a
+    /// certificate request; `None` declines.
+    Certificate(Option<[u8; 16]>),
     /// The operator's answer to a [`LoadQuestion`]; `true` goes on.
     Answer(bool),
 }
@@ -222,6 +270,113 @@ pub struct UnloadJob {
     pub security: SecurityArgs,
     pub scope: UnloadScope,
     pub control: UnboundedReceiver<DownloadControl>,
+}
+
+pub struct DeviceTaskJob {
+    pub target: BusTarget,
+    pub project_path: PathBuf,
+    pub device: ProjectDeviceId,
+    pub master_data: Option<PathBuf>,
+    pub security: SecurityArgs,
+    pub task: DeviceTask,
+    pub control: UnboundedReceiver<DownloadControl>,
+}
+
+pub fn spawn_device_task(job: DeviceTaskJob, tx: Sender<DownloadMsg>) {
+    std::thread::spawn(move || {
+        let outcome = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => runtime.block_on(run_device_task(job, &tx)),
+            Err(error) => Err(format!("starting the async runtime: {error}")),
+        };
+
+        let _ = tx.send(DownloadMsg::Done(outcome));
+    });
+}
+
+/// Run one task that loads nothing, and word what it found for the result
+/// view. A device that differs from the project is a result, not a
+/// failure: the task did what it was asked.
+async fn run_device_task(mut job: DeviceTaskJob, tx: &Sender<DownloadMsg>) -> Result<DownloadOutcome, String> {
+    let stage = |text: &str| {
+        let _ = tx.send(DownloadMsg::Task(text.to_string(), 0, 0));
+    };
+
+    stage("Opening project");
+
+    let store = ProjectStore::open(&job.project_path).map_err(|error| format!("opening project: {error}"))?;
+
+    let selected = [job.device.clone()];
+    let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, job.task.task());
+    request.sources.master_data = job.master_data.as_deref();
+    request.sources.keyring_path = job.security.keyring_path();
+
+    let inputs = ProjectOperationInputs::load(store, request, || job.security.load_keyring().map_err(Into::into))
+        .map_err(|error| format!("loading project inputs: {}", error_message(&error)))?;
+
+    let programming =
+        inputs.into_programming().map_err(|error| format!("resolving project device: {}", error_message(&error)))?;
+    if programming.plan().devices().len() != 1 {
+        return Err("the task did not resolve exactly one device".into());
+    }
+
+    stage("Connecting to the bus");
+
+    let execution = programming
+        .execute(|security| KnxBus::builder().with_security(security).connect(&job.target), &mut WorkerProgress {
+            tx,
+            control: Some(&mut job.control),
+            serial_number: None,
+        })
+        .await;
+
+    let summary = match &execution {
+        Ok(report) => device_task_summary(job.task, &job.device, report),
+        // The failure is shown in its place.
+        Err(_) => String::new(),
+    };
+
+    Ok(DownloadOutcome {
+        project_path: job.project_path,
+        summary,
+        execution,
+        // Nothing was written, to the device or to its record.
+        status_scope: std::collections::BTreeSet::new(),
+    })
+}
+
+/// What `task` found on `device`, as the lines the result view shows.
+fn device_task_summary(task: DeviceTask, device: &ProjectDeviceId, report: &ProjectBatchReport) -> String {
+    use zweidraehte_client::project::report::{comparison_lines, info_lines};
+
+    let found = report.devices.first();
+
+    let mut lines = Vec::new();
+
+    match task {
+        DeviceTask::Restart => lines.push(format!("Restarted {device}")),
+        DeviceTask::Compare => match found.and_then(|found| found.comparison.as_ref()) {
+            Some(comparison) => {
+                lines.push(if comparison.is_equal() {
+                    format!("{device} holds what the project configures")
+                } else {
+                    format!("{device} differs from the project")
+                });
+                lines.push(String::new());
+                lines.extend(comparison_lines(comparison));
+            }
+            None => lines.push(format!("{device} was not compared")),
+        },
+        DeviceTask::Info => match found.and_then(|found| found.info.as_ref()) {
+            Some(info) => {
+                lines.push(format!("{device} says:"));
+                lines.push(String::new());
+                lines.extend(info_lines(info));
+            }
+            None => lines.push(format!("{device} said nothing")),
+        },
+    }
+
+    lines.join("\n")
 }
 
 pub fn spawn(job: DownloadJob, tx: Sender<DownloadMsg>) {
@@ -403,7 +558,12 @@ fn programming_mode_decision(
                 return ProgrammingModeWait::UseSerialNumber;
             }
             // Answers left over from an earlier prompt.
-            Ok(DownloadControl::UseSerialNumber | DownloadControl::AccessKey(_) | DownloadControl::Answer(_)) => {}
+            Ok(
+                DownloadControl::UseSerialNumber
+                | DownloadControl::AccessKey(_)
+                | DownloadControl::Certificate(_)
+                | DownloadControl::Answer(_),
+            ) => {}
             Ok(DownloadControl::Cancel) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                 return ProgrammingModeWait::Cancel;
             }
@@ -423,7 +583,9 @@ async fn question_decision(control: &mut UnboundedReceiver<DownloadControl>) -> 
             Some(DownloadControl::Cancel) | None => return false,
             // A serial-number shortcut or an access key left over from an
             // earlier prompt.
-            Some(DownloadControl::UseSerialNumber | DownloadControl::AccessKey(_)) => {}
+            Some(
+                DownloadControl::UseSerialNumber | DownloadControl::AccessKey(_) | DownloadControl::Certificate(_),
+            ) => {}
         }
     }
 }
@@ -532,10 +694,28 @@ impl ProgrammingObserver for WorkerProgress<'_> {
         loop {
             match control.recv().await {
                 Some(DownloadControl::AccessKey(key)) => return key,
+                Some(DownloadControl::Certificate(_)) => {}
                 Some(DownloadControl::Cancel) | None => return None,
                 // A serial-number shortcut or an answer left over from an
                 // earlier prompt.
                 Some(DownloadControl::UseSerialNumber | DownloadControl::Answer(_)) => {}
+            }
+        }
+    }
+
+    async fn device_certificate(&mut self, device: &ProjectDeviceId, serial: [u8; 6]) -> Option<[u8; 16]> {
+        let control = self.control.as_deref_mut()?;
+        let _ = self.tx.send(DownloadMsg::CertificateRequest { device: device.clone(), serial });
+
+        // The project session stores an FDSK that opened the device, so
+        // the operator is asked once per device.
+        loop {
+            match control.recv().await {
+                Some(DownloadControl::Certificate(fdsk)) => return fdsk,
+                Some(DownloadControl::Cancel) | None => return None,
+                // Answers left over from an earlier prompt.
+                Some(DownloadControl::UseSerialNumber | DownloadControl::AccessKey(_) | DownloadControl::Answer(_)) => {
+                }
             }
         }
     }
@@ -628,6 +808,26 @@ mod tests {
     };
     use std::time::Duration;
     use zweidraehte_download::ProgrammingModeWait;
+
+    #[test]
+    fn a_task_that_loads_nothing_is_worded_by_what_it_found() {
+        use super::{DeviceTask, device_task_summary};
+        use zweidraehte_client::project::ProjectBatchReport;
+        use zweidraehte_project::ProjectDeviceId;
+
+        assert_eq!(DeviceTask::Compare.task(), ProjectTask::Compare);
+        assert_eq!(DeviceTask::Info.task(), ProjectTask::Info);
+        assert_eq!(DeviceTask::Restart.task(), ProjectTask::Reset);
+
+        // A report that names no device has nothing to word: the task ran
+        // and found nothing, which is said and not left blank.
+        let device = ProjectDeviceId::new("button").expect("literal is an identifier");
+        let nothing = ProjectBatchReport::default();
+
+        assert_eq!(device_task_summary(DeviceTask::Restart, &device, &nothing), "Restarted button");
+        assert_eq!(device_task_summary(DeviceTask::Compare, &device, &nothing), "button was not compared");
+        assert_eq!(device_task_summary(DeviceTask::Info, &device, &nothing), "button said nothing");
+    }
 
     #[test]
     fn unload_scopes_select_the_corresponding_unload() {

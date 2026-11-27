@@ -662,6 +662,18 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
             return;
         }
 
+        if app.operations().certificate_prompt_active() {
+            match code {
+                KeyCode::Char(character) => app.operations_mut().certificate_input(character),
+                KeyCode::Backspace => app.operations_mut().certificate_backspace(),
+                KeyCode::Enter => app.operations_mut().submit_certificate(),
+                KeyCode::Esc => app.operations_mut().decline_certificate(),
+                _ => {}
+            }
+
+            return;
+        }
+
         if app.operations().question_prompt_active() {
             // Every question guards a change the operator did not ask for
             // (a key overwritten, another device programmed), so only an
@@ -746,6 +758,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
             KeyCode::Enter => app.confirm_programming_dialog(),
             _ => {}
         }
+
         return;
     }
 
@@ -757,6 +770,22 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
             KeyCode::Enter => app.confirm_unload(),
             _ => {}
         }
+
+        return;
+    }
+
+    if app.operations().device_task_menu_active() {
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => app.operations_mut().cancel_device_task_menu(),
+            KeyCode::Up => app.operations_mut().move_device_task_selection(-1),
+            KeyCode::Down => app.operations_mut().move_device_task_selection(1),
+            KeyCode::Char('1') => app.operations_mut().select_device_task(0),
+            KeyCode::Char('2') => app.operations_mut().select_device_task(1),
+            KeyCode::Char('3') => app.operations_mut().select_device_task(2),
+            KeyCode::Enter => app.confirm_device_task(),
+            _ => {}
+        }
+
         return;
     }
 
@@ -764,6 +793,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         if matches!(code, KeyCode::Esc | KeyCode::Char('o')) {
             app.toggle_project_overview();
         }
+
         return;
     }
 
@@ -841,6 +871,9 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         }
         KeyCode::Char('u') if !in_edit_mode => {
             app.open_unload_confirmation();
+        }
+        KeyCode::Char('t') if !in_edit_mode => {
+            app.open_device_task_menu();
         }
         KeyCode::Esc if in_edit_mode => {
             app.cancel_edit();

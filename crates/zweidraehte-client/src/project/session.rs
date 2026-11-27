@@ -431,6 +431,10 @@ impl ProjectCommissioningSession {
                     Some(key) => self.persist_supplied_access_key(&id, key),
                     None => Ok(()),
                 })
+                .and_then(|()| match outcome.supplied_fdsk.as_ref().and_then(|fdsk| fdsk.key16_ref().ok()) {
+                    Some(fdsk) => self.persist_supplied_fdsk(&id, fdsk),
+                    None => Ok(()),
+                })
                 .and_then(|()| {
                     // Commissioning security may have raised the device's sending
                     // sequence number; its receivers' floors follow it.
@@ -489,6 +493,24 @@ impl ProjectCommissioningSession {
         let mut keys = store.keys_mut().ok_or(zweidraehte_project::ProjectStoreError::NotInitialized)?;
 
         Ok(keys.replace_device_access_key(device.as_str(), key, KeyOrigin::Manual)?)
+    }
+
+    /// Store the operator-supplied FDSK after the device authenticates with it. The
+    /// same key can be used after a future factory reset.
+    pub(super) fn persist_supplied_fdsk(&self, device: &ProjectDeviceId, fdsk: &[u8; 16]) -> Result<()> {
+        use std::fmt::Write as _;
+
+        let mut store = self.store.lock().map_err(|_| Error::ProjectStorePoisoned)?;
+        let mut keys = store.keys_mut().ok_or(zweidraehte_project::ProjectStoreError::NotInitialized)?;
+
+        // The key store takes a key as it is written down.
+        let mut written = String::with_capacity(32);
+
+        for octet in fdsk {
+            write!(written, "{octet:02X}").expect("writing to a string cannot fail");
+        }
+
+        Ok(keys.put_device_fdsk(device.as_str(), &written, KeyOrigin::Manual)?)
     }
 
     /// The last secure sequence number the project knows device `serial` to
@@ -663,7 +685,7 @@ async fn run(
 
             // The device restarts with what it holds, so the state it
             // started from is the state it is left in.
-            LoadOutcome { state, warnings: Vec::new(), supplied_access_key: None, result }
+            LoadOutcome { state, warnings: Vec::new(), supplied_access_key: None, supplied_fdsk: None, result }
         }
         ProjectTask::Compare => {
             let request = CompareRequest::new(&configured, &master_data, path);
@@ -677,7 +699,7 @@ async fn run(
             };
 
             // Nothing was written: the device is left as it was found.
-            LoadOutcome { state, warnings: Vec::new(), supplied_access_key: None, result }
+            LoadOutcome { state, warnings: Vec::new(), supplied_access_key: None, supplied_fdsk: None, result }
         }
         ProjectTask::Info => {
             let request = InfoRequest::new(&configured, &master_data, path);
@@ -691,7 +713,7 @@ async fn run(
             };
 
             // Nothing was written here either.
-            LoadOutcome { state, warnings: Vec::new(), supplied_access_key: None, result }
+            LoadOutcome { state, warnings: Vec::new(), supplied_access_key: None, supplied_fdsk: None, result }
         }
         ProjectTask::Update | ProjectTask::Load(_) => {
             // A known serial number finds the device unless its programming
@@ -762,6 +784,10 @@ impl<Observer: ProgrammingObserver> LoadCallbacks for DeviceCallbacks<'_, Observ
 
     async fn confirm_unexpected_key(&mut self) -> bool {
         self.observer.confirm_unexpected_key(self.device).await
+    }
+
+    async fn device_certificate(&mut self, serial: [u8; 6]) -> Option<[u8; 16]> {
+        self.observer.device_certificate(self.device, serial).await
     }
 
     async fn awaiting_programming_mode(

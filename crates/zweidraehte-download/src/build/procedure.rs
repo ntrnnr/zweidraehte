@@ -246,8 +246,8 @@ fn complete_router_objects(procedure: &mut Procedure, capabilities: &[CouplerCap
 /// the address. Any other mask runs its Unload procedure, ranked as for a
 /// device holding a second application, with each merge marker replaced by
 /// the first application's fragment for it.
-// TODO: the access-key unlock (`LOCK_DEVICE`) and resource fallbacks of the
-// unload task, once a product exercises them.
+// TODO: the resource fallbacks of the unload task, once a product
+// exercises them.
 pub(super) fn unload_procedure(context: &Context<'_>) -> Result<Option<Procedure>, BuildError> {
     let network = context.options.intersects(DownloadOptions::NETWORK_CONFIGURATION);
 

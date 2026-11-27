@@ -2396,6 +2396,63 @@ impl App {
         self.start_unload(scope);
     }
 
+    /// Open the menu of what the selected device can be asked or told
+    /// without loading it: a comparison, a device info, a restart.
+    pub fn open_device_task_menu(&mut self) {
+        if self.operations.download().is_some_and(|download| download.result.is_none()) {
+            return;
+        }
+
+        if self.operations.download_context.as_ref().and_then(|context| context.target.as_ref()).is_none() {
+            self.navigation.status_message = Some("Start the TUI with --server or --usb to reach the device".into());
+
+            return;
+        }
+
+        self.operations.device_task_menu = Some(crate::download::DeviceTask::Compare);
+    }
+
+    pub fn confirm_device_task(&mut self) {
+        let Some(task) = self.operations.device_task_menu.take() else { return };
+
+        self.start_device_task(task);
+    }
+
+    fn start_device_task(&mut self, task: crate::download::DeviceTask) {
+        let Some(target) = self.operations.download_context.as_ref().and_then(|context| context.target.clone()) else {
+            self.navigation.status_message = Some("Start the TUI with --server or --usb to reach the device".into());
+
+            return;
+        };
+
+        // The device is compared with the project as it is on screen, so
+        // what is on screen is what the worker reads.
+        if let Err(error) = self.save_project() {
+            self.navigation.status_message = Some(format!("Project save failed: {error}"));
+
+            return;
+        }
+
+        let project = self.project.context().expect("save establishes project context");
+        let context = self.operations.download_context.as_ref().expect("the target came from the context");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (control, control_receiver) = tokio::sync::mpsc::unbounded_channel();
+        crate::download::spawn_device_task(
+            crate::download::DeviceTaskJob {
+                target,
+                project_path: project.path.clone(),
+                device: project.device.clone(),
+                master_data: context.master_data.clone(),
+                security: context.security.clone(),
+                task,
+                control: control_receiver,
+            },
+            tx,
+        );
+
+        self.operations.start(DeviceOperation::Task(task), rx, control);
+    }
+
     fn start_unload(&mut self, scope: crate::download::UnloadScope) {
         let Some(target) = self.operations.download_context.as_ref().and_then(|context| context.target.clone()) else {
             self.navigation.status_message = Some("Start the TUI with --server or --usb to unload the device".into());
@@ -3368,6 +3425,61 @@ mod project_editor_tests {
     }
 
     #[test]
+    fn a_certificate_request_takes_the_certificate_of_the_device_asked_about_or_a_decline() {
+        const SERIAL: [u8; 6] = [0x00, 0xFA, 0x12, 0x34, 0x56, 0x78];
+
+        let (_directory, mut app, button) = app_with_project();
+        let (tx, receiver) = std::sync::mpsc::channel();
+        let (control, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        app.operations.start(DeviceOperation::Programming, receiver, control);
+
+        let request = || crate::download::DownloadMsg::CertificateRequest { device: button.clone(), serial: SERIAL };
+        let typed =
+            |app: &mut App, text: &str| text.chars().for_each(|character| app.operations.certificate_input(character));
+
+        tx.send(request()).expect("send request");
+        app.poll_download();
+
+        assert!(app.operations.certificate_prompt_active());
+
+        // What reads as no certificate is not sent.
+        typed(&mut app, "not one");
+        app.operations.submit_certificate();
+
+        assert!(app.operations.certificate_prompt_active());
+        assert!(answers.try_recv().is_err());
+
+        for _ in 0.."NOTONE".len() {
+            app.operations.certificate_backspace();
+        }
+
+        // A bare FDSK names no device and is offered to the one asked
+        // about; lower case is the same key.
+        typed(&mut app, "000102030405060708090a0b0c0d0e0f");
+        app.operations.submit_certificate();
+
+        assert!(!app.operations.certificate_prompt_active());
+
+        let fdsk = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+        assert_eq!(answers.try_recv(), Ok(crate::download::DownloadControl::Certificate(Some(fdsk))));
+
+        // A certificate of another device stays in the prompt.
+        tx.send(request()).expect("send request");
+        app.poll_download();
+        typed(&mut app, "AD5N5L-N654AA-CAQDAQ-CQMBYI-BEFAWD-ANBYHX");
+        app.operations.submit_certificate();
+
+        assert!(app.operations.certificate_prompt_active());
+        assert!(answers.try_recv().is_err());
+
+        app.operations.decline_certificate();
+
+        assert!(!app.operations.certificate_prompt_active());
+        assert_eq!(answers.try_recv(), Ok(crate::download::DownloadControl::Certificate(None)));
+    }
+
+    #[test]
     fn a_load_question_is_answered_once() {
         let (_directory, mut app, button) = app_with_project();
         let (tx, receiver) = std::sync::mpsc::channel();
@@ -4300,6 +4412,44 @@ mod project_editor_tests {
         assert!(!app.highlight_non_default_parameters());
         assert!(app.navigation.tui_preferences_dirty);
         assert_eq!(app.navigation().status_message.as_deref(), Some("Non-default parameter highlighting disabled"));
+    }
+
+    #[test]
+    fn the_device_task_menu_moves_by_arrow_and_by_number_and_closes() {
+        use crate::download::DeviceTask;
+
+        let mut app = parameter_ref_default_app();
+
+        // Nothing is highlighted while the menu is closed.
+        app.operations.select_device_task(2);
+
+        assert!(!app.operations.device_task_menu_active());
+
+        // It opens on the task that only reads.
+        app.operations.device_task_menu = Some(DeviceTask::Compare);
+        app.operations.move_device_task_selection(1);
+
+        assert_eq!(app.operations.device_task_menu(), Some(DeviceTask::Info));
+
+        app.operations.move_device_task_selection(10);
+
+        assert_eq!(app.operations.device_task_menu(), Some(DeviceTask::Restart));
+
+        app.operations.move_device_task_selection(-10);
+
+        assert_eq!(app.operations.device_task_menu(), Some(DeviceTask::Compare));
+
+        app.operations.select_device_task(2);
+
+        assert_eq!(app.operations.device_task_menu(), Some(DeviceTask::Restart));
+
+        app.operations.select_device_task(9);
+
+        assert_eq!(app.operations.device_task_menu(), Some(DeviceTask::Restart));
+
+        app.operations.cancel_device_task_menu();
+
+        assert!(!app.operations.device_task_menu_active());
     }
 
     #[test]

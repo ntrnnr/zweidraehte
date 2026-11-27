@@ -8,6 +8,8 @@ use zweidraehte_client::project::{ProjectBatchReport, Result as ProjectResult};
 pub enum DeviceOperation {
     Programming,
     Unloading,
+    /// A task that loads nothing: a comparison, a device info, a restart.
+    Task(crate::download::DeviceTask),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +56,9 @@ pub struct DownloadUi {
     /// Present while the load waits for the operator to enter a locked
     /// device's access key.
     pub access_key_prompt: Option<AccessKeyPrompt>,
+    /// Present while the load waits for the operator to enter the
+    /// certificate of a device that answers none of the project's keys.
+    pub certificate_prompt: Option<CertificatePrompt>,
     /// Present while the load waits for the operator's yes or no about
     /// this device.
     pub question_prompt: Option<(zweidraehte_project::ProjectDeviceId, crate::download::LoadQuestion)>,
@@ -79,6 +84,24 @@ pub struct AccessKeyPrompt {
     pub error: Option<String>,
 }
 
+/// The certificate being entered for a device that answers none of the
+/// keys the project holds for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificatePrompt {
+    pub device: zweidraehte_project::ProjectDeviceId,
+    /// The serial number of the device to open.
+    pub serial: [u8; 6],
+    /// The certificate as typed so far: the label on the device, or the
+    /// FDSK as 32 hex digits. Shown as typed: it is copied off the device
+    /// by eye, and a masked field cannot be checked against it.
+    pub input: String,
+    pub error: Option<String>,
+}
+
+/// The longest certificate that is accepted: a label of six groups of six
+/// with their dashes.
+const CERTIFICATE_INPUT_LIMIT: usize = 48;
+
 /// What the App needs to start a download; provided from the CLI.
 pub struct DownloadContext {
     pub target: Option<BusTarget>,
@@ -93,6 +116,8 @@ pub struct OperationUi {
     pub(super) download_context: Option<DownloadContext>,
     pub(super) programming_dialog: Option<ProgrammingDialog>,
     pub(super) unload_confirmation: Option<crate::download::UnloadScope>,
+    /// The task highlighted in the open device task menu.
+    pub(super) device_task_menu: Option<crate::download::DeviceTask>,
     download: Option<DownloadUi>,
 }
 
@@ -116,6 +141,7 @@ impl OperationUi {
             spinner: 0,
             assignment_prompt: None,
             access_key_prompt: None,
+            certificate_prompt: None,
             question_prompt: None,
             execution: None,
         });
@@ -169,6 +195,13 @@ impl OperationUi {
                         download.access_key_prompt =
                             Some(AccessKeyPrompt { device, level, input: String::new(), error: None });
                     }
+                    crate::download::DownloadMsg::CertificateRequest { device, serial } => {
+                        // The device was found, so a wait for its
+                        // programming button is over.
+                        download.assignment_prompt = None;
+                        download.certificate_prompt =
+                            Some(CertificatePrompt { device, serial, input: String::new(), error: None });
+                    }
                     crate::download::DownloadMsg::Question { device, question } => {
                         // A question follows the device's identification, so
                         // a wait for its programming button is over.
@@ -178,6 +211,7 @@ impl OperationUi {
                     crate::download::DownloadMsg::Done(result) => {
                         download.assignment_prompt = None;
                         download.access_key_prompt = None;
+                        download.certificate_prompt = None;
                         download.question_prompt = None;
 
                         if let Some(previous) = download.current.take() {
@@ -321,6 +355,75 @@ impl OperationUi {
         }
     }
 
+    pub fn certificate_prompt_active(&self) -> bool {
+        self.download.as_ref().is_some_and(|download| download.certificate_prompt.is_some())
+    }
+
+    /// Type one character of the certificate. A label has letters, digits
+    /// and dashes, a bare FDSK hex digits; nothing else is part of either.
+    pub fn certificate_input(&mut self, character: char) {
+        let Some(prompt) = self.download.as_mut().and_then(|download| download.certificate_prompt.as_mut()) else {
+            return;
+        };
+
+        if (character.is_ascii_alphanumeric() || character == '-') && prompt.input.len() < CERTIFICATE_INPUT_LIMIT {
+            prompt.input.push(character.to_ascii_uppercase());
+            prompt.error = None;
+        }
+    }
+
+    pub fn certificate_backspace(&mut self) {
+        if let Some(prompt) = self.download.as_mut().and_then(|download| download.certificate_prompt.as_mut()) {
+            prompt.input.pop();
+        }
+    }
+
+    /// Answer the load with the entered certificate. One that does not
+    /// read, or that names another device than the one to open, stays in
+    /// the prompt with an error.
+    pub fn submit_certificate(&mut self) {
+        let Some(download) = &mut self.download else { return };
+        let Some(prompt) = &mut download.certificate_prompt else { return };
+
+        let decoded = match zweidraehte_project::parse_fdsk(&prompt.input) {
+            Ok(decoded) => decoded,
+            Err(_) => {
+                prompt.error = Some("not a device certificate, nor an FDSK of 32 hex digits".into());
+
+                return;
+            }
+        };
+
+        // A certificate names its device. A bare FDSK names none and
+        // proves itself by opening the device or not.
+        if let Some(named) = decoded.serial.filter(|named| *named != prompt.serial) {
+            prompt.error = Some(format!(
+                "this is the certificate of {}, not of {}",
+                zweidraehte_project::format_serial(&named),
+                zweidraehte_project::format_serial(&prompt.serial)
+            ));
+
+            return;
+        }
+
+        let device = prompt.device.clone();
+
+        if download.control.send(crate::download::DownloadControl::Certificate(Some(*decoded.key()))).is_ok() {
+            download.certificate_prompt = None;
+            download.current = Some(format!("{device}: opening with the entered certificate"));
+        }
+    }
+
+    /// Answer the load without a certificate; the device's load fails
+    /// because no key worked.
+    pub fn decline_certificate(&mut self) {
+        let Some(download) = &mut self.download else { return };
+
+        if download.certificate_prompt.take().is_some() {
+            let _ = download.control.send(crate::download::DownloadControl::Certificate(None));
+        }
+    }
+
     pub fn question_prompt_active(&self) -> bool {
         self.download.as_ref().is_some_and(|download| download.question_prompt.is_some())
     }
@@ -387,5 +490,34 @@ impl OperationUi {
 
     pub fn cancel_unload_confirmation(&mut self) {
         self.unload_confirmation = None;
+    }
+
+    pub fn device_task_menu(&self) -> Option<crate::download::DeviceTask> {
+        self.device_task_menu
+    }
+
+    pub fn device_task_menu_active(&self) -> bool {
+        self.device_task_menu.is_some()
+    }
+
+    pub fn move_device_task_selection(&mut self, delta: isize) {
+        let Some(current) = self.device_task_menu else { return };
+
+        let tasks = crate::download::DeviceTask::ALL;
+        let current = tasks.iter().position(|task| *task == current).expect("the highlighted task is listed");
+        self.device_task_menu = Some(tasks[current.saturating_add_signed(delta).min(tasks.len() - 1)]);
+    }
+
+    /// Highlight the task at `index` of the menu, as its number key does.
+    pub fn select_device_task(&mut self, index: usize) {
+        if self.device_task_menu.is_some()
+            && let Some(task) = crate::download::DeviceTask::ALL.get(index)
+        {
+            self.device_task_menu = Some(*task);
+        }
+    }
+
+    pub fn cancel_device_task_menu(&mut self) {
+        self.device_task_menu = None;
     }
 }

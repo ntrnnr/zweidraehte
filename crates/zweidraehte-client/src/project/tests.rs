@@ -335,8 +335,13 @@ fn a_journaled_load_makes_the_device_current_and_an_unload_makes_it_stale_again(
     let update = plan(ProjectTask::Update);
     let planned = &update.devices()[0];
 
-    let outcome =
-        LoadOutcome { state: loaded.clone(), warnings: Vec::new(), supplied_access_key: None, result: Ok(()) };
+    let outcome = LoadOutcome {
+        state: loaded.clone(),
+        warnings: Vec::new(),
+        supplied_access_key: None,
+        supplied_fdsk: None,
+        result: Ok(()),
+    };
     persistence::record_outcome(&session.store, planned, &outcome).expect("journaled");
 
     let current = state(&session);
@@ -350,6 +355,7 @@ fn a_journaled_load_makes_the_device_current_and_an_unload_makes_it_stale_again(
         state: loaded,
         warnings: Vec::new(),
         supplied_access_key: None,
+        supplied_fdsk: None,
         result: Err(LoadError::Unsupported("fixture failure".into())),
     };
     persistence::record_outcome(&session.store, &parameters.devices()[0], &failed).expect("journaled");
@@ -364,6 +370,7 @@ fn a_journaled_load_makes_the_device_current_and_an_unload_makes_it_stale_again(
         state: DeviceProgrammingState::default(),
         warnings: Vec::new(),
         supplied_access_key: None,
+        supplied_fdsk: None,
         result: Ok(()),
     };
     persistence::record_outcome(&session.store, &unload.devices()[0], &unloaded).expect("journaled");
@@ -420,6 +427,7 @@ fn a_restart_names_no_part_and_leaves_the_record_as_it_was() {
             state: DeviceProgrammingState::default(),
             warnings: Vec::new(),
             supplied_access_key: None,
+            supplied_fdsk: None,
             result,
         };
         persistence::record_outcome(&session.store, planned, &outcome).expect("nothing to journal");
@@ -438,7 +446,13 @@ fn a_restart_names_no_part_and_leaves_the_record_as_it_was() {
     };
     let update = plan(ProjectTask::Update);
 
-    let outcome = LoadOutcome { state: loaded, warnings: Vec::new(), supplied_access_key: None, result: Ok(()) };
+    let outcome = LoadOutcome {
+        state: loaded,
+        warnings: Vec::new(),
+        supplied_access_key: None,
+        supplied_fdsk: None,
+        result: Ok(()),
+    };
     persistence::record_outcome(&session.store, &update.devices()[0], &outcome).expect("journaled");
 
     let before = state(&session).programming(id.as_str()).cloned().expect("record");
@@ -448,6 +462,7 @@ fn a_restart_names_no_part_and_leaves_the_record_as_it_was() {
         state: DeviceProgrammingState::default(),
         warnings: Vec::new(),
         supplied_access_key: None,
+        supplied_fdsk: None,
         result: Err(LoadError::Unsupported("fixture failure".into())),
     };
     persistence::record_outcome(&session.store, &restart.devices()[0], &failed).expect("nothing to journal");
@@ -512,6 +527,7 @@ fn a_comparison_is_planned_like_an_application_load_and_records_nothing() {
             state: DeviceProgrammingState::default(),
             warnings: Vec::new(),
             supplied_access_key: None,
+            supplied_fdsk: None,
             result,
         };
         persistence::record_outcome(&session.store, planned, &outcome).expect("nothing to journal");
@@ -533,6 +549,7 @@ fn a_comparison_is_planned_like_an_application_load_and_records_nothing() {
         state: DeviceProgrammingState::default(),
         warnings: Vec::new(),
         supplied_access_key: None,
+        supplied_fdsk: None,
         result: Ok(()),
     };
     persistence::record_outcome(&session.store, planned, &outcome).expect("nothing to journal");
@@ -607,7 +624,13 @@ fn a_recorded_differential_image_is_what_the_next_task_starts_from() {
 
     let first = plan();
 
-    let outcome = LoadOutcome { state: loaded, warnings: Vec::new(), supplied_access_key: None, result: Ok(()) };
+    let outcome = LoadOutcome {
+        state: loaded,
+        warnings: Vec::new(),
+        supplied_access_key: None,
+        supplied_fdsk: None,
+        result: Ok(()),
+    };
     persistence::record_outcome(&session.store, &first.devices()[0], &outcome).expect("journaled");
 
     let restored = starting();
@@ -638,6 +661,7 @@ fn a_recorded_differential_image_is_what_the_next_task_starts_from() {
         state: DeviceProgrammingState { individual_address_loaded: true, ..Default::default() },
         warnings: Vec::new(),
         supplied_access_key: None,
+        supplied_fdsk: None,
         result: Ok(()),
     };
     persistence::record_outcome(&session.store, &again.devices()[0], &outcome).expect("journaled");
@@ -706,6 +730,19 @@ fn a_device_access_key_wins_over_the_projects_and_a_granted_key_is_kept() {
 
             assert_eq!(read("sender"), [0x0B, 0xAD, 0xF0, 0x0D]);
             assert_eq!(read("receiver"), [0x0B, 0xAD, 0xF0, 0x0D]);
+        })
+        .expect("store");
+
+    // So is a certificate the operator supplied: the device answered
+    // under its FDSK, which the project then holds for it.
+    let fdsk = [0xF0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0x0F];
+    session.persist_supplied_fdsk(&id, &fdsk).expect("kept");
+    session
+        .inspect(|store| {
+            let keys = store.keys().expect("initialized keys");
+            let id = KeyId { scope: KeyScope::Device("receiver".into()), kind: KeyKind::Fdsk };
+
+            assert_eq!(keys.read(&id, None).expect("key reads").expect("key exists").value.as_slice(), fdsk);
         })
         .expect("store");
 }

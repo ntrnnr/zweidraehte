@@ -19,11 +19,10 @@ use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use dialoguer::{Select, theme::ColorfulTheme};
 
 use zweidraehte_client::cli::{OptionalTargetArgs, SecurityArgs};
+use zweidraehte_client::project::report::{comparison_lines, info_lines};
 use zweidraehte_client::{BusTarget, IndividualAddress, KnxBus};
-use zweidraehte_download::profile::ResourceName;
 use zweidraehte_download::{
-    AddressSpace, Comparison, CouplerKind, DeviceInfo, DownloadOptions, InfoSection, InfoValue, LoadError, LoadStage,
-    PROGRAMMING_MODE_WAIT, ProgrammingModeWait,
+    AddressSpace, DownloadOptions, LoadError, LoadStage, PROGRAMMING_MODE_WAIT, ProgrammingModeWait,
 };
 use zweidraehte_ets_files::archive::{
     PackageCatalogLeaf, PackageCatalogOnlyReason, PackageInstantiation, PackageInstantiationBlock, PackageStore,
@@ -54,6 +53,14 @@ struct Args {
     /// one; a key that works is stored as the device's access key
     #[arg(long, global = true, value_name = "HEX", value_parser = parse_access_key_arg)]
     access_key: Option<u32>,
+    /// Device certificate or FDSK to open a Data Secure device with that
+    /// answers none of the project's keys, as one fresh from the factory
+    /// or reset to that state does, where the project holds no FDSK for
+    /// it; one that works is stored as the device's FDSK
+    // `add` already has `--fdsk`, also spelled `--device-certificate`, for
+    // a certificate known beforehand; this one answers a load's question.
+    #[arg(long = "certificate", global = true, value_name = "CERTIFICATE", value_parser = parse_device_certificate_arg)]
+    device_certificate: Option<zweidraehte_project::DecodedFdsk>,
     /// Go on with a Data Secure device that does not answer under the key
     /// its last load left it with but under another one, as after a factory
     /// reset; its load then writes the project's tool key and is complete
@@ -70,6 +77,10 @@ struct Args {
     unload_conflicting_device: bool,
     #[command(subcommand)]
     command: Command,
+}
+
+fn parse_device_certificate_arg(value: &str) -> std::result::Result<zweidraehte_project::DecodedFdsk, String> {
+    parse_fdsk(value).map_err(|error| error.to_string())
 }
 
 fn parse_access_key_arg(value: &str) -> std::result::Result<u32, String> {
@@ -600,6 +611,7 @@ async fn main() -> Result<()> {
                 program_ia,
                 programming_mode_wait: Duration::from_secs(programming_mode_timeout),
                 access_key: args.access_key,
+                device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
                 unload_conflicting_device: args.unload_conflicting_device,
@@ -618,6 +630,7 @@ async fn main() -> Result<()> {
                 program_ia: false,
                 programming_mode_wait: PROGRAMMING_MODE_WAIT,
                 access_key: args.access_key,
+                device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
                 unload_conflicting_device: args.unload_conflicting_device,
@@ -636,6 +649,7 @@ async fn main() -> Result<()> {
                 program_ia,
                 programming_mode_wait: Duration::from_secs(programming_mode_timeout),
                 access_key: args.access_key,
+                device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
                 unload_conflicting_device: args.unload_conflicting_device,
@@ -651,6 +665,7 @@ async fn main() -> Result<()> {
             let observer = ProgressPrinter {
                 programming_mode_wait: PROGRAMMING_MODE_WAIT,
                 access_key: args.access_key,
+                device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
                 unload_conflicting_device: args.unload_conflicting_device,
@@ -666,6 +681,7 @@ async fn main() -> Result<()> {
             let observer = ProgressPrinter {
                 programming_mode_wait: PROGRAMMING_MODE_WAIT,
                 access_key: args.access_key,
+                device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: false,
                 accept_replacement: false,
                 unload_conflicting_device: false,
@@ -678,6 +694,7 @@ async fn main() -> Result<()> {
             let observer = ProgressPrinter {
                 programming_mode_wait: PROGRAMMING_MODE_WAIT,
                 access_key: args.access_key,
+                device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: false,
                 accept_replacement: false,
                 unload_conflicting_device: false,
@@ -704,6 +721,7 @@ async fn main() -> Result<()> {
             let observer = ProgressPrinter {
                 programming_mode_wait: PROGRAMMING_MODE_WAIT,
                 access_key: args.access_key,
+                device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: false,
                 accept_replacement: false,
                 unload_conflicting_device: false,
@@ -1259,6 +1277,7 @@ struct ProgrammingRun<'a> {
     /// How long to wait for a programming button.
     programming_mode_wait: Duration,
     access_key: Option<u32>,
+    device_certificate: Option<zweidraehte_project::DecodedFdsk>,
     accept_unexpected_key: bool,
     accept_replacement: bool,
     unload_conflicting_device: bool,
@@ -1282,6 +1301,7 @@ async fn run_programming(
         program_ia,
         programming_mode_wait,
         access_key,
+        device_certificate,
         accept_unexpected_key,
         accept_replacement,
         unload_conflicting_device,
@@ -1366,6 +1386,7 @@ async fn run_programming(
         .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut ProgressPrinter {
             programming_mode_wait,
             access_key,
+            device_certificate,
             accept_unexpected_key,
             accept_replacement,
             unload_conflicting_device,
@@ -1404,6 +1425,9 @@ struct ProgressPrinter {
     programming_mode_wait: Duration,
     /// The `--access-key` offered to a device that refuses the stored one.
     access_key: Option<u32>,
+    /// The `--certificate` offered for a device that answers none
+    /// of the project's keys.
+    device_certificate: Option<zweidraehte_project::DecodedFdsk>,
     /// `--accept-unexpected-key`: a device answering under another key than
     /// the one last loaded is loaded all the same.
     accept_unexpected_key: bool,
@@ -1462,6 +1486,32 @@ impl ProgrammingObserver for ProgressPrinter {
         }
 
         self.access_key
+    }
+
+    async fn device_certificate(&mut self, device: &ProjectDeviceId, serial: [u8; 6]) -> Option<[u8; 16]> {
+        let asked = format_serial(&serial);
+
+        let Some(certificate) = &self.device_certificate else {
+            eprintln!(
+                "{device}: {asked} answers none of the project's keys and the project has no FDSK for it; \
+                 give its certificate with --certificate"
+            );
+
+            return None;
+        };
+
+        // A certificate names its device; a bare FDSK is taken on trust
+        // and proves itself by opening the device or not.
+        if let Some(named) = certificate.serial.filter(|named| *named != serial) {
+            eprintln!(
+                "{device}: the certificate given is of {}, but {asked} is the device to open",
+                format_serial(&named)
+            );
+
+            return None;
+        }
+
+        Some(*certificate.key())
     }
 
     async fn confirm_full_download(&mut self, device: &ProjectDeviceId) -> bool {
@@ -1779,27 +1829,6 @@ async fn run_compare(
     Ok(found.is_equal())
 }
 
-/// What a comparison found, a line for each part and each difference.
-fn comparison_lines(found: &Comparison) -> Vec<String> {
-    let part = |name: &str, loaded: Option<bool>| {
-        let answer = match loaded {
-            Some(true) => "as configured",
-            Some(false) => "differs",
-            None => "not compared",
-        };
-
-        format!("{name}: {answer}")
-    };
-    let mut lines = vec![
-        part("application program", found.application_program_loaded),
-        part("parameters", found.parameters_loaded),
-        part("group communication", found.communication_part_loaded),
-    ];
-    lines.extend(found.differences.iter().map(ToString::to_string));
-
-    lines
-}
-
 /// Ask one device what it holds and print what it said.
 async fn run_info(
     store: ProjectStore,
@@ -1835,85 +1864,6 @@ async fn run_info(
     }
 
     Ok(())
-}
-
-/// What a device said about itself: a heading for each section and a line
-/// for each item under it.
-///
-/// A value is printed as the octets the device gave. What they mean
-/// depends on the device's mask, and wording them takes tables this tool
-/// does not hold.
-// TODO: word the values a reader looks for first: the manufacturer's
-// name, a load state, the bus voltage, a text property.
-fn info_lines(found: &DeviceInfo) -> Vec<String> {
-    let hex = |octets: &[u8]| octets.iter().map(|octet| format!("{octet:02X}")).collect::<String>();
-    let mut lines = vec![format!("mask version {:04X}", found.mask_version)];
-    let mut section = None;
-
-    for item in &found.items {
-        let line = match &item.value {
-            // The address is the one the device was reached at.
-            InfoValue::Resource { name: ResourceName::IndividualAddress, .. } => {
-                format!("IndividualAddress: {}", found.individual_address)
-            }
-            InfoValue::Resource { name, octets, .. } => format!("{}: {}", name.as_str(), hex(octets)),
-            InfoValue::Property { object_type, occurrence, property, octets, .. } => {
-                format!("object type {object_type} #{occurrence} property {property}: {}", hex(octets))
-            }
-            InfoValue::FunctionState { object_type, occurrence, property, input, octets } => format!(
-                "object type {object_type} #{occurrence} function {property} asked with {}: {}",
-                hex(input),
-                hex(octets)
-            ),
-            InfoValue::SecuredServices(families) => {
-                let families = families
-                    .iter()
-                    .map(|answered| {
-                        let family = match answered.family {
-                            3 => "device management".to_owned(),
-                            4 => "tunnelling".to_owned(),
-                            5 => "routing".to_owned(),
-                            other => format!("family {other}"),
-                        };
-
-                        match answered.version {
-                            0 => format!("{family} not secured"),
-                            version => format!("{family} secured (version {version})"),
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                format!("service families: {}", families.join(", "))
-            }
-            InfoValue::Coupler(CouplerKind::Backbone) => "coupler: backbone coupler".to_owned(),
-            InfoValue::Coupler(CouplerKind::Line) => "coupler: line coupler".to_owned(),
-            InfoValue::Coupler(CouplerKind::Declared(kind)) => format!("coupler: type {kind}"),
-            // A value this tool was written before.
-            _ => continue,
-        };
-
-        // A section is named once, above its first item.
-        if section != Some(item.section) {
-            section = Some(item.section);
-            lines.push(
-                match item.section {
-                    InfoSection::General => "device:",
-                    InfoSection::Ip => "IP:",
-                    InfoSection::Coupler => "coupler:",
-                    InfoSection::Application => "application program:",
-                    InfoSection::SecondApplication => "second application program:",
-                    InfoSection::Security => "security:",
-                    InfoSection::GroupCommunication => "group communication:",
-                    InfoSection::RadioFrequency => "radio frequency:",
-                    _ => "other:",
-                }
-                .to_owned(),
-            );
-        }
-
-        lines.push(format!("  {line}"));
-    }
-
-    lines
 }
 
 async fn run_sync(
@@ -2320,55 +2270,6 @@ mod tests {
     }
 
     #[test]
-    fn a_comparison_is_told_part_by_part_and_difference_by_difference() {
-        use zweidraehte_download::Difference;
-
-        let mut found = Comparison::default();
-        found.application_program_loaded = Some(true);
-        found.parameters_loaded = Some(false);
-        found.differences.push(Difference::FilterTable { differing_bits: 3 });
-
-        assert_eq!(comparison_lines(&found), [
-            "application program: as configured",
-            "parameters: differs",
-            "group communication: not compared",
-            "the filter table differs in 3 bit(s)",
-        ]);
-    }
-
-    #[test]
-    fn a_device_info_is_told_section_by_section() {
-        use zweidraehte_download::{InfoItem, SecuredServiceFamily};
-
-        let resource = |section, name, octets: &[u8]| {
-            InfoItem::new(section, InfoValue::Resource { name, flavour: None, octets: octets.to_vec() })
-        };
-        let found = DeviceInfo::new(0x091A, IndividualAddress::new(1, 1, 23), vec![
-            resource(InfoSection::General, ResourceName::IndividualAddress, &[0x11, 23]),
-            resource(InfoSection::General, ResourceName::DeviceManufacturerId, &[0x00, 0xFA]),
-            InfoItem::new(
-                InfoSection::Ip,
-                InfoValue::SecuredServices(vec![SecuredServiceFamily::new(5, 1), SecuredServiceFamily::new(4, 0)]),
-            ),
-            InfoItem::new(InfoSection::Coupler, InfoValue::Coupler(CouplerKind::Declared(2))),
-            resource(InfoSection::Application, ResourceName::ApplicationLoadStatus, &[1]),
-        ]);
-
-        assert_eq!(info_lines(&found), [
-            "mask version 091A",
-            "device:",
-            "  IndividualAddress: 1.1.23",
-            "  DeviceManufacturerId: 00FA",
-            "IP:",
-            "  service families: routing secured (version 1), tunnelling not secured",
-            "coupler:",
-            "  coupler: type 2",
-            "application program:",
-            "  ApplicationLoadStatus: 01",
-        ]);
-    }
-
-    #[test]
     fn cli_exposes_a_device_info() {
         assert!(matches!(
             Args::try_parse_from(["knx-loader", "info", "button"]).expect("device info parses").command,
@@ -2397,6 +2298,7 @@ mod tests {
             let mut observer = ProgressPrinter {
                 programming_mode_wait: PROGRAMMING_MODE_WAIT,
                 access_key: None,
+                device_certificate: None,
                 accept_unexpected_key: false,
                 accept_replacement: false,
                 unload_conflicting_device: decided,
@@ -2405,6 +2307,37 @@ mod tests {
 
             assert_eq!(observer.unload_conflicting_device(&device, address).await, decided);
         }
+    }
+
+    #[tokio::test]
+    async fn a_certificate_is_offered_only_for_the_device_it_names() {
+        let device = ProjectDeviceId::new("button").expect("literal is an identifier");
+
+        // The certificate of the device with serial number 00FA 01020304.
+        let certificate = parse_fdsk("AD5N5L-N654AA-CAQDAQ-CQMBYI-BEFAWD-ANBYHX").expect("certificate parses");
+        let named = certificate.serial.expect("a certificate names its device");
+        let key = *certificate.key();
+        let observer = |device_certificate| ProgressPrinter {
+            programming_mode_wait: PROGRAMMING_MODE_WAIT,
+            access_key: None,
+            device_certificate,
+            accept_unexpected_key: false,
+            accept_replacement: false,
+            unload_conflicting_device: false,
+            reading: false,
+        };
+
+        assert_eq!(observer(Some(certificate.clone())).device_certificate(&device, named).await, Some(key));
+
+        let mut other = named;
+        other[5] ^= 1;
+
+        assert_eq!(observer(Some(certificate)).device_certificate(&device, other).await, None);
+        assert_eq!(observer(None).device_certificate(&device, named).await, None);
+
+        // A bare FDSK names no device and is offered to the one asked about.
+        let bare = parse_fdsk("000102030405060708090A0B0C0D0E0F").expect("an FDSK parses");
+        assert!(observer(Some(bare)).device_certificate(&device, other).await.is_some());
     }
 
     #[test]

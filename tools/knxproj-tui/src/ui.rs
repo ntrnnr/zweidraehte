@@ -47,6 +47,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     } else {
         outer_chunks[0]
     };
+
     let main_chunks = Layout::vertical([Constraint::Length(3), Constraint::Min(7)]).split(editor_area);
 
     render_tabs(frame, main_chunks[0], app);
@@ -64,6 +65,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     if let EditMode::EnumDropdown { options, selected_idx, scroll_offset, .. } = &app.navigation().edit_mode {
         render_dropdown_popup(frame, options, *selected_idx, *scroll_offset, "Select Value");
     }
+
     if let EditMode::LanguageSelect { options, selected_idx, scroll_offset } = &app.navigation().edit_mode {
         let labels: Vec<(i64, String)> = options.iter().enumerate().map(|(i, (_, l))| (i as i64, l.clone())).collect();
         render_dropdown_popup(frame, &labels, *selected_idx, *scroll_offset, "Select Language");
@@ -87,6 +89,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     if app.operations().unload_confirmation().is_some() {
         render_unload_confirmation(frame, app);
+    }
+
+    if app.operations().device_task_menu().is_some() {
+        render_device_task_menu(frame, app);
     }
 
     // The download popup outranks everything.
@@ -1981,6 +1987,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     if let Some(message) = app.navigation().status_message.as_deref() {
         let status = Paragraph::new(format!(" {message}")).style(Style::default().fg(Color::Black).bg(Color::Yellow));
         frame.render_widget(status, area);
+
         return;
     }
 
@@ -2000,7 +2007,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
             "↑/↓: Navigate | Enter: Open/details | a/+: Add device | r: Rename GA | Ctrl+arrows: Resize | Tab: Focus | q: Quit"
         }
         (EditMode::None, _, Focus::Tabs) => {
-            "←/→: Tab | Tab: Focus | a/+: Add device | p: Program | A: All affected | u: Unload | o: Project | K: Keys | q: Quit"
+            "←/→: Tab | Tab: Focus | a/+: Add device | p: Program | A: All affected | u: Unload | t: Compare/Info/Restart | o: Project | K: Keys | q: Quit"
         }
         (EditMode::None, MainTab::Parameters, Focus::Sidebar) => {
             "↑/↓: Navigate | Enter: Expand | h: Changes | Ctrl+←/→: Width | Tab/Shift+Tab: Focus | q: Quit"
@@ -2032,9 +2039,11 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
             (true, false) => "DS supported/off",
             (true, true) => "DS supported/on",
         };
+
     let device_info = if let Some(model) = app.product_view().management_model() {
         let first_obj =
             app.product_view().first_app_object_idx().map_or_else(|| "?".to_string(), |index| index.to_string());
+
         format!(
             " Params: {} | Objects: {} | {} | ObjIdx: {} | {} ",
             visible_params, visible_objs, model, first_obj, secure_state
@@ -2153,6 +2162,61 @@ fn render_programming_dialog(frame: &mut Frame, app: &App) {
     );
 }
 
+/// The menu of tasks that load nothing. Two of them only read, so the
+/// dialog is drawn as a choice, not as the warning an unload is.
+fn render_device_task_menu(frame: &mut Frame, app: &App) {
+    let Some(selected) = app.operations().device_task_menu() else { return };
+
+    let area = fixed_centered_rect(72, 11, frame.area());
+
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::default().style(Style::default().bg(Color::Black)), area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+        .title(" Device ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let chunks = Layout::vertical([
+        Constraint::Length(crate::download::DeviceTask::ALL.len() as u16),
+        Constraint::Length(1),
+        Constraint::Min(2),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    let items: Vec<ListItem> = crate::download::DeviceTask::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(index, task)| {
+            let active = task == selected;
+
+            let marker = if active { "▶ " } else { "  " };
+            let style = if active {
+                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+
+            ListItem::new(format!("{marker}{} {}", index + 1, task.label())).style(style)
+        })
+        .collect();
+    frame.render_widget(List::new(items), chunks[0]);
+
+    frame.render_widget(
+        Paragraph::new(selected.description()).style(Style::default().fg(Color::Gray)).wrap(Wrap { trim: true }),
+        chunks[2],
+    );
+    frame.render_widget(
+        Paragraph::new("↑/↓ or 1–3: Select | Enter: Start | Esc: Cancel")
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(Color::Cyan)),
+        chunks[3],
+    );
+}
+
 fn render_unload_confirmation(frame: &mut Frame, app: &App) {
     let Some(selected) = app.operations().unload_confirmation() else { return };
     let area = fixed_centered_rect(72, 12, frame.area());
@@ -2229,15 +2293,26 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Clear, popup);
     frame.render_widget(Block::default().style(Style::default().bg(Color::Black)), popup);
 
+    use crate::download::DeviceTask;
+
     let operation = match download.operation {
         DeviceOperation::Programming => "Programming",
         DeviceOperation::Unloading => "Unloading",
+        DeviceOperation::Task(DeviceTask::Compare) => "Comparing",
+        DeviceOperation::Task(DeviceTask::Info) => "Asking",
+        DeviceOperation::Task(DeviceTask::Restart) => "Restarting",
     };
-    let (border, title) = match &download.result {
-        None => (Color::Cyan, format!(" ⚡ {operation} device ")),
-        Some(Ok(_)) => (Color::Green, format!(" ✔ {operation} complete ")),
-        Some(Err(_)) => (Color::Red, format!(" ✘ {operation} failed ")),
+
+    let (border, title) = match (&download.result, download.operation) {
+        (None, _) => (Color::Cyan, format!(" ⚡ {operation} device ")),
+        // What a comparison or a device info found is the result itself,
+        // and is titled by what it is.
+        (Some(Ok(_)), DeviceOperation::Task(DeviceTask::Compare)) => (Color::Green, " ✔ Comparison ".to_owned()),
+        (Some(Ok(_)), DeviceOperation::Task(DeviceTask::Info)) => (Color::Green, " ✔ Device info ".to_owned()),
+        (Some(Ok(_)), _) => (Color::Green, format!(" ✔ {operation} complete ")),
+        (Some(Err(_)), _) => (Color::Red, format!(" ✘ {operation} failed ")),
     };
+
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border).add_modifier(Modifier::BOLD))
@@ -2273,6 +2348,7 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
         let prompt_rows =
             download.assignment_prompt.map_or(0, |prompt| 1 + usize::from(prompt.serial_number.is_some()))
                 + download.access_key_prompt.as_ref().map_or(0, |prompt| 2 + usize::from(prompt.error.is_some()))
+                + download.certificate_prompt.as_ref().map_or(0, |prompt| 2 + usize::from(prompt.error.is_some()))
                 + download.question_prompt.as_ref().map_or(0, |_| 2);
         let history = task_rows.saturating_sub(1 + prompt_rows);
 
@@ -2335,6 +2411,25 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
             }
         }
 
+        if let Some(prompt) = &download.certificate_prompt {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "    {} ({}) answers none of the project's keys; enter its certificate or FDSK:",
+                    prompt.device,
+                    zweidraehte_project::format_serial(&prompt.serial)
+                ),
+                Style::default().fg(Color::Yellow),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("    Certificate: {}_", prompt.input),
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            )));
+
+            if let Some(error) = &prompt.error {
+                lines.push(Line::from(Span::styled(format!("    {error}"), Style::default().fg(Color::Red))));
+            }
+        }
+
         if let Some((device, question)) = &download.question_prompt {
             lines.push(Line::from(Span::styled(
                 format!("    {}", question.finding(device)),
@@ -2357,6 +2452,8 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
         "done".to_string()
     } else if download.access_key_prompt.is_some() {
         "waiting for the access key…".to_string()
+    } else if download.certificate_prompt.is_some() {
+        "waiting for the certificate…".to_string()
     } else if download.question_prompt.is_some() {
         "waiting for a decision…".to_string()
     } else if download.assignment_prompt.is_some() {
@@ -2375,6 +2472,9 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
 
     let footer = match (&download.result, download.operation) {
         (None, _) if download.access_key_prompt.is_some() => "Enter: use key (stored for the device) | Esc: decline",
+        (None, _) if download.certificate_prompt.is_some() => {
+            "Enter: use certificate (stored for the device) | Esc: decline"
+        }
         (None, _) if download.question_prompt.is_some() => "y: yes, go on | n/Esc: decline",
         (None, DeviceOperation::Programming)
             if download.assignment_prompt.is_some_and(|prompt| prompt.serial_number.is_some()) =>
@@ -2386,6 +2486,7 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
         }
         (None, DeviceOperation::Programming) => "programming — hands off the keyboard",
         (None, DeviceOperation::Unloading) => "unloading — hands off the keyboard",
+        (None, DeviceOperation::Task(_)) => "talking to the device — hands off the keyboard",
         (Some(_), _) if maximum_result_scroll > 0 && inner.width >= 54 => {
             "↑/↓ PgUp/PgDn Home/End: scroll | Enter/Esc: close"
         }

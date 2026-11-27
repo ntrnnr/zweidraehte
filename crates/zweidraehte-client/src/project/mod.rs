@@ -52,6 +52,7 @@ mod materialized;
 mod operation;
 mod path;
 mod programming;
+pub mod report;
 mod revision;
 mod status;
 mod target;

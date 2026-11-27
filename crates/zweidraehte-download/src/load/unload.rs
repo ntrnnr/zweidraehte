@@ -30,17 +30,24 @@
 //! The device is reached under the tool key it was left with and no other:
 //! an unload looks for no key. A device whose key is not known is tried
 //! plainly.
+//!
+//! A device let in by an access key keeps that key through an unload,
+//! unless the task is asked to take it away or the caller had to supply
+//! it: then every level from the granted one down is given the unset key
+//! again, once the procedure has run. A reset to the ex-factory state has
+//! done that already.
 
 use zweidraehte_proto::address::IndividualAddress;
 
 use super::{
-    LoadCallbacks, LoadError, LoadOutcome, LoadStage, Record, Target, authorize, leave_programming_mode, read_resource,
+    Access, LoadCallbacks, LoadError, LoadOutcome, LoadStage, Record, Target, authorize, leave_programming_mode,
+    read_resource,
 };
 use crate::access::{
     Credential, DeviceManagement, MemorySpace, NetworkConfiguration, ObjectSelector, ProgrammingModeScan,
 };
 use crate::build::{BuildInput, FACTORY_RESET, OnlineFacts, RESET_INDIVIDUAL_ADDRESS, RESET_TO_DEFAULT, build_unload};
-use crate::interp::{PropertyTypes, Session};
+use crate::interp::{NO_ACCESS_KEY, PropertyTypes, Session};
 use crate::path::{BroadcastForm, CommunicationPath};
 use crate::procedure::Procedure;
 use crate::profile::{DeviceAccess, ResourceName};
@@ -58,7 +65,9 @@ pub struct UnloadRequest<'a> {
     pub device: &'a Device,
     pub master_data: &'a MasterData,
     /// `APPLICATION`, and `NETWORK_CONFIGURATION` to unload the individual
-    /// address too.
+    /// address too. `LOCK_DEVICE` means its opposite here, as the bit
+    /// does to other tools: the device's access keys are taken away, so
+    /// that whoever gets the unloaded device next needs none.
     pub options: DownloadOptions,
     /// The device's access key, when the project knows one.
     pub access_key: Option<u32>,
@@ -131,7 +140,8 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     callbacks: &mut C,
 ) -> Result<(), LoadError> {
     // An unload raises no warnings.
-    let Record { state, supplied_access_key, warnings: _, serial_unrecorded: _, quirks } = record;
+    // Nor does it look for a key, so it asks for no certificate.
+    let Record { state, supplied_access_key, supplied_fdsk: _, warnings: _, serial_unrecorded: _, quirks } = record;
 
     // A device left with a tool key is managed securely under it.
     let credential =
@@ -213,6 +223,28 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         }
     }
 
+    // The access keys go once the device's own part is unloaded and before
+    // its address does: a device at its unloaded address is found by
+    // nobody who would know its key.
+    //
+    // Only a key the device actually holds is taken away, on the
+    // connection that key opened. A reset to the ex-factory state, with
+    // or without the address, left none.
+    // TODO: a procedure that restarted the device has ended that
+    // connection. Tools then connect again and free what the unset key
+    // lets them, which on a locked device is not the levels that matter;
+    // no mask's unload procedure restarts without a reset.
+    let keys_reset = factory_reset || resets.contains(&RESET_TO_DEFAULT);
+
+    if let Some(Access { level, key: Some(key) }) = access
+        && (request.options.contains(DownloadOptions::LOCK_DEVICE) || key.supplied)
+        && key.value != NO_ACCESS_KEY
+        && !keys_reset
+        && target.session.is_connected()
+    {
+        unlock(target.device, level, target.profile.authorize_levels()).await?;
+    }
+
     // What is recorded follows what was done, step by step: an unload that
     // fails on the way to the unloaded address has still unloaded the
     // application. `unloaded` records that, once the device's own part is
@@ -268,6 +300,21 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         // The slot is free for any device: the next one loaded there is
         // not a replacement of this one.
         state.serial_number = None;
+    }
+
+    Ok(())
+}
+
+/// Give every access level from the `granted` one to the mask's last the
+/// unset key, so that the device answers anybody again.
+///
+/// A connection cannot change the key of a level above the one it was
+/// granted, so the levels above stay as they are. A key write that fails
+/// fails the unload: a device left half unlocked is not what was asked
+/// for, where a load that fails to lock has still loaded.
+async fn unlock<D: DeviceManagement>(device: &mut D, granted: u8, levels: u8) -> Result<(), LoadError> {
+    for level in granted..levels {
+        device.write_key(level, NO_ACCESS_KEY).await?;
     }
 
     Ok(())

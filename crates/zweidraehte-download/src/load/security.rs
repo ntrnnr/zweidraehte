@@ -84,12 +84,16 @@ struct Wanted {
 /// Four phases, each of which may end the reconciliation: identify the
 /// device, settle one that runs plainly as wanted, find the key another one
 /// answers to, and switch its mode and key where they differ.
+///
+/// `supplied_fdsk` takes the FDSK the caller handed over for the device,
+/// where it had to and the device answered under it.
 // TODO: network downloads' own initialization order, IP Secure, and access
 // keys on secured connections.
 pub(super) async fn reconcile<D: DeviceManagement, C: LoadCallbacks>(
     device: &mut D,
     request: LoadRequest<'_>,
     state: &mut DeviceProgrammingState,
+    supplied_fdsk: &mut Option<SecretBytes>,
     callbacks: &mut C,
 ) -> Result<Reconciled, LoadError> {
     if !secure_capable(request.device) {
@@ -107,18 +111,42 @@ pub(super) async fn reconcile<D: DeviceManagement, C: LoadCallbacks>(
         return Ok(settled);
     }
 
-    let Some(key) = find_key(device, request, state).await? else {
+    let key = match find_key(device, request, state).await? {
+        Some(key) => key,
         // A device that should run plainly, without an FDSK to reset it
         // with, may simply answer plainly.
-        if !wanted.secure && keys.fdsk().is_none() {
+        None if !wanted.secure && keys.fdsk().is_none() => {
             reach(device, request, false, &Credential::Plain).await?;
             device.disconnect().await?;
             state.loaded_key = LoadedKey::None;
 
             return Ok(PLAIN);
         }
+        // A device that is to be secured and answers none of the project's
+        // keys answers its FDSK alone: it was reset to its factory state
+        // since it was loaded, or never loaded. Where the project has no
+        // FDSK for it, the caller may have the device's certificate. The
+        // connection that proves the key is the one that switches mode and
+        // key, as for any other key found.
+        None if wanted.secure && keys.fdsk().is_none() => {
+            let serial = state.serial_number.filter(|serial| *serial != [0; 6]).ok_or(LoadError::KeyDidNotWork)?;
+            let fdsk = callbacks.device_certificate(serial).await.ok_or(LoadError::KeyDidNotWork)?;
 
-        return Err(LoadError::KeyDidNotWork);
+            match reach_for_security(device, request, &Credential::secure(fdsk, Some(serial))).await {
+                Ok(()) => {}
+                Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {
+                    let _ = device.disconnect().await;
+
+                    return Err(LoadError::KeyDidNotWork);
+                }
+                Err(error) => return Err(error.into()),
+            }
+
+            *supplied_fdsk = Some(fdsk.into());
+
+            fdsk
+        }
+        None => return Err(LoadError::KeyDidNotWork),
     };
 
     let reconciled = switch(device, request, state, key, wanted, callbacks).await?;

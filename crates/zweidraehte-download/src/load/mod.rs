@@ -154,6 +154,24 @@ pub trait LoadCallbacks {
     /// downloads it in full; `false` stops the load.
     async fn confirm_unexpected_key(&mut self) -> bool;
 
+    /// The FDSK of the device with serial number `serial`, as its
+    /// certificate gives it.
+    ///
+    /// Asked where a device is to be secured, answers under none of the
+    /// keys the project holds for it, and the project holds no FDSK: a
+    /// device fresh from the factory whose certificate was never entered,
+    /// or one that was reset to its factory state since it was loaded.
+    /// Only the FDSK opens such a device. A key that works is reported back
+    /// ([`LoadOutcome::supplied_fdsk`]) for the caller to keep. `None`,
+    /// the default, has none to give, and the load fails with
+    /// [`LoadError::KeyDidNotWork`].
+    ///
+    /// A device that answers a key the project holds is never asked about:
+    /// its certificate is not needed to load it.
+    async fn device_certificate(&mut self, _serial: [u8; 6]) -> Option<[u8; 16]> {
+        None
+    }
+
     /// The load waits for the device's programming button, to give it
     /// `address`, and has waited `waited` so far. Asked before every scan,
     /// about once a second, starting at zero. The default waits
@@ -431,6 +449,11 @@ pub struct LoadOutcome {
     /// [`LoadCallbacks::access_key`] that authorized the device. A load
     /// locks the device with it, so the caller keeps it.
     pub supplied_access_key: Option<u32>,
+    /// The FDSK the caller supplied through
+    /// [`LoadCallbacks::device_certificate`] that the device answered
+    /// under. It is the device's for good, so the caller keeps it, also
+    /// where the load failed afterwards.
+    pub supplied_fdsk: Option<zweidraehte_util::secret::SecretBytes>,
     pub result: Result<(), LoadError>,
 }
 
@@ -441,6 +464,7 @@ pub(super) struct Record {
     pub(super) state: DeviceProgrammingState,
     pub(super) warnings: Vec<LoadWarning>,
     pub(super) supplied_access_key: Option<u32>,
+    pub(super) supplied_fdsk: Option<zweidraehte_util::secret::SecretBytes>,
     /// Whether the application stages began for a device with no serial
     /// number on record. What they read of it is for their own use until
     /// they complete; the number the address stage found the device by is
@@ -453,7 +477,14 @@ pub(super) struct Record {
 
 impl Record {
     pub(super) fn starting_from(state: DeviceProgrammingState, quirks: crate::QuirkSet) -> Self {
-        Self { state, warnings: Vec::new(), supplied_access_key: None, serial_unrecorded: false, quirks }
+        Self {
+            state,
+            warnings: Vec::new(),
+            supplied_access_key: None,
+            supplied_fdsk: None,
+            serial_unrecorded: false,
+            quirks,
+        }
     }
 
     /// The outcome of a task that ended with `result`.
@@ -477,6 +508,7 @@ impl Record {
             state: self.state,
             warnings: self.warnings,
             supplied_access_key: self.supplied_access_key,
+            supplied_fdsk: self.supplied_fdsk,
             result,
         }
     }
@@ -594,7 +626,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     record: &mut Record,
     callbacks: &mut C,
 ) -> Result<(), LoadError> {
-    let Record { state, warnings, supplied_access_key, serial_unrecorded, quirks } = record;
+    let Record { state, warnings, supplied_access_key, supplied_fdsk, serial_unrecorded, quirks } = record;
 
     // The stages below widen or narrow what is loaded as they learn about
     // the device; `request.options` is always what is still to be done.
@@ -661,8 +693,17 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         }
 
         let session = async {
-            let addressed =
-                network::program_address(device, network, request, &broadcasts, state, !forced, callbacks).await?;
+            let addressed = network::program_address(
+                device,
+                network,
+                request,
+                &broadcasts,
+                state,
+                supplied_fdsk,
+                !forced,
+                callbacks,
+            )
+            .await?;
 
             // The address session's connection is the one connection the
             // path does not bound.
@@ -703,7 +744,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
 
     let reconciled = match &addressed {
         Some(session) => security::Reconciled { credential: session.credential.clone(), reload_in_full: false },
-        None => security::reconcile(device, request, state, callbacks).await?,
+        None => security::reconcile(device, request, state, supplied_fdsk, callbacks).await?,
     };
 
     let credential = reconciled.credential;

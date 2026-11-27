@@ -166,14 +166,18 @@ async fn unload_conflicting_device<D: DeviceManagement, N: NetworkConfiguration>
 /// Give the configured device its individual address, and an RF device or a
 /// KNXnet/IP device whose IP configuration the tool manages its domain
 /// address, the couplers on the way opened as `broadcasts` says.
-// TODO: the local device of a USB interface, and asking the caller when a
-// key other than the recorded one works.
+///
+/// `supplied_fdsk` takes the FDSK the caller handed over for the device,
+/// where it had to and the device answered under it.
+// TODO: the local device of a USB interface.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     device: &mut D,
     network: &mut N,
     request: LoadRequest<'_>,
     broadcasts: &Broadcasts,
     state: &mut DeviceProgrammingState,
+    supplied_fdsk: &mut Option<zweidraehte_util::secret::SecretBytes>,
     check_address: bool,
     callbacks: &mut C,
 ) -> Result<Addressed, LoadError> {
@@ -285,6 +289,26 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
                     key = Some(candidate);
 
                     break;
+                }
+                Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        // A device that is to be secured and answers none of the project's
+        // keys answers its FDSK alone: it came from the factory, or was
+        // reset to that state since it was loaded. Where the project has
+        // no FDSK for it, the caller may have the device's certificate.
+        if key.is_none()
+            && wanted
+            && keys.fdsk().is_none()
+            && let Some(fdsk) = callbacks.device_certificate(serial).await
+        {
+            match network.synchronize_by_serial(serial, found.current, fdsk, requirements.system_broadcast, form).await
+            {
+                Ok(()) => {
+                    key = Some(fdsk);
+                    *supplied_fdsk = Some(fdsk.into());
                 }
                 Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {}
                 Err(error) => return Err(error.into()),
