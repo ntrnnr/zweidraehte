@@ -136,38 +136,43 @@ impl ProjectStatusCache {
         load_keyring: impl FnOnce() -> Result<Option<Keyring>>,
         progress: impl FnMut(&ProjectDeviceId, usize, usize),
     ) -> Result<ProjectStatusInputs> {
-        let mut files = FileRevision::capture(
-            ProjectStore::input_files(request.project_path).chain(request.keyring_path.map(Path::to_path_buf)),
+        let watched =
+            ProjectStore::input_files(request.project_path).chain(request.keyring_path.map(Path::to_path_buf));
+        let ((store, authored, keyring, scope, resources), files) = FileRevision::consistent(
+            watched,
+            || Error::StatusInputsChanged,
+            |files| {
+                let store = ProjectStore::open(request.project_path)?;
+
+                let authored = match request.draft {
+                    Some((draft, expected)) if store.authored().source() == expected => draft.clone(),
+                    Some(_) => return Err(Error::StatusInputsChanged),
+                    None => store.authored().clone(),
+                };
+
+                let keyring = load_keyring()?;
+
+                let scope = request.scope.cloned().unwrap_or_else(|| {
+                    authored.devices.values().filter(|device| device.active).map(|device| device.id.clone()).collect()
+                });
+                let product_scope = super::product_scope(
+                    &authored,
+                    &scope.iter().cloned().collect::<Vec<_>>(),
+                    BatchSelection::Selected,
+                    super::ProjectTask::Update,
+                );
+                let resources = self.resources.load(
+                    &authored,
+                    &product_scope,
+                    request.master_data,
+                    CatalogAcquisition::Automatic,
+                    files,
+                    progress,
+                )?;
+
+                Ok((store, authored, keyring, scope, resources))
+            },
         )?;
-
-        let store = ProjectStore::open(request.project_path)?;
-
-        let authored = match request.draft {
-            Some((draft, expected)) if store.authored().source() == expected => draft.clone(),
-            Some(_) => return Err(Error::StatusInputsChanged),
-            None => store.authored().clone(),
-        };
-
-        let keyring = load_keyring()?;
-
-        let scope = request.scope.cloned().unwrap_or_else(|| {
-            authored.devices.values().filter(|device| device.active).map(|device| device.id.clone()).collect()
-        });
-        let product_scope = super::product_scope(
-            &authored,
-            &scope.iter().cloned().collect::<Vec<_>>(),
-            BatchSelection::Selected,
-            super::ProjectTask::Update,
-        );
-        let resources = self.resources.load(
-            &authored,
-            &product_scope,
-            request.master_data,
-            CatalogAcquisition::Automatic,
-            &mut files,
-            progress,
-        )?;
-        files.verify(|| Error::StatusInputsChanged)?;
 
         Ok(ProjectStatusInputs { store, authored, resources, keyring, scope, files })
     }
@@ -235,36 +240,53 @@ impl ProjectPlanner<'_> {
     /// requested output scope, allowing safe partial merges for that revision.
     pub fn programming_snapshot_for(&self, scope: &BTreeSet<ProjectDeviceId>) -> Result<ProgrammingSnapshot> {
         let mut hash = RevisionHasher::default();
+
         // AuthoredProject's model is editable independently of its source. Its
         // deterministic Debug includes both, preventing direct model edits from
         // reusing a token. This token is local to this build, never serialized as
         // the versioned product/image fingerprints used for durable evidence.
+        //
+        // `Debug` text as the hashed form is deliberate for that reason: a
+        // changed field name or redaction changes every token of a build
+        // alike, and no token outlives the build. What it needs is that
+        // equal inputs print alike, which holds while every collection in
+        // the model, the key metadata and the keyring is ordered (they are
+        // vectors and `BTreeMap`s); a hashed map there would make equal
+        // inputs differ, and the status tests would not reliably show it.
         hash.part(format!("{:?}", self.project).as_bytes());
         hash.json(&self.state)?;
+
         for (id, product) in self.products {
             hash.part(id.as_str().as_bytes());
             hash.json(product.document())?;
             hash.json(&product.product().programming_identity())?;
+
             let catalog = self.master_data.cloned().unwrap_or_default().for_product(product.product())?;
             hash.part(&catalog.fingerprint());
         }
+
         if let Some(keys) = self.keys {
             // Include embedded serials as well as epochs/fingerprints: labels
             // can supply identity even if their secret bytes remain unchanged.
             let mut metadata = keys.list()?;
             metadata.sort_by(|a, b| (&a.id, a.epoch).cmp(&(&b.id, b.epoch)));
+
             for metadata in metadata {
                 hash.part(format!("{metadata:?}").as_bytes());
+
                 if metadata.state == zweidraehte_project::KeyState::Active {
                     let record = keys.read(&metadata.id, metadata.epoch)?;
                     hash.json(&record.as_ref().map(|record| record.embedded_serial))?;
                 }
             }
         }
+
         if let Some(keyring) = self.keyring {
             hash.keyring(keyring);
         }
+
         let view = self.programming_view_for(scope)?;
+
         Ok(ProgrammingSnapshot {
             revision: StatusRevision(hash.0.finalize().into()),
             scope: scope.clone(),

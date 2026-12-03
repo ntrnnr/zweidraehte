@@ -88,6 +88,21 @@ fn revision_tracks_drafts_catalog_bytes_and_redacted_keyring_credentials() {
     let changed = snapshot(&fixture.project, &fixture.catalogs, &fixture.keyring);
     assert_ne!(original.revision(), changed.revision());
     assert!(!format!("{changed:?}").contains("5555555555555555"));
+
+    // A group key is an input of its own: its address was there before,
+    // and only its octets change.
+    let (address, key) =
+        fixture.keyring.group_keys().next().map(|(address, key)| (address, *key)).expect("a group key");
+    let mut rekeyed: std::collections::BTreeMap<u16, [u8; 16]> =
+        fixture.keyring.group_keys().map(|(address, key)| (address, *key)).collect();
+    rekeyed.insert(address, key.map(|octet| !octet));
+
+    let equal = snapshot(&fixture.project, &fixture.catalogs, &fixture.keyring);
+    assert_eq!(changed.revision(), equal.revision(), "equal inputs make one revision");
+
+    fixture.keyring = fixture.keyring.with_group_keys(rekeyed);
+
+    assert_ne!(changed.revision(), snapshot(&fixture.project, &fixture.catalogs, &fixture.keyring).revision());
 }
 
 fn empty_project() -> (tempfile::TempDir, PathBuf) {
@@ -107,7 +122,9 @@ fn acquisition_is_read_only_and_checks_changes_during_loading_and_before_deliver
     let mut cache = ProjectStatusCache::default();
     let inputs = cache.load(request(&path), || Ok(None), |_, _, _| {}).expect("read-only inputs");
     let snapshot = inputs.snapshot().expect("empty snapshot");
+
     assert!(!directory.path().join(".zweidraehte").exists());
+
     let changed = cache.load(
         request(&path),
         || {
@@ -116,11 +133,30 @@ fn acquisition_is_read_only_and_checks_changes_during_loading_and_before_deliver
         },
         |_, _, _| {},
     );
+
     assert!(matches!(changed, Err(Error::StatusInputsChanged)));
     assert!(
         matches!(snapshot.verify_current(), Err(Error::StatusInputsChanged)),
         "a queued response is rechecked on delivery"
     );
+
+    // The keyring's file is an input like the project's: one that is
+    // exported anew while it is being decrypted changes the acquisition.
+    let keyring = directory.path().join("project.knxkeys");
+    std::fs::write(&keyring, "first export").expect("keyring file");
+
+    let keyed = || ProjectStatusRequest { keyring_path: Some(&keyring), ..request(&path) };
+    cache.load(keyed(), || Ok(None), |_, _, _| {}).expect("unchanged keyring file");
+    let exported = cache.load(
+        keyed(),
+        || {
+            std::fs::write(&keyring, "second export").expect("external export");
+            Ok(None)
+        },
+        |_, _, _| {},
+    );
+
+    assert!(matches!(exported, Err(Error::StatusInputsChanged)));
 }
 
 #[test]

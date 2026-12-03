@@ -370,45 +370,61 @@ fn management_inputs(
     let ManagementSources { keyring, master_data } = sources;
     session.inspect(|store| {
         let project = store.authored();
+
         let scope: BTreeSet<_> = match selected {
             Some(id) => [id.clone()].into(),
             None => project.devices.values().filter(|device| device.active).map(|device| device.id.clone()).collect(),
         };
-        let mut files = FileRevision::capture(ProjectStore::input_files(store.project_path()))?;
-        let keys = store.keys().ok_or(zweidraehte_project::ProjectStoreError::NotInitialized)?;
-        let mut targets = scope
-            .iter()
-            .map(|id| {
-                let device = project.devices.get(id).ok_or_else(|| Error::UnknownDevice(id.clone()))?;
-                ProjectManagementTarget::resolve(device, keys, keyring, SerialAddressingSupport::Unknown)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // Synchronization concerns secure receivers. An unrelated plain
-        // device's product must not block recovery of those receivers.
-        if selected.is_none() {
-            targets.retain(|target| target.has_credentials() || project.devices[target.id()].data_secure.is_enabled());
-        }
-        let scope = targets.iter().map(|target| target.id.clone()).collect();
-        let resources = ProjectResourceCache::default().load(
-            project,
-            &scope,
-            master_data,
-            CatalogAcquisition::SuppliedOnly,
-            &mut files,
-            |_, _, _| {},
+
+        let watched = ProjectStore::input_files(store.project_path());
+        let (inputs, _) = FileRevision::consistent(
+            watched,
+            || Error::OperationInputsChanged,
+            |files| {
+                let keys = store.keys().ok_or(zweidraehte_project::ProjectStoreError::NotInitialized)?;
+                let mut targets = scope
+                    .iter()
+                    .map(|id| {
+                        let device = project.devices.get(id).ok_or_else(|| Error::UnknownDevice(id.clone()))?;
+                        ProjectManagementTarget::resolve(device, keys, keyring, SerialAddressingSupport::Unknown)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+
+                // Synchronization concerns secure receivers. An unrelated plain
+                // device's product must not block recovery of those receivers.
+                if selected.is_none() {
+                    targets.retain(|target| {
+                        target.has_credentials() || project.devices[target.id()].data_secure.is_enabled()
+                    });
+                }
+
+                let scope = targets.iter().map(|target| target.id.clone()).collect();
+                let resources = ProjectResourceCache::default().load(
+                    project,
+                    &scope,
+                    master_data,
+                    CatalogAcquisition::SuppliedOnly,
+                    files,
+                    |_, _, _| {},
+                )?;
+
+                for target in &mut targets {
+                    let product = resources.products[&target.id].product();
+
+                    // Missing programming metadata is not a reason to withhold
+                    // management access. Unknown support uses the known address.
+                    target.serial_addressing = match resources.master_data.for_product(product) {
+                        Ok(catalog) => SerialAddressingSupport::for_product(product, &catalog),
+                        Err(Error::MissingCatalog { .. }) => SerialAddressingSupport::Unknown,
+                        Err(error) => return Err(error),
+                    };
+                }
+
+                Ok((project.clone(), resources, targets))
+            },
         )?;
-        for target in &mut targets {
-            let product = resources.products[&target.id].product();
-            // Missing programming metadata is not a reason to withhold
-            // management access. Unknown support uses the known address.
-            target.serial_addressing = match resources.master_data.for_product(product) {
-                Ok(catalog) => SerialAddressingSupport::for_product(product, &catalog),
-                Err(Error::MissingCatalog { .. }) => SerialAddressingSupport::Unknown,
-                Err(error) => return Err(error),
-            };
-        }
-        files.verify(|| Error::OperationInputsChanged)?;
-        Ok((project.clone(), resources, targets))
+
+        Ok(inputs)
     })?
 }
 

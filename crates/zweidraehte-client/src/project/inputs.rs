@@ -2,7 +2,7 @@
 
 use super::ProjectTask;
 use super::product::ProductCache;
-use super::revision::{FileRevision, file_digest};
+use super::revision::FileRevision;
 use super::{
     BatchSelection, ProgrammingBatchPlan, ProjectCommissioningSession, ProjectMasterData, ProjectPlanner,
     ProjectProduct, ProjectProgramming, ProjectProgrammingInputs,
@@ -100,17 +100,19 @@ impl ProjectResourceCache {
     ) -> Result<ProductInputs> {
         let products = self.products.load(project, scope, progress)?;
         let needs_catalog = products.values().any(|product| product.product().master_data().is_none());
+
         // Watch an explicit installation catalog's bytes before reading. Only
         // products with an explicitly bound catalog leave it unused; automatic
         // sources retain their resolver.
         let selected = if let Some(path) = master_data.filter(|_| needs_catalog) {
-            let digest = file_digest(path)?;
-            files.0.insert(path.to_path_buf(), digest);
+            let digest = files.watch(path)?;
+
             match &self.master_data {
                 Some((previous, selected)) if Some(*previous) == digest => selected.clone(),
                 _ => {
                     let selected = ProjectMasterData::load_for(&products, Some(path))?;
                     self.master_data = digest.map(|digest| (digest, selected.clone()));
+
                     selected
                 }
             }
@@ -119,6 +121,7 @@ impl ProjectResourceCache {
         } else {
             ProjectMasterData::default()
         };
+
         Ok(ProductInputs { products, master_data: selected })
     }
 }
@@ -158,30 +161,36 @@ impl ProjectOperationInputs {
         request: ProjectInputRequest<'_>,
         load_keyring: impl FnOnce() -> Result<Option<Keyring>>,
     ) -> Result<Self> {
-        let mut files = FileRevision::capture(
-            ProjectStore::input_files(store.project_path()).chain(request.sources.keyring_path.map(Path::to_path_buf)),
+        let watched =
+            ProjectStore::input_files(store.project_path()).chain(request.sources.keyring_path.map(Path::to_path_buf));
+        let ((store, keyring, scope, resources), files) = FileRevision::consistent(
+            watched,
+            || Error::OperationInputsChanged,
+            |files| {
+                // The supplied snapshot can predate acquisition. Preserve its
+                // intended source, but refresh durable evidence inside the
+                // consistency window.
+                let current = ProjectStore::open(store.project_path())?;
+                if current.authored().source() != store.authored().source() {
+                    return Err(Error::OperationInputsChanged);
+                }
+
+                let store = current;
+                let keyring = load_keyring()?;
+
+                let scope = super::product_scope(store.authored(), request.selected, request.selection, request.task);
+                let resources = ProjectResourceCache::default().load(
+                    store.authored(),
+                    &scope,
+                    request.sources.master_data,
+                    CatalogAcquisition::Automatic,
+                    files,
+                    |_, _, _| {},
+                )?;
+
+                Ok((store, keyring, scope, resources))
+            },
         )?;
-
-        // The supplied snapshot can predate acquisition. Preserve its intended
-        // source, but refresh durable evidence inside the consistency window.
-        let current = ProjectStore::open(store.project_path())?;
-        if current.authored().source() != store.authored().source() {
-            return Err(Error::OperationInputsChanged);
-        }
-
-        let store = current;
-        let keyring = load_keyring()?;
-
-        let scope = super::product_scope(store.authored(), request.selected, request.selection, request.task);
-        let resources = ProjectResourceCache::default().load(
-            store.authored(),
-            &scope,
-            request.sources.master_data,
-            CatalogAcquisition::Automatic,
-            &mut files,
-            |_, _, _| {},
-        )?;
-        files.verify(|| Error::OperationInputsChanged)?;
 
         Ok(Self {
             store,

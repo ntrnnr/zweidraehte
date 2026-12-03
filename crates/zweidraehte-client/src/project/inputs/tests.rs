@@ -92,6 +92,24 @@ fn operation_acquisition_rejects_changed_saved_source_and_loader_inputs() {
     });
 
     assert!(matches!(changed, Err(Error::OperationInputsChanged)));
+
+    // The keyring's file is watched like the project's.
+    let keyring = path.with_file_name("project.knxkeys");
+    fs::write(&keyring, "first export").expect("keyring file");
+
+    let mut keyed = request;
+    keyed.sources.keyring_path = Some(&keyring);
+
+    let current = ProjectStore::open(path).expect("current source");
+    ProjectOperationInputs::load(current, keyed, || Ok(None)).expect("unchanged keyring file");
+
+    let current = ProjectStore::open(path).expect("current source");
+    let exported = ProjectOperationInputs::load(current, keyed, || {
+        fs::write(&keyring, "second export").expect("external export");
+        Ok(None)
+    });
+
+    assert!(matches!(exported, Err(Error::OperationInputsChanged)));
 }
 
 #[test]
