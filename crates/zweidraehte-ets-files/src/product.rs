@@ -1004,6 +1004,9 @@ pub struct ProductData {
     /// `Hardware/@IsRFRetransmitter` of the bound relation. `None` until a
     /// relation is bound.
     hardware_rf_retransmitter: Option<bool>,
+    /// `Hardware/@IsIPEnabled` of the bound relation. `None` until a
+    /// relation is bound.
+    hardware_ip_enabled: Option<bool>,
     /// `Hardware2Program/@CouplerCapabilities` of the bound relation. Empty
     /// until a relation is bound, and for a relation that names none.
     coupler_capabilities: Vec<crate::schema::CouplerCapability>,
@@ -1378,6 +1381,21 @@ impl ProductData {
     /// no hardware relation is bound.
     pub fn hardware_rf_retransmitter(&self) -> Option<bool> {
         self.hardware_rf_retransmitter
+    }
+
+    /// Whether the bound hardware says it has an IP side. `None` means no
+    /// hardware relation is bound.
+    ///
+    /// A tool manages an IP configuration only for hardware that says so:
+    /// a product of an IP mask on hardware that does not is given none.
+    pub fn hardware_ip_enabled(&self) -> Option<bool> {
+        self.hardware_ip_enabled
+    }
+
+    /// Bind the selected hardware's `IsIPEnabled`.
+    pub fn bind_hardware_ip_enabled(mut self, is_ip_enabled: bool) -> Self {
+        self.hardware_ip_enabled = Some(is_ip_enabled);
+        self
     }
 
     /// Bind the selected hardware's `IsRFRetransmitter`.
@@ -1814,6 +1832,7 @@ impl ProductData {
             hardware_individual_address: None,
             hardware_power_line_repeater: None,
             hardware_rf_retransmitter: None,
+            hardware_ip_enabled: None,
             coupler_capabilities: Vec::new(),
             factory_image: None,
             load_procedure_style: LoadProcedureStyle::from_mtxml(&program.load_procedure_style)?,

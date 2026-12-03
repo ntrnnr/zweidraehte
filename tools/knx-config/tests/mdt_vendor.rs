@@ -152,6 +152,7 @@ fn published_partial_procedures_build_for_real_bcu2_and_system_b_products() {
                 has_individual_address: true,
                 is_power_line_repeater: false,
                 is_rf_retransmitter: false,
+                is_ip_enabled: false,
                 coupler_capabilities: Vec::new(),
                 factory_image: None,
             },

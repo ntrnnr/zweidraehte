@@ -284,8 +284,42 @@ area 1 ground_floor {
 }
 ```
 
-The supported standard overlay is exact: only `MV-5705` and `MV-57B0`, on a
-profile which resolves medium `MT-5`, use this Object Type 11 configuration.
+The supported standard overlay is exact: `MV-5705` and `MV-57B0`, on a
+profile which resolves medium `MT-5`, use this Object Type 11 configuration,
+and so does the KNXnet/IP router `MV-091A`.
+
+A KNXnet/IP router is the coupler of the line it serves: it is declared on
+that twisted-pair line at address zero and has its KNX/IP side on the line
+above, the area's main line or the backbone. It takes the routing multicast
+address, the `project_installation_id` and the secure timing from that line
+and declares the device fields itself:
+
+```knx
+area 1 ground_floor {
+    line 0 main {
+        medium ip
+        domain "224.0.23.12"
+        project_installation_id 42.3
+    }
+    line 1 lighting {
+        medium tp1
+
+        device line_router {
+            address 1.1.0
+            routing filter
+
+            ip_assignment dhcp
+            multicast_ttl 16
+            friendly_name "Lighting line router"
+        }
+    }
+}
+```
+
+No other device of a twisted-pair line may declare these fields, and a
+coupler whose product is no KNXnet/IP router is refused with them. A router
+below a line that is not declared `medium ip` is loaded without its IP side.
+
 The product's `ApplicationProgram/@IPConfig` decides ownership. `Tool` (the
 schema default) requires the complete device block shown above. `Custom`
 forbids all `ip_assignment` through `ip_tunnelling_user` fields because its

@@ -327,6 +327,10 @@ pub struct HardwareApplicationProgramPairing {
     /// can retransmit RF frames. Whether a device does is its project's
     /// to say.
     pub is_rf_retransmitter: bool,
+    /// `Hardware/@IsIPEnabled`, absent read as `false`: the hardware has an
+    /// IP side. A tool manages an IP configuration only for hardware that
+    /// says so, whatever the mask of its program.
+    pub is_ip_enabled: bool,
     /// `Hardware2Program/@CouplerCapabilities`, absent read as none.
     pub coupler_capabilities: Vec<CouplerCapability>,
     /// The factory image of the bound programs. It need not be this
@@ -539,6 +543,7 @@ impl HardwareKnx {
                     has_individual_address: hardware.has_individual_address,
                     is_power_line_repeater: hardware.is_power_line_repeater.unwrap_or(false),
                     is_rf_retransmitter: hardware.is_rf_retransmitter.unwrap_or(false),
+                    is_ip_enabled: hardware.is_ip_enabled.unwrap_or(false),
                     coupler_capabilities: CouplerCapability::parse_list(&relation.coupler_capabilities),
                     factory_image: None,
                 });

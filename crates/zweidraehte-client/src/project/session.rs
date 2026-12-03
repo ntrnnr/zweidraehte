@@ -864,6 +864,7 @@ async fn run(
                 local: Domain::new(bus.medium().map_or(Medium::Tp1, project_medium), None),
                 path,
                 ip_routing: bus.is_routing(),
+                local_address: Some(bus.assigned_address()),
             };
             zweidraehte_download::load_device(&mut device, &mut network, request, state, &mut callbacks).await
         }

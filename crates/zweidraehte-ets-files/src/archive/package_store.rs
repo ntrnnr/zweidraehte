@@ -2907,11 +2907,9 @@ fn load_selected_product<R: Read + Seek>(
     let hardware = read_hardware_document(archive, &applications[id])?;
     let factory_image =
         hardware.as_ref().and_then(|hardware| hardware.factory_image(id, leaf.application_program_2_id()));
-    let is_rf_retransmitter = hardware
-        .as_ref()
-        .and_then(|document| document.hardware(&leaf.hardware_id))
-        .and_then(|hardware| hardware.is_rf_retransmitter)
-        .unwrap_or(false);
+    let selected_hardware = hardware.as_ref().and_then(|document| document.hardware(&leaf.hardware_id));
+    let is_rf_retransmitter = selected_hardware.and_then(|hardware| hardware.is_rf_retransmitter).unwrap_or(false);
+    let is_ip_enabled = selected_hardware.and_then(|hardware| hardware.is_ip_enabled).unwrap_or(false);
     let relation = ApplicationProgramRelation {
         catalog_item_id: Some(leaf.selector.catalog_item_id.clone()),
         product_id: Some(leaf.product_id.clone()),
@@ -2926,6 +2924,7 @@ fn load_selected_product<R: Read + Seek>(
             has_individual_address: leaf.has_individual_address,
             is_power_line_repeater: leaf.is_power_line_repeater,
             is_rf_retransmitter,
+            is_ip_enabled,
             coupler_capabilities: crate::schema::CouplerCapability::parse_list(&leaf.coupler_capabilities),
             factory_image,
         },

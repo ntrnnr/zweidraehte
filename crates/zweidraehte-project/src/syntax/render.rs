@@ -418,6 +418,11 @@ fn validate_topology_draft(draft: &ProjectDeviceDraft) -> Result<(), RenderError
             }
         }
         (Medium::Ip, Some(_), None) => {}
+        // The coupler of a line has its KNX/IP side on the line above,
+        // which the draft of one device does not hold. Whether there is
+        // such a line, and whether its timing agrees, the project says
+        // once the device is rendered into it.
+        (Medium::Tp1 | Medium::Pl110 | Medium::Rf, None, Some(_)) if draft.address.device() == 0 => {}
         (Medium::Ip, _, _) | (_, Some(_), _) | (_, _, Some(_)) => {
             return Err(RenderError::InvalidIpLine { medium: draft.medium });
         }

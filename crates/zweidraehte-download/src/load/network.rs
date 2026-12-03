@@ -44,6 +44,9 @@ const IP: &str = "MT-5";
 /// The mask of a KNXnet/IP router: a device on its line whose primary side
 /// is the IP network.
 const IP_ROUTER_MASK: u16 = 0x091A;
+/// The KNXnet/IP system setup multicast address, which routing uses
+/// where no other is configured.
+const SYSTEM_SETUP_MULTICAST: [u8; 4] = [224, 0, 23, 12];
 /// Delay, polling interval and timeout for rediscovering a KNX/IP device after a
 /// domain write.
 const IP_DOMAIN_SETTLE_MS: u32 = 1000;
@@ -97,7 +100,7 @@ pub(super) fn broadcasts(request: &LoadRequest<'_>) -> Broadcasts {
     let requirements = broadcast_requirements(&domains, &request.local, product_ip_system_broadcast, &path);
     let mask_on_open_medium = profile.is_some_and(|profile| matches!(profile.medium_type(), Some(PL110 | RF)));
 
-    Broadcasts { path, requirements, mask_on_open_medium }
+    Broadcasts { path, requirements, mask_on_open_medium, domains }
 }
 
 /// Coupler forwarding actions and broadcast types for this network stage.
@@ -107,6 +110,8 @@ pub(super) struct Broadcasts {
     /// Whether the device's mask is on PL110 or RF, the medium its line is
     /// taken to have.
     mask_on_open_medium: bool,
+    /// Target domain and optional secondary domain.
+    domains: DeviceDomains,
 }
 
 /// The device object and its serial number property.
@@ -348,7 +353,7 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
     // button selected is not an RF device (those are scanned by serial
     // number), and a KNX/IP domain is only ever written by serial number.
     if let Some(serial) = found.serial
-        && let Some(domain) = domain_address(request.device)
+        && let Some(domain) = domain_address(&request, &broadcasts.domains)
     {
         if domain.is_secret() && key.is_none() {
             return Err(LoadError::SecretOverPlainConnection);
@@ -410,7 +415,8 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
 
 /// The domains of the device, as far as the provider describes them: its
 /// PL110, RF or KNX/IP domain, else the medium its mask names, and the IP
-/// side of a KNXnet/IP router as its second domain.
+/// side of a KNXnet/IP router as its second domain. A router's own domain
+/// stays that of the line it serves, whatever IP configuration it has.
 // TODO: the segment's medium from the topology rather than the mask.
 pub(super) fn device_domains(
     device: &crate::provider::Device,
@@ -420,8 +426,6 @@ pub(super) fn device_domains(
         Some(DomainAddress::Pl(_)) => Medium::Pl110,
         Some(DomainAddress::Rf(_)) => Medium::Rf,
         Some(DomainAddress::Ip(_)) => Medium::Ip,
-        // The tool manages the IP configuration of devices on an IP line.
-        None if device.topology.ip.is_some() => Medium::Ip,
         None => match profile.and_then(|profile| profile.medium_type()) {
             Some(PL110) => Medium::Pl110,
             Some(RF) => Medium::Rf,
@@ -445,30 +449,59 @@ fn open_medium_domain_address(device: &crate::provider::Device) -> Option<OpenMe
     }
 }
 
-/// The domain address a device found by its serial number gets: its RF
-/// line's domain, or for a device whose IP configuration the tool manages,
-/// its routing multicast address. With KNX IP Secure routing on a secure
-/// product that address carries security version 1 and the backbone key.
-// TODO: an IP router serving the target line keeps its domain.
-fn domain_address(device: &crate::provider::Device) -> Option<SerialDomainAddress> {
+/// Whether `router`, a KNXnet/IP router, is the tool's own way to the
+/// backbone: a line coupler of the line the tool's interface is in, or an
+/// area coupler of its area. Its routing multicast address is what the
+/// tool's telegrams travel by, so it is not given another one from behind.
+// TODO: a router at a device address that is the segment coupler the
+// tool's interface registered at; no router mask is a segment coupler's.
+fn serves_the_tool(router: IndividualAddress, local: Option<IndividualAddress>) -> bool {
+    let Some(local) = local else { return false };
+
+    if router.device() != 0 {
+        false
+    } else if router.line() != 0 {
+        (router.area(), router.line()) == (local.area(), local.line())
+    } else {
+        router.area() == local.area()
+    }
+}
+
+/// Select the RF line's domain or the tool-managed KNX/IP routing multicast address
+/// for a serial-number domain write. A secured KNX/IP domain includes security
+/// version 1 and the backbone key. Preserve the domain of a KNXnet/IP router that
+/// carries the tool's own traffic.
+fn domain_address(request: &LoadRequest<'_>, domains: &DeviceDomains) -> Option<SerialDomainAddress> {
+    let device = request.device;
     if let Some(DomainAddress::Rf(domain)) = device.topology.domain_address {
         return Some(OpenMediumDomainAddress::Rf(domain).into());
     }
 
     let first = device.applications.first()?;
-    let ip = device.topology.ip.as_ref()?;
 
-    if first.options.ip_configuration().value != zweidraehte_ets_files::product::IpConfigurationMode::Tool {
+    if domains.domain.medium != Medium::Ip && !device.is_ip_router() {
         return None;
     }
 
-    let multicast = ip.routing_multicast_address;
-    let backbone = device
-        .keys
-        .ip_secure()
+    if !device.has_tool_managed_ip_configuration() {
+        return None;
+    }
+
+    if device.is_ip_router() && serves_the_tool(device.individual_address, request.local_address) {
+        return None;
+    }
+
+    // A device the project gives no configuration is on the system setup
+    // multicast address, with nothing to secure its routing by.
+    let ip = device.topology.ip.as_ref();
+    let multicast = ip.map_or(SYSTEM_SETUP_MULTICAST, |ip| ip.routing_multicast_address);
+    let backbone = ip
+        .and_then(|_| device.keys.ip_secure())
         .and_then(|secrets| secrets.backbone_key())
         .filter(|_| first.options.is_secure_enabled().value)
-        .filter(|_| ip.security.as_ref().is_some_and(|intent| intent.routing == IpServiceSecurity::Secure));
+        .filter(|_| {
+            ip.and_then(|ip| ip.security.as_ref()).is_some_and(|intent| intent.routing == IpServiceSecurity::Secure)
+        });
 
     Some(
         match backbone {

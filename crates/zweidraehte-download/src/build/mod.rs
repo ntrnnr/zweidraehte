@@ -226,12 +226,13 @@ pub fn device_profile(
     let options = &first.options;
 
     let mut facts = crate::profile::ProgramProfileFacts::new(&first.mask_version);
-    facts.ip_enabled = device.topology.ip.is_some();
+    facts.ip_enabled = device.is_ip_enabled();
+    facts.custom_ip_configuration =
+        options.ip_configuration().value == zweidraehte_ets_files::product::IpConfigurationMode::Custom;
     facts.secure_enabled = options.is_secure_enabled().value;
     facts.extended_memory_services = options.supports_extended_memory_services().value;
     facts.extended_property_services = options.supports_extended_property_services().value;
-    // TODO: custom IP configuration and RF Multi devices; no compared
-    // product uses either.
+    // TODO: RF Multi devices; no compared product is one.
 
     let legacy_coupler = matches!(mask_id, "MV-0912" | "MV-091A");
     let legacy_version = u32::from(legacy_coupler && !options.line_coupler_0912_new_programming_style().value);

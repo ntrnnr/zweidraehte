@@ -158,6 +158,7 @@ pub(crate) fn extract_product(
         let has_individual_address = relation.hardware.has_individual_address;
         let is_power_line_repeater = relation.hardware.is_power_line_repeater;
         let is_rf_retransmitter = relation.hardware.is_rf_retransmitter;
+        let is_ip_enabled = relation.hardware.is_ip_enabled;
         let coupler_capabilities = relation.hardware.coupler_capabilities.clone();
         let factory_image = relation.hardware.factory_image.clone();
 
@@ -165,6 +166,7 @@ pub(crate) fn extract_product(
         product = product.bind_hardware_individual_address(has_individual_address);
         product = product.bind_hardware_power_line_repeater(is_power_line_repeater);
         product = product.bind_hardware_rf_retransmitter(is_rf_retransmitter);
+        product = product.bind_hardware_ip_enabled(is_ip_enabled);
         product = product.bind_coupler_capabilities(coupler_capabilities);
         product = product.bind_factory_image(factory_image);
     }
@@ -255,6 +257,7 @@ mod tests {
                     has_individual_address,
                     is_power_line_repeater: false,
                     is_rf_retransmitter: false,
+                    is_ip_enabled: false,
                     coupler_capabilities: Vec::new(),
                     factory_image: None,
                 },
@@ -278,6 +281,7 @@ mod tests {
                 has_individual_address: true,
                 is_power_line_repeater: false,
                 is_rf_retransmitter: false,
+                is_ip_enabled: false,
                 coupler_capabilities: Vec::new(),
                 factory_image: None,
             },
@@ -304,6 +308,7 @@ mod tests {
                 has_individual_address: true,
                 is_power_line_repeater: false,
                 is_rf_retransmitter: false,
+                is_ip_enabled: false,
                 coupler_capabilities: Vec::new(),
                 factory_image: None,
             },

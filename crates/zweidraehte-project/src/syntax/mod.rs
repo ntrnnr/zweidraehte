@@ -129,6 +129,24 @@ impl AuthoredProject {
         Some(LineTopology { area: area.number, line, medium: matched.medium, domain: matched.domain, ip: matched.ip })
     }
 
+    /// The line `device` has its KNX/IP side on: its own where that is a
+    /// KNX/IP line, and for the coupler of a line (address zero on the
+    /// main segment) the line above where that one is. A KNXnet/IP router
+    /// sits on the line it serves and is a KNX/IP device of the line above.
+    pub fn ip_line_of(&self, device: &ProjectDevice) -> Option<LineTopology> {
+        let own = self.line_topology(device.area, device.line)?;
+        if own.medium == Medium::Ip {
+            return Some(own);
+        }
+
+        if device.segment != 0 || device.coupler_role().is_none() {
+            return None;
+        }
+
+        let above = self.parent_segment(device.segment_ref())?;
+        self.line_topology(above.area, above.line).filter(|line| line.medium == Medium::Ip)
+    }
+
     // ========================================================================
     // Segments and the couplers between them
     // ========================================================================

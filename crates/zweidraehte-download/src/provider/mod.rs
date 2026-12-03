@@ -65,6 +65,11 @@ pub enum ProviderError {
     Unsupported(String),
 }
 
+/// The mask family of KNX/IP devices: the first digit of their mask.
+const IP_MASK_FAMILY: u16 = 5;
+/// The mask of a KNXnet/IP router.
+const IP_ROUTER_MASK: u16 = 0x091A;
+
 /// One configured device: everything building reads.
 #[derive(Debug, Clone)]
 pub struct Device {
@@ -258,11 +263,39 @@ impl Device {
         })
     }
 
-    /// Whether the tool manages the device's IP configuration: the
-    /// device has one, and its product does not configure it by its own
+    /// The mask of the first application program, as its number: the four
+    /// hexadecimal digits its identifier starts with.
+    fn mask_number(&self) -> Option<u16> {
+        let digits = self.applications.first()?.mask_version.strip_prefix("MV-")?.get(..4)?;
+
+        u16::from_str_radix(digits, 16).ok()
+    }
+
+    /// Whether the device has a KNXnet/IP side, by its mask: one of the
+    /// KNX/IP masks (`5xxxh`), or the KNXnet/IP router's, which is a
+    /// twisted-pair mask with KNX/IP on its other side. Such a device has
+    /// the KNXnet/IP parameter object whatever else it is configured to.
+    pub fn is_ip_enabled(&self) -> bool {
+        self.mask_number().is_some_and(|mask| mask >> 12 == IP_MASK_FAMILY || mask == IP_ROUTER_MASK)
+    }
+
+    /// Whether the device is a KNXnet/IP router, by its mask.
+    pub fn is_ip_router(&self) -> bool {
+        self.mask_number() == Some(IP_ROUTER_MASK)
+    }
+
+    /// Whether the device's IP side is the tool's to configure: it has a
+    /// KNXnet/IP side, and its product does not configure it by its own
     /// parameters.
+    ///
+    /// The project may still give such a device no configuration
+    /// (`topology.ip`), which is how hardware that is not IP-enabled under
+    /// an IP mask is said. Its product stays the tool's all the same: none
+    /// of the IP parameters is written, an IP Secure product is told to
+    /// run every service family plain, and the device gets the default
+    /// routing multicast address as its domain.
     pub fn has_tool_managed_ip_configuration(&self) -> bool {
-        self.topology.ip.is_some()
+        self.is_ip_enabled()
             && self.applications.first().is_some_and(|first| {
                 first.options.ip_configuration().value == zweidraehte_ets_files::product::IpConfigurationMode::Tool
             })

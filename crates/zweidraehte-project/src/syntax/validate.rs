@@ -155,6 +155,7 @@ impl AuthoredProject {
                     format!("devices `{previous}` and `{}` both use {}", device.id, device.address),
                 );
             }
+
             if let Some(serial) = device.serial
                 && let Some(previous) = serials.insert(serial, &device.id)
             {
@@ -173,11 +174,16 @@ impl AuthoredProject {
                 );
             }
 
-            match (device.medium, &device.ip) {
-                (Medium::Ip, Some(ip)) => {
+            // A device has a KNX/IP side on a KNX/IP line, and the
+            // coupler of a line below one has it there.
+            let ip_line = self.ip_line_of(device);
+
+            match (ip_line.is_some(), &device.ip) {
+                (true, Some(ip)) => {
                     if ip.multicast_ttl == 0 {
                         error(&mut diagnostics, device.span, format!("IP device `{}` uses multicast_ttl 0", device.id));
                     }
+
                     let mut additional = BTreeSet::new();
                     for address in &ip.additional_individual_addresses {
                         if address.area() != device.address.area() || address.line() != device.address.line() {
@@ -190,6 +196,7 @@ impl AuthoredProject {
                                 ),
                             );
                         }
+
                         if *address == device.address || !additional.insert(*address) {
                             error(
                                 &mut diagnostics,
@@ -197,6 +204,7 @@ impl AuthoredProject {
                                 format!("IP device `{}` repeats individual address {address}", device.id),
                             );
                         }
+
                         if let Some(previous) = addresses.insert(*address, &device.id) {
                             error(
                                 &mut diagnostics,
@@ -208,8 +216,9 @@ impl AuthoredProject {
                             );
                         }
                     }
+
                     if let Some(security) = &ip.security {
-                        if let Some(line) = self.line_topology(device.area, device.line).and_then(|line| line.ip)
+                        if let Some(line) = ip_line.and_then(|line| line.ip)
                             && (line.multicast_latency_tolerance_ms != Some(security.multicast_latency_tolerance_ms)
                                 || line.sync_latency_fraction != Some(security.sync_latency_fraction))
                         {
@@ -222,8 +231,10 @@ impl AuthoredProject {
                                 ),
                             );
                         }
+
                         let needs_password = security.device_management == IpServiceSecurity::Secure
                             || security.tunnelling == IpServiceSecurity::Secure;
+
                         if needs_password && !ip.password_users.iter().any(|user| user.get() == 1) {
                             error(
                                 &mut diagnostics,
@@ -268,6 +279,7 @@ impl AuthoredProject {
                                     ),
                                 );
                             }
+
                             if !ip.password_users.contains(&binding.user_id) {
                                 error(
                                     &mut diagnostics,
@@ -285,13 +297,13 @@ impl AuthoredProject {
                 // from ApplicationProgram/@IPConfig, which is unavailable at
                 // syntax validation. Product-aware lowering requires this
                 // block for Tool and forbids it for Custom.
-                (Medium::Ip, None) => {}
-                (_, Some(_)) => error(
+                (true, None) => {}
+                (false, Some(_)) => error(
                     &mut diagnostics,
                     device.span,
-                    format!("non-IP device `{}` declares IP configuration", device.id),
+                    format!("device `{}` declares IP configuration without a KNX/IP side", device.id),
                 ),
-                (_, None) => {}
+                (false, None) => {}
             }
 
             match (device.coupler_role(), device.routing) {

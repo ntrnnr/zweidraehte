@@ -209,8 +209,9 @@ impl<D: DeviceManagement> Target<'_, D> {
     /// in the profile, or defined by Master Data.
     ///
     /// A type-addressed property takes Master Data's single type for its
-    /// object type before anything declared or described; an indexed one
-    /// takes the declared or described type first.
+    /// object type before anything declared or described. An indexed one
+    /// takes the type its mask gives the placed object first, then what was
+    /// declared or described, and Master Data's last.
     pub(super) fn known_pdt(&self, object: ObjectSelector, pid: u16) -> Option<PropertyDataType> {
         if let ObjectSelector::Type { object_type, .. } = object
             && let Some(pdt) = self.property_types.by_type(object_type, pid)
@@ -218,16 +219,18 @@ impl<D: DeviceManagement> Target<'_, D> {
             return Some(PropertyDataType(pdt));
         }
 
-        if let Some(descriptor) = self.session.descriptors.get(&super::Session::descriptor_key(object, pid)) {
-            return Some(PropertyDataType(descriptor.pdt));
-        }
-
         // The profile's types belong to placed objects; a type-addressed
-        // property finds them through its located index.
+        // property finds them through its located index. They stand
+        // before a declaration: a procedure that declares another type
+        // for a property its mask types does not change it.
         if let ObjectSelector::Index(_) = object
             && let Some(pdt) = self.profile_pdt(&image_location(object, pid, 0))
         {
             return Some(pdt);
+        }
+
+        if let Some(descriptor) = self.session.descriptors.get(&super::Session::descriptor_key(object, pid)) {
+            return Some(PropertyDataType(descriptor.pdt));
         }
 
         // Master Data's definition for the object's type.

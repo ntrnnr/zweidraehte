@@ -50,6 +50,11 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
     let mut language_decl_span = None;
     let mut language_value_span = None;
 
+    // A coupler has its KNX/IP side on the line above its own, which the
+    // source may declare after it. So the lines are read once for what
+    // they say about KNX/IP before any device is.
+    let ip_lines = ip_lines(project.clone(), &source)?;
+
     for declaration in project.into_inner() {
         match declaration.as_rule() {
             Rule::language_decl => {
@@ -86,7 +91,7 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
                 }
             }
             Rule::area_decl => {
-                let parsed = parse_area(declaration, &source)?;
+                let parsed = parse_area(declaration, &ip_lines, &source)?;
 
                 for device in parsed.devices {
                     if devices.insert(device.id.clone(), device.clone()).is_some() {
@@ -212,49 +217,88 @@ struct ParsedLine {
     devices: Vec<ProjectDevice>,
 }
 
-fn parse_area(pair: Pair<'_, Rule>, source: &str) -> Result<ParsedArea, ParseError> {
+fn parse_area(pair: Pair<'_, Rule>, ip_lines: &IpLines, source: &str) -> Result<ParsedArea, ParseError> {
     let area_span = span(&pair);
     let mut fields = meaningful(pair);
     let area_pair = fields.next().expect("grammar supplies area number");
     let area = bounded_u8(&area_pair, 15, "area must be 0..15", source)?;
     let _area_name = fields.next().expect("grammar supplies area name");
+
     let mut devices = Vec::new();
     let mut lines = Vec::new();
+
     for line in fields {
-        let parsed = parse_line(line, area, source)?;
+        let parsed = parse_line(line, area, ip_lines, source)?;
         devices.extend(parsed.devices);
         lines.push(parsed.line);
     }
+
     Ok(ParsedArea { area: AuthoredArea { number: area, span: area_span, lines }, devices })
 }
 
-fn parse_line(pair: Pair<'_, Rule>, area: u8, source: &str) -> Result<ParsedLine, ParseError> {
-    let line_span = span(&pair);
-    let mut fields = meaningful(pair);
-    let line_pair = fields.next().expect("grammar supplies line number");
-    let line = bounded_u8(&line_pair, 15, "line must be 0..15", source)?;
-    let _line_name = fields.next().expect("grammar supplies line name");
+// ================================================================================
+// Lines and their KNX/IP side
+// ================================================================================
+
+/// What a line says about itself before its devices: its medium, its
+/// domain, and the values every device on a KNX/IP line shares.
+struct LineHeader {
+    medium: Medium,
+    domain: Option<DomainAddress>,
+    domain_span: Option<SourceSpan>,
+    project_installation_id: Option<ProjectInstallationId>,
+    multicast_latency_tolerance_ms: Option<u16>,
+    sync_latency_fraction: Option<u8>,
+}
+
+impl LineHeader {
+    /// The values a device takes from this line for its KNX/IP side, once
+    /// the line names its project and installation.
+    fn ip(&self) -> Option<IpLineConfiguration> {
+        self.project_installation_id.map(|project_installation_id| IpLineConfiguration {
+            project_installation_id,
+            multicast_latency_tolerance_ms: self.multicast_latency_tolerance_ms,
+            sync_latency_fraction: self.sync_latency_fraction,
+        })
+    }
+}
+
+/// Read a line's header from `fields`, which stand behind the line's name.
+/// The grammar puts the header before the first device or segment, so it
+/// ends at the first field that is neither.
+fn parse_line_header<'a>(
+    fields: &mut std::iter::Peekable<impl Iterator<Item = Pair<'a, Rule>>>,
+    line_span: SourceSpan,
+    source: &str,
+) -> Result<LineHeader, ParseError> {
     let medium = parse_medium(fields.next().expect("grammar supplies medium"), source)?;
+    let mut header = LineHeader {
+        medium,
+        domain: None,
+        domain_span: None,
+        project_installation_id: None,
+        multicast_latency_tolerance_ms: None,
+        sync_latency_fraction: None,
+    };
 
-    let mut domain = None;
-    let mut domain_span = None;
-    let mut project_installation_id = None;
-    let mut multicast_latency_tolerance_ms = None;
-    let mut sync_latency_fraction = None;
-
-    let mut devices = Vec::new();
-    let mut segments = Vec::new();
-
-    for field in fields {
+    while let Some(field) = fields.next_if(|field| {
+        matches!(
+            field.as_rule(),
+            Rule::domain_decl
+                | Rule::project_installation_id_decl
+                | Rule::multicast_latency_tolerance_decl
+                | Rule::sync_latency_fraction_decl
+        )
+    }) {
         match field.as_rule() {
             Rule::domain_decl => {
                 let value = meaningful(field).next().expect("grammar supplies domain address");
                 let value_span = span(&value);
                 let value = unquote(value, source)?;
-                domain = Some(
+                header.domain = Some(
                     parse_domain_address(&value, medium).map_err(|message| error_at(source, value_span, message))?,
                 );
-                domain_span = Some(value_span);
+                header.domain_span = Some(value_span);
             }
             Rule::project_installation_id_decl => {
                 let mut values = meaningful(field);
@@ -272,7 +316,7 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, source: &str) -> Result<ParsedLine
                         "project_installation_id must be project 0..4095 and installation 0..15",
                     )
                 })?;
-                if project_installation_id.replace(value).is_some() {
+                if header.project_installation_id.replace(value).is_some() {
                     return Err(error_at(source, line_span, "a line may declare project_installation_id only once"));
                 }
             }
@@ -281,7 +325,7 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, source: &str) -> Result<ParsedLine
 
                 let value = u16::try_from(parse_u64(&value, source)?)
                     .map_err(|_| error_at(source, span(&value), "multicast latency exceeds 65535 ms"))?;
-                if multicast_latency_tolerance_ms.replace(value).is_some() {
+                if header.multicast_latency_tolerance_ms.replace(value).is_some() {
                     return Err(error_at(source, line_span, "a line may declare multicast latency only once"));
                 }
             }
@@ -290,18 +334,93 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, source: &str) -> Result<ParsedLine
 
                 let value = u8::try_from(parse_u64(&value, source)?)
                     .map_err(|_| error_at(source, span(&value), "sync latency fraction exceeds 255"))?;
-                if sync_latency_fraction.replace(value).is_some() {
+                if header.sync_latency_fraction.replace(value).is_some() {
                     return Err(error_at(source, line_span, "a line may declare sync latency fraction only once"));
                 }
             }
-            Rule::device_decl => {
-                let ip = project_installation_id.map(|project_installation_id| IpLineConfiguration {
-                    project_installation_id,
-                    multicast_latency_tolerance_ms,
-                    sync_latency_fraction,
-                });
-                devices.push(parse_device(field, area, line, 0, medium, ip, source)?);
+            rule => unreachable!("the header fields were matched above, not {rule:?}"),
+        }
+    }
+
+    Ok(header)
+}
+
+/// The KNX/IP lines of a project by area and line, each with the values it
+/// declares. A KNX/IP line without `project_installation_id` is in it with
+/// none: it is a KNX/IP side all the same, and validation reports it.
+type IpLines = BTreeMap<(u8, u8), Option<IpLineConfiguration>>;
+
+/// Read every line's header for the KNX/IP lines among them.
+fn ip_lines(project: Pair<'_, Rule>, source: &str) -> Result<IpLines, ParseError> {
+    let mut lines = IpLines::new();
+    for area in project.into_inner().filter(|declaration| declaration.as_rule() == Rule::area_decl) {
+        let mut fields = meaningful(area);
+        let area_pair = fields.next().expect("grammar supplies area number");
+        let area = bounded_u8(&area_pair, 15, "area must be 0..15", source)?;
+        let _area_name = fields.next().expect("grammar supplies area name");
+
+        for line in fields {
+            let line_span = span(&line);
+            let mut fields = meaningful(line).peekable();
+            let line_pair = fields.next().expect("grammar supplies line number");
+            let line = bounded_u8(&line_pair, 15, "line must be 0..15", source)?;
+            let _line_name = fields.next().expect("grammar supplies line name");
+            let header = parse_line_header(&mut fields, line_span, source)?;
+
+            if header.medium == Medium::Ip {
+                lines.insert((area, line), header.ip());
             }
+        }
+    }
+
+    Ok(lines)
+}
+
+/// Where a device can have a KNX/IP side, as far as its place in the
+/// topology says.
+#[derive(Clone, Copy)]
+struct IpSides {
+    /// The values of the device's own line, where that is a KNX/IP line
+    /// that declares them.
+    own: Option<IpLineConfiguration>,
+    /// The line above the device's, where that one is KNX/IP; `Some(None)`
+    /// where it declares no values. The coupler of the device's line has
+    /// its KNX/IP side there: a KNXnet/IP router sits on the line it
+    /// serves and is a KNX/IP device of the line above.
+    above: Option<Option<IpLineConfiguration>>,
+}
+
+impl IpSides {
+    /// A sub-segment is behind a segment coupler and next to no KNX/IP line.
+    const NONE: Self = Self { own: None, above: None };
+}
+
+fn parse_line(pair: Pair<'_, Rule>, area: u8, ip_lines: &IpLines, source: &str) -> Result<ParsedLine, ParseError> {
+    let line_span = span(&pair);
+    let mut fields = meaningful(pair).peekable();
+    let line_pair = fields.next().expect("grammar supplies line number");
+    let line = bounded_u8(&line_pair, 15, "line must be 0..15", source)?;
+    let _line_name = fields.next().expect("grammar supplies line name");
+
+    let header = parse_line_header(&mut fields, line_span, source)?;
+    let medium = header.medium;
+
+    // The line above: an area's main line above its lines, the backbone
+    // above a main line, nothing above the backbone.
+    let above = match (area, line) {
+        (0, 0) => None,
+        (_, 0) => Some((0, 0)),
+        (area, _) => Some((area, 0)),
+    };
+
+    let ip_sides = IpSides { own: header.ip(), above: above.and_then(|above| ip_lines.get(&above).copied()) };
+
+    let mut devices = Vec::new();
+    let mut segments = Vec::new();
+
+    for field in fields {
+        match field.as_rule() {
+            Rule::device_decl => devices.push(parse_device(field, area, line, 0, medium, ip_sides, source)?),
             Rule::segment_decl => {
                 let (segment, segment_devices) = parse_segment(field, area, line, source)?;
                 segments.push(segment);
@@ -311,23 +430,28 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, source: &str) -> Result<ParsedLine
         }
     }
 
-    let any_ip_field = project_installation_id.is_some()
-        || multicast_latency_tolerance_ms.is_some()
-        || sync_latency_fraction.is_some();
+    let any_ip_field = header.project_installation_id.is_some()
+        || header.multicast_latency_tolerance_ms.is_some()
+        || header.sync_latency_fraction.is_some();
 
-    let ip = match (medium, project_installation_id) {
-        (Medium::Ip, Some(project_installation_id)) => {
-            Some(IpLineConfiguration { project_installation_id, multicast_latency_tolerance_ms, sync_latency_fraction })
-        }
-        (Medium::Ip, None) => None,
-        (_, _) if any_ip_field => {
+    let ip = match medium {
+        Medium::Ip => header.ip(),
+        _ if any_ip_field => {
             return Err(error_at(source, line_span, "only an IP line may declare IP installation values"));
         }
         _ => None,
     };
 
     Ok(ParsedLine {
-        line: AuthoredLine { number: line, medium, domain, domain_span, ip, segments, span: line_span },
+        line: AuthoredLine {
+            number: line,
+            medium,
+            domain: header.domain,
+            domain_span: header.domain_span,
+            ip,
+            segments,
+            span: line_span,
+        },
         devices,
     })
 }
@@ -379,11 +503,11 @@ fn parse_segment(
                 domain_span = Some(value_span);
             }
             Rule::coupler_decl => {
-                let device = parse_device(field, area, line, number, medium, None, source)?;
+                let device = parse_device(field, area, line, number, medium, IpSides::NONE, source)?;
                 coupler = Some(device.id.clone());
                 devices.push(device);
             }
-            Rule::device_decl => devices.push(parse_device(field, area, line, number, medium, None, source)?),
+            Rule::device_decl => devices.push(parse_device(field, area, line, number, medium, IpSides::NONE, source)?),
             rule => unreachable!("grammar yielded unexpected segment rule {rule:?}"),
         }
     }
@@ -399,7 +523,7 @@ fn parse_device(
     line: u8,
     segment: u8,
     medium: Medium,
-    ip_line: Option<IpLineConfiguration>,
+    ip_sides: IpSides,
     source: &str,
 ) -> Result<ProjectDevice, ParseError> {
     let device_span = span(&pair);
@@ -712,10 +836,22 @@ fn parse_device(
         || ip_tunnelling.is_some()
         || !ip_password_users.is_empty()
         || !ip_tunnelling_users.is_empty();
+
     let ip = if any_ip_device_field {
-        if medium != Medium::Ip {
-            return Err(error_at(source, device_span, "only an IP device may declare IP configuration"));
-        }
+        // The line whose KNX/IP values are this device's: its own, or for
+        // the coupler of a line (the device at address zero of its main
+        // segment) the line above.
+        let ip_line = if medium == Medium::Ip {
+            ip_sides.own
+        } else if let (0, 0, Some(above)) = (address.device(), segment, ip_sides.above) {
+            above
+        } else {
+            return Err(error_at(
+                source,
+                device_span,
+                "only a device on an IP line, or the coupler of a line below one, may declare IP configuration",
+            ));
+        };
 
         let assignment = match ip_assignment {
             Some(false) if ip_address.is_none() && subnet_mask.is_none() && default_gateway.is_none() => {
@@ -1450,6 +1586,48 @@ external_sender visualisation {
         assert_eq!(security.routing, IpServiceSecurity::Secure);
         assert_eq!(security.multicast_latency_tolerance_ms, 50);
         assert_eq!(security.tunnelling_users[0].address_index, 1);
+    }
+
+    /// A KNXnet/IP router is the coupler of the line it serves and has its
+    /// KNX/IP side on the line above, whichever of the two is declared
+    /// first. No other device of that line has one.
+    #[test]
+    fn a_line_coupler_below_an_ip_line_takes_its_ip_side_from_that_line() {
+        let product = concat!(
+            "product package:\"sha256:4444444444444444444444444444444444444444444444444444444444444444\" ",
+            "catalog_item \"M-00FA_H-4_P-1_CI-1\"",
+        );
+        let ip_fields = "ip_assignment dhcp multicast_ttl 16 friendly_name \"Line router\"";
+        let secure = "ip_routing secure ip_device_management secure ip_tunnelling plain ip_password_user 1";
+        let main_line = concat!(
+            "line 0 main { medium ip domain \"224.0.23.12\" project_installation_id 42.3 ",
+            "multicast_latency_tolerance 50 sync_latency_fraction 4 }",
+        );
+        let served = |device: &str| format!("line 1 served {{ medium tp1 {device} }}");
+        let router = format!("device router {{ {product} address 1.1.0 routing filter {ip_fields} {secure} }}");
+
+        for lines in [format!("{main_line} {}", served(&router)), format!("{} {main_line}", served(&router))] {
+            let project = AuthoredProject::parse(format!("area 1 installation {{ {lines} }}")).expect("router parses");
+            let device = &project.devices["router"];
+            assert_eq!(device.medium, Medium::Tp1);
+
+            let security = device.ip.as_ref().expect("router IP values").security.as_ref().expect("IP Secure intent");
+            assert_eq!(security.multicast_latency_tolerance_ms, 50);
+            assert_eq!(security.sync_latency_fraction, 4);
+            assert_eq!(project.ip_line_of(device).expect("the line above").line, 0);
+        }
+
+        let beside = format!("device beside {{ {product} address 1.1.5 {ip_fields} }}");
+        let error = AuthoredProject::parse(format!("area 1 installation {{ {main_line} {} }}", served(&beside)))
+            .expect_err("a device at another address has no KNX/IP side");
+
+        assert!(error.message.contains("the coupler of a line below one"));
+
+        let twisted_pair = "line 0 main { medium tp1 }";
+        let error = AuthoredProject::parse(format!("area 1 installation {{ {twisted_pair} {} }}", served(&router)))
+            .expect_err("a coupler below a twisted-pair line has no KNX/IP side");
+
+        assert!(error.message.contains("the coupler of a line below one"));
     }
 
     #[test]

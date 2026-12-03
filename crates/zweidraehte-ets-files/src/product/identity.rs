@@ -54,6 +54,10 @@ impl Serialize for ProductIdentity<'_> {
             // So does hardware that can retransmit RF frames: the topology
             // says what the device is told.
             hardware_rf_retransmitter: _,
+            // Whether the hardware has an IP side decides only whether a
+            // project gives the device an IP configuration, which the
+            // installation's topology carries.
+            hardware_ip_enabled: _,
             coupler_capabilities,
             factory_image,
             load_procedure_style,

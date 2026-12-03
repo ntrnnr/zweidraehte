@@ -123,6 +123,7 @@ impl KeyringImportPlan {
                     serial,
                 ));
             }
+
             if let Some(tool_key) = imported.tool_key() {
                 records.push(imported_key_record(
                     KeyId { scope: KeyScope::Device(device.id.to_string()), kind: KeyKind::ToolKey },
@@ -131,16 +132,18 @@ impl KeyringImportPlan {
                     None,
                 ));
             }
+
             if let Some(ip) = &device.ip
                 && let Some(security) = &ip.security
             {
                 if security.routing == IpServiceSecurity::Secure {
-                    let line = store.authored().line_topology(device.area, device.line).ok_or_else(|| {
+                    let line = store.authored().ip_line_of(device).ok_or_else(|| {
                         Error::InvalidProject(ErrorDetail::new(format!(
                             "device `{}` has no unique KNX/IP topology line",
                             device.id
                         )))
                     })?;
+
                     let DomainAddress::Ip(authored_multicast) = line.domain.ok_or_else(|| {
                         Error::InvalidProject(ErrorDetail::new(format!(
                             "IP Secure device `{}` has no routing multicast address",
@@ -153,6 +156,7 @@ impl KeyringImportPlan {
                             device.id
                         ))));
                     };
+
                     validate_imported_backbone(
                         Some(keyring),
                         authored_multicast,

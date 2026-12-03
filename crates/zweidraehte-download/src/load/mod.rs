@@ -84,6 +84,10 @@ pub struct LoadRequest<'a> {
     /// through an interface: changing the IP Secure configuration of a
     /// device then changes the connection the load itself uses.
     pub ip_routing: bool,
+    /// The individual address of the interface the load reaches the bus
+    /// through, where the caller knows it. A KNXnet/IP router that serves
+    /// the interface's own line or area is told by it.
+    pub local_address: Option<IndividualAddress>,
 }
 
 impl LoadRequest<'_> {
@@ -1231,13 +1235,18 @@ async fn address_session<D: DeviceManagement>(
     let mut target = Target::new(device, &profile, &property_types, session);
     state.serial_number = read_serial_number(&mut target).await?.filter(|serial| !crate::serials::is_shared(serial));
 
-    // An IP device, and any whose IP configuration the tool manages,
-    // reports its MAC address (the IP object's PID 64).
-    if facts.descriptor >> 12 == IP_MASK_FAMILY || tool_managed_ip {
-        target.read_resource(&crate::ResourceLocation::property(IP_OBJECT, 0, MAC_ADDRESS, 0), 6).await?;
-    }
+    // An IP device, and any other that the tool has an IP configuration
+    // for, reports its MAC address (the IP object's PID 64). It is read
+    // for the record, like the routing length behind it, and nothing of
+    // this load depends on either: a device that cannot say its MAC
+    // address, as hardware without an IP side under an IP mask cannot, is
+    // asked nothing more about itself and is loaded all the same.
+    let reports_mac =
+        facts.descriptor >> 12 == IP_MASK_FAMILY || (tool_managed_ip && request.device.topology.ip.is_some());
+    let identified = !reports_mac
+        || target.read_resource(&crate::ResourceLocation::property(IP_OBJECT, 0, MAC_ADDRESS, 0), 6).await.is_ok();
 
-    if let Some(passes) = read_routing_apdu_length(&mut target, facts.descriptor).await {
+    if identified && let Some(passes) = read_routing_apdu_length(&mut target, facts.descriptor).await {
         target.device.report(request.device.individual_address, passes);
     }
 
@@ -1299,8 +1308,8 @@ async fn address_session<D: DeviceManagement>(
     Ok(AddressSession { credential, restart_seconds, ip_configuration_loaded: tool_managed_ip })
 }
 
-/// Whether the tool manages the device's IP configuration: an IP-enabled
-/// program whose configuration is the tool's, with one in the project.
+/// Whether the device's IP side is the tool's to configure: an IP-enabled
+/// program that does not configure it by its own parameters.
 pub(super) fn tool_managed_ip_configuration(device: &Device) -> bool {
     device.has_tool_managed_ip_configuration()
 }

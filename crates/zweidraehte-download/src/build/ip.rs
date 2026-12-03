@@ -1,10 +1,10 @@
 //! Tasks 9 and 10: tool-managed KNX/IP configuration and IP Secure.
 //!
 //! Both write properties of the KNXnet/IP parameter object (type 11) from
-//! image data, inserted before the procedure's final restart. The device
-//! applies them only after a restart.
+//! image data, inserted before the procedure's final restart; a KNXnet/IP
+//! router gets its IP configuration behind the load of its router object
+//! instead. The device applies them only after a restart.
 
-use zweidraehte_ets_files::product::IpConfigurationMode;
 use zweidraehte_ets_files::schema::{LdCtrlInvokeFunctionProp, LdCtrlLoadImageProp, LdCtrlWriteProp, LoadControl};
 use zweidraehte_project::{IpAssignment, IpServiceSecurity};
 
@@ -35,21 +35,56 @@ fn write(property_id: u16, count: Option<u16>) -> Control {
     }))
 }
 
+/// The router object, and the properties of it a KNXnet/IP router's load
+/// procedure writes right after loading it.
+const ROUTER: u16 = 6;
+const ROUTER_CONFIGURATION: std::ops::RangeInclusive<u16> = 52..=55;
+
+/// Insert IP configuration before the final restart. For a KNXnet/IP router that
+/// loads its router object, insert it after the last such load and its configuration
+/// writes.
+fn configuration_cursor(procedure: &Procedure, router: bool) -> Cursor {
+    let router_load = router
+        .then(|| {
+            procedure.find_last(|control| {
+                matches!(control.as_record(), Some(LoadControl::LdCtrlLoad(load)) if load.obj_type == Some(ROUTER))
+            })
+        })
+        .flatten();
+
+    let Some(mut cursor) = router_load else { return before_restart(procedure) };
+
+    cursor.advance();
+
+    while procedure.get(cursor).is_some_and(|control| {
+        matches!(
+            control.as_record(),
+            Some(LoadControl::LdCtrlWriteProp(write))
+                if write.obj_type == Some(ROUTER) && ROUTER_CONFIGURATION.contains(&write.prop_id)
+        )
+    }) {
+        cursor.advance();
+    }
+
+    cursor
+}
+
 /// Task 9.
+///
+/// A device the project gives no configuration has none of these
+/// properties written, although its product's IP side is the tool's.
 pub(super) fn add_ip_config_data(context: &mut Context<'_>) -> Result<(), BuildError> {
     let first = context.first();
+
     if !context.options.contains(DownloadOptions::IP_CONFIGURATION)
-        || first.options.ip_configuration().value != IpConfigurationMode::Tool
+        || !context.device().has_tool_managed_ip_configuration()
     {
         return Ok(());
     }
 
     let Some(ip) = context.device().topology.ip.as_ref() else { return Ok(()) };
 
-    if context.mask() == 0x091A {
-        // TODO: couplers on mask 091A insert behind their router loads.
-        return Err(BuildError::Unsupported("IP configuration of mask 091A".into()));
-    }
+    let router = context.device().is_ip_router();
 
     // The image data each write sends; the MAC address is only read back.
     let mut data: Vec<(u16, Vec<u8>)> = vec![(51, ip.project_installation_id.encode().to_be_bytes().to_vec())];
@@ -85,7 +120,7 @@ pub(super) fn add_ip_config_data(context: &mut Context<'_>) -> Result<(), BuildE
 
     let Some(procedure) = context.procedure.as_mut() else { return Ok(()) };
 
-    let mut cursor = before_restart(procedure);
+    let mut cursor = configuration_cursor(procedure, router);
     procedure.insert(
         &mut cursor,
         control(LoadControl::LdCtrlLoadImageProp(LdCtrlLoadImageProp {
@@ -134,26 +169,34 @@ fn friendly_name(name: &str) -> Result<Vec<u8>, BuildError> {
 /// management (3), tunnelling (4). Each family's data precedes the function
 /// call that enables or disables it. Disabling a family the device lacks is
 /// not an error, so that call is wrapped in a temporary error mapping.
+///
+/// Apply these settings to secure-capable products with tool-managed IP
+/// configuration. If the project supplies no IP security configuration, disable
+/// all three service families.
 pub(super) fn add_ip_security_config_data(context: &mut Context<'_>) -> Result<(), BuildError> {
     if !context.options.contains(DownloadOptions::IP_CONFIGURATION)
         || !context.first().options.is_secure_enabled().value
+        || !context.device().has_tool_managed_ip_configuration()
     {
         return Ok(());
     }
 
-    let Some(ip) = context.device().topology.ip.as_ref() else { return Ok(()) };
-    let Some(intent) = ip.security.as_ref() else { return Ok(()) };
+    let intent = context.device().topology.ip.as_ref().and_then(|ip| ip.security.as_ref());
 
-    let secrets = context.device().keys.ip_secure();
+    // The keys belong to a configuration: without one none is used.
+    let secrets = intent.and_then(|_| context.device().keys.ip_secure());
     let first = context.first();
 
-    let backbone =
-        secrets.and_then(|secrets| secrets.backbone_key()).filter(|_| intent.routing == IpServiceSecurity::Secure);
+    // Routing is secured by the backbone key and the timing its
+    // configuration names.
+    let routing = intent
+        .filter(|intent| intent.routing == IpServiceSecurity::Secure)
+        .and_then(|intent| secrets?.backbone_key().map(|key| (key, intent)));
     let hashes: Option<Vec<[u8; 16]>> = secrets
         .map(|secrets| secrets.password_hashes().map(|(_, hash)| *hash).collect())
         .filter(|hashes: &Vec<_>| !hashes.is_empty());
     let authentication = secrets.and_then(|secrets| secrets.device_authentication_code());
-    let users = (intent.tunnelling == IpServiceSecurity::Secure).then(|| {
+    let users = intent.filter(|intent| intent.tunnelling == IpServiceSecurity::Secure).map(|intent| {
         let mut users: Vec<(u8, u8)> =
             intent.tunnelling_users.iter().map(|user| (user.user_id.get(), user.address_index)).collect();
         users.sort();
@@ -218,7 +261,7 @@ pub(super) fn add_ip_security_config_data(context: &mut Context<'_>) -> Result<(
     };
 
     // Routing.
-    if let Some(key) = backbone {
+    if let Some((key, intent)) = routing {
         image.push((91, key.to_vec()));
         add(procedure, &mut cursor, write(91, None));
         add(procedure, &mut cursor, report(CredentialReport::IpRoutingBackboneKey));
@@ -228,7 +271,7 @@ pub(super) fn add_ip_security_config_data(context: &mut Context<'_>) -> Result<(
         add(procedure, &mut cursor, write(96, None));
     }
 
-    switch(procedure, &mut cursor, 5, backbone.is_some());
+    switch(procedure, &mut cursor, 5, routing.is_some());
 
     // Device management, and the authentication data both families share.
     let mut authenticated = false;
@@ -306,4 +349,61 @@ pub(super) fn add_ip_security_config_data(context: &mut Context<'_>) -> Result<(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use zweidraehte_ets_files::schema::{LdCtrlLoad, LdCtrlLoadCompleted, LdCtrlRestart};
+
+    use super::*;
+
+    /// A router's procedure as far as the place of its IP configuration
+    /// goes: the router object is loaded and configured, then the device
+    /// restarts.
+    fn router_procedure(loads_router: bool) -> Procedure {
+        let router_write = |prop_id| {
+            control(LoadControl::LdCtrlWriteProp(LdCtrlWriteProp {
+                obj_type: Some(ROUTER),
+                prop_id,
+                ..Default::default()
+            }))
+        };
+
+        let mut procedure = Procedure::new();
+
+        if loads_router {
+            procedure
+                .append(control(LoadControl::LdCtrlLoad(LdCtrlLoad { obj_type: Some(ROUTER), ..Default::default() })));
+            procedure.append(router_write(52));
+            procedure.append(router_write(54));
+        }
+
+        // Another property of the router object is not its configuration.
+        procedure.append(router_write(57));
+        procedure.append(control(LoadControl::LdCtrlLoadCompleted(LdCtrlLoadCompleted {
+            obj_type: Some(ROUTER),
+            ..Default::default()
+        })));
+        procedure.append(control(LoadControl::LdCtrlRestart(LdCtrlRestart::default())));
+
+        procedure
+    }
+
+    #[test]
+    fn a_routers_ip_configuration_follows_the_load_of_its_router_object() {
+        // Behind the load and the two configuration writes that follow it.
+        let procedure = router_procedure(true);
+        assert_eq!(configuration_cursor(&procedure, true), {
+            let mut behind = procedure.begin();
+            (0..3).for_each(|_| behind.advance());
+            behind
+        });
+
+        // Any other device takes the place before the restart, and so does
+        // a router whose procedure loads no router object.
+        assert_eq!(configuration_cursor(&procedure, false), before_restart(&procedure));
+
+        let unloaded = router_procedure(false);
+        assert_eq!(configuration_cursor(&unloaded, true), before_restart(&unloaded));
+    }
 }

@@ -11,7 +11,7 @@ use zweidraehte_proto::address::IndividualAddress;
 use super::{BatchSelection, ProjectPlanner, ProjectTask, Result};
 
 /// The mask of a KNXnet/IP router, whose primary side is the IP network.
-const IP_ROUTER_MASK: &str = "MV-091A";
+pub(super) const IP_ROUTER_MASK: &str = "MV-091A";
 
 /// The project device of the segment coupler at `coupler`: the router of a
 /// sub-segment of the line a tool at `interface` is in. `None` for an

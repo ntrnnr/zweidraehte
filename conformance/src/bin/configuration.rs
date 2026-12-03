@@ -442,6 +442,7 @@ async fn load(
         ),
         path: &zweidraehte_download::path::CommunicationPath::direct(),
         ip_routing: false,
+        local_address: None,
     };
     let outcome = zweidraehte_download::load_device(
         &mut device,

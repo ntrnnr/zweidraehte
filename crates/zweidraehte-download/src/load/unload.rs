@@ -279,7 +279,7 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     if network_configuration && !address_reset {
         callbacks.progress(LoadStage::ResettingAddress);
 
-        let ip = request.device.topology.ip.is_some();
+        let ip = request.device.is_ip_enabled();
 
         // The address goes back by broadcast, through couplers opened for
         // ordinary broadcasts only: the unloaded device keeps its domain.

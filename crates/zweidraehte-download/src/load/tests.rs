@@ -74,6 +74,21 @@ fn device(catalog: &Arc<MasterData>) -> Device {
     device_with(catalog, "")
 }
 
+/// A fixture document under a KNX/IP mask in place of the BCU 1 one. A
+/// device has a KNXnet/IP side by its mask, not by what a project
+/// configures of it.
+fn as_ip(xml: &str) -> String {
+    xml.replace("MV-0012", "MV-5012")
+        .replace(r#"MaskVersion="18""#, r#"MaskVersion="20498""#)
+        .replace(r#"MediumTypeRefId="MT-0""#, r#"MediumTypeRefId="MT-5""#)
+}
+
+/// The fixture Master Data with its mask a KNX/IP device's.
+fn ip_catalog(resources: &str) -> Arc<MasterData> {
+    let xml = as_ip(MASTER_DATA).replace("{features}", "").replace("{resources}", resources);
+    Arc::new(xml.parse().expect("fixture Master Data parses"))
+}
+
 /// The descriptor of the fixture mask as a coupler's: a mask of the family
 /// 09xxh that no rule knows by its number.
 const COUPLER_MASK: u16 = 0x0920;
@@ -618,6 +633,7 @@ fn load(catalog: &Arc<MasterData>, target: &mut Fake, callbacks: &mut impl LoadC
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     block_on(load_device(target, &mut NoNetwork, request, DeviceProgrammingState::default(), callbacks))
 }
@@ -685,6 +701,7 @@ fn load_past(target: &mut Fake, path: &CommunicationPath, ceiling: Option<u16>) 
         local: Domain::new(Medium::Tp1, None),
         path,
         ip_routing: false,
+        local_address: None,
     };
     block_on(load_device(target, &mut NoNetwork, request, DeviceProgrammingState::default(), &mut NoCallbacks))
 }
@@ -775,6 +792,7 @@ fn a_loaded_coupler_reports_what_it_passes_on_to_the_devices_behind_it() {
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     let outcome = block_on(load_device(
         &mut target,
@@ -918,6 +936,7 @@ fn a_coupler_without_a_routing_length_is_asked_for_its_own_apdu_length() {
             local: Domain::new(Medium::Tp1, None),
             path: &DIRECT,
             ip_routing: false,
+            local_address: None,
         };
         block_on(load_device(target, &mut NoNetwork, request, DeviceProgrammingState::default(), &mut NoCallbacks))
             .result
@@ -1065,6 +1084,7 @@ fn a_program_for_anothers_hardware_takes_a_device_holding_the_original_manufactu
             local: Domain::new(Medium::Tp1, None),
             path: &DIRECT,
             ip_routing: false,
+            local_address: None,
         };
 
         block_on(load_device(&mut target, &mut NoNetwork, request, DeviceProgrammingState::default(), &mut NoCallbacks))
@@ -1152,6 +1172,7 @@ fn load_options(
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     block_on(load_device(target, &mut NoNetwork, request, DeviceProgrammingState::default(), callbacks))
 }
@@ -1212,6 +1233,7 @@ fn a_locking_download_sets_the_keys_from_the_granted_level_to_level_two() {
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     block_on(load_device(&mut target, &mut NoNetwork, request, DeviceProgrammingState::default(), &mut NoCallbacks))
         .result
@@ -1264,7 +1286,7 @@ fn secure_device(catalog: &Arc<MasterData>, secure: bool) -> Device {
 /// manages, with `keys`.
 fn ip_secure_device(catalog: &Arc<MasterData>, keys: ResolvedKeyMaterial) -> Device {
     let product = ProductData::from_mtxml_str(
-        &PRODUCT.replace("{options}", "").replace("{secure}", r#" IsSecureEnabled="true" IPConfig="Tool""#),
+        &as_ip(PRODUCT).replace("{options}", "").replace("{secure}", r#" IsSecureEnabled="true" IPConfig="Tool""#),
     )
     .expect("fixture product parses")
     .bind_master_data(Arc::clone(catalog))
@@ -1282,7 +1304,7 @@ fn ip_secure_device(catalog: &Arc<MasterData>, keys: ResolvedKeyMaterial) -> Dev
 
 #[test]
 fn switching_an_ip_secure_device_off_returns_its_ip_security_to_the_factory_state() {
-    let catalog = catalog("", "");
+    let catalog = ip_catalog("");
     let configured =
         ip_secure_device(&catalog, ResolvedKeyMaterial::default().with_serial_number(SERIAL).with_fdsk(FDSK));
     let request = LoadRequest {
@@ -1293,6 +1315,7 @@ fn switching_an_ip_secure_device_off_returns_its_ip_security_to_the_factory_stat
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     let mut target = secure_target(true, Some(TOOL_KEY));
 
@@ -1321,7 +1344,7 @@ fn switching_an_ip_secure_device_off_returns_its_ip_security_to_the_factory_stat
 
 #[test]
 fn over_ip_routing_an_ip_configuration_change_runs_as_a_network_download_of_the_device_where_it_is() {
-    let catalog = catalog("", "");
+    let catalog = ip_catalog("");
     let keys = ResolvedKeyMaterial::default().with_serial_number(SERIAL).with_fdsk(FDSK).with_tool_key(TOOL_KEY);
     let configured = ip_secure_device(&catalog, keys);
     let run = |ip_routing: bool| {
@@ -1333,6 +1356,7 @@ fn over_ip_routing_an_ip_configuration_change_runs_as_a_network_download_of_the_
             local: Domain::new(Medium::Ip, None),
             path: &DIRECT,
             ip_routing,
+            local_address: None,
         };
         let mut network =
             Network { serials: HashMap::from([(SERIAL, TARGET)]), sync_keys: vec![TOOL_KEY], ..Default::default() };
@@ -1404,6 +1428,7 @@ fn load_secure_over(
         local: Domain::new(Medium::Tp1, None),
         path,
         ip_routing: false,
+        local_address: None,
     };
     block_on(load_device(target, network, request, state, callbacks))
 }
@@ -1668,6 +1693,7 @@ fn a_download_records_the_serial_number_the_device_reports_also_one_other_device
             local: Domain::new(Medium::Tp1, None),
             path: &DIRECT,
             ip_routing: false,
+            local_address: None,
         };
         let outcome = block_on(load_device(&mut target, &mut NoNetwork, request, Default::default(), &mut NoCallbacks));
         outcome.result.expect("the download completes");
@@ -1710,6 +1736,7 @@ fn the_address_stage_replaces_the_recorded_serial_number_by_what_the_device_is_f
             local: Domain::new(Medium::Tp1, None),
             path: &DIRECT,
             ip_routing: false,
+            local_address: None,
         };
         let previous = DeviceProgrammingState { serial_number: Some([0, 0xFA, 0, 0, 0, 1]), ..Default::default() };
         let outcome = block_on(load_device(&mut target, &mut network, request, previous, &mut NoCallbacks));
@@ -1956,6 +1983,7 @@ fn load_without_an_fdsk(
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     block_on(load_device(target, network, request, state, callbacks))
 }
@@ -2529,6 +2557,7 @@ fn load_network_with(
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     block_on(load_device(target, network, request, state, callbacks))
 }
@@ -2623,6 +2652,7 @@ fn the_address_session_is_authorized_with_the_projects_access_key() {
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     let outcome = block_on(load_device(&mut target, &mut network, request, Default::default(), &mut NoCallbacks));
     outcome.result.expect("the address loads");
@@ -2715,6 +2745,7 @@ fn an_rf_device_is_found_by_its_serial_number_and_gets_its_domain_before_its_add
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     let outcome = block_on(load_device(&mut target, &mut network, request, Default::default(), &mut NoCallbacks));
     outcome.result.expect("the domain and address load");
@@ -2751,6 +2782,7 @@ fn an_rf_device_is_sent_system_broadcasts_only_from_an_rf_interface() {
             local: Domain::new(local_medium, None),
             path: &DIRECT,
             ip_routing: false,
+            local_address: None,
         };
         let outcome = block_on(load_device(&mut target, &mut network, request, Default::default(), &mut NoCallbacks));
         outcome.result.expect("the domain and address load");
@@ -2775,6 +2807,7 @@ fn a_tp1_device_is_never_sent_system_broadcasts() {
         local: Domain::new(Medium::Rf, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     let mut target = Fake::new(0x0012);
     target.memory.insert(0x60, 0x81);
@@ -2822,6 +2855,7 @@ fn the_couplers_to_an_rf_device_are_opened_around_its_addressing_and_converted_f
         local: Domain::new(Medium::Tp1, None),
         path: &path,
         ip_routing: false,
+        local_address: None,
     };
     block_on(load_device(&mut target, &mut network, request, Default::default(), &mut NoCallbacks))
         .result
@@ -2857,6 +2891,7 @@ fn an_opened_path_is_closed_when_the_addressing_fails() {
         local: Domain::new(Medium::Tp1, None),
         path: &path,
         ip_routing: false,
+        local_address: None,
     };
     let outcome =
         block_on(load_device(&mut Fake::new(0x0012), &mut network, request, Default::default(), &mut NoCallbacks));
@@ -2884,6 +2919,7 @@ fn a_path_that_opens_nothing_is_neither_opened_nor_closed() {
         local: Domain::new(Medium::Tp1, None),
         path: &path,
         ip_routing: false,
+        local_address: None,
     };
     block_on(load_device(&mut target, &mut network, request, Default::default(), &mut NoCallbacks))
         .result
@@ -2937,6 +2973,7 @@ fn load_pl110_network(network: &mut Network, target: &mut Fake) -> LoadOutcome {
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     block_on(load_device(target, network, request, Default::default(), &mut NoCallbacks))
 }
@@ -3007,22 +3044,58 @@ fn ip_domain_load_over(
     options: &str,
     path: &CommunicationPath,
 ) -> Result<super::network::Addressed, LoadError> {
-    let catalog = catalog("", PROGRAMMING_MODE_RESOURCE);
+    ip_domain_load_of(network, secure, key, options, path, as_ip, TARGET, None, Some(MULTICAST))
+}
+
+/// A fixture document under the mask of a KNXnet/IP router: a twisted-pair
+/// mask, whose device has KNX/IP on its other side.
+fn as_ip_router(xml: &str) -> String {
+    xml.replace("MV-0012", "MV-091A").replace(r#"MaskVersion="18""#, r#"MaskVersion="2330""#)
+}
+
+/// The routing multicast address the fixture's IP configuration names.
+const MULTICAST: [u8; 4] = [224, 0, 23, 12];
+
+/// [`ip_domain_load_over`] of the fixture under the mask `under_mask`
+/// gives it, to be addressed at `target` through an interface that sends
+/// from `local_address`. The project configures its IP side for the
+/// routing multicast address `multicast`, or not at all.
+#[allow(clippy::too_many_arguments)]
+fn ip_domain_load_of(
+    network: &mut Network,
+    secure: bool,
+    key: Option<[u8; 16]>,
+    options: &str,
+    path: &CommunicationPath,
+    under_mask: fn(&str) -> String,
+    target: IndividualAddress,
+    local_address: Option<IndividualAddress>,
+    multicast: Option<[u8; 4]>,
+) -> Result<super::network::Addressed, LoadError> {
+    let catalog: Arc<MasterData> = Arc::new(
+        under_mask(MASTER_DATA)
+            .replace("{features}", "")
+            .replace("{resources}", PROGRAMMING_MODE_RESOURCE)
+            .parse()
+            .expect("fixture Master Data parses"),
+    );
 
     let secure_attribute = if secure { r#" IsSecureEnabled="true""# } else { "" };
 
     let product = ProductData::from_mtxml_str(
-        &PRODUCT.replace("{options}", options).replace("{secure}", &format!(r#" IPConfig="Tool"{secure_attribute}"#)),
+        &under_mask(PRODUCT)
+            .replace("{options}", options)
+            .replace("{secure}", &format!(r#" IPConfig="Tool"{secure_attribute}"#)),
     )
     .expect("fixture product parses")
     .bind_master_data(Arc::clone(&catalog))
     .expect("fixture document binds");
 
-    let mut installation = InstallationConfiguration::new(TARGET);
+    let mut installation = InstallationConfiguration::new(target);
     let mut ip = crate::provider::ToolManagedIpConfiguration::new(
         zweidraehte_project::ProjectInstallationId::new(1, 1).expect("in range"),
         zweidraehte_project::IpAssignment::AutomaticDhcp,
-        [224, 0, 23, 12],
+        multicast.unwrap_or(MULTICAST),
         16,
     );
     let mut keys = ResolvedKeyMaterial::default();
@@ -3039,7 +3112,7 @@ fn ip_domain_load_over(
         keys = keys.with_ip_secure(crate::provider::ResolvedIpSecureConfiguration::new().with_backbone_key([0x55; 16]));
     }
 
-    installation.topology.ip = Some(ip);
+    installation.topology.ip = multicast.map(|_| ip);
 
     let configured =
         Device::new(&product, installation, &EncodedConfiguration::default(), keys).expect("fixture device normalizes");
@@ -3051,6 +3124,7 @@ fn ip_domain_load_over(
         local: Domain::new(Medium::Tp1, None),
         path,
         ip_routing: false,
+        local_address,
     };
     let mut state = DeviceProgrammingState { serial_number: Some(SERIAL), ..Default::default() };
 
@@ -3085,6 +3159,64 @@ fn a_tool_managed_ip_device_gets_its_routing_multicast_address_as_its_domain_and
         "serial?",
         "write 1.1.23 by serial"
     ]);
+}
+
+/// A KNXnet/IP router is on a twisted-pair line and still has its routing
+/// multicast address as its domain. One that serves the line or the area
+/// of the tool's own interface keeps the address it has: the tool's
+/// telegrams travel by it.
+#[test]
+fn a_knxnet_ip_router_gets_its_routing_domain_unless_the_tool_talks_through_it() {
+    let line_coupler = IndividualAddress::new(1, 1, 0);
+    let calls = |target: IndividualAddress, local_address: Option<IndividualAddress>| {
+        let mut network = Network { serials: HashMap::from([(SERIAL, FACTORY)]), ..Default::default() };
+        ip_domain_load_of(&mut network, false, None, "", &DIRECT, as_ip_router, target, local_address, Some(MULTICAST))
+            .expect("the address loads");
+        network.calls
+    };
+    let has_domain = |calls: &[String]| calls.iter().any(|call| call == "domain [e0, 00, 17, 0c] by serial");
+
+    // From another line, and from an interface whose address is not known.
+    assert!(has_domain(&calls(line_coupler, Some(IndividualAddress::new(1, 2, 250)))));
+    assert!(has_domain(&calls(line_coupler, None)));
+
+    // From the router's own line.
+    assert!(!has_domain(&calls(line_coupler, Some(IndividualAddress::new(1, 1, 250)))));
+
+    // An area coupler serves every line of its area.
+    let area_coupler = IndividualAddress::new(1, 0, 0);
+    assert!(!has_domain(&calls(area_coupler, Some(IndividualAddress::new(1, 2, 250)))));
+    assert!(has_domain(&calls(area_coupler, Some(IndividualAddress::new(2, 1, 250)))));
+}
+
+/// A product's IP side is the tool's by its mask and its `IPConfig`, with
+/// or without a configuration in the project. Hardware that is not
+/// IP-enabled is given none, and such a device is still put on a routing
+/// domain: the system setup multicast address.
+#[test]
+fn an_ip_device_without_a_configuration_gets_the_system_setup_multicast_address() {
+    let domain = |multicast: Option<[u8; 4]>| {
+        let mut network = Network { serials: HashMap::from([(SERIAL, FACTORY)]), ..Default::default() };
+        ip_domain_load_of(&mut network, false, None, "", &DIRECT, as_ip, TARGET, None, multicast)
+            .expect("the domain and address load");
+        network.calls.into_iter().find(|call| call.starts_with("domain")).expect("a domain is written")
+    };
+
+    assert_eq!(domain(Some([239, 1, 2, 3])), "domain [ef, 01, 02, 03] by serial");
+    assert_eq!(domain(None), "domain [e0, 00, 17, 0c] by serial");
+}
+
+/// The KNXnet/IP parameter object is a matter of the mask. A device on a
+/// twisted-pair mask that a project gives an IP configuration, as one with
+/// a network port of its own may get, is addressed like any other.
+#[test]
+fn a_device_without_a_knxnet_ip_side_gets_no_routing_domain() {
+    let mut network = Network { serials: HashMap::from([(SERIAL, FACTORY)]), ..Default::default() };
+    let on_twisted_pair = |xml: &str| xml.to_owned();
+    ip_domain_load_of(&mut network, false, None, "", &DIRECT, on_twisted_pair, TARGET, None, Some(MULTICAST))
+        .expect("the address loads");
+
+    assert_eq!(network.calls, ["present 1.1.23", "serial?", "write 1.1.23 by serial"]);
 }
 
 #[test]
@@ -3298,6 +3430,7 @@ fn load_coupler_of_mask(mask: u16, running: u8) -> Fake {
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     block_on(load_device(&mut target, &mut NoNetwork, request, DeviceProgrammingState::default(), &mut NoCallbacks))
         .result
@@ -3476,6 +3609,7 @@ fn a_mask_that_leaves_its_management_style_to_the_device_has_it_read() {
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     block_on(super::security::reach(&mut target, request, false, &Credential::secure(TOOL_KEY, None)))
         .expect("the device holds the key");
@@ -3559,6 +3693,7 @@ fn load_with_quirks(catalog: &Arc<MasterData>, options: &str, quirks: &str, targ
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     block_on(load_device(target, &mut NoNetwork, request, DeviceProgrammingState::default(), &mut NoCallbacks))
 }
@@ -3650,6 +3785,7 @@ fn a_device_that_may_hold_its_access_key_reversed_is_asked_so_last() {
             local: Domain::new(Medium::Tp1, None),
             path: &DIRECT,
             ip_routing: false,
+            local_address: None,
         };
         let outcome = block_on(load_device(
             &mut target,
@@ -3697,6 +3833,7 @@ fn a_device_that_is_slow_after_its_restart_is_left_alone_for_longer() {
             local: Domain::new(Medium::Tp1, None),
             path: &DIRECT,
             ip_routing: false,
+            local_address: None,
         };
         let outcome = block_on(load_device(
             &mut target,
@@ -3719,15 +3856,19 @@ fn a_device_that_is_slow_after_its_restart_is_left_alone_for_longer() {
 
 /// The fixture mask with an Unload procedure that ends its connection.
 fn unload_catalog(resources: &str) -> Arc<MasterData> {
-    let xml = MASTER_DATA.replace("{features}", "").replace("{resources}", resources).replace(
+    Arc::new(unload_master_data(resources).parse().expect("fixture Master Data parses"))
+}
+
+/// The fixture Master Data with an unload procedure for its mask.
+fn unload_master_data(resources: &str) -> String {
+    MASTER_DATA.replace("{features}", "").replace("{resources}", resources).replace(
         "</Procedures>",
         r#"<Procedure ProcedureType="Unload" ProcedureSubType="all" Access="remote">
             <LdCtrlConnect />
             <LdCtrlDisconnect />
           </Procedure>
         </Procedures>"#,
-    );
-    Arc::new(xml.parse().expect("fixture Master Data parses"))
+    )
 }
 
 /// A device holding everything a full download loads.
@@ -4012,12 +4153,14 @@ fn a_mask_procedure_that_resets_the_address_leaves_nothing_to_readdress() {
 /// index 1, holds `additional` individual addresses, through an interface
 /// sending from `interface`.
 fn unload_ip_device(additional: Option<&[u8]>, interface: IndividualAddress) -> (Vec<String>, LoadOutcome) {
-    let catalog = unload_catalog("");
-    let product =
-        ProductData::from_mtxml_str(&PRODUCT.replace("{options}", "").replace("{secure}", r#" IPConfig="Tool""#))
-            .expect("fixture product parses")
-            .bind_master_data(Arc::clone(&catalog))
-            .expect("fixture document binds");
+    let catalog: Arc<MasterData> =
+        Arc::new(as_ip(&unload_master_data("")).parse().expect("fixture Master Data parses"));
+    let product = ProductData::from_mtxml_str(
+        &as_ip(PRODUCT).replace("{options}", "").replace("{secure}", r#" IPConfig="Tool""#),
+    )
+    .expect("fixture product parses")
+    .bind_master_data(Arc::clone(&catalog))
+    .expect("fixture document binds");
 
     let mut installation = InstallationConfiguration::new(IndividualAddress::new(1, 1, 23));
     installation.topology.ip = Some(crate::provider::ToolManagedIpConfiguration::new(
@@ -4030,7 +4173,7 @@ fn unload_ip_device(additional: Option<&[u8]>, interface: IndividualAddress) -> 
     let configured =
         Device::new(&product, installation, &EncodedConfiguration::default(), ResolvedKeyMaterial::default())
             .expect("fixture device normalizes");
-    let mut target = Fake::new(0x0012);
+    let mut target = Fake::new(0x5012);
     target.interface_address = Some(interface);
     target.properties.insert((0, 1), vec![0, 0]);
     target.properties.insert((1, 1), vec![0, 11]);
@@ -4782,6 +4925,7 @@ fn address_beside_an_occupant(
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     block_on(load_device(target, network, request, DeviceProgrammingState::default(), callbacks))
 }
@@ -5791,6 +5935,7 @@ fn load_configured(catalog: &Arc<MasterData>, configured: &Device, options: Down
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
+        local_address: None,
     };
     let state = DeviceProgrammingState::default();
     let outcome = block_on(load_device(&mut target, &mut NoNetwork, request, state, &mut NoCallbacks));
