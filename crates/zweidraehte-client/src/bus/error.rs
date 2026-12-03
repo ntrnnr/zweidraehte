@@ -121,8 +121,16 @@ pub enum BusError {
     #[error("device is marked Secure in the keyring but has neither tool key nor FDSK")]
     SecurityMissingKey,
 
+    /// The worker exited because the bus was closed or dropped. A worker failure is
+    /// reported as [`BusError::Stopped`].
     #[error("bus task terminated")]
     WorkerGone,
+
+    /// The bus worker stopped after a connector or sequence-store failure. The
+    /// pending request receives the original error. Later callers receive this
+    /// description of the failure.
+    #[error("the bus stopped on a failure: {0}")]
+    Stopped(String),
 }
 
 pub type BusResult<T> = core::result::Result<T, BusError>;

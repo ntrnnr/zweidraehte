@@ -1335,6 +1335,67 @@ async fn plain_device_skips_handshake() {
     device.await.expect("mock device runs to completion");
 }
 
+/// Verify that the interrupted request receives the connector error and that a later
+/// bus close reports the recorded failure.
+#[tokio::test]
+async fn a_bus_that_stopped_on_a_connector_failure_says_so_when_it_is_closed() {
+    // The connector fails under a request in flight.
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+    let device = tokio::spawn(async move {
+        mock.recv().await;
+
+        // The interface goes away before it confirms the frame.
+        drop(mock);
+    });
+
+    assert!(matches!(bus.connect_device(device_ia()).await, Err(Error::Disconnected)));
+
+    device.await.expect("mock device runs to completion");
+
+    // A request made after the task stopped is told why as well, whatever
+    // its answer could have said: a key for the keyring has no failure of
+    // its own to report.
+    let later = bus.connect_device(device_ia()).await;
+    assert!(matches!(&later, Err(Error::Stopped(cause)) if cause.contains("disconnected")), "{:?}", later.err());
+
+    let keyed = bus.set_group_key(GroupAddress::from_three_level(1, 0, 1), [0x11; 16]).await;
+    assert!(matches!(&keyed, Err(Error::Stopped(cause)) if cause.contains("disconnected")), "{keyed:?}");
+
+    let closed = bus.disconnect().await;
+    assert!(matches!(&closed, Err(Error::Stopped(cause)) if cause.contains("disconnected")), "{closed:?}");
+
+    // A request queued behind the interrupted one is told why the task
+    // stopped as well, not merely that it is gone.
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+    let device = tokio::spawn(async move {
+        mock.recv().await;
+        drop(mock);
+    });
+    let (interrupted, queued, keyed) = tokio::join!(
+        bus.connect_device(device_ia()),
+        bus.connect_device(device_ia()),
+        bus.set_group_key(GroupAddress::from_three_level(1, 0, 1), [0x11; 16]),
+    );
+    device.await.expect("mock device runs to completion");
+
+    assert!(matches!(interrupted, Err(Error::Disconnected)));
+    assert!(matches!(&queued, Err(Error::Stopped(cause)) if cause.contains("disconnected")));
+    assert!(matches!(&keyed, Err(Error::Stopped(cause)) if cause.contains("disconnected")), "{keyed:?}");
+
+    // It fails while the bus is idle: no request is there to take the
+    // failure, and closing the bus is the only place it shows.
+    let (bus, mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+    drop(mock);
+    tokio::task::yield_now().await;
+
+    assert!(matches!(bus.disconnect().await, Err(Error::Stopped(_))));
+
+    // A bus that is closed while it works closes without a complaint.
+    let (bus, _mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+
+    bus.disconnect().await.expect("the bus closes");
+}
+
 #[tokio::test(start_paused = true)]
 async fn stale_handles_cannot_use_or_close_a_replacement_connection() {
     for timeout in [false, true] {

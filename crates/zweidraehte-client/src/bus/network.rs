@@ -2,8 +2,6 @@
 
 use std::time::Duration;
 
-use tokio::sync::mpsc;
-
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::dpt::InterfaceObjectType;
 use zweidraehte_proto::messages::apdu::device::{
@@ -22,7 +20,7 @@ use zweidraehte_proto::messages::apdu::system_network_parameter::{
 use zweidraehte_proto::messages::knx::{ApciCode, KnxMessageBuffer, Tpci, offsets};
 use zweidraehte_proto::pid;
 
-use crate::bus::driver::{self, BusCommand, LinkCredential};
+use crate::bus::driver::{self, BusCommand, Commands, LinkCredential};
 use crate::bus::frames;
 use crate::bus::management::{self, FunctionPropertyResult, PropertyAddress, ResponseMatcher};
 use crate::bus::{BusError as Error, BusResult as Result};
@@ -34,7 +32,7 @@ use crate::bus::{BusError as Error, BusResult as Result};
 /// addressing, serial-number addressing, scanning) plus connectionless
 /// (RCl) point-to-point management.
 pub struct NetworkManagement<'bus> {
-    cmd_tx: &'bus mpsc::Sender<BusCommand>,
+    cmd_tx: &'bus Commands,
     source: IndividualAddress,
 }
 
@@ -143,7 +141,7 @@ impl std::fmt::Debug for Protection {
 }
 
 impl<'bus> NetworkManagement<'bus> {
-    pub(crate) fn new(cmd_tx: &'bus mpsc::Sender<BusCommand>, source: IndividualAddress) -> Self {
+    pub(crate) fn new(cmd_tx: &'bus Commands, source: IndividualAddress) -> Self {
         Self { cmd_tx, source }
     }
 
@@ -1093,16 +1091,17 @@ mod tests {
         )
     }
 
-    async fn answer_serial_scan(rx: &mut mpsc::Receiver<BusCommand>, addresses: &[IndividualAddress]) {
+    async fn answer_serial_scan(rx: &mut tokio::sync::mpsc::Receiver<BusCommand>, addresses: &[IndividualAddress]) {
         let BusCommand::Scan { tx, .. } = rx.recv().await.expect("scan command") else {
             panic!("expected a scan command")
         };
+
         tx.send(Ok(addresses.iter().copied().map(serial_response).collect())).expect("scan receiver remains alive");
     }
 
     /// Answer NM_IndividualAddress_Check: a plain connection, then, at an
     /// occupied address, descriptor 0 on it and the close.
-    async fn answer_presence_scan(rx: &mut mpsc::Receiver<BusCommand>, occupied: bool) {
+    async fn answer_presence_scan(rx: &mut tokio::sync::mpsc::Receiver<BusCommand>, occupied: bool) {
         let BusCommand::TlOpen { dest, under: LinkCredential::Plain, tx, .. } =
             rx.recv().await.expect("presence command")
         else {
@@ -1145,9 +1144,11 @@ mod tests {
 
     #[tokio::test]
     async fn connectionless_property_rejects_invalid_fields_and_stale_reply() {
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = Commands::scripted(1);
         let management = NetworkManagement::new(&tx, source());
+
         assert!(matches!(PropertyAddress::indexed(0, 256), Err(Error::Parse(_))));
+
         for (property, start, count) in [(1, 4096, 1), (1, 1, 16)] {
             assert!(matches!(
                 management
@@ -1161,13 +1162,16 @@ mod tests {
                 Err(Error::Parse(_))
             ));
         }
+
         assert!(rx.try_recv().is_err());
+
         let client =
             management.property_read(current(), PropertyAddress::indexed(0, 1).expect("PID fits one octet"), 7, 1);
         let peer = async {
             let BusCommand::Unconnected { tx, .. } = rx.recv().await.expect("request") else {
                 panic!("unconnected request")
             };
+
             let response = frames::build_individual_frame(
                 current(),
                 source(),
@@ -1179,12 +1183,13 @@ mod tests {
             tx.send(Ok(response)).expect("request receiver");
         };
         let (result, ()) = tokio::join!(client, peer);
+
         assert!(matches!(result, Err(Error::UnexpectedResponse)));
     }
 
     #[tokio::test]
     async fn connectionless_property_read_reports_a_typed_negative_response() {
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = Commands::scripted(1);
         let management = NetworkManagement::new(&tx, source());
         let client = management.property_read(
             current(),
@@ -1192,12 +1197,14 @@ mod tests {
             1,
             1,
         );
+
         let device = async {
             let BusCommand::Unconnected { frame, matcher, tx } =
                 rx.recv().await.expect("connectionless property-value read")
             else {
                 panic!("expected an unconnected request")
             };
+
             let request = KnxMessageBuffer::from_buffer(frame);
             let header = PropertyValueHeader::parse(request.buf()).expect("complete property-value read");
 
@@ -1227,7 +1234,7 @@ mod tests {
 
     #[tokio::test]
     async fn programming_mode_scan_uses_the_system_parameter_procedure() {
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = Commands::scripted(1);
         let management = NetworkManagement::new(&tx, source());
         let client = management.read_programming_mode_devices(Duration::from_millis(1), BroadcastForm::System);
 
@@ -1259,18 +1266,21 @@ mod tests {
 
     #[tokio::test]
     async fn configured_programming_mode_wait_repeats_empty_scans() {
-        let (tx, mut rx) = mpsc::channel(2);
+        let (tx, mut rx) = Commands::scripted(2);
         let management = NetworkManagement::new(&tx, source());
         let client = management.await_programming_mode(Duration::from_millis(1), Duration::from_secs(1));
+
         let device = async {
             let BusCommand::Scan { tx, .. } = rx.recv().await.expect("first scan command") else {
                 panic!("expected a scan command")
             };
+
             tx.send(Ok(Vec::new())).expect("scan receiver remains alive");
 
             let BusCommand::Scan { tx, .. } = rx.recv().await.expect("second scan command") else {
                 panic!("expected a scan command")
             };
+
             tx.send(Ok(vec![individual_address_response(current())])).expect("scan receiver remains alive");
         };
         let (result, ()) = tokio::join!(client, device);
@@ -1280,18 +1290,21 @@ mod tests {
 
     #[tokio::test]
     async fn configured_programming_mode_wait_retries_a_rejected_scan() {
-        let (tx, mut rx) = mpsc::channel(2);
+        let (tx, mut rx) = Commands::scripted(2);
         let management = NetworkManagement::new(&tx, source());
         let client = management.await_programming_mode(Duration::from_millis(1), Duration::from_secs(1));
+
         let device = async {
             let BusCommand::Scan { tx, .. } = rx.recv().await.expect("first scan command") else {
                 panic!("expected a scan command")
             };
+
             tx.send(Err(Error::NegativeConfirmation)).expect("scan receiver remains alive");
 
             let BusCommand::Scan { tx, .. } = rx.recv().await.expect("second scan command") else {
                 panic!("expected a scan command")
             };
+
             tx.send(Ok(vec![individual_address_response(current())])).expect("scan receiver remains alive");
         };
         let (result, ()) = tokio::join!(client, device);
@@ -1301,7 +1314,7 @@ mod tests {
 
     #[tokio::test]
     async fn serial_assignment_is_a_noop_at_the_desired_address() {
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, mut rx) = Commands::scripted(4);
         let management = NetworkManagement::new(&tx, source());
         let client =
             management.assign_individual_address(&SERIAL, desired(), Duration::from_millis(1), Protection::Plain);
@@ -1320,12 +1333,14 @@ mod tests {
     #[tokio::test]
     async fn serial_assignment_rejects_missing_and_duplicate_devices() {
         for (answers, expected_duplicate) in [(Vec::new(), None), (vec![current(), desired()], Some(2))] {
-            let (tx, mut rx) = mpsc::channel(4);
+            let (tx, mut rx) = Commands::scripted(4);
             let management = NetworkManagement::new(&tx, source());
             let client =
                 management.assign_individual_address(&SERIAL, desired(), Duration::from_millis(1), Protection::Plain);
+
             let device = async { answer_serial_scan(&mut rx, &answers).await };
             let (result, ()) = tokio::join!(client, device);
+
             assert!(match (result, expected_duplicate) {
                 (Err(Error::SerialDeviceNotFound), None) => true,
                 (Err(Error::DuplicateSerialNumber(actual)), Some(expected)) => actual == expected,
@@ -1336,34 +1351,40 @@ mod tests {
 
     #[tokio::test]
     async fn serial_assignment_refuses_an_occupied_address() {
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, mut rx) = Commands::scripted(4);
         let management = NetworkManagement::new(&tx, source());
         let client =
             management.assign_individual_address(&SERIAL, desired(), Duration::from_millis(1), Protection::Plain);
+
         let device = async {
             answer_serial_scan(&mut rx, &[current()]).await;
             answer_presence_scan(&mut rx, true).await;
         };
         let (result, ()) = tokio::join!(client, device);
+
         assert!(matches!(result, Err(Error::IndividualAddressOccupied(address)) if address == desired()));
     }
 
     #[tokio::test]
     async fn serial_assignment_writes_and_verifies() {
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, mut rx) = Commands::scripted(4);
         let management = NetworkManagement::new(&tx, source());
         let client =
             management.assign_individual_address(&SERIAL, desired(), Duration::from_millis(1), Protection::Plain);
+
         let device = async {
             answer_serial_scan(&mut rx, &[current()]).await;
             answer_presence_scan(&mut rx, false).await;
+
             let BusCommand::SendOnly { tx, .. } = rx.recv().await.expect("write command") else {
                 panic!("expected the serial write")
             };
+
             tx.send(Ok(())).expect("write receiver remains alive");
             answer_serial_scan(&mut rx, &[desired()]).await;
         };
         let (result, ()) = tokio::join!(client, device);
+
         assert_eq!(result.expect("assignment succeeds"), SerialAddressAssignment {
             previous: current(),
             current: desired(),
@@ -1375,7 +1396,7 @@ mod tests {
     async fn secure_serial_assignment_is_a_secured_ordinary_broadcast() {
         const KEY: [u8; 16] = [0x42; 16];
 
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, mut rx) = Commands::scripted(4);
 
         let management = NetworkManagement::new(&tx, source());
         let client =
@@ -1411,20 +1432,24 @@ mod tests {
 
     #[tokio::test]
     async fn serial_assignment_reports_failed_verification() {
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, mut rx) = Commands::scripted(4);
         let management = NetworkManagement::new(&tx, source());
         let client =
             management.assign_individual_address(&SERIAL, desired(), Duration::from_millis(1), Protection::Plain);
+
         let device = async {
             answer_serial_scan(&mut rx, &[current()]).await;
             answer_presence_scan(&mut rx, false).await;
+
             let BusCommand::SendOnly { tx, .. } = rx.recv().await.expect("write command") else {
                 panic!("expected the serial write")
             };
+
             tx.send(Ok(())).expect("write receiver remains alive");
             answer_serial_scan(&mut rx, &[]).await;
         };
         let (result, ()) = tokio::join!(client, device);
+
         assert!(matches!(
             result,
             Err(Error::SerialAddressVerification { expected, actual: None }) if expected == desired()
@@ -1435,7 +1460,7 @@ mod tests {
     async fn programming_mode_domain_scan_preserves_every_responder() {
         let pl = OpenMediumDomainAddress::Pl(0x42);
         let rf = OpenMediumDomainAddress::Rf([1, 2, 3, 4, 5, 6]);
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = Commands::scripted(1);
 
         let management = NetworkManagement::new(&tx, source());
         let client = management.read_domain_addresses(
@@ -1466,7 +1491,7 @@ mod tests {
     #[tokio::test]
     async fn singular_programming_mode_domain_read_rejects_ambiguity() {
         let domain = OpenMediumDomainAddress::Pl(0x42);
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = Commands::scripted(1);
 
         let management = NetworkManagement::new(&tx, source());
         let client = management.read_domain_address(
@@ -1493,7 +1518,7 @@ mod tests {
         use zweidraehte_proto::messages::knx::FrameType;
 
         let domain = OpenMediumDomainAddress::Rf([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = Commands::scripted(1);
 
         let management = NetworkManagement::new(&tx, source());
         let client = management.write_domain_address(
@@ -1526,7 +1551,7 @@ mod tests {
     #[tokio::test]
     async fn serial_domain_read_checks_the_echo_and_rejects_duplicates() {
         let domain = OpenMediumDomainAddress::Pl(0x7F);
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = Commands::scripted(1);
 
         let management = NetworkManagement::new(&tx, source());
         let client = management.verify_domain_address(
@@ -1558,7 +1583,7 @@ mod tests {
     #[tokio::test]
     async fn serial_domain_read_rejects_a_different_echoed_serial() {
         let domain = OpenMediumDomainAddress::Pl(0x7F);
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = Commands::scripted(1);
 
         let management = NetworkManagement::new(&tx, source());
         let client = management.read_domain_addresses(
@@ -1589,7 +1614,7 @@ mod tests {
         const KEY: [u8; 16] = [0x5A; 16];
 
         let domain = OpenMediumDomainAddress::Rf([1, 3, 5, 7, 9, 11]);
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = Commands::scripted(1);
 
         let management = NetworkManagement::new(&tx, source());
         let client = management.write_domain_address(

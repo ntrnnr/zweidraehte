@@ -2,8 +2,6 @@
 
 use std::time::Duration;
 
-use tokio::sync::mpsc;
-
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::dpt::InterfaceObjectType;
 use zweidraehte_proto::messages::apdu::auth::{AuthorizeRequest, AuthorizeResponse, KeyResponse, KeyWrite};
@@ -24,7 +22,7 @@ use zweidraehte_proto::messages::apdu::restart::{EraseCode, RestartError, Restar
 use zweidraehte_proto::messages::knx::{ApciCode, Tpci, offsets};
 use zweidraehte_proto::pid;
 
-use crate::bus::driver::{self, BusCommand, Completion, ConnectionId};
+use crate::bus::driver::{self, BusCommand, Commands, Completion, ConnectionId};
 use crate::bus::frames;
 use crate::bus::management::{self, FunctionPropertyResult, PropertyAddress, PropertyDescription};
 use crate::bus::{BusError as Error, BusResult as Result};
@@ -40,7 +38,7 @@ use crate::bus::{BusError as Error, BusResult as Result};
 pub struct DeviceConnection {
     addr: IndividualAddress,
     connection: ConnectionId,
-    cmd_tx: mpsc::Sender<BusCommand>,
+    cmd_tx: Commands,
     secure_management: bool,
     last_security_sync_remote_sequence: Option<u64>,
     filter_table_open: bool,
@@ -112,7 +110,7 @@ fn apdu_payload(header: usize, max_apdu: u16) -> usize {
 impl DeviceConnection {
     pub(crate) fn new(
         addr: IndividualAddress,
-        cmd_tx: mpsc::Sender<BusCommand>,
+        cmd_tx: Commands,
         secure_management: bool,
         last_security_sync_remote_sequence: Option<u64>,
         connection: ConnectionId,
@@ -857,15 +855,17 @@ mod tests {
 
     #[tokio::test]
     async fn classic_property_read_reports_a_typed_negative_response() {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (cmd_tx, mut cmd_rx) = Commands::scripted(1);
         let mut connection = DeviceConnection::new(target(), cmd_tx, false, None, ConnectionId::TEST);
         let client =
             connection.property_read(PropertyAddress::indexed(5, pid::MCB_TABLE).expect("PID fits one octet"), 1, 1);
+
         let device = async {
             let BusCommand::TlRequest { frame, completion, tx, .. } = cmd_rx.recv().await.expect("property-value read")
             else {
                 panic!("expected a connected request")
             };
+
             let request = KnxMessageBuffer::from_buffer(frame);
             let header = PropertyValueHeader::parse(request.buf()).expect("complete property-value read");
 
@@ -886,6 +886,7 @@ mod tests {
         let (result, ()) = tokio::join!(client, device);
 
         let error = result.expect_err("count-zero response is negative");
+
         assert!(matches!(
             &error,
             Error::PropertyValueUnavailable { object_index: 5, property_id } if *property_id == pid::MCB_TABLE
@@ -895,7 +896,7 @@ mod tests {
 
     #[tokio::test]
     async fn classic_property_write_reports_a_typed_negative_response() {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (cmd_tx, mut cmd_rx) = Commands::scripted(1);
         let mut connection = DeviceConnection::new(target(), cmd_tx, false, None, ConnectionId::TEST);
         let client = connection.property_write(
             PropertyAddress::indexed(4, pid::PROGRAM_VERSION).expect("PID fits one octet"),
@@ -903,12 +904,14 @@ mod tests {
             1,
             &[0x12, 0x34],
         );
+
         let device = async {
             let BusCommand::TlRequest { frame, completion, tx, .. } =
                 cmd_rx.recv().await.expect("property-value write")
             else {
                 panic!("expected a connected request")
             };
+
             let request = KnxMessageBuffer::from_buffer(frame);
             let header = PropertyValueHeader::parse(request.buf()).expect("complete property-value write");
 
@@ -941,13 +944,15 @@ mod tests {
 
     #[tokio::test]
     async fn adc_read_validates_echoed_channel_and_count() {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (cmd_tx, mut cmd_rx) = Commands::scripted(1);
         let mut connection = DeviceConnection::new(target(), cmd_tx, false, None, ConnectionId::TEST);
         let client = connection.adc_read(7, 3);
+
         let device = async {
             let BusCommand::TlRequest { frame, completion, tx, .. } = cmd_rx.recv().await.expect("ADC request") else {
                 panic!("expected a connected request")
             };
+
             let request = KnxMessageBuffer::from_buffer(frame);
             let request_data = AdcRead::parse(request.buf()).expect("complete ADC request");
 
@@ -972,14 +977,16 @@ mod tests {
 
     #[tokio::test]
     async fn user_memory_read_encodes_twenty_bit_address_and_checks_response() {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (cmd_tx, mut cmd_rx) = Commands::scripted(1);
         let mut connection = DeviceConnection::new(target(), cmd_tx, false, None, ConnectionId::TEST);
         let client = connection.memory_read(MemorySpace::User, 0xA_1234, 3);
+
         let device = async {
             let BusCommand::TlRequest { frame, completion, tx, .. } = cmd_rx.recv().await.expect("user-memory request")
             else {
                 panic!("expected a connected request")
             };
+
             let request = KnxMessageBuffer::from_buffer(frame);
             let access = UserMemoryAccess::parse_read(request.buf()).expect("complete user-memory request");
 
@@ -1005,7 +1012,7 @@ mod tests {
 
     #[tokio::test]
     async fn filter_table_requires_open_then_uses_acknowledged_writes() {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(2);
+        let (cmd_tx, mut cmd_rx) = Commands::scripted(2);
         let mut connection = DeviceConnection::new(target(), cmd_tx, false, None, ConnectionId::TEST);
         let client = async {
             assert!(matches!(
@@ -1016,26 +1023,32 @@ mod tests {
             connection.filter_table_open().await?;
             connection.memory_write(MemorySpace::FilterTable, 0x4000, &[0xAA, 0xBB], WriteCheck::Acknowledged).await
         };
+
         let device = async {
             let BusCommand::TlRequest { frame, completion, tx, .. } = cmd_rx.recv().await.expect("filter-table open")
             else {
                 panic!("expected a connected request")
             };
+
             let request = KnxMessageBuffer::from_buffer(frame);
             assert_eq!(request.get_apci_code(), ApciCode::FilterTableOpen);
             assert_eq!(completion, Completion::Acknowledgement);
+
             tx.send(Ok(Vec::new())).expect("request receiver remains alive");
 
             let BusCommand::TlRequest { frame, completion, tx, .. } = cmd_rx.recv().await.expect("filter-table write")
             else {
                 panic!("expected a connected request")
             };
+
             let request = KnxMessageBuffer::from_buffer(frame);
             let access = CouplerMemoryAccess::parse_data(request.buf()).expect("complete filter-table write");
+
             assert_eq!(request.get_apci_code(), ApciCode::FilterTableWrite);
             assert_eq!(completion, Completion::Acknowledgement);
             assert_eq!(access.address, 0x4000);
             assert_eq!(access.data, &[0xAA, 0xBB]);
+
             tx.send(Ok(Vec::new())).expect("request receiver remains alive");
         };
         let (result, ()) = tokio::join!(client, device);
@@ -1045,15 +1058,18 @@ mod tests {
 
     #[tokio::test]
     async fn router_memory_read_uses_the_router_response_service() {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (cmd_tx, mut cmd_rx) = Commands::scripted(1);
         let mut connection = DeviceConnection::new(target(), cmd_tx, false, None, ConnectionId::TEST);
         let client = connection.memory_read(MemorySpace::Router, 0xFFFC, 4);
+
         let device = async {
             let BusCommand::TlRequest { frame, completion, tx, .. } = cmd_rx.recv().await.expect("router-memory read")
             else {
                 panic!("expected a connected request")
             };
+
             let request = KnxMessageBuffer::from_buffer(frame);
+
             assert_eq!(request.get_apci_code(), ApciCode::RouterMemoryRead);
             assert_eq!(completion, Completion::Response(Some(ApciCode::RouterMemoryResponse)));
 
@@ -1074,7 +1090,7 @@ mod tests {
 
     #[tokio::test]
     async fn auto_verify_writes_wait_for_each_memory_response() {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (cmd_tx, mut cmd_rx) = Commands::scripted(1);
         let mut connection = DeviceConnection::new(target(), cmd_tx, false, None, ConnectionId::TEST);
         let client = async {
             connection.memory_write(MemorySpace::User, 0xA_1234, &[0x11, 0x22], WriteCheck::DeviceVerify).await?;
@@ -1082,11 +1098,14 @@ mod tests {
             connection.memory_write(MemorySpace::FilterTable, 0x4000, &[0x33], WriteCheck::DeviceVerify).await?;
             connection.memory_write(MemorySpace::Router, 0x5000, &[0x44, 0x55], WriteCheck::DeviceVerify).await
         };
+
         let device = async {
             let BusCommand::TlRequest { completion, tx, .. } = cmd_rx.recv().await.expect("user-memory write") else {
                 panic!("expected a connected request")
             };
+
             assert_eq!(completion, Completion::Response(Some(ApciCode::UserMemoryResponse)));
+
             let response = frames::build_individual_frame(
                 target(),
                 source(),
@@ -1100,13 +1119,17 @@ mod tests {
             let BusCommand::TlRequest { completion, tx, .. } = cmd_rx.recv().await.expect("filter-table open") else {
                 panic!("expected a connected request")
             };
+
             assert_eq!(completion, Completion::Acknowledgement);
+
             tx.send(Ok(Vec::new())).expect("request receiver remains alive");
 
             let BusCommand::TlRequest { completion, tx, .. } = cmd_rx.recv().await.expect("filter-table write") else {
                 panic!("expected a connected request")
             };
+
             assert_eq!(completion, Completion::Response(Some(ApciCode::FilterTableResponse)));
+
             let response = frames::build_individual_frame(
                 target(),
                 source(),
@@ -1120,7 +1143,9 @@ mod tests {
             let BusCommand::TlRequest { completion, tx, .. } = cmd_rx.recv().await.expect("router-memory write") else {
                 panic!("expected a connected request")
             };
+
             assert_eq!(completion, Completion::Response(Some(ApciCode::RouterMemoryResponse)));
+
             let response = frames::build_individual_frame(
                 target(),
                 source(),
@@ -1138,7 +1163,7 @@ mod tests {
 
     #[tokio::test]
     async fn unconfirmed_extended_property_write_resolves_on_transport_ack() {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (cmd_tx, mut cmd_rx) = Commands::scripted(1);
         let mut connection = DeviceConnection::new(target(), cmd_tx, false, None, ConnectionId::TEST);
         let client = connection.property_write_unconfirmed(
             PropertyAddress::Extended {
@@ -1150,12 +1175,14 @@ mod tests {
             2,
             &[0xAA, 0xBB, 0xCC, 0xDD],
         );
+
         let device = async {
             let BusCommand::TlRequest { frame, completion, tx, .. } =
                 cmd_rx.recv().await.expect("unconfirmed property write")
             else {
                 panic!("expected a connected request")
             };
+
             let request = KnxMessageBuffer::from_buffer(frame);
             let header = PropertyExtValueHeader::parse(request.buf()).expect("complete extended-property write");
 
@@ -1166,6 +1193,7 @@ mod tests {
             assert_eq!(header.count, 2);
             assert_eq!(header.start_idx, 7);
             assert_eq!(header.data(request.buf()), &[0xAA, 0xBB, 0xCC, 0xDD]);
+
             tx.send(Ok(Vec::new())).expect("request receiver remains alive");
         };
         let (result, ()) = tokio::join!(client, device);
@@ -1175,7 +1203,7 @@ mod tests {
 
     #[tokio::test]
     async fn management_services_reject_out_of_range_fields_before_sending() {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (cmd_tx, mut cmd_rx) = Commands::scripted(1);
         let mut connection = DeviceConnection::new(target(), cmd_tx, false, None, ConnectionId::TEST);
 
         assert!(connection.adc_read(64, 1).await.is_err());
@@ -1205,7 +1233,7 @@ mod tests {
 
     #[tokio::test]
     async fn narrow_management_fields_reject_truncation_without_traffic() {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (cmd_tx, mut cmd_rx) = Commands::scripted(1);
         let mut connection = DeviceConnection::new(target(), cmd_tx, false, None, ConnectionId::TEST);
         macro_rules! rejected {
             ($operation:expr) => {
@@ -1220,8 +1248,10 @@ mod tests {
                 assert!(cmd_rx.try_recv().is_err(), "invalid request sends no frame");
             };
         }
+
         // A classic PID beyond one octet cannot even be addressed.
         assert!(matches!(PropertyAddress::indexed(0, 256), Err(Error::Parse(_))));
+
         rejected!(connection.property_read(PropertyAddress::indexed(0, 1).expect("PID fits one octet"), 4096, 1));
         rejected!(connection.property_read(PropertyAddress::indexed(0, 1).expect("PID fits one octet"), 4095, 2));
         rejected!(connection.property_read(PropertyAddress::indexed(0, 1).expect("PID fits one octet"), 1, 16));
@@ -1285,13 +1315,15 @@ mod tests {
             (1, 3, 7, 2, vec![]),
             (2, 3, 7, 0, vec![]),
         ] {
-            let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+            let (cmd_tx, mut cmd_rx) = Commands::scripted(1);
             let mut connection = DeviceConnection::new(target(), cmd_tx, false, None, ConnectionId::TEST);
             let client = connection.property_read(PropertyAddress::indexed(1, 3).expect("PID fits one octet"), 7, 2);
+
             let peer = async {
                 let BusCommand::TlRequest { tx, .. } = cmd_rx.recv().await.expect("request") else {
                     panic!("connected request")
                 };
+
                 let response = frames::build_individual_frame(
                     target(),
                     source(),
@@ -1303,6 +1335,7 @@ mod tests {
                 tx.send(Ok(response)).expect("request receiver");
             };
             let (result, ()) = tokio::join!(client, peer);
+
             assert!(matches!(result, Err(Error::UnexpectedResponse)), "mismatched response: {result:?}");
         }
     }
@@ -1315,13 +1348,15 @@ mod tests {
             (0x100, 2, vec![1], false),
             (0x100, 2, vec![1, 2], true),
         ] {
-            let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+            let (cmd_tx, mut cmd_rx) = Commands::scripted(1);
             let mut connection = DeviceConnection::new(target(), cmd_tx, false, None, ConnectionId::TEST);
             let client = connection.memory_read(MemorySpace::Standard, 0x100, 2);
+
             let peer = async {
                 let BusCommand::TlRequest { tx, .. } = cmd_rx.recv().await.expect("request") else {
                     panic!("connected request")
                 };
+
                 let mut response = frames::build_individual_frame(
                     target(),
                     source(),
@@ -1330,12 +1365,15 @@ mod tests {
                     MemoryResponse::msg_len(data.len()),
                     |buf| MemoryResponse::write(buf, count, address, &data),
                 );
+
                 if trailing {
                     response.push(99);
                 }
+
                 tx.send(Ok(response)).expect("request receiver");
             };
             let (result, ()) = tokio::join!(client, peer);
+
             assert!(matches!(result, Err(Error::UnexpectedResponse)), "mismatched response: {result:?}");
         }
     }

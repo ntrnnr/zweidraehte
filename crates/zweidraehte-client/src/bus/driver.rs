@@ -10,6 +10,7 @@
 //! procedure.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -142,6 +143,7 @@ pub(crate) enum BusCommand {
     /// Enable Data Secure on an existing plaintext connection using `under`. Earlier
     /// requests remain plaintext. An already-secure connection or a plaintext
     /// credential requires no change.
+    #[cfg(feature = "download")]
     TlSecure {
         connection: ConnectionId,
         force_sync: bool,
@@ -168,6 +170,7 @@ pub(crate) enum BusCommand {
     /// Take connected frames to `dest` as sent although the interface
     /// confirmed them negatively, for as long as the bus is open: the
     /// device there acts on frames it does not acknowledge.
+    #[cfg(feature = "download")]
     AcceptUnacknowledged { dest: IndividualAddress, tx: oneshot::Sender<()> },
     /// Register or replace a device's Data Secure keyring entry.
     SetDeviceSecurity { ia: IndividualAddress, entry: SecurityEntry, tx: oneshot::Sender<()> },
@@ -198,16 +201,65 @@ pub(crate) enum LinkCredential {
     Entry(Box<SecurityEntry>),
 }
 
+/// First failure that stopped the bus task, if any.
+///
+/// The task shares it with every handle to its command queue. A request
+/// the task never answers reads it, so that it can say what ended the task
+/// instead of only that the task is gone. A task that was closed or
+/// dropped leaves it empty.
+#[derive(Clone, Default)]
+pub(crate) struct StopCause(Arc<OnceLock<String>>);
+
+impl StopCause {
+    /// Record the terminal failure, retaining the first error.
+    fn set(&self, cause: &str) {
+        let _ = self.0.set(cause.to_owned());
+    }
+}
+
+/// Command sender and shared terminal error for the bus task.
+#[derive(Clone)]
+pub(crate) struct Commands {
+    queue: mpsc::Sender<BusCommand>,
+    stopped: StopCause,
+}
+
+impl Commands {
+    pub(crate) const fn new(queue: mpsc::Sender<BusCommand>, stopped: StopCause) -> Self {
+        Self { queue, stopped }
+    }
+
+    /// Report the bus task's terminal error, or report that the worker is gone if it
+    /// exited normally.
+    fn unanswered(&self) -> Error {
+        self.stopped.0.get().map_or(Error::WorkerGone, |cause| Error::Stopped(cause.clone()))
+    }
+}
+
+#[cfg(test)]
+impl Commands {
+    /// Test command queue backed by a scripted peer with no recorded terminal error.
+    pub(crate) fn scripted(capacity: usize) -> (Self, mpsc::Receiver<BusCommand>) {
+        let (queue, commands) = mpsc::channel(capacity);
+        (Self::new(queue, StopCause::default()), commands)
+    }
+}
+
 /// Send the bus task a command built around a reply channel and wait for
-/// its answer. A task that has stopped answers nothing: [`Error::WorkerGone`].
+/// its answer.
+///
+/// Pending and subsequent requests report [`Error::Stopped`] when the worker fails.
+/// Closing or dropping the bus yields [`Error::WorkerGone`].
 pub(crate) async fn request<T>(
-    commands: &mpsc::Sender<BusCommand>,
+    commands: &Commands,
     command: impl FnOnce(oneshot::Sender<T>) -> BusCommand,
 ) -> Result<T> {
     let (tx, rx) = oneshot::channel();
+    if commands.queue.send(command(tx)).await.is_err() {
+        return Err(commands.unanswered());
+    }
 
-    commands.send(command(tx)).await.map_err(|_| Error::WorkerGone)?;
-    rx.await.map_err(|_| Error::WorkerGone)
+    rx.await.map_err(|_| commands.unanswered())
 }
 
 /// State established while opening one transport connection or the
@@ -354,6 +406,9 @@ pub(crate) struct BusTask<C: KnxConnector> {
     connector: C,
     info: ConnectorInfo,
     cmd_rx: mpsc::Receiver<BusCommand>,
+    /// Terminal error shared with callers whose requests the task can no longer
+    /// process.
+    stopped: StopCause,
     group_tx: broadcast::Sender<GroupTelegram>,
 
     tl: BasicConnection,
@@ -385,6 +440,7 @@ impl<C: KnxConnector> BusTask<C> {
         connector: C,
         info: ConnectorInfo,
         cmd_rx: mpsc::Receiver<BusCommand>,
+        stopped: StopCause,
         group_tx: broadcast::Sender<GroupTelegram>,
         security: SecurityStore,
     ) -> Self {
@@ -392,6 +448,7 @@ impl<C: KnxConnector> BusTask<C> {
             connector,
             info,
             cmd_rx,
+            stopped,
             group_tx,
             tl: BasicConnection::new(),
             connection: None,
@@ -418,12 +475,14 @@ impl<C: KnxConnector> BusTask<C> {
                         Some(BusCommand::Shutdown { tx }) => {
                             let result = self.connector.close().await;
                             let _ = tx.send(result);
+
                             return Ok(());
                         }
                         Some(cmd) => self.handle_command(cmd).await,
                         // All API handles dropped: best-effort teardown.
                         None => {
                             let _ = self.connector.close().await;
+
                             return Ok(());
                         }
                     }
@@ -442,13 +501,32 @@ impl<C: KnxConnector> BusTask<C> {
             };
             if let Err(error) = result {
                 // Preserve the connector/store failure for the active caller.
-                // Dropping its sender here would erase the cause as WorkerGone.
                 log::warn!("bus exchange failed: {error}");
+
+                // The failure itself goes to the request it interrupted, and
+                // there is only one of it. What the task ends with is its
+                // wording, for the owner who closes the bus: with no request
+                // in flight nobody else would ever learn why it stopped.
+                let cause = error.to_string();
+
                 if let Some(pending) = self.pending.take() {
                     pending.fail(error);
                 }
+
+                // The requests queued behind it, and every request made
+                // from now on, are told the same by the wording: the cause
+                // is left where an unanswered request looks for it, before
+                // the queue is closed and emptied. Dropping a queued
+                // command drops its reply channel, which is what its
+                // caller wakes on.
+                self.stopped.set(&cause);
+                self.cmd_rx.close();
+
+                while self.cmd_rx.try_recv().is_ok() {}
+
                 let _ = self.connector.close().await;
-                return Ok(());
+
+                return Err(Error::Stopped(cause));
             }
         }
     }
@@ -596,6 +674,7 @@ impl<C: KnxConnector> BusTask<C> {
                 let _ = tx.send(());
             }
 
+            #[cfg(feature = "download")]
             BusCommand::AcceptUnacknowledged { dest, tx } => {
                 if !self.unacknowledged_accepted.contains(&dest) {
                     self.unacknowledged_accepted.push(dest);
@@ -627,6 +706,7 @@ impl<C: KnxConnector> BusTask<C> {
                 self.execute_tl(result, None).await?;
             }
 
+            #[cfg(feature = "download")]
             BusCommand::TlSecure { connection, force_sync, under, tx } => {
                 if self.connection != Some(connection) || self.tl.state != ConnectionState::OpenIdle {
                     let _ = tx.send(Err(Error::TransportClosed));

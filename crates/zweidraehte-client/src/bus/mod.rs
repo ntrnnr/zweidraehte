@@ -19,7 +19,7 @@ use zweidraehte_proto::messages::apdu::group_value::{
 use zweidraehte_proto::messages::knx::ApciCode;
 
 use self::error::{BusError as Error, BusResult as Result};
-use crate::bus::driver::{BusCommand, BusTask, LinkCredential};
+use crate::bus::driver::{BusCommand, BusTask, Commands, LinkCredential, StopCause};
 use crate::bus::group::GroupTelegram;
 use crate::connector::{BusTarget, ConnectorInfo, KnxConnector};
 mod error;
@@ -96,7 +96,7 @@ static NEXT_BUS_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 /// [`disconnect`](KnxBus::disconnect) is called or the handle is dropped.
 pub struct KnxBus {
     instance_id: u64,
-    cmd_tx: mpsc::Sender<BusCommand>,
+    cmd_tx: Commands,
     group_tx: broadcast::Sender<GroupTelegram>,
     info: ConnectorInfo,
     task: JoinHandle<Result<()>>,
@@ -153,8 +153,12 @@ impl KnxBus {
             .expect("KNX bus instance ID space is exhausted");
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (group_tx, _) = broadcast::channel(GROUP_CHANNEL_CAPACITY);
-        let task = tokio::spawn(BusTask::new(connector, info, cmd_rx, group_tx.clone(), security).run());
-        Self { instance_id, cmd_tx, group_tx, info, task }
+
+        let stopped = StopCause::default();
+        let task =
+            tokio::spawn(BusTask::new(connector, info, cmd_rx, stopped.clone(), group_tx.clone(), security).run());
+
+        Self { instance_id, cmd_tx: Commands::new(cmd_tx, stopped), group_tx, info, task }
     }
 
     pub(crate) const fn instance_id(&self) -> u64 {
@@ -357,10 +361,27 @@ impl KnxBus {
     // ========================================================================
 
     /// Close the bus connection and stop the background task.
+    ///
+    /// A bus whose task already stopped on a failure reports that failure
+    /// ([`BusError::Stopped`]) rather than only that the task is gone.
     pub async fn disconnect(self) -> Result<()> {
-        let result = driver::request(&self.cmd_tx, |tx| BusCommand::Shutdown { tx }).await?;
-        let _ = self.task.await;
-        result
+        let shutdown = driver::request(&self.cmd_tx, |tx| BusCommand::Shutdown { tx }).await;
+
+        // The task has ended either way: by the shutdown it just answered,
+        // or before the shutdown could reach it.
+        let stopped = match self.task.await {
+            Ok(result) => result,
+            Err(join) => Err(Error::Stopped(format!("the bus task did not end by itself: {join}"))),
+        };
+
+        match shutdown {
+            // What closing the connector said, unless the task has worse to
+            // report.
+            Ok(closed) => stopped.and(closed),
+            // The task was gone before it was asked: its own end says why,
+            // also where it ended without leaving a cause (a panic).
+            Err(error) => stopped.and(Err(error)),
+        }
     }
 
     // ========================================================================
@@ -401,9 +422,10 @@ mod scripted {
     impl KnxBus {
         /// A scripted peer observes the real DeviceConnection's encoded requests.
         pub(crate) fn scripted(info: ConnectorInfo) -> (Self, mpsc::Receiver<BusCommand>) {
-            let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+            let (cmd_tx, cmd_rx) = Commands::scripted(COMMAND_CHANNEL_CAPACITY);
             let (group_tx, _) = broadcast::channel(GROUP_CHANNEL_CAPACITY);
             let task = tokio::spawn(async { Ok(()) });
+
             let instance_id = NEXT_BUS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
             (Self { instance_id, cmd_tx, group_tx, info, task }, cmd_rx)
         }
