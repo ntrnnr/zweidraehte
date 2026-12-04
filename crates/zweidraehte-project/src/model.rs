@@ -218,17 +218,6 @@ pub struct IpDeviceConfiguration {
     pub password_users: Vec<NonZeroU8>,
 }
 
-/// RF link-layer mode selected for one device.
-///
-/// This is the typed project value written to RF Medium Object PID 51. It is
-/// a physical-device property, independent of the domain address shared by the
-/// authored RF line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RfDeviceMode {
-    Ready,
-    Multi,
-}
-
 /// Routing behavior configured on an address-zero topology coupler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CouplerRoutingPolicy {
@@ -508,11 +497,6 @@ pub struct ProjectDevice {
     pub medium: Medium,
     pub product: ProductReference,
     pub address: IndividualAddress,
-    /// Desired RF Medium Object PID 51 value for this physical device.
-    ///
-    /// Some RF profiles do not expose that property, so project parsing keeps
-    /// this optional and profile-aware compilation decides when it is required.
-    pub rf_mode: Option<RfDeviceMode>,
     /// Tool-owned KNX/IP configuration. Product-aware lowering decides from
     /// `ApplicationProgram/@IPConfig` whether this standard state is used.
     pub ip: Option<IpDeviceConfiguration>,
@@ -521,7 +505,6 @@ pub struct ProjectDevice {
     pub routing: Option<CouplerRoutingPolicy>,
     pub serial: Option<[u8; 6]>,
     pub(crate) address_decl_span: SourceSpan,
-    pub(crate) rf_mode_span: Option<SourceSpan>,
     pub(crate) serial_decl_span: Option<SourceSpan>,
     pub(crate) serial_value_span: Option<SourceSpan>,
     pub max_apdu: Option<u16>,

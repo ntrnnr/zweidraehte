@@ -58,6 +58,7 @@ impl Serialize for ProductIdentity<'_> {
             // project gives the device an IP configuration, which the
             // installation's topology carries.
             hardware_ip_enabled: _,
+            hardware_rf,
             coupler_capabilities,
             factory_image,
             load_procedure_style,
@@ -142,6 +143,15 @@ impl Serialize for ProductIdentity<'_> {
         // none, so that every other product keeps the identity it had.
         if !coupler_capabilities.is_empty() {
             map.serialize_entry("coupler_capabilities", coupler_capabilities)?;
+        }
+
+        // An RF Multi program and an RF Multi device get writes in their
+        // load procedure that no other product has. Left out for every
+        // other product, as above: how such hardware receives decides
+        // what a task sends before it talks to the device, and nothing of
+        // what is loaded.
+        if let Some(rf) = hardware_rf.filter(|rf| rf.multi_program || rf.is_multi_device()) {
+            map.serialize_entry("rf", &rf)?;
         }
 
         // It is the background of what a download builds and decides what

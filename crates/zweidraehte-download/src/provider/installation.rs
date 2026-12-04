@@ -7,9 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use zweidraehte_project::{
-    CouplerRoutingPolicy, DomainAddress, IpAssignment, IpSecurityIntent, ProjectInstallationId, RfDeviceMode,
-};
+use zweidraehte_project::{CouplerRoutingPolicy, DomainAddress, IpAssignment, IpSecurityIntent, ProjectInstallationId};
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use zweidraehte_ets_files::product::ComObjectDef;
@@ -148,17 +146,65 @@ impl ToolManagedIpConfiguration {
     }
 }
 
+// ================================================================================
+// RF Multi
+// ================================================================================
+
+/// Expected acknowledgements for a group telegram transmitted or forwarded onto RF.
+/// Separate 64-bit masks describe fast and slow receivers. Bit `n` represents slot
+/// `n`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RfMultiAcknowledgers {
+    /// An RF Ready device receives the address too: it is also sent as an
+    /// RF Ready frame, which nobody acknowledges.
+    pub ready: bool,
+    pub fast: u64,
+    pub slow: u64,
+}
+
+/// Acknowledgement behavior when a media coupler forwards a group telegram from RF
+/// onto another medium.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RfMultiCoupling {
+    pub acknowledges_fast: bool,
+    pub acknowledges_slow: bool,
+}
+
+/// RF Multi acknowledgement and forwarding tables derived from the installation.
+///
+/// Each table is keyed by group address. The installation assigns receiver slots.
+/// When programming the device, omit addresses absent from its address table or, for
+/// a coupler, its filter table. Empty tables represent a device with no peers in its
+/// RF domain.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RfMultiTables {
+    /// The slot, 0 to 63, in which the device acknowledges an address it
+    /// receives.
+    pub receive: BTreeMap<GroupAddress, u8>,
+    /// Expected acknowledgements for the device's outgoing group addresses.
+    pub transmit: BTreeMap<GroupAddress, RfMultiAcknowledgers>,
+    /// A slow resender repeats the telegrams of RF Ready devices slowly,
+    /// for receivers that hear nothing else: those devices, and per group
+    /// address the slots of its slow receivers. It repeats only where
+    /// both are given.
+    pub ready_devices: BTreeSet<IndividualAddress>,
+    pub slowly_repeated: BTreeMap<GroupAddress, u64>,
+    /// Acknowledgement settings for a media coupler forwarding group traffic to and
+    /// from RF.
+    pub to_rf: BTreeMap<GroupAddress, RfMultiAcknowledgers>,
+    pub from_rf: BTreeMap<GroupAddress, RfMultiCoupling>,
+}
+
 /// Non-secret topology and device-medium values required by medium and router masks.
 ///
-/// The open-medium domain belongs to the authored RF line, while RF device
-/// mode belongs to the physical device. KNX/IP values use the distinct `ip`
-/// aggregate. Keeping these values beside the structural configuration lets the
+/// The open-medium domain belongs to the authored RF line. Whether a device
+/// is an RF Multi device is not here: its product says so
+/// ([`super::Device::rf`]). KNX/IP values use the distinct `ip` aggregate. Keeping these values beside the structural configuration lets the
 /// generic image compiler use project topology without leaking it into the
 /// compiler input.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TopologyConfiguration {
     pub domain_address: Option<DomainAddress>,
-    pub rf_device_mode: Option<RfDeviceMode>,
     pub group_filter: Option<GroupFilterConfiguration>,
     pub ip: Option<ToolManagedIpConfiguration>,
     /// A PL110 repeater is among the devices in the device's domain.
@@ -171,6 +217,8 @@ pub struct TopologyConfiguration {
     /// The sub-segment the device couples to its line, when it is a segment
     /// coupler.
     pub segment_coupler: Option<SegmentCouplerConfiguration>,
+    /// Domain-wide RF settings used when building an RF Multi program.
+    pub rf_multi: RfMultiTables,
 }
 
 /// The sub-segment behind a segment coupler.

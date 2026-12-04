@@ -611,17 +611,13 @@ pub async fn load_device<D: DeviceManagement, N: NetworkConfiguration, C: LoadCa
     prepare_bus(device, &record.quirks).await;
 
     let mut bounded =
-        path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device.max_apdu, by_radio);
+        path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device, by_radio);
     let result = load(&mut bounded, network, request, &mut record, callbacks).await;
-
-    record.coupler_lengths = bounded.take_reported();
 
     // A failed load leaves the device's connection closed, as a completed
     // one does.
-    if result.is_err() && device.is_connected() {
-        let _ = device.disconnect().await;
-    }
-
+    bounded.close_after(result.is_err()).await;
+    record.coupler_lengths = bounded.take_reported();
     record.ended(result)
 }
 
@@ -745,11 +741,13 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         }
 
         let session = async {
+            let media = device.media_coupler();
             let addressed = network::program_address(
                 device,
                 network,
                 request,
                 &broadcasts,
+                media,
                 state,
                 supplied_fdsk,
                 !forced,
@@ -1159,6 +1157,8 @@ async fn address_session<D: DeviceManagement>(
 ) -> Result<AddressSession, LoadError> {
     let capable = security::secure_capable(request.device);
     let opening = addressed.key.map_or(Credential::Plain, |key| Credential::secure(key, addressed.serial));
+    make_rf_multi(device, request, &opening).await?;
+
     let facts = device.connect(false, &opening).await?;
 
     if opening.is_secure() {
@@ -1188,6 +1188,7 @@ async fn address_session<D: DeviceManagement>(
             // known to be the one the record names.
             state.serial_number = None;
             state.medium_config_loaded = true;
+            keep_awake_through_restart(device, request);
             device.restart().await?;
             device.disconnect().await?;
 
@@ -1293,6 +1294,7 @@ async fn address_session<D: DeviceManagement>(
     // this session loads, the device holds its medium configuration: that
     // stays recorded where a later stage of the load fails.
     state.medium_config_loaded = true;
+    keep_awake_through_restart(target.device, request);
 
     // A secure-capable product, or a mask that confirms its restart, is
     // restarted by a master reset that erases nothing (erase code 1).
@@ -1306,6 +1308,84 @@ async fn address_session<D: DeviceManagement>(
     target.device.disconnect().await?;
 
     Ok(AddressSession { credential, restart_seconds, ip_configuration_loaded: tool_managed_ip })
+}
+
+/// The RF medium object, its device type and whether the device ignores
+/// RF Ready frames.
+const RF_MEDIUM: u16 = 19;
+const RF_MULTI_TYPE: u16 = 51;
+const RF_RECEIVE_FAST_ONLY: u16 = 88;
+
+/// Make the device of an RF Multi program an RF Multi device, before the
+/// session that configures it.
+///
+/// A device comes from the factory, or from a download of another
+/// program, as an RF Ready device. It is told its type and to go on
+/// receiving RF Ready frames, in plain and without a transport
+/// connection, so that everything after may be spoken in RF Multi. A
+/// device that cannot be told (it is secured, it has no RF medium object,
+/// it lacks the second property) stays what it is: the download writes
+/// the type again where it loads the application
+/// (`interp::property::write_prop`).
+// TODO: a device that answered the search for it in RF Multi is one
+// already and is not told; the search does not say how it was answered.
+// TODO: a device whose mask cannot be read in plain is told under the
+// tool key.
+async fn make_rf_multi<D: DeviceManagement>(
+    device: &mut path_apdu::Bounded<'_, D>,
+    request: LoadRequest<'_>,
+    known_by: &Credential,
+) -> Result<(), LoadError> {
+    if !request.device.rf.multi_program {
+        return Ok(());
+    }
+
+    // Whatever comes of it, the load goes on: a step that fails ends the
+    // telling, and the session that follows fails where the device cannot
+    // be reached at all.
+    let told: Option<()> = async {
+        let facts = device.connect_in_plain(known_by).await.ok()?;
+
+        // The session that follows is opened at once.
+        device.keep_awake();
+
+        let mask = crate::interp::device_mask_id(device, facts).await.ok()?;
+        let profile = crate::build::device_profile(request.master_data, &mask, request.device).ok()?;
+        let property_types = PropertyTypes::from_master_data(request.master_data);
+
+        let mut session = Session::new(Credential::Plain);
+        session.connected(facts);
+
+        let mut target = Target::new(device, &profile, &property_types, session);
+        let object = ObjectSelector::Index(target.locate(RF_MEDIUM, 0).await.ok()?);
+        target.device.write_property(object, RF_MULTI_TYPE, 1, 1, &[1], true).await.ok()?;
+        target.device.write_property(object, RF_RECEIVE_FAST_ONLY, 1, 1, &[0], true).await.ok()
+    }
+    .await;
+
+    if device.is_connected() {
+        let _ = device.disconnect().await;
+    }
+
+    // A device that took all of it hears fast frames from now on, and a
+    // media coupler on the way is told to send them. That the coupler
+    // cannot is the load's failure: the device would hear nothing more.
+    if told.is_some()
+        && let Some(media) = device.media_coupler()
+    {
+        media.made_multi(device).await?;
+    }
+
+    Ok(())
+}
+
+/// A full download of an RF Multi program leaves a slow receiver as it is
+/// when the configuring session closes: the device restarts, and receives
+/// fast for a while after that by itself.
+fn keep_awake_through_restart<D: DeviceManagement>(device: &mut path_apdu::Bounded<'_, D>, request: LoadRequest<'_>) {
+    if request.device.rf.multi_program && request.options.contains(DownloadOptions::FULL_APPLICATION) {
+        device.keep_awake();
+    }
 }
 
 /// Whether the device's IP side is the tool's to configure: an IP-enabled
@@ -1466,7 +1546,9 @@ async fn load_pl_repeater_configuration<D: DeviceManagement>(
 pub(super) async fn read_serial<D: DeviceManagement>(device: &mut D) -> Result<Option<[u8; 6]>, LoadError> {
     match device.read_property(ObjectSelector::Index(0), SERIAL_NUMBER, 1, 1, 6).await {
         Ok(bytes) => Ok(bytes.try_into().ok()),
-        Err(error) if error.kind == AccessErrorKind::ResourceUnavailable => Ok(None),
+        Err(error) if matches!(error.kind, AccessErrorKind::ResourceUnavailable | AccessErrorKind::ValueVoid) => {
+            Ok(None)
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -1653,7 +1735,12 @@ async fn read_resource<D: DeviceManagement>(
         Ok(bytes) => Ok(Some(bytes)),
         Err(error)
             if optional
-                && matches!(error.kind, AccessErrorKind::ResourceUnavailable | AccessErrorKind::ResourceNotFound) =>
+                && matches!(
+                    error.kind,
+                    AccessErrorKind::ResourceUnavailable
+                        | AccessErrorKind::ValueVoid
+                        | AccessErrorKind::ResourceNotFound
+                ) =>
         {
             Ok(None)
         }

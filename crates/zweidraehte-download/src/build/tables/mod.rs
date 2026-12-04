@@ -9,6 +9,7 @@
 mod bcu;
 pub(crate) mod decode;
 pub(super) mod proxy;
+mod rf_multi;
 mod router;
 mod security;
 mod system300;
@@ -74,8 +75,20 @@ pub(super) fn apply_group_communication_tables(context: &mut Context<'_>) -> Res
         // the proxy's own tables.
         let senders = proxy::senders(context, filters);
         security::format(context, &Tables::default(), false, &senders)?;
+        proxy::format(context, filters)?;
 
-        return proxy::format(context, filters);
+        // A coupler's RF Multi tables are keyed by the group addresses it
+        // filters. It has them where it filters at all: on a line address
+        // or as a segment coupler, whatever its filter table holds.
+        let address = u16::from_be_bytes(context.device().individual_address.0);
+
+        if context.profile().has_filter_table()
+            && (address & 0xFF == 0 || context.device().topology.segment_coupler.is_some())
+        {
+            rf_multi::apply(context, true, &[]);
+        }
+
+        return Ok(());
     }
 
     if !context.profile().has_group_communication() {
@@ -95,8 +108,12 @@ pub(super) fn apply_group_communication_tables(context: &mut Context<'_>) -> Res
         _ => {}
     }
 
-    // Security tables follow the family's own.
-    security::format(context, &tables, true, &[])
+    // Security tables follow the family's own, and the RF Multi tables
+    // those.
+    security::format(context, &tables, true, &[])?;
+    rf_multi::apply(context, false, &tables.addresses);
+
+    Ok(())
 }
 
 // ================================================================================

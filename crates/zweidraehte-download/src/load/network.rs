@@ -181,6 +181,7 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
     network: &mut N,
     request: LoadRequest<'_>,
     broadcasts: &Broadcasts,
+    media: Option<crate::access::MediaCoupler>,
     state: &mut DeviceProgrammingState,
     supplied_fdsk: &mut Option<zweidraehte_util::secret::SecretBytes>,
     check_address: bool,
@@ -192,6 +193,12 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
 
     // The address is checked first, while the user may still be on the
     // way to the device, unless the device is known to be the one there.
+    // An RF Multi media coupler on the way is put back to RF Ready frames
+    // for the check.
+    if check_address && let Some(media) = &media {
+        media.before_search(device).await?;
+    }
+
     let mut occupied = check_address && network.is_present(target).await?;
 
     // A stored serial number is used without the button only when the
@@ -266,6 +273,12 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
         && crate::serials::is_shared(&serial)
     {
         return Err(LoadError::SerialNumberNotUnique { serial });
+    }
+
+    // The device is found and may be loaded: a media coupler on the way
+    // sends in the frames the device answered in from here on.
+    if let Some(media) = &media {
+        media.found(device, &request.device.rf).await?;
     }
 
     if let Some(serial) = found.serial

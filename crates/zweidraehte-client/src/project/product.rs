@@ -418,7 +418,6 @@ fn topology_configuration(
 
     Ok(TopologyConfiguration {
         domain_address,
-        rf_device_mode: project_device.rf_mode,
         group_filter,
         ip,
         pl_repeater_in_domain,
@@ -427,6 +426,9 @@ fn topology_configuration(
         // until a project has one, such hardware is told not to.
         rf_retransmitter: product.hardware_rf_retransmitter().unwrap_or(false).then_some(false),
         segment_coupler,
+        // TODO: the acknowledge slots of an RF domain's devices. A project
+        // has none to give, so an RF Multi device is told it is alone.
+        rf_multi: Default::default(),
     })
 }
 

@@ -1007,6 +1007,9 @@ pub struct ProductData {
     /// `Hardware/@IsIPEnabled` of the bound relation. `None` until a
     /// relation is bound.
     hardware_ip_enabled: Option<bool>,
+    /// What the bound relation's hardware is as an RF device. `None` until
+    /// a relation is bound.
+    hardware_rf: Option<crate::schema::RfCapabilities>,
     /// `Hardware2Program/@CouplerCapabilities` of the bound relation. Empty
     /// until a relation is bound, and for a relation that names none.
     coupler_capabilities: Vec<crate::schema::CouplerCapability>,
@@ -1395,6 +1398,23 @@ impl ProductData {
     /// Bind the selected hardware's `IsIPEnabled`.
     pub fn bind_hardware_ip_enabled(mut self, is_ip_enabled: bool) -> Self {
         self.hardware_ip_enabled = Some(is_ip_enabled);
+        self
+    }
+
+    /// What the bound hardware is as an RF device: how it receives and
+    /// sends, and whether its program is an RF Multi program. `None` means
+    /// no hardware relation is bound.
+    ///
+    /// A tool does not ask a project for any of it. Whether a device is
+    /// loaded as an RF Multi device, and whether it has to be asked to
+    /// receive fast before a tool talks to it, is its product's to say.
+    pub fn hardware_rf(&self) -> Option<crate::schema::RfCapabilities> {
+        self.hardware_rf
+    }
+
+    /// Bind what the selected relation's hardware is as an RF device.
+    pub fn bind_hardware_rf(mut self, rf: crate::schema::RfCapabilities) -> Self {
+        self.hardware_rf = Some(rf);
         self
     }
 
@@ -1833,6 +1853,7 @@ impl ProductData {
             hardware_power_line_repeater: None,
             hardware_rf_retransmitter: None,
             hardware_ip_enabled: None,
+            hardware_rf: None,
             coupler_capabilities: Vec::new(),
             factory_image: None,
             load_procedure_style: LoadProcedureStyle::from_mtxml(&program.load_procedure_style)?,

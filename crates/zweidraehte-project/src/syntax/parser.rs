@@ -21,7 +21,7 @@ use crate::model::{
     IpLineConfiguration, IpSecurityIntent, IpServiceSecurity, IpTunnellingUserBinding, Medium, MembershipRole, Net,
     NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectMembership, ObjectPriority, ParamValue, ParameterAssignment,
     ProductReference, ProjectDevice, ProjectDeviceId, ProjectInstallationId, ProjectObjectConfiguration,
-    ProjectPackageId, RfDeviceMode, SourceSpan,
+    ProjectPackageId, SourceSpan,
 };
 
 #[derive(Parser)]
@@ -535,8 +535,6 @@ fn parse_device(
     let mut active = None;
     let mut address = None;
     let mut address_decl_span = None;
-    let mut rf_mode = None;
-    let mut rf_mode_span = None;
     let mut routing = None;
     let mut ip_assignment = None;
     let mut ip_address = None;
@@ -544,10 +542,12 @@ fn parse_device(
     let mut default_gateway = None;
     let mut multicast_ttl = None;
     let mut friendly_name = None;
+
     let mut additional_individual_addresses = Vec::new();
     let mut ip_routing = None;
     let mut ip_device_management = None;
     let mut ip_tunnelling = None;
+
     let mut ip_password_users = Vec::new();
     let mut ip_tunnelling_users = Vec::new();
     let mut serial = None;
@@ -555,6 +555,7 @@ fn parse_device(
     let mut serial_value_span = None;
     let mut max_apdu = None;
     let mut data_secure = None;
+
     let mut parameters = Vec::new();
     let mut objects = BTreeMap::new();
 
@@ -612,27 +613,6 @@ fn parse_device(
                 }
 
                 address_decl_span = Some(declaration_span);
-            }
-            Rule::rf_mode_decl => {
-                let value = meaningful(item).next().expect("grammar supplies RF device mode");
-                let value_span = span(&value);
-
-                let parsed = match value.as_str() {
-                    "ready" => RfDeviceMode::Ready,
-                    "multi" => RfDeviceMode::Multi,
-                    other => {
-                        return Err(error_at(
-                            source,
-                            value_span,
-                            format!("unknown RF device mode `{other}`; expected `ready` or `multi`"),
-                        ));
-                    }
-                };
-                if rf_mode.replace(parsed).is_some() {
-                    return Err(error_at(source, device_span, "a device may only declare one rf_mode"));
-                }
-
-                rf_mode_span = Some(value_span);
             }
             Rule::routing_decl => {
                 let value = meaningful(item).next().expect("grammar supplies routing policy");
@@ -931,12 +911,10 @@ fn parse_device(
         medium,
         product,
         address,
-        rf_mode,
         ip,
         routing,
         serial,
         address_decl_span: address_decl_span.expect("a parsed device has an address declaration"),
-        rf_mode_span,
         serial_decl_span,
         serial_value_span,
         max_apdu,
@@ -1097,7 +1075,6 @@ fn is_keyword(rule: Rule) -> bool {
             | Rule::kw_project_installation_id
             | Rule::kw_multicast_latency_tolerance
             | Rule::kw_sync_latency_fraction
-            | Rule::kw_rf_mode
             | Rule::kw_device
             | Rule::kw_product
             | Rule::kw_package
@@ -1531,18 +1508,17 @@ external_sender visualisation {
             product package:"sha256:3333333333333333333333333333333333333333333333333333333333333333"
             catalog_item "M-00FA_H-3_P-1_CI-1"
             address 1.2.0
-            rf_mode multi
             routing route_all
         }
     }
 }"#;
 
         let project = AuthoredProject::parse(source).expect("open-medium project parses");
+
         assert_eq!(
             project.line_topology(1, 2).expect("RF line exists").domain,
             Some(DomainAddress::Rf([0x00, 0xFA, 0x12, 0x34, 0x56, 0x78]))
         );
-        assert_eq!(project.devices["rf_coupler"].rf_mode, Some(RfDeviceMode::Multi));
         assert_eq!(project.devices["rf_coupler"].routing, Some(CouplerRoutingPolicy::RouteAll));
     }
 
@@ -1640,22 +1616,17 @@ external_sender visualisation {
         let error = AuthoredProject::parse(removed_medium).expect_err("removed PL medium is rejected");
         assert!(error.message.contains("unknown medium `pl`"));
 
-        let malformed_domain = format!(
-            "area 1 a {{ line 1 l {{ medium rf domain \"123\" device d {{ {product} address 1.1.1 rf_mode ready }} }} }}"
-        );
+        let malformed_domain =
+            format!("area 1 a {{ line 1 l {{ medium rf domain \"123\" device d {{ {product} address 1.1.1 }} }} }}");
         let error = AuthoredProject::parse(malformed_domain).expect_err("short domain is rejected");
         assert!(error.message.contains("twelve hexadecimal digits"));
 
-        let line_wide_rf_mode = format!(
-            "area 1 a {{ line 1 l {{ medium rf domain \"00:FA:12:34:56:78\" rf_mode ready device d {{ {product} address 1.1.1 }} }} }}"
+        // Whether a device is an RF Ready or an RF Multi device is its
+        // product's to say; a project that still says it is refused.
+        let authored_rf_mode = format!(
+            "area 1 a {{ line 1 l {{ medium rf domain \"00:FA:12:34:56:78\" device d {{ {product} address 1.1.1 rf_mode multi }} }} }}"
         );
-        AuthoredProject::parse(line_wide_rf_mode).expect_err("line-wide RF mode is rejected");
-
-        let unknown_rf_mode = format!(
-            "area 1 a {{ line 1 l {{ medium rf domain \"00:FA:12:34:56:78\" device d {{ {product} address 1.1.1 rf_mode maybe }} }} }}"
-        );
-        let error = AuthoredProject::parse(unknown_rf_mode).expect_err("unknown RF mode is rejected");
-        assert!(error.message.contains("expected `ready` or `multi`"));
+        AuthoredProject::parse(authored_rf_mode).expect_err("an authored RF mode is rejected");
 
         let unknown_routing =
             format!("area 1 a {{ line 1 l {{ medium tp1 device d {{ {product} address 1.1.0 routing maybe }} }} }}");

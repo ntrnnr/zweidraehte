@@ -333,15 +333,13 @@ pub async fn device_info<D: DeviceManagement>(
     // The connection is bounded by the path as a load's is; nothing long
     // is sent, and reads take what the way to the device carries.
     let mut bounded =
-        path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device.max_apdu, false);
+        path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device, false);
     let result = info(&mut bounded, request, state).await;
-    let coupler_lengths = bounded.take_reported();
 
     // A failed task leaves the device's connection closed, as a completed
     // one does.
-    if result.is_err() && device.is_connected() {
-        let _ = device.disconnect().await;
-    }
+    bounded.close_after(result.is_err()).await;
+    let coupler_lengths = bounded.take_reported();
 
     super::TaskOutcome { result, coupler_lengths }
 }

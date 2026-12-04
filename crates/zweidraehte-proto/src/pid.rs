@@ -299,6 +299,15 @@ pub mod router {
     /// Main Line Coupler Configuration (PID 52)
     pub const MAIN_LCCONFIG: u16 = 52;
 
+    /// RF Multi Unicast Control (PID 79). `PDT_FUNCTION` of an RF Multi
+    /// media coupler (AN186 2.3.3.3.2): in which kind of RF frames it
+    /// sends on a frame to one device and listens for one from it.
+    pub const RF_MULTI_UNICAST_CONTROL: u16 = 79;
+
+    /// RF Multi Broadcast Control (PID 114). The same for broadcasts
+    /// (AN186 2.3.3.4).
+    pub const RF_MULTI_BROADCAST_CONTROL: u16 = 114;
+
     /// Sub Line Coupler Configuration (PID 53)
     pub const SUB_LCCONFIG: u16 = 53;
 
@@ -527,6 +536,13 @@ pub mod rf {
     /// writes: 00h for a KNX RF Ready device, 01h for an RF Multi device.
     /// A Ready device may lack the property.
     pub const RF_MULTI_TYPE: u16 = 51;
+
+    /// Bidirectional Mode Time-out (PID 60). `PDT_FUNCTION` (03/05/01
+    /// §4.15.10): the command carries the seconds the device is to stay
+    /// in bidirectional mode, and the answer the longest it can and what
+    /// is left. A device that receives slowly in RF Multi takes it as the
+    /// time to receive fast (AN202).
+    pub const RF_BIDIR_TIMEOUT: u16 = 60;
 
     /// RF Domain Address (PID 56). 6-octet `PDT_Generic06`, non-volatile,
     /// mandatory in the RF Medium Object (03/05/01 §4.15.8). Holds the

@@ -16,9 +16,14 @@ use std::fmt;
 
 use zweidraehte_proto::address::IndividualAddress;
 
+mod media_coupler;
 mod network;
+mod reception;
 
+pub(crate) use media_coupler::MediaCoupler;
+pub use media_coupler::RfFrames;
 pub use network::{NetworkConfiguration, ProgrammingModeDevice, ProgrammingModeScan};
+pub(crate) use reception::FastReception;
 /// The domain address types [`NetworkConfiguration`] writes, so that an
 /// implementation needs no dependency of its own on the protocol crate.
 pub use zweidraehte_proto::messages::apdu::device::{IpDomainAddress, OpenMediumDomainAddress, SerialDomainAddress};
@@ -67,6 +72,10 @@ pub struct PropertyDescription {
 pub enum AccessErrorKind {
     /// The device denied access to the resource.
     ResourceUnavailable,
+    /// The resource exists, but an extended property service reported “data void”.
+    /// Treat this like [`Self::ResourceUnavailable`] unless the procedure explicitly
+    /// permits that response to a write.
+    ValueVoid,
     /// The resource is write protected.
     WriteProtected,
     /// Read-back after a verified write differs.
@@ -83,6 +92,10 @@ pub enum AccessErrorKind {
     /// [`DeviceManagement::connect`]. A timeout after connection setup is a service
     /// failure and does not establish that the device is absent.
     DeviceNotFound,
+    /// A connectionless request received no reply.
+    /// [`DeviceManagement::keep_fast_reception`] uses this when the receiver may
+    /// have missed the frame.
+    Unanswered,
     /// Any other negative response or transport failure.
     Failed,
 }
@@ -238,6 +251,40 @@ pub trait DeviceManagement {
         data: &[u8],
         read: bool,
     ) -> AccessResult<Vec<u8>>;
+
+    /// Ask the device, which receives slowly in RF Multi, to receive fast
+    /// for `seconds`: the function property command on the bidirectional
+    /// mode time-out of its RF Medium object (object type 19, PID 60;
+    /// 03_05_01 4.15.10, AN202), sent without a connection and secured as
+    /// `credential` says.
+    ///
+    /// A device that runs on slow reception hears nothing else a tool
+    /// sends, so a task sends this before each connection it opens, and
+    /// once more with a short time when the connection is closed, after
+    /// which the device goes back to slow reception by itself. It needs no
+    /// open connection and leaves an open one as it is.
+    ///
+    /// A command nothing answered fails as
+    /// [`AccessErrorKind::Unanswered`].
+    // TODO: RF Multi. The command has to reach a device that still
+    // listens for slow frames, which takes an interface or a media
+    // coupler that is told to send them; this access names neither.
+    async fn keep_fast_reception(&mut self, seconds: u8, credential: &Credential) -> AccessResult<()>;
+
+    /// Set the RF coupler's unicast and broadcast frame modes. A `None` argument
+    /// preserves that mode. Write the router object's function properties (type 6,
+    /// PIDs 79 and 114, AN186 §2.3.3.3) without opening a connection to the
+    /// downstream device. The selected modes remain active on the coupler.
+    ///
+    /// A coupler that has no such control fails as
+    /// [`AccessErrorKind::ResourceUnavailable`]. With both `None` nothing
+    /// is sent.
+    async fn set_rf_coupler_frames(
+        &mut self,
+        coupler: IndividualAddress,
+        unicast: Option<RfFrames>,
+        broadcast: Option<RfFrames>,
+    ) -> AccessResult<()>;
 
     async fn restart(&mut self) -> AccessResult<()>;
 

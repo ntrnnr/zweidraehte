@@ -148,6 +148,7 @@ impl AuthoredProject {
             if catalog_item.is_empty() {
                 error(&mut diagnostics, device.span, format!("device `{}` has an empty CatalogItem ID", device.id));
             }
+
             if let Some(previous) = addresses.insert(device.address, &device.id) {
                 error(
                     &mut diagnostics,
@@ -163,14 +164,6 @@ impl AuthoredProject {
                     &mut diagnostics,
                     device.span,
                     format!("devices `{previous}` and `{}` have the same serial number", device.id),
-                );
-            }
-
-            if device.medium != Medium::Rf && device.rf_mode.is_some() {
-                error(
-                    &mut diagnostics,
-                    device.rf_mode_span.unwrap_or(device.span),
-                    format!("device `{}` uses {:?}, which cannot declare `rf_mode`", device.id, device.medium),
                 );
             }
 
@@ -785,21 +778,21 @@ mod tests {
     }
 
     #[test]
-    fn rf_lines_require_a_valid_domain_but_device_mode_is_profile_dependent() {
+    fn rf_lines_require_a_valid_domain() {
         let rf = AuthoredProject::parse(with_product(
-            "area 1 a { line 1 l { medium rf domain \"00:FA:12:34:56:78\" device ready { PRODUCT address 1.1.1 rf_mode ready } device unspecified { PRODUCT address 1.1.2 } } }",
+            "area 1 a { line 1 l { medium rf domain \"00:FA:12:34:56:78\" device first { PRODUCT address 1.1.1 } device second { PRODUCT address 1.1.2 } } }",
         ))
         .expect("RF project parses");
-        rf.validate_download().expect("RF topology with an optional per-device mode validates");
+        rf.validate_download().expect("an RF line with a domain validates");
 
         for (source, expected) in [
             ("area 1 a { line 1 l { medium rf device d { PRODUCT address 1.1.1 } } }", "missing its 6-byte `domain`"),
             (
-                "area 1 a { line 1 l { medium rf domain \"00:00:00:00:00:00\" device d { PRODUCT address 1.1.1 rf_mode multi } } }",
+                "area 1 a { line 1 l { medium rf domain \"00:00:00:00:00:00\" device d { PRODUCT address 1.1.1 } } }",
                 "uncommissioned all-zero or all-FF domain",
             ),
             (
-                "area 1 a { line 1 l { medium rf domain \"FF:FF:FF:FF:FF:FF\" device d { PRODUCT address 1.1.1 rf_mode multi } } }",
+                "area 1 a { line 1 l { medium rf domain \"FF:FF:FF:FF:FF:FF\" device d { PRODUCT address 1.1.1 } } }",
                 "uncommissioned all-zero or all-FF domain",
             ),
         ] {
@@ -807,26 +800,19 @@ mod tests {
                 .expect("project parses before semantic validation")
                 .validate_download()
                 .expect_err("incomplete or mismatched topology is rejected");
+
             assert!(error.diagnostics().iter().any(|diagnostic| diagnostic.message.contains(expected)));
         }
     }
 
     #[test]
-    fn closed_medium_lines_reject_domain_and_device_rf_mode_values() {
+    fn closed_medium_lines_reject_a_domain() {
         let domain_error = AuthoredProject::parse(with_product(
             "area 1 a { line 1 l { medium tp1 domain \"00:FA:12:34:56:78\" device d { PRODUCT address 1.1.1 } } }",
         ))
         .expect_err("TP1 domain syntax is rejected before semantic validation");
+
         assert!(domain_error.message.contains("TP1 lines cannot declare a domain address"));
-
-        let error = AuthoredProject::parse(with_product(
-            "area 1 a { line 1 l { medium tp1 device d { PRODUCT address 1.1.1 rf_mode ready } } }",
-        ))
-        .expect("device RF mode syntax parses before semantic validation")
-        .validate_download()
-        .expect_err("TP device RF mode is rejected");
-
-        assert!(error.diagnostics().iter().any(|diagnostic| diagnostic.message.contains("cannot declare `rf_mode`")));
     }
 
     #[test]

@@ -35,7 +35,7 @@ use zweidraehte_project::{
     CouplerRoutingPolicy, DataSecureMode, DecodedFdsk, DomainAddress, IpAssignment, IpDeviceConfiguration,
     IpLineConfiguration, IpSecurityIntent, IpServiceSecurity, IpTunnellingUserBinding, KeyId, KeyKind,
     KeyMaterialSource, KeyOrigin, KeyScope, Medium, ProductReference, ProjectDeviceDraft, ProjectDeviceId,
-    ProjectInstallationId, ProjectPackageId, ProjectStore, RfDeviceMode, format_serial, parse_fdsk, parse_serial,
+    ProjectInstallationId, ProjectPackageId, ProjectStore, format_serial, parse_fdsk, parse_serial,
 };
 
 #[derive(Parser)]
@@ -265,12 +265,6 @@ enum ProjectMedium {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum ProjectRfMode {
-    Ready,
-    Multi,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
 enum ProjectRouting {
     Filter,
     RouteAll,
@@ -299,9 +293,6 @@ struct AddTopologyArgs {
     /// RF domain (`00:FA:12:34:56:78`) or KNX/IP routing multicast address
     #[arg(long)]
     domain: Option<String>,
-    /// Per-device RF Medium Object mode
-    #[arg(long, value_enum)]
-    rf_mode: Option<ProjectRfMode>,
     /// Address-zero coupler routing policy
     #[arg(long, value_enum)]
     routing: Option<ProjectRouting>,
@@ -379,7 +370,6 @@ struct DraftTopology {
     medium: Medium,
     domain: Option<DomainAddress>,
     ip_line: Option<IpLineConfiguration>,
-    rf_mode: Option<RfDeviceMode>,
     ip: Option<IpDeviceConfiguration>,
     routing: Option<CouplerRoutingPolicy>,
 }
@@ -423,13 +413,6 @@ impl AddTopologyArgs {
                     .octets(),
             )),
             (Medium::Ip, None) => bail!("KNX/IP requires `--domain` with its routing multicast address"),
-        };
-
-        let rf_mode = match (medium, self.rf_mode) {
-            (Medium::Rf, Some(ProjectRfMode::Ready)) => Some(RfDeviceMode::Ready),
-            (Medium::Rf, Some(ProjectRfMode::Multi)) => Some(RfDeviceMode::Multi),
-            (Medium::Rf, None) | (Medium::Tp1 | Medium::Pl110 | Medium::Ip, None) => None,
-            (_, Some(_)) => bail!("`--rf-mode` requires `--medium rf`"),
         };
 
         let routing = self.routing.map(|policy| match policy {
@@ -524,12 +507,13 @@ impl AddTopologyArgs {
             } else {
                 None
             };
+
             (Some(ip_line), ip)
         } else {
             (None, None)
         };
 
-        Ok(DraftTopology { medium, domain, ip_line, rf_mode, ip, routing })
+        Ok(DraftTopology { medium, domain, ip_line, ip, routing })
     }
 }
 
@@ -1067,7 +1051,6 @@ fn run_add(
         medium: topology.medium,
         domain: topology.domain,
         ip_line: topology.ip_line,
-        rf_mode: topology.rf_mode,
         ip: topology.ip,
         routing: topology.routing,
         serial,
@@ -2283,18 +2266,17 @@ mod tests {
             "rf",
             "--domain",
             "00:FA:12:34:56:78",
-            "--rf-mode",
-            "multi",
             "--routing",
             "filter",
         ])
         .expect("RF topology parses");
+
         let Command::Add { address, topology, .. } = rf.command else {
             panic!("add command expected");
         };
+
         let topology = topology.to_draft(address).expect("RF topology lowers");
         assert_eq!(topology.domain, Some(DomainAddress::Rf([0x00, 0xFA, 0x12, 0x34, 0x56, 0x78])));
-        assert_eq!(topology.rf_mode, Some(RfDeviceMode::Multi));
         assert_eq!(topology.routing, Some(CouplerRoutingPolicy::Filter));
 
         let ip = Args::try_parse_from([
@@ -2340,14 +2322,17 @@ mod tests {
             "2:1",
         ])
         .expect("KNX/IP topology parses");
+
         let Command::Add { address, topology, .. } = ip.command else {
             panic!("add command expected");
         };
+
         let topology = topology.to_draft(address).expect("KNX/IP topology lowers");
         assert_eq!(topology.domain, Some(DomainAddress::Ip([224, 0, 23, 12])));
         assert_eq!(topology.ip_line.expect("IP line values exist").project_installation_id.encode(), 0x02A3);
         assert!(validate_ip_configuration_ownership(&topology, &IpConfigurationMode::Tool).is_ok());
         assert!(validate_ip_configuration_ownership(&topology, &IpConfigurationMode::Custom).is_err());
+
         let ip = topology.ip.expect("IP device values exist");
         assert!(matches!(ip.assignment, IpAssignment::Fixed { address: [192, 0, 2, 10], .. }));
         assert_eq!(ip.security.expect("IP Secure policy exists").tunnelling_users[0].address_index, 1);

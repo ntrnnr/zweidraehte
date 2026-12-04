@@ -240,15 +240,14 @@ pub async fn compare_device<D: DeviceManagement>(
     // length is demanded beforehand: a comparison sends nothing long, and
     // reads as much at a time as the way to the device carries.
     let mut bounded =
-        path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device.max_apdu, false);
+        path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device, false)
+            .telling_per_connection_only();
     let result = compare(&mut bounded, request, state).await;
-    let coupler_lengths = bounded.take_reported();
 
     // A failed comparison leaves the device's connection closed, as a
     // completed one does.
-    if result.is_err() && device.is_connected() {
-        let _ = device.disconnect().await;
-    }
+    bounded.close_after(result.is_err()).await;
+    let coupler_lengths = bounded.take_reported();
 
     super::TaskOutcome { result, coupler_lengths }
 }

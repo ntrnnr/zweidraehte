@@ -164,6 +164,20 @@ impl DeviceManagement for Recording {
         Ok(vec![0])
     }
 
+    async fn set_rf_coupler_frames(
+        &mut self,
+        _coupler: zweidraehte_proto::address::IndividualAddress,
+        _unicast: Option<crate::access::RfFrames>,
+        _broadcast: Option<crate::access::RfFrames>,
+    ) -> AccessResult<()> {
+        unreachable!("a procedure tells no coupler")
+    }
+
+    async fn keep_fast_reception(&mut self, seconds: u8, _credential: &Credential) -> AccessResult<()> {
+        self.calls.push(format!("fast reception {seconds}"));
+        Ok(())
+    }
+
     async fn restart(&mut self) -> AccessResult<()> {
         self.calls.push("restart".into());
 
@@ -1046,6 +1060,97 @@ fn a_disconnect_inside_a_procedure_closes_a_connection_the_caller_opened() {
     // The procedure's connect reuses the caller's connection; its
     // disconnect ends it, and the comparison connects anew.
     assert_eq!(device.calls, ["connect", "disconnect", "connect", "read Index(0) pid 15 1+1"]);
+}
+
+/// A procedure run without a task opens its own connections, and a slow
+/// receiver is owed the same around them as around a task's: the request
+/// to receive fast before each, and the time to stay awake after it.
+#[test]
+fn a_procedure_run_without_a_task_keeps_a_slow_receiver_awake() {
+    use zweidraehte_ets_files::schema::{LdCtrlConnect, LdCtrlDisconnect};
+
+    let controls = || {
+        vec![
+            LoadControl::LdCtrlConnect(LdCtrlConnect::default()),
+            LoadControl::LdCtrlDisconnect(LdCtrlDisconnect::default()),
+        ]
+    };
+    let profile = profile("MV-07B0");
+    let run = |receives_slowly: bool| {
+        let mut device = Recording::default();
+        futures_lite_block_on(execute(
+            &procedure(controls()),
+            &mut Image::new(),
+            &profile,
+            &PropertyTypes::default(),
+            &mut device,
+            ExecutionOptions { receives_slowly, ..Default::default() },
+        ))
+        .expect("the procedure runs");
+        device.calls
+    };
+
+    assert_eq!(run(true), ["fast reception 30", "connect", "disconnect", "fast reception 5"]);
+    assert_eq!(run(false), ["connect", "disconnect"]);
+}
+
+/// The type of an RF device (RF medium object, PID 51) is written only
+/// where it changes, and then on a connection of its own without a
+/// transport connection: the open one is closed for it and opened again
+/// behind it.
+#[test]
+fn a_changed_rf_device_type_is_written_on_a_connection_of_its_own() {
+    use zweidraehte_ets_files::schema::{LdCtrlConnect, LdCtrlDeclarePropDesc, LdCtrlWriteProp};
+
+    let profile = profile("MV-07B0");
+    let run = |held: u8| {
+        let mut device = Recording::default();
+
+        // The device has no IO list; its objects are found by their types.
+        for index in 0..12 {
+            device.properties.insert((index, 1), vec![0, if index == 9 { 19 } else { 0x50 }]);
+        }
+
+        device.properties.insert((9, 51), vec![held]);
+
+        let write = LdCtrlWriteProp {
+            obj_type: Some(19),
+            prop_id: 51,
+            verify: true,
+            inline_data: Some("01".into()),
+            ..Default::default()
+        };
+        let declared = LdCtrlDeclarePropDesc {
+            obj_type: Some(19),
+            prop_id: 51,
+            prop_type: "PDT_GENERIC_01".into(),
+            ..Default::default()
+        };
+        let controls = vec![
+            LoadControl::LdCtrlConnect(LdCtrlConnect::default()),
+            LoadControl::LdCtrlDeclarePropDesc(declared),
+            LoadControl::LdCtrlWriteProp(write),
+        ];
+        futures_lite_block_on(execute(
+            &procedure(controls),
+            &mut Image::new(),
+            &profile,
+            &PropertyTypes::default(),
+            &mut device,
+            ExecutionOptions::default(),
+        ))
+        .expect("the procedure runs");
+
+        let from = device.calls.iter().position(|call| call.ends_with("pid 51 1+1")).expect("the type is read");
+        device.calls.split_off(from)
+    };
+
+    assert_eq!(run(1), ["read Index(9) pid 51 1+1"]);
+
+    let changed = run(0);
+    assert_eq!(changed[..3], ["read Index(9) pid 51 1+1", "disconnect", "connect"]);
+    assert_eq!(changed.last().map(String::as_str), Some("connect"));
+    assert_eq!(changed[changed.len() - 3..changed.len() - 1], ["write Index(9) pid 51 1+1 01 true", "disconnect"]);
 }
 
 // ================================================================================

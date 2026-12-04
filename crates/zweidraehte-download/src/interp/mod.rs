@@ -26,7 +26,8 @@ use std::fmt;
 use zweidraehte_ets_files::schema::{LoadControl, OnError};
 
 use crate::access::{
-    AccessError, AccessErrorKind, AccessResult, ConnectionFacts, Credential, DeviceManagement, ObjectSelector,
+    AccessError, AccessErrorKind, AccessResult, ConnectionFacts, Credential, DeviceManagement, FastReception,
+    ObjectSelector,
 };
 use crate::image::Image;
 use crate::procedure::{Control, InternalAction, Procedure, ToleranceScope};
@@ -57,6 +58,7 @@ impl ExecutionErrorKind {
         match self {
             Self::Access(
                 AccessErrorKind::ResourceUnavailable
+                | AccessErrorKind::ValueVoid
                 | AccessErrorKind::WriteProtected
                 | AccessErrorKind::ResourceNotFound,
             ) => Some("ResourceNotFound"),
@@ -145,6 +147,11 @@ pub struct ExecutionOptions {
     /// octet first (`provider::Device::memory_little_endian`). A
     /// comparison of memory with a range reads its number so.
     pub memory_little_endian: bool,
+    /// Whether the device receives slowly in RF Multi
+    /// (`provider::Device::rf`): it is then asked to receive
+    /// fast around every connection the procedure opens. A task does that
+    /// for its own connections; this is for a procedure run without one.
+    pub receives_slowly: bool,
 }
 
 /// How a completed procedure left the device.
@@ -555,6 +562,9 @@ pub(crate) const COMPARED_KEPT: usize = 3;
 #[derive(Debug, Clone, Default)]
 pub struct Session {
     pub(crate) connection: Connection,
+    /// Receiver timing for standalone [`execute`] calls. An enclosing task can
+    /// instead manage wake-up around its own connections.
+    pub(crate) reception: FastReception,
     /// Declared or discovered property descriptions, under
     /// [`Session::descriptor_key`].
     pub(crate) descriptors: HashMap<(ObjectSelector, u16), Descriptor>,
@@ -765,7 +775,9 @@ impl<D: DeviceManagement> Target<'_, D> {
             self.device.delay(milliseconds).await;
         }
 
+        self.session.reception.wake(self.device, &self.session.credential, None).await;
         let facts = self.device.connect(false, &self.session.credential).await?;
+        self.session.reception.opened(&self.session.credential);
         self.session.connection = Connection::Open(facts);
 
         // A connection is open for its user only once the device has
@@ -776,6 +788,27 @@ impl<D: DeviceManagement> Target<'_, D> {
             let _ = self.disconnect().await;
 
             return Err(error);
+        }
+
+        Ok(facts)
+    }
+
+    /// Open a connection in the middle of a procedure, with or without a
+    /// transport connection, under the session's credential. It is
+    /// secured like the one it replaces and owes nothing else: the device
+    /// is known, and no access level is asked for.
+    pub(crate) async fn reopen(&mut self, connectionless: bool) -> Outcome<ConnectionFacts> {
+        self.session.reception.wake(self.device, &self.session.credential, None).await;
+        let facts = self.device.connect(connectionless, &self.session.credential).await?;
+        self.session.reception.opened(&self.session.credential);
+        self.session.connection = Connection::Open(facts);
+
+        if self.session.is_secure()
+            && let Err(error) = self.device.synchronize().await
+        {
+            let _ = self.disconnect().await;
+
+            return Err(error.into());
         }
 
         Ok(facts)
@@ -821,7 +854,9 @@ impl<D: DeviceManagement> Target<'_, D> {
         // A device still restarting keeps its wait: nothing is open.
         if self.session.is_connected() {
             self.session.connection = Connection::Closed;
-            self.device.disconnect().await?;
+            let closed = self.device.disconnect().await;
+            self.session.reception.release(self.device).await;
+            closed?;
         }
 
         self.session.scanned_types.clear();
@@ -964,6 +999,7 @@ pub async fn execute<D: DeviceManagement>(
     session.quirks = options.quirks;
     session.individual_address = options.individual_address;
     session.memory_little_endian = options.memory_little_endian;
+    session.reception = FastReception::of(options.receives_slowly);
 
     if let Some(facts) = options.connection {
         session.connected(facts);

@@ -193,6 +193,15 @@ pub struct Hardware2Program {
     /// [`CouplerCapability::parse_list`].
     #[serde(rename = "@CouplerCapabilities", default, skip_serializing_if = "String::is_empty")]
     pub coupler_capabilities: String,
+    /// `Hardware2Program/@RFRxCapabilities`: how the device receives on RF
+    /// (`Ready`, `ReadyFast`, `Slow`). Schema 20 writes it on the hardware
+    /// ([`Hardware::rf_rx_capabilities`]), later schemas on each relation.
+    #[serde(rename = "@RFRxCapabilities", default, skip_serializing_if = "Option::is_none")]
+    pub rf_rx_capabilities: Option<String>,
+    /// `Hardware2Program/@RFTxCapabilities`: how the device sends on RF
+    /// (`Ready`, `ReadyFast`, `ReadyFastSlow`).
+    #[serde(rename = "@RFTxCapabilities", default, skip_serializing_if = "Option::is_none")]
+    pub rf_tx_capabilities: Option<String>,
     /// Ordered application-program references. The first reference is AP1 and
     /// an optional second reference is AP2. The relation decides, not
     /// `Hardware/@HasApplicationProgram2`: catalogue hardware binds a second
@@ -221,6 +230,8 @@ impl Default for Hardware2Program {
             id: String::new(),
             medium_types: "MT-0".to_string(),
             coupler_capabilities: String::new(),
+            rf_rx_capabilities: None,
+            rf_tx_capabilities: None,
             application_program_refs: vec![ApplicationProgramRef::default()],
             loaded_image: None,
             check_sums: None,
@@ -311,6 +322,99 @@ pub struct FactoryImage {
     pub check_sums: Option<String>,
 }
 
+// ================================================================================
+// What hardware is as an RF device
+// ================================================================================
+
+/// How hardware receives on RF (`RFRxCapabilities`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum RfReception {
+    /// RF Ready frames only.
+    Ready,
+    /// RF Ready frames and the fast frames of RF Multi.
+    ReadyFast,
+    /// The slow frames of RF Multi only, while it runs: a tool asks such
+    /// a device to receive fast before it talks to it.
+    Slow,
+}
+
+/// How hardware sends on RF (`RFTxCapabilities`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum RfTransmission {
+    Ready,
+    /// Written by schemas 20 and 21 only.
+    ReadyFast,
+    ReadyFastSlow,
+}
+
+/// What a relation's hardware is as an RF device.
+///
+/// The two capabilities are the relation's since schema 21 and the
+/// hardware's in schema 20; no document writes both. Hardware of any
+/// medium may name them, and most hardware names none.
+// TODO: schemas before 20 say it as `Hardware/@RFDeviceMode` and
+// `@RuntimeUnidirectional`. No known product sets the first, so such
+// hardware reads as naming no capability.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
+pub struct RfCapabilities {
+    pub receives: Option<RfReception>,
+    pub sends: Option<RfTransmission>,
+    /// The relation's first program is an RF Multi program: some hardware
+    /// of the document uses it, as first or second program, and receives
+    /// or sends other than `Ready`. It is a fact of the program, so two
+    /// relations of one program agree on it whatever their own hardware
+    /// says.
+    pub multi_program: bool,
+}
+
+impl RfCapabilities {
+    /// What `relation` of `hardware` names, without the program's fact.
+    ///
+    /// Both attributes are closed enumerations of the schema, so a name
+    /// other than theirs is read as an absent attribute.
+    fn named(hardware: &Hardware, relation: &Hardware2Program) -> Self {
+        let receives = relation.rf_rx_capabilities.as_deref().or(hardware.rf_rx_capabilities.as_deref());
+        let sends = relation.rf_tx_capabilities.as_deref().or(hardware.rf_tx_capabilities.as_deref());
+
+        Self {
+            receives: receives.and_then(|name| match name {
+                "Ready" => Some(RfReception::Ready),
+                "ReadyFast" => Some(RfReception::ReadyFast),
+                "Slow" => Some(RfReception::Slow),
+                _ => None,
+            }),
+            sends: sends.and_then(|name| match name {
+                "Ready" => Some(RfTransmission::Ready),
+                "ReadyFast" => Some(RfTransmission::ReadyFast),
+                "ReadyFastSlow" => Some(RfTransmission::ReadyFastSlow),
+                _ => None,
+            }),
+            multi_program: false,
+        }
+    }
+
+    /// The hardware receives the slow frames of RF Multi only.
+    pub fn receives_slowly(&self) -> bool {
+        self.receives == Some(RfReception::Slow)
+    }
+
+    /// The hardware is an RF Multi device: it names a capability and does
+    /// not send `Ready`.
+    ///
+    /// This is the device's own fact, where [`Self::multi_program`] is
+    /// its program's. They differ for hardware that receives other than
+    /// `Ready` and sends `Ready`.
+    pub fn is_multi_device(&self) -> bool {
+        (self.receives.is_some() || self.sends.is_some()) && self.sends != Some(RfTransmission::Ready)
+    }
+
+    /// The hardware makes every program it uses an RF Multi program.
+    fn makes_multi_program(&self) -> bool {
+        self.receives.is_some_and(|receives| receives != RfReception::Ready)
+            || self.sends.is_some_and(|sends| sends != RfTransmission::Ready)
+    }
+}
+
 /// One validated, ordered `Hardware2Program` AP1/AP2 relation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardwareApplicationProgramPairing {
@@ -331,6 +435,8 @@ pub struct HardwareApplicationProgramPairing {
     /// IP side. A tool manages an IP configuration only for hardware that
     /// says so, whatever the mask of its program.
     pub is_ip_enabled: bool,
+    /// What the hardware is as an RF device.
+    pub rf: RfCapabilities,
     /// `Hardware2Program/@CouplerCapabilities`, absent read as none.
     pub coupler_capabilities: Vec<CouplerCapability>,
     /// The factory image of the bound programs. It need not be this
@@ -477,6 +583,24 @@ impl HardwareKnx {
         self.manufacturer_data.manufacturer.hardware.hardware.iter().find(|hardware| hardware.id == hardware_id)
     }
 
+    /// What `relation` of `hardware` is as an RF device, with whether
+    /// `application_program_id` is an RF Multi program of this document.
+    pub(crate) fn rf_capabilities(
+        &self,
+        hardware: &Hardware,
+        relation: &Hardware2Program,
+        application_program_id: &str,
+    ) -> RfCapabilities {
+        let multi_program = self.manufacturer_data.manufacturer.hardware.hardware.iter().any(|hardware| {
+            hardware.hardware2programs.hardware2programs.iter().any(|relation| {
+                relation.application_program_refs.iter().any(|program| program.ref_id == application_program_id)
+                    && RfCapabilities::named(hardware, relation).makes_multi_program()
+            })
+        });
+
+        RfCapabilities { multi_program, ..RfCapabilities::named(hardware, relation) }
+    }
+
     /// Resolve one selected AP1 through the ordered references in
     /// `Hardware.xml`.
     ///
@@ -544,6 +668,7 @@ impl HardwareKnx {
                     is_power_line_repeater: hardware.is_power_line_repeater.unwrap_or(false),
                     is_rf_retransmitter: hardware.is_rf_retransmitter.unwrap_or(false),
                     is_ip_enabled: hardware.is_ip_enabled.unwrap_or(false),
+                    rf: self.rf_capabilities(hardware, relation, application_program_id),
                     coupler_capabilities: CouplerCapability::parse_list(&relation.coupler_capabilities),
                     factory_image: None,
                 });
@@ -913,6 +1038,39 @@ mod tests {
 
             assert_eq!(pairing.is_rf_retransmitter, can, "{attribute}");
             assert!(document.hardware("M-00FA_H-1").is_some() && document.hardware("M-00FA_H-2").is_none());
+        }
+    }
+
+    /// The relation says how its device receives and sends on RF, and the
+    /// hardware does where the schema writes it there. Only `Slow` is
+    /// slow; a device that names a capability is an RF Multi device unless
+    /// it sends `Ready`; and a program is an RF Multi program as soon as
+    /// either side is other than `Ready`.
+    #[test]
+    fn the_pairing_reports_what_its_hardware_is_on_rf() {
+        for (on_hardware, on_relation, slowly, multi_device, multi_program) in [
+            ("", "", false, false, false),
+            ("", r#" RFRxCapabilities="Slow""#, true, true, true),
+            (r#" RFRxCapabilities="Slow""#, "", true, true, true),
+            ("", r#" RFRxCapabilities="ReadyFast""#, false, true, true),
+            ("", r#" RFRxCapabilities="Ready" RFTxCapabilities="ReadyFastSlow""#, false, true, true),
+            ("", r#" RFRxCapabilities="Ready" RFTxCapabilities="Ready""#, false, false, false),
+            ("", r#" RFRxCapabilities="ReadyFast" RFTxCapabilities="Ready""#, false, false, true),
+            ("", r#" RFTxCapabilities="Ready""#, false, false, false),
+        ] {
+            let xml = format!(
+                r#"<KNX {ROOT}><ManufacturerData><Manufacturer RefId="M-00FA"><Hardware><Hardware Id="M-00FA_H-1" Name="Hardware" SerialNumber="1" VersionNumber="1" HasIndividualAddress="true" HasApplicationProgram="true"{on_hardware}><Products><Product Id="M-00FA_H-1_P-1" Text="Fixture" OrderNumber="F-1" IsRailMounted="false" DefaultLanguage="en-US"/></Products><Hardware2Programs><Hardware2Program Id="M-00FA_H-1_HP-1" MediumTypes="MT-2"{on_relation}><ApplicationProgramRef RefId="{AP1}"/></Hardware2Program></Hardware2Programs></Hardware></Hardware></Manufacturer></ManufacturerData></KNX>"#
+            );
+            let document: HardwareKnx = crate::xml::from_str(&xml).expect("hardware fixture parses");
+
+            let pairing = document
+                .resolve_application_program_pairing(AP1, None)
+                .expect("the relation resolves")
+                .expect("the relation binds the program");
+
+            assert_eq!(pairing.rf.receives_slowly(), slowly, "{on_hardware}{on_relation}");
+            assert_eq!(pairing.rf.is_multi_device(), multi_device, "{on_hardware}{on_relation}");
+            assert_eq!(pairing.rf.multi_program, multi_program, "{on_hardware}{on_relation}");
         }
     }
 

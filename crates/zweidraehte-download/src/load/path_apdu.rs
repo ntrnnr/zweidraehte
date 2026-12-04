@@ -9,6 +9,9 @@
 //! [`Bounded`] wraps a task's device access and applies the bound to every
 //! connection the task opens, so no stage has to remember it.
 //!
+//! The same wrapper keeps a device that receives slowly in RF Multi
+//! listening around each connection ([`FastReception`]).
+//!
 //! A connection of long frames may still turn out to carry less than it
 //! was opened for: something on the way drops what it cannot pass on, and
 //! the tool sees its request go unanswered. An extended memory or property
@@ -28,12 +31,13 @@ use zweidraehte_ets_files::MasterData;
 use zweidraehte_proto::address::IndividualAddress;
 
 use crate::access::{
-    AccessError, AccessErrorKind, AccessResult, ConnectionFacts, Credential, DeviceManagement, MemorySpace,
-    ObjectSelector, PropertyDescription,
+    AccessError, AccessErrorKind, AccessResult, ConnectionFacts, Credential, DeviceManagement, FastReception,
+    MediaCoupler, MemorySpace, ObjectSelector, PropertyDescription, RfFrames,
 };
 use crate::interp::{PropertyTypes, Session, Target};
 use crate::path::PathCoupler;
 use crate::profile::{DeviceProfile, ResourceName};
+use crate::provider::Device;
 
 /// The APDU length of a standard frame, which every coupler passes on.
 const STANDARD_APDU: u16 = 15;
@@ -112,6 +116,20 @@ pub(super) struct Bounded<'a, D> {
     /// Reduced service APDU limit after fallback. Unset while the negotiated size is
     /// still in use.
     shortened: Option<u16>,
+    /// Fast-reception timing state for the target device.
+    reception: FastReception,
+    /// The media coupler the tool reaches an RF device through, and what
+    /// the device's hardware says of the frames it hears: the coupler is
+    /// told before each bounded connection.
+    media: Option<MediaCoupler>,
+    rf: zweidraehte_ets_files::schema::RfCapabilities,
+    /// Whether this task has already opened a bounded transport connection. The
+    /// first such connection configures the couplers for the task. Earlier
+    /// connectionless requests do not count.
+    connected_before: bool,
+    /// Whether the task tells the coupler for itself at all, beside what
+    /// each connection tells it.
+    tells_for_task: bool,
 }
 
 impl<'a, D: DeviceManagement> Bounded<'a, D> {
@@ -119,14 +137,16 @@ impl<'a, D: DeviceManagement> Bounded<'a, D> {
         inner: &'a mut D,
         couplers: &'a [PathCoupler],
         master_data: &'a MasterData,
-        ceiling: Option<u16>,
+        device: &Device,
         by_radio: bool,
     ) -> Self {
         Self {
             inner,
             couplers,
             master_data,
-            ceiling,
+            // The project's ceiling for the device holds whatever the
+            // path carries.
+            ceiling: device.max_apdu,
             // What the project already knows a coupler to pass on is not
             // asked for again. A length no frame can have is no knowledge.
             lengths: couplers
@@ -141,6 +161,80 @@ impl<'a, D: DeviceManagement> Bounded<'a, D> {
             bound: true,
             carried: STANDARD_APDU,
             shortened: None,
+            reception: FastReception::of(device.rf.receives_slowly()),
+            media: MediaCoupler::of(couplers, device, by_radio),
+            rf: device.rf,
+            connected_before: false,
+            tells_for_task: true,
+        }
+    }
+
+    /// A task that tells a media coupler only what each of its
+    /// connections tells it: a comparison, which reads a device as the
+    /// load before it left the coupler.
+    pub(super) fn telling_per_connection_only(mut self) -> Self {
+        self.tells_for_task = false;
+        self
+    }
+
+    /// The media coupler on the way to the device, if there is one.
+    pub(super) fn media_coupler(&self) -> Option<MediaCoupler> {
+        self.media
+    }
+
+    /// Open a connection with `credential`. Use `known_by` to wake a slow receiver
+    /// first. A secure device can require its key for the wake request even when the
+    /// subsequent connection uses plaintext.
+    async fn open(
+        &mut self,
+        connectionless: bool,
+        credential: &Credential,
+        known_by: &Credential,
+    ) -> AccessResult<ConnectionFacts> {
+        // A bounded connection is a task's own: the media coupler is told
+        // how to send to this device before it, and passes the command
+        // that wakes a slow receiver. The session that configures a
+        // device's address is not bounded and tells the coupler itself.
+        let media = self.media.filter(|_| self.bound);
+
+        if let Some(media) = &media {
+            let first = !connectionless && !std::mem::replace(&mut self.connected_before, true) && self.tells_for_task;
+            media.before_connection(self.inner, &self.rf, first).await?;
+        }
+
+        self.reception.wake(self.inner, known_by, media.as_ref()).await;
+        let mut facts = self.inner.connect(connectionless, credential).await?;
+        self.reception.opened(known_by);
+
+        if self.bound
+            && let Some(passed) = self.path_bound(facts.max_apdu).await
+        {
+            facts.max_apdu = facts.max_apdu.min(self.inner.limit_apdu(passed));
+        }
+
+        self.carried = facts.max_apdu;
+        self.shortened = None;
+
+        Ok(facts)
+    }
+
+    /// Open a plain connection without a transport connection to a device
+    /// that holds the key of `known_by`.
+    pub(super) async fn connect_in_plain(&mut self, known_by: &Credential) -> AccessResult<ConnectionFacts> {
+        self.open(true, &Credential::Plain, known_by).await
+    }
+
+    /// Leave a slow receiver awake as it is when the open connection is
+    /// closed ([`FastReception::keep`]).
+    pub(super) fn keep_awake(&mut self) {
+        self.reception.keep();
+    }
+
+    /// Close the connection a task that failed left open, as a completed
+    /// task leaves none.
+    pub(super) async fn close_after(&mut self, failed: bool) {
+        if failed && self.inner.is_connected() {
+            let _ = self.disconnect().await;
         }
     }
 
@@ -343,7 +437,10 @@ pub(super) async fn routing_apdu_length<D: DeviceManagement>(
 fn absent(kind: AccessErrorKind) -> bool {
     matches!(
         kind,
-        AccessErrorKind::ResourceUnavailable | AccessErrorKind::WriteProtected | AccessErrorKind::ResourceNotFound
+        AccessErrorKind::ResourceUnavailable
+            | AccessErrorKind::ValueVoid
+            | AccessErrorKind::WriteProtected
+            | AccessErrorKind::ResourceNotFound
     )
 }
 
@@ -415,6 +512,19 @@ impl<D: DeviceManagement> DeviceManagement for Coupler<'_, D> {
         not_on_a_coupler()
     }
 
+    async fn set_rf_coupler_frames(
+        &mut self,
+        _: IndividualAddress,
+        _: Option<RfFrames>,
+        _: Option<RfFrames>,
+    ) -> AccessResult<()> {
+        not_on_a_coupler()
+    }
+
+    async fn keep_fast_reception(&mut self, _: u8, _: &Credential) -> AccessResult<()> {
+        not_on_a_coupler()
+    }
+
     async fn restart(&mut self) -> AccessResult<()> {
         not_on_a_coupler()
     }
@@ -450,23 +560,15 @@ impl<D: DeviceManagement> DeviceManagement for Coupler<'_, D> {
 
 impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
     async fn connect(&mut self, connectionless: bool, credential: &Credential) -> AccessResult<ConnectionFacts> {
-        let mut facts = self.inner.connect(connectionless, credential).await?;
-
-        if self.bound
-            && let Some(passed) = self.path_bound(facts.max_apdu).await
-        {
-            facts.max_apdu = facts.max_apdu.min(self.inner.limit_apdu(passed));
-        }
-
-        self.carried = facts.max_apdu;
-        self.shortened = None;
-
-        Ok(facts)
+        self.open(connectionless, credential, credential).await
     }
 
     async fn disconnect(&mut self) -> AccessResult<()> {
         self.shortened = None;
-        self.inner.disconnect().await
+        let closed = self.inner.disconnect().await;
+        self.reception.release(self.inner).await;
+
+        closed
     }
 
     fn carried_apdu(&self) -> Option<u16> {
@@ -570,6 +672,19 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
         read: bool,
     ) -> AccessResult<Vec<u8>> {
         self.inner.function_property(object, pid, data, read).await
+    }
+
+    async fn keep_fast_reception(&mut self, seconds: u8, credential: &Credential) -> AccessResult<()> {
+        self.inner.keep_fast_reception(seconds, credential).await
+    }
+
+    async fn set_rf_coupler_frames(
+        &mut self,
+        coupler: IndividualAddress,
+        unicast: Option<RfFrames>,
+        broadcast: Option<RfFrames>,
+    ) -> AccessResult<()> {
+        self.inner.set_rf_coupler_frames(coupler, unicast, broadcast).await
     }
 
     async fn restart(&mut self) -> AccessResult<()> {

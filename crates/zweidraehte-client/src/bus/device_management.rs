@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use zweidraehte_download::access::{
     AccessError, AccessErrorKind, AccessResult, ConnectionFacts, Credential, DeviceManagement, MemorySpace as Space,
-    ObjectSelector, PropertyDescription as Description,
+    ObjectSelector, PropertyDescription as Description, RfFrames,
 };
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::device::MaskFamily;
@@ -29,6 +29,10 @@ const SHORT_FRAME_APDU: u16 = 15;
 /// The longest APDU a device may claim in `PID_MAX_APDULENGTH`.
 const LONGEST_APDU: u16 = 254;
 
+/// The object type of the RF Medium object.
+const RF_MEDIUM_OBJECT: u16 = 19;
+/// The object type of the router object.
+const ROUTER_OBJECT: u16 = 6;
 /// Device control (device object PID 14) and its verify-mode bit.
 const DEVICE_CONTROL: u16 = 14;
 const VERIFY_MODE: u8 = 0x04;
@@ -266,9 +270,10 @@ fn access_error(error: BusError) -> AccessError {
         BusError::SecuritySyncTimeout => AccessErrorKind::NoSecureResponse,
         BusError::DeviceError(code) => match PropertyReturnCode::from(*code) {
             PropertyReturnCode::AccessReadOnly | PropertyReturnCode::AccessDenied => AccessErrorKind::WriteProtected,
-            PropertyReturnCode::AddressVoid
-            | PropertyReturnCode::DataVoid
-            | PropertyReturnCode::TemporarilyNotAvailable => AccessErrorKind::ResourceUnavailable,
+            PropertyReturnCode::DataVoid => AccessErrorKind::ValueVoid,
+            PropertyReturnCode::AddressVoid | PropertyReturnCode::TemporarilyNotAvailable => {
+                AccessErrorKind::ResourceUnavailable
+            }
             _ => AccessErrorKind::Failed,
         },
         _ => AccessErrorKind::Failed,
@@ -289,6 +294,21 @@ fn link_error(error: BusError) -> AccessError {
 
     if absent {
         error.kind = AccessErrorKind::DeviceNotFound;
+    }
+
+    error
+}
+
+/// Classify a missing reply, synchronization timeout or unacknowledged
+/// connectionless frame as an unanswered service. The bus cannot distinguish frame
+/// loss from a silent device.
+fn datagram_error(error: BusError) -> AccessError {
+    let unanswered =
+        matches!(error, BusError::Timeout | BusError::NegativeConfirmation | BusError::SecuritySyncTimeout);
+    let mut error = access_error(error);
+
+    if unanswered {
+        error.kind = AccessErrorKind::Unanswered;
     }
 
     error
@@ -693,6 +713,120 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         Ok(reply)
     }
 
+    /// Send the wake command to the RF Medium object using connectionless
+    /// management. A slow receiver can miss the command.
+    ///
+    /// Reuse the device's current connectionless link when available. Otherwise, a
+    /// secure credential requires a temporary session for synchronization and the
+    /// command. Close it before opening the next device link.
+    // TODO: RF Multi. A device on slow reception hears slow frames only.
+    // The bus has no interface or media coupler it could tell to send
+    // them, so this reaches a device only while it still receives fast.
+    async fn keep_fast_reception(&mut self, seconds: u8, credential: &Credential) -> AccessResult<()> {
+        self.keep_registered().await;
+
+        let property = property_address(
+            ObjectSelector::Type { object_type: RF_MEDIUM_OBJECT, occurrence: 0 },
+            pid::rf::RF_BIDIR_TIMEOUT,
+        )?;
+        let network = self.bus.network_management();
+        let own_session = credential.is_secure() && !self.is_connectionless();
+
+        if own_session {
+            let under = link_credential(credential)?;
+
+            network.close_session().await.map_err(access_error)?;
+
+            network.open_session_under(self.address, under).await.map_err(datagram_error)?;
+        }
+
+        let answer = network.function_property_command(self.address, property, &[seconds]).await;
+
+        if own_session {
+            let _ = network.close_session().await;
+        }
+
+        match answer.map_err(datagram_error)?.return_code {
+            0 => Ok(()),
+            code => Err(AccessError::new(
+                AccessErrorKind::ControlFailed,
+                format!("the device refused to keep receiving fast (return code {code:#04x})"),
+            )),
+        }
+    }
+
+    /// Set the RF coupler mode with a connectionless function-property command on
+    /// its router object. The payload contains a reserved byte, service 00h (write
+    /// mode), and a mode byte. Bits 0–2 select fast, slow, and RF Ready
+    /// transmission. Bits 3–5 select the corresponding receive formats. Slow
+    /// receivers reply fast. Broadcasts cannot use slow frames (AN186 2.3.3.3,
+    /// 2.3.3.4).
+    // The router object is the one of the RF side, the second, addressed
+    // by its type and instance. Unicast is written before broadcast.
+    // TODO: three couplers this does not serve. One without extended
+    // property services takes the command by the index of that object,
+    // which is looked up once. A secured one takes it under its tool key,
+    // after a synchronisation. One with an access key takes it on a
+    // transport connection that was authorized with the key.
+    // TODO: none of this has met a coupler; what one without the control
+    // answers is to be seen on one.
+    async fn set_rf_coupler_frames(
+        &mut self,
+        coupler: IndividualAddress,
+        unicast: Option<RfFrames>,
+        broadcast: Option<RfFrames>,
+    ) -> AccessResult<()> {
+        const SENDS_FAST: u8 = 0x01;
+        const SENDS_SLOW: u8 = 0x02;
+        const SENDS_READY: u8 = 0x04;
+        const HEARS_FAST: u8 = 0x08;
+        const HEARS_READY: u8 = 0x20;
+        self.keep_registered().await;
+
+        let controls = [
+            (pid::router::RF_MULTI_UNICAST_CONTROL, unicast),
+            // A broadcast is never sent slowly.
+            (
+                pid::router::RF_MULTI_BROADCAST_CONTROL,
+                broadcast.map(|frames| match frames {
+                    RfFrames::Slow => RfFrames::Fast,
+                    other => other,
+                }),
+            ),
+        ];
+
+        for (control, frames) in controls {
+            let Some(frames) = frames else { continue };
+
+            let mode = match frames {
+                RfFrames::Ready => SENDS_READY | HEARS_READY,
+                RfFrames::Fast => SENDS_FAST | HEARS_FAST,
+                RfFrames::Slow => SENDS_SLOW | HEARS_FAST,
+            };
+
+            let property =
+                property_address(ObjectSelector::Type { object_type: ROUTER_OBJECT, occurrence: 1 }, control)?;
+
+            let answer = self
+                .bus
+                .network_management()
+                .function_property_command(coupler, property, &[0x00, 0x00, mode])
+                .await
+                .map_err(access_error)?;
+            if answer.return_code != 0 {
+                return Err(AccessError::new(
+                    AccessErrorKind::ResourceUnavailable,
+                    format!(
+                        "coupler {coupler} did not take the RF frame control (return code {:#04x})",
+                        answer.return_code
+                    ),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
     async fn restart(&mut self) -> AccessResult<()> {
         self.connection()?.restart().await.map_err(access_error)
     }
@@ -815,6 +949,7 @@ mod tests {
         );
         assert_eq!(kind(BusError::DeviceError(0xFB)), AccessErrorKind::WriteProtected);
         assert_eq!(kind(BusError::DeviceError(0xFD)), AccessErrorKind::ResourceUnavailable);
+        assert_eq!(kind(BusError::DeviceError(0xF8)), AccessErrorKind::ValueVoid);
         assert_eq!(kind(BusError::VerifyMismatch { address: 0x4000 }), AccessErrorKind::VerificationMismatch);
         assert_eq!(kind(BusError::SecuritySyncTimeout), AccessErrorKind::NoSecureResponse);
         assert_eq!(kind(BusError::Timeout), AccessErrorKind::Failed);

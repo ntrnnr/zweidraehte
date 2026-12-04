@@ -59,9 +59,11 @@ pub(super) fn communication_path(
             features: CouplerFeatures {
                 ip_system_broadcast: options.supports_ip_system_broadcast().value,
                 extended_property_services: options.supports_extended_property_services().value,
-                // TODO: RF Multi, from the hardware's RF transmit
-                // capabilities; it only matters to RF Multi switching.
-                rf_multi: false,
+                // An RF Multi coupler is one whose hardware sends other
+                // than RF Ready frames.
+                rf_multi: product.hardware_rf().is_some_and(|rf| {
+                    rf.sends.is_some_and(|sends| sends != zweidraehte_ets_files::schema::RfTransmission::Ready)
+                }),
                 secure_sbc: options.is_secure_enabled().value,
             },
             tool_key: router.device().key_material().tool_key().copied(),

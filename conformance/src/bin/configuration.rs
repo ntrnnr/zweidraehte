@@ -327,6 +327,19 @@ impl DeviceManagement for Recording<'_> {
         self.inner.function_property(object, pid, data, read).await
     }
 
+    async fn keep_fast_reception(&mut self, seconds: u8, credential: &Credential) -> AccessResult<()> {
+        self.inner.keep_fast_reception(seconds, credential).await
+    }
+
+    async fn set_rf_coupler_frames(
+        &mut self,
+        coupler: IndividualAddress,
+        unicast: Option<zweidraehte_download::access::RfFrames>,
+        broadcast: Option<zweidraehte_download::access::RfFrames>,
+    ) -> AccessResult<()> {
+        self.inner.set_rf_coupler_frames(coupler, unicast, broadcast).await
+    }
+
     async fn restart(&mut self) -> AccessResult<()> {
         self.services.push(Service::Restart);
         self.inner.restart().await
@@ -3927,7 +3940,7 @@ impl NetworkLine {
         match self {
             Self::Rf => {
                 let domain = RF_PROJECT_DOMAIN.map(|octet| format!("{octet:02X}")).join(":");
-                (format!("medium rf\n        domain \"{domain}\""), "rf_mode ready")
+                (format!("medium rf\n        domain \"{domain}\""), "")
             }
             Self::Ip => (
                 format!("medium ip\n        domain \"{IP_PROJECT_MULTICAST}\"\n        project_installation_id 1.0"),

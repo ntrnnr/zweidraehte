@@ -105,13 +105,8 @@ pub async fn unload_device<D: DeviceManagement, N: NetworkConfiguration, C: Load
     // The unload's connections are bounded by the path as a load's are.
     // TODO: a tool in the device's own RF domain; the request names no
     // interface domain.
-    let mut bounded = super::path_apdu::Bounded::new(
-        device,
-        &request.path.couplers,
-        request.master_data,
-        request.device.max_apdu,
-        false,
-    );
+    let mut bounded =
+        super::path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device, false);
 
     // A device left with a tool key is unloaded securely, in frames the
     // way to it has to carry.
@@ -125,14 +120,10 @@ pub async fn unload_device<D: DeviceManagement, N: NetworkConfiguration, C: Load
         Err(error) => Err(error),
     };
 
-    record.coupler_lengths = bounded.take_reported();
-
     // A failed unload leaves the device's connection closed, as a completed
     // one does.
-    if result.is_err() && device.is_connected() {
-        let _ = device.disconnect().await;
-    }
-
+    bounded.close_after(result.is_err()).await;
+    record.coupler_lengths = bounded.take_reported();
     record.ended(result)
 }
 
@@ -283,15 +274,16 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
 
         // The address goes back by broadcast, through couplers opened for
         // ordinary broadcasts only: the unloaded device keeps its domain.
+        // They are opened once the device's own part is over, and closed
+        // whatever comes of the broadcast.
         let path = request.path.for_broadcast(false);
+        let mut opened = false;
+        let broadcast_path = path.opens_any().then_some(&path);
+        let reset =
+            reset_address(&mut target, network, restarted, ip, broadcast_path, &mut opened, &mut || unloaded(state))
+                .await;
 
-        if path.opens_any() {
-            network.open_path(&path).await?;
-        }
-
-        let reset = reset_address(&mut target, network, restarted, ip, &mut || unloaded(state)).await;
-
-        if path.opens_any() {
+        if opened {
             let _ = network.close_path().await;
         }
 
@@ -350,6 +342,8 @@ async fn reset_address<D: DeviceManagement, N: NetworkConfiguration>(
     network: &mut N,
     restarted: bool,
     ip: bool,
+    broadcast_path: Option<&crate::path::OpenedPath>,
+    opened: &mut bool,
     device_done: &mut dyn FnMut(),
 ) -> Result<(), LoadError> {
     // The procedure may have ended its connection.
@@ -392,12 +386,24 @@ async fn reset_address<D: DeviceManagement, N: NetworkConfiguration>(
 
             target.device.disconnect().await?;
             device_done();
+
+            if let Some(path) = broadcast_path {
+                network.open_path(path).await?;
+                *opened = true;
+            }
+
             network.write_address_by_serial(serial, unloaded, None).await?;
         }
         None => {
             enter_programming_mode(target).await?;
             target.device.disconnect().await?;
             device_done();
+
+            if let Some(path) = broadcast_path {
+                network.open_path(path).await?;
+                *opened = true;
+            }
+
             network.write_address(unloaded).await?;
             network.restart_device(unloaded).await?;
 

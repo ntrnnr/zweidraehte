@@ -89,6 +89,8 @@ impl HardwareGenerator {
                         id: h2p_id,
                         medium_types: medium_type_from_mask(app.device.mask_version.as_u16()).to_string(),
                         coupler_capabilities: String::new(),
+                        rf_rx_capabilities: None,
+                        rf_tx_capabilities: None,
                         application_program_refs: vec![ApplicationProgramRef { ref_id: app_id }],
                         loaded_image: None,
                         check_sums: None,

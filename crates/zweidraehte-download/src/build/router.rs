@@ -32,12 +32,107 @@ pub(super) fn add_router_config_data(context: &mut Context<'_>) -> Result<(), Bu
     }
 
     configure_coupling(context)?;
+    start_rf_multi(context);
 
     // A security proxy's firewall comes last: it goes before the first
-    // completed load, which the coupling above may have appended.
+    // completed load, which the steps above may have appended.
     super::tables::proxy::set_firewall(context);
 
     Ok(())
+}
+
+/// The RF medium object (type 19) and the property that says how an RF
+/// media coupler works in RF Multi.
+const RF_MEDIUM: u16 = 19;
+const RF_MULTI_COUPLING: u16 = 78;
+
+/// Whether the device is an RF media coupler: its product declares one of
+/// the RF coupler capabilities. Hardware of a coupler mask that declares
+/// none (a retransmitter, say) couples nothing.
+pub(super) fn is_rf_media_coupler(context: &Context<'_>) -> bool {
+    context.input.device.applications.first().is_some_and(|first| {
+        first.coupler_capabilities.iter().any(|capability| {
+            matches!(
+                capability,
+                CouplerCapability::RfReady | CouplerCapability::RfMultiFast | CouplerCapability::RfMultiSlow
+            )
+        })
+    })
+}
+
+/// Configure an RF Multi media coupler to use RF Multi coupling mode.
+///
+/// It is a media coupler by what its product declares (one of the RF
+/// coupler capabilities) and an RF Multi device by what its hardware
+/// sends, on an RF line. The write follows the last load of a router
+/// object; a procedure that loads none gets both router objects unloaded
+/// and loaded around it.
+// The value is 1 for every such coupler, whatever it declares: it
+// couples the fast frames of RF Multi and repeats nothing slowly, as a
+// tool that gives it no slow tables has to ask of it. AN186 (2.3.3.2)
+// names only 0, RF Ready only, and 3, fast and slow, for this property.
+// TODO: 3 for a coupler that is given slow tables, once a project can
+// describe them; and whether a coupler takes 1 at all is a question for
+// a device.
+fn start_rf_multi(context: &mut Context<'_>) {
+    let on_rf = matches!(context.device().topology.domain_address, Some(zweidraehte_project::DomainAddress::Rf(_)));
+    if !is_rf_media_coupler(context) || !on_rf || !context.device().rf.is_multi_device() {
+        return;
+    }
+
+    let Some(procedure) = context.procedure.as_mut() else { return };
+
+    let write = control(LoadControl::LdCtrlWriteProp(LdCtrlWriteProp {
+        obj_type: Some(RF_MEDIUM),
+        occurrence: Some(0),
+        prop_id: RF_MULTI_COUPLING,
+        start_element: Some(1),
+        count: Some(1),
+        verify: true,
+        inline_data: Some("01".into()),
+        ..Default::default()
+    }));
+    let last_load = procedure.find_last(
+        |c| matches!(c.as_record(), Some(LoadControl::LdCtrlLoad(load)) if load.lsm_idx.is_none() && load.obj_type == Some(ROUTER)),
+    );
+
+    match last_load {
+        Some(mut cursor) => {
+            cursor.advance();
+            procedure.insert(&mut cursor, write);
+        }
+        None => {
+            // The primary object is named without an occurrence, the
+            // secondary as occurrence 1.
+            let objects = [None, Some(1)];
+
+            for occurrence in objects {
+                procedure.append(control(LoadControl::LdCtrlUnload(LdCtrlUnload {
+                    obj_type: Some(ROUTER),
+                    occurrence,
+                    ..Default::default()
+                })));
+            }
+
+            for occurrence in objects {
+                procedure.append(control(LoadControl::LdCtrlLoad(LdCtrlLoad {
+                    obj_type: Some(ROUTER),
+                    occurrence,
+                    ..Default::default()
+                })));
+            }
+
+            procedure.append(write);
+
+            for occurrence in objects {
+                procedure.append(control(LoadControl::LdCtrlLoadCompleted(LdCtrlLoadCompleted {
+                    obj_type: Some(ROUTER),
+                    occurrence,
+                    ..Default::default()
+                })));
+            }
+        }
+    }
 }
 
 /// Coupler type inferred from the device's position in the topology.

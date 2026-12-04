@@ -36,8 +36,8 @@ pub use encode::{encode, encode_in};
 pub use installation::{
     EncodedConfiguration, EncodedParameter, GroupFilterConfiguration, InstallationConfiguration, MaterializedModule,
     MaterializedModuleArgument, MembershipRole, NetSecurityPolicy, ObjectMembership, ProcedureParameter,
-    ProcedureParameterValue, SecurityIntent, SegmentCouplerConfiguration, ToolManagedIpConfiguration,
-    TopologyConfiguration,
+    ProcedureParameterValue, RfMultiAcknowledgers, RfMultiCoupling, RfMultiTables, SecurityIntent,
+    SegmentCouplerConfiguration, ToolManagedIpConfiguration, TopologyConfiguration,
 };
 pub use security::{
     CouplerSide, GroupObjectProtection, GroupObjectSecurity, ProxiedGroup, ProxyFirewall,
@@ -92,6 +92,11 @@ pub struct Device {
     // TODO: settle a second application's product too; no compared
     // product with a second application is refused.
     pub programmability: crate::Programmability,
+    /// RF capabilities declared by the product hardware. An RF Multi program enables
+    /// the corresponding image writes. Before connecting to a slow receiver, the
+    /// task requests fast reception
+    /// ([`crate::access::DeviceManagement::keep_fast_reception`]).
+    pub rf: zweidraehte_ets_files::schema::RfCapabilities,
     /// The rules that say which quirks this device has. Every device gets
     /// the shipped ones; a caller that knows better replaces or empties
     /// them before a task.
@@ -259,6 +264,7 @@ impl Device {
             selectors: encoded.procedure_parameters.clone(),
             keys,
             programmability: crate::Programmability::of(product, mask),
+            rf: product.hardware_rf().unwrap_or_default(),
             quirks: crate::QuirkCatalog::shipped(),
         })
     }

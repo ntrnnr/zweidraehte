@@ -96,16 +96,13 @@ pub async fn read_device<D: DeviceManagement>(
     super::prepare_bus(device, &request.device.product_quirks()).await;
 
     let mut bounded =
-        path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device.max_apdu, false);
+        path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device, false);
     let result = read(&mut bounded, request, state, &adjustable).await;
-
-    let coupler_lengths = bounded.take_reported();
 
     // A failed read leaves the device's connection closed, as a completed
     // one does.
-    if result.is_err() && device.is_connected() {
-        let _ = device.disconnect().await;
-    }
+    bounded.close_after(result.is_err()).await;
+    let coupler_lengths = bounded.take_reported();
 
     super::TaskOutcome { result, coupler_lengths }
 }

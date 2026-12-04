@@ -502,7 +502,6 @@ fn add_catalog_device(
         medium: line.medium,
         domain: line.domain,
         ip_line: line.ip,
-        rf_mode: None,
         ip: None,
         routing: None,
         serial: None,

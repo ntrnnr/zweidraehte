@@ -183,13 +183,19 @@ async fn identify<D: DeviceManagement, C: LoadCallbacks>(
         None => Credential::Plain,
     };
 
+    // Only a device that is not there ends the load here. Whatever else
+    // keeps it from being identified (a key it does not answer, a
+    // coupler on the way that cannot be told how to reach it) leaves it
+    // unidentified, and what follows fails where it cannot go on.
     let serial = match reach(device, request, true, &credential).await {
         Ok(()) => read_serial(device).await.ok().flatten(),
-        Err(error) if error.kind == AccessErrorKind::NoSecureResponse => None,
-        Err(error) => return Err(error.into()),
+        Err(error) if error.kind == AccessErrorKind::DeviceNotFound => return Err(error.into()),
+        Err(_) => None,
     };
 
-    device.disconnect().await?;
+    if device.is_connected() {
+        device.disconnect().await?;
+    }
 
     let serial = serial.filter(|serial| *serial != [0; 6]);
 
@@ -238,14 +244,14 @@ async fn settle<D: DeviceManagement>(
 
     // A device that did not answer its recorded key at its identification
     // does not answer it here either; the key trials follow.
-    match reach_for_security(device, request, identified).await {
-        Ok(()) => {}
-        Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {
+    // A mode that cannot be asked settles nothing either, whatever kept
+    // the question from being asked.
+    if reach_for_security(device, request, identified).await.is_err() {
+        if device.is_connected() {
             device.disconnect().await?;
-
-            return Ok(None);
         }
-        Err(error) => return Err(error.into()),
+
+        return Ok(None);
     }
 
     let off = matches!(security_mode(device).await, Ok(false));

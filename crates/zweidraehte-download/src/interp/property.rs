@@ -71,7 +71,7 @@ impl<D: DeviceManagement> Target<'_, D> {
     /// time. Otherwise, or on a device without one, objects are enumerated
     /// through PID 1 from the first index the profile does not place, and
     /// the find is remembered.
-    pub(super) async fn locate(&mut self, object_type: u16, occurrence: u16) -> Outcome<u16> {
+    pub(crate) async fn locate(&mut self, object_type: u16, occurrence: u16) -> Outcome<u16> {
         // A device listing its objects is asked until it answers once; the
         // list then decides alone.
         if self.profile.discovers_objects_by_io_list() && self.session.io_list.is_none() {
@@ -117,7 +117,9 @@ impl<D: DeviceManagement> Target<'_, D> {
                 None => match self.device.read_property(ObjectSelector::Index(index), OBJECT_TYPE, 1, 1, 2).await {
                     Ok(bytes) if bytes.len() >= 2 => u16::from_be_bytes([bytes[0], bytes[1]]),
                     Ok(_) => return Err(Failure::invalid("an object type of fewer than two bytes")),
-                    Err(error) if error.kind == AccessErrorKind::ResourceUnavailable => {
+                    Err(error)
+                        if matches!(error.kind, AccessErrorKind::ResourceUnavailable | AccessErrorKind::ValueVoid) =>
+                    {
                         return Err(missing_object(object_type, occurrence));
                     }
                     Err(error) => return Err(error.into()),
@@ -515,19 +517,35 @@ pub(super) async fn write_prop<D: DeviceManagement>(
         context.skip_held_property(&in_image, &mut data, &mut mask, usize::from(width));
     }
 
+    let offset = if start == 0 { PROPERTY_COUNT_START } else { location.start() };
+
+    let property = PropertyRef { object, pid: write.prop_id };
+
     // The RF medium mode (OT 19, PID 51) is read first and only written
-    // when it changes.
-    // TODO: switch a changed mode on a temporary connectionless session.
+    // when it changes. A device that changes between RF Ready and RF
+    // Multi changes how it is spoken to, and a transport connection does
+    // not live through that. So the connection is closed, the mode is
+    // written without one, and the connection is opened again, as it was
+    // opened before: secured under the same key. The new connection is
+    // not authorized anew.
     if write.prop_id == RF_MODE && start >= 1 && is_rf_medium(context, object) {
         let current = context.target.read_elements(object, write.prop_id, start, count, width).await?;
         if current == data {
             return Ok(());
         }
+
+        context.target.disconnect().await?;
+        context.target.reopen(true).await?;
+        let written =
+            context.target.write_property_bytes(property, offset, &data, mask.as_deref(), width, write.verify).await;
+        let closed = context.target.disconnect().await;
+        written?;
+        closed?;
+        context.target.reopen(false).await?;
+
+        return Ok(());
     }
 
-    let offset = if start == 0 { PROPERTY_COUNT_START } else { location.start() };
-
-    let property = PropertyRef { object, pid: write.prop_id };
     context.target.write_property_bytes(property, offset, &data, mask.as_deref(), width, write.verify).await
 }
 

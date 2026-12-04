@@ -238,13 +238,11 @@ area 1 ground_floor {
         device window_contact {
             # exact imported-package digest + CatalogItem/@Id selector
             address 1.2.10
-            rf_mode multi
         }
 
         device wall_button {
             # exact imported-package digest + CatalogItem/@Id selector
             address 1.2.11
-            rf_mode ready
         }
     }
 }
@@ -373,18 +371,41 @@ and ex-factory/void values. IP lines require an IPv4 multicast `domain` and a
 `project_installation_id`; TP1 rejects every domain. There is no `medium pl`
 or PL domain syntax.
 
-`rf_mode ready|multi` belongs inside each RF `device`. It is rejected on TP1
-and IP devices, and a line-wide `rf_mode` declaration is invalid. The exact
-resolved profile decides whether the field is required: `MV-2705` and
-`MV-27B0` expose `RfDeviceMode` and require an authored value. A Ready profile
-without that resource needs no write; asking such a profile for Multi is an
-error.
+A project does not say whether an RF device is an RF Ready or an RF Multi
+device: its product does. The hardware relation of a product names how the
+device receives and sends on RF (`RFRxCapabilities`, `RFTxCapabilities`). A
+program is an RF Multi program as soon as some hardware that uses it receives
+or sends other than `Ready`, and its devices are loaded as RF Multi devices.
+An `rf_mode` declaration, which earlier project files carried, is rejected.
 
-The download builder announces the RF device type on a full load and writes
-the domain address with the medium configuration, but it does not build RF
-Multi tables yet, and the load task does not program domain addresses. `check`
-and offline builds retain the desired per-device value; complete initial RF
-Multi commissioning is not available yet.
+For an RF Multi program a full download announces the device type (RF medium
+object, PID 51 = 1), empties the device's RF Multi tables and tells an end
+device to go on receiving RF Ready frames (PID 88 = 0). Before the device is
+configured it is told its type on a connection of its own, in plain and
+without a transport connection; a download that finds the type changed writes
+it the same way. An RF media coupler that is an RF Multi device is told to
+couple in RF Multi (PID 78).
+
+The download builder writes the domain address with the medium configuration.
+It writes the RF Multi tables from what it is given
+(`TopologyConfiguration::rf_multi`): per group address the slot a device
+acknowledges in and the slots it expects, the two tables of a slow resender,
+and a media coupler's two. A project file cannot give them yet: the
+acknowledge slots of an RF domain's devices have no syntax and nothing
+allocates them, so a device loaded from a project is told that it is alone and
+its tables are written empty.
+
+A tool on another medium reaches an RF device through a media coupler, which
+is told in which kind of RF frames to send to that device (the two function
+properties of its router object, AN186 2.3.3.3): RF Ready frames while the
+device is searched for, the frames the device hears before every connection
+of a task, fast ones around the command that wakes a slow receiver. A coupler
+that is no RF Multi coupler has no such control; that fails a download only
+where it would have to send anything but RF Ready frames. An interface on RF
+is told nothing: nothing here says how a frame is to be sent from one.
+
+Complete RF Multi commissioning is therefore not available yet, and none of
+it has met a device.
 
 An individual address ending in `.0` denotes a topology coupler. A nonzero
 line selects a line coupler; `area.0.0` selects a backbone coupler. Such a
@@ -988,6 +1009,17 @@ was last left with, runs the builder's unload procedure and, when the network
 configuration is unloaded too, returns the device to its mask's unloaded
 address: by serial number where the device reports a usable one, otherwise in
 programming mode.
+
+A device whose hardware says it receives slowly in RF Multi
+(`RFRxCapabilities="Slow"`) listens for slow frames only while it runs. Every
+task asks such a device to receive fast before each connection it opens, for
+30 s that every frame to the device starts anew, and tells it to go on for
+5 s once the connection is closed (the bidirectional mode time-out, PID 60 of
+the RF Medium object, as a function property command without a connection).
+The command reaches a device only while that still receives fast: in
+programming mode, 10 s after a restart, and for the time it was last given.
+Nothing sends slow frames yet, so a device that is asleep is not reached
+without its programming button.
 
 BCU2, System 7 and System B use their mask and product load-state procedures
 and table layouts; System B uses property-addressed, device-allocated tables.

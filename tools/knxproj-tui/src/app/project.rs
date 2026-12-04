@@ -272,7 +272,9 @@ impl ProjectEditor {
             DraftNet, MembershipRole, NetId, NetSecurityPolicy, ObjectMembership, ParamValue as ProjectValue,
             ParameterAssignment, ProjectObjectConfiguration, SourceSpan,
         };
+
         let context = self.context.as_ref().ok_or_else(|| "no project context is configured".to_string())?;
+
         let zero = SourceSpan { start: 0, end: 0 };
         let project = context
             .authored
@@ -282,8 +284,10 @@ impl ProjectEditor {
             .devices
             .get(&context.device)
             .ok_or_else(|| format!("project has no device `{}`", context.device))?;
+
         let mut nets = BTreeMap::new();
         let mut address_to_id = BTreeMap::new();
+
         if let Some(project) = &context.authored {
             for net in project.nets.values() {
                 address_to_id.insert(net.address, net.id.clone());
@@ -295,17 +299,20 @@ impl ProjectEditor {
                 });
             }
         }
+
         for (net, policy) in &self.net_policy_overrides {
             if let Some(draft) = nets.get_mut(net) {
                 draft.security = *policy;
             }
         }
+
         // Draft semantics must not depend on whether the communication-object
         // tab has rendered since the last parameter edit.
         let rows: BTreeMap<_, _> = effective_com_objects(&product.device, &ProductConfiguration::default())
             .into_iter()
             .map(|object| (object.number, object))
             .collect();
+
         let mut objects = BTreeMap::new();
         for (number, bindings) in product.device.all_bindings() {
             let mut memberships = Vec::new();
@@ -330,6 +337,7 @@ impl ProjectEditor {
                     span: zero,
                 });
             }
+
             objects.insert(number, ProjectObjectConfiguration {
                 com_object: number,
                 memberships,
@@ -337,6 +345,7 @@ impl ProjectEditor {
                 span: zero,
             });
         }
+
         // Preserve flag-only objects even when they currently have no links.
         for (&number, &flags) in &product.object_flag_overrides {
             objects.entry(number).or_insert(ProjectObjectConfiguration {
@@ -346,6 +355,7 @@ impl ProjectEditor {
                 span: zero,
             });
         }
+
         let parameters = configuration_from_device(&product.device)
             .parameters
             .into_iter()
@@ -358,9 +368,11 @@ impl ProjectEditor {
                         return Err("raw-byte parameters cannot be stored in project.knx".into());
                     }
                 };
+
                 Ok(ParameterAssignment { id: parameter.id, value, span: zero })
             })
             .collect::<Result<Vec<_>, String>>()?;
+
         Ok(zweidraehte_project::ProjectDeviceDraft {
             id: context.device.clone(),
             active: existing.active,
@@ -381,7 +393,6 @@ impl ProjectEditor {
                     .and_then(|project| project.line_topology(existing.area, existing.line))
                     .and_then(|line| line.ip)
             },
-            rf_mode: existing.rf_mode,
             ip: existing.ip.clone(),
             routing: existing.routing,
             serial: existing.serial,

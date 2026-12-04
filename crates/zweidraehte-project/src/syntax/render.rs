@@ -13,7 +13,7 @@ use super::{AuthoredLine, AuthoredProject};
 use crate::{
     CouplerRoutingPolicy, DataSecureMode, DomainAddress, IpAssignment, IpDeviceConfiguration, IpLineConfiguration,
     IpServiceSecurity, Medium, MembershipRole, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority,
-    ParamValue, ParameterAssignment, ProductReference, ProjectDeviceId, ProjectObjectConfiguration, RfDeviceMode,
+    ParamValue, ParameterAssignment, ProductReference, ProjectDeviceId, ProjectObjectConfiguration,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +40,6 @@ pub struct ProjectDeviceDraft {
     pub ip_line: Option<IpLineConfiguration>,
     /// RF Medium Object PID 51 value for this device, when required by its
     /// programming profile.
-    pub rf_mode: Option<RfDeviceMode>,
     pub ip: Option<IpDeviceConfiguration>,
     pub routing: Option<CouplerRoutingPolicy>,
     pub serial: Option<[u8; 6]>,
@@ -79,8 +78,6 @@ pub enum RenderError {
     InvalidIpDomain,
     #[error("{medium:?} has incomplete or unexpected IP installation values")]
     InvalidIpLine { medium: Medium },
-    #[error("{medium:?} cannot declare `rf_mode`")]
-    UnexpectedRfMode { medium: Medium },
     #[error("address-zero topology coupler {address} requires an explicit `routing` policy")]
     MissingRouting { address: IndividualAddress },
     #[error("ordinary device {address} cannot declare a coupler `routing` policy")]
@@ -429,11 +426,6 @@ fn validate_topology_draft(draft: &ProjectDeviceDraft) -> Result<(), RenderError
         _ => {}
     }
 
-    match (draft.medium, draft.rf_mode) {
-        (Medium::Rf, _) | (Medium::Tp1 | Medium::Pl110 | Medium::Ip, None) => {}
-        (_, Some(_)) => return Err(RenderError::UnexpectedRfMode { medium: draft.medium }),
-    }
-
     match (draft.address.device() == 0, draft.routing) {
         (true, None) => return Err(RenderError::MissingRouting { address: draft.address }),
         (false, Some(_)) => return Err(RenderError::UnexpectedRouting { address: draft.address }),
@@ -597,16 +589,16 @@ fn render_device_with_prefix(draft: &ProjectDeviceDraft, prefix: &str) -> String
     let nested = format!("{prefix}    ");
     let mut output = String::new();
     writeln!(output, "{prefix}device {} {{", draft.id).expect("String writes cannot fail");
+
     if !draft.active {
         writeln!(output, "{nested}active false").expect("String writes cannot fail");
     }
+
     let ProductReference::Package { package, catalog_item } = &draft.product;
     writeln!(output, "{nested}product package:{}", quote(&package.to_string())).expect("String writes cannot fail");
     writeln!(output, "{nested}catalog_item {}", quote(catalog_item)).expect("String writes cannot fail");
     writeln!(output, "{nested}address {}", draft.address).expect("String writes cannot fail");
-    if let Some(mode) = draft.rf_mode {
-        writeln!(output, "{nested}rf_mode {}", rf_mode_name(mode)).expect("String writes cannot fail");
-    }
+
     if let Some(ip) = &draft.ip {
         match ip.assignment {
             IpAssignment::AutomaticDhcp => {
@@ -620,11 +612,14 @@ fn render_device_with_prefix(draft: &ProjectDeviceDraft, prefix: &str) -> String
                     .expect("String writes cannot fail");
             }
         }
+
         writeln!(output, "{nested}multicast_ttl {}", ip.multicast_ttl).expect("String writes cannot fail");
         writeln!(output, "{nested}friendly_name {}", quote(&ip.friendly_name)).expect("String writes cannot fail");
+
         for address in &ip.additional_individual_addresses {
             writeln!(output, "{nested}additional_address {address}").expect("String writes cannot fail");
         }
+
         if let Some(security) = &ip.security {
             writeln!(output, "{nested}ip_routing {}", ip_security_name(security.routing))
                 .expect("String writes cannot fail");
@@ -632,44 +627,58 @@ fn render_device_with_prefix(draft: &ProjectDeviceDraft, prefix: &str) -> String
                 .expect("String writes cannot fail");
             writeln!(output, "{nested}ip_tunnelling {}", ip_security_name(security.tunnelling))
                 .expect("String writes cannot fail");
+
             for user in &ip.password_users {
                 writeln!(output, "{nested}ip_password_user {user}").expect("String writes cannot fail");
             }
+
             for binding in &security.tunnelling_users {
                 writeln!(output, "{nested}ip_tunnelling_user {} {}", binding.user_id, binding.address_index)
                     .expect("String writes cannot fail");
             }
         }
     }
+
     if let Some(routing) = draft.routing {
         writeln!(output, "{nested}routing {}", routing_name(routing)).expect("String writes cannot fail");
     }
+
     if let Some(serial) = draft.serial {
         writeln!(output, "{nested}serial \"{}\"", crate::format_serial(&serial)).expect("String writes cannot fail");
     }
+
     if let Some(max_apdu) = draft.max_apdu {
         writeln!(output, "{nested}max_apdu {max_apdu}").expect("String writes cannot fail");
     }
+
     writeln!(output, "{nested}data_secure {}", if draft.data_secure.is_enabled() { "enabled" } else { "disabled" })
         .expect("String writes cannot fail");
+
     for parameter in &draft.parameters {
         writeln!(output, "{nested}param {} = {}", quote(&parameter.id), render_value(&parameter.value))
             .expect("String writes cannot fail");
     }
+
     for object in draft.objects.values() {
         writeln!(output, "\n{nested}object {} {{", object.com_object).expect("String writes cannot fail");
+
         for membership in &object.memberships {
             let keyword = if membership.role == MembershipRole::Primary { "on" } else { "also on" };
+
             writeln!(output, "{nested}    {keyword} {}", membership.net).expect("String writes cannot fail");
         }
+
         if object.flags != ObjectFlagOverrides::default() {
             writeln!(output, "\n{nested}    flags {{").expect("String writes cannot fail");
             render_flags(&mut output, &nested, object.flags);
             writeln!(output, "{nested}    }}").expect("String writes cannot fail");
         }
+
         writeln!(output, "{nested}}}").expect("String writes cannot fail");
     }
+
     writeln!(output, "{prefix}}}").expect("String writes cannot fail");
+
     output
 }
 
@@ -722,13 +731,6 @@ fn medium_name(medium: Medium) -> &'static str {
     }
 }
 
-fn rf_mode_name(mode: RfDeviceMode) -> &'static str {
-    match mode {
-        RfDeviceMode::Ready => "ready",
-        RfDeviceMode::Multi => "multi",
-    }
-}
-
 fn ip_security_name(mode: IpServiceSecurity) -> &'static str {
     match mode {
         IpServiceSecurity::Plain => "plain",
@@ -769,6 +771,7 @@ mod tests {
             dpt: "1.001".into(),
             security: NetSecurityPolicy::Automatic,
         };
+
         ProjectDeviceDraft {
             id: ProjectDeviceId::new("button").expect("literal is an identifier"),
             active: true,
@@ -780,7 +783,6 @@ mod tests {
             medium: Medium::Tp1,
             domain: None,
             ip_line: None,
-            rf_mode: None,
             ip: None,
             routing: None,
             serial: None,
@@ -827,55 +829,17 @@ mod tests {
     }
 
     #[test]
-    fn rf_line_domain_and_device_mode_round_trip_at_their_own_boundaries() {
+    fn an_rf_line_domain_round_trips() {
         let mut rf = draft();
         rf.medium = Medium::Rf;
         rf.domain = Some(DomainAddress::Rf([0x00, 0xFA, 0x12, 0x34, 0x56, 0x78]));
-        rf.rf_mode = Some(RfDeviceMode::Multi);
 
         let source = render_single_device_project(&rf).expect("RF draft renders");
         assert!(source.contains("domain \"00:FA:12:34:56:78\"\n\n        device"));
-        assert!(source.contains("address 1.1.10\n            rf_mode multi"));
 
         let parsed = AuthoredProject::parse(source).expect("RF project parses");
         let topology = parsed.line_topology(1, 1).expect("line exists");
         assert_eq!(topology.domain, rf.domain);
-        assert_eq!(parsed.devices[&rf.id].rf_mode, rf.rf_mode);
-    }
-
-    #[test]
-    fn rf_devices_on_one_line_may_select_modes_independently() {
-        let mut first = draft();
-        first.medium = Medium::Rf;
-        first.domain = Some(DomainAddress::Rf([0x00, 0xFA, 0x12, 0x34, 0x56, 0x78]));
-        first.rf_mode = Some(RfDeviceMode::Ready);
-
-        let project = AuthoredProject::parse(render_single_device_project(&first).expect("first RF device renders"))
-            .expect("first RF project parses");
-        let mut second = first.clone();
-        second.id = ProjectDeviceId::new("multi").expect("literal is an identifier");
-        second.address = IndividualAddress::new(1, 1, 11);
-        second.rf_mode = Some(RfDeviceMode::Multi);
-        second.objects.clear();
-        second.nets.clear();
-
-        let source = project.render_device_add(&second).expect("second RF device renders");
-        let parsed = AuthoredProject::parse(source).expect("two-device RF project parses");
-
-        assert_eq!(parsed.devices[&first.id].rf_mode, Some(RfDeviceMode::Ready));
-        assert_eq!(parsed.devices[&second.id].rf_mode, Some(RfDeviceMode::Multi));
-    }
-
-    #[test]
-    fn rf_device_draft_may_defer_mode_to_profile_aware_validation() {
-        let mut rf = draft();
-        rf.medium = Medium::Rf;
-        rf.domain = Some(DomainAddress::Rf([0x00, 0xFA, 0x12, 0x34, 0x56, 0x78]));
-
-        let source = render_single_device_project(&rf).expect("RF draft without a mode renders");
-        let parsed = AuthoredProject::parse(source).expect("RF project parses");
-
-        assert_eq!(parsed.devices[&rf.id].rf_mode, None);
     }
 
     #[test]
@@ -1092,6 +1056,7 @@ mod tests {
     fn device_add_rejects_duplicate_ids_and_medium_conflicts() {
         let project = AuthoredProject::parse(render_single_device_project(&draft()).expect("draft renders"))
             .expect("project parses");
+
         assert!(matches!(project.render_device_add(&draft()), Err(RenderError::DuplicateDevice(_))));
 
         let mut rf = draft();
@@ -1099,7 +1064,7 @@ mod tests {
         rf.address = IndividualAddress::new(1, 1, 20);
         rf.medium = Medium::Rf;
         rf.domain = Some(DomainAddress::Rf([0x00, 0xFA, 0x12, 0x34, 0x56, 0x78]));
-        rf.rf_mode = Some(RfDeviceMode::Ready);
+
         assert!(matches!(project.render_device_add(&rf), Err(RenderError::MediumConflict { .. })));
     }
 

@@ -40,7 +40,7 @@ pub use model::{
     IpTunnellingUserBinding, LineTopology, Medium, MembershipRole, Net, NetId, NetSecurityPolicy, ObjectFlagOverrides,
     ObjectMembership, ObjectPriority, ParamValue, ParameterAssignment, PathHop, ProductReference, ProjectDevice,
     ProjectDeviceId, ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId, ProjectPackageIdError,
-    RfDeviceMode, RouterRole, SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, TopologyError,
+    RouterRole, SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, TopologyError,
 };
 pub use state::{
     CredentialCommitment, DeviceProgrammingRecord, DeviceProgrammingStatus, DeviceSequenceObservation,

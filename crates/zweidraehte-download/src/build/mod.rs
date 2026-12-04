@@ -232,7 +232,7 @@ pub fn device_profile(
     facts.secure_enabled = options.is_secure_enabled().value;
     facts.extended_memory_services = options.supports_extended_memory_services().value;
     facts.extended_property_services = options.supports_extended_property_services().value;
-    // TODO: RF Multi devices; no compared product is one.
+    facts.rf_multi_device = device.rf.multi_program;
 
     let legacy_coupler = matches!(mask_id, "MV-0912" | "MV-091A");
     let legacy_version = u32::from(legacy_coupler && !options.line_coupler_0912_new_programming_style().value);

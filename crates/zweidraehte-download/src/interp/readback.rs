@@ -427,7 +427,10 @@ impl<D: DeviceManagement> Target<'_, D> {
                 // TODO: a device's refusal has no kind of its own; what a
                 // device does not have is taken for what it does not give.
                 Err(failure)
-                    if matches!(failure.kind, ExecutionErrorKind::Access(AccessErrorKind::ResourceUnavailable)) =>
+                    if matches!(
+                        failure.kind,
+                        ExecutionErrorKind::Access(AccessErrorKind::ResourceUnavailable | AccessErrorKind::ValueVoid)
+                    ) =>
                 {
                     continue;
                 }
