@@ -13,7 +13,7 @@ use super::{AuthoredLine, AuthoredProject};
 use crate::{
     CouplerRoutingPolicy, DataSecureMode, DomainAddress, IpAssignment, IpDeviceConfiguration, IpLineConfiguration,
     IpServiceSecurity, Medium, MembershipRole, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority,
-    ParamValue, ParameterAssignment, ProductReference, ProjectDeviceId, ProjectObjectConfiguration,
+    ParamValue, ParameterAssignment, ProductReference, ProjectDeviceId, ProjectDeviceRf, ProjectObjectConfiguration,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +45,10 @@ pub struct ProjectDeviceDraft {
     pub serial: Option<[u8; 6]>,
     pub max_apdu: Option<u16>,
     pub data_secure: DataSecureMode,
+    /// The device's RF switches and acknowledge slots. An editor that
+    /// rewrites a device carries them over: the slots are project state
+    /// that nothing derives.
+    pub rf: ProjectDeviceRf,
     pub parameters: Vec<ParameterAssignment>,
     pub objects: BTreeMap<u16, ProjectObjectConfiguration>,
     pub nets: BTreeMap<NetId, DraftNet>,
@@ -162,6 +166,58 @@ impl AuthoredProject {
                 );
             }
             _ => unreachable!("serial value and declaration spans are recorded together"),
+        }
+
+        Ok(source)
+    }
+
+    /// Change only the acknowledge slots of devices: each device in
+    /// `slots` gets that `rf_ack_slots` block, or none where its map is
+    /// empty.
+    ///
+    /// An allocator renumbers several devices at once and must not touch
+    /// anything else of them. An existing block is replaced in place; a
+    /// new one is put beside the address declaration.
+    pub fn render_rf_ack_slots_update(
+        &self,
+        slots: &BTreeMap<ProjectDeviceId, BTreeMap<NetId, u8>>,
+    ) -> Result<String, RenderError> {
+        // Every edit is placed by a span of the authored source, so they
+        // are made from the end of the source backwards: an edit then
+        // never moves a span still to be used.
+        let mut edits = Vec::new();
+        for (id, slots) in slots {
+            let device = self.devices.get(id).ok_or_else(|| RenderError::UnknownDevice(id.clone()))?;
+
+            for net in slots.keys() {
+                if !self.nets.contains_key(net) {
+                    return Err(RenderError::UnknownNet(net.clone()));
+                }
+            }
+
+            if device.rf.ack_slots == *slots {
+                continue;
+            }
+
+            let anchor = device.rf.ack_slots_span.unwrap_or(device.address_decl_span);
+            edits.push((anchor.start, device, slots));
+        }
+
+        edits.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
+
+        let mut source = self.source.clone();
+
+        for (_, device, slots) in edits {
+            let declaration = (!slots.is_empty()).then(|| render_ack_slots(slots));
+
+            match (device.rf.ack_slots_span, declaration) {
+                (Some(span), Some(declaration)) => source.replace_range(span.start..span.end, &declaration),
+                (Some(span), None) => remove_declaration(&mut source, span),
+                (None, Some(declaration)) => {
+                    insert_declaration_after(&mut source, device.address_decl_span, &declaration)
+                }
+                (None, None) => {}
+            }
         }
 
         Ok(source)
@@ -654,6 +710,20 @@ fn render_device_with_prefix(draft: &ProjectDeviceDraft, prefix: &str) -> String
     writeln!(output, "{nested}data_secure {}", if draft.data_secure.is_enabled() { "enabled" } else { "disabled" })
         .expect("String writes cannot fail");
 
+    // Both switches are off unless said; only a switch that is on is
+    // written.
+    if draft.rf.retransmitter {
+        writeln!(output, "{nested}rf_retransmitter true").expect("String writes cannot fail");
+    }
+
+    if draft.rf.slow_resender {
+        writeln!(output, "{nested}rf_slow_resender true").expect("String writes cannot fail");
+    }
+
+    if !draft.rf.ack_slots.is_empty() {
+        writeln!(output, "{nested}{}", render_ack_slots(&draft.rf.ack_slots)).expect("String writes cannot fail");
+    }
+
     for parameter in &draft.parameters {
         writeln!(output, "{nested}param {} = {}", quote(&parameter.id), render_value(&parameter.value))
             .expect("String writes cannot fail");
@@ -680,6 +750,12 @@ fn render_device_with_prefix(draft: &ProjectDeviceDraft, prefix: &str) -> String
     writeln!(output, "{prefix}}}").expect("String writes cannot fail");
 
     output
+}
+
+/// `rf_ack_slots { light 1 all_off 2 }`, on one line.
+fn render_ack_slots(slots: &BTreeMap<NetId, u8>) -> String {
+    let entries = slots.iter().map(|(net, slot)| format!(" {net} {slot}")).collect::<String>();
+    format!("rf_ack_slots {{{entries} }}")
 }
 
 fn render_flags(output: &mut String, prefix: &str, flags: ObjectFlagOverrides) {
@@ -788,6 +864,7 @@ mod tests {
             serial: None,
             max_apdu: None,
             data_secure: DataSecureMode::Disabled,
+            rf: ProjectDeviceRf::default(),
             parameters: Vec::new(),
             objects: BTreeMap::from([(0, ProjectObjectConfiguration {
                 com_object: 0,
@@ -1081,5 +1158,84 @@ mod tests {
 
         let updated = project.render_device_update(&changed).expect("net policy updates");
         assert!(updated.contains("security authentication_confidentiality # keep this comment"));
+    }
+
+    #[test]
+    fn a_rewritten_device_keeps_its_rf_settings() {
+        let mut draft = draft();
+        draft.rf = ProjectDeviceRf {
+            retransmitter: true,
+            slow_resender: true,
+            ack_slots: BTreeMap::from([(NetId("switch".into()), 3)]),
+            ack_slots_span: None,
+        };
+
+        let source = render_single_device_project(&draft).expect("draft renders");
+        let parsed = AuthoredProject::parse(source).expect("rendered project parses");
+        let rf = &parsed.devices[&draft.id].rf;
+
+        assert!(rf.retransmitter && rf.slow_resender);
+        assert_eq!(rf.ack_slots, draft.rf.ack_slots);
+    }
+
+    #[test]
+    fn an_allocator_rewrites_only_the_slot_blocks() {
+        let source = r#"ga light = 1/0/1
+net light : 1.001 { security plain }
+ga dim = 1/0/2
+net dim : 1.001 { security plain }
+area 1 house {
+    line 1 garden {
+        medium rf
+        domain "00:FA:12:34:56:78"
+        device first {
+            product package:"sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            catalog_item "switch"
+            address 1.1.1 # the first lamp
+            rf_ack_slots { light 2 }
+            object 1 { on light }
+        }
+        device second {
+            product package:"sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            catalog_item "switch"
+            address 1.1.2
+            object 1 { on light also on dim }
+        }
+        device third {
+            product package:"sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            catalog_item "switch"
+            address 1.1.3
+            rf_ack_slots { dim 1 }
+            object 1 { on dim }
+        }
+    }
+}
+"#;
+        let project = AuthoredProject::parse(source.to_owned()).expect("project parses");
+        let id = |id: &str| ProjectDeviceId::new(id).expect("literal is an identifier");
+        let slots = |entries: &[(&str, u8)]| {
+            entries.iter().map(|(net, slot)| (NetId((*net).into()), *slot)).collect::<BTreeMap<_, _>>()
+        };
+        let changes = BTreeMap::from([
+            (id("first"), slots(&[("light", 1)])),
+            (id("second"), slots(&[("dim", 1), ("light", 2)])),
+            (id("third"), slots(&[])),
+        ]);
+
+        let rendered = project.render_rf_ack_slots_update(&changes).expect("the slots render");
+        let reparsed = AuthoredProject::parse(rendered.clone()).expect("the result parses");
+
+        for (device, slots) in &changes {
+            assert_eq!(&reparsed.devices[device].rf.ack_slots, slots, "{device}");
+        }
+
+        // A block is replaced in place, added under the address, or removed
+        // with its line; a comment elsewhere in a device stays.
+        assert!(rendered.contains("address 1.1.1 # the first lamp\n            rf_ack_slots { light 1 }\n"));
+        assert!(rendered.contains("address 1.1.2\n            rf_ack_slots { dim 1 light 2 }\n"));
+        assert!(rendered.contains("address 1.1.3\n            object 1 { on dim }"));
+
+        // Unchanged devices are not touched.
+        assert_eq!(project.render_rf_ack_slots_update(&BTreeMap::new()).expect("nothing to do"), source);
     }
 }

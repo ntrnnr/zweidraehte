@@ -509,9 +509,33 @@ pub struct ProjectDevice {
     pub(crate) serial_value_span: Option<SourceSpan>,
     pub max_apdu: Option<u16>,
     pub data_secure: DataSecureMode,
+    /// What the project keeps of the device on an RF line.
+    pub rf: ProjectDeviceRf,
     pub parameters: Vec<ParameterAssignment>,
     pub objects: BTreeMap<u16, ProjectObjectConfiguration>,
     pub span: SourceSpan,
+}
+
+/// What a project keeps of a device on an RF line besides its product.
+///
+/// The acknowledge slots are project state, not something to derive: a
+/// tool gives a receiving RF Multi device the lowest free slot of a net
+/// when it starts to receive it, so which device holds which number
+/// depends on the order the project was edited in. A device that loses
+/// its slot by a renumbering has to be loaded again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectDeviceRf {
+    /// The device repeats RF frames (`rf_retransmitter`).
+    pub retransmitter: bool,
+    /// The device repeats RF Multi frames for slow receivers
+    /// (`rf_slow_resender`).
+    pub slow_resender: bool,
+    /// The acknowledge slot of each net the device receives in RF Multi,
+    /// 1 to 63; slot 0 is the media coupler's (AN186).
+    pub ack_slots: BTreeMap<NetId, u8>,
+    /// Where the `rf_ack_slots` block is, so a tool that allocates slots
+    /// rewrites that block and nothing else of the device.
+    pub ack_slots_span: Option<SourceSpan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

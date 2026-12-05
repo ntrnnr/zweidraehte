@@ -1056,6 +1056,7 @@ fn run_add(
         serial,
         max_apdu,
         data_secure: if data_secure { DataSecureMode::Enabled } else { DataSecureMode::Disabled },
+        rf: Default::default(),
         parameters: Vec::new(),
         objects: BTreeMap::new(),
         nets: BTreeMap::new(),

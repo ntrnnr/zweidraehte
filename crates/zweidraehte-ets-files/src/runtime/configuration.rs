@@ -469,6 +469,10 @@ pub struct EffectiveComObject {
     pub transmit: bool,
     pub update: bool,
     pub read_on_init: bool,
+    /// Whether the object may send a read request: the object reference's
+    /// `MayRead`, else the object's, else unknown. A product property,
+    /// which a project does not change.
+    pub may_read: Option<bool>,
     /// Display text (ref override first), for dump/report output.
     pub text: String,
     pub function_text: String,
@@ -661,6 +665,7 @@ fn resolve_effective_object(
         transmit,
         update,
         read_on_init,
+        may_read: reference.and_then(|r| r.may_read).or(base.may_read),
         text: reference.and_then(|r| r.text.as_ref()).unwrap_or(&base.text).clone(),
         function_text: reference.and_then(|r| r.function_text.as_ref()).unwrap_or(&base.function_text).clone(),
         flag_sources: EffectiveFlagSources {
@@ -771,12 +776,12 @@ mod tests {
           <ParameterRef Id="M-00FA_A-1_P-10_R-10" RefId="M-00FA_A-1_P-10" />
         </ParameterRefs>
         <ComObjectTable>
-          <ComObject Id="M-00FA_A-1_O-1" Name="Switch" Text="Switch" Number="1" FunctionText="On/Off" ObjectSize="1 Bit" ReadFlag="Disabled" WriteFlag="Enabled" CommunicationFlag="Enabled" TransmitFlag="Disabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled" />
+          <ComObject Id="M-00FA_A-1_O-1" Name="Switch" Text="Switch" Number="1" FunctionText="On/Off" ObjectSize="1 Bit" ReadFlag="Disabled" WriteFlag="Enabled" CommunicationFlag="Enabled" TransmitFlag="Disabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled" MayRead="false" />
           <ComObject Id="M-00FA_A-1_O-2" Name="Status" Text="Status" Number="2" FunctionText="On/Off" ObjectSize="1 Bit" ReadFlag="Enabled" WriteFlag="Disabled" CommunicationFlag="Enabled" TransmitFlag="Enabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled" />
         </ComObjectTable>
         <ComObjectRefs>
           <ComObjectRef Id="M-00FA_A-1_O-1_R-1" RefId="M-00FA_A-1_O-1" />
-          <ComObjectRef Id="M-00FA_A-1_O-1_R-2" RefId="M-00FA_A-1_O-1" ReadFlag="Enabled" Priority="High" Text="Switch (on)" />
+          <ComObjectRef Id="M-00FA_A-1_O-1_R-2" RefId="M-00FA_A-1_O-1" ReadFlag="Enabled" Priority="High" Text="Switch (on)" MayRead="true" />
           <ComObjectRef Id="M-00FA_A-1_O-2_R-3" RefId="M-00FA_A-1_O-2" />
         </ComObjectRefs>
       </Static>
@@ -1154,12 +1159,15 @@ mod tests {
             }],
         };
         apply_configuration(&mut dev, &configuration).expect("configuration applies");
+
         let object = effective_com_objects(&dev, &configuration)
             .into_iter()
             .find(|object| object.number == 1)
             .expect("switch object is visible");
+
         assert!(object.read, "visible ref enables read");
         assert!(object.transmit, "project enables transmit");
+        assert_eq!(object.may_read, Some(true), "the visible ref says it may read, the object not");
         assert_eq!(object.priority, Priority::System);
         assert_eq!(object.flag_sources.read, EffectiveValueSource::VisibleReference);
         assert_eq!(object.flag_sources.transmit, EffectiveValueSource::Project);

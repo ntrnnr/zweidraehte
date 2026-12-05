@@ -507,6 +507,7 @@ fn add_catalog_device(
         serial: None,
         max_apdu: None,
         data_secure: DataSecureMode::Disabled,
+        rf: Default::default(),
         parameters: Vec::new(),
         objects: BTreeMap::new(),
         nets: BTreeMap::new(),

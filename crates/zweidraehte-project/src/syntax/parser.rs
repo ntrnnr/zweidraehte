@@ -20,8 +20,8 @@ use crate::model::{
     CouplerRoutingPolicy, DataSecureMode, DomainAddress, ExternalSender, IpAssignment, IpDeviceConfiguration,
     IpLineConfiguration, IpSecurityIntent, IpServiceSecurity, IpTunnellingUserBinding, Medium, MembershipRole, Net,
     NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectMembership, ObjectPriority, ParamValue, ParameterAssignment,
-    ProductReference, ProjectDevice, ProjectDeviceId, ProjectInstallationId, ProjectObjectConfiguration,
-    ProjectPackageId, SourceSpan,
+    ProductReference, ProjectDevice, ProjectDeviceId, ProjectDeviceRf, ProjectInstallationId,
+    ProjectObjectConfiguration, ProjectPackageId, SourceSpan,
 };
 
 #[derive(Parser)]
@@ -555,6 +555,11 @@ fn parse_device(
     let mut serial_value_span = None;
     let mut max_apdu = None;
     let mut data_secure = None;
+    let mut rf_retransmitter = None;
+    let mut rf_slow_resender = None;
+
+    let mut rf_ack_slots = BTreeMap::new();
+    let mut rf_ack_slots_span = None;
 
     let mut parameters = Vec::new();
     let mut objects = BTreeMap::new();
@@ -779,6 +784,52 @@ fn parse_device(
                     return Err(error_at(source, device_span, "a device may only declare one data_secure mode"));
                 }
             }
+            Rule::rf_retransmitter_decl | Rule::rf_slow_resender_decl => {
+                let rule = item.as_rule();
+                let value = meaningful(item).next().expect("grammar supplies an RF switch");
+
+                let (name, target) = match rule {
+                    Rule::rf_retransmitter_decl => ("rf_retransmitter", &mut rf_retransmitter),
+                    _ => ("rf_slow_resender", &mut rf_slow_resender),
+                };
+
+                let parsed = match value.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    other => {
+                        return Err(error_at(
+                            source,
+                            span(&value),
+                            format!("unknown {name} value `{other}`; expected `true` or `false`"),
+                        ));
+                    }
+                };
+                if target.replace(parsed).is_some() {
+                    return Err(error_at(source, device_span, format!("a device may only declare one {name}")));
+                }
+            }
+            Rule::rf_ack_slots_decl => {
+                if rf_ack_slots_span.replace(span(&item)).is_some() {
+                    return Err(error_at(source, device_span, "a device may only declare one rf_ack_slots block"));
+                }
+
+                for entry in meaningful(item) {
+                    let entry_span = span(&entry);
+                    let mut fields = meaningful(entry);
+                    let net = NetId(required_text(fields.next(), Rule::identifier));
+                    let number = fields.next().expect("grammar supplies a slot number");
+
+                    let slot = u8::try_from(parse_u64(&number, source)?)
+                        .ok()
+                        .filter(|slot| (1..=63).contains(slot))
+                        .ok_or_else(|| {
+                            error_at(source, span(&number), "an acknowledge slot is 1 to 63; 0 is the media coupler's")
+                        })?;
+                    if rf_ack_slots.insert(net.clone(), slot).is_some() {
+                        return Err(error_at(source, entry_span, format!("net `{}` has two acknowledge slots", net.0)));
+                    }
+                }
+            }
             Rule::parameter_decl => parameters.push(parse_parameter(item, source)?),
             Rule::object_decl => {
                 let object = parse_object(item, source)?;
@@ -919,6 +970,12 @@ fn parse_device(
         serial_value_span,
         max_apdu,
         data_secure: data_secure.unwrap_or_default(),
+        rf: ProjectDeviceRf {
+            retransmitter: rf_retransmitter.unwrap_or(false),
+            slow_resender: rf_slow_resender.unwrap_or(false),
+            ack_slots: rf_ack_slots,
+            ack_slots_span: rf_ack_slots_span,
+        },
         parameters,
         objects,
         span: device_span,
@@ -1098,6 +1155,9 @@ fn is_keyword(rule: Rule) -> bool {
             | Rule::kw_serial
             | Rule::kw_max_apdu
             | Rule::kw_data_secure
+            | Rule::kw_rf_retransmitter
+            | Rule::kw_rf_slow_resender
+            | Rule::kw_rf_ack_slots
             | Rule::kw_param
             | Rule::kw_object
             | Rule::kw_on
@@ -1627,6 +1687,38 @@ external_sender visualisation {
             "area 1 a {{ line 1 l {{ medium rf domain \"00:FA:12:34:56:78\" device d {{ {product} address 1.1.1 rf_mode multi }} }} }}"
         );
         AuthoredProject::parse(authored_rf_mode).expect_err("an authored RF mode is rejected");
+
+        // What the project keeps of an RF device: its two switches and the
+        // acknowledge slot of each net it receives, 1 to 63.
+        let rf_device = |items: &str| {
+            format!(
+                "ga light_net = 1/0/1\nnet light_net : 1.001 {{ security automatic }}\n\
+                 area 1 a {{ line 1 l {{ medium rf domain \"00:FA:12:34:56:78\" device d {{ {product} address 1.1.1 \
+                 object 0 {{ on light_net }} {items} }} }} }}"
+            )
+        };
+        let project = AuthoredProject::parse(rf_device(
+            "rf_retransmitter true rf_slow_resender false rf_ack_slots { light_net 3 }",
+        ))
+        .expect("RF settings parse");
+        let rf = &project.devices.values().next().expect("one device").rf;
+        assert!(rf.retransmitter && !rf.slow_resender);
+        assert_eq!(rf.ack_slots.get(&NetId("light_net".into())), Some(&3));
+
+        project.validate_download().expect("a slot of a net the device receives is valid");
+
+        for (items, message) in [
+            ("rf_ack_slots { light_net 0 }", "1 to 63"),
+            ("rf_ack_slots { light_net 64 }", "1 to 63"),
+            ("rf_ack_slots { light_net 1 light_net 2 }", "two acknowledge slots"),
+            ("rf_retransmitter maybe", "expected `true` or `false`"),
+        ] {
+            let parsed = AuthoredProject::parse(rf_device(items));
+            assert!(parsed.expect_err(items).message.contains(message), "{items}");
+        }
+
+        let unknown = AuthoredProject::parse(rf_device("rf_ack_slots { other_net 1 }")).expect("parses");
+        assert!(unknown.validate_download().is_err(), "a slot of an unknown net is refused");
 
         let unknown_routing =
             format!("area 1 a {{ line 1 l {{ medium tp1 device d {{ {product} address 1.1.0 routing maybe }} }} }}");

@@ -1,6 +1,7 @@
 //! Product loading and evaluation of authored project devices.
 
 use super::product_configuration;
+use super::rf_domain::RfDomains;
 use crate::project::ErrorDetail;
 use crate::project::error::{Error, Result};
 use crate::project::{MaterializedDevice, Unkeyed};
@@ -9,13 +10,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use zweidraehte_download::provider::{
     GroupFilterConfiguration, InstallationConfiguration, MembershipRole, NetSecurityPolicy, ObjectMembership,
-    SecurityIntent, SegmentCouplerConfiguration, ToolManagedIpConfiguration, TopologyConfiguration,
+    RfMultiTables, SecurityIntent, SegmentCouplerConfiguration, ToolManagedIpConfiguration, TopologyConfiguration,
 };
 use zweidraehte_ets_files::archive::{PackageCatalogSelector, PackageDigest, PackageStore};
 use zweidraehte_ets_files::product::IpConfigurationMode;
 use zweidraehte_ets_files::product::{ProductData, SelectedProduct};
 use zweidraehte_ets_files::runtime::Device;
-use zweidraehte_ets_files::runtime::configuration::{ProductDptReference, ProductDptReferences, apply_configuration};
+use zweidraehte_ets_files::runtime::configuration::{
+    EffectiveComObject, ProductDptReference, ProductDptReferences, apply_configuration,
+};
 use zweidraehte_ets_files::schema::{ApplicationProgram, CouplerCapability, Knx};
 use zweidraehte_project::{
     AuthoredProject, CouplerRoutingPolicy, MembershipRole as ProjectMembershipRole,
@@ -180,16 +183,21 @@ impl ProjectProduct {
     /// `pl_repeater_in_domain` says whether a PL110 repeater is among the
     /// devices in the device's domain; [`pl_repeater_in_domain`] finds it
     /// from the project's products.
-    pub fn evaluate(
+    ///
+    /// `rf_domains` holds the devices of the project's RF domains, whose
+    /// slots and links an RF Multi device is told.
+    pub(crate) fn evaluate(
         &self,
         project: &AuthoredProject,
         project_device: &ProjectDevice,
         pl_repeater_in_domain: bool,
+        rf_domains: &RfDomains,
     ) -> Result<EvaluatedProjectDevice> {
         let product = self.product();
         validate_data_secure_capability(project_device, product)?;
 
-        let topology = topology_configuration(project, project_device, product, pl_repeater_in_domain)?;
+        let mut topology = topology_configuration(project, project_device, product, pl_repeater_in_domain)?;
+        topology.rf_multi = rf_domains.tables(project, project_device, self)?;
 
         let mut object_memberships = Vec::new();
         let mut net_security = BTreeMap::new();
@@ -316,6 +324,20 @@ impl ProjectProduct {
 
         Ok(EvaluatedProjectDevice { id: project_device.id.clone(), resolved, net_ids, warnings })
     }
+
+    /// The active objects of `project_device` with their effective flags:
+    /// its parameters evaluated, without building its image.
+    pub(super) fn active_objects(
+        &self,
+        project: &AuthoredProject,
+        project_device: &ProjectDevice,
+    ) -> Result<Vec<EffectiveComObject>> {
+        let settings = product_configuration(project_device);
+        let mut device = Device::from_product(self.selected.clone(), None, project.language.as_deref());
+        apply_configuration(&mut device, &settings)?;
+
+        Ok(device.evaluate(&settings.objects)?.objects().to_vec())
+    }
 }
 
 /// Whether a PL110 repeater is in `device`'s domain: a project device on a
@@ -422,13 +444,15 @@ fn topology_configuration(
         ip,
         pl_repeater_in_domain,
         pl_repeater: product.hardware_power_line_repeater().unwrap_or(false),
-        // TODO: a project's switch that makes capable hardware retransmit;
-        // until a project has one, such hardware is told not to.
-        rf_retransmitter: product.hardware_rf_retransmitter().unwrap_or(false).then_some(false),
+        // Hardware that can retransmit is told the project's switch; other
+        // hardware is told nothing.
+        rf_retransmitter: product
+            .hardware_rf_retransmitter()
+            .unwrap_or(false)
+            .then_some(project_device.rf.retransmitter),
         segment_coupler,
-        // TODO: the acknowledge slots of an RF domain's devices. A project
-        // has none to give, so an RF Multi device is told it is alone.
-        rf_multi: Default::default(),
+        // Read off the other devices of its RF domain ([`RfDomains`]).
+        rf_multi: RfMultiTables::default(),
     })
 }
 

@@ -390,10 +390,57 @@ The download builder writes the domain address with the medium configuration.
 It writes the RF Multi tables from what it is given
 (`TopologyConfiguration::rf_multi`): per group address the slot a device
 acknowledges in and the slots it expects, the two tables of a slow resender,
-and a media coupler's two. A project file cannot give them yet: the
-acknowledge slots of an RF domain's devices have no syntax and nothing
-allocates them, so a device loaded from a project is told that it is alone and
-its tables are written empty.
+and a media coupler's two.
+
+A device on an RF line keeps what the project knows of it there:
+
+```text
+device actuator {
+    ...
+    rf_retransmitter false
+    rf_slow_resender false
+    rf_ack_slots {
+        light 1
+        all_off 2
+    }
+}
+```
+
+`rf_retransmitter` is told to hardware that can retransmit RF frames, and to
+no other. `rf_ack_slots` names, per net the device receives in RF Multi, the
+slot it acknowledges in, 1 to 63; slot 0 is the media coupler's. The slots are
+project state and not derived: a tool gives a receiving device the lowest free
+slot of a net when it starts to receive it, so which device holds which number
+depends on the order of the edits, and a device whose number changes has to
+be loaded again. A slot of a net none of the device's objects is on, or on a
+device that is not on an RF line, is an error. Nothing allocates slots yet:
+they are written by hand.
+
+The tables are read off the device's RF domain: every active device on an RF
+segment with the same domain address. Loading one device of a domain
+therefore loads the products of all of them, and evaluates their parameters,
+because whether an object sends or receives on its net follows from its
+effective flags. An object may send when it transmits, answers reads, reads
+at start, or its product says it may read (`MayRead`); with no such word, an
+object of a device that names no way it sends on RF counts as one that may.
+It may receive when it takes writes, answers reads or takes answers.
+
+- A device that receives in RF is told its own slots.
+- A device that sends in RF is told, per net it sends on, the slots of the
+  other devices that hold one, fast or slow as they receive, and slot 0 for
+  the media coupler above its segment where the coupler passes the net. An RF
+  Ready device linked to the net, or a coupler that receives RF Ready frames
+  only, marks the net as also sent RF Ready. A net only RF Ready devices hear
+  has no row.
+- A device whose hardware receives fast and sends slowly is the slow resender
+  where `rf_slow_resender true` says so, or where it is its segment's coupler
+  and no device of the domain says so. It is told the RF Ready senders of the
+  domain and, per net one of them sends on, the slots of its slow receivers.
+- A media coupler is told, per net it passes (a net with a member on each
+  side), who acknowledges what it sends on to RF, and whether it
+  acknowledges what an RF sender sends: fast where an RF Multi receiver of
+  the domain could have, or a device beyond it receives; slowly where a slow
+  receiver could have.
 
 A tool on another medium reaches an RF device through a media coupler, which
 is told in which kind of RF frames to send to that device (the two function

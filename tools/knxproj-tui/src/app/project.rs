@@ -398,6 +398,8 @@ impl ProjectEditor {
             serial: existing.serial,
             max_apdu: existing.max_apdu,
             data_secure: product.data_secure,
+            // Nothing in the editor changes them; the device keeps its own.
+            rf: existing.rf.clone(),
             parameters,
             objects,
             nets,

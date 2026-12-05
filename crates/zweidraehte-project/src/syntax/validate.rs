@@ -328,6 +328,7 @@ impl AuthoredProject {
                         format!("device `{}` assigns parameter `{}` more than once", device.id, parameter.id),
                     );
                 }
+
                 if !is_full_mtxml_parameter_id(&parameter.id) {
                     error(
                         &mut diagnostics,
@@ -337,9 +338,48 @@ impl AuthoredProject {
                 }
             }
 
+            // An acknowledge slot is a net the device receives on an RF
+            // line. Whether its product is an RF Multi device, and whether
+            // its objects receive there, the product says; the client
+            // checks that.
+            if (!device.rf.ack_slots.is_empty() || device.rf.retransmitter || device.rf.slow_resender)
+                && device.medium != crate::model::Medium::Rf
+            {
+                error(
+                    &mut diagnostics,
+                    device.span,
+                    format!("device `{}` declares RF settings but is not on an RF line", device.id),
+                );
+            }
+
+            for net in device.rf.ack_slots.keys() {
+                let received = device
+                    .objects
+                    .values()
+                    .any(|object| object.memberships.iter().any(|membership| membership.net == *net));
+
+                if !self.nets.contains_key(net) {
+                    error(
+                        &mut diagnostics,
+                        device.span,
+                        format!("device `{}` has an acknowledge slot for unknown net `{}`", device.id, net.0),
+                    );
+                } else if !received {
+                    error(
+                        &mut diagnostics,
+                        device.span,
+                        format!(
+                            "device `{}` has an acknowledge slot for net `{}`, which none of its objects is on",
+                            device.id, net.0
+                        ),
+                    );
+                }
+            }
+
             for object in device.objects.values() {
                 let primary_count =
                     object.memberships.iter().filter(|membership| membership.role == MembershipRole::Primary).count();
+
                 if !object.memberships.is_empty() && primary_count != 1 {
                     error(
                         &mut diagnostics,
@@ -352,6 +392,7 @@ impl AuthoredProject {
                         ),
                     );
                 }
+
                 let mut policies = BTreeSet::new();
                 for membership in &object.memberships {
                     match self.nets.get(&membership.net) {

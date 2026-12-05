@@ -371,14 +371,44 @@ impl AuthoredProject {
         device_id: &ProjectDeviceId,
     ) -> Result<Option<BTreeSet<GroupAddress>>, TopologyError> {
         let coupler = self.devices.get(device_id).ok_or_else(|| TopologyError::UnknownDevice(device_id.clone()))?;
-        let Some(role) = coupler.coupler_role() else {
-            return Ok(None);
-        };
-        if coupler.routing != Some(CouplerRoutingPolicy::Filter) {
+        if coupler.coupler_role().is_none() || coupler.routing != Some(CouplerRoutingPolicy::Filter) {
             return Ok(None);
         }
 
+        self.coupled_addresses(device_id)
+    }
+
+    /// Group addresses that cross the boundary of the coupler `device_id`,
+    /// whatever it is told to route: a net crosses when at least one active
+    /// member is on each side.
+    ///
+    /// A line or backbone coupler (address zero) has its line or area on
+    /// the far side; the coupler of a sub-segment has the devices of that
+    /// sub-segment. `None` for a device that couples nothing.
+    pub fn coupled_addresses(
+        &self,
+        device_id: &ProjectDeviceId,
+    ) -> Result<Option<BTreeSet<GroupAddress>>, TopologyError> {
+        let coupler = self.devices.get(device_id).ok_or_else(|| TopologyError::UnknownDevice(device_id.clone()))?;
+        let sub_segment = coupler.segment_ref();
+        let couples_sub_segment = !sub_segment.is_main()
+            && self.segment(sub_segment).is_some_and(|segment| segment.router.as_ref() == Some(device_id));
+
+        let role = match coupler.coupler_role() {
+            Some(role) => role,
+            // An external sender names an address and no segment, and an
+            // address does not tell a sub-segment from its line: it counts
+            // as outside.
+            None if couples_sub_segment => {
+                let inside = |device: &ProjectDevice| device.segment_ref() == sub_segment;
+
+                return Ok(Some(self.crossing_nets(coupler, inside, |_| false)));
+            }
+            None => return Ok(None),
+        };
+
         let area_count = self.areas.iter().filter(|area| area.number == coupler.area).count();
+
         match area_count {
             0 => return Err(TopologyError::MissingArea { area: coupler.area }),
             1 => {}
@@ -394,6 +424,7 @@ impl AuthoredProject {
             .iter()
             .filter(|line| line.number == coupler.line)
             .count();
+
         match line_count {
             0 => return Err(TopologyError::MissingLine { area: coupler.area, line: coupler.line }),
             1 => {}
@@ -404,6 +435,23 @@ impl AuthoredProject {
             CouplerRole::Line => address.area() == coupler.area && address.line() == coupler.line,
             CouplerRole::Backbone => address.area() == coupler.area,
         };
+
+        Ok(Some(self.crossing_nets(
+            coupler,
+            |device| on_secondary_side(device.address),
+            |sender| on_secondary_side(sender.address),
+        )))
+    }
+
+    /// The addresses of the nets with an active member on each side of
+    /// `coupler`, the far side told apart by `device_beyond` and
+    /// `sender_beyond`. The coupler itself is on neither.
+    fn crossing_nets(
+        &self,
+        coupler: &ProjectDevice,
+        device_beyond: impl Fn(&ProjectDevice) -> bool,
+        sender_beyond: impl Fn(&ExternalSender) -> bool,
+    ) -> BTreeSet<GroupAddress> {
         let mut filtered = BTreeSet::new();
 
         for net in self.nets.values() {
@@ -419,7 +467,7 @@ impl AuthoredProject {
                     continue;
                 }
 
-                if on_secondary_side(device.address) {
+                if device_beyond(device) {
                     secondary_member = true;
                 } else {
                     primary_member = true;
@@ -427,7 +475,7 @@ impl AuthoredProject {
             }
 
             for sender in self.external_senders.values().filter(|sender| sender.nets.contains(&net.id)) {
-                if on_secondary_side(sender.address) {
+                if sender_beyond(sender) {
                     secondary_member = true;
                 } else {
                     primary_member = true;
@@ -439,7 +487,7 @@ impl AuthoredProject {
             }
         }
 
-        Ok(Some(filtered))
+        filtered
     }
 }
 
@@ -598,5 +646,38 @@ mod tests {
 
         let source_only = AuthoredProject::parse(source).expect("source-only project parses");
         assert_eq!(source_only.reparse(staged_source).expect("source reparses").project_path(), None);
+    }
+
+    #[test]
+    fn a_sub_segments_coupler_passes_what_its_segment_shares_with_the_rest() {
+        let device = |keyword: &str, id: &str, address: &str, net: &str| {
+            format!(
+                "{keyword} {id} {{ product package:\"sha256:{zero}\" catalog_item \"M-00FA_H-1_P-1_CI-1\" address {address} object 1 {{ on {net} }} }}\n",
+                zero = "0".repeat(64)
+            )
+        };
+        let source = [
+            "ga shared = 1/0/1\nnet shared : 1.001 { security plain }\n".to_owned(),
+            "ga inner = 1/0/2\nnet inner : 1.001 { security plain }\n".into(),
+            "area 1 house { line 1 ground { medium tp1\n".into(),
+            device("device", "switch", "1.1.10", "shared"),
+            "segment 1 garden { medium rf domain \"00:FA:12:34:56:78\"\n".into(),
+            device("coupler", "media_coupler", "1.1.200", "inner"),
+            device("device", "light", "1.1.201", "shared"),
+            device("device", "lamp", "1.1.202", "inner"),
+            "} } }\n".into(),
+        ]
+        .concat();
+        let project = AuthoredProject::parse(source).expect("project parses");
+
+        // Only `shared` has a member on each side; the coupler's own link
+        // counts for neither side.
+        assert_eq!(
+            project.coupled_addresses(&id("media_coupler")).expect("known device"),
+            Some(BTreeSet::from([GroupAddress::from_three_level(1, 0, 1)]))
+        );
+
+        // A device that couples nothing passes nothing.
+        assert_eq!(project.coupled_addresses(&id("light")).expect("known device"), None);
     }
 }

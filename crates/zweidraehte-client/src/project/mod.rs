@@ -145,7 +145,10 @@ impl ProjectTask {
 ///
 /// A named plain-management operation needs only its named devices. An
 /// application download also needs active peers on the same secured nets so
-/// their effective object flags can populate SIAT and consumer invalidation.
+/// their effective object flags can populate SIAT and consumer invalidation,
+/// and the active devices of an open medium's domain (PL110 or RF) that a
+/// selected device is in: whether one of them repeats, and on RF their
+/// acknowledge slots and object flags, go into its image.
 /// Project-wide operations necessarily inspect every active device before
 /// deciding their physical target set.
 pub(super) fn product_scope(
@@ -186,6 +189,24 @@ pub(super) fn product_scope(
                     .values()
                     .any(|object| object.memberships.iter().any(|membership| secured_nets.contains(&membership.net)))
             })
+            .map(|device| device.id.clone()),
+    );
+
+    let open_domain = |device: &zweidraehte_project::ProjectDevice| {
+        project.segment(device.segment_ref()).and_then(|segment| match (segment.medium, segment.domain) {
+            (zweidraehte_project::Medium::Pl110 | zweidraehte_project::Medium::Rf, Some(domain)) => {
+                Some((segment.medium, domain))
+            }
+            _ => None,
+        })
+    };
+    let domains = selected.iter().filter_map(|id| project.devices.get(id)).filter_map(open_domain).collect::<Vec<_>>();
+    scope.extend(
+        project
+            .devices
+            .values()
+            .filter(|device| device.active)
+            .filter(|device| open_domain(device).is_some_and(|domain| domains.contains(&domain)))
             .map(|device| device.id.clone()),
     );
 
@@ -656,12 +677,24 @@ impl ProjectPlanner<'_> {
             ))
         })?;
 
+        // The devices of the RF domains are read once for every device
+        // told of them, and only where one is loaded at all.
+        let on_rf = |id: &ProjectDeviceId| {
+            project.devices.get(id).is_some_and(|device| device.medium == zweidraehte_project::Medium::Rf)
+        };
+
+        let rf_domains = if included.iter().any(on_rf) {
+            rf_domain::RfDomains::of(project, products)?
+        } else {
+            rf_domain::RfDomains::default()
+        };
+
         let mut resolved = BTreeMap::new();
         for id in included {
             let product = products.get(id).ok_or_else(|| Error::MissingProduct(id.clone()))?;
             let device = &project.devices[id];
             let repeater = product::pl_repeater_in_domain(project, products, device);
-            resolved.insert(id.clone(), product.evaluate(project, device, repeater)?);
+            resolved.insert(id.clone(), product.evaluate(project, device, repeater, &rf_domains)?);
         }
 
         let empty = EmptyKeyMaterialSource;
@@ -1024,6 +1057,7 @@ mod tests;
 
 pub(crate) mod persistence;
 mod product;
+mod rf_domain;
 mod sequence;
 mod session;
 

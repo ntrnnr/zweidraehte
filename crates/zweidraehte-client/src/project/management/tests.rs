@@ -51,7 +51,7 @@ fn management_resolution_ignores_invalid_application_edits_and_missing_group_key
     let keyring = fixture.keyring.with_group_keys(BTreeMap::new());
 
     assert!(
-        fixture.products[&id].evaluate(&project, &project.devices[&id], false).is_err(),
+        fixture.products[&id].evaluate(&project, &project.devices[&id], false, &Default::default()).is_err(),
         "desired application is invalid"
     );
 

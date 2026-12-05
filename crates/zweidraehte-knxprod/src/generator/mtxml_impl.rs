@@ -1182,11 +1182,13 @@ impl MtxmlGenerator {
 
             // Parse flags from bitmask (same as in build_com_object_table)
             let flags = obj_def.default_flags;
+
             let communication_flag = if flags & 0x04 != 0 { EnableFlag::Enabled } else { EnableFlag::Disabled };
             let read_flag = if flags & 0x08 != 0 { EnableFlag::Enabled } else { EnableFlag::Disabled };
             let write_flag = if flags & 0x10 != 0 { EnableFlag::Enabled } else { EnableFlag::Disabled };
             let transmit_flag = if flags & 0x20 != 0 { EnableFlag::Enabled } else { EnableFlag::Disabled };
             let update_flag = if flags & 0x80 != 0 { EnableFlag::Enabled } else { EnableFlag::Disabled };
+
             let read_on_init_flag = EnableFlag::Disabled; // Not in bitmask
 
             module_com_objects.objects.push(ComObject {
@@ -1206,6 +1208,7 @@ impl MtxmlGenerator {
                 priority: None,
                 internal_description: None,
                 base_number: base_number_arg_id.map(|s| s.to_string()),
+                may_read: None,
             });
 
             // Generate ComObjectRef with text template support
@@ -2393,11 +2396,13 @@ impl MtxmlGenerator {
         } else {
             (None, 0)
         };
+
         let mut table = ComObjectTable { code_segment, offset: Some(offset), ..ComObjectTable::default() };
         let start_index = mask_family.com_object_start_index();
 
         // Build a map of object_index -> (ref_count, max_size_bits)
         let mut ref_info: std::collections::HashMap<u16, (usize, u8)> = std::collections::HashMap::new();
+
         for ref_def in config.comm_object_refs {
             let entry = ref_info.entry(ref_def.object_index).or_insert((0, 0));
             entry.0 += 1; // increment ref count
@@ -2417,6 +2422,7 @@ impl MtxmlGenerator {
             let is_multi_ref = ref_count > 1;
             let object_size = co.object_size_override.map(|s| s.to_string()).unwrap_or_else(|| {
                 let size_bits = if is_multi_ref { max_size } else { co.size_bits };
+
                 object_size_to_string(size_bits).to_string()
             });
 
@@ -2455,6 +2461,7 @@ impl MtxmlGenerator {
                 priority: None, // MDT doesn't include Priority in ComObjects
                 internal_description: None,
                 base_number: None,
+                may_read: None,
             });
         }
 

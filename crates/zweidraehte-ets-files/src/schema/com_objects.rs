@@ -57,6 +57,12 @@ pub struct ComObject {
     /// When set, the final object number = argument_value + number.
     #[serde(rename = "@BaseNumber", skip_serializing_if = "Option::is_none")]
     pub base_number: Option<String>,
+    /// Whether the object may send a read request, for a tool that has to
+    /// know who sends on an address without the flags saying it (on RF,
+    /// where a receiver acknowledges in a slot of its own). Unset says
+    /// nothing either way.
+    #[serde(rename = "@MayRead", skip_serializing_if = "Option::is_none")]
+    pub may_read: Option<bool>,
 }
 
 /// Enable/Disable flag for ComObject flags
@@ -121,6 +127,9 @@ pub struct ComObjectRef {
     pub update_flag: Option<EnableFlag>,
     #[serde(rename = "@ReadOnInitFlag", skip_serializing_if = "Option::is_none")]
     pub read_on_init_flag: Option<EnableFlag>,
+    /// Overrides the object's `MayRead`.
+    #[serde(rename = "@MayRead", skip_serializing_if = "Option::is_none")]
+    pub may_read: Option<bool>,
     #[serde(rename = "@DatapointType", skip_serializing_if = "Option::is_none")]
     pub datapoint_type: Option<String>,
     #[serde(rename = "@InternalDescription", skip_serializing_if = "Option::is_none")]

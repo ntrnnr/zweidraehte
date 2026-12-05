@@ -21,7 +21,7 @@ project_installation_id_decl = { kw_project_installation_id ~ unsigned ~ "." ~ u
 multicast_latency_tolerance_decl = { kw_multicast_latency_tolerance ~ unsigned }
 sync_latency_fraction_decl = { kw_sync_latency_fraction ~ unsigned }
 device_decl = { kw_device ~ identifier ~ "{" ~ device_item* ~ "}" }
-device_item = _{ product_decl | catalog_item_decl | active_decl | address_decl | routing_decl | ip_assignment_decl | ip_address_decl | subnet_mask_decl | default_gateway_decl | multicast_ttl_decl | friendly_name_decl | additional_address_decl | ip_routing_decl | ip_device_management_decl | ip_tunnelling_decl | ip_password_user_decl | ip_tunnelling_user_decl | serial_decl | max_apdu_decl | data_secure_decl | parameter_decl | object_decl }
+device_item = _{ product_decl | catalog_item_decl | active_decl | address_decl | routing_decl | ip_assignment_decl | ip_address_decl | subnet_mask_decl | default_gateway_decl | multicast_ttl_decl | friendly_name_decl | additional_address_decl | ip_routing_decl | ip_device_management_decl | ip_tunnelling_decl | ip_password_user_decl | ip_tunnelling_user_decl | serial_decl | max_apdu_decl | data_secure_decl | rf_retransmitter_decl | rf_slow_resender_decl | rf_ack_slots_decl | parameter_decl | object_decl }
 product_decl = { kw_product ~ kw_package ~ ":" ~ quoted_string }
 catalog_item_decl = { kw_catalog_item ~ quoted_string }
 language_decl = { kw_language ~ quoted_string }
@@ -43,6 +43,12 @@ ip_tunnelling_user_decl = { kw_ip_tunnelling_user ~ unsigned ~ unsigned }
 serial_decl = { kw_serial ~ quoted_string }
 max_apdu_decl = { kw_max_apdu ~ unsigned }
 data_secure_decl = { kw_data_secure ~ identifier }
+
+rf_retransmitter_decl = { kw_rf_retransmitter ~ identifier }
+rf_slow_resender_decl = { kw_rf_slow_resender ~ identifier }
+rf_ack_slots_decl = { kw_rf_ack_slots ~ "{" ~ rf_ack_slot_entry* ~ "}" }
+rf_ack_slot_entry = { identifier ~ unsigned }
+
 parameter_decl = { kw_param ~ quoted_string ~ "=" ~ parameter_value }
 parameter_value = _{ number | quoted_string }
 
@@ -103,6 +109,11 @@ kw_ip_tunnelling_user = @{ "ip_tunnelling_user" ~ !identifier_continue }
 kw_serial = @{ "serial" ~ !identifier_continue }
 kw_max_apdu = @{ "max_apdu" ~ !identifier_continue }
 kw_data_secure = @{ "data_secure" ~ !identifier_continue }
+
+kw_rf_retransmitter = @{ "rf_retransmitter" ~ !identifier_continue }
+kw_rf_slow_resender = @{ "rf_slow_resender" ~ !identifier_continue }
+kw_rf_ack_slots = @{ "rf_ack_slots" ~ !identifier_continue }
+
 kw_param = @{ "param" ~ !identifier_continue }
 kw_object = @{ "object" ~ !identifier_continue }
 kw_on = @{ "on" ~ !identifier_continue }
