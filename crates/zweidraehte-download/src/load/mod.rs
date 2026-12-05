@@ -170,8 +170,15 @@ pub trait LoadCallbacks {
 
     /// Whether the device answering with serial number `current` may be
     /// programmed in place of the device `previous` that was programmed
-    /// before; `false` stops the load.
-    async fn confirm_replacement(&mut self, previous: [u8; 6], current: [u8; 6]) -> bool;
+    /// before, a device that is to be secured. Declining stops the load.
+    ///
+    /// Accepting forgets what was recorded of `previous`, and the load asks
+    /// for the replacement's certificate next
+    /// ([`Self::device_certificate`]), before it tries any key: the
+    /// project's FDSK is the predecessor's. The replacement is given the
+    /// tool key the answer names, else the project's. A new one is the
+    /// safer choice: the device that left holds the old one.
+    async fn confirm_replacement(&mut self, previous: [u8; 6], current: [u8; 6]) -> Replacement;
 
     /// Whether the load may go on with a device that did not answer under
     /// the key the last load left it with, but under another one: its FDSK
@@ -180,20 +187,17 @@ pub trait LoadCallbacks {
     /// downloads it in full; `false` stops the load.
     async fn confirm_unexpected_key(&mut self) -> bool;
 
-    /// The FDSK of the device with serial number `serial`, as its
-    /// certificate gives it.
+    /// Request the factory device setup key (FDSK) from the certificate for
+    /// `serial`.
     ///
-    /// Asked where a device is to be secured, answers under none of the
-    /// keys the project holds for it, and the project holds no FDSK: a
-    /// device fresh from the factory whose certificate was never entered,
-    /// or one that was reset to its factory state since it was loaded.
-    /// Only the FDSK opens such a device. A key that works is reported back
-    /// ([`LoadOutcome::supplied_fdsk`]) for the caller to keep. `None`,
-    /// the default, has none to give, and the load fails with
-    /// [`LoadError::KeyDidNotWork`].
+    /// Call this when secure programming is required, the known keys did not
+    /// authenticate and the project has no FDSK. Return a successfully authenticated
+    /// key in [`LoadOutcome::supplied_fdsk`] so the caller can store it. The default
+    /// supplies no key, resulting in [`LoadError::KeyDidNotWork`].
     ///
-    /// A device that answers a key the project holds is never asked about:
-    /// its certificate is not needed to load it.
+    /// For an approved replacement ([`Self::confirm_replacement`]), request the
+    /// replacement's certificate immediately. Its absence produces
+    /// [`LoadError::DeviceCertificateMissing`].
     async fn device_certificate(&mut self, _serial: [u8; 6]) -> Option<[u8; 16]> {
         None
     }
@@ -213,6 +217,28 @@ pub trait LoadCallbacks {
     /// Whether the device already answering at `address` may be unloaded
     /// to free it; `false` stops the load.
     async fn unload_conflicting_device(&mut self, address: IndividualAddress) -> bool;
+}
+
+/// The caller's answer to a device that replaces the one the project
+/// loaded ([`LoadCallbacks::confirm_replacement`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Replacement {
+    /// The load stops.
+    Declined,
+    /// The device is loaded in place of its predecessor, with this tool
+    /// key; `None` keeps the project's.
+    Accepted { tool_key: Option<[u8; 16]> },
+}
+
+impl std::fmt::Debug for Replacement {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Declined => formatter.write_str("Declined"),
+            Self::Accepted { tool_key } => {
+                formatter.debug_struct("Accepted").field("tool_key", &tool_key.map(|_| "…")).finish()
+            }
+        }
+    }
 }
 
 /// How long the default [`LoadCallbacks::awaiting_programming_mode`] waits
@@ -253,8 +279,8 @@ impl LoadCallbacks for NoCallbacks {
         false
     }
 
-    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
-        false
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> Replacement {
+        Replacement::Declined
     }
 
     async fn confirm_unexpected_key(&mut self) -> bool {
@@ -413,6 +439,10 @@ pub enum LoadError {
     /// The caller declined programming a replacement device.
     #[error("the device {current:02X?} replaces {previous:02X?}, which the caller declined")]
     ReplacementDeclined { previous: [u8; 6], current: [u8; 6] },
+    /// The caller has no certificate for a replacement device: its FDSK,
+    /// the one key it surely answers, is unknown.
+    #[error("no certificate gives the FDSK of the replacement device {serial:02X?}")]
+    DeviceCertificateMissing { serial: [u8; 6] },
     /// The target authenticated with a different key from the recorded tool key, and
     /// the caller declined to proceed.
     #[error("the device answers under another key than the one last loaded, which the caller declined")]
@@ -496,6 +526,10 @@ pub(super) struct Record {
     pub(super) warnings: Vec<LoadWarning>,
     pub(super) supplied_access_key: Option<u32>,
     pub(super) supplied_fdsk: Option<zweidraehte_util::secret::SecretBytes>,
+    /// The keys of a device that replaces the one the project loaded, once
+    /// the caller accepted it: they stand for the project's for the rest
+    /// of the task.
+    pub(super) replaced: Option<security::DeviceKeys>,
     /// What the couplers asked on the way reported; set when the task is
     /// over, from the access that asked them.
     pub(super) coupler_lengths: Vec<(IndividualAddress, u16)>,
@@ -516,6 +550,7 @@ impl Record {
             warnings: Vec::new(),
             supplied_access_key: None,
             supplied_fdsk: None,
+            replaced: None,
             coupler_lengths: Vec::new(),
             serial_unrecorded: false,
             quirks,
@@ -673,8 +708,16 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     record: &mut Record,
     callbacks: &mut C,
 ) -> Result<(), LoadError> {
-    let Record { state, warnings, supplied_access_key, supplied_fdsk, coupler_lengths: _, serial_unrecorded, quirks } =
-        record;
+    let Record {
+        state,
+        warnings,
+        supplied_access_key,
+        supplied_fdsk,
+        replaced,
+        coupler_lengths: _,
+        serial_unrecorded,
+        quirks,
+    } = record;
 
     // The stages below widen or narrow what is loaded as they learn about
     // the device; `request.options` is always what is still to be done.
@@ -750,6 +793,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
                 media,
                 state,
                 supplied_fdsk,
+                replaced,
                 !forced,
                 callbacks,
             )
@@ -759,7 +803,8 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
             // path does not bound.
             device.bound = false;
 
-            let session = address_session(device, request, state, addressed, callbacks.now(), quirks).await;
+            let keys = security::DeviceKeys::of(request, *replaced);
+            let session = address_session(device, request, state, addressed, keys, callbacks.now(), quirks).await;
 
             device.bound = true;
 
@@ -792,9 +837,12 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     // device, so a partial download becomes a full one.
     callbacks.progress(LoadStage::Security);
 
+    // A replacement the address stage found has the address session behind
+    // it, which loaded what it loads; the rest is the caller's to ask for.
+    // One the application stage finds is loaded in full (`reconcile`).
     let reconciled = match &addressed {
         Some(session) => security::Reconciled { credential: session.credential.clone(), reload_in_full: false },
-        None => security::reconcile(device, request, state, supplied_fdsk, callbacks).await?,
+        None => security::reconcile(device, request, state, supplied_fdsk, replaced, callbacks).await?,
     };
 
     let credential = reconciled.credential;
@@ -1152,6 +1200,7 @@ async fn address_session<D: DeviceManagement>(
     request: LoadRequest<'_>,
     state: &mut DeviceProgrammingState,
     addressed: network::Addressed,
+    keys: security::DeviceKeys,
     now: std::time::SystemTime,
     quirks: &crate::QuirkSet,
 ) -> Result<AddressSession, LoadError> {
@@ -1221,7 +1270,7 @@ async fn address_session<D: DeviceManagement>(
     }
 
     let credential = if capable {
-        security::initialise(device, request, state, addressed.key, addressed.serial.is_some(), now).await?
+        security::initialise(device, request, state, addressed.key, keys, addressed.serial.is_some(), now).await?
     } else {
         Credential::Plain
     };

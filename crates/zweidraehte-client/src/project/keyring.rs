@@ -18,7 +18,7 @@ use zweidraehte_ets_files::keyring::{
 };
 use zweidraehte_project::{
     DomainAddress, IpServiceSecurity, KeyEncoding, KeyEpoch, KeyId, KeyKind, KeyMaterialSource, KeyMaterialStore,
-    KeyMetadata, KeyOrigin, KeyRecord, KeyScope, KeyState, KeyStoreError, ProjectEvent, ProjectStore,
+    KeyMetadata, KeyOrigin, KeyRecord, KeyScope, KeyState, KeyStoreError, ProjectDeviceId, ProjectEvent, ProjectStore,
     ProjectStoreError, SenderIdentity, format_serial,
 };
 use zweidraehte_proto::address::IndividualAddress;
@@ -26,13 +26,20 @@ use zweidraehte_util::secret::SecretBytes;
 
 /// Counts safe to display before importing. External senders count as related
 /// keyring entries, but not as matched managed devices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KeyringImportSummary {
     pub matched_devices: usize,
     pub matched_groups: usize,
     pub ignored_devices: usize,
     pub ignored_groups: usize,
+    /// Matched devices the project holds a tool key for and, after the
+    /// import, no certificate (FDSK). A keyring need not carry the FDSK,
+    /// and one taken over from another tool often does not. Such a device
+    /// loads under its tool key, but a reset leaves it answering its FDSK
+    /// alone, and switching its security off needs it: the certificate
+    /// should be entered before either is needed.
+    pub uncertified_devices: Vec<ProjectDeviceId>,
 }
 
 /// Validated import bound to its project inputs and retained writer.
@@ -57,7 +64,7 @@ impl std::fmt::Debug for KeyringImportPlan {
 
 impl KeyringImportPlan {
     pub fn summary(&self) -> KeyringImportSummary {
-        self.summary
+        self.summary.clone()
     }
 
     /// Revalidate inputs, persist keys, append observations, then compact.
@@ -102,19 +109,35 @@ impl KeyringImportPlan {
         let mut records = Vec::new();
         let mut events = Vec::new();
         let mut matched_devices = 0usize;
+
+        let mut uncertified_devices = Vec::new();
         let mut matched_keyring_devices = std::collections::BTreeSet::new();
         let mut imported_ip_backbone = false;
+
         for device in store.authored().devices.values().filter(|device| device.active) {
             let Some((keyring_index, imported)) =
                 select_keyring_device(Some(keyring), device.serial, device.address, DeviceMatchPolicy::Import)?
             else {
                 continue;
             };
+
             matched_keyring_devices.insert(keyring_index);
             matched_devices += 1;
 
+            let held = |kind| -> Result<bool> {
+                Ok(keys.read(&KeyId { scope: KeyScope::Device(device.id.to_string()), kind }, None)?.is_some())
+            };
+
+            if (imported.tool_key().is_some() || held(KeyKind::ToolKey)?)
+                && imported.fdsk().is_none()
+                && !held(KeyKind::Fdsk)?
+            {
+                uncertified_devices.push(device.id.clone());
+            }
+
             let mut serial = device.serial;
             merge_serial(&mut serial, imported.serial, "ETS keyring")?;
+
             if let Some(fdsk) = imported.fdsk() {
                 records.push(imported_key_record(
                     KeyId { scope: KeyScope::Device(device.id.to_string()), kind: KeyKind::Fdsk },
@@ -277,7 +300,9 @@ impl KeyringImportPlan {
                 return Err(KeyStoreError::Conflict(record.metadata.id.clone()).into());
             }
         }
+
         files.verify(|| Error::KeyringImportInputsChanged)?;
+
         Ok(KeyringImportPlan {
             owner,
             files,
@@ -289,6 +314,7 @@ impl KeyringImportPlan {
                 matched_groups,
                 ignored_devices: keyring.devices.len().saturating_sub(matched_keyring_devices.len()),
                 ignored_groups: keyring.group_key_count().saturating_sub(matched_groups),
+                uncertified_devices,
             },
         })
     }

@@ -442,7 +442,9 @@ impl ProjectCommissioningSession {
                 let images = self.recorded_images(&planned)?;
 
                 let way = Way { path: &path, registration };
-                let (outcome, findings) = run(bus, &planned, way, &inputs, &images, last_valid, observer).await?;
+                let replace = |device: &ProjectDeviceId| self.replace_device_keys(device);
+                let (outcome, findings) =
+                    run(bus, &planned, way, &inputs, &images, last_valid, observer, &replace).await?;
 
                 // The coupler the tool is registered at was itself the
                 // device: a restart has dropped the tool's address, and
@@ -543,6 +545,15 @@ impl ProjectCommissioningSession {
         let mut keys = store.keys_mut().ok_or(zweidraehte_project::ProjectStoreError::NotInitialized)?;
 
         Ok(keys.replace_device_access_key(device.as_str(), key, KeyOrigin::Manual)?)
+    }
+
+    /// Generate and return a tool key for the replacement device. Remove the FDSK
+    /// belonging to the previous device.
+    pub(super) fn replace_device_keys(&self, device: &ProjectDeviceId) -> Result<[u8; 16]> {
+        let mut store = self.store.lock().map_err(|_| Error::ProjectStorePoisoned)?;
+        let mut keys = store.keys_mut().ok_or(zweidraehte_project::ProjectStoreError::NotInitialized)?;
+
+        Ok(keys.replace_device(device.as_str())?)
     }
 
     /// Store the operator-supplied FDSK after the device authenticates with it. The
@@ -699,6 +710,7 @@ pub(super) fn starting_state(
 /// Run `planned`'s load or unload over `bus`, starting from its record.
 /// What fails before the task starts (the device's records, its Master
 /// Data) is an error; what fails inside it is the outcome's.
+#[allow(clippy::too_many_arguments)]
 async fn run(
     bus: &KnxBus,
     planned: &PlannedProjectDevice,
@@ -707,6 +719,7 @@ async fn run(
     images: &BTreeMap<String, String>,
     last_valid_sequence: Option<u64>,
     observer: &mut impl ProgrammingObserver,
+    replace: &(dyn Fn(&ProjectDeviceId) -> Result<[u8; 16]> + Sync),
 ) -> Result<(LoadOutcome, Findings)> {
     let Way { path, registration } = way;
     let configured = planned
@@ -751,7 +764,7 @@ async fn run(
     let mut device = BusDeviceManagement::new(bus, address).below(registration);
     let mut network = BusNetworkConfiguration::new(bus).below(registration);
 
-    let mut callbacks = DeviceCallbacks { device: &planned.id, observer };
+    let mut callbacks = DeviceCallbacks { device: &planned.id, observer, replace };
     let mut findings = Findings::default();
 
     let outcome = match planned.task {
@@ -923,6 +936,9 @@ fn serial_number_property() -> crate::PropertyAddress {
 struct DeviceCallbacks<'a, Observer> {
     device: &'a ProjectDeviceId,
     observer: &'a mut Observer,
+    /// Gives the device a new tool key in the project and forgets its FDSK,
+    /// for a device that replaces it ([`ProjectCommissioningSession::replace_device_keys`]).
+    replace: &'a (dyn Fn(&ProjectDeviceId) -> Result<[u8; 16]> + Sync),
 }
 
 impl<Observer: ProgrammingObserver> LoadCallbacks for DeviceCallbacks<'_, Observer> {
@@ -938,8 +954,22 @@ impl<Observer: ProgrammingObserver> LoadCallbacks for DeviceCallbacks<'_, Observ
         self.observer.confirm_full_download(self.device).await
     }
 
-    async fn confirm_replacement(&mut self, previous: [u8; 6], current: [u8; 6]) -> bool {
-        self.observer.confirm_replacement(self.device, previous, current).await
+    // An accepted replacement gets a tool key of its own, kept with the
+    // project's keys before the load writes it: the device that left holds
+    // the old one. A key that cannot be kept declines: the load must not
+    // write a key the project would not know.
+    async fn confirm_replacement(&mut self, previous: [u8; 6], current: [u8; 6]) -> zweidraehte_download::Replacement {
+        if !self.observer.confirm_replacement(self.device, previous, current).await {
+            return zweidraehte_download::Replacement::Declined;
+        }
+
+        match (self.replace)(self.device) {
+            Ok(tool_key) => zweidraehte_download::Replacement::Accepted { tool_key: Some(tool_key) },
+            Err(error) => {
+                log::error!("could not give the replacement of `{}` a new tool key: {error}", self.device);
+                zweidraehte_download::Replacement::Declined
+            }
+        }
     }
 
     async fn confirm_unexpected_key(&mut self) -> bool {

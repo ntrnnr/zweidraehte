@@ -794,3 +794,65 @@ fn a_device_access_key_wins_over_the_projects_and_a_granted_key_is_kept() {
     assert_eq!(lengths(), BTreeMap::from([("receiver".to_owned(), 55)]));
     assert_eq!(record(), recorded);
 }
+
+#[test]
+fn a_replacement_is_recorded_with_its_new_tool_key_and_its_own_certificate() {
+    use zweidraehte_download::LoadOutcome;
+    use zweidraehte_download::state::{DeviceProgrammingState, LoadedKey};
+    use zweidraehte_project::{CredentialCommitment, KeyId, KeyKind, KeyMaterialSource, KeyScope};
+
+    let fixture = secure_fixture();
+    let directory = tempfile::tempdir().expect("project directory");
+    let path = directory.path().join("project.knx");
+    std::fs::write(&path, fixture.project.source()).expect("source");
+
+    let store = ProjectStore::open(&path).expect("reader").initialize().expect("initialize");
+    let session = ProjectCommissioningSession::begin(store).expect("writer");
+
+    let id = ProjectDeviceId::new("receiver").expect("literal is an identifier");
+
+    // The project holds the predecessor's certificate.
+    session.persist_supplied_fdsk(&id, &[0x11; 16]).expect("the old certificate is kept");
+
+    let journal = session.inspect(|store| store.state().cloned()).expect("store").expect("initialized state");
+    let plan = ProjectPlanner::new(&fixture.project, &fixture.products)
+        .with_state(&journal)
+        .with_keyring(&fixture.keyring)
+        .with_master_data(&fixture.catalogs)
+        .plan(std::slice::from_ref(&id), BatchSelection::Selected, ProjectTask::Update)
+        .expect("plan");
+
+    // The load meets a replacement: the project gives it a key of its own.
+    let key = session.replace_device_keys(&id).expect("the replacement is given a key");
+    let outcome = LoadOutcome {
+        state: DeviceProgrammingState { loaded_key: LoadedKey::Key(key.into()), ..Default::default() },
+        warnings: Vec::new(),
+        supplied_access_key: None,
+        supplied_fdsk: Some([0x66; 16].into()),
+        coupler_lengths: Vec::new(),
+        result: Ok(()),
+    };
+    persistence::record_outcome(&session.store, &plan.devices()[0], &outcome).expect("journaled");
+
+    // Its certificate replaces the predecessor's.
+    session.persist_supplied_fdsk(&id, &[0x66; 16]).expect("the new certificate is kept");
+
+    let tool_key = KeyId { scope: KeyScope::Device(id.to_string()), kind: KeyKind::ToolKey };
+    let fdsk = KeyId { scope: KeyScope::Device(id.to_string()), kind: KeyKind::Fdsk };
+    let (current, certificate, record) = session
+        .inspect(|store| {
+            let keys = store.keys().expect("initialized keys");
+            (
+                keys.read(&tool_key, None).expect("key reads").expect("a tool key"),
+                keys.read(&fdsk, None).expect("key reads").expect("an FDSK"),
+                store.state().and_then(|state| state.programming(id.as_str()).cloned()),
+            )
+        })
+        .expect("store");
+
+    assert_eq!(current.value.key16_ref().ok(), Some(&key));
+    assert_eq!(certificate.value.key16_ref().ok(), Some(&[0x66; 16]));
+
+    let committed = CredentialCommitment::from_metadata(&current.metadata).expect("a tool key commits");
+    assert!(record.expect("a record").loaded_credentials.contains(&committed));
+}

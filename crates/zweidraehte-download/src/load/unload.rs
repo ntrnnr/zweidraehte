@@ -140,6 +140,7 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         state,
         supplied_access_key,
         supplied_fdsk: _,
+        replaced: _,
         coupler_lengths: _,
         warnings: _,
         serial_unrecorded: _,

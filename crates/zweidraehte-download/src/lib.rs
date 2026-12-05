@@ -45,8 +45,8 @@ pub use load::{
     AdjustedParameter, ApduRestriction, CompareRequest, Comparison, CouplerKind, DeviceInfo, Difference,
     DifferentialRecord, DownloadStamp, InfoItem, InfoRequest, InfoSection, InfoValue, LoadCallbacks, LoadError,
     LoadOutcome, LoadRequest, LoadStage, LoadWarning, NoCallbacks, ObjectFlags, ObjectStamp, PROGRAMMING_MODE_WAIT,
-    ProgrammingModeWait, ReadRequest, ResetRequest, SecuredServiceFamily, SegmentStamp, TaskOutcome, UnloadRequest,
-    compare_device, device_info, load_device, read_device, reset_device, unload_device,
+    ProgrammingModeWait, ReadRequest, Replacement, ResetRequest, SecuredServiceFamily, SegmentStamp, TaskOutcome,
+    UnloadRequest, compare_device, device_info, load_device, read_device, reset_device, unload_device,
 };
 pub use location::{AddressSpace, ImageRange, PROPERTY_COUNT_START, ResourceLocation};
 pub use options::{AppliesTo, DownloadOptions, UnknownAppliesTo};

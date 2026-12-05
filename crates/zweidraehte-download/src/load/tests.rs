@@ -602,8 +602,8 @@ impl LoadCallbacks for Key {
         false
     }
 
-    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
-        false
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> Replacement {
+        Replacement::Declined
     }
 
     async fn confirm_unexpected_key(&mut self) -> bool {
@@ -627,8 +627,8 @@ impl LoadCallbacks for Confirm {
         self.0
     }
 
-    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
-        false
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> Replacement {
+        Replacement::Declined
     }
 
     async fn confirm_unexpected_key(&mut self) -> bool {
@@ -1627,8 +1627,8 @@ impl LoadCallbacks for PinnedClock {
         false
     }
 
-    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
-        false
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> Replacement {
+        Replacement::Declined
     }
 
     async fn confirm_unexpected_key(&mut self) -> bool {
@@ -1966,8 +1966,8 @@ impl LoadCallbacks for Certified {
         false
     }
 
-    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
-        false
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> Replacement {
+        Replacement::Declined
     }
 
     async fn confirm_unexpected_key(&mut self) -> bool {
@@ -2171,6 +2171,132 @@ fn a_replaced_device_that_is_to_be_secured_is_programmed_only_when_the_caller_ag
     assert_eq!(outcome.state.serial_number, Some(SERIAL));
 }
 
+/// The replacement's own FDSK and the tool key its caller gives it.
+const REPLACEMENT_FDSK: [u8; 16] = [0x5A; 16];
+const REPLACEMENT_TOOL_KEY: [u8; 16] = [0x7E; 16];
+/// The device the project loaded before.
+const PREDECESSOR: [u8; 6] = [0, 0xFA, 0, 0, 0, 1];
+
+/// Callbacks that accept a replacement with a new tool key and hold
+/// `certificate` for it, noting what they are asked in turn.
+struct Replacing {
+    certificate: Option<[u8; 16]>,
+    asked: Vec<String>,
+}
+
+impl LoadCallbacks for Replacing {
+    fn now(&mut self) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + Duration::from_secs(1_515_110_400) + Duration::from_millis(PINNED_SEQUENCE)
+    }
+
+    async fn access_key(&mut self, _level: u8) -> Option<u32> {
+        None
+    }
+
+    async fn confirm_full_download(&mut self) -> bool {
+        false
+    }
+
+    async fn confirm_replacement(&mut self, previous: [u8; 6], current: [u8; 6]) -> Replacement {
+        self.asked.push(format!("replacement {previous:02x?} -> {current:02x?}"));
+        Replacement::Accepted { tool_key: Some(REPLACEMENT_TOOL_KEY) }
+    }
+
+    async fn confirm_unexpected_key(&mut self) -> bool {
+        self.asked.push("unexpected key".into());
+        false
+    }
+
+    async fn device_certificate(&mut self, serial: [u8; 6]) -> Option<[u8; 16]> {
+        self.asked.push(format!("certificate {serial:02x?}"));
+        self.certificate
+    }
+
+    async fn unload_conflicting_device(&mut self, _address: IndividualAddress) -> bool {
+        false
+    }
+}
+
+/// The record of the predecessor: loaded in full, under no key the load
+/// knows.
+fn predecessor() -> DeviceProgrammingState {
+    DeviceProgrammingState {
+        serial_number: Some(PREDECESSOR),
+        individual_address_loaded: true,
+        medium_config_loaded: true,
+        application_program_loaded: true,
+        parameters_loaded: true,
+        communication_part_loaded: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_accepted_replacement_is_opened_by_its_own_certificate_and_given_the_new_tool_key() {
+    let questions = [format!("replacement {PREDECESSOR:02x?} -> {SERIAL:02x?}"), format!("certificate {SERIAL:02x?}")];
+
+    // Found at its address by the application download.
+    let mut target = secure_target(false, Some(REPLACEMENT_FDSK));
+    target.fdsk = Some(REPLACEMENT_FDSK);
+
+    let mut callbacks = Replacing { certificate: Some(REPLACEMENT_FDSK), asked: Vec::new() };
+    let outcome = load_secure(true, &mut target, predecessor(), &mut callbacks);
+    outcome.result.expect("the replacement is loaded");
+
+    assert_eq!(callbacks.asked, questions);
+
+    // The predecessor's FDSK and the project's old tool key are never
+    // tried: the first key is the certificate's.
+    let keys: Vec<_> = target.calls.iter().filter(|call| call.starts_with("credential key")).collect();
+
+    assert_eq!(keys.first().map(|call| call.as_str()), Some("credential key 5a"), "{keys:?}");
+    assert!(!keys.iter().any(|call| *call == "credential key f0" || *call == "credential key 70"), "{keys:?}");
+    assert!(target.calls.contains(&"tool key 7e".to_owned()), "{:?}", target.calls);
+    assert_eq!(outcome.state.loaded_key, LoadedKey::Key(REPLACEMENT_TOOL_KEY.into()));
+    assert_eq!(outcome.state.serial_number, Some(SERIAL));
+    assert_eq!(outcome.supplied_fdsk, Some(REPLACEMENT_FDSK.into()));
+
+    // Found in programming mode by the address download.
+    let mut network = Network {
+        programming: vec![FACTORY],
+        programming_serial: Some(SERIAL),
+        serials: HashMap::from([(SERIAL, FACTORY)]),
+        sync_keys: vec![REPLACEMENT_FDSK],
+        ..Default::default()
+    };
+    let mut target = secure_target(false, Some(REPLACEMENT_FDSK));
+    target.fdsk = Some(REPLACEMENT_FDSK);
+
+    let mut callbacks = Replacing { certificate: Some(REPLACEMENT_FDSK), asked: Vec::new() };
+    let options = DownloadOptions::APPLICATION | DownloadOptions::INDIVIDUAL_ADDRESS;
+    let outcome = load_secure_with(options, &mut network, true, &mut target, predecessor(), &mut callbacks);
+    outcome.result.expect("the replacement is addressed and loaded");
+
+    assert_eq!(callbacks.asked, questions);
+
+    let synchronised: Vec<_> = network.calls.iter().filter(|call| call.starts_with("sync key")).collect();
+
+    assert_eq!(synchronised, ["sync key 5a"]);
+    assert!(target.calls.contains(&"tool key 7e".to_owned()), "{:?}", target.calls);
+    assert_eq!(outcome.state.loaded_key, LoadedKey::Key(REPLACEMENT_TOOL_KEY.into()));
+    assert_eq!(outcome.supplied_fdsk, Some(REPLACEMENT_FDSK.into()));
+}
+
+#[test]
+fn a_replacement_without_a_certificate_stops_before_any_key_is_tried() {
+    let mut target = secure_target(false, Some(REPLACEMENT_FDSK));
+    let mut callbacks = Replacing { certificate: None, asked: Vec::new() };
+    let outcome = load_secure(true, &mut target, predecessor(), &mut callbacks);
+
+    assert_eq!(outcome.result, Err(LoadError::DeviceCertificateMissing { serial: SERIAL }));
+    assert!(!target.calls.iter().any(|call| call.starts_with("credential key")), "{:?}", target.calls);
+
+    // What was recorded of the predecessor is forgotten all the same: the
+    // caller accepted the replacement.
+    assert_eq!(outcome.state.serial_number, Some(SERIAL));
+    assert!(!outcome.state.application_program_loaded);
+}
+
 /// Callbacks that answer whether a load goes on with a device under an
 /// unexpected key, counting the questions, and decline everything else.
 struct UnexpectedKey {
@@ -2193,8 +2319,8 @@ impl LoadCallbacks for UnexpectedKey {
         false
     }
 
-    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
-        false
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> Replacement {
+        Replacement::Declined
     }
 
     async fn confirm_unexpected_key(&mut self) -> bool {
@@ -3178,6 +3304,7 @@ fn ip_domain_load_of(
         None,
         &mut state,
         &mut None,
+        &mut None,
         true,
         &mut NoCallbacks,
     ))
@@ -3304,8 +3431,8 @@ impl LoadCallbacks for SwitchToSerial {
         false
     }
 
-    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
-        false
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> Replacement {
+        Replacement::Declined
     }
 
     async fn confirm_unexpected_key(&mut self) -> bool {
@@ -4347,8 +4474,8 @@ impl LoadCallbacks for Stages {
         false
     }
 
-    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
-        false
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> Replacement {
+        Replacement::Declined
     }
 
     async fn confirm_unexpected_key(&mut self) -> bool {
@@ -5338,8 +5465,8 @@ impl LoadCallbacks for Unloading {
         false
     }
 
-    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
-        false
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> Replacement {
+        Replacement::Declined
     }
 
     async fn confirm_unexpected_key(&mut self) -> bool {

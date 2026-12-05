@@ -40,6 +40,11 @@ pub trait KeyMaterialTransaction {
     /// replacement is checked against.
     fn replace_access_key(&mut self, record: KeyRecord) -> Result<(), KeyStoreError>;
 
+    /// Give a device the tool key `tool_key` and forget its FDSK, for
+    /// another device that replaces it: what the project held for the old
+    /// one belongs to that device, not to its successor.
+    fn replace_device(&mut self, tool_key: KeyRecord) -> Result<(), KeyStoreError>;
+
     fn set_active_epoch(&mut self, id: &KeyId, epoch: KeyEpoch) -> Result<(), KeyStoreError>;
     fn retire(&mut self, id: &KeyId, epoch: KeyEpoch) -> Result<(), KeyStoreError>;
     fn remove(&mut self, id: &KeyId, epoch: KeyEpoch) -> Result<(), KeyStoreError>;
@@ -262,6 +267,21 @@ impl<'a> ProjectKeys<'a> {
 
     pub(crate) fn committed(&self) -> bool {
         self.committed
+    }
+
+    /// Another device replaces `device`: give it a new random tool key and
+    /// forget the FDSK the project held, which is its predecessor's. The
+    /// old tool key is the one the device that left holds, so the
+    /// replacement must not get it. Returns the new key.
+    pub fn replace_device(&mut self, device: &str) -> Result<[u8; 16], KeyStoreError> {
+        let id = KeyId { scope: KeyScope::Device(device.to_string()), kind: KeyKind::ToolKey };
+        let mut key = [0; 16];
+        getrandom::fill(&mut key).map_err(|error| KeyStoreError::Unavailable(format!("OS random source: {error}")))?;
+
+        let record = record(id, None, KeyOrigin::Generated, KeyEncoding::Hex, KeyState::Active, key);
+        self.transaction(|transaction| transaction.replace_device(record))?;
+
+        Ok(key)
     }
 
     pub fn generate_tool_key(&mut self, device: &str) -> Result<[u8; 16], KeyStoreError> {
@@ -723,6 +743,24 @@ impl KeyMaterialTransaction for DocumentTransaction<'_> {
         }
 
         self.write(&record)
+    }
+
+    fn replace_device(&mut self, tool_key: KeyRecord) -> Result<(), KeyStoreError> {
+        let KeyId { scope: KeyScope::Device(device), kind: KeyKind::ToolKey } = &tool_key.metadata.id else {
+            return Err(KeyStoreError::Malformed("a replaced device is given a device tool key".into()));
+        };
+
+        let device = device.clone();
+
+        self.write(&tool_key)?;
+
+        let devices = explicit_table(&mut self.document["device"])?;
+
+        if let Some(keys) = devices.get_mut(&device) {
+            explicit_table(keys)?.remove("fdsk");
+        }
+
+        Ok(())
     }
 
     fn set_active_epoch(&mut self, id: &KeyId, epoch: KeyEpoch) -> Result<(), KeyStoreError> {
@@ -1249,6 +1287,41 @@ mod tests {
 
         let rendered = fs::read_to_string(path).expect("key file reads");
         assert!(rendered.contains("[device.button.access_key]") && rendered.contains("[project.access_key]"));
+    }
+
+    #[test]
+    fn a_replaced_device_gets_a_new_tool_key_and_loses_its_predecessors_fdsk() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("keys.toml");
+        fs::write(&path, "version = 1\nstate_id = \"state\"\n").expect("fixture writes");
+
+        let mut document = ProjectKeyStore::open(&path).expect("key store opens");
+        let mut store = ProjectKeys::new(&mut document);
+        store.put_device_fdsk("button", "00112233445566778899AABBCCDDEEFF", KeyOrigin::Manual).expect("FDSK persists");
+        store
+            .put_device_tool_key("button", "22222222222222222222222222222222", KeyOrigin::Manual)
+            .expect("key persists");
+        store.put_access_key(Some("button"), "0000BEEF", KeyOrigin::Manual).expect("access key persists");
+
+        let key = store.replace_device("button").expect("the device is replaced");
+        assert_ne!(key, [0x22; 16]);
+
+        // The successor's certificate is taken without a conflict.
+        store.put_device_fdsk("button", "FFEEDDCCBBAA99887766554433221100", KeyOrigin::Manual).expect("FDSK persists");
+
+        let reopened = ProjectKeyStore::open(&path).expect("written key store reopens");
+        let read = |kind| {
+            reopened
+                .read(&KeyId { scope: KeyScope::Device("button".into()), kind }, None)
+                .expect("key reads")
+                .map(|record| record.value)
+        };
+
+        assert_eq!(read(KeyKind::ToolKey).expect("a tool key").as_slice(), key);
+        assert_eq!(read(KeyKind::Fdsk).expect("an FDSK").as_slice()[0], 0xFF);
+
+        // What the device is locked with is the project's, not the device's.
+        assert!(read(KeyKind::AccessKey).is_some());
     }
 
     #[test]

@@ -25,6 +25,9 @@ use crate::security::{DeviceSecurityMode, SecurityEntry};
 
 /// Standard-frame APDU size, supported by every device and coupler on the path.
 const SHORT_FRAME_APDU: u16 = 15;
+/// Descriptor-0 value returned when Security Mode denies a descriptor read (AN193
+/// §2.2.4.5).
+const DENIED_DESCRIPTOR: u16 = 0xFFFF;
 
 /// The longest APDU a device may claim in `PID_MAX_APDULENGTH`.
 const LONGEST_APDU: u16 = 254;
@@ -319,9 +322,13 @@ fn datagram_error(error: BusError) -> AccessError {
 // ================================================================================
 
 impl DeviceManagement for BusDeviceManagement<'_> {
-    /// The link opens plain whatever the credential: the device is
-    /// identified, and its frame length asked, before its key is used.
-    /// `synchronize` then secures it.
+    /// Open a plaintext link to identify the device and negotiate its APDU size. A
+    /// later `synchronize` normally enables Data Secure.
+    ///
+    /// In Security Mode, a device can deny a plaintext descriptor-0 read by
+    /// returning FFFFh (AN193 §2.2.4.5, policy 3FF/0CC). If a secure credential is
+    /// available, synchronize immediately and retry the read. A factory device using
+    /// its FDSK can answer the plaintext read.
     async fn connect(&mut self, connectionless: bool, credential: &Credential) -> AccessResult<ConnectionFacts> {
         self.keep_registered().await;
 
@@ -337,7 +344,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
             // No session of an earlier link may secure this one's requests.
             network.close_session().await.map_err(access_error)?;
             let descriptor = network.device_descriptor_read(self.address, 0).await.map_err(link_error)?;
-            let descriptor = short(&descriptor)?;
+            let mut descriptor = short(&descriptor)?;
 
             self.link = Link::Connectionless;
             self.securing = credential.is_secure().then_some(under);
@@ -345,30 +352,59 @@ impl DeviceManagement for BusDeviceManagement<'_> {
             self.envelope = 0;
             self.max_apdu = SHORT_FRAME_APDU;
 
+            if descriptor == DENIED_DESCRIPTOR && self.securing.is_some() {
+                self.synchronize().await?;
+
+                // The session now secures what is sent to the device.
+                let network = self.bus.network_management();
+                descriptor = short(&network.device_descriptor_read(self.address, 0).await.map_err(link_error)?)?;
+            }
+
             return Ok(ConnectionFacts { descriptor, max_apdu: self.max_apdu });
         }
 
         let mut connection =
             self.bus.connect_device_under(self.address, LinkCredential::Plain, false).await.map_err(link_error)?;
 
-        let descriptor = match connection.device_descriptor_read(0).await.map_err(link_error).and_then(|d| short(&d)) {
-            Ok(descriptor) => descriptor,
-            Err(error) => {
-                let _ = connection.close().await;
+        let mut descriptor =
+            match connection.device_descriptor_read(0).await.map_err(link_error).and_then(|d| short(&d)) {
+                Ok(descriptor) => descriptor,
+                Err(error) => {
+                    let _ = connection.close().await;
 
-                return Err(error);
-            }
+                    return Err(error);
+                }
+            };
+
+        self.link = Link::Connected(connection);
+        self.securing = credential.is_secure().then_some(under);
+        self.verify_mode = false;
+
+        if descriptor == DENIED_DESCRIPTOR && self.securing.is_some() {
+            // `synchronize` closes the link where it fails.
+            self.synchronize().await?;
+            let read = self.connection()?.device_descriptor_read(0).await.map_err(link_error).and_then(|d| short(&d));
+            descriptor = match read {
+                Ok(descriptor) => descriptor,
+                Err(error) => {
+                    let _ = self.close_link().await;
+
+                    return Err(error);
+                }
+            };
+        }
+
+        let Link::Connected(mut connection) = std::mem::replace(&mut self.link, Link::Closed) else {
+            unreachable!("the link was connected above")
         };
 
         self.frame_apdu = self.negotiate_apdu(&mut connection, descriptor).await;
+        self.link = Link::Connected(connection);
 
         // What the connection carries is reported as it will be once it
         // is secured, so that the facts hold for the whole connection.
         self.envelope = if credential.is_secure() { secure::OVERHEAD as u16 } else { 0 };
         self.max_apdu = self.carried();
-        self.link = Link::Connected(connection);
-        self.securing = credential.is_secure().then_some(under);
-        self.verify_mode = false;
 
         Ok(ConnectionFacts { descriptor, max_apdu: self.max_apdu })
     }
@@ -391,6 +427,10 @@ impl DeviceManagement for BusDeviceManagement<'_> {
 
     async fn accept_unacknowledged_frames(&mut self) {
         self.bus.accept_unacknowledged(self.address).await;
+    }
+
+    fn envelope(&self) -> u16 {
+        self.envelope
     }
 
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {

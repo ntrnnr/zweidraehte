@@ -173,7 +173,8 @@ async fn unload_conflicting_device<D: DeviceManagement, N: NetworkConfiguration>
 /// address, the couplers on the way opened as `broadcasts` says.
 ///
 /// `supplied_fdsk` takes the FDSK the caller handed over for the device,
-/// where it had to and the device answered under it.
+/// where it had to and the device answered under it; `replaced` the keys
+/// of a device that replaces the one the project loaded.
 // TODO: the local device of a USB interface.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
@@ -184,6 +185,7 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
     media: Option<crate::access::MediaCoupler>,
     state: &mut DeviceProgrammingState,
     supplied_fdsk: &mut Option<zweidraehte_util::secret::SecretBytes>,
+    replaced: &mut Option<super::security::DeviceKeys>,
     check_address: bool,
     callbacks: &mut C,
 ) -> Result<Addressed, LoadError> {
@@ -284,19 +286,18 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
     if let Some(serial) = found.serial
         && super::security::secure_capable(request.device)
     {
-        let keys = &request.device.keys;
-        let wanted = keys.application_security().is_some() || keys.ip_secure().is_some();
+        let project = &request.device.keys;
+        let wanted = project.application_security().is_some() || project.ip_secure().is_some();
 
         if let Some(previous) = state.serial_number
             && previous != serial
             && wanted
         {
-            if !callbacks.confirm_replacement(previous, serial).await {
-                return Err(LoadError::ReplacementDeclined { previous, current: serial });
-            }
-
-            state.loaded_key = crate::state::LoadedKey::Unknown;
+            let project_tool_key = project.tool_key().copied();
+            *replaced = Some(super::security::replace(state, previous, serial, project_tool_key, callbacks).await?);
         }
+
+        let keys = super::security::DeviceKeys::of(request, *replaced);
 
         for candidate in super::security::key_candidates(state, keys) {
             match network
@@ -319,7 +320,7 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
         // no FDSK for it, the caller may have the device's certificate.
         if key.is_none()
             && wanted
-            && keys.fdsk().is_none()
+            && keys.fdsk.is_none()
             && let Some(fdsk) = callbacks.device_certificate(serial).await
         {
             match network.synchronize_by_serial(serial, found.current, fdsk, requirements.system_broadcast, form).await
@@ -335,6 +336,12 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
 
         if key.is_none() && wanted {
             return Err(LoadError::KeyDidNotWork);
+        }
+
+        // The FDSK a replacement's certificate gave is the caller's to
+        // keep where the device answered under it.
+        if key.is_some() && replaced.is_some_and(|replacement| replacement.fdsk == key) {
+            *supplied_fdsk = key.map(Into::into);
         }
 
         // A device that synchronised under another key than the one the

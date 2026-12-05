@@ -1289,6 +1289,15 @@ fn run_import_keyring(store: ProjectStore, security: &SecurityArgs) -> Result<()
         "imported or reconciled {} devices and {} group keys; ignored {} unrelated devices and {} unrelated group keys",
         summary.matched_devices, summary.matched_groups, summary.ignored_devices, summary.ignored_groups
     );
+
+    // A device secured under a tool key and without its certificate loads,
+    // but cannot be opened again after a reset, nor switched to plain.
+    for device in &summary.uncertified_devices {
+        eprintln!(
+            "warning: `{device}` has a tool key and no certificate; enter its FDSK before it is reset or its security switched off"
+        );
+    }
+
     Ok(())
 }
 

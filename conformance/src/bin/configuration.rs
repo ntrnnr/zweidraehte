@@ -389,8 +389,12 @@ impl LoadCallbacks for Decisions {
         true
     }
 
-    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> bool {
-        false
+    async fn confirm_replacement(
+        &mut self,
+        _previous: [u8; 6],
+        _current: [u8; 6],
+    ) -> zweidraehte_download::Replacement {
+        zweidraehte_download::Replacement::Declined
     }
 
     async fn confirm_unexpected_key(&mut self) -> bool {

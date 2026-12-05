@@ -636,6 +636,15 @@ keyring never copies its secrets into `keys.toml`; `import-keyring` is the
 explicit operation for making matching device and group credentials part of
 the authoritative project store.
 
+A keyring need not carry a device's FDSK; one taken over from another tool
+often has only the tool key. `import-keyring` names every matched device that
+then has a tool key and no certificate. Such a device loads under its tool key,
+and a load asks for its certificate only when no key the project holds opens
+it. But after a factory reset the FDSK is the only key it answers, and
+switching its security off needs it: enter the certificate before either. Other
+tools ask for it before any key is tried, whenever the project holds none;
+this one does not, since a working tool key needs no certificate.
+
 The IP entries also contain exactly 32 hexadecimal digits, but PID 92 and
 PID 93 values are already derived 16-byte secrets, not the operator's
 Device Authentication Code or password text. Plaintext IP credentials never
@@ -1047,7 +1056,15 @@ The load task (`zweidraehte_download::load_device`) runs in this order:
    Switching security off resets the device, so a partial download becomes a
    full one. A device answering with another serial number than the one last
    loaded is programmed only as an agreed replacement
-   (`knx-loader --accept-replacement`, or a prompt in the TUI). A device that does not answer under the last loaded key but
+   (`knx-loader --accept-replacement`, or a prompt in the TUI). Agreeing
+   forgets what was recorded of the previous device; the replacement is
+   opened by its own FDSK, which the frontend is asked for at once, before
+   any key is tried (the project's FDSK is the previous device's), and is
+   loaded in full. Without its certificate the load stops. Agreeing also
+   gives the device a new tool key, drawn and stored in `keys.toml` before
+   the load writes it (the device that left holds the old one), and drops
+   the old device's FDSK there; the certificate entered for the new device
+   takes its place. A device that does not answer under the last loaded key but
    under another one, as after a factory reset, is not touched before the
    frontend agrees (`knx-loader --accept-unexpected-key`, or a prompt in the
    TUI); the load then writes the project's Tool Key and downloads in full.

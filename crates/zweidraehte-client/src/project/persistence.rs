@@ -212,6 +212,7 @@ pub(super) fn record_outcome(
         return Ok(());
     }
 
+    let mut store = shared.lock().map_err(|_| Error::ProjectStorePoisoned)?;
     let mut record = planned.record().cloned().unwrap_or_default();
     outcome.state.update_record(&mut record);
 
@@ -239,7 +240,7 @@ pub(super) fn record_outcome(
             planned.options(),
             outcome.result.is_ok(),
             digests,
-            credential_commitments(planned.device().key_material()),
+            loaded_credentials(&store, planned, outcome)?,
         ),
     }
 
@@ -251,7 +252,36 @@ pub(super) fn record_outcome(
     let images = outcome.state.image_files();
 
     let event = ProjectEvent::RecordProgrammingState { device: device.clone(), record };
-    let mut store = shared.lock().map_err(|_| Error::ProjectStorePoisoned)?;
+
     store.store_device_images(&device, &images)?;
     store.record(event).map_err(Error::from)
+}
+
+/// Select the credentials to record after a load. Use the planned credentials unless
+/// the load installed a replacement device and generated a new tool key in the
+/// project.
+fn loaded_credentials(
+    store: &zweidraehte_project::ProjectWriter,
+    planned: &PlannedProjectDevice,
+    outcome: &LoadOutcome,
+) -> Result<Vec<zweidraehte_project::CredentialCommitment>> {
+    let mut credentials = credential_commitments(planned.device().key_material());
+
+    let (Some(left), Some(keys)) = (outcome.state.loaded_key.key(), store.keys()) else { return Ok(credentials) };
+
+    let id = KeyId { scope: KeyScope::Device(planned.id().to_string()), kind: KeyKind::ToolKey };
+
+    let Some(current) = keys.read(&id, None)? else { return Ok(credentials) };
+
+    if current.value.key16_ref().ok() != Some(left) {
+        return Ok(credentials);
+    }
+
+    if let Some(commitment) = zweidraehte_project::CredentialCommitment::from_metadata(&current.metadata) {
+        credentials.retain(|credential| credential.id != id);
+        credentials.push(commitment);
+        credentials.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+
+    Ok(credentials)
 }

@@ -2027,6 +2027,86 @@ async fn a_connection_to_be_secured_asks_in_plain_until_it_synchronises() {
     device.await.expect("mock device runs to completion");
 }
 
+/// A device in Security Mode answers a plain descriptor read with FFFFh
+/// (AN193 §2.2.4.5). A connection to be secured is then synchronised at
+/// once and the descriptor asked again under the key; the frame length
+/// is asked secured too, and a later `synchronize` has nothing left to do.
+#[cfg(feature = "download")]
+#[tokio::test(start_paused = true)]
+async fn a_device_in_security_mode_is_identified_under_its_key() {
+    use zweidraehte_download::access::{Credential, DeviceManagement};
+    use zweidraehte_proto::messages::apdu::device::DeviceDescriptorResponse;
+    use zweidraehte_proto::messages::apdu::property::PropertyValueResponse;
+
+    fn descriptor(buf: &mut [u8], value: [u8; 2]) {
+        buf[offsets::MSG_APCI + 1] &= 0xC0;
+        buf[offsets::MSG_APCI + 2..offsets::MSG_APCI + 4].copy_from_slice(&value);
+    }
+
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+    let device = tokio::spawn(async move {
+        let connect = mock.recv().await;
+        mock.confirm(&connect);
+        let request = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(request.as_slice()).get_apci_code(), ApciCode::DeviceDescriptorRead);
+
+        answer_connected(
+            &mut mock,
+            0,
+            ApciCode::DeviceDescriptorResponse,
+            DeviceDescriptorResponse::TYPE0_MSG_LEN,
+            |buf| descriptor(buf, [0xFF, 0xFF]),
+        )
+        .await;
+
+        let mut channel = answer_secure_sync_at(&mut mock, TOOL_KEY, 200, 150, false, 1).await;
+
+        // Each secured request, and the device's secured answer to it.
+        let mut answer = |mock: &mut MockBus, sequence: u8, apci, len, write: &dyn Fn(&mut [u8])| {
+            bus_ack(mock, sequence);
+
+            let mut response =
+                frames::build_individual_frame(device_ia(), client_ia(), Tpci::DataConnected(0), apci, len, write);
+            frames::set_connected_seq(&mut response, sequence);
+
+            let (wrapped, _) = channel.wrap(u16::from_be_bytes(device_ia().0), &response);
+            mock.indicate(&wrapped);
+        };
+
+        let request = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(request.as_slice()).get_apci_code(), ApciCode::SecureService);
+
+        answer(&mut mock, 2, ApciCode::DeviceDescriptorResponse, DeviceDescriptorResponse::TYPE0_MSG_LEN, &|buf| {
+            descriptor(buf, [0x00, 0x21])
+        });
+
+        assert_eq!(KnxMessageBuffer::from_buffer(mock.recv().await.as_slice()).get_tpci(), Some(Tpci::Ack(2)));
+
+        let request = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(request.as_slice()).get_apci_code(), ApciCode::SecureService);
+
+        answer(&mut mock, 3, ApciCode::PropertyValueResponse, PropertyValueResponse::msg_len(2), &|buf| {
+            PropertyValueResponse::write(buf, 0, 56, 1, 1, &[0x00, 40])
+        });
+
+        assert_eq!(KnxMessageBuffer::from_buffer(mock.recv().await.as_slice()).get_tpci(), Some(Tpci::Ack(3)));
+
+        let disconnect = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(disconnect.as_slice()).get_tpci(), Some(Tpci::Disconnect));
+
+        mock.confirm(&disconnect);
+    });
+
+    let mut access = zweidraehte_client::BusDeviceManagement::new(&bus, device_ia());
+    let facts = access.connect(false, &Credential::secure(TOOL_KEY, Some(SERIAL))).await.expect("the device connects");
+
+    assert_eq!(facts.descriptor, 0x0021, "the secured descriptor, not the plain FFFFh");
+
+    access.synchronize().await.expect("the link is already secured");
+    access.disconnect().await.expect("the connection closes");
+    device.await.expect("mock device runs to completion");
+}
+
 /// Verify that synchronization reopens a connection lost to an unanswered plaintext
 /// request.
 #[cfg(feature = "download")]

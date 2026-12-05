@@ -343,9 +343,12 @@ fn unrelated_entries_and_serial_misses_remain_ignored() {
         matched_groups: 1,
         ignored_devices: 1,
         ignored_groups: 1,
+        uncertified_devices: Vec::new(),
     });
+
     let summary = plan.summary();
     assert_eq!(plan.apply().expect("only related material persists"), summary);
+
     session
         .inspect(|store| {
             assert_eq!(store.keys().expect("keys").list().expect("key metadata").len(), 1);
@@ -492,4 +495,24 @@ fn ambiguous_senders_and_unrepresentable_sequences_fail_before_writes() {
     session
         .inspect(|store| assert!(store.keys().expect("keys").list().expect("metadata").is_empty()))
         .expect("unchanged keys");
+}
+
+#[test]
+fn a_device_taken_over_without_its_certificate_is_named() {
+    let button = ProjectDeviceId::new("button").expect("literal is an identifier");
+
+    // The keyring holds the tool key and no FDSK: named.
+    let (_directory, store) = project(PROJECT);
+    let session = ProjectCommissioningSession::begin(store).expect("writer acquired");
+    let plan = session.plan_keyring_import(&keyring()).expect("keyring reconciles");
+    assert_eq!(plan.summary().uncertified_devices, std::slice::from_ref(&button));
+
+    // With the FDSK beside it: not named.
+    let (_directory, store) = project(PROJECT);
+    let session = ProjectCommissioningSession::begin(store).expect("writer acquired");
+    let mut certified = keyring();
+    certified.devices[0] = certified.devices[0].clone().with_fdsk(Some([0x11; 16]));
+
+    let plan = session.plan_keyring_import(&certified).expect("keyring reconciles");
+    assert!(plan.summary().uncertified_devices.is_empty());
 }

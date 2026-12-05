@@ -844,6 +844,8 @@ impl<C: KnxConnector> BusTask<C> {
         // Wrap once, here — SendData and every Retransmit then
         // send identical bytes.
         if let Some(channel) = &self.tl_security {
+            log::trace!("securing connected frame: {frame:02X?}");
+
             // The same durable counter serves tool and group traffic.
             let sequence = match self.security.reserve_management_sequence() {
                 Ok(sequence) => sequence,
@@ -1500,11 +1502,15 @@ impl<C: KnxConnector> BusTask<C> {
                                             frame.len(),
                                             frame
                                         );
+
                                         match sec.unwrap(frame) {
                                             Ok((plain, new_table_seq)) => {
+                                                log::trace!("unwrapped secure connected frame: {plain:02X?}");
+
                                                 if let Some(serial) = sec.serial().copied() {
                                                     self.security.save_device_seq(&serial, new_table_seq)?;
                                                 }
+
                                                 self.complete_connected_response(&plain);
                                             }
                                             Err(SecureError::Replay { received, expected }) => {
@@ -1514,9 +1520,11 @@ impl<C: KnxConnector> BusTask<C> {
                                             }
                                             Err(e) => {
                                                 log::warn!("secure unwrap failed: {e} — closing connection");
+
                                                 if let Some(pending) = self.pending.take() {
                                                     pending.fail(Error::SecurityMacMismatch);
                                                 }
+
                                                 // Deferred: we're mid-action-batch, the
                                                 // disconnect runs after apply_state.
                                                 abort_connection = true;
