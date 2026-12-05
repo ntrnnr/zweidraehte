@@ -433,6 +433,30 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         self.envelope
     }
 
+    fn rf_multi_interface(&self) -> bool {
+        self.bus.is_rf_multi()
+    }
+
+    /// Set the frame format for subsequent transmissions on an RF Multi interface
+    /// ([`KnxBus::set_rf_multi_frames`]). Other interfaces continue using RF Ready
+    /// frames.
+    async fn set_interface_frames(&mut self, frames: RfFrames) -> AccessResult<()> {
+        if !self.bus.is_rf_multi() {
+            return Ok(());
+        }
+
+        let frames = match frames {
+            RfFrames::Ready => crate::bus::RfMultiFrames::Ready,
+            RfFrames::Fast => crate::bus::RfMultiFrames::Fast,
+            RfFrames::Slow => crate::bus::RfMultiFrames::Slow,
+        };
+
+        self.bus
+            .set_rf_multi_frames(Some(frames))
+            .await
+            .map_err(|error| AccessError::new(AccessErrorKind::Failed, error.to_string()))
+    }
+
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
         self.frame_apdu = self.frame_apdu.min(max_apdu).max(SHORT_FRAME_APDU);
         self.max_apdu = self.carried();

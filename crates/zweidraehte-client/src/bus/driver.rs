@@ -172,6 +172,9 @@ pub(crate) enum BusCommand {
     /// device there acts on frames it does not acknowledge.
     #[cfg(feature = "download")]
     AcceptUnacknowledged { dest: IndividualAddress, tx: oneshot::Sender<()> },
+    /// Send every later frame in `frames` through an RF Multi interface,
+    /// or with `None` as a plain RF interface sends it.
+    RfMultiFrames { frames: Option<frames::RfMultiFrames>, tx: oneshot::Sender<()> },
     /// Register or replace a device's Data Secure keyring entry.
     SetDeviceSecurity { ia: IndividualAddress, entry: SecurityEntry, tx: oneshot::Sender<()> },
     /// Move a device entry after serial-number IA assignment.
@@ -433,6 +436,9 @@ pub(crate) struct BusTask<C: KnxConnector> {
     /// Devices that act on connected frames even when the interface reports a
     /// negative confirmation.
     unacknowledged_accepted: Vec<IndividualAddress>,
+    /// RF Multi transmit format for subsequent frames. Other interfaces leave this
+    /// unset.
+    rf_multi: Option<frames::RfMultiFrames>,
 }
 
 impl<C: KnxConnector> BusTask<C> {
@@ -460,6 +466,7 @@ impl<C: KnxConnector> BusTask<C> {
             connectionless: None,
             tl_sync: None,
             unacknowledged_accepted: Vec::new(),
+            rf_multi: None,
         }
     }
 
@@ -679,6 +686,12 @@ impl<C: KnxConnector> BusTask<C> {
                 if !self.unacknowledged_accepted.contains(&dest) {
                     self.unacknowledged_accepted.push(dest);
                 }
+
+                let _ = tx.send(());
+            }
+
+            BusCommand::RfMultiFrames { frames, tx } => {
+                self.rf_multi = frames;
 
                 let _ = tx.send(());
             }
@@ -2048,7 +2061,12 @@ impl<C: KnxConnector> BusTask<C> {
         let mut frame = internal.to_vec();
         frame[offsets::MSG_SOURCE_ADDR..offsets::MSG_SOURCE_ADDR + 2]
             .copy_from_slice(self.info.assigned_address.as_bytes());
-        let cemi = frames::internal_to_cemi(&frame, CemiMessageCode::LDataReq);
+
+        let cemi = match self.rf_multi {
+            Some(kind) => frames::internal_to_cemi_with(&frame, CemiMessageCode::LDataReq, &kind.additional_info()),
+            None => frames::internal_to_cemi(&frame, CemiMessageCode::LDataReq),
+        };
+
         self.connector.send_cemi(&cemi).await
     }
 }

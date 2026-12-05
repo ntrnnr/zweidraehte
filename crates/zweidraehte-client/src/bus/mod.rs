@@ -100,6 +100,9 @@ pub struct KnxBus {
     group_tx: broadcast::Sender<GroupTelegram>,
     info: ConnectorInfo,
     task: JoinHandle<Result<()>>,
+    /// Whether the interface is an RF Multi interface the caller set up
+    /// as one ([`Self::set_rf_multi_frames`]).
+    rf_multi: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for KnxBus {
@@ -158,7 +161,14 @@ impl KnxBus {
         let task =
             tokio::spawn(BusTask::new(connector, info, cmd_rx, stopped.clone(), group_tx.clone(), security).run());
 
-        Self { instance_id, cmd_tx: Commands::new(cmd_tx, stopped), group_tx, info, task }
+        Self {
+            instance_id,
+            cmd_tx: Commands::new(cmd_tx, stopped),
+            group_tx,
+            info,
+            task,
+            rf_multi: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     pub(crate) const fn instance_id(&self) -> u64 {
@@ -301,6 +311,26 @@ impl KnxBus {
         let _ = driver::request(&self.cmd_tx, |tx| BusCommand::AcceptUnacknowledged { dest: addr, tx }).await;
     }
 
+    /// Send every later frame in `frames` through an RF Multi interface:
+    /// each carries the cEMI additional information that says how it is
+    /// sent (AN186 3.1.7). `None` sends as a plain RF interface does, in
+    /// RF Ready frames. The bus is an RF Multi interface from the first
+    /// call with a kind on.
+    ///
+    /// Whether the interface is one, and set up as one (its
+    /// `PID_RF_MULTI_TYPE`, AN186 2.4.1), is the caller's to know.
+    // TODO: read the interface's RF Multi type from its local device.
+    pub async fn set_rf_multi_frames(&self, frames: Option<RfMultiFrames>) -> Result<()> {
+        self.rf_multi.store(frames.is_some(), Ordering::Relaxed);
+        driver::request(&self.cmd_tx, |tx| BusCommand::RfMultiFrames { frames, tx }).await
+    }
+
+    /// Whether the interface sends as an RF Multi interface
+    /// ([`Self::set_rf_multi_frames`]).
+    pub fn is_rf_multi(&self) -> bool {
+        self.rf_multi.load(Ordering::Relaxed)
+    }
+
     /// Network-management operations (NM_*: programming-mode addressing,
     /// scanning, connectionless management).
     pub fn network_management(&self) -> NetworkManagement<'_> {
@@ -405,6 +435,7 @@ mod device;
 mod device_management;
 pub(crate) mod driver;
 pub(crate) mod frames;
+pub use frames::RfMultiFrames;
 pub(crate) mod group;
 pub(crate) mod management;
 mod network;
@@ -427,7 +458,10 @@ mod scripted {
             let task = tokio::spawn(async { Ok(()) });
 
             let instance_id = NEXT_BUS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-            (Self { instance_id, cmd_tx, group_tx, info, task }, cmd_rx)
+            (
+                Self { instance_id, cmd_tx, group_tx, info, task, rf_multi: std::sync::atomic::AtomicBool::new(false) },
+                cmd_rx,
+            )
         }
     }
 }

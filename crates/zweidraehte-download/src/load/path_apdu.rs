@@ -32,7 +32,7 @@ use zweidraehte_proto::address::IndividualAddress;
 
 use crate::access::{
     AccessError, AccessErrorKind, AccessResult, ConnectionFacts, Credential, DeviceManagement, FastReception,
-    MediaCoupler, MemorySpace, ObjectSelector, PropertyDescription, RfFrames,
+    MemorySpace, ObjectSelector, PropertyDescription, RfFrames, RfWay, Tool,
 };
 use crate::interp::{PropertyTypes, Session, Target};
 use crate::path::PathCoupler;
@@ -104,10 +104,6 @@ pub(super) struct Bounded<'a, D> {
     /// Include the target when it reports a coupler limit. Assumed limits are local
     /// to the task.
     reported: Vec<(IndividualAddress, u16)>,
-    /// Whether the tool reaches the device by radio, in the device's own RF
-    /// domain, past whatever the project's topology puts between them: no
-    /// coupler is asked then.
-    by_radio: bool,
     /// Whether connections are bounded. The connection that follows
     /// address programming is not.
     pub(super) bound: bool,
@@ -118,11 +114,9 @@ pub(super) struct Bounded<'a, D> {
     shortened: Option<u16>,
     /// Fast-reception timing state for the target device.
     reception: FastReception,
-    /// The media coupler the tool reaches an RF device through, and what
-    /// the device's hardware says of the frames it hears: the coupler is
-    /// told before each bounded connection.
-    media: Option<MediaCoupler>,
-    rf: zweidraehte_ets_files::schema::RfCapabilities,
+    /// RF route and frame-format choices for discovery and connections. Direct radio
+    /// communication within the target's domain requires no coupler commands.
+    pub(super) way: RfWay,
     /// Whether this task has already opened a bounded transport connection. The
     /// first such connection configures the couplers for the task. Earlier
     /// connectionless requests do not count.
@@ -138,8 +132,9 @@ impl<'a, D: DeviceManagement> Bounded<'a, D> {
         couplers: &'a [PathCoupler],
         master_data: &'a MasterData,
         device: &Device,
-        by_radio: bool,
+        tool: Tool,
     ) -> Self {
+        let tool = Tool { multi: inner.rf_multi_interface(), ..tool };
         Self {
             inner,
             couplers,
@@ -157,13 +152,11 @@ impl<'a, D: DeviceManagement> Bounded<'a, D> {
                 })
                 .collect(),
             reported: Vec::new(),
-            by_radio,
             bound: true,
             carried: STANDARD_APDU,
             shortened: None,
             reception: FastReception::of(device.rf.receives_slowly()),
-            media: MediaCoupler::of(couplers, device, by_radio),
-            rf: device.rf,
+            way: RfWay::new(couplers, device, tool),
             connected_before: false,
             tells_for_task: true,
         }
@@ -177,9 +170,19 @@ impl<'a, D: DeviceManagement> Bounded<'a, D> {
         self
     }
 
-    /// The media coupler on the way to the device, if there is one.
-    pub(super) fn media_coupler(&self) -> Option<MediaCoupler> {
-        self.media
+    /// The device was made an RF Multi device ([`RfWay::made_multi`]).
+    pub(super) async fn made_multi(&mut self) -> AccessResult<()> {
+        self.way.made_multi(self.inner).await
+    }
+
+    /// Before the task works on the device ([`RfWay::before_device_work`]).
+    pub(super) async fn before_device_work(&mut self) {
+        self.way.before_device_work(self.inner).await;
+    }
+
+    /// Select the route frame format on an RF Multi interface ([`RfWay::say_way`]).
+    pub(super) async fn say_way(&mut self) -> AccessResult<()> {
+        self.way.say_way(self.inner).await
     }
 
     /// Open a connection with `credential`. Use `known_by` to wake a slow receiver
@@ -191,19 +194,36 @@ impl<'a, D: DeviceManagement> Bounded<'a, D> {
         credential: &Credential,
         known_by: &Credential,
     ) -> AccessResult<ConnectionFacts> {
-        // A bounded connection is a task's own: the media coupler is told
-        // how to send to this device before it, and passes the command
-        // that wakes a slow receiver. The session that configures a
-        // device's address is not bounded and tells the coupler itself.
-        let media = self.media.filter(|_| self.bound);
+        // A bounded connection is a task's own: the way is told how to send
+        // to this device before it, and passes the command that wakes a
+        // slow receiver. The session that configures a device's address is
+        // not bounded; what it is told was told while the device was found.
+        let first = self.bound && !connectionless && !std::mem::replace(&mut self.connected_before, true);
+        let mut frames =
+            self.way.before_connection(self.inner, !self.bound, connectionless, first, self.tells_for_task).await?;
+        self.way.say_connection(self.inner, frames).await?;
 
-        if let Some(media) = &media {
-            let first = !connectionless && !std::mem::replace(&mut self.connected_before, true) && self.tells_for_task;
-            media.before_connection(self.inner, &self.rf, first).await?;
+        // A slow receiver that heard the command in fast frames is then
+        // spoken to fast.
+        if self.reception.wake(self.inner, known_by, self.bound.then_some(&self.way)).await
+            && frames == Some(RfFrames::Slow)
+        {
+            frames = Some(RfFrames::Fast);
         }
 
-        self.reception.wake(self.inner, known_by, media.as_ref()).await;
-        let mut facts = self.inner.connect(connectionless, credential).await?;
+        self.way.say_connection(self.inner, frames).await?;
+
+        // An RF Multi program the way said nothing for is tried once more
+        // in RF Ready frames where it does not answer: it may be an RF
+        // Ready device still.
+        let mut facts = match self.inner.connect(connectionless, credential).await {
+            Err(error) if error.kind == AccessErrorKind::DeviceNotFound && self.way.retried_in_ready(first) => {
+                self.way.say_connection(self.inner, Some(RfFrames::Ready)).await?;
+                self.inner.connect(connectionless, credential).await?
+            }
+            connected => connected?,
+        };
+
         self.reception.opened(known_by);
 
         if self.bound
@@ -272,7 +292,7 @@ impl<'a, D: DeviceManagement> Bounded<'a, D> {
         for coupler in couplers {
             match self.lengths.get(&coupler.address) {
                 Some(known) => apply(*known, &mut length),
-                None if self.by_radio => continue,
+                None if self.way.by_radio() => continue,
                 None => unknown.push(coupler.address),
             }
 
@@ -721,6 +741,14 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
 
     fn interface_address(&self) -> Option<IndividualAddress> {
         self.inner.interface_address()
+    }
+
+    fn rf_multi_interface(&self) -> bool {
+        self.inner.rf_multi_interface()
+    }
+
+    async fn set_interface_frames(&mut self, frames: RfFrames) -> AccessResult<()> {
+        self.inner.set_interface_frames(frames).await
     }
 
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {

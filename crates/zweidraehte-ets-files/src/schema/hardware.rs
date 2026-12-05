@@ -96,6 +96,10 @@ pub struct Hardware {
     /// telegrams in its domain. Registration-relevant.
     #[serde(rename = "@IsPowerLineRepeater", skip_serializing_if = "Option::is_none")]
     pub is_power_line_repeater: Option<bool>,
+    /// `Hardware/@IsCoupler` — whether the device is a coupler. The KNX
+    /// schema defaults an omitted attribute to `false`.
+    #[serde(rename = "@IsCoupler", default, skip_serializing_if = "is_false")]
+    pub is_coupler: bool,
     /// `Hardware/@RFRxCapabilities` — RF receive capability class
     /// (`Ready` / `ReadyFast` / `Slow`). Registration-relevant.
     #[serde(rename = "@RFRxCapabilities", skip_serializing_if = "Option::is_none")]
@@ -124,6 +128,7 @@ impl Default for Hardware {
             is_ip_enabled: None,
             is_rf_retransmitter: None,
             is_power_line_repeater: None,
+            is_coupler: false,
             rf_rx_capabilities: None,
             rf_tx_capabilities: None,
             products: Products::default(),
@@ -365,6 +370,10 @@ pub struct RfCapabilities {
     /// relations of one program agree on it whatever their own hardware
     /// says.
     pub multi_program: bool,
+    /// The hardware is a coupler (`Hardware/@IsCoupler`). A coupler on RF
+    /// is searched for and loaded as a coupler, not as an end device whose
+    /// way is switched to the frames it hears.
+    pub coupler: bool,
 }
 
 impl RfCapabilities {
@@ -390,6 +399,7 @@ impl RfCapabilities {
                 _ => None,
             }),
             multi_program: false,
+            coupler: hardware.is_coupler,
         }
     }
 

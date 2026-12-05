@@ -526,6 +526,9 @@ async fn unload(bus: &KnxBus, configured: &Configured, options: DownloadOptions,
         options,
         access_key: None,
         path: &zweidraehte_download::path::CommunicationPath::direct(),
+        // The conformance device is on the interface's own line; its
+        // medium is never RF here.
+        local: None,
     };
     let outcome = zweidraehte_download::unload_device(
         &mut device,

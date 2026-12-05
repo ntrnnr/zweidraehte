@@ -111,6 +111,8 @@ impl HardwareGenerator {
                 is_rf_retransmitter: hw_def.is_rf_retransmitter,
                 // The generator describes no PL110 repeaters.
                 is_power_line_repeater: None,
+                // The generator describes no couplers.
+                is_coupler: false,
                 rf_rx_capabilities: hw_def.rf_rx_capabilities.map(|c| c.as_str().to_string()),
                 rf_tx_capabilities: hw_def.rf_tx_capabilities.map(|c| c.as_str().to_string()),
                 products: Products { products },

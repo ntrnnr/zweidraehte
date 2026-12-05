@@ -24,7 +24,7 @@ use super::{LoadError, Target, path_apdu};
 use crate::ResourceLocation;
 use crate::access::{AccessError, AccessErrorKind, AccessResult, Credential, DeviceManagement, ObjectSelector};
 use crate::interp::{PropertyTypes, Session};
-use crate::path::CommunicationPath;
+use crate::path::{CommunicationPath, Domain};
 use crate::profile::{DeviceAccess, ResourceFlavour, ResourceName};
 use crate::provider::Device;
 use crate::state::DeviceProgrammingState;
@@ -42,11 +42,23 @@ pub struct InfoRequest<'a> {
     pub master_data: &'a MasterData,
     /// The couplers between the tool's interface and the device.
     pub path: &'a CommunicationPath,
+    /// The medium and domain of the tool's interface, where the caller
+    /// knows them ([`Self::with_interface`]). Without them a device on RF
+    /// is never taken to be reached by radio, and the tool is on RF only
+    /// where the path first passes a coupler upwards from RF.
+    pub local: Option<Domain>,
 }
 
 impl<'a> InfoRequest<'a> {
     pub fn new(device: &'a Device, master_data: &'a MasterData, path: &'a CommunicationPath) -> Self {
-        Self { device, master_data, path }
+        Self { device, master_data, path, local: None }
+    }
+
+    /// The same request from a tool whose interface is on `local`.
+    #[must_use]
+    pub fn with_interface(mut self, local: Domain) -> Self {
+        self.local = Some(local);
+        self
     }
 }
 
@@ -332,8 +344,13 @@ pub async fn device_info<D: DeviceManagement>(
 
     // The connection is bounded by the path as a load's is; nothing long
     // is sent, and reads take what the way to the device carries.
-    let mut bounded =
-        path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device, false);
+    let mut bounded = path_apdu::Bounded::new(
+        device,
+        &request.path.couplers,
+        request.master_data,
+        request.device,
+        crate::access::Tool::of(request.local, &request.path.couplers),
+    );
     let result = info(&mut bounded, request, state).await;
 
     // A failed task leaves the device's connection closed, as a completed

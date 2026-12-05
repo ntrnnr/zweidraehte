@@ -767,6 +767,10 @@ async fn run(
     let mut callbacks = DeviceCallbacks { device: &planned.id, observer, replace };
     let mut findings = Findings::default();
 
+    // The tool's interface: its medium, and no domain yet (see `Interface`
+    // above).
+    let local = Domain::new(bus.medium().map_or(Medium::Tp1, project_medium), None);
+
     let outcome = match planned.task {
         ProjectTask::Unload(options) => {
             let request = UnloadRequest {
@@ -775,11 +779,12 @@ async fn run(
                 options,
                 access_key: planned.access_key(),
                 path,
+                local: Some(local),
             };
             zweidraehte_download::unload_device(&mut device, &mut network, request, state, &mut callbacks).await
         }
         ProjectTask::Reset => {
-            let request = ResetRequest::new(&configured, &master_data, path);
+            let request = ResetRequest::new(&configured, &master_data, path).with_interface(local);
             let reset = zweidraehte_download::reset_device(&mut device, request, &state).await;
 
             // The device restarts with what it holds, so the state it
@@ -794,7 +799,7 @@ async fn run(
             }
         }
         ProjectTask::Compare => {
-            let request = CompareRequest::new(&configured, &master_data, path);
+            let request = CompareRequest::new(&configured, &master_data, path).with_interface(local);
             let compared = zweidraehte_download::compare_device(&mut device, request, &state).await;
 
             let result = match compared.result {
@@ -816,7 +821,7 @@ async fn run(
             }
         }
         ProjectTask::Info => {
-            let request = InfoRequest::new(&configured, &master_data, path);
+            let request = InfoRequest::new(&configured, &master_data, path).with_interface(local);
             let asked = zweidraehte_download::device_info(&mut device, request, &state).await;
 
             let result = match asked.result {
@@ -838,7 +843,7 @@ async fn run(
             }
         }
         ProjectTask::Read => {
-            let request = ReadRequest::new(&configured, &master_data, path);
+            let request = ReadRequest::new(&configured, &master_data, path).with_interface(local);
             let read_out = zweidraehte_download::read_device(&mut device, request, &state).await;
 
             let result = match read_out.result {
@@ -874,7 +879,7 @@ async fn run(
                 master_data: &master_data,
                 options,
                 access_key: planned.access_key(),
-                local: Domain::new(bus.medium().map_or(Medium::Tp1, project_medium), None),
+                local,
                 path,
                 ip_routing: bus.is_routing(),
                 local_address: Some(bus.assigned_address()),

@@ -641,12 +641,16 @@ pub async fn load_device<D: DeviceManagement, N: NetworkConfiguration, C: LoadCa
     // Every connection the load opens is bounded by what the couplers on
     // the way to the device pass on. A tool in the device's own RF domain
     // reaches it by radio, past whatever the project puts between them.
-    let domain = request.device.topology.domain_address;
-    let by_radio = matches!(domain, Some(zweidraehte_project::DomainAddress::Rf(_))) && request.local.address == domain;
+    let tool = crate::access::Tool {
+        on_rf: request.local.medium == zweidraehte_project::Medium::Rf,
+        domain: request.local.address,
+        multi: false,
+        local_system_broadcast: network::broadcasts(&request).local_system_broadcast(),
+    };
     prepare_bus(device, &record.quirks).await;
 
     let mut bounded =
-        path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device, by_radio);
+        path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device, tool);
     let result = load(&mut bounded, network, request, &mut record, callbacks).await;
 
     // A failed load leaves the device's connection closed, as a completed
@@ -780,24 +784,31 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         let opened = broadcasts.path.opens_any();
 
         if opened {
+            device.say_way().await?;
             network.open_path(&broadcasts.path).await?;
         }
 
         let session = async {
-            let media = device.media_coupler();
+            // The way is told while the device is found, beside the
+            // device's access that tells it.
+            let mut way = device.way.clone();
             let addressed = network::program_address(
                 device,
                 network,
                 request,
                 &broadcasts,
-                media,
+                &mut way,
                 state,
                 supplied_fdsk,
                 replaced,
                 !forced,
                 callbacks,
             )
-            .await?;
+            .await;
+
+            device.way = way;
+
+            let addressed = addressed?;
 
             // The address session's connection is the one connection the
             // path does not bound.
@@ -813,6 +824,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
         .await;
 
         if opened {
+            let _ = device.say_way().await;
             let _ = network.close_path().await;
         }
 
@@ -820,6 +832,10 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     } else {
         None
     };
+
+    // Between the address and the application, the way of a tool behind
+    // its own RF Multi coupler is put on fast frames.
+    device.before_device_work().await;
 
     if addressed.as_ref().is_some_and(|session| session.ip_configuration_loaded) {
         request.options = request.options.without(DownloadOptions::IP_CONFIGURATION);
@@ -862,6 +878,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     // A device restarted by the address session is awaited only now, after
     // the coupler check.
     if let Some(session) = &addressed {
+        device.say_way().await?;
         await_restart(device, network, request.device.individual_address, session, quirks).await?;
     }
 
@@ -1376,8 +1393,10 @@ const RF_RECEIVE_FAST_ONLY: u16 = 88;
 /// it lacks the second property) stays what it is: the download writes
 /// the type again where it loads the application
 /// (`interp::property::write_prop`).
-// TODO: a device that answered the search for it in RF Multi is one
-// already and is not told; the search does not say how it was answered.
+///
+/// A device that answered the search for it in RF Multi frames is an RF
+/// Multi device already and is not told here ([`crate::access::RfWay::answered_in_multi`]);
+/// the download writes the type where it differs.
 // TODO: a device whose mask cannot be read in plain is told under the
 // tool key.
 async fn make_rf_multi<D: DeviceManagement>(
@@ -1385,7 +1404,7 @@ async fn make_rf_multi<D: DeviceManagement>(
     request: LoadRequest<'_>,
     known_by: &Credential,
 ) -> Result<(), LoadError> {
-    if !request.device.rf.multi_program {
+    if !request.device.rf.multi_program || device.way.answered_in_multi() {
         return Ok(());
     }
 
@@ -1416,13 +1435,11 @@ async fn make_rf_multi<D: DeviceManagement>(
         let _ = device.disconnect().await;
     }
 
-    // A device that took all of it hears fast frames from now on, and a
-    // media coupler on the way is told to send them. That the coupler
-    // cannot is the load's failure: the device would hear nothing more.
-    if told.is_some()
-        && let Some(media) = device.media_coupler()
-    {
-        media.made_multi(device).await?;
+    // A device that took all of it hears fast frames from now on, and the
+    // way is switched to send them. That a coupler cannot is the load's
+    // failure: the device would hear nothing more.
+    if told.is_some() {
+        device.made_multi().await?;
     }
 
     Ok(())

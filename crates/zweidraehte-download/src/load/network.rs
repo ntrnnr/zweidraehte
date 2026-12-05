@@ -114,6 +114,14 @@ pub(super) struct Broadcasts {
     domains: DeviceDomains,
 }
 
+impl Broadcasts {
+    /// Whether the tool sends the system broadcasts that find the device as
+    /// such on its own medium.
+    pub(super) fn local_system_broadcast(&self) -> bool {
+        self.requirements.local_system_broadcast
+    }
+}
+
 /// The device object and its serial number property.
 const DEVICE_OBJECT: u16 = 0;
 const SERIAL_NUMBER: u16 = 11;
@@ -182,7 +190,7 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
     network: &mut N,
     request: LoadRequest<'_>,
     broadcasts: &Broadcasts,
-    media: Option<crate::access::MediaCoupler>,
+    way: &mut crate::access::RfWay,
     state: &mut DeviceProgrammingState,
     supplied_fdsk: &mut Option<zweidraehte_util::secret::SecretBytes>,
     replaced: &mut Option<super::security::DeviceKeys>,
@@ -195,13 +203,16 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
 
     // The address is checked first, while the user may still be on the
     // way to the device, unless the device is known to be the one there.
-    // An RF Multi media coupler on the way is put back to RF Ready frames
-    // for the check.
-    if check_address && let Some(media) = &media {
-        media.before_search(device).await?;
+    // The way to an RF device is told how to send it first.
+    if check_address {
+        way.before_check(device).await?;
     }
 
     let mut occupied = check_address && network.is_present(target).await?;
+
+    // The way is told how to send before the search, whether the address
+    // was checked or not.
+    way.before_search(device).await?;
 
     // A stored serial number is used without the button only when the
     // request says it and the address belong together. Otherwise the
@@ -231,7 +242,7 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
                 ProgrammingModeScan::Address
             };
 
-            await_programming_mode(network, target, known_serial, scan, form, callbacks).await?
+            await_programming_mode(device, network, way, target, known_serial, scan, form, callbacks).await?
         }
     };
 
@@ -277,11 +288,9 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
         return Err(LoadError::SerialNumberNotUnique { serial });
     }
 
-    // The device is found and may be loaded: a media coupler on the way
-    // sends in the frames the device answered in from here on.
-    if let Some(media) = &media {
-        media.found(device, &request.device.rf).await?;
-    }
+    // The device is found and may be loaded: the way sends in the frames
+    // the device answered in from here on.
+    way.found(device).await?;
 
     if let Some(serial) = found.serial
         && super::security::secure_capable(request.device)
@@ -537,8 +546,11 @@ fn domain_address(request: &LoadRequest<'_>, domains: &DeviceDomains) -> Option<
 /// caller may switch to the known serial number while the user is at the
 /// device; the device is then looked up by it. Elapsed time is counted in scans, not read from a clock, so a
 /// network that answers at once cannot spin the wait.
-async fn await_programming_mode<N: NetworkConfiguration, C: LoadCallbacks>(
+#[allow(clippy::too_many_arguments)]
+async fn await_programming_mode<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
+    device: &mut D,
     network: &mut N,
+    way: &mut crate::access::RfWay,
     target: IndividualAddress,
     known_serial: Option<[u8; 6]>,
     scan: ProgrammingModeScan,
@@ -563,6 +575,9 @@ async fn await_programming_mode<N: NetworkConfiguration, C: LoadCallbacks>(
             ProgrammingModeWait::Cancel => return Err(LoadError::ProgrammingModeWaitCancelled),
         }
 
+        // Each round is sent in the frames the way is told for it.
+        way.before_round(device).await?;
+
         // A device's domain answer may be lost while its address answer
         // arrives; when no device reported a domain, the scan is repeated
         // once and its answers kept if one did.
@@ -580,10 +595,15 @@ async fn await_programming_mode<N: NetworkConfiguration, C: LoadCallbacks>(
         }
 
         match <[ProgrammingModeDevice; 1]>::try_from(devices) {
-            Ok([device]) => {
-                return Ok(Found { current: device.address, serial: device.serial, domain: device.domain, waited });
+            Ok([found]) => {
+                way.answered();
+
+                return Ok(Found { current: found.address, serial: found.serial, domain: found.domain, waited });
             }
-            Err(devices) if devices.is_empty() => waited += PROGRAMMING_MODE_SCAN,
+            Err(devices) if devices.is_empty() => {
+                waited += PROGRAMMING_MODE_SCAN;
+                way.unanswered();
+            }
             Err(devices) => return Err(LoadError::MultipleDevicesInProgrammingMode { count: devices.len() }),
         }
     }

@@ -30,6 +30,60 @@ pub fn internal_to_cemi(internal: &[u8], msg_code: CemiMessageCode) -> Vec<u8> {
     buf
 }
 
+/// The kind of KNX RF frames an RF Multi interface sends a frame in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RfMultiFrames {
+    /// RF Ready frames, which every RF device hears.
+    Ready,
+    /// The fast frames of RF Multi.
+    Fast,
+    /// The slow frames of RF Multi, which a slow receiver hears while it
+    /// runs.
+    Slow,
+}
+
+impl RfMultiFrames {
+    /// The cEMI additional information "KNX RF Multi information" (type
+    /// 08h, AN186 3.1.7) that has the interface send one frame in this
+    /// kind, and listen afterwards for the answer: RF Ready frames on F1,
+    /// fast or slow ones on whichever of their frequencies the medium
+    /// leaves free (Fx, Sx). A device a slow command woke answers fast, so
+    /// the interface listens fast after it. The call channels stay as the
+    /// interface has them (15 both), and no Fast Ack is asked for: the
+    /// frames of device management go to one device.
+    // TODO: the Fast Ack octet is coded in the RF Multi specification
+    // ([04] of AN186), which was not read; 0 is taken to ask for none.
+    pub(crate) fn additional_info(self) -> [u8; 6] {
+        const TYPE: u8 = 0x08;
+        const READY_F1: u8 = 1;
+        const FAST_ANY: u8 = 7;
+        const SLOW_ANY: u8 = 8;
+        const CURRENT_CALL_CHANNELS: u8 = 0xFF;
+        const NO_FAST_ACK: u8 = 0;
+
+        let (transmission, reception) = match self {
+            Self::Ready => (READY_F1, READY_F1),
+            Self::Fast => (FAST_ANY, FAST_ANY),
+            Self::Slow => (SLOW_ANY, FAST_ANY),
+        };
+
+        [TYPE, 4, transmission, CURRENT_CALL_CHANNELS, NO_FAST_ACK, reception]
+    }
+}
+
+/// Convert an internal-format KNX message to a cEMI frame carrying
+/// `additional_info`, the cEMI additional information fields in order.
+pub fn internal_to_cemi_with(internal: &[u8], msg_code: CemiMessageCode, additional_info: &[u8]) -> Vec<u8> {
+    let mut cemi = internal_to_cemi(internal, msg_code);
+
+    // The plain frame says it has none: message code, length 0, then the
+    // frame itself.
+    cemi[1] = u8::try_from(additional_info.len()).expect("the additional information fits its length octet");
+    cemi.splice(2..2, additional_info.iter().copied());
+
+    cemi
+}
+
 /// Convert a received cEMI L_Data frame to the internal format.
 ///
 /// # Errors
@@ -305,6 +359,24 @@ pub fn set_connected_seq(internal: &mut [u8], seq: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Verify that cEMI additional information carries the RF Multi frame format and
+    /// that decoding preserves the original message.
+    #[test]
+    fn a_frame_through_an_rf_multi_interface_carries_its_kind() {
+        let internal = [0xB0, 0x00, 0x00, 0x11, 0x0A, 0x01, 0x80];
+        let plain = internal_to_cemi(&internal, CemiMessageCode::LDataReq);
+
+        for (kind, transmission, reception) in
+            [(RfMultiFrames::Ready, 1, 1), (RfMultiFrames::Fast, 7, 7), (RfMultiFrames::Slow, 8, 7)]
+        {
+            let cemi = internal_to_cemi_with(&internal, CemiMessageCode::LDataReq, &kind.additional_info());
+
+            assert_eq!(cemi[..8], [plain[0], 6, 0x08, 4, transmission, 0xFF, 0, reception], "{kind:?}");
+            assert_eq!(cemi[8..], plain[2..], "{kind:?}");
+            assert_eq!(cemi_to_internal(&cemi).expect("the frame parses"), cemi_to_internal(&plain).expect("parses"));
+        }
+    }
 
     #[test]
     fn a_serial_sync_request_takes_its_sbc_flag_and_frame_form_separately() {

@@ -22,7 +22,7 @@ use crate::access::{AccessErrorKind, Credential, DeviceManagement};
 use crate::build::decode::{DecodedTables, Source, filter_table_in_use};
 use crate::build::{BuildInput, OnlineFacts};
 use crate::interp::{OctetDifference, PropertyTypes, Session, differing_octets};
-use crate::path::CommunicationPath;
+use crate::path::{CommunicationPath, Domain};
 use crate::profile::{DeviceAccess, ResourceName};
 use crate::provider::{Application, Device};
 use crate::state::DeviceProgrammingState;
@@ -40,11 +40,23 @@ pub struct CompareRequest<'a> {
     pub master_data: &'a MasterData,
     /// The couplers between the tool's interface and the device.
     pub path: &'a CommunicationPath,
+    /// The medium and domain of the tool's interface, where the caller
+    /// knows them ([`Self::with_interface`]). Without them a device on RF
+    /// is never taken to be reached by radio, and the tool is on RF only
+    /// where the path first passes a coupler upwards from RF.
+    pub local: Option<Domain>,
 }
 
 impl<'a> CompareRequest<'a> {
     pub fn new(device: &'a Device, master_data: &'a MasterData, path: &'a CommunicationPath) -> Self {
-        Self { device, master_data, path }
+        Self { device, master_data, path, local: None }
+    }
+
+    /// The same request from a tool whose interface is on `local`.
+    #[must_use]
+    pub fn with_interface(mut self, local: Domain) -> Self {
+        self.local = Some(local);
+        self
     }
 }
 
@@ -239,9 +251,14 @@ pub async fn compare_device<D: DeviceManagement>(
     // The connection is bounded by the path as a load's is. No frame
     // length is demanded beforehand: a comparison sends nothing long, and
     // reads as much at a time as the way to the device carries.
-    let mut bounded =
-        path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device, false)
-            .telling_per_connection_only();
+    let mut bounded = path_apdu::Bounded::new(
+        device,
+        &request.path.couplers,
+        request.master_data,
+        request.device,
+        crate::access::Tool::of(request.local, &request.path.couplers),
+    )
+    .telling_per_connection_only();
     let result = compare(&mut bounded, request, state).await;
 
     // A failed comparison leaves the device's connection closed, as a

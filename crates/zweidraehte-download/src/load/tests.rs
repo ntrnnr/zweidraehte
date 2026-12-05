@@ -161,6 +161,8 @@ struct Fake {
     no_security_object: bool,
     /// Simulate an absent device at the target address.
     absent: bool,
+    /// Number of upcoming connection attempts that should receive no response.
+    unanswered_connections: usize,
     /// Number of upcoming fast-reception commands that should receive no response.
     asleep: usize,
     /// Whether the simulated media couplers support RF Multi frame-selection
@@ -204,6 +206,7 @@ impl Fake {
             credential: Credential::Plain,
             no_security_object: false,
             absent: false,
+            unanswered_connections: 0,
             asleep: 0,
             rf_multi_couplers: false,
             open: false,
@@ -253,7 +256,9 @@ impl DeviceManagement for Fake {
         });
         self.calls.push("connect".into());
 
-        if self.absent {
+        if self.absent || self.unanswered_connections > 0 {
+            self.unanswered_connections = self.unanswered_connections.saturating_sub(1);
+
             return Err(AccessError::new(AccessErrorKind::DeviceNotFound, "nothing answers"));
         }
 
@@ -3301,7 +3306,7 @@ fn ip_domain_load_of(
         network,
         request,
         &super::network::broadcasts(&request),
-        None,
+        &mut crate::access::RfWay::new(&request.path.couplers, &configured, crate::access::Tool::default()),
         &mut state,
         &mut None,
         &mut None,
@@ -3700,7 +3705,7 @@ fn a_slow_receiver_is_asked_to_receive_fast_around_every_connection() {
     let secured = Credential::secure([0x5a; 16], None);
 
     let mut target = Fake::new(0x0012);
-    let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, &slow, false);
+    let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, &slow, crate::access::Tool::default());
     block_on(bounded.connect(false, &Credential::Plain)).expect("the device connects");
     block_on(bounded.disconnect()).expect("the connection closes");
 
@@ -3728,7 +3733,7 @@ fn a_slow_receiver_is_asked_to_receive_fast_around_every_connection() {
     let mut target = Fake::new(0x0012);
     target.asleep = 3;
 
-    let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, &slow, false);
+    let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, &slow, crate::access::Tool::default());
     block_on(bounded.connect(false, &Credential::Plain)).expect("the device connects");
 
     assert_eq!(target.calls[..2], ["fast reception 30 plain", "fast reception 30 plain"]);
@@ -3736,7 +3741,7 @@ fn a_slow_receiver_is_asked_to_receive_fast_around_every_connection() {
 
     // A task that failed with its connection open closes it the same way.
     let mut target = Fake::new(0x0012);
-    let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, &slow, false);
+    let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, &slow, crate::access::Tool::default());
     block_on(bounded.connect(false, &Credential::Plain)).expect("the device connects");
     block_on(bounded.close_after(false));
     block_on(bounded.close_after(true));
@@ -3748,7 +3753,7 @@ fn a_slow_receiver_is_asked_to_receive_fast_around_every_connection() {
     let mut target = Fake::new(0x0012);
     target.absent = true;
 
-    let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, &slow, false);
+    let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, &slow, crate::access::Tool::default());
     block_on(bounded.connect(false, &Credential::Plain)).expect_err("nothing answers");
     block_on(bounded.disconnect()).expect("nothing is open");
 
@@ -3756,7 +3761,8 @@ fn a_slow_receiver_is_asked_to_receive_fast_around_every_connection() {
 
     // Any other device is asked nothing.
     let mut target = Fake::new(0x0012);
-    let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, &device(&catalog), false);
+    let mut bounded =
+        path_apdu::Bounded::new(&mut target, &[], &catalog, &device(&catalog), crate::access::Tool::default());
     block_on(bounded.connect(false, &Credential::Plain)).expect("the device connects");
     block_on(bounded.disconnect()).expect("the connection closes");
 
@@ -3773,7 +3779,8 @@ fn an_extended_service_that_fails_on_long_frames_is_repeated_once_on_shorter_one
         target.max_apdu = 55;
         target.passes = Some(passes);
 
-        let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, &device(&catalog), false);
+        let mut bounded =
+            path_apdu::Bounded::new(&mut target, &[], &catalog, &device(&catalog), crate::access::Tool::default());
         block_on(bounded.connect(false, &Credential::Plain)).expect("the device connects");
 
         let answer = block_on(bounded.read_memory(MemorySpace::Standard, 0x4000, 1, extended));
@@ -4139,7 +4146,8 @@ fn unload_over(
     path: &CommunicationPath,
 ) -> LoadOutcome {
     let configured = device(catalog);
-    let request = UnloadRequest { device: &configured, master_data: catalog, options, access_key: None, path };
+    let request =
+        UnloadRequest { device: &configured, master_data: catalog, options, access_key: None, path, local: None };
     block_on(unload_device(target, network, request, loaded(), &mut Key(None)))
 }
 
@@ -4173,6 +4181,7 @@ fn an_unload_takes_a_devices_access_keys_away_when_told_to_or_when_the_key_had_t
             options,
             access_key: project_key,
             path: &DIRECT,
+            local: None,
         };
         let outcome =
             block_on(unload_device(&mut target, &mut Network::default(), request, loaded(), &mut Key(supplied)));
@@ -4205,6 +4214,7 @@ fn an_unload_takes_a_devices_access_keys_away_when_told_to_or_when_the_key_had_t
         options: application | DownloadOptions::LOCK_DEVICE,
         access_key: None,
         path: &DIRECT,
+        local: None,
     };
     block_on(unload_device(&mut open, &mut Network::default(), request, loaded(), &mut Key(None)))
         .result
@@ -4224,6 +4234,7 @@ fn a_secured_unload_needs_a_way_that_carries_its_frames() {
             options: DownloadOptions::APPLICATION,
             access_key: None,
             path: &DIRECT,
+            local: None,
         };
         let state = DeviceProgrammingState { loaded_key: LoadedKey::Key(TOOL_KEY.into()), ..loaded() };
         block_on(unload_device(target, &mut Network::default(), request, state, &mut Key(None)))
@@ -4320,8 +4331,14 @@ fn a_reset_to_the_ex_factory_state_leaves_no_tool_key_and_a_factory_reset_no_add
     let unload_secure = |options| {
         let mut target = secure_target(true, Some(TOOL_KEY));
         let mut network = Network::default();
-        let request =
-            UnloadRequest { device: &configured, master_data: &catalog, options, access_key: None, path: &DIRECT };
+        let request = UnloadRequest {
+            device: &configured,
+            master_data: &catalog,
+            options,
+            access_key: None,
+            path: &DIRECT,
+            local: None,
+        };
         let state = DeviceProgrammingState {
             loaded_key: LoadedKey::Key(TOOL_KEY.into()),
             serial_number: Some(SERIAL),
@@ -4428,6 +4445,7 @@ fn unload_ip_device(additional: Option<&[u8]>, interface: IndividualAddress) -> 
         options: DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION,
         access_key: None,
         path: &DIRECT,
+        local: None,
     };
     let outcome = block_on(unload_device(&mut target, &mut network, request, loaded(), &mut Key(None)));
     (target.calls, outcome)
@@ -5171,6 +5189,7 @@ fn an_rf_multi_media_coupler_is_told_to_couple_in_rf_multi() {
         receives: Some(RfReception::ReadyFast),
         sends: Some(RfTransmission::ReadyFastSlow),
         multi_program: true,
+        coupler: false,
     };
     let switch = |topology, capabilities: Vec<CouplerCapability>, rf: RfCapabilities| {
         let (controls, _) = coupler_build_with(topology, "", |product| {
@@ -5365,7 +5384,8 @@ fn told_around_connections(
     let mut target = Fake::new(0x0012);
     target.rf_multi_couplers = multi_coupler;
 
-    let mut bounded = path_apdu::Bounded::new(&mut target, &couplers, &catalog, &device, false);
+    let mut bounded =
+        path_apdu::Bounded::new(&mut target, &couplers, &catalog, &device, crate::access::Tool::along(&couplers));
 
     if !tells_for_task {
         bounded = bounded.telling_per_connection_only();
@@ -5393,8 +5413,12 @@ fn a_media_coupler_is_told_how_to_send_before_a_tasks_connections() {
         block_on(bounded.connect(false, &Credential::Plain)).map(|_| ()).unwrap_or(());
     };
 
-    let ready =
-        RfCapabilities { receives: Some(RfReception::Ready), sends: Some(RfTransmission::Ready), multi_program: false };
+    let ready = RfCapabilities {
+        receives: Some(RfReception::Ready),
+        sends: Some(RfTransmission::Ready),
+        multi_program: false,
+        coupler: false,
+    };
     let fast = RfCapabilities { receives: Some(RfReception::ReadyFast), multi_program: true, ..ready };
     let slow = RfCapabilities { receives: Some(RfReception::Slow), multi_program: true, ..ready };
     let told = |frames: &str| format!("coupler 1.1.0 frames Some({frames}) None");
@@ -5431,6 +5455,164 @@ fn a_media_coupler_is_told_how_to_send_before_a_tasks_connections() {
     assert_eq!(told_around_connections(fast, false, true, one), [fast_frames.as_str()]);
 }
 
+/// Verify the tool-side coupler configuration for a wired target. An RF Ready
+/// interface needs Ready frames in both directions from an RF Multi coupler,
+/// including for comparison tasks.
+#[test]
+fn the_tools_own_media_coupler_is_told_before_a_tasks_connection_to_a_wired_device() {
+    let catalog = catalog("", "");
+    let told = |multi: bool, tells_for_task: bool, on_rf: bool| {
+        let mut device = device(&catalog);
+
+        if on_rf {
+            device.topology.domain_address = Some(zweidraehte_project::DomainAddress::Rf([1, 2, 3, 4, 5, 6]));
+        }
+
+        let mut own = path_coupler(RF_COUPLER, Medium::Tp1, Medium::Rf, false);
+        own.features.rf_multi = multi;
+
+        let couplers = [own];
+        let mut target = Fake::new(0x0012);
+        target.rf_multi_couplers = multi;
+
+        let mut bounded =
+            path_apdu::Bounded::new(&mut target, &couplers, &catalog, &device, crate::access::Tool::along(&couplers));
+
+        if !tells_for_task {
+            bounded = bounded.telling_per_connection_only();
+        }
+
+        for connectionless in [true, false, false] {
+            block_on(bounded.connect(connectionless, &Credential::Plain)).expect("the device connects");
+            block_on(bounded.disconnect()).expect("the connection closes");
+        }
+
+        target.calls.into_iter().filter(|call| !call.starts_with("credential")).collect::<Vec<_>>()
+    };
+
+    let plain = ["connect", "disconnect"].repeat(3);
+    let mut multi = plain.clone();
+    multi.insert(2, "coupler 1.1.0 frames Some(Ready) Some(Ready)");
+
+    assert_eq!(told(true, true, false), multi);
+    assert_eq!(told(true, false, false), multi);
+    assert_eq!(told(false, true, false), plain);
+    assert_eq!(told(true, true, true), plain);
+}
+
+/// Verify that target discovery configures the coupler for each scan format. A Fast
+/// response identifies a device already in RF Multi mode. Searching for the coupler
+/// itself requires no such conversion.
+#[test]
+fn the_way_to_an_rf_device_follows_the_search_for_it() {
+    use zweidraehte_ets_files::schema::{RfCapabilities, RfReception, RfTransmission};
+
+    let catalog = catalog("", "");
+    let mut device = device(&catalog);
+    device.topology.domain_address = Some(zweidraehte_project::DomainAddress::Rf([1, 2, 3, 4, 5, 6]));
+    device.rf = RfCapabilities {
+        receives: Some(RfReception::ReadyFast),
+        sends: Some(RfTransmission::ReadyFastSlow),
+        multi_program: true,
+        coupler: false,
+    };
+
+    let mut media = path_coupler(RF_COUPLER, Medium::Tp1, Medium::Rf, true);
+    media.features.rf_multi = true;
+
+    let searched = |device: &Device| {
+        let mut target = Fake::new(0x0012);
+        target.rf_multi_couplers = true;
+
+        let mut way = crate::access::RfWay::new(&[media.clone()], device, crate::access::Tool::default());
+        block_on(way.before_search(&mut target)).expect("the way is told before the search");
+        block_on(way.before_round(&mut target)).expect("the way is told before a round");
+        way.answered();
+        (target.calls, way.answered_in_multi())
+    };
+
+    let fast = "coupler 1.1.0 frames Some(Fast) Some(Fast)".to_string();
+
+    assert_eq!(searched(&device), (vec![fast.clone(), fast], true));
+
+    device.rf.coupler = true;
+
+    assert_eq!(searched(&device), (Vec::<String>::new(), false));
+}
+
+/// Verify the single Ready-mode retry after the first direct connection to an RF
+/// Multi target receives no response. A plain program, a later connection, or a
+/// failed retry gets no further attempt.
+#[test]
+fn an_unanswered_rf_multi_program_is_tried_once_more() {
+    let catalog = catalog("", "");
+    let mut device = device(&catalog);
+    device.topology.domain_address = Some(zweidraehte_project::DomainAddress::Rf([1, 2, 3, 4, 5, 6]));
+    device.rf.multi_program = true;
+
+    let connects = |device: &Device, unanswered: usize| {
+        let mut target = Fake::new(0x0012);
+        target.unanswered_connections = unanswered;
+
+        let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, device, crate::access::Tool::default());
+        let first = block_on(bounded.connect(false, &Credential::Plain)).is_ok();
+        drop(bounded);
+        (first, target.calls.iter().filter(|call| *call == "connect").count())
+    };
+
+    assert_eq!(connects(&device, 1), (true, 2));
+    assert_eq!(connects(&device, 2), (false, 2));
+
+    let mut plain = device.clone();
+    plain.rf.multi_program = false;
+
+    assert_eq!(connects(&plain, 1), (false, 1));
+}
+
+/// An RF Multi device a tool found in RF Ready frames is still an RF Ready
+/// device, which hears RF Ready frames only: the connection that sets its
+/// RF Multi type goes out in them, as AN186 2.4.2 has it set "according
+/// the initial state". One found in fast frames, or by no search of the
+/// tool's own, is set in fast ones.
+#[test]
+fn an_rf_multi_type_is_set_in_the_frames_the_device_was_found_in() {
+    use crate::access::{RfFrames, RfWay, Tool};
+    use zweidraehte_ets_files::schema::{RfCapabilities, RfReception};
+
+    let catalog = catalog("", "");
+    let mut device = device(&catalog);
+    device.rf = RfCapabilities { receives: Some(RfReception::ReadyFast), multi_program: true, ..Default::default() };
+    device.topology.domain_address = Some(zweidraehte_project::DomainAddress::Rf([1, 2, 3, 4, 5, 6]));
+
+    let tool = Tool { on_rf: true, domain: device.topology.domain_address, multi: true, ..Tool::default() };
+
+    // The device answers the search after `rounds` rounds, `None` to
+    // none of the tool's own.
+    let set_in = |rounds: Option<usize>| {
+        let mut target = Fake::new(0x0012);
+        let mut way = RfWay::new(&[], &device, tool);
+
+        if let Some(rounds) = rounds {
+            for round in 1..=rounds {
+                block_on(way.before_round(&mut target)).expect("the interface is told");
+
+                if round < rounds {
+                    way.unanswered();
+                }
+            }
+
+            way.answered();
+        }
+
+        block_on(way.before_connection(&mut target, true, true, false, true)).expect("the interface is told")
+    };
+
+    // The first round asks fast, the second in RF Ready frames.
+    assert_eq!(set_in(Some(1)), Some(RfFrames::Fast));
+    assert_eq!(set_in(Some(2)), Some(RfFrames::Ready));
+    assert_eq!(set_in(None), Some(RfFrames::Fast));
+}
+
 /// A tool that reaches the device by radio, and a device that is not on
 /// RF, pass no media coupler.
 #[test]
@@ -5440,9 +5622,12 @@ fn no_media_coupler_is_told_where_none_carries_the_frames() {
     let mut on_rf = device(&catalog);
     on_rf.topology.domain_address = Some(zweidraehte_project::DomainAddress::Rf([1, 2, 3, 4, 5, 6]));
 
-    for (device, by_radio) in [(&on_rf, true), (&device(&catalog), false)] {
+    let by_radio =
+        crate::access::Tool { on_rf: true, domain: on_rf.topology.domain_address, ..crate::access::Tool::default() };
+
+    for (device, tool) in [(&on_rf, by_radio), (&device(&catalog), crate::access::Tool::default())] {
         let mut target = Fake::new(0x0012);
-        let mut bounded = path_apdu::Bounded::new(&mut target, &couplers, &catalog, device, by_radio);
+        let mut bounded = path_apdu::Bounded::new(&mut target, &couplers, &catalog, device, tool);
         block_on(bounded.connect(false, &Credential::Plain)).expect("the device connects");
 
         assert_eq!(target.calls, ["credential plain", "connect"]);
@@ -6541,6 +6726,7 @@ fn hardware_without_an_individual_address_is_sent_nothing_by_any_task() {
         options: DownloadOptions::APPLICATION,
         access_key: None,
         path: &DIRECT,
+        local: None,
     };
     let unloaded = block_on(unload_device(&mut target, &mut NoNetwork, request, loaded(), &mut NoCallbacks));
     assert_eq!(unloaded.result, Err(refused()));

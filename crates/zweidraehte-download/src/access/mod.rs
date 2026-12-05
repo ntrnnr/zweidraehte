@@ -16,14 +16,14 @@ use std::fmt;
 
 use zweidraehte_proto::address::IndividualAddress;
 
-mod media_coupler;
 mod network;
 mod reception;
+mod rf_way;
 
-pub(crate) use media_coupler::MediaCoupler;
-pub use media_coupler::RfFrames;
 pub use network::{NetworkConfiguration, ProgrammingModeDevice, ProgrammingModeScan};
 pub(crate) use reception::FastReception;
+pub use rf_way::RfFrames;
+pub(crate) use rf_way::{RfWay, Tool};
 /// The domain address types [`NetworkConfiguration`] writes, so that an
 /// implementation needs no dependency of its own on the protocol crate.
 pub use zweidraehte_proto::messages::apdu::device::{IpDomainAddress, OpenMediumDomainAddress, SerialDomainAddress};
@@ -322,6 +322,26 @@ pub trait DeviceManagement {
     /// sends from, where it is known. The default knows none.
     fn interface_address(&self) -> Option<IndividualAddress> {
         None
+    }
+
+    /// Whether the interface these services go through is an RF Multi
+    /// interface set to RF Multi: one that sends, and listens for, the
+    /// kind of RF frames it is told ([`Self::set_interface_frames`]). Any
+    /// other interface on RF sends RF Ready frames only (AN186 1.3.2.1).
+    /// The default is none.
+    fn rf_multi_interface(&self) -> bool {
+        false
+    }
+
+    /// Select `frames` for subsequent RF Multi transmissions and reception,
+    /// including broadcasts and coupler commands, until the next call. Only
+    /// interfaces reporting [`Self::rf_multi_interface`] use this setting. The
+    /// default sends no command.
+    // A cEMI RF Multi interface takes the kind with every frame, as the
+    // cEMI additional information 08h (AN186 3.1.7).
+    async fn set_interface_frames(&mut self, frames: RfFrames) -> AccessResult<()> {
+        let _ = frames;
+        Ok(())
     }
 
     /// Limit outgoing APDUs to the route's `max_apdu` bytes. Return the resulting

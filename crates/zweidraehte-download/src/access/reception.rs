@@ -10,7 +10,7 @@
 //! connections: a task's bounded access, or a procedure that is run
 //! without a task.
 
-use super::{AccessErrorKind, Credential, DeviceManagement, MediaCoupler, RfFrames};
+use super::{AccessErrorKind, Credential, DeviceManagement, RfFrames, RfWay};
 
 /// Fast-reception timeout requested on connection setup, in seconds. Each addressed
 /// frame restarts this timer, so it bounds the idle interval before the device
@@ -36,50 +36,46 @@ impl FastReception {
         Self { receives_slowly, awake_under: None }
     }
 
-    /// Ask a slow receiver to receive fast, before a connection to it is
-    /// opened under `credential`.
+    /// Request fast reception before connecting to a slow RF Multi receiver. The
+    /// receiver may still be awake from a previous connection. Retry once if the
+    /// first request reports [`AccessErrorKind::Unanswered`]. This request is best
+    /// effort.
     ///
-    /// The device may be asleep on slow reception or still awake from the
-    /// connection before, and nothing tells which. So the command goes out
-    /// fast first, for a device that is still awake, and where nothing
-    /// answers once more, slowly, for one that is not. Whatever comes of
-    /// it, the connection is tried: the command only raises the odds that
-    /// the device hears it.
-    ///
-    /// `coupler` is the media coupler the command passes, which is told
-    /// how to send each of the two and left sending fast, as the awake
-    /// device needs it. Whatever the coupler says to that, the command is
-    /// sent.
+    /// Return false for a device without slow reception or when the first request
+    /// went unanswered, even if the retry succeeds. [`Self::wake_through`] also
+    /// selects the frame format on a configurable RF route.
     pub(crate) async fn wake<D: DeviceManagement>(
         &self,
         device: &mut D,
         credential: &Credential,
-        coupler: Option<&MediaCoupler>,
-    ) {
+        way: Option<&RfWay>,
+    ) -> bool {
         if !self.receives_slowly {
-            return;
+            return false;
         }
 
-        if let Some(coupler) = coupler {
-            coupler.try_unicast(device, RfFrames::Fast).await;
+        let way = way.filter(|way| way.wakes_through_the_way());
+
+        if let Some(way) = way {
+            way.try_wake_in(device, RfFrames::Fast).await;
         }
 
         let first = device.keep_fast_reception(WHILE_CONNECTED_SECONDS, credential).await;
+        let unanswered = first.is_err_and(|error| error.kind == AccessErrorKind::Unanswered);
 
-        if first.is_err_and(|error| error.kind == AccessErrorKind::Unanswered) {
-            // TODO: an RF Multi interface told to send the second command
-            // slowly; without a coupler on the way nothing says how a
-            // frame is to be sent.
-            if let Some(coupler) = coupler {
-                coupler.try_unicast(device, RfFrames::Slow).await;
+        if unanswered {
+            if let Some(way) = way {
+                way.try_wake_in(device, RfFrames::Slow).await;
             }
 
             let _ = device.keep_fast_reception(WHILE_CONNECTED_SECONDS, credential).await;
         }
 
-        if let Some(coupler) = coupler {
-            coupler.try_unicast(device, RfFrames::Fast).await;
+        if let Some(way) = way {
+            way.try_wake_in(device, RfFrames::Fast).await;
         }
+
+        !unanswered
     }
 
     /// A connection opened under `credential`.

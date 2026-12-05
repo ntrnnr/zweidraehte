@@ -48,7 +48,7 @@ use crate::access::{
 };
 use crate::build::{BuildInput, FACTORY_RESET, OnlineFacts, RESET_INDIVIDUAL_ADDRESS, RESET_TO_DEFAULT, build_unload};
 use crate::interp::{NO_ACCESS_KEY, PropertyTypes, Session};
-use crate::path::{BroadcastForm, CommunicationPath};
+use crate::path::{BroadcastForm, CommunicationPath, Domain};
 use crate::procedure::Procedure;
 use crate::profile::{DeviceAccess, ResourceName};
 use crate::provider::Device;
@@ -73,6 +73,11 @@ pub struct UnloadRequest<'a> {
     pub access_key: Option<u32>,
     /// The couplers between the tool's interface and the device.
     pub path: &'a CommunicationPath,
+    /// The medium and domain of the tool's interface, where the caller
+    /// knows them. Without them a device on RF is never taken to be
+    /// reached by radio, and the tool is on RF only where the path first
+    /// passes a coupler upwards from RF.
+    pub local: Option<Domain>,
 }
 
 /// How often a device readdressed in programming mode is asked whether it
@@ -103,10 +108,13 @@ pub async fn unload_device<D: DeviceManagement, N: NetworkConfiguration, C: Load
     super::prepare_bus(device, &record.quirks).await;
 
     // The unload's connections are bounded by the path as a load's are.
-    // TODO: a tool in the device's own RF domain; the request names no
-    // interface domain.
-    let mut bounded =
-        super::path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device, false);
+    let mut bounded = super::path_apdu::Bounded::new(
+        device,
+        &request.path.couplers,
+        request.master_data,
+        request.device,
+        crate::access::Tool::of(request.local, &request.path.couplers),
+    );
 
     // A device left with a tool key is unloaded securely, in frames the
     // way to it has to carry.
@@ -114,6 +122,12 @@ pub async fn unload_device<D: DeviceManagement, N: NetworkConfiguration, C: Load
         Some(_) => bounded.require(super::path_apdu::SECURED_FRAME_APDU).await,
         None => Ok(()),
     };
+
+    // The way of a tool behind its own RF Multi coupler is put on fast
+    // frames before the device is connected to.
+    if carried.is_ok() {
+        bounded.before_device_work().await;
+    }
 
     let result = match carried {
         Ok(()) => unload(&mut bounded, network, request, &mut record, callbacks).await,

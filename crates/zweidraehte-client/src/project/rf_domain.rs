@@ -796,7 +796,7 @@ mod tests {
         let multi_program = receives.is_some_and(|receives| receives != RfReception::Ready)
             || sends.is_some_and(|sends| sends != RfTransmission::Ready);
 
-        RfCapabilities { receives, sends, multi_program }
+        RfCapabilities { receives, sends, multi_program, coupler: false }
     }
 
     /// An RF line 1.1 behind its media coupler 1.1.0, with a sender that

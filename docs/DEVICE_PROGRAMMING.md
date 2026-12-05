@@ -465,12 +465,29 @@ It may receive when it takes writes, answers reads or takes answers.
 
 A tool on another medium reaches an RF device through a media coupler, which
 is told in which kind of RF frames to send to that device (the two function
-properties of its router object, AN186 2.3.3.3): RF Ready frames while the
-device is searched for, the frames the device hears before every connection
-of a task, fast ones around the command that wakes a slow receiver. A coupler
-that is no RF Multi coupler has no such control; that fails a download only
-where it would have to send anything but RF Ready frames. An interface on RF
-is told nothing: nothing here says how a frame is to be sent from one.
+properties of its router object, AN186 2.3.3.3). Before the device is searched
+for, the way is switched to the frames the device hears; before each round of
+the search, to the frames the round asks in, fast first for a device that
+receives other than RF Ready frames, the other kind after a round nobody
+answered; once the device is found, to the frames it answered in. A device
+that answered in RF Multi frames is an RF Multi device already and is not told
+its type before the download. Every connection of a task then tells the
+coupler the frames the device hears, and the command that wakes a slow
+receiver goes out fast, then slowly. A device whose hardware is a coupler is
+searched for as a coupler: nothing is switched for it. A coupler that is no
+RF Multi coupler has no such control; that fails a download only where it
+would have to send anything but RF Ready frames.
+
+A tool on RF in a segment of its own passes its own media coupler first. A
+plain RF interface sends RF Ready frames, so an RF Multi coupler of the tool's
+is told to send those, both ways before the search and before a task's first
+connection to a device not on RF, for frames to one device before every
+connection to a device on RF. An RF Multi interface is told the kind of each
+frame instead (the cEMI additional information 08h, AN186 3.1.7): fast frames
+with its own RF Multi coupler, which is told the same; the frames the device
+hears where it sends straight to the device's domain. The client's bus sends
+it with every frame once its caller set the interface up as an RF Multi
+interface (`KnxBus::set_rf_multi_frames`).
 
 Complete RF Multi commissioning is therefore not available yet, and none of
 it has met a device.
