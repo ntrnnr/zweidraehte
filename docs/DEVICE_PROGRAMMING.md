@@ -413,8 +413,29 @@ project state and not derived: a tool gives a receiving device the lowest free
 slot of a net when it starts to receive it, so which device holds which number
 depends on the order of the edits, and a device whose number changes has to
 be loaded again. A slot of a net none of the device's objects is on, or on a
-device that is not on an RF line, is an error. Nothing allocates slots yet:
-they are written by hand.
+device that is not on an RF line, is an error.
+
+`knx-loader allocate-rf-slots` keeps the slots as a KNX tool does
+(`--dry-run` prints what would change). A receiver of a net is an active
+device whose hardware works in RF Multi with an object on the net that may
+receive: it takes writes, answers reads, takes answers, reads at start, or its
+product says it may read; a device that receives nothing in RF counts only for
+reading at start or its product's word. Receivers of a net in one RF domain
+number their slots apart by how they receive: slowly, fast (with the devices
+that only send), or RF Ready frames only. The command keeps every slot a
+receiver holds, drops the slot of a net it no longer receives, lets the fast or
+slow receivers of that net close the hole (the highest number takes it), and
+gives a receiver without a slot the lowest free number of its class, devices
+in the order of the project. A 64th receiver of one class is refused. It
+rewrites only the `rf_ack_slots` blocks of the changed devices; those devices
+and the senders of their nets need loading again. The TUI allocates the same
+way whenever it saves a device, and switches `rf_retransmitter` (`R`) and
+`rf_slow_resender` (`W`) where the hardware can; its status bar shows them
+and the device's slots. Loading never allocates;
+a plan (and so `check`) warns about a receiver that lacks a slot for a net it
+receives, a slot held for a net the device does not receive in RF Multi, and
+two receivers of one class that share a slot of a net. None of them stops a
+load.
 
 The tables are read off the device's RF domain: every active device on an RF
 segment with the same domain address. Loading one device of a domain

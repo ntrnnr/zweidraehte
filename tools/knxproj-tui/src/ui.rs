@@ -2020,7 +2020,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
             "↑/↓: Navigate | Enter: Edit | h: Changes | Ctrl+←/→: Page width | Tab/Shift+Tab: Focus | q: Quit"
         }
         (EditMode::None, MainTab::CommObjects, Focus::Content) => {
-            "↑/↓: Navigate | Enter: GA | f: Flags | s: Net security | d: Data Secure | e: Save | o: Project | Tab/Shift+Tab: Focus"
+            "↑/↓: Navigate | Enter: GA | f: Flags | s: Net security | d: Data Secure | R: RF retransmit | W: Slow resender | e: Save | o: Project | Tab/Shift+Tab: Focus"
         }
         (EditMode::None, MainTab::CommObjects, Focus::Sidebar) => {
             // Shouldn't happen
@@ -2043,6 +2043,11 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
             (true, false) => "DS supported/off",
             (true, true) => "DS supported/on",
         };
+
+    let secure_state = match app.product_view().rf_summary() {
+        Some(rf) => format!("{secure_state} | {rf}"),
+        None => secure_state.to_string(),
+    };
 
     let device_info = if let Some(model) = app.product_view().management_model() {
         let first_obj =

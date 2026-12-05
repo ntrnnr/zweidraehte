@@ -19,7 +19,7 @@ use zweidraehte_download::provider::{RfMultiAcknowledgers, RfMultiCoupling, RfMu
 use zweidraehte_ets_files::runtime::configuration::EffectiveComObject;
 use zweidraehte_ets_files::schema::{CouplerCapability, RfCapabilities, RfReception, RfTransmission};
 use zweidraehte_project::{
-    AuthoredProject, DomainAddress, Medium, MembershipRole, ProjectDevice, ProjectDeviceId, SegmentRef,
+    AuthoredProject, DomainAddress, Medium, MembershipRole, NetId, ProjectDevice, ProjectDeviceId, SegmentRef,
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
@@ -45,6 +45,13 @@ struct RfMember {
     slow_resender: bool,
     /// The device is the coupler of its own segment.
     couples_its_segment: bool,
+    /// The slot space it shares with others ([`SlotClass`]).
+    slot_class: SlotClass,
+    /// The nets it has to hold a slot for: those an active object of an RF
+    /// Multi device receives on ([`receives_in_a_slot`]).
+    owes_slots: BTreeSet<NetId>,
+    /// The slots it holds, by net.
+    held_slots: BTreeMap<NetId, u8>,
 }
 
 /// The devices of every RF domain of a project that have a product at hand,
@@ -116,6 +123,7 @@ fn member(
 
     let (mut linked, mut sending, mut receiving) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
 
+    let mut owes_slots = BTreeSet::new();
     for object in objects {
         // An object the product has active but the project never linked
         // sends and receives on no address.
@@ -123,6 +131,10 @@ fn member(
 
         let sends = may_send(object, rf);
         let receives = may_receive(object);
+
+        if multi(rf) && receives_in_a_slot(object, rf) {
+            owes_slots.extend(authored.memberships.iter().map(|membership| membership.net.clone()));
+        }
 
         for membership in &authored.memberships {
             let address = address_of(&membership.net)?;
@@ -152,7 +164,51 @@ fn member(
         receiving,
         slow_resender: device.rf.slow_resender,
         couples_its_segment,
+        slot_class: SlotClass::of(rf),
+        owes_slots,
+        held_slots: device.rf.ack_slots.clone(),
     })
+}
+
+impl RfDomains {
+    /// Report missing, unused, or conflicting acknowledgement slots for `id`. Each
+    /// finding names the affected net. A conflict requires another receiver in the
+    /// same slot class on that net.
+    ///
+    /// None of it stops a load: the device is loaded with the slots the
+    /// project holds. `knx-loader allocate-rf-slots` mends the first two;
+    /// a shared slot is mended by hand.
+    pub(crate) fn slot_findings(&self, id: &ProjectDeviceId) -> Vec<String> {
+        let Some(this) = self.get(id) else { return Vec::new() };
+
+        let mut findings = Vec::new();
+        for net in this.owes_slots.iter().filter(|net| !this.held_slots.contains_key(*net)) {
+            findings.push(format!(
+                "device `{id}` holds no acknowledge slot for net `{net}`, which it receives in RF Multi; \
+                 `knx-loader allocate-rf-slots` gives it one"
+            ));
+        }
+
+        for net in this.held_slots.keys().filter(|net| !this.owes_slots.contains(*net)) {
+            findings.push(format!(
+                "device `{id}` holds an acknowledge slot for net `{net}`, which it does not receive in RF Multi; \
+                 `knx-loader allocate-rf-slots` drops it"
+            ));
+        }
+
+        for (net, slot) in &this.held_slots {
+            for (other, _) in self.domain(this.domain).filter(|(other, member)| {
+                *other != id && member.slot_class == this.slot_class && member.held_slots.get(net) == Some(slot)
+            }) {
+                findings.push(format!(
+                    "device `{id}` shares acknowledge slot {slot} of net `{net}` with `{other}`, \
+                     which receives it the same way"
+                ));
+            }
+        }
+
+        findings
+    }
 }
 
 /// Whether an active object may send on its address: it transmits, answers
@@ -478,6 +534,201 @@ fn coupled_addresses(project: &AuthoredProject, coupler: &ProjectDeviceId) -> Re
     Ok(addresses.unwrap_or_default())
 }
 
+// ================================================================================
+// Allocating acknowledge slots
+// ================================================================================
+
+/// The slot space a receiver shares with others: receivers of one net in
+/// one RF domain number their slots apart by how they receive. A device
+/// that sends in RF Multi and receives not at all answers fast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SlotClass {
+    Slow,
+    Fast,
+    Ready,
+}
+
+impl SlotClass {
+    fn of(rf: RfCapabilities) -> Self {
+        match rf.receives {
+            Some(RfReception::Slow) => Self::Slow,
+            Some(RfReception::ReadyFast) | None => Self::Fast,
+            Some(RfReception::Ready) => Self::Ready,
+        }
+    }
+}
+
+/// One device of an RF domain as the allocator sees it.
+struct Holder<'a> {
+    id: &'a ProjectDeviceId,
+    class: SlotClass,
+    /// The nets it has to hold a slot for.
+    receives: BTreeSet<NetId>,
+    slots: BTreeMap<NetId, u8>,
+}
+
+/// Allocate acknowledgement slots per net and RF domain. Return the complete slot
+/// maps for devices whose assignments change.
+///
+/// A receiver of a net is an active device whose hardware works in RF
+/// Multi and which has an object on the net that may receive: it takes
+/// writes, answers reads, takes answers, reads at start, or its product
+/// says it may read. A device that receives nothing in RF counts only for
+/// reading at start or its product's word.
+///
+/// Preserve existing assignments where possible because other devices may already
+/// have the corresponding tables installed.
+///
+/// 1. Remove slots for nets the device no longer receives.
+/// 2. For fast and slow receivers, fill gaps by moving the highest occupied slot
+///    into the gap until numbering is contiguous. RF Ready receivers retain their
+///    numbers.
+/// 3. In project declaration order, assign each new receiver the lowest unused slot
+///    from 1 to 63 for its class and net. Reject a 64th receiver.
+///
+/// A device that loses or changes a slot, and every device that sends on
+/// its net, has to be loaded again.
+pub fn allocate_rf_ack_slots(
+    project: &AuthoredProject,
+    products: &BTreeMap<ProjectDeviceId, ProjectProduct>,
+) -> Result<BTreeMap<ProjectDeviceId, BTreeMap<NetId, u8>>> {
+    // Every device of a domain counts, so every one needs its product.
+    for device in project.devices.values().filter(|device| device.active) {
+        if rf_domain(project, device.segment_ref()).is_some() && !products.contains_key(&device.id) {
+            return Err(Error::MissingProduct(device.id.clone()));
+        }
+    }
+
+    let members = RfDomains::of(project, products)?;
+
+    let mut domains: BTreeMap<[u8; 6], Vec<Holder<'_>>> = BTreeMap::new();
+
+    for (id, member) in &members.members {
+        domains.entry(member.domain).or_default().push(Holder {
+            id,
+            class: member.slot_class,
+            receives: member.owes_slots.clone(),
+            slots: member.held_slots.clone(),
+        });
+    }
+
+    let mut changed = BTreeMap::new();
+    for holders in domains.values_mut() {
+        // 1. Stale slots go, and the classes of their nets are noted.
+        let mut holes = BTreeSet::new();
+        for holder in holders.iter_mut() {
+            let class = holder.class;
+            let receives = &holder.receives;
+            holder.slots.retain(|net, _| {
+                let kept = receives.contains(net);
+
+                if !kept {
+                    holes.insert((net.clone(), class));
+                }
+
+                kept
+            });
+        }
+
+        // 2. The slow and fast receivers of those nets close their holes.
+        for (net, class) in holes.into_iter().filter(|(_, class)| *class != SlotClass::Ready) {
+            let count =
+                holders.iter().filter(|holder| holder.class == class && holder.slots.contains_key(&net)).count();
+            let count = u8::try_from(count).expect("a net has at most 63 slots per class");
+
+            while let Some(hole) = (1..=count).find(|slot| {
+                !holders.iter().any(|holder| holder.class == class && holder.slots.get(&net) == Some(slot))
+            }) {
+                let highest = holders
+                    .iter_mut()
+                    .filter(|holder| holder.class == class)
+                    .filter_map(|holder| holder.slots.get_mut(&net))
+                    .max_by_key(|slot| **slot)
+                    .expect("a hole below the count leaves a holder above it");
+                *highest = hole;
+            }
+        }
+
+        // 3. Receivers without a slot get the lowest free one.
+        for index in 0..holders.len() {
+            let missing: Vec<NetId> = holders[index]
+                .receives
+                .iter()
+                .filter(|net| !holders[index].slots.contains_key(*net))
+                .cloned()
+                .collect();
+
+            for net in missing {
+                let class = holders[index].class;
+                let taken: BTreeSet<u8> = holders
+                    .iter()
+                    .filter(|holder| holder.class == class)
+                    .filter_map(|holder| holder.slots.get(&net).copied())
+                    .collect();
+                let slot = (1..=63).find(|slot| !taken.contains(slot)).ok_or_else(|| {
+                    Error::InvalidProject(ErrorDetail::new(format!(
+                        "net `{net}` has 63 RF Multi receivers of one kind in the RF domain of `{}` already",
+                        holders[index].id
+                    )))
+                })?;
+                holders[index].slots.insert(net, slot);
+            }
+        }
+
+        for holder in holders.iter() {
+            if project.devices[holder.id].rf.ack_slots != holder.slots {
+                changed.insert(holder.id.clone(), holder.slots.clone());
+            }
+        }
+    }
+
+    Ok(changed)
+}
+
+/// `project`'s source with the acknowledge slots allocated
+/// ([`allocate_rf_ack_slots`]), or `None` where no slot changes.
+///
+/// For an editor that saves a device: it loads the products of the RF
+/// domains' devices from the project's package store itself.
+pub fn allocate_rf_ack_slots_in_source(project: &AuthoredProject) -> Result<Option<String>> {
+    let ids: Vec<_> = project
+        .devices
+        .values()
+        .filter(|device| device.active && rf_domain(project, device.segment_ref()).is_some())
+        .map(|device| device.id.clone())
+        .collect();
+
+    if ids.is_empty() {
+        return Ok(None);
+    }
+
+    let products = super::product::ProductCache::default().load(project, &ids, |_, _, _| {})?;
+
+    let changed = allocate_rf_ack_slots(project, &products)?;
+    if changed.is_empty() {
+        return Ok(None);
+    }
+
+    let source = project
+        .render_rf_ack_slots_update(&changed)
+        .map_err(|error| Error::InvalidProject(ErrorDetail::new(error.to_string())))?;
+
+    Ok(Some(source))
+}
+
+/// Whether an object of an RF Multi device has to hold an acknowledge slot
+/// for its nets.
+fn receives_in_a_slot(object: &EffectiveComObject, rf: RfCapabilities) -> bool {
+    let may_read = object.may_read == Some(true);
+    let receives_nothing = rf.receives.is_none() && rf.sends.is_some();
+    object.communication
+        && if receives_nothing {
+            object.read_on_init || may_read
+        } else {
+            object.read_on_init || object.read || object.write || object.update || may_read
+        }
+}
+
 /// The media coupler above the segment `from`: the coupler of the first
 /// segment upwards that has one, as long as the way stays on RF.
 fn media_coupler(project: &AuthoredProject, from: SegmentRef) -> Option<ProjectDeviceId> {
@@ -673,5 +924,105 @@ mod tests {
 
         // Without the application it needs nobody else.
         assert_eq!(scope(ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS)), [id("fast")].into());
+    }
+
+    #[test]
+    fn slots_go_with_their_nets_close_their_holes_and_new_receivers_take_the_lowest_free() {
+        let device = |id: &str, address: &str, net: &str, slots: &str| {
+            format!(
+                "device {id} {{ product package:\"sha256:{zero}\" catalog_item \"switch\" address {address} {slots} object 1 {{ on {net} }} }}\n",
+                zero = "0".repeat(64)
+            )
+        };
+        let source = [
+            "ga light = 1/0/1\nnet light : 1.001 { security plain }\n".to_owned(),
+            "ga dim = 1/0/2\nnet dim : 1.001 { security plain }\n".into(),
+            "area 1 house { line 1 garden { medium rf domain \"00:FA:12:34:56:78\"\n".into(),
+            // `light`'s fast receivers hold 3 and 1: left as they are, as
+            // nothing of `light` went.
+            device("a", "1.1.1", "light", "rf_ack_slots { light 3 }"),
+            // `b` no longer receives `dim`: its slot 1 goes, and `c`,
+            // the highest holder, takes the hole.
+            device("b", "1.1.2", "light", "rf_ack_slots { light 1 dim 1 }"),
+            device("c", "1.1.3", "dim", "rf_ack_slots { dim 2 }"),
+            // A new fast receiver gets the lowest free number of its class,
+            device("d", "1.1.4", "light", ""),
+            // and a slow one the lowest of its own.
+            device("e", "1.1.5", "light", ""),
+            // An RF Ready device holds no slot.
+            device("f", "1.1.6", "light", ""),
+            "} }\n".into(),
+        ]
+        .concat();
+        let project = AuthoredProject::parse(source).expect("the domain parses");
+
+        let fast = rf(Some(RfReception::ReadyFast), None);
+        let products = [
+            ("a", fast),
+            ("b", fast),
+            ("c", fast),
+            ("d", fast),
+            ("e", rf(Some(RfReception::Slow), None)),
+            ("f", rf(Some(RfReception::Ready), Some(RfTransmission::Ready))),
+        ]
+        .into_iter()
+        .map(|(id, rf)| (ProjectDeviceId::new(id).expect("literal is an identifier"), product(rf, &[], false)))
+        .collect();
+
+        let changed = allocate_rf_ack_slots(&project, &products).expect("the slots allocate");
+        let slots = |entries: &[(&str, u8)]| {
+            entries.iter().map(|(net, slot)| (NetId((*net).into()), *slot)).collect::<BTreeMap<_, _>>()
+        };
+        let id = |id: &str| ProjectDeviceId::new(id).expect("literal is an identifier");
+
+        assert_eq!(
+            changed,
+            BTreeMap::from([
+                (id("b"), slots(&[("light", 1)])),
+                (id("c"), slots(&[("dim", 1)])),
+                (id("d"), slots(&[("light", 2)])),
+                (id("e"), slots(&[("light", 1)])),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_plan_names_missing_stale_and_shared_slots() {
+        let device = |id: &str, address: &str, slots: &str| {
+            format!(
+                "device {id} {{ product package:\"sha256:{zero}\" catalog_item \"switch\" address {address} {slots} object 1 {{ on light }} }}\n",
+                zero = "0".repeat(64)
+            )
+        };
+        let source = [
+            "ga light = 1/0/1\nnet light : 1.001 { security plain }\n".to_owned(),
+            "ga dim = 1/0/2\nnet dim : 1.001 { security plain }\n".into(),
+            "area 1 house { line 1 garden { medium rf domain \"00:FA:12:34:56:78\"\n".into(),
+            device("x", "1.1.1", "rf_ack_slots { light 1 }"),
+            device("y", "1.1.2", "rf_ack_slots { light 1 }"),
+            device("z", "1.1.3", "rf_ack_slots { dim 1 }"),
+            "} }\n".into(),
+        ]
+        .concat();
+        let project = AuthoredProject::parse(source).expect("the domain parses");
+
+        let fast = product(rf(Some(RfReception::ReadyFast), None), &[], false);
+        let products = ["x", "y", "z"]
+            .map(|id| (ProjectDeviceId::new(id).expect("literal is an identifier"), fast.clone()))
+            .into_iter()
+            .collect();
+        let domains = RfDomains::of(&project, &products).expect("every device evaluates");
+        let findings = |id: &str| domains.slot_findings(&ProjectDeviceId::new(id).expect("literal is an identifier"));
+
+        assert_eq!(findings("x"), [
+            "device `x` shares acknowledge slot 1 of net `light` with `y`, which receives it the same way"
+        ]);
+
+        let z = findings("z");
+        assert_eq!(z.len(), 2, "{z:?}");
+        assert!(
+            z[0].contains("no acknowledge slot for net `light`")
+                && z[1].contains("slot for net `dim`, which it does not")
+        );
     }
 }

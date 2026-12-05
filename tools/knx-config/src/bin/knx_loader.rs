@@ -144,6 +144,16 @@ enum Command {
         catalog_item: Option<String>,
     },
     Check,
+    /// Give every RF Multi receiver an acknowledge slot for each net it
+    /// receives, and drop the slots of nets it no longer receives, as a
+    /// KNX tool keeps them. Writes the changed `rf_ack_slots` blocks to the
+    /// project; a changed device and the senders of its nets need loading
+    /// again
+    AllocateRfSlots {
+        /// Print the slots that would change and write nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Copy matching device and group credentials from an ETS keyring into
     /// this project's authoritative key store
     ImportKeyring,
@@ -619,6 +629,7 @@ async fn main() -> Result<()> {
         Command::ImportKeyring => run_import_keyring(store, &args.security),
         Command::ExportKeyring { out, name } => run_export_keyring(&store, &args.security, &out, name.as_deref()),
         Command::Check => run_check(&store, args.master_data.as_deref(), &args.security),
+        Command::AllocateRfSlots { dry_run } => run_allocate_rf_slots(store, dry_run),
         Command::Address { device, all, dry_run, program_ia, programming_mode_timeout } => {
             run_programming(store, args.master_data.as_deref(), &args.target, &args.security, ProgrammingRun {
                 operation: ProgrammingOperation::Address,
@@ -1212,6 +1223,51 @@ fn run_check(store: &ProjectStore, master_data: Option<&Path>, security: &Securi
 
     inputs.verify_unchanged().context("verify project validation inputs")?;
     println!("{} devices validated and compiled", plan.devices().len());
+
+    Ok(())
+}
+
+// ============================================================================
+// RF Multi acknowledge slots
+// ============================================================================
+
+fn run_allocate_rf_slots(store: ProjectStore, dry_run: bool) -> Result<()> {
+    let products =
+        ProjectProduct::load_active(&store).context("while attempting to load the products of the active devices")?;
+
+    let changed = zweidraehte_client::project::allocate_rf_ack_slots(store.authored(), &products)
+        .context("while attempting to allocate the acknowledge slots")?;
+    if changed.is_empty() {
+        println!("every RF Multi receiver holds its acknowledge slots");
+
+        return Ok(());
+    }
+
+    for (device, slots) in &changed {
+        let slots = slots.iter().map(|(net, slot)| format!(" {net} {slot}")).collect::<String>();
+        println!("{device}: rf_ack_slots {{{slots} }}");
+    }
+
+    if dry_run {
+        return Ok(());
+    }
+
+    let source = store
+        .authored()
+        .render_rf_ack_slots_update(&changed)
+        .context("while attempting to write the acknowledge slots into the project")?;
+    let checked = zweidraehte_project::AuthoredProject::parse(source.clone())
+        .context("while attempting to parse the updated project")?;
+    checked.validate_download().map_err(|error| {
+        anyhow::anyhow!(
+            "{}",
+            error.diagnostics().iter().map(|diagnostic| diagnostic.message.as_str()).collect::<Vec<_>>().join("; ")
+        )
+    })?;
+
+    let mut writer = store.into_writer().context("while attempting to acquire the project writer")?;
+    writer.update_authored(source).context("while attempting to persist the updated project")?;
+    println!("{} devices changed; load them, and the devices that send on their nets, again", changed.len());
 
     Ok(())
 }
@@ -2183,6 +2239,16 @@ mod tests {
                 .expect("standalone package import parses")
                 .command,
             Command::ImportProduct { .. }
+        ));
+    }
+
+    #[test]
+    fn slot_allocation_is_a_command_of_its_own_with_a_dry_run() {
+        assert!(matches!(
+            Args::try_parse_from(["knx-loader", "allocate-rf-slots", "--dry-run"])
+                .expect("slot allocation parses")
+                .command,
+            Command::AllocateRfSlots { dry_run: true }
         ));
     }
 

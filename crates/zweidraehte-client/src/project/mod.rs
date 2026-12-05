@@ -694,7 +694,9 @@ impl ProjectPlanner<'_> {
             let product = products.get(id).ok_or_else(|| Error::MissingProduct(id.clone()))?;
             let device = &project.devices[id];
             let repeater = product::pl_repeater_in_domain(project, products, device);
-            resolved.insert(id.clone(), product.evaluate(project, device, repeater, &rf_domains)?);
+            let mut evaluated = product.evaluate(project, device, repeater, &rf_domains)?;
+            evaluated.warnings.extend(rf_domains.slot_findings(id));
+            resolved.insert(id.clone(), evaluated);
         }
 
         let empty = EmptyKeyMaterialSource;
@@ -1058,6 +1060,7 @@ mod tests;
 pub(crate) mod persistence;
 mod product;
 mod rf_domain;
+pub use rf_domain::{allocate_rf_ack_slots, allocate_rf_ack_slots_in_source};
 mod sequence;
 mod session;
 

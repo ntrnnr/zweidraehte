@@ -873,6 +873,12 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         KeyCode::Char('d') if !in_edit_mode => {
             app.toggle_data_secure();
         }
+        KeyCode::Char('R') if !in_edit_mode => {
+            app.toggle_rf_retransmitter();
+        }
+        KeyCode::Char('W') if !in_edit_mode => {
+            app.toggle_rf_slow_resender();
+        }
         KeyCode::Char('o') if !in_edit_mode => {
             app.toggle_project_overview();
         }

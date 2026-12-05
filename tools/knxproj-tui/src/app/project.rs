@@ -37,9 +37,16 @@ pub(super) struct ProjectEditor {
     secured: BTreeSet<ProjectDeviceId>,
     status: Option<StartupStatusUi>,
     generation: u64,
+    /// What the last save did beyond saving, or could not do.
+    notice: Option<String>,
 }
 
 impl ProjectEditor {
+    /// What the last save did beyond saving, once.
+    pub(super) fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
+
     pub(super) fn persist_key_input(&mut self, target: EditableKey, input: &str) -> Result<(), String> {
         use zweidraehte_project::{KeyOrigin, parse_fdsk};
 
@@ -398,8 +405,15 @@ impl ProjectEditor {
             serial: existing.serial,
             max_apdu: existing.max_apdu,
             data_secure: product.data_secure,
-            // Nothing in the editor changes them; the device keeps its own.
-            rf: existing.rf.clone(),
+            // The editor switches the two RF settings. The slots are the
+            // project's, which an allocation may have changed since the
+            // device was opened, so they are taken from the saved device.
+            rf: zweidraehte_project::ProjectDeviceRf {
+                retransmitter: product.rf.retransmitter,
+                slow_resender: product.rf.slow_resender,
+                ack_slots: existing.rf.ack_slots.clone(),
+                ack_slots_span: None,
+            },
             parameters,
             objects,
             nets,
@@ -416,9 +430,28 @@ impl ProjectEditor {
             "standalone product files are editor-only; import the .knxprod into a project and add its CatalogItem"
                 .to_string()
         })?;
+
         let draft = self.draft(product)?;
-        let source = project.render_device_update(&draft).map_err(|error| error.to_string())?;
-        let checked = project.reparse(source.clone()).map_err(|error| error.to_string())?;
+
+        let mut source = project.render_device_update(&draft).map_err(|error| error.to_string())?;
+        let mut checked = project.reparse(source.clone()).map_err(|error| error.to_string())?;
+
+        // A changed link or flag may change who receives a net in RF
+        // Multi: the acknowledge slots follow, as a KNX tool keeps them.
+        // A slot that cannot be given does not keep the device unsaved; it
+        // is said, and `check` keeps saying it.
+        self.notice = None;
+
+        match zweidraehte_client::project::allocate_rf_ack_slots_in_source(&checked) {
+            Ok(None) => {}
+            Ok(Some(allocated)) => {
+                checked = project.reparse(allocated.clone()).map_err(|error| error.to_string())?;
+                source = allocated;
+                self.notice = Some("acknowledge slots allocated".into());
+            }
+            Err(error) => self.notice = Some(format!("acknowledge slots not allocated: {error}")),
+        }
+
         checked.validate_download().map_err(|error| {
             error.diagnostics().iter().map(|diagnostic| diagnostic.message.as_str()).collect::<Vec<_>>().join("; ")
         })?;
@@ -428,6 +461,7 @@ impl ProjectEditor {
         } else {
             None
         };
+
         let imported_group_addresses = keyring
             .as_ref()
             .map_or_else(BTreeSet::new, |keyring| keyring.group_keys().map(|(address, _)| address).collect());
@@ -439,9 +473,11 @@ impl ProjectEditor {
             ProjectStore::open(&context.path).and_then(ProjectStore::into_writer).map_err(|error| error.to_string())?;
         let expected = context.original_source.as_deref().ok_or_else(|| "no saved project source".to_string())?;
         writer.check_authored(expected).map_err(|error| error.to_string())?;
+
         if writer.keys().is_none() && writer.state().is_none() {
             writer.initialize().map_err(|error| error.to_string())?;
         }
+
         writer
             .update_authored_with_keys(expected, source.clone(), |keys| {
                 keys.materialize_group_keys(required_group_keys)
@@ -461,6 +497,7 @@ impl ProjectEditor {
             .map(|project| ProjectNavigation::from_project(project, refreshed.device.clone()));
         self.context = Some(refreshed);
         self.invalidate();
+
         Ok(())
     }
 

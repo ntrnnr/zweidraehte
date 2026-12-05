@@ -305,6 +305,12 @@ impl Device {
         device
     }
 
+    /// The checked product this device was made from; `None` for a raw
+    /// program ([`Self::new`]).
+    pub fn selected_product(&self) -> Option<&SelectedProduct> {
+        self.selected_product.as_deref()
+    }
+
     /// Publish a checked, immutable view of the current product configuration.
     /// A raw program has no checked product identity and cannot be evaluated.
     ///

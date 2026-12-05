@@ -1771,32 +1771,37 @@ impl App {
     pub fn set_project_context(&mut self, context: ProjectContext, flags: BTreeMap<u16, ObjectFlagOverrides>) {
         let load_tui_preferences = self.project.context().is_none() && context.authored.is_some();
         let project_changed = self.project.context().is_none_or(|previous| previous.path != context.path);
+
         if project_changed {
             self.navigation.package_catalog = None;
         }
+
         self.catalog_dialog = None;
         self.pending_catalog_add = None;
 
-        let data_secure = context
-            .authored
-            .as_ref()
-            .and_then(|project| project.devices.get(&context.device))
-            .map_or(DataSecureMode::Disabled, |device| device.data_secure);
+        let authored_device = context.authored.as_ref().and_then(|project| project.devices.get(&context.device));
+        let data_secure = authored_device.map_or(DataSecureMode::Disabled, |device| device.data_secure);
+        let rf = authored_device.map(|device| device.rf.clone()).unwrap_or_default();
         let had_navigation = self.project.navigation().is_some();
         self.project.replace_context(context);
+
         if !had_navigation && self.project.navigation().is_some() {
             self.navigation.focus = Focus::Project;
         }
+
         if load_tui_preferences {
             let project_path = &self.project.context().expect("project context was just set").path;
+
             match TuiPreferences::load(project_path) {
                 Ok(Some(preferences)) => self.navigation.tui_preferences = preferences,
                 Ok(None) => {}
                 Err(error) => self.navigation.status_message = Some(format!("Cannot load TUI preferences: {error}")),
             }
+
             self.navigation.tui_preferences_dirty = false;
         }
-        self.product.set_project_configuration(flags, data_secure);
+
+        self.product.set_project_configuration(flags, data_secure, rf);
         self.navigation.project_overview = None;
         self.navigation.key_editor = None;
 
@@ -2161,6 +2166,45 @@ impl App {
             "Data Secure {}",
             if self.product.view().data_secure.is_enabled() { "enabled" } else { "disabled" }
         ));
+    }
+
+    /// Switch whether the device retransmits RF frames; saved with the
+    /// device.
+    pub fn toggle_rf_retransmitter(&mut self) {
+        if !self.product.toggle_rf_retransmitter() {
+            self.navigation.status_message = Some("This product cannot retransmit RF frames".into());
+
+            return;
+        }
+
+        if let Err(error) = self.refresh_programming_statuses_after_edit() {
+            self.navigation.status_message = Some(format!("Cannot recalculate programming status: {error}"));
+
+            return;
+        }
+
+        let on = self.product.view().rf.retransmitter;
+        self.navigation.status_message = Some(format!("RF retransmitter {}", if on { "on" } else { "off" }));
+    }
+
+    /// Switch whether the device is its RF domain's slow resender; saved
+    /// with the device.
+    pub fn toggle_rf_slow_resender(&mut self) {
+        if !self.product.toggle_rf_slow_resender() {
+            self.navigation.status_message =
+                Some("This product cannot resend slowly: it must receive fast and send slowly".into());
+
+            return;
+        }
+
+        if let Err(error) = self.refresh_programming_statuses_after_edit() {
+            self.navigation.status_message = Some(format!("Cannot recalculate programming status: {error}"));
+
+            return;
+        }
+
+        let on = self.product.view().rf.slow_resender;
+        self.navigation.status_message = Some(format!("RF slow resender {}", if on { "on" } else { "off" }));
     }
 
     /// Open the ETS-style programming selector without touching the bus.
@@ -2707,7 +2751,12 @@ impl App {
     pub fn export_project(&mut self) {
         self.navigation.status_message = Some(match self.save_project() {
             Ok(()) => {
-                format!("Saved project {}", self.project.context().expect("save establishes context").path.display())
+                let path = self.project.context().expect("save establishes context").path.display().to_string();
+
+                match self.project.take_notice() {
+                    Some(notice) => format!("Saved project {path}; {notice}"),
+                    None => format!("Saved project {path}"),
+                }
             }
             Err(error) => format!("Project save failed: {error}"),
         });
@@ -4117,6 +4166,23 @@ mod project_editor_tests {
 
         assert_eq!(app.project_programming_status(&button), None);
         assert_eq!(app.project_programming_status(&relay), None);
+    }
+
+    #[test]
+    fn rf_switches_are_refused_for_hardware_without_them() {
+        let (_directory, mut app, _button) = app_with_project();
+        app.toggle_rf_retransmitter();
+
+        assert_eq!(app.navigation.status_message.as_deref(), Some("This product cannot retransmit RF frames"));
+        assert!(!app.product.view().rf.retransmitter);
+
+        app.toggle_rf_slow_resender();
+
+        assert!(app.navigation.status_message.as_deref().is_some_and(|message| message.contains("cannot resend")));
+        assert!(!app.product.view().rf.slow_resender);
+
+        // Nothing to say in the status bar either.
+        assert_eq!(app.product_view().rf_summary(), None);
     }
 
     #[test]

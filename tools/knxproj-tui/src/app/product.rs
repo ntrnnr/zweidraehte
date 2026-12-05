@@ -15,8 +15,9 @@ use zweidraehte_ets_files::runtime::configuration::{
 };
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_ets_files::schema::master_data::MaskVersion;
+use zweidraehte_ets_files::schema::{RfReception, RfTransmission};
 use zweidraehte_ets_files::{Device, MasterData};
-use zweidraehte_project::{DataSecureMode, ObjectFlagOverrides};
+use zweidraehte_project::{DataSecureMode, ObjectFlagOverrides, ProjectDeviceRf};
 use zweidraehte_proto::address::GroupAddress;
 mod memory;
 mod presentation;
@@ -55,6 +56,9 @@ pub struct ProductView {
     pub current_language: Option<String>,
     pub object_flag_overrides: BTreeMap<u16, ObjectFlagOverrides>,
     pub data_secure: DataSecureMode,
+    /// The device's RF switches and acknowledge slots as the project holds
+    /// them; the editor changes the switches only.
+    pub rf: ProjectDeviceRf,
 }
 
 impl std::fmt::Debug for ProductView {
@@ -98,6 +102,7 @@ impl ProductEditor {
                 memory_recorded: false,
                 object_flag_overrides: BTreeMap::new(),
                 data_secure: DataSecureMode::Disabled,
+                rf: ProjectDeviceRf::default(),
             },
             content_page: None,
             com_objects_dirty: true,
@@ -164,10 +169,36 @@ impl ProductEditor {
         &mut self,
         flags: BTreeMap<u16, ObjectFlagOverrides>,
         secure: DataSecureMode,
+        rf: ProjectDeviceRf,
     ) {
         self.view.object_flag_overrides = flags;
         self.view.data_secure = secure;
+        self.view.rf = rf;
         self.mark_derived_views_dirty();
+    }
+
+    /// Switch whether the device retransmits RF frames, where its hardware
+    /// can; `false` where it cannot.
+    pub(super) fn toggle_rf_retransmitter(&mut self) -> bool {
+        if !self.view.can_retransmit_rf() {
+            return false;
+        }
+
+        self.view.rf.retransmitter = !self.view.rf.retransmitter;
+        self.mark_derived_views_dirty();
+        true
+    }
+
+    /// Switch whether the device is its RF domain's slow resender, where
+    /// its hardware can be one; `false` where it cannot.
+    pub(super) fn toggle_rf_slow_resender(&mut self) -> bool {
+        if !self.view.can_resend_rf_slowly() {
+            return false;
+        }
+
+        self.view.rf.slow_resender = !self.view.rf.slow_resender;
+        self.mark_derived_views_dirty();
+        true
     }
 
     pub(super) fn set_object_flags(&mut self, number: u16, flags: ObjectFlagOverrides) -> bool {
@@ -469,6 +500,40 @@ impl ProductView {
 
     pub fn data_secure_enabled(&self) -> bool {
         self.data_secure.is_enabled()
+    }
+
+    /// Whether the device's hardware can retransmit RF frames.
+    pub fn can_retransmit_rf(&self) -> bool {
+        self.device.selected_product().and_then(|selected| selected.product().hardware_rf_retransmitter()) == Some(true)
+    }
+
+    /// Whether the device's hardware can be an RF domain's slow resender:
+    /// it receives fast and sends slowly.
+    pub fn can_resend_rf_slowly(&self) -> bool {
+        self.device.selected_product().and_then(|selected| selected.product().hardware_rf()).is_some_and(|rf| {
+            rf.receives == Some(RfReception::ReadyFast) && rf.sends == Some(RfTransmission::ReadyFastSlow)
+        })
+    }
+
+    /// The device's RF settings in one line for the status bar, or `None`
+    /// for hardware that has none of them.
+    pub fn rf_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+
+        if self.can_retransmit_rf() {
+            parts.push(format!("RF retransmit {}", if self.rf.retransmitter { "on" } else { "off" }));
+        }
+
+        if self.can_resend_rf_slowly() {
+            parts.push(format!("slow resender {}", if self.rf.slow_resender { "on" } else { "off" }));
+        }
+
+        if !self.rf.ack_slots.is_empty() {
+            let slots: Vec<_> = self.rf.ack_slots.iter().map(|(net, slot)| format!("{net} {slot}")).collect();
+            parts.push(format!("ack slots {}", slots.join(", ")));
+        }
+
+        (!parts.is_empty()).then(|| parts.join(" | "))
     }
 
     /// Get the device's mask metadata, if the selected catalogue declares it.
