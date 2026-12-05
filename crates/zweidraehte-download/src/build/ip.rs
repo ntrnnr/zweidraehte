@@ -8,6 +8,7 @@
 use zweidraehte_ets_files::schema::{LdCtrlInvokeFunctionProp, LdCtrlLoadImageProp, LdCtrlWriteProp, LoadControl};
 use zweidraehte_project::{IpAssignment, IpServiceSecurity};
 
+use super::transliteration::{Unspellable, transliterate};
 use super::{BuildError, Context, before_restart, control};
 use crate::access::AccessErrorKind;
 use crate::image::Segment;
@@ -145,22 +146,36 @@ pub(super) fn add_ip_config_data(context: &mut Context<'_>) -> Result<(), BuildE
     Ok(())
 }
 
-/// The friendly name as 30 Latin-1 bytes, zero-padded.
+/// The friendly name as 30 octets of Latin-1, zero-padded.
+///
+/// Preserve names representable in Latin-1. Otherwise transliterate the entire name
+/// to ASCII, including its Latin-1 characters. Trim the result, truncate it to 30
+/// bytes, and pad with zeros.
 fn friendly_name(name: &str) -> Result<Vec<u8>, BuildError> {
-    let mut bytes = Vec::with_capacity(FRIENDLY_NAME_LENGTH);
-    for character in name.trim().chars() {
-        let code = u32::from(character);
+    let latin_1 = |text: &str| text.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect::<Option<Vec<u8>>>();
 
-        // TODO: transliterate characters outside Latin-1 instead of refusing
-        // them.
-        let byte = u8::try_from(code)
-            .map_err(|_| BuildError::Unsupported(format!("friendly name character {character:?} outside Latin-1")))?;
-        bytes.push(byte);
-    }
+    let mut bytes = match latin_1(trim(name)) {
+        Some(bytes) => bytes,
+        None => {
+            let ascii = transliterate(name).map_err(|Unspellable(unit)| {
+                BuildError::Unsupported(format!("friendly name character U+{unit:04X} has no ASCII spelling"))
+            })?;
+            latin_1(trim(&ascii)).expect("a transliteration is ASCII")
+        }
+    };
 
     bytes.resize(FRIENDLY_NAME_LENGTH, 0);
 
     Ok(bytes)
+}
+
+/// A name without the white space around it.
+///
+/// The four information separators count as white space here, as they do
+/// for the tools a device is named by.
+// TODO: U+180E, which those tools still take for a space.
+fn trim(name: &str) -> &str {
+    name.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
 }
 
 /// Task 10.
@@ -405,5 +420,36 @@ mod tests {
 
         let unloaded = router_procedure(false);
         assert_eq!(configuration_cursor(&unloaded, true), before_restart(&unloaded));
+    }
+
+    /// Verify that Latin-1 names survive unchanged and that other names use ASCII
+    /// throughout. Both forms are trimmed, limited to 30 bytes and padded.
+    #[test]
+    fn a_friendly_name_is_latin_1_or_ascii_throughout() {
+        let padded = |text: &[u8]| {
+            let mut bytes = text.to_vec();
+            bytes.resize(FRIENDLY_NAME_LENGTH, 0);
+
+            bytes
+        };
+
+        assert_eq!(friendly_name("").expect("no name"), padded(b""));
+        assert_eq!(friendly_name("  K\u{fc}che \u{1f}").expect("Latin-1"), padded(b"K\xfcche"));
+
+        // One character beyond Latin-1 respells the umlaut as well.
+        assert_eq!(friendly_name("K\u{fc}che \u{416}").expect("ASCII"), padded(b"Kueche Zh"));
+
+        // The space a transliteration ends on goes with the trimming, as
+        // the two surrogates of a character outside the plane do.
+        assert_eq!(friendly_name("\u{65e5}\u{672c} \u{1F600}").expect("ASCII"), padded(b"Ri Ben"));
+
+        // Thirty octets are kept, of either spelling.
+        assert_eq!(friendly_name(&"\u{e4}".repeat(40)).expect("Latin-1"), vec![0xe4; 30]);
+        assert_eq!(friendly_name(&"\u{416}".repeat(40)).expect("ASCII"), b"Zh".repeat(15));
+
+        // A character the table ends short of refuses the name.
+        assert!(
+            matches!(friendly_name("a\u{4ff}"), Err(BuildError::Unsupported(message)) if message.contains("U+04FF"))
+        );
     }
 }

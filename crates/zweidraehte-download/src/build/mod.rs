@@ -30,6 +30,7 @@ mod rf;
 mod router;
 mod slave;
 mod tables;
+mod transliteration;
 
 pub(crate) use tables::decode;
 

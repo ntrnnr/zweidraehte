@@ -50,6 +50,24 @@ Taken from the Fuchsia `packet` library and modified. Copyright The
 Fuchsia Authors; BSD-style license — see
 [FUCHSIA_LICENSE](FUCHSIA_LICENSE).
 
+```
+crates/zweidraehte-download/src/build/transliteration.tsv
+```
+
+Character transliteration tables, converted to a tab-separated form:
+
+- The tables of the Python package `unidecode` 0.04.7 (2011), a port of
+  Sean M. Burke's Perl module Text::Unidecode. Copyright 2001 Sean M.
+  Burke, 2009 Tomaz Solc. Distributed under the same terms as Perl:
+  the Artistic License 1.0, or the GNU General Public License version 1
+  or (at your option) any later version. Later releases of the Python
+  package are under the GPL alone; nothing of them is used.
+- Sixteen characters as Unidecode.NET 1.3.0 changed them. Copyright 2020
+  Dima Stefantsov, Vitalii Ganzha, Sergey Kuznetsov; MIT License.
+
+The head of the file names the changed characters and nothing else is
+changed.
+
 ## Trademarks
 
 KNX® is a registered trademark of the KNX Association. This project is
