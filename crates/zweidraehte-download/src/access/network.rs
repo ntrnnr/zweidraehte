@@ -169,9 +169,10 @@ pub trait NetworkConfiguration {
     /// restart terminates that connection.
     async fn restart_device(&mut self, address: IndividualAddress) -> AccessResult<()>;
 
-    /// The next sending sequence number of the secure device at `peer`,
-    /// from a Data Secure synchronisation under its tool `key`. The serial
-    /// number binds the sequence counters where it is known.
+    /// The sequence number the secure device at `peer` answers a Data
+    /// Secure synchronisation under its tool `key` with, as its response
+    /// carries it. The serial number binds the sequence counters where it
+    /// is known.
     async fn read_sequence_number(
         &mut self,
         peer: IndividualAddress,

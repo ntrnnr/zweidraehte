@@ -3702,18 +3702,27 @@ fn a_coupler_with_another_medium_on_its_other_side_keeps_its_coupler_type() {
     assert!(!target.calls.iter().any(|call| call.contains("pid 59") || call.starts_with("master reset")));
 }
 
+/// Only peers the SIAT records as 0 are asked; the number a peer answers
+/// goes into its row as it is, and one that does not answer, or answers 0,
+/// keeps the row.
 #[test]
 fn secure_peers_that_answer_update_their_siat_entries_and_absent_ones_keep_theirs() {
     let catalog = catalog("", "");
     let answering = IndividualAddress::new(1, 1, 30);
     let absent = IndividualAddress::new(1, 1, 31);
+    let known = IndividualAddress::new(1, 1, 32);
+    let zero = IndividualAddress::new(1, 1, 33);
     let mut configured = secure_device(&catalog, true);
     configured.keys = configured
         .keys
         .clone()
-        .with_application_security(SecurityConfig::new(Vec::new(), vec![(answering, 5), (absent, 7)], Vec::new()))
+        .with_application_security(SecurityConfig::new(
+            Vec::new(),
+            vec![(answering, 0), (absent, 0), (known, 7), (zero, 0)],
+            Vec::new(),
+        ))
         .with_secure_peers(
-            [answering, absent]
+            [answering, absent, known, zero]
                 .into_iter()
                 .map(|address| crate::provider::SecurePeer {
                     address,
@@ -3723,13 +3732,14 @@ fn secure_peers_that_answer_update_their_siat_entries_and_absent_ones_keep_their
                 .collect(),
         );
 
-    let mut network = Network { sequences: HashMap::from([(answering, 0x100)]), ..Default::default() };
+    let mut network =
+        Network { sequences: HashMap::from([(answering, 0x100), (known, 0x200), (zero, 0)]), ..Default::default() };
     let peered = block_on(read_peer_sequences(&mut network, &configured)).expect("the device has secure peers");
 
-    assert_eq!(network.calls, ["sequence 1.1.30 key 77", "sequence 1.1.31 key 77"]);
+    assert_eq!(network.calls, ["sequence 1.1.30 key 77", "sequence 1.1.31 key 77", "sequence 1.1.33 key 77"]);
 
     let siat = peered.keys.application_security().expect("security stays configured").siat();
-    assert_eq!(siat, [(answering, 0xFF), (absent, 7)]);
+    assert_eq!(siat, [(answering, 0x100), (absent, 0), (known, 7), (zero, 0)]);
 }
 
 #[test]

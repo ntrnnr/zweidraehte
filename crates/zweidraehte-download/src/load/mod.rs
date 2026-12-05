@@ -1765,30 +1765,43 @@ pub(super) async fn read_serial<D: DeviceManagement>(device: &mut D) -> Result<O
     }
 }
 
-/// The configured device with the current sending sequence number of each
-/// secure peer that answers in its SIAT; `None` when it has no peers.
+/// The configured device with the sequence number of each secure peer
+/// that answers in its SIAT; `None` when it has no peers.
+///
+/// Only a peer whose number the project does not know is asked: one its
+/// SIAT row records as 0. A known number is the one the device was given
+/// before, and asking again would only move it. The number a peer's
+/// synchronisation response carries goes into the row as it is, and an
+/// answer of 0 changes nothing.
 ///
 /// A peer that does not answer keeps the sequence number the project
 /// recorded, so an absent peer never stops the load.
+// TODO: a peer that receives slowly in RF Multi is not asked; the project
+// gives no peer's reception.
 async fn read_peer_sequences<N: NetworkConfiguration>(network: &mut N, configured: &Device) -> Option<Device> {
-    configured.keys.application_security()?;
+    let siat = configured.keys.application_security()?.siat();
 
     if configured.keys.secure_peers().is_empty() {
         return None;
     }
 
+    let unknown = |peer: &crate::provider::SecurePeer| {
+        siat.iter().any(|(address, last_valid)| *address == peer.address && *last_valid == 0)
+    };
     let mut device = configured.clone();
 
-    for peer in configured.keys.secure_peers() {
+    for peer in configured.keys.secure_peers().iter().filter(|peer| unknown(peer)) {
         let Ok(key) = peer.tool_key.key16() else { continue };
-        let Ok(next) = network.read_sequence_number(peer.address, key, peer.serial_number).await else { continue };
+        let Ok(sequence) = network.read_sequence_number(peer.address, key, peer.serial_number).await else {
+            continue;
+        };
 
-        // The SIAT holds the last valid number, one below the next one the
-        // peer sends.
-        // TODO: confirm against a peer that answers; such a read has only
-        // been seen failing.
+        if sequence == 0 {
+            continue;
+        }
+
         if let Some(security) = device.keys.application_security_mut() {
-            security.set_last_valid_sequence(peer.address, next.saturating_sub(1));
+            security.set_last_valid_sequence(peer.address, sequence);
         }
     }
 

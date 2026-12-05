@@ -41,10 +41,19 @@ pub(crate) fn build(
     association_entry_size: Option<u8>,
     options: DownloadOptions,
 ) -> Result<DownloadBuild, DownloadBuildError> {
+    build_provider(device, device.provider_device()?, association_entry_size, options)
+}
+
+/// [`build`] of `provider`, the engine's view of `device`, as given.
+fn build_provider(
+    device: &MaterializedDevice,
+    provider: zweidraehte_download::provider::Device,
+    association_entry_size: Option<u8>,
+    options: DownloadOptions,
+) -> Result<DownloadBuild, DownloadBuildError> {
     let product = device.product();
     let master_data = product.master_data().ok_or(DownloadBuildError::MissingMasterData)?;
     let mask_id = product.mask_version_id().to_owned();
-    let provider = device.provider_device()?;
     let profile = zweidraehte_download::build::device_profile(master_data, &mask_id, &provider)?;
 
     let online = OnlineFacts { association_entry_size, ..Default::default() };
@@ -66,9 +75,21 @@ pub(crate) fn part_digests(
     device: &MaterializedDevice,
     association_entry_size: Option<u8>,
 ) -> Result<BTreeMap<LoadedPart, [u8; 32]>, DownloadBuildError> {
+    // The security individual address table holds, beside each secured
+    // peer, the last sequence number the device took from it. That number
+    // moves on whenever the peer sends, so it is no part of what was
+    // configured: the digest is taken with every one of them at zero. A
+    // load still writes the numbers the project last observed.
+    let mut provider = device.provider_device()?;
+
+    if let Some(security) = provider.keys.application_security_mut() {
+        let peers = security.siat().iter().map(|(address, _)| (*address, 0)).collect();
+        security.replace_siat(peers);
+    }
+
     let mut digests = BTreeMap::new();
     for (part, options) in PARTS {
-        let built = build(device, association_entry_size, options)?.build;
+        let built = build_provider(device, provider.clone(), association_entry_size, options)?.build;
         let loads = built.image.as_ref().is_some_and(|image| !image.is_empty())
             || built.procedure.as_ref().is_some_and(|procedure| !procedure.controls().is_empty());
 
