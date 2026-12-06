@@ -55,7 +55,7 @@ const fn com_object(
     name: &'static str,
     dpt_main: u16,
     dpt_sub: u16,
-    size_bits: u8,
+    size_bits: u16,
     default_flags: u8,
 ) -> EtsCommObjectDef {
     EtsCommObjectDef {
@@ -251,9 +251,11 @@ fn ensure_secure_capacities(def: &zweidraehte_microdevice::Bcu2DeviceDefinition)
             bcu2_secure_stack::GROUP_OBJECT_CAPACITY
         ));
     }
+
     if bcu2_secure_stack::P2P_KEY_CAPACITY != 0 {
         return Err("secure BCU2 fixture must remain tool-access-only (P2P capacity zero)".to_string());
     }
+
     if bcu2_secure_stack::SIAT_CAPACITY > super::fixture_common::sec_table_sizes::SIAT {
         return Err(format!(
             "secure product advertises {} SIAT rows, persistent store holds {}",
@@ -261,6 +263,7 @@ fn ensure_secure_capacities(def: &zweidraehte_microdevice::Bcu2DeviceDefinition)
             super::fixture_common::sec_table_sizes::SIAT,
         ));
     }
+
     Ok(())
 }
 

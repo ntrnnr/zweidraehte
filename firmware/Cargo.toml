@@ -11,6 +11,7 @@ members = [
     "common/fm25l16b",
     "common/knxrf",
     "linux/eth_light_switch",
+    "linux/eth_object_size_probe",
     "linux/eth_secure_light_switch",
     "stm32/common",
     "stm32/micro-common",

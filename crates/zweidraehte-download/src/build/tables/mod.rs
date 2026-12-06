@@ -23,7 +23,6 @@ use crate::image::Segment;
 use crate::location::{ImageRange, ResourceLocation};
 use crate::profile::ManagementModel;
 use crate::provider::GroupObject;
-use zweidraehte_proto::com_object::ComObjectType;
 
 /// The communication-enable flag of a packed object flag byte.
 const COMMUNICATION: u8 = 0x04;
@@ -49,6 +48,8 @@ pub(super) struct Object {
     /// Packed flags: priority in bits 0–1, then communication, read, write,
     /// read-on-init, transmit, update.
     pub flags: u8,
+    /// The object-table code of the value size; 0 where the family's
+    /// table has no size field.
     pub size_code: u8,
 }
 
@@ -95,15 +96,29 @@ pub(super) fn apply_group_communication_tables(context: &mut Context<'_>) -> Res
         return Ok(());
     }
 
-    let tables = normalize(context)?;
+    // Only the families whose object table has a type field need its
+    // code, so only they refuse a size the field cannot hold. The
+    // original descriptor keeps bits 6–7 of its type octet reserved
+    // (03/05/01 §4.18.3.1.2.1); System B's descriptor gives the type the
+    // whole octet (§4.18.6.2.4.1).
+    let model = context.profile().management_model();
 
-    match context.profile().management_model() {
+    let type_field_bits = match model {
+        ManagementModel::Bcu1 | ManagementModel::Bcu2 | ManagementModel::BimM112 => Some(6),
+        ManagementModel::SystemB => Some(8),
+        _ => None,
+    };
+
+    let tables = normalize(context, type_field_bits)?;
+
+    match model {
         ManagementModel::Bcu1 => bcu::format(context, &tables, bcu::Family::System1)?,
         ManagementModel::Bcu2 => bcu::format(context, &tables, bcu::Family::System2)?,
         ManagementModel::BimM112 => system7::format(context, &tables)?,
         ManagementModel::SystemB => system_b::format(context, &tables)?,
-        // TODO: the legacy System 300 formatter, selected by its system
-        // plug-in.
+        // The memory-based System 300 layout belongs to the mask variant
+        // that loads through a system plug-in, which is refused before a
+        // build (`programmability`); not planned.
         ManagementModel::PropertyBased => system300::format(context, &tables)?,
         _ => {}
     }
@@ -120,7 +135,7 @@ pub(super) fn apply_group_communication_tables(context: &mut Context<'_>) -> Res
 // Normalization
 // ================================================================================
 
-fn normalize(context: &Context<'_>) -> Result<Tables, BuildError> {
+fn normalize(context: &Context<'_>, type_field_bits: Option<u32>) -> Result<Tables, BuildError> {
     let objects = &context.device().objects;
 
     // Addresses are interned in first-use order, then sorted; association
@@ -192,7 +207,12 @@ fn normalize(context: &Context<'_>) -> Result<Tables, BuildError> {
                 flags &= !COMMUNICATION;
             }
 
-            Ok(Object { active: object.active, flags, size_code: size_code(object)? })
+            let size_code = match type_field_bits {
+                Some(bits) => size_code(object, bits)?,
+                None => 0,
+            };
+
+            Ok(Object { active: object.active, flags, size_code })
         })
         .collect::<Result<_, BuildError>>()?;
 
@@ -200,20 +220,29 @@ fn normalize(context: &Context<'_>) -> Result<Tables, BuildError> {
 }
 
 /// The object-table code of an object's value size.
-fn size_code(object: &GroupObject) -> Result<u8, BuildError> {
+///
+/// The value field types (03/05/01 Table 88) number the sizes from 1 bit
+/// (0) to 14 octets (14), the odd octet counts 5 to 13 (15 to 20), and
+/// then every octet count from 15 (21) up to 248 (254) and 252 (255):
+/// the type's own number, for every size. A family whose type field is
+/// narrower refuses a code it cannot hold rather than writing it
+/// truncated.
+///
+/// An encoder that writes 0 (1 bit) for 15 to 49 octets is known; its
+/// tables would make such an object a 1-bit object on the device, so
+/// this one deliberately does not follow it.
+fn size_code(object: &GroupObject, type_field_bits: u32) -> Result<u8, BuildError> {
     let code = object.object_type as u8;
-    if code <= ComObjectType::Byte13 as u8 {
-        return Ok(code);
+    if u32::from(code) >> type_field_bits != 0 {
+        let (octets, _) = object.object_type.size_in_bytes();
+
+        return Err(BuildError::Unsupported(format!(
+            "object {} of {octets} octets: its type code {code} does not fit the table's {type_field_bits}-bit type field",
+            object.number
+        )));
     }
 
-    // Values of 15 to 49 bytes encode as zero, because the size encoder's
-    // guard tests the 50-byte bound before its table.
-    // TODO: sizes of 50 bytes and more need a witness for their code.
-    if code < ComObjectType::Byte50 as u8 {
-        Ok(0)
-    } else {
-        Err(BuildError::Unsupported(format!("object {} of 50 bytes or more", object.number)))
-    }
+    Ok(code)
 }
 
 // ================================================================================
@@ -289,4 +318,47 @@ fn patch_first(
 /// A table that would exceed its capacity.
 fn overflow(table: &'static str) -> BuildError {
     BuildError::TableOverflow { table }
+}
+
+#[cfg(test)]
+mod size_code_tests {
+    use super::*;
+    use zweidraehte_proto::com_object::ComObjectFlags;
+    use zweidraehte_proto::com_object::ComObjectType;
+
+    fn coded(object_type: ComObjectType, type_field_bits: u32) -> Result<u8, BuildError> {
+        size_code(
+            &GroupObject {
+                number: 7,
+                active: true,
+                object_type,
+                flags: ComObjectFlags::from_byte(0x03),
+                datapoint_type: None,
+                links: Vec::new(),
+            },
+            type_field_bits,
+        )
+    }
+
+    #[test]
+    fn every_size_encodes_as_its_value_field_type() {
+        // The original table's codes, then the odd octet counts.
+        assert_eq!(coded(ComObjectType::Uint1, 8).ok(), Some(0));
+        assert_eq!(coded(ComObjectType::Byte14, 8).ok(), Some(14));
+        assert_eq!(coded(ComObjectType::Byte13, 8).ok(), Some(20));
+
+        // Past them, linearly from 15 octets: no size collapses to 1 bit.
+        assert_eq!(coded(ComObjectType::Byte15, 8).ok(), Some(21));
+        assert_eq!(coded(ComObjectType::Byte49, 8).ok(), Some(55));
+        assert_eq!(coded(ComObjectType::Byte50, 8).ok(), Some(56));
+        assert_eq!(coded(ComObjectType::Byte248, 8).ok(), Some(254));
+        assert_eq!(coded(ComObjectType::Byte252, 8).ok(), Some(255));
+    }
+
+    #[test]
+    fn a_narrow_type_field_refuses_a_code_it_cannot_hold() {
+        // Six bits hold up to code 63, 57 octets.
+        assert_eq!(coded(ComObjectType::Byte57, 6).ok(), Some(63));
+        assert!(matches!(coded(ComObjectType::Byte58, 6), Err(BuildError::Unsupported(_))));
+    }
 }

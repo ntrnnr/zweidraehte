@@ -1,0 +1,28 @@
+[package]
+edition = "2024"
+license.workspace = true
+name = "linux_eth_object_size_probe"
+version = "0.1.0"
+
+# Linux-hosted KNX/IP object size probe: the `devices::object_size_probe`
+# definition over the read-only `LinuxIpPlatform` (UDP + TCP, routing +
+# remote config, no tunnelling). It logs the group object table a download
+# writes, to show which type code a tool gives objects wider than 14
+# octets. A plain `cargo build` in this directory works.
+
+[dependencies]
+# Embassy core (std flavour)
+embassy-executor = { workspace = true, features = ["arch-std", "executor-thread"] }
+embassy-time = { workspace = true, features = ["std"] }
+embassy-sync = { workspace = true, features = ["std"] }
+static_cell = { workspace = true }
+
+# Host logging
+env_logger = "0.11"
+log = "0.4"
+
+# KNX stack and device definitions.
+zweidraehte-device = { path = "../../../crates/zweidraehte-device", default-features = false, features = ["linux", "knxip", "log"] }
+zweidraehte-platform = { path = "../../../crates/zweidraehte-platform", features = ["log", "linux"] }
+zweidraehte-devices = { path = "../../../examples/devices", default-features = false, features = ["full", "log"] }
+zweidraehte-support = { path = "../../../examples/support" }

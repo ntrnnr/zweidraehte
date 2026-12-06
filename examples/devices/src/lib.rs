@@ -4,6 +4,8 @@
 #[cfg(feature = "full")]
 pub mod ip_interface;
 pub mod light_switch;
+#[cfg(feature = "full")]
+pub mod object_size_probe;
 
 // Host-side demo devices (std): full device definitions with ETS page
 // layouts, used by the demo/generator binaries. Gated because they pull

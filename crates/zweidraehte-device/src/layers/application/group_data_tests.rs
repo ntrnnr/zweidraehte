@@ -20,7 +20,7 @@ use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel::Channel};
 use zweidraehte_ets_model::ets_com_objects;
 use zweidraehte_proto::{
     device::{DeviceDescriptor, MaskVersion},
-    dpt::{DPT_Scaling, DPT_Switch},
+    dpt::{DPT_Scaling, DPT_Switch, DPT_Value_4_Ucount},
 };
 
 #[ets_com_objects]
@@ -30,9 +30,12 @@ pub struct AmbientObjects {
 
     #[ets(index = 1, flags = C | W | R | LOW)]
     pub enabled: DPT_Switch,
+
+    #[ets(index = 2, flags = C | W | R | T | LOW)]
+    pub counter: DPT_Value_4_Ucount,
 }
 
-const DEVICE: DeviceDescriptor = DeviceDescriptor::new(MaskVersion::SystemBTp1, 0x00FA, [0; 6], 0xF001, 1, 2, 2, 2, 0);
+const DEVICE: DeviceDescriptor = DeviceDescriptor::new(MaskVersion::SystemBTp1, 0x00FA, [0; 6], 0xF001, 1, 2, 2, 3, 0);
 
 struct AmbientDevice;
 
@@ -158,5 +161,48 @@ fn unloaded_retained_tables_block_group_input_output_and_read_on_init() {
         stack.objects().borrow_mut().white.status = ComObjectStatus::ReadRequest;
         group.send_group_value_request(0, true);
         assert_eq!(manager.dyn_buffer_manager().allocated_count(), 1, "loaded configuration can send");
+    }
+}
+
+/// A full write takes its length from the downloaded CO table, which may
+/// disagree with what the object stores. Neither a longer nor a shorter
+/// coded size may reach the wire: the send fails on the object instead.
+#[test]
+fn a_write_whose_coded_size_disagrees_with_the_storage_is_not_sent() {
+    use crate::{
+        context::layer::LayerContext, layers::application::group_data::GroupDataProvider, objects::tables::TableMemory,
+    };
+
+    // (coded type, sends): 2 octets coded for the 4-octet counter
+    // (storage longer), 14 octets coded for it (storage shorter), and the
+    // matching 4-octet code as the control that does send.
+    for (code, sends) in [(8u8, false), (14, false), (10, true)] {
+        let stack = stack();
+        let state = stack.state();
+        state.adt().borrow_mut().write(0, &[0, 1, 0x10, 1]);
+        state.ast().borrow_mut().write(0, &[0, 1, 0, 1, 0, 3]);
+        state.cot().borrow_mut().write(0, &[0, 3, 0xdf, 7, 0xdf, 0, 0xdf, code]);
+        start_application(stack);
+        load_tables(stack);
+
+        let buffers = Box::leak(Box::new([[0u8; 128]; 4]));
+
+        // SAFETY: both manager and backing memory live for the whole test run.
+        let manager = Box::leak(Box::new(unsafe { BufferManager::new(buffers) }));
+        let context = LayerContext::<Definition>::new(manager.dyn_buffer_manager(), &());
+        let group = GroupDataProvider::new(state, &context);
+
+        stack.objects().borrow_mut().counter.status = ComObjectStatus::WriteRequest;
+        group.send_group_value_request(2, false);
+
+        let allocated = manager.dyn_buffer_manager().allocated_count();
+        let status = stack.objects().borrow().counter.status;
+
+        if sends {
+            assert_eq!(allocated, 1, "code {code} matches the storage and sends");
+        } else {
+            assert_eq!(allocated, 0, "code {code} must not send");
+            assert_eq!(status, ComObjectStatus::WriteRequestError, "code {code} fails on the object");
+        }
     }
 }

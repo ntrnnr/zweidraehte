@@ -1638,6 +1638,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "linux_eth_object_size_probe"
+version = "0.1.0"
+dependencies = [
+ "embassy-executor",
+ "embassy-sync",
+ "embassy-time",
+ "env_logger",
+ "log",
+ "static_cell",
+ "zweidraehte-device",
+ "zweidraehte-devices",
+ "zweidraehte-platform",
+ "zweidraehte-support",
+]
+
+[[package]]
 name = "linux_eth_secure_light_switch"
 version = "0.1.0"
 dependencies = [

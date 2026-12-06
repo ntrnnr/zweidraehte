@@ -10,17 +10,20 @@ fn parse_macro_args(args: TokenStream2) -> syn::Result<Option<String>> {
     if args.is_empty() {
         return Ok(None);
     }
+
     let mut runtime_cfg = None;
     let parser = syn::meta::parser(|meta| {
         if meta.path.is_ident("runtime_cfg") {
             let lit: syn::LitStr = meta.value()?.parse()?;
             runtime_cfg = Some(lit.value());
+
             Ok(())
         } else {
             Err(meta.error("unknown ets_com_objects argument; expected `runtime_cfg = \"feature\"`"))
         }
     });
     syn::parse::Parser::parse2(parser, args)?;
+
     Ok(runtime_cfg)
 }
 
@@ -55,6 +58,7 @@ pub(crate) fn ets_com_objects_impl(args: TokenStream2, item: TokenStream2) -> sy
     for field in fields.iter() {
         let field_ident = field.ident.as_ref().unwrap().clone();
         let field_ty = field.ty.clone();
+
         let attrs = parse_com_object_field_attrs(&field.attrs)?;
 
         // Check if this is a module field
@@ -110,6 +114,7 @@ pub(crate) fn ets_com_objects_impl(args: TokenStream2, item: TokenStream2) -> sy
                 "module-based declarations always need the device stack; runtime_cfg is not supported here",
             ));
         }
+
         let struct_emission = emit_struct_verbatim(&input);
         let generated = generate_module_based_impl(struct_name, &struct_attrs, &com_objects, &module_field)?;
         return Ok(quote! {
@@ -233,7 +238,7 @@ pub(crate) fn ets_com_objects_impl(args: TokenStream2, item: TokenStream2) -> sy
                         function_text: #function_text,
                         dpt_main: <#first_ref_dpt as zweidraehte_ets_model::HasDptInfo>::DPT_MAIN,
                         dpt_sub: <#first_ref_dpt as zweidraehte_ets_model::HasDptInfo>::DPT_SUB,
-                        size_bits: <#first_ref_dpt as zweidraehte_ets_model::HasDptInfo>::SIZE_BITS as u8,
+                        size_bits: <#first_ref_dpt as zweidraehte_ets_model::HasDptInfo>::SIZE_BITS as u16,
                         default_flags: #default_flags,
                         object_size_override: #object_size_override_expr,
                         text_template: #text_template_expr,
@@ -250,7 +255,7 @@ pub(crate) fn ets_com_objects_impl(args: TokenStream2, item: TokenStream2) -> sy
                         function_text: #function_text,
                         dpt_main: <#inner_ty as zweidraehte_ets_model::HasDptInfo>::DPT_MAIN,
                         dpt_sub: <#inner_ty as zweidraehte_ets_model::HasDptInfo>::DPT_SUB,
-                        size_bits: <#inner_ty as zweidraehte_ets_model::HasDptInfo>::SIZE_BITS as u8,
+                        size_bits: <#inner_ty as zweidraehte_ets_model::HasDptInfo>::SIZE_BITS as u16,
                         default_flags: #default_flags,
                         object_size_override: #object_size_override_expr,
                         text_template: #text_template_expr,
@@ -262,6 +267,7 @@ pub(crate) fn ets_com_objects_impl(args: TokenStream2, item: TokenStream2) -> sy
 
     // Generate ETS_COMM_OBJECT_REFS const array
     let mut ets_comm_object_refs: Vec<TokenStream2> = Vec::new();
+
     for obj in &com_objects {
         let index = obj.attrs.index.unwrap();
         let base_function = obj.attrs.function.clone().unwrap_or_default();
@@ -338,7 +344,7 @@ pub(crate) fn ets_com_objects_impl(args: TokenStream2, item: TokenStream2) -> sy
                         function_text: #function_text,
                         dpt_main: <#ref_dpt as zweidraehte_ets_model::HasDptInfo>::DPT_MAIN,
                         dpt_sub: <#ref_dpt as zweidraehte_ets_model::HasDptInfo>::DPT_SUB,
-                        size_bits: <#ref_dpt as zweidraehte_ets_model::HasDptInfo>::SIZE_BITS as u8,
+                        size_bits: <#ref_dpt as zweidraehte_ets_model::HasDptInfo>::SIZE_BITS as u16,
                         flag_overrides: #flag_overrides,
                         selector_value: #selector_value,
                         selector_value_name: #selector_value_name,
@@ -359,7 +365,7 @@ pub(crate) fn ets_com_objects_impl(args: TokenStream2, item: TokenStream2) -> sy
                     function_text: #function_text,
                     dpt_main: <#inner_ty as zweidraehte_ets_model::HasDptInfo>::DPT_MAIN,
                     dpt_sub: <#inner_ty as zweidraehte_ets_model::HasDptInfo>::DPT_SUB,
-                    size_bits: <#inner_ty as zweidraehte_ets_model::HasDptInfo>::SIZE_BITS as u8,
+                    size_bits: <#inner_ty as zweidraehte_ets_model::HasDptInfo>::SIZE_BITS as u16,
                     flag_overrides: None,
                     selector_value: None,
                     selector_value_name: None,
@@ -1406,15 +1412,18 @@ impl quote::ToTokens for ArrayLen {
 fn extract_array_info(ty: &syn::Type) -> Option<(syn::Type, ArrayLen)> {
     if let syn::Type::Array(arr) = ty {
         let elem = (*arr.elem).clone();
+
         // Try to parse the length expression as a literal first
         if let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(lit_int), .. }) = &arr.len
             && let Ok(len) = lit_int.base10_parse::<usize>()
         {
             return Some((elem, ArrayLen::Literal(len)));
         }
+
         // Otherwise, keep the expression (could be a const like NUM_CHANNELS)
         return Some((elem, ArrayLen::Expr(arr.len.clone())));
     }
+
     None
 }
 

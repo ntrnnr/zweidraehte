@@ -6,44 +6,26 @@ use super::com_objects::ComObjectPriority;
 // Helper Functions
 // ============================================================================
 
-/// Convert object size in bits to ETS string format
-pub fn object_size_to_string(size_bits: u8) -> &'static str {
+/// The ETS `ObjectSize` string of a value of `size_bits` bits.
+///
+/// Up to 7 bits a value is a bit field ("N Bit"); above that it takes
+/// whole octets ("1 Byte", "N Bytes"). The value field types of a group
+/// object table (03/05/01 Table 88) name every octet count from 1 to 248,
+/// and 252: the most an extended frame carries.
+///
+/// # Panics
+/// Panics on a width no value field type names, because no group object
+/// table can describe such an object.
+pub fn object_size_to_string(size_bits: u16) -> String {
     match size_bits {
-        1 => "1 Bit",
-        2 => "2 Bit",
-        3 => "3 Bit",
-        4 => "4 Bit",
-        5 => "5 Bit",
-        6 => "6 Bit",
-        7 => "7 Bit",
-        8 => "1 Byte",
-        16 => "2 Bytes",
-        24 => "3 Bytes",
-        32 => "4 Bytes",
-        40 => "5 Bytes",
-        48 => "6 Bytes",
-        56 => "7 Bytes",
-        64 => "8 Bytes",
-        72 => "9 Bytes",
-        80 => "10 Bytes",
-        88 => "11 Bytes",
-        96 => "12 Bytes",
-        104 => "13 Bytes",
-        112 => "14 Bytes",
+        1..=7 => format!("{size_bits} Bit"),
+        8 => "1 Byte".to_string(),
         _ => {
-            // Default to bytes calculation
             let bytes = size_bits.div_ceil(8);
-            match bytes {
-                1 => "1 Byte",
-                2 => "2 Bytes",
-                3 => "3 Bytes",
-                4 => "4 Bytes",
-                5 => "5 Bytes",
-                6 => "6 Bytes",
-                7 => "7 Bytes",
-                8 => "8 Bytes",
-                _ => "14 Bytes",
-            }
+
+            assert!(matches!(bytes, 2..=248 | 252), "no group object value type holds {size_bits} bits");
+
+            format!("{bytes} Bytes")
         }
     }
 }
@@ -51,6 +33,15 @@ pub fn object_size_to_string(size_bits: u8) -> &'static str {
 /// Convert DPT main/sub to ETS string format
 pub fn dpt_to_string(dpt_main: u16, dpt_sub: u16) -> String {
     if dpt_sub == 0 { format!("DPT-{}", dpt_main) } else { format!("DPST-{}-{}", dpt_main, dpt_sub) }
+}
+
+/// The ETS `DatapointType` of an object or reference, if it has one.
+///
+/// DPT main number 0 is no datapoint type: the value is raw octets of
+/// the object's size. That is the only way to declare an object wider
+/// than 14 octets, since no datapoint type is.
+pub fn datapoint_type_of(dpt_main: u16, dpt_sub: u16) -> Option<String> {
+    (dpt_main != 0).then(|| dpt_to_string(dpt_main, dpt_sub))
 }
 
 /// Convert priority flags to ComObjectPriority
@@ -85,20 +76,29 @@ mod tests {
     #[test]
     fn object_size_strings_round_trip_through_the_type_parser() {
         // The bit widths the generator emits as "N Bit".
-        for bits in 1u8..=7 {
+        for bits in 1u16..=7 {
             let s = object_size_to_string(bits);
-            let ty = ComObjectType::from_ets_size_string(s)
+            let ty = ComObjectType::from_ets_size_string(&s)
                 .unwrap_or_else(|| panic!("proto cannot parse generator size {s:?}"));
+
             assert_eq!(ty.size_in_bytes().0, 1, "{s} is a sub-byte Uint");
         }
-        // The byte widths (multiples of 8) must map to a Byte type of
-        // exactly that width.
-        for bytes in 1u32..=14 {
-            let bits = (bytes * 8) as u8;
-            let s = object_size_to_string(bits);
-            let ty = ComObjectType::from_ets_size_string(s)
+
+        // Every octet count a value field type names must map to the Byte
+        // type of exactly that width, past the 14-octet table included.
+        for bytes in (1u16..=248).chain([252]) {
+            let s = object_size_to_string(bytes * 8);
+            let ty = ComObjectType::from_ets_size_string(&s)
                 .unwrap_or_else(|| panic!("proto cannot parse generator size {s:?}"));
-            assert_eq!(ty.size_in_bytes().0 as u32, bytes, "{s} width");
+
+            assert_eq!(ty.size_in_bytes().0, usize::from(bytes), "{s} width");
         }
+    }
+
+    /// Octet counts between 248 and 252 have no value field type.
+    #[test]
+    #[should_panic(expected = "no group object value type")]
+    fn a_width_without_a_value_field_type_is_refused() {
+        object_size_to_string(250 * 8);
     }
 }

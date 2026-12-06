@@ -37,7 +37,7 @@ const COM_OBJECTS: &[EtsCommObjectDef] =
 /// `CE | TE | RE | WE | UE` in the device-side flag layout.
 const ALL_FLAGS: u8 = 0b1101_1100;
 
-const fn com_object(index: u16, name: &'static str, size_bits: u8) -> EtsCommObjectDef {
+const fn com_object(index: u16, name: &'static str, size_bits: u16) -> EtsCommObjectDef {
     EtsCommObjectDef {
         index,
         name,

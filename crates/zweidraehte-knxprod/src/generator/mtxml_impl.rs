@@ -1197,8 +1197,8 @@ impl MtxmlGenerator {
                 text: obj_def.display_name.to_string(),
                 number: obj_def.index,
                 function_text: obj_def.function_text.to_string(),
-                object_size: object_size_to_string(obj_def.size_bits).to_string(),
-                datapoint_type: Some(dpt_to_string(obj_def.dpt_main, obj_def.dpt_sub)),
+                object_size: object_size_to_string(obj_def.size_bits),
+                datapoint_type: datapoint_type_of(obj_def.dpt_main, obj_def.dpt_sub),
                 read_flag,
                 write_flag,
                 communication_flag,
@@ -1230,8 +1230,8 @@ impl MtxmlGenerator {
                 name: None,
                 text: Some(text),
                 function_text: Some(obj_def.function_text.to_string()),
-                datapoint_type: Some(dpt_to_string(obj_def.dpt_main, obj_def.dpt_sub)),
-                object_size: Some(object_size_to_string(obj_def.size_bits).to_string()),
+                datapoint_type: datapoint_type_of(obj_def.dpt_main, obj_def.dpt_sub),
+                object_size: Some(object_size_to_string(obj_def.size_bits)),
                 text_parameter_ref_id,
                 ..Default::default()
             });
@@ -2401,7 +2401,7 @@ impl MtxmlGenerator {
         let start_index = mask_family.com_object_start_index();
 
         // Build a map of object_index -> (ref_count, max_size_bits)
-        let mut ref_info: std::collections::HashMap<u16, (usize, u8)> = std::collections::HashMap::new();
+        let mut ref_info: std::collections::HashMap<u16, (usize, u16)> = std::collections::HashMap::new();
 
         for ref_def in config.comm_object_refs {
             let entry = ref_info.entry(ref_def.object_index).or_insert((0, 0));
@@ -2423,7 +2423,7 @@ impl MtxmlGenerator {
             let object_size = co.object_size_override.map(|s| s.to_string()).unwrap_or_else(|| {
                 let size_bits = if is_multi_ref { max_size } else { co.size_bits };
 
-                object_size_to_string(size_bits).to_string()
+                object_size_to_string(size_bits)
             });
 
             // The datapoint type belongs on the ComObjectRef, which always
@@ -2434,7 +2434,7 @@ impl MtxmlGenerator {
             // would otherwise contradict its own object. Declaring it in both
             // places is legal (the attribute is optional on `ComObject_t` and
             // `ComObjectRef_t` alike), but leaves ETS reconciling two answers.
-            let datapoint_type = (ref_count == 0).then(|| dpt_to_string(co.dpt_main, co.dpt_sub));
+            let datapoint_type = if ref_count == 0 { datapoint_type_of(co.dpt_main, co.dpt_sub) } else { None };
 
             table.objects.push(ComObject {
                 id: obj_id,
@@ -2504,8 +2504,8 @@ impl MtxmlGenerator {
                 name: None,
                 text,
                 function_text: Some(ref_def.function_text.to_string()),
-                datapoint_type: Some(dpt_to_string(ref_def.dpt_main, ref_def.dpt_sub)),
-                object_size: Some(object_size_to_string(ref_def.size_bits).to_string()),
+                datapoint_type: datapoint_type_of(ref_def.dpt_main, ref_def.dpt_sub),
+                object_size: Some(object_size_to_string(ref_def.size_bits)),
                 text_parameter_ref_id,
                 internal_description: None,
                 ..Default::default()

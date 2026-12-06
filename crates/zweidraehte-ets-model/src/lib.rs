@@ -514,7 +514,7 @@ pub struct EtsCommObjectDef {
     /// - 8 = 1 byte (DPT 4.x, 5.x, 6.x)
     /// - 16 = 2 bytes (DPT 7.x, 8.x, 9.x)
     /// - etc.
-    pub size_bits: u8,
+    pub size_bits: u16,
 
     /// Default flags (CE, WE, RE, TE, UE, ROI)
     pub default_flags: u8,
@@ -571,7 +571,7 @@ pub struct EtsCommObjectRefDef {
     pub dpt_sub: u16,
 
     /// Size in bits for this ref
-    pub size_bits: u8,
+    pub size_bits: u16,
 
     /// Flag overrides - only flags that differ from base object.
     /// `None` = use all base flags

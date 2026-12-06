@@ -266,6 +266,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
                         warn!("AL ASAP {} size mismatch: COT {} vs storage {}", asap, object_size, dst.len());
                         continue;
                     }
+
                     dst.copy_from_slice(&ind.buf()[msg_offset..msg_offset + object_size]);
                     objs.set_status(logical, ComObjectStatus::Updated);
 
@@ -371,6 +372,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             // return code for group services — silently drop + warn.
             let response_len = object_size + msg_offset;
             let secure_envelope = matches!(response_security, RequiredSecurity::Auth | RequiredSecurity::AuthConf);
+
             let max_msg_len = max_outgoing_msg_len(self.state.max_apdu_length(), secure_envelope);
             if response_len > max_msg_len {
                 warn!(
@@ -500,6 +502,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             self.state.comm_objects().borrow_mut().set_status(logical, new_status);
 
             debug!("AL comm object {} transmission not enabled", asap);
+
             return true;
         }
 
@@ -509,6 +512,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
         // Extract TSAP before entering the block to avoid holding the RefCell
         // borrow across the buffer allocation and transport layer awaits below.
         let sending_tsap = self.state.ast().borrow().sending_tsap(asap);
+
         if let Some(tsap) = sending_tsap {
             trace!("AL found sending TSAP {} for ASAP {}", tsap, asap);
 
@@ -518,6 +522,22 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             // full APDU bytes. Size helpers live in
             // `apdu::group_value::GroupValue{Read,Write}Request`.
             let (object_size, is_short) = cot_info.object_type.size_in_bytes();
+
+            // The size comes from the downloaded CO table, which is not
+            // trusted. A full write sized from it must carry exactly the
+            // octets the object stores: more would index past the frame,
+            // fewer would send what the reused buffer last held. Drop the
+            // send as the read response does.
+            if !read && !is_short {
+                let stored = self.state.comm_objects().borrow().value(logical).map(<[u8]>::len);
+                if stored != Some(object_size) {
+                    warn!("AL ASAP {} size mismatch: COT {} vs storage {:?}", asap, object_size, stored);
+                    self.state.comm_objects().borrow_mut().set_status(logical, ComObjectStatus::WriteRequestError);
+
+                    return true;
+                }
+            }
+
             let msg_len = if read {
                 GroupValueReadRequest::MSG_LEN
             } else if is_short {
@@ -547,6 +567,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             // Group services have no wire-level return code, so the
             // rejection surfaces through the CO status only.
             let secure_envelope = matches!(send_security, RequiredSecurity::Auth | RequiredSecurity::AuthConf);
+
             let max_msg_len = max_outgoing_msg_len(self.state.max_apdu_length(), secure_envelope);
             if msg_len > max_msg_len {
                 warn!(

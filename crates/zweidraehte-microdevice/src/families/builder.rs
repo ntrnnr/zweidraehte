@@ -28,15 +28,15 @@ use super::system7::System7CoDescriptor;
 /// `size_bits` bits: the sub-byte `Uint1..Uint7` codes, then the
 /// byte-multiple `Byte*` codes. Panics — at compile time, since every
 /// caller is `const` — on a width this coding does not define.
-const fn size_bits_to_com_object_type(size_bits: u8) -> u8 {
+const fn size_bits_to_com_object_type(size_bits: u16) -> u8 {
     match size_bits {
-        1..=7 => size_bits - 1, // Uint1..Uint7
-        8 => 7,                 // Byte1
-        16 => 8,                // Byte2
-        24 => 9,                // Byte3
-        32 => 10,               // Byte4
-        48 => 11,               // Byte6
-        64 => 12,               // Byte8
+        1..=7 => (size_bits - 1) as u8, // Uint1..Uint7
+        8 => 7,                         // Byte1
+        16 => 8,                        // Byte2
+        24 => 9,                        // Byte3
+        32 => 10,                       // Byte4
+        48 => 11,                       // Byte6
+        64 => 12,                       // Byte8
         _ => panic!("no ComObjectType coding for this size_bits value"),
     }
 }
@@ -44,15 +44,18 @@ const fn size_bits_to_com_object_type(size_bits: u8) -> u8 {
 /// The widest width (in bits) this object can be configured to: the
 /// maximum over its `#[ets_ref]` DPTs, falling back to the declared
 /// DPT for objects without refs.
-const fn max_ref_size_bits(object_index: u16, base_size_bits: u8, refs: &[EtsCommObjectRefDef]) -> u8 {
+const fn max_ref_size_bits(object_index: u16, base_size_bits: u16, refs: &[EtsCommObjectRefDef]) -> u16 {
     let mut max = base_size_bits;
     let mut i = 0;
+
     while i < refs.len() {
         if refs[i].object_index == object_index && refs[i].size_bits > max {
             max = refs[i].size_bits;
         }
+
         i += 1;
     }
+
     max
 }
 
