@@ -552,9 +552,11 @@ Filter/Route All/Block All. Programming it therefore requires a typed
 `knx.coupler-model-2-routing` product extension; without one it cannot be
 programmed, rather than guessing a product parameter.
 
-Remote RF domain assignment is not implemented: the load task refuses a
-download that includes the domain address, so RF domain-changing operations
-fail as unsupported rather than assuming the installation path is suitable.
+A device on an RF or PL110 line gets its line's domain address with its
+individual address: in programming mode before the address, where it
+reported another domain, or by its serial number. A device that reported no
+domain in programming mode is left as it is, since it cannot be told
+whether it has one.
 
 The catalog keeps the exact PL masks `MV-1011` (`1011h`), `MV-1012`
 (`1012h`), `MV-1013` (`1013h`), `MV-17B0` (`17B0h`), and `MV-1900`
@@ -1116,6 +1118,30 @@ configuration changes, secure SIAT consumers are instead marked `Grp` stale.
 `A` performs a partial combined operation for every stale active device, and
 `u` opens the selected device's unload dialog. `t` offers the device tasks
 that write nothing lasting: compare, info, read and restart.
+
+The topology is edited in the navigator. With the project pane focused, the
+selected row takes these keys:
+
+| Key | Row | Edit |
+| --- | --- | --- |
+| `N` | any | a new area |
+| `n` | area | a new line (number, name, medium, domain, KNX/IP line values) |
+| `n` | line | a new sub-segment; its coupler is then picked from the catalogue |
+| Enter | area, line, segment | its form: name, header, and number while nothing depends on it |
+| `m` | device | move it to another address and segment |
+| `T` | device | a coupler's `routing` and a KNX/IP device's own values |
+| `x`, Delete | any | delete it, after `y` |
+| `a`, `+` | line, segment, device | add a device there |
+
+A form shows only the fields its other fields call for, and reads them by the
+project file's rules. An edit is applied to the draft, with the open device's
+unsaved edits staged into it first, only if the result validates; a move, or
+a line's new medium, is also checked against each product's H2P
+`MediumTypes`. Only an empty area, line or segment can be deleted, and a
+segment goes with its coupler. A deleted device's keys and programming record
+are deleted when the project is saved, so a Data Secure device deleted this
+way is reached again only by its FDSK after a factory reset. A device added at
+address 0 starts with `routing filter`.
 
 The connection comes from the command line's target flags, or from the
 interface chooser that `i` opens: it searches the network for KNXnet/IP

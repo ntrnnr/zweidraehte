@@ -27,9 +27,11 @@ pub use operations::{
     ProgrammingTarget,
 };
 mod project;
+mod topology;
 use project::{ProjectEditor, StartupStatusUi};
 #[cfg(test)]
 use project::{group_keys_to_materialize, project_dpt};
+pub use topology::{CatalogPlacement, TopologyDeletion};
 mod product;
 pub use editor::{EditorDocument, PreparedEditorProduct};
 use product::ProductEditor;
@@ -419,6 +421,15 @@ pub struct App {
     /// Validated form result awaiting source-preserving project insertion by
     /// the binary coordinator.
     pending_catalog_add: Option<CatalogAddRequest<PackageCatalogSelector>>,
+    /// Where the catalogue's next device goes beyond its line.
+    catalog_placement: Option<CatalogPlacement>,
+    /// An open topology form.
+    topology_form: Option<crate::topology_form::TopologyForm>,
+    /// A deletion waiting for the operator's answer.
+    topology_deletion: Option<TopologyDeletion>,
+    /// A confirmed topology edit awaiting the binary, which may have to
+    /// open another device before applying it.
+    pending_topology_action: Option<crate::topology_form::TopologyAction>,
 }
 
 impl App {
@@ -458,6 +469,10 @@ impl App {
             operations: OperationUi::default(),
             catalog_dialog: None,
             pending_catalog_add: None,
+            catalog_placement: None,
+            topology_form: None,
+            topology_deletion: None,
+            pending_topology_action: None,
         };
 
         // Build initial data
@@ -696,6 +711,12 @@ impl App {
 
     pub fn catalog_dialog_active(&self) -> bool {
         self.catalog_dialog.is_some()
+    }
+
+    /// Whether the project navigator has the keyboard, where the topology
+    /// keys act.
+    pub fn project_pane_focused(&self) -> bool {
+        self.navigation.focus == Focus::Project && self.project.navigation().is_some()
     }
 
     pub fn key_editor_accepts_close(&self) -> bool {
@@ -1589,6 +1610,7 @@ impl App {
                     match selected {
                         Some(ProjectNavigationTarget::Device(device)) => {
                             let current = self.project.context().map(|context| &context.device);
+
                             if current != Some(&device) {
                                 self.navigation.pending_project_device = Some(device);
                             }
@@ -1607,6 +1629,11 @@ impl App {
                                 ));
                             }
                         }
+                        Some(
+                            target @ (ProjectNavigationTarget::Area(_)
+                            | ProjectNavigationTarget::Line(..)
+                            | ProjectNavigationTarget::Segment(_)),
+                        ) => self.open_container_form(&target),
                         None => {}
                     }
                 }
@@ -1848,6 +1875,7 @@ impl App {
     pub fn open_package_catalog(&mut self) {
         let Some(context) = self.project.context() else {
             self.navigation.status_message = Some("Open a project before adding a package catalogue device".into());
+
             return;
         };
         let Some(project) = context.authored.as_ref() else {
@@ -1855,25 +1883,44 @@ impl App {
                 "Loose MTXML and standalone product files are editor-only; add devices from a project package catalog"
                     .into(),
             );
+
             return;
         };
         let Some(catalog) = self.navigation.package_catalog.clone() else {
             self.navigation.status_message = Some("The project package catalog is unavailable".into());
+
             return;
         };
         let Some(current) = project.devices.get(&context.device) else {
             self.navigation.status_message = Some(format!("Project has no current device `{}`", context.device));
+
             return;
+        };
+
+        // The device goes where the navigator points: onto the selected
+        // line or segment, or beside the selected device; else beside the
+        // device that is open.
+        let selected = self.project.navigation().and_then(|navigation| navigation.selected_target()).cloned();
+
+        let (area, line, segment) = match selected {
+            Some(ProjectNavigationTarget::Line(area, line)) => (area, line, None),
+            Some(ProjectNavigationTarget::Segment(at)) => (at.area, at.line, Some(at)),
+            Some(ProjectNavigationTarget::Device(id)) if project.devices.contains_key(&id) => {
+                let device = &project.devices[&id];
+                (device.area, device.line, (device.segment != 0).then(|| device.segment_ref()))
+            }
+            _ => (current.area, current.line, (current.segment != 0).then(|| current.segment_ref())),
         };
 
         let defaults = CatalogProjectDefaults {
             existing_device_ids: project.devices.keys().map(|id| id.to_string()).collect(),
             existing_addresses: project.devices.values().map(|device| device.address).collect(),
-            area: current.address.area(),
-            line: current.address.line(),
+            area,
+            line,
         };
         self.catalog_dialog = Some(ProjectCatalogDialog::new(catalog, defaults));
         self.pending_catalog_add = None;
+        self.catalog_placement = segment.map(CatalogPlacement::Segment);
         self.navigation.status_message = None;
     }
 
@@ -1942,9 +1989,11 @@ impl App {
 
     pub fn catalog_cancel(&mut self) {
         let close = self.catalog_dialog.as_mut().is_some_and(ProjectCatalogDialog::cancel);
+
         if close {
             self.catalog_dialog = None;
             self.pending_catalog_add = None;
+            self.catalog_placement = None;
         }
     }
 
@@ -1961,6 +2010,7 @@ impl App {
     pub fn finish_catalog_add(&mut self) {
         self.catalog_dialog = None;
         self.pending_catalog_add = None;
+        self.catalog_placement = None;
     }
 
     /// Replace only the product-editor portion of the application. Project
@@ -3536,6 +3586,142 @@ mod project_editor_tests {
             assert_eq!(fs::read(&keys_path).expect("unchanged keys"), before);
             drop(owner);
         }
+    }
+
+    /// Type `value` into the field `label` of the open topology form.
+    fn fill(app: &mut App, label: &str, value: &str) {
+        let form = app.topology_form_mut().expect("a form is open");
+        form.focus = form.fields.iter().position(|field| field.label == label).expect("the form has the field");
+
+        while matches!(&form.fields[form.focus].value, crate::topology_form::FieldValue::Text(text) if !text.is_empty())
+        {
+            form.backspace();
+        }
+
+        value.chars().for_each(|character| form.insert(character));
+    }
+
+    /// Confirm the open form and apply its edit, as the binary does.
+    fn apply_form(app: &mut App) -> String {
+        app.confirm_topology_form();
+
+        assert!(app.topology_form().is_none(), "{:?}", app.topology_form().and_then(|form| form.error.clone()));
+
+        let action = app.take_pending_topology_action().expect("the form asks for an edit");
+        app.apply_topology_action(action).expect("the edit applies")
+    }
+
+    fn authored(app: &App) -> &AuthoredProject {
+        app.project.context().and_then(|context| context.authored.as_ref()).expect("authored project")
+    }
+
+    #[test]
+    fn areas_and_lines_are_added_from_the_navigator_and_devices_move_onto_them() {
+        let (_directory, mut app, _) = app_with_project();
+        app.navigation.focus = Focus::Project;
+
+        app.open_new_area_form();
+        fill(&mut app, "Number", "2");
+        fill(&mut app, "Name", "garage");
+
+        assert!(apply_form(&mut app).contains("Added area 2"));
+        assert_eq!(
+            app.project.navigation().and_then(ProjectNavigation::selected_target),
+            Some(&ProjectNavigationTarget::Area(2))
+        );
+
+        app.open_new_child_form();
+        fill(&mut app, "Name", "doors");
+        apply_form(&mut app);
+
+        assert!(authored(&app).source().contains("area 2 garage {\n    line 1 doors {\n        medium tp1\n    }\n}"));
+
+        let rows: Vec<_> =
+            app.project.navigation().expect("navigation").topology.iter().map(|row| row.label.clone()).collect();
+
+        assert!(rows.contains(&"Line 2.1 doors  TP1".to_owned()), "{rows:?}");
+
+        let relay = ProjectDeviceId::new("relay").expect("literal is an identifier");
+        app.project.navigation_mut().expect("navigation").select(&ProjectNavigationTarget::Device(relay.clone()));
+        app.open_move_form();
+        fill(&mut app, "Address", "2.1.5");
+
+        assert!(apply_form(&mut app).contains("Moved relay to 2.1.5"));
+
+        let moved = &authored(&app).devices[&relay];
+        assert_eq!((moved.area, moved.line), (2, 1));
+
+        // A line holding a device stays.
+        app.project.navigation_mut().expect("navigation").select(&ProjectNavigationTarget::Line(2, 1));
+        app.request_topology_deletion();
+        app.answer_topology_deletion(true);
+        let action = app.take_pending_topology_action().expect("a deletion");
+        let error = app.apply_topology_action(action).expect_err("the line is not empty");
+        assert!(error.contains("still holds devices"), "{error}");
+    }
+
+    #[test]
+    fn a_line_edit_with_a_bad_value_stays_open_with_its_error() {
+        let (_directory, mut app, _) = app_with_project();
+        app.navigation.focus = Focus::Project;
+        app.project.navigation_mut().expect("navigation").select(&ProjectNavigationTarget::Line(1, 1));
+        app.activate();
+        let form = app.topology_form_mut().expect("Enter on a line edits it");
+        form.focus = form.fields.iter().position(|field| field.label == "Medium").expect("medium field");
+        form.cycle(true);
+        form.cycle(true);
+        fill(&mut app, "Domain", "zz");
+        app.confirm_topology_form();
+        let error = app.topology_form().and_then(|form| form.error.clone()).expect("the form shows the error");
+
+        assert!(error.contains("RF domain"), "{error}");
+    }
+
+    #[test]
+    fn a_deleted_device_loses_its_keys_and_record_when_the_project_is_saved() {
+        let (_directory, mut app, _) = app_with_project();
+        let path = app.project.context().expect("context").path.clone();
+
+        let relay = ProjectDeviceId::new("relay").expect("literal is an identifier");
+        {
+            let mut writer =
+                zweidraehte_project::ProjectStore::open(&path).expect("reader").into_writer().expect("writer");
+            writer
+                .keys_mut()
+                .expect("keys")
+                .put_device_tool_key(
+                    "relay",
+                    "00112233445566778899AABBCCDDEEFF",
+                    zweidraehte_project::KeyOrigin::Manual,
+                )
+                .expect("tool key");
+        }
+        app.navigation.focus = Focus::Project;
+        app.project.navigation_mut().expect("navigation").select(&ProjectNavigationTarget::Device(relay.clone()));
+        app.request_topology_deletion();
+
+        assert!(app.topology_deletion().is_some_and(|deletion| deletion.question.contains("keys")));
+
+        app.answer_topology_deletion(true);
+        let action = app.take_pending_topology_action().expect("a deletion");
+        app.apply_topology_action(action).expect("the relay goes from the draft");
+
+        assert!(!authored(&app).devices.contains_key(&relay));
+
+        let keys = |path: &std::path::Path| {
+            let store = zweidraehte_project::ProjectStore::open(path).expect("reader");
+            let id = zweidraehte_project::KeyId {
+                scope: zweidraehte_project::KeyScope::Device("relay".into()),
+                kind: zweidraehte_project::KeyKind::ToolKey,
+            };
+            zweidraehte_project::KeyMaterialSource::read(store.keys().expect("keys"), &id, None).expect("readable")
+        };
+
+        assert!(keys(&path).is_some(), "nothing is deleted before the save");
+
+        app.save_project().expect("the project saves");
+
+        assert!(keys(&path).is_none(), "the save deletes the relay's keys");
     }
 
     #[test]

@@ -99,6 +99,14 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_interface_menu(frame, menu, app.interface_in_use());
     }
 
+    if let Some(form) = app.topology_form() {
+        render_topology_form(frame, form);
+    }
+
+    if let Some(deletion) = app.topology_deletion() {
+        render_topology_deletion(frame, deletion);
+    }
+
     // The download popup outranks everything.
     if app.operations().download().is_some() {
         render_download_popup(frame, app);
@@ -114,7 +122,11 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 fn render_project_navigation(frame: &mut Frame, area: Rect, app: &App) {
     let navigation = app.project_navigation().expect("project navigation presence checked");
     let focused = app.navigation().focus == Focus::Project;
-    let sections = Layout::vertical([Constraint::Percentage(58), Constraint::Percentage(42)]).split(area);
+
+    let topology_percent = app.pane_layout().topology_percent;
+    let sections =
+        Layout::vertical([Constraint::Percentage(topology_percent), Constraint::Percentage(100 - topology_percent)])
+            .split(area);
 
     let border = if focused { Color::Yellow } else { Color::DarkGray };
 
@@ -124,22 +136,17 @@ fn render_project_navigation(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(topology_block, sections[0]);
 
     let selected = navigation.selected_target();
-    let selected_topology_row = navigation.topology.iter().position(|row| {
-        row.target.as_ref().is_some_and(|device| selected == Some(&ProjectNavigationTarget::Device(device.clone())))
-    });
+    let selected_topology_row = navigation.topology.iter().position(|row| selected == Some(&row.target));
     let topology = navigation
         .topology
         .iter()
         .map(|row| {
-            let is_selected = row
-                .target
-                .as_ref()
-                .is_some_and(|device| selected == Some(&ProjectNavigationTarget::Device(device.clone())));
-            let is_active = row.target.as_ref() == Some(&navigation.active_device);
+            let is_selected = selected == Some(&row.target);
+            let is_active = row.device() == Some(&navigation.active_device);
 
             let style = if is_selected && focused {
                 Style::default().bg(Color::DarkGray).fg(Color::White)
-            } else if row.target.is_none() {
+            } else if row.device().is_none() {
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
             } else if row.inactive {
                 Style::default().fg(Color::Gray).add_modifier(Modifier::DIM)
@@ -151,13 +158,13 @@ fn render_project_navigation(frame: &mut Frame, area: Rect, app: &App) {
 
             let marker = if is_active {
                 "● "
-            } else if row.target.is_some() {
+            } else if row.device().is_some() {
                 "  "
             } else {
                 ""
             };
 
-            let secured = row.target.as_ref().is_some_and(|device| app.project_device_secured(device));
+            let secured = row.device().is_some_and(|device| app.project_device_secured(device));
             let device_line = Line::from(Span::styled(
                 format!("{}{}{}{}", "  ".repeat(row.depth), marker, row.label, if secured { " 🔒" } else { "" }),
                 style,
@@ -167,7 +174,7 @@ fn render_project_navigation(frame: &mut Frame, area: Rect, app: &App) {
                 return ListItem::new(device_line);
             }
 
-            let Some(device) = row.target.as_ref() else { return ListItem::new(device_line) };
+            let Some(device) = row.device() else { return ListItem::new(device_line) };
 
             let status = app.project_programming_status(device);
             let unbuildable = app.project_unbuildable_reason(device);
@@ -177,10 +184,16 @@ fn render_project_navigation(frame: &mut Frame, area: Rect, app: &App) {
             ];
 
             if let Some(reason) = unbuildable {
-                lines.push(Line::from(Span::styled(
-                    format!("{}Needs: {reason}", "  ".repeat(row.depth + 2)),
-                    Style::default().fg(Color::Yellow),
-                )));
+                // A list item does not wrap, and the reason is usually
+                // longer than the pane is wide: wrap it here, each line
+                // indented under the device.
+                let indent = "  ".repeat(row.depth + 2);
+                let width = usize::from(topology_inner.width);
+                lines.extend(
+                    wrap_indented(&format!("Needs: {reason}"), &indent, width)
+                        .into_iter()
+                        .map(|line| Line::from(Span::styled(line, Style::default().fg(Color::Yellow)))),
+                );
             }
 
             let item = ListItem::new(lines);
@@ -235,6 +248,55 @@ fn render_project_navigation(frame: &mut Frame, area: Rect, app: &App) {
         let mut net_state = ListState::default().with_selected(selected_net_row);
         frame.render_stateful_widget(List::new(nets), net_inner, &mut net_state);
     }
+}
+
+/// `text` broken at spaces into lines no wider than `width` columns, each
+/// starting with `indent`. A word longer than a line is broken inside.
+fn wrap_indented(text: &str, indent: &str, width: usize) -> Vec<String> {
+    let room = width.saturating_sub(indent.chars().count()).max(8);
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    for word in text.split_whitespace() {
+        let mut word = word.to_owned();
+
+        loop {
+            let used = current.chars().count();
+
+            let needed = word.chars().count() + usize::from(used > 0);
+            if used + needed <= room {
+                if used > 0 {
+                    current.push(' ');
+                }
+
+                current.push_str(&word);
+
+                break;
+            }
+
+            if used > 0 {
+                lines.push(std::mem::take(&mut current));
+
+                continue;
+            }
+
+            // Alone and still too long: break the word.
+            let head: String = word.chars().take(room).collect();
+
+            word = word.chars().skip(room).collect();
+            lines.push(head);
+
+            if word.is_empty() {
+                break;
+            }
+        }
+    }
+
+    if !current.is_empty() {
+        lines.push(current);
+    }
+
+    lines.into_iter().map(|line| format!("{indent}{line}")).collect()
 }
 
 #[cfg(test)]
@@ -568,6 +630,73 @@ fn catalog_popup_area(area: Rect) -> Rect {
         width,
         height,
     }
+}
+
+/// A topology form: one row per shown field, the focused one highlighted,
+/// choices between arrows, the error or the keys below.
+fn render_topology_form(frame: &mut Frame, form: &crate::topology_form::TopologyForm) {
+    let rows = form.rows();
+    let label_width = rows.iter().map(|(label, _, _)| label.chars().count()).max().unwrap_or(0);
+    let height = u16::try_from(rows.len()).unwrap_or(u16::MAX).saturating_add(6);
+    let area = fixed_centered_rect(72, height, frame.area());
+    frame.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        .title(format!(" {} ", form.title))
+        .style(Style::default().bg(Color::Black));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines: Vec<Line> = rows
+        .iter()
+        .map(|(label, value, focused)| {
+            let value = if *focused && !value.starts_with('◂') { format!("{value}▏") } else { value.clone() };
+            let style = if *focused {
+                Style::default().fg(Color::Black).bg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::White)
+            };
+
+            Line::from(vec![
+                Span::styled(format!("{label:>label_width$}  "), Style::default().fg(Color::Gray)),
+                Span::styled(value, style),
+            ])
+        })
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(match &form.error {
+        Some(error) => {
+            Line::from(Span::styled(error.clone(), Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)))
+        }
+        None => Line::from(Span::styled(
+            "Tab/↑/↓: Field | ←/→: Choose | Enter: Apply | Esc: Cancel",
+            Style::default().fg(Color::DarkGray),
+        )),
+    });
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+/// The question before a topology deletion, answered with `y` only.
+fn render_topology_deletion(frame: &mut Frame, deletion: &crate::app::TopologyDeletion) {
+    let area = fixed_centered_rect(72, 8, frame.area());
+    frame.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+        .title(" ⚠ Delete ")
+        .style(Style::default().bg(Color::Black));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let lines = vec![
+        Line::from(Span::styled(deletion.question.clone(), Style::default().fg(Color::White))),
+        Line::from(""),
+        Line::from(Span::styled("y: Delete | n/Esc: Keep", Style::default().fg(Color::Gray))),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn centered_rect(width_percent: u16, height_percent: u16, area: Rect) -> Rect {
@@ -2008,7 +2137,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
             "Edit C/R/W/T/U/I as 1, 0, or -; P as system/high/alarm/low/- | Enter: Confirm | Esc: Cancel"
         }
         (EditMode::None, _, Focus::Project) => {
-            "↑/↓: Navigate | Enter: Open/details | a/+: Add device | r: Rename GA | Ctrl+arrows: Resize | Tab: Focus | q: Quit"
+            "↑/↓: Navigate | Enter: Open/edit | a/+: Add device | N: Area | n: Line/segment | m: Move | T: Settings | x: Delete | r: Rename GA | Tab: Focus | q: Quit"
         }
         (EditMode::None, _, Focus::Tabs) => {
             "←/→: Tab | Tab: Focus | a/+: Add device | p: Program | A: All affected | u: Unload | t: Compare/Info/Read/Restart | i: Interface | o: Project | K: Keys | q: Quit"
@@ -2950,6 +3079,48 @@ mod layout_tests {
         assert!(text.contains("ta-4"));
         assert!(text.contains("1.1.1"));
         assert!(text.contains("Package files remain untouched"));
+    }
+
+    #[test]
+    fn a_long_reason_wraps_under_its_device() {
+        let lines = wrap_indented("Needs: unsupported: the device's association entry size is unknown", "    ", 30);
+        assert_eq!(lines, ["    Needs: unsupported: the", "    device's association entry", "    size is unknown",]);
+        assert!(lines.iter().all(|line| line.chars().count() <= 30));
+
+        let long = wrap_indented("M-0083_H-302-1_HP-018C-23-81D7", "  ", 14);
+        assert_eq!(long, ["  M-0083_H-302", "  -1_HP-018C-2", "  3-81D7"]);
+    }
+
+    #[test]
+    fn a_topology_form_shows_only_its_shown_fields_and_its_error() {
+        let mut form = crate::topology_form::TopologyForm::new_line(1, 2, Default::default());
+        let mut terminal = Terminal::new(TestBackend::new(96, 20)).expect("test terminal initializes");
+        terminal.draw(|frame| render_topology_form(frame, &form)).expect("the form renders");
+
+        let text = rendered_text(&terminal);
+        assert!(text.contains("New line in area 1"));
+        assert!(text.contains("Medium  ◂ tp1 ▸"));
+        assert!(!text.contains("Domain"), "TP1 has no domain");
+
+        form.focus = 2;
+        form.cycle(true);
+        form.cycle(true);
+        form.error = Some("RF needs its domain address".into());
+        terminal.draw(|frame| render_topology_form(frame, &form)).expect("the form renders");
+
+        let text = rendered_text(&terminal);
+        assert!(text.contains("Domain"));
+        assert!(text.contains("RF needs its domain address"));
+
+        let deletion = crate::app::TopologyDeletion {
+            action: crate::topology_form::TopologyAction::RemoveArea(2),
+            question: "Delete area 2 and its empty lines?".into(),
+        };
+        terminal.draw(|frame| render_topology_deletion(frame, &deletion)).expect("the question renders");
+
+        let text = rendered_text(&terminal);
+        assert!(text.contains("Delete area 2 and its empty lines?"));
+        assert!(text.contains("y: Delete | n/Esc: Keep"));
     }
 
     #[test]

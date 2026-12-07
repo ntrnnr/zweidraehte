@@ -61,6 +61,6 @@ pub use syntax::{
     ValidatedProject, ValidationError, render_single_device_project,
 };
 pub use topology_input::{
-    IpAssignmentKind, IpDeviceInput, TopologyInputError, check_routing, ip_line, parse_domain, parse_ip_user,
-    parse_ipv4, parse_project_installation_id, parse_tunnelling_user,
+    IpAssignmentKind, IpDeviceInput, STANDARD_ROUTING_MULTICAST, TopologyInputError, check_routing, ip_line,
+    parse_domain, parse_ip_user, parse_ipv4, parse_project_installation_id, parse_tunnelling_user,
 };

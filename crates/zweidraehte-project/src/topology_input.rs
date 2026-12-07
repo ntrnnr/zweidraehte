@@ -70,6 +70,52 @@ impl DomainAddress {
     }
 }
 
+/// The KNXnet/IP routing multicast address, 224.0.23.12, the one IANA
+/// registered for KNX, which a KNX/IP line uses unless it is given
+/// another.
+pub const STANDARD_ROUTING_MULTICAST: DomainAddress = DomainAddress::Ip([224, 0, 23, 12]);
+
+#[cfg(feature = "storage")]
+impl DomainAddress {
+    /// A domain address for a new `medium` segment, as a KNX tool proposes
+    /// one: the standard routing multicast address for KNX/IP, a random
+    /// commissioned RF domain or PL110 domain number that none of `taken`
+    /// uses, none for TP1. The operator may still change it.
+    pub fn propose(medium: Medium, taken: &[DomainAddress]) -> Result<Option<Self>, TopologyInputError> {
+        let random = |bytes: &mut [u8]| {
+            getrandom::fill(bytes).map_err(|error| invalid(format!("no random source for a domain address: {error}")))
+        };
+
+        match medium {
+            Medium::Tp1 => Ok(None),
+            Medium::Ip => Ok(Some(STANDARD_ROUTING_MULTICAST)),
+            Medium::Rf => loop {
+                let mut domain = [0; 6];
+                random(&mut domain)?;
+
+                let domain = Self::Rf(domain);
+                if !matches!(domain, Self::Rf([0, 0, 0, 0, 0, 0]) | Self::Rf([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]))
+                    && !taken.contains(&domain)
+                {
+                    return Ok(Some(domain));
+                }
+            },
+            Medium::Pl110 => {
+                let free: Vec<u8> = (0..=u8::MAX).filter(|number| !taken.contains(&Self::Pl(*number))).collect();
+
+                if free.is_empty() {
+                    return Err(invalid("every PL110 domain number is in use"));
+                }
+
+                let mut pick = [0; 2];
+                random(&mut pick)?;
+
+                Ok(Some(Self::Pl(free[usize::from(u16::from_le_bytes(pick)) % free.len()])))
+            }
+        }
+    }
+}
+
 /// Read a dotted IPv4 address.
 pub fn parse_ipv4(input: &str) -> Result<[u8; 4], &'static str> {
     input.parse::<std::net::Ipv4Addr>().map(|address| address.octets()).map_err(|_| "invalid IPv4 address")
@@ -90,16 +136,22 @@ pub fn parse_domain(medium: Medium, input: Option<&str>) -> Result<Option<Domain
     }
 }
 
-/// `PROJECT.INSTALLATION`, project 0..4095 and installation 0..15.
+/// `PROJECT.INSTALLATION`, project 0..4095 and installation 0..15: the
+/// KNX/IP project and installation identifier (PID 51) of a KNX/IP line.
 pub fn parse_project_installation_id(input: &str) -> Result<ProjectInstallationId, TopologyInputError> {
-    let (project, installation) = input
-        .trim()
-        .split_once('.')
-        .ok_or_else(|| invalid("project and installation are written `PROJECT.INSTALLATION`"))?;
-    let project = project.parse::<u16>().map_err(|_| invalid("the project ID is a number 0..4095"))?;
-    let installation = installation.parse::<u8>().map_err(|_| invalid("the installation ID is a number 0..15"))?;
-    ProjectInstallationId::new(project, installation)
-        .ok_or_else(|| invalid("project ID must be 0..4095 and installation ID 0..15"))
+    const WHAT: &str = "the KNX/IP project and installation ID (PID 51): the project 0..4095 and the installation \
+                        0..15, separated by a dot, like 1.0";
+
+    let input = input.trim();
+    if input.is_empty() {
+        return Err(invalid(format!("a KNX/IP line needs {WHAT}")));
+    }
+
+    let not = || invalid(format!("`{input}` is not {WHAT}"));
+    let (project, installation) = input.split_once('.').ok_or_else(not)?;
+    let project = project.parse::<u16>().map_err(|_| not())?;
+    let installation = installation.parse::<u8>().map_err(|_| not())?;
+    ProjectInstallationId::new(project, installation).ok_or_else(not)
 }
 
 /// An IP user ID, 1..255; user 0 is reserved.

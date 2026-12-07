@@ -22,6 +22,7 @@ use simplelog::{Config, WriteLogger};
 use knxproj_tui::app::{self, App, EditorDocument, LoadedProjectDevice, ProjectContext};
 use knxproj_tui::catalog_view::CatalogAddRequest;
 use knxproj_tui::error_message;
+use knxproj_tui::topology_form::TopologyAction;
 use knxproj_tui::ui;
 use zweidraehte_client::project::{ProjectProduct, product_configuration as project_product_configuration};
 use zweidraehte_ets_files::MasterData;
@@ -460,9 +461,30 @@ fn validate_catalog_medium(leaf: &PackageCatalogLeaf, medium: Medium) -> Result<
 /// Stage one exact catalogue leaf into the lossless authored source. The
 /// package store is read-only here; the project remains staged until `e` or a
 /// programming/unload operation invokes the normal save path.
+///
+/// The device goes onto its address's line, or where the catalogue was
+/// opened for: onto a sub-segment, or as the coupler of a new segment. A
+/// failed add keeps that placement for the next try in the same form.
 fn add_catalog_device(
     app: &mut App,
     request: CatalogAddRequest<PackageCatalogSelector>,
+) -> Result<ProjectDeviceId, String> {
+    let placement = app.take_catalog_placement();
+    let added = add_placed_catalog_device(app, request, placement.as_ref());
+
+    if added.is_err()
+        && let Some(placement) = placement
+    {
+        app.restore_catalog_placement(placement);
+    }
+
+    added
+}
+
+fn add_placed_catalog_device(
+    app: &mut App,
+    request: CatalogAddRequest<PackageCatalogSelector>,
+    placement: Option<&app::CatalogPlacement>,
 ) -> Result<ProjectDeviceId, String> {
     let mut context = app.stage_current_project_device()?;
     let project = context.authored.as_ref().ok_or_else(|| {
@@ -488,10 +510,20 @@ fn add_catalog_device(
     let line = project.line_topology(request.address.area(), request.address.line()).ok_or_else(|| {
         format!("project has no unique area {}, line {}", request.address.area(), request.address.line())
     })?;
-    validate_catalog_medium(&leaf, line.medium)?;
+
+    // The medium the device is on: its segment's where it goes onto one.
+    let segment_medium = match placement {
+        Some(app::CatalogPlacement::NewSegment { draft, .. }) => draft.medium,
+        Some(app::CatalogPlacement::Segment(at)) => {
+            project.segment(*at).map(|segment| segment.medium).ok_or_else(|| format!("project has no segment {at}"))?
+        }
+        None => line.medium,
+    };
+
+    validate_catalog_medium(&leaf, segment_medium)?;
 
     let device_id = request.device_id;
-    let draft = ProjectDeviceDraft {
+    let mut draft = ProjectDeviceDraft {
         id: device_id.clone(),
         active: true,
         product: ProductReference::Package {
@@ -503,7 +535,9 @@ fn add_catalog_device(
         domain: line.domain,
         ip_line: line.ip,
         ip: None,
-        routing: None,
+        // A coupler at device address 0 filters until its settings (`T`)
+        // say otherwise; the project requires a policy there.
+        routing: (request.address.device() == 0).then_some(zweidraehte_project::CouplerRoutingPolicy::Filter),
         serial: None,
         max_apdu: None,
         data_secure: DataSecureMode::Disabled,
@@ -513,7 +547,24 @@ fn add_catalog_device(
         nets: BTreeMap::new(),
     };
 
-    let source = project.render_device_add(&draft).map_err(|error| error.to_string())?;
+    let source = match placement {
+        Some(app::CatalogPlacement::NewSegment { area, line, draft: segment }) => {
+            draft.medium = segment.medium;
+            draft.domain = segment.domain;
+            draft.ip_line = None;
+            draft.routing = None;
+            project.render_segment_add(*area, *line, segment, &draft).map_err(|error| error.to_string())?
+        }
+        Some(app::CatalogPlacement::Segment(at)) => {
+            // Onto the line first, then onto its segment.
+            let source = project.render_device_add(&draft).map_err(|error| error.to_string())?;
+            let added = project.reparse(source).map_err(|error| error.to_string())?;
+
+            added.render_device_move(&device_id, request.address, at.segment).map_err(|error| error.to_string())?
+        }
+        None => project.render_device_add(&draft).map_err(|error| error.to_string())?,
+    };
+
     let authored = project.reparse(source).map_err(|error| error.to_string())?;
     authored.validate_download().map_err(|error| {
         error.diagnostics().iter().map(|diagnostic| diagnostic.message.as_str()).collect::<Vec<_>>().join("; ")
@@ -528,6 +579,76 @@ fn add_catalog_device(
     app.set_status_message(format!("Added project device {device_id}; press e to save"));
 
     Ok(device_id)
+}
+
+/// Refuse an edit that would put a device on a medium its product's
+/// hardware does not declare (its H2P `MediumTypes`): a device moved onto
+/// another medium, or a line whose devices stay while its medium changes.
+/// The project file cannot tell; the product package can.
+fn check_topology_media(app: &App, action: &TopologyAction) -> Result<(), String> {
+    let Some(project) = app.authored_project() else { return Ok(()) };
+
+    let affected: Vec<(&zweidraehte_project::ProjectDevice, Medium)> = match action {
+        TopologyAction::MoveDevice { device, address, segment } => {
+            let at = zweidraehte_project::SegmentRef { area: address.area(), line: address.line(), segment: *segment };
+
+            match (project.devices.get(device), project.segment(at)) {
+                (Some(moved), Some(target)) => vec![(moved, target.medium)],
+                _ => Vec::new(),
+            }
+        }
+        TopologyAction::UpdateLine { area, line, draft } => project
+            .devices
+            .values()
+            .filter(|device| (device.area, device.line, device.segment) == (*area, *line, 0))
+            .map(|device| (device, draft.medium))
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    let Some(directory) = project.package_store_directory() else { return Ok(()) };
+
+    let packages = PackageStore::new(directory);
+
+    for (device, medium) in affected {
+        let leaf =
+            packages.resolve_catalog_item(&project_package_selector(device)).map_err(|error| error.to_string())?;
+        validate_catalog_medium(&leaf, medium).map_err(|error| format!("{}: {error}", device.id))?;
+    }
+
+    Ok(())
+}
+
+/// Apply a confirmed topology edit. A device's settings are part of its
+/// draft, which only the open device has, so that device is opened first;
+/// a device that is deleted cannot stay open, so another one is.
+fn apply_topology_action(app: &mut App, action: TopologyAction) -> Result<String, String> {
+    check_topology_media(app, &action)?;
+
+    let current = app.current_project_device().cloned();
+
+    if let TopologyAction::DeviceSettings { device, .. } = &action
+        && current.as_ref() != Some(device)
+    {
+        switch_project_device(app, device.clone())?;
+    }
+
+    let removed = match &action {
+        TopologyAction::RemoveDevice(device) => Some(device.clone()),
+        TopologyAction::RemoveSegment { coupler, .. } => Some(coupler.clone()),
+        _ => None,
+    };
+
+    if let Some(removed) = removed
+        && current.as_ref() == Some(&removed)
+    {
+        let other = app
+            .other_project_device(&removed)
+            .ok_or_else(|| "the project's only device cannot be deleted; add another first".to_string())?;
+        switch_project_device(app, other)?;
+    }
+
+    app.apply_topology_action(action)
 }
 
 fn switch_project_device(app: &mut App, device: ProjectDeviceId) -> Result<(), String> {
@@ -613,6 +734,13 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
                         && let Err(error) = add_catalog_device(app, request)
                     {
                         app.reject_catalog_add(error);
+                    }
+
+                    if let Some(action) = app.take_pending_topology_action() {
+                        match apply_topology_action(app, action) {
+                            Ok(done) => app.set_status_message(done),
+                            Err(error) => app.set_status_message(format!("Cannot change the topology: {error}")),
+                        }
                     }
 
                     needs_redraw = true;
@@ -736,6 +864,41 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
             KeyCode::Char(character) => app.catalog_insert(character),
             _ => {}
         }
+
+        return;
+    }
+
+    // A topology form or deletion question owns the keyboard while it is
+    // up. A deletion takes an explicit `y`; Enter does not answer it.
+    if app.topology_deletion().is_some() {
+        match code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => app.answer_topology_deletion(true),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.answer_topology_deletion(false),
+            _ => {}
+        }
+
+        return;
+    }
+
+    if app.topology_form().is_some() {
+        match code {
+            KeyCode::Esc => app.close_topology_form(),
+            KeyCode::Enter => app.confirm_topology_form(),
+            code => {
+                let form = app.topology_form_mut().expect("the form is open");
+
+                match code {
+                    KeyCode::Tab | KeyCode::Down => form.next_field(),
+                    KeyCode::BackTab | KeyCode::Up => form.previous_field(),
+                    KeyCode::Left => form.cycle(false),
+                    KeyCode::Right => form.cycle(true),
+                    KeyCode::Backspace => form.backspace(),
+                    KeyCode::Char(character) => form.insert(character),
+                    _ => {}
+                }
+            }
+        }
+
         return;
     }
 
@@ -748,6 +911,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
                 KeyCode::Char(character) => app.push_programming_address_character(character),
                 _ => {}
             }
+
             return;
         }
 
@@ -904,6 +1068,22 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         }
         KeyCode::Char('i') if !in_edit_mode => {
             app.open_interface_menu();
+        }
+        // The topology keys act on the navigator's selected row.
+        KeyCode::Char('N') if !in_edit_mode && app.project_pane_focused() => {
+            app.open_new_area_form();
+        }
+        KeyCode::Char('n') if !in_edit_mode && app.project_pane_focused() => {
+            app.open_new_child_form();
+        }
+        KeyCode::Char('m') if !in_edit_mode && app.project_pane_focused() => {
+            app.open_move_form();
+        }
+        KeyCode::Char('T') if !in_edit_mode && app.project_pane_focused() => {
+            app.open_device_settings_form();
+        }
+        KeyCode::Char('x') | KeyCode::Delete if !in_edit_mode && app.project_pane_focused() => {
+            app.request_topology_deletion();
         }
         KeyCode::Esc if in_edit_mode => {
             app.cancel_edit();

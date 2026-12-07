@@ -3,6 +3,7 @@
 
 use super::{DownloadContext, ProductView, ProjectContext};
 use crate::project_view::{EditableKey, ProjectNavigation, ProjectNavigationTarget};
+use crate::topology_form::TopologyAction;
 use std::collections::{BTreeMap, BTreeSet};
 use zweidraehte_client::project::{ProgrammingSnapshot, ProjectStatusCache};
 use zweidraehte_ets_files::runtime::configuration::{
@@ -39,6 +40,9 @@ pub(super) struct ProjectEditor {
     generation: u64,
     /// What the last save did beyond saving, or could not do.
     notice: Option<String>,
+    /// Devices deleted from the draft, whose keys and records the next
+    /// save deletes.
+    forget: BTreeSet<ProjectDeviceId>,
 }
 
 impl ProjectEditor {
@@ -203,18 +207,150 @@ impl ProjectEditor {
 
     pub(super) fn stage(&mut self, product: &ProductView) -> Result<ProjectContext, String> {
         let mut context = self.context.clone().ok_or_else(|| "no project context is configured".to_string())?;
+
         let Some(project) = &context.authored else {
             return Ok(context);
         };
+
         let draft = self.draft(product)?;
+
         let source = project.render_device_update(&draft).map_err(|error| error.to_string())?;
         let authored = project.reparse(source).map_err(|error| error.to_string())?;
-        self.navigation = Some(ProjectNavigation::from_project(&authored, context.device.clone()));
+        self.navigation = Some(self.navigation_keeping_selection(&authored, &context.device));
         context.authored = Some(authored);
         self.net_policy_overrides.clear();
         self.context = Some(context.clone());
         self.invalidate();
+
         Ok(context)
+    }
+
+    /// The navigator of `authored`, on the row selected now where it is
+    /// still there, else on `device`.
+    fn navigation_keeping_selection(&self, authored: &AuthoredProject, device: &ProjectDeviceId) -> ProjectNavigation {
+        let selected = self.navigation.as_ref().and_then(|navigation| navigation.selected_target().cloned());
+        let mut navigation = ProjectNavigation::from_project(authored, device.clone());
+
+        if let Some(selected) = selected {
+            navigation.select(&selected);
+        }
+
+        navigation
+    }
+
+    /// Apply a topology edit to the draft source, with the open device's
+    /// unsaved edits staged into it first. The result must parse and
+    /// validate, or nothing changes. A deleted device's keys and record are
+    /// queued for the next save.
+    pub(super) fn apply_topology(&mut self, product: &ProductView, action: &TopologyAction) -> Result<String, String> {
+        use ProjectNavigationTarget as Target;
+
+        let context = self.stage(product)?;
+        let project = context.authored.as_ref().ok_or_else(|| "no authored project is open".to_string())?;
+
+        let rendered =
+            |result: Result<String, zweidraehte_project::RenderError>| result.map_err(|error| error.to_string());
+
+        let (source, select, forget, done) = match action {
+            TopologyAction::AddArea { number, name } => (
+                rendered(project.render_area_add(*number, name))?,
+                Some(Target::Area(*number)),
+                None,
+                format!("Added area {number}"),
+            ),
+            TopologyAction::UpdateArea { number, new_number, name } => (
+                rendered(project.render_area_update(*number, *new_number, name))?,
+                Some(Target::Area(*new_number)),
+                None,
+                format!("Changed area {number}"),
+            ),
+            TopologyAction::RemoveArea(number) => {
+                (rendered(project.render_area_remove(*number))?, None, None, format!("Deleted area {number}"))
+            }
+            TopologyAction::AddLine { area, draft } => (
+                rendered(project.render_line_add(*area, draft))?,
+                Some(Target::Line(*area, draft.number)),
+                None,
+                format!("Added line {area}.{}", draft.number),
+            ),
+            TopologyAction::UpdateLine { area, line, draft } => (
+                rendered(project.render_line_update(*area, *line, draft))?,
+                Some(Target::Line(*area, draft.number)),
+                None,
+                format!("Changed line {area}.{line}"),
+            ),
+            TopologyAction::RemoveLine { area, line } => {
+                (rendered(project.render_line_remove(*area, *line))?, None, None, format!("Deleted line {area}.{line}"))
+            }
+            TopologyAction::AddSegment { .. } => {
+                return Err("a new segment is added together with its coupler, from the catalogue".into());
+            }
+            TopologyAction::UpdateSegment { at, draft } => (
+                rendered(project.render_segment_update(at.area, at.line, at.segment, draft))?,
+                Some(Target::Segment(zweidraehte_project::SegmentRef { segment: draft.number, ..*at })),
+                None,
+                format!("Changed segment {}.{}/{}", at.area, at.line, at.segment),
+            ),
+            TopologyAction::RemoveSegment { at, coupler } => (
+                rendered(project.render_segment_remove(at.area, at.line, at.segment))?,
+                Some(Target::Line(at.area, at.line)),
+                Some(coupler.clone()),
+                format!("Deleted segment {}.{}/{} and its coupler {coupler}", at.area, at.line, at.segment),
+            ),
+            TopologyAction::MoveDevice { device, address, segment } => (
+                rendered(project.render_device_move(device, *address, *segment))?,
+                Some(Target::Device(device.clone())),
+                None,
+                format!("Moved {device} to {address}"),
+            ),
+            TopologyAction::RemoveDevice(device) => (
+                rendered(project.render_device_remove(device))?,
+                None,
+                Some(device.clone()),
+                format!("Deleted {device}"),
+            ),
+            TopologyAction::DeviceSettings { device, routing, ip } => {
+                if *device != context.device {
+                    return Err(format!("open {device} before changing its settings"));
+                }
+
+                let mut draft = self.draft(product)?;
+                draft.routing = *routing;
+                draft.ip = ip.clone();
+                (
+                    rendered(project.render_device_update(&draft))?,
+                    Some(Target::Device(device.clone())),
+                    None,
+                    format!("Changed the settings of {device}"),
+                )
+            }
+        };
+        if forget.as_ref() == Some(&context.device) {
+            return Err("the open device cannot be deleted; open another one first".into());
+        }
+
+        let authored = project.reparse(source).map_err(|error| error.to_string())?;
+        authored.validate_download().map_err(|error| {
+            error.diagnostics().iter().map(|diagnostic| diagnostic.message.as_str()).collect::<Vec<_>>().join("; ")
+        })?;
+
+        let mut navigation = ProjectNavigation::from_project(&authored, context.device.clone());
+
+        if let Some(select) = &select {
+            navigation.select(select);
+        }
+
+        if let Some(device) = forget {
+            self.forget.insert(device);
+        }
+
+        let mut context = context;
+        context.authored = Some(authored);
+        self.navigation = Some(navigation);
+        self.context = Some(context);
+        self.invalidate();
+
+        Ok(format!("{done}; press e to save"))
     }
 
     pub(super) fn rename_net_label(&mut self, net: &NetId, name: &str) -> Result<(), String> {
@@ -473,6 +609,15 @@ impl ProjectEditor {
                 keys.materialize_group_keys(required_group_keys)
             })
             .map_err(|error| error.to_string())?;
+
+        // With the source saved, the keys and records of the devices it no
+        // longer has go. A device deleted and added again under its name
+        // keeps what is recorded for the name.
+        let forget: Vec<_> =
+            self.forget.iter().filter(|device| !writer.authored().devices.contains_key(*device)).cloned().collect();
+        writer.forget_devices(&forget).map_err(|error| format!("saved, but deleting the keys failed: {error}"))?;
+        self.forget.clear();
+
         let store = writer.into_store();
         let authored = store.authored().clone();
         let refreshed = ProjectContext {

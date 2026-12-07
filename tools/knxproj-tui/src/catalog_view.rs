@@ -335,6 +335,7 @@ impl<S: Clone> CatalogAddForm<S> {
         if character.is_control() {
             return;
         }
+
         match self.active_field {
             CatalogAddField::DeviceId if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') => {
                 self.device_id.insert(self.device_id_cursor, character);
@@ -346,6 +347,7 @@ impl<S: Clone> CatalogAddForm<S> {
             }
             _ => return,
         }
+
         self.error = None;
     }
 
@@ -354,6 +356,7 @@ impl<S: Clone> CatalogAddForm<S> {
         if *cursor == 0 {
             return;
         }
+
         let previous = buffer[..*cursor].char_indices().next_back().map_or(0, |(index, _)| index);
         buffer.drain(previous..*cursor);
         *cursor = previous;
@@ -394,10 +397,13 @@ impl<S: Clone> CatalogAddForm<S> {
             self.error = Some(
                 "Device ID must start with a letter or underscore and contain only letters, digits, `_`, or `-`".into(),
             );
+
             return None;
         };
+
         if defaults.existing_device_ids.contains(&self.device_id) {
             self.error = Some(format!("Project already contains device `{}`", self.device_id));
+
             return None;
         }
 
@@ -405,20 +411,25 @@ impl<S: Clone> CatalogAddForm<S> {
             Ok(address) => address,
             Err(error) => {
                 self.error = Some(error);
+
                 return None;
             }
         };
         if defaults.existing_addresses.contains(&address) {
             self.error = Some(format!("Project already uses individual address {address}"));
+
             return None;
         }
+
         if address.area() != defaults.area || address.line() != defaults.line {
             self.error =
                 Some(format!("Individual address must remain on area {}, line {}", defaults.area, defaults.line));
+
             return None;
         }
 
         self.error = None;
+
         Some(CatalogAddRequest { selector: self.leaf.selector.clone(), device_id, address })
     }
 }
@@ -443,6 +454,13 @@ pub struct ProjectCatalogDialog<S> {
 }
 
 impl<S: Clone> ProjectCatalogDialog<S> {
+    /// Add the device on line `area`.`line` instead of the one the
+    /// dialog opened with.
+    pub fn set_target_line(&mut self, area: u8, line: u8) {
+        self.defaults.area = area;
+        self.defaults.line = line;
+    }
+
     pub fn new(catalog: PackageCatalogView<S>, defaults: CatalogProjectDefaults) -> Self {
         let expanded = (0..catalog.manufacturers.len()).map(|index| BranchPath(vec![index])).collect();
         let mut dialog = Self {
@@ -497,18 +515,24 @@ impl<S: Clone> ProjectCatalogDialog<S> {
     pub fn move_left(&mut self) {
         if let CatalogDialogMode::Add(form) = &mut self.mode {
             form.move_cursor_left();
+
             return;
         }
+
         let Some(target) = self.rows.get(self.selected).map(|row| row.target.clone()) else { return };
+
         let parent = match target {
             CatalogRowTarget::Branch(path) if self.expanded.remove(&path) => {
                 self.rebuild_rows(Some(CatalogRowTarget::Branch(path)));
+
                 return;
             }
             CatalogRowTarget::Branch(path) => parent_branch(&path),
             CatalogRowTarget::Leaf(path) => Some(path.section),
         };
+
         let Some(parent) = parent else { return };
+
         if let Some(selected) =
             self.rows.iter().position(|row| matches!(&row.target, CatalogRowTarget::Branch(path) if path == &parent))
         {
@@ -519,11 +543,14 @@ impl<S: Clone> ProjectCatalogDialog<S> {
     pub fn move_right(&mut self) {
         if let CatalogDialogMode::Add(form) = &mut self.mode {
             form.move_cursor_right();
+
             return;
         }
+
         let Some(CatalogRowTarget::Branch(path)) = self.rows.get(self.selected).map(|row| row.target.clone()) else {
             return;
         };
+
         if self.expanded.insert(path.clone()) {
             self.rebuild_rows(Some(CatalogRowTarget::Branch(path)));
         }
@@ -580,6 +607,7 @@ impl<S: Clone> ProjectCatalogDialog<S> {
         if matches!(self.mode, CatalogDialogMode::Browse) {
             return true;
         }
+
         self.mode = CatalogDialogMode::Browse;
         self.notice = None;
         false
@@ -611,11 +639,13 @@ impl<S: Clone> ProjectCatalogDialog<S> {
 
     pub fn scroll_offset_for(&mut self, visible_rows: usize) -> usize {
         let visible_rows = visible_rows.max(1);
+
         if self.selected < self.scroll_offset {
             self.scroll_offset = self.selected;
         } else if self.selected >= self.scroll_offset + visible_rows {
             self.scroll_offset = self.selected + 1 - visible_rows;
         }
+
         self.scroll_offset
     }
 
@@ -754,17 +784,20 @@ fn suggested_device_id<S>(leaf: &CatalogLeafView<S>, existing: &BTreeSet<String>
     let basis = leaf.order_number.as_deref().filter(|value| !value.is_empty()).unwrap_or(&leaf.name);
     let mut stem = String::new();
     let mut separator = false;
+
     for character in basis.chars() {
         if character.is_ascii_alphanumeric() || character == '_' {
             if separator && !stem.is_empty() {
                 stem.push('-');
             }
+
             separator = false;
             stem.push(character.to_ascii_lowercase());
         } else {
             separator = true;
         }
     }
+
     if stem.is_empty() {
         stem.push_str("device");
     } else if !stem.starts_with(|character: char| character.is_ascii_alphabetic() || character == '_') {
@@ -774,12 +807,14 @@ fn suggested_device_id<S>(leaf: &CatalogLeafView<S>, existing: &BTreeSet<String>
     if !existing.contains(&stem) {
         return stem;
     }
+
     for suffix in 2.. {
         let candidate = format!("{stem}-{suffix}");
         if !existing.contains(&candidate) {
             return candidate;
         }
     }
+
     unreachable!("an unbounded numeric suffix eventually produces a unique ID")
 }
 
@@ -801,12 +836,14 @@ fn natural_cmp(left: &str, right: &str) -> Ordering {
     let left = left.as_bytes();
     let right = right.as_bytes();
     let (mut left_at, mut right_at) = (0, 0);
+
     while left_at < left.len() && right_at < right.len() {
         if left[left_at].is_ascii_digit() && right[right_at].is_ascii_digit() {
             let left_end = digit_run_end(left, left_at);
             let right_end = digit_run_end(right, right_at);
             let left_digits = trim_zeroes(&left[left_at..left_end]);
             let right_digits = trim_zeroes(&right[right_at..right_end]);
+
             let order = left_digits
                 .len()
                 .cmp(&right_digits.len())
@@ -815,6 +852,7 @@ fn natural_cmp(left: &str, right: &str) -> Ordering {
             if order != Ordering::Equal {
                 return order;
             }
+
             left_at = left_end;
             right_at = right_end;
         } else {
@@ -822,10 +860,12 @@ fn natural_cmp(left: &str, right: &str) -> Ordering {
             if order != Ordering::Equal {
                 return order;
             }
+
             left_at += 1;
             right_at += 1;
         }
     }
+
     left.len().saturating_sub(left_at).cmp(&right.len().saturating_sub(right_at)).then_with(|| raw_left.cmp(raw_right))
 }
 

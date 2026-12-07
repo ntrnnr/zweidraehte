@@ -5,6 +5,7 @@ pub mod catalog_view;
 pub mod download;
 pub mod project_view;
 mod status;
+pub mod topology_form;
 pub mod ui;
 
 /// Render typed failures only when sending them to a terminal or UI channel.
