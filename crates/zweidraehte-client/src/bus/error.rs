@@ -97,6 +97,11 @@ pub enum BusError {
     #[error("property {property_id} on interface object {object_index} is unavailable")]
     PropertyValueUnavailable { object_index: u8, property_id: u16 },
 
+    /// A local property confirmation returned zero elements. `code` contains the
+    /// interface's error code if supplied.
+    #[error("the interface refused property {property_id} of object type {object_type} (error {code:?})")]
+    LocalPropertyRefused { object_type: u16, property_id: u8, code: Option<u8> },
+
     #[error("device rejected restart: {0}")]
     RestartRefused(RestartError),
 

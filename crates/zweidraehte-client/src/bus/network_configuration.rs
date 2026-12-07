@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use zweidraehte_download::access::{
-    AccessError, AccessErrorKind, AccessResult, NetworkConfiguration, ProgrammingModeDevice, ProgrammingModeScan,
+    AccessError, AccessErrorKind, AccessResult, LocalConnection, LocalInterface, NetworkConfiguration,
+    ProgrammingModeDevice, ProgrammingModeScan,
 };
 use zweidraehte_download::path::{BroadcastForm as LoadForm, OpenedPath};
 use zweidraehte_proto::address::IndividualAddress;
@@ -26,11 +27,13 @@ pub struct BusNetworkConfiguration<'a> {
     /// Couplers with broadcast forwarding enabled for this load. Network services
     /// refresh forwarding before using the bus.
     couplers: OpenCouplers<'a>,
+    /// Bus handle for querying the local interface.
+    bus: &'a KnxBus,
 }
 
 impl<'a> BusNetworkConfiguration<'a> {
     pub fn new(bus: &'a KnxBus) -> Self {
-        Self { synchronized: None, couplers: OpenCouplers::new(bus) }
+        Self { synchronized: None, couplers: OpenCouplers::new(bus), bus }
     }
 
     /// Renew the upstream segment registration between network services.
@@ -310,5 +313,38 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
         connection.close().await.map_err(failed)?;
         sequence
             .ok_or_else(|| AccessError::new(AccessErrorKind::NoSecureResponse, format!("{peer} did not synchronise")))
+    }
+
+    /// The interface the bus runs through, where it has local management
+    /// (USB). The bus reaches the line behind it: the interface itself is
+    /// reached through its local management alone.
+    fn local_interface(&self) -> Option<LocalInterface> {
+        let local = self.bus.local_interface()?;
+        Some(LocalInterface {
+            address: self.bus.assigned_address(),
+            serial: local.serial,
+            programming_mode_readable: local.programming_mode_readable,
+            connection: LocalConnection::LinkLayer,
+        })
+    }
+
+    async fn local_programming_mode(&mut self) -> AccessResult<bool> {
+        self.couplers.bus().await.local_programming_mode().await.map_err(failed)
+    }
+
+    async fn write_local_programming_mode(&mut self, on: bool) -> AccessResult<()> {
+        self.couplers.bus().await.set_local_programming_mode(on).await.map_err(failed)
+    }
+
+    async fn local_rf_domain(&mut self) -> AccessResult<Option<[u8; 6]>> {
+        self.couplers.bus().await.interface_rf_domain().await.map_err(failed)
+    }
+
+    async fn write_local_address(&mut self, address: IndividualAddress) -> AccessResult<()> {
+        self.couplers.bus().await.set_interface_address(address).await.map_err(failed)
+    }
+
+    async fn write_local_rf_domain(&mut self, domain: [u8; 6]) -> AccessResult<()> {
+        self.couplers.bus().await.set_interface_rf_domain(domain).await.map_err(failed)
     }
 }

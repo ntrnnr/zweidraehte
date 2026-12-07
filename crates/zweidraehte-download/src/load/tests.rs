@@ -2526,6 +2526,14 @@ struct Network {
     /// The form of each broadcast whose form the load chooses, with the SBC
     /// flag of a synchronisation.
     forms: Vec<(&'static str, crate::path::BroadcastForm, Option<bool>)>,
+    /// The tool's own interface, where it offers local management.
+    local: Option<crate::access::LocalInterface>,
+    /// Whether the interface is in programming mode.
+    local_programming: bool,
+    /// The interface's RF domain.
+    local_domain: Option<[u8; 6]>,
+    /// Whether the interface refuses every local write.
+    local_refuses: bool,
 }
 
 impl NetworkConfiguration for Network {
@@ -2688,6 +2696,58 @@ impl NetworkConfiguration for Network {
     ) -> AccessResult<u64> {
         self.calls.push(format!("sequence {peer} key {:02x}", key[0]));
         self.sequences.get(&peer).copied().ok_or_else(|| unavailable(format!("{peer}")))
+    }
+
+    fn local_interface(&self) -> Option<crate::access::LocalInterface> {
+        self.local
+    }
+
+    async fn local_programming_mode(&mut self) -> AccessResult<bool> {
+        self.calls.push("local programming mode?".into());
+        Ok(self.local_programming)
+    }
+
+    async fn write_local_programming_mode(&mut self, on: bool) -> AccessResult<()> {
+        self.calls.push(format!("local programming mode {}", if on { "on" } else { "off" }));
+
+        if self.local_refuses {
+            return Err(unavailable("the programming mode".into()));
+        }
+
+        self.local_programming = on;
+
+        Ok(())
+    }
+
+    async fn local_rf_domain(&mut self) -> AccessResult<Option<[u8; 6]>> {
+        self.calls.push("local domain?".into());
+        Ok(self.local_domain)
+    }
+
+    async fn write_local_address(&mut self, address: IndividualAddress) -> AccessResult<()> {
+        self.calls.push(format!("local address {address}"));
+
+        if self.local_refuses {
+            return Err(unavailable("the address".into()));
+        }
+
+        if let Some(local) = &mut self.local {
+            local.address = address;
+        }
+
+        Ok(())
+    }
+
+    async fn write_local_rf_domain(&mut self, domain: [u8; 6]) -> AccessResult<()> {
+        self.calls.push(format!("local domain {domain:02x?}"));
+
+        if self.local_refuses {
+            return Err(unavailable("the domain".into()));
+        }
+
+        self.local_domain = Some(domain);
+
+        Ok(())
     }
 }
 
@@ -5765,16 +5825,168 @@ fn an_occupant_that_cannot_be_readdressed_by_a_serial_number_keeps_the_address()
     assert!(!network.calls.contains(&"write 1.1.23".to_owned()));
 }
 
+/// The tool's own interface, as its local management describes it.
+fn interface(
+    address: IndividualAddress,
+    programming_mode_readable: bool,
+    connection: crate::access::LocalConnection,
+) -> crate::access::LocalInterface {
+    crate::access::LocalInterface {
+        address,
+        serial: Some([0x00, 0xFA, 0, 0, 0, 1]),
+        programming_mode_readable,
+        connection,
+    }
+}
+
 #[test]
 fn the_address_of_the_tools_own_interface_is_given_to_no_device() {
+    use crate::access::LocalConnection::LinkLayer;
+
+    // An interface that cannot say whether it is in programming mode
+    // keeps its address: the load ends before anybody is asked to press a
+    // button.
     let mut network = Network { programming: vec![FACTORY], ..Default::default() };
     let mut target = Fake::new(COUPLER_MASK);
     target.interface_address = Some(TARGET);
 
     let outcome = address_beside_an_occupant(&mut network, &mut target, &mut Unloading);
+    assert_eq!(outcome.result, Err(LoadError::AddressOfInterface { address: TARGET }));
+    assert!(!network.calls.iter().any(|call| call.starts_with("write") || call.contains("scan")));
+
+    // One that can say it, and is not the device found, keeps it too.
+    let mut network =
+        Network { programming: vec![FACTORY], local: Some(interface(TARGET, true, LinkLayer)), ..Default::default() };
+    let outcome =
+        load_network(&mut network, &mut Fake::new(0x0012), DownloadOptions::INDIVIDUAL_ADDRESS, Default::default());
 
     assert_eq!(outcome.result, Err(LoadError::AddressOfInterface { address: TARGET }));
-    assert!(!network.calls.iter().any(|call| call.starts_with("write")));
+    assert_eq!(network.calls, ["present 1.1.23", "scan", "local programming mode?"]);
+}
+
+#[test]
+fn an_interface_found_in_programming_mode_takes_its_address_locally() {
+    use crate::access::LocalConnection::LinkLayer;
+
+    // No device answers the scan; the interface says it is in programming
+    // mode, and is given the address through its local management.
+    let mut network =
+        Network { local: Some(interface(FACTORY, true, LinkLayer)), local_programming: true, ..Default::default() };
+    let outcome =
+        load_network(&mut network, &mut Fake::new(0x0012), DownloadOptions::INDIVIDUAL_ADDRESS, Default::default());
+    outcome.result.expect("the interface takes its address");
+
+    assert_eq!(network.calls, ["present 1.1.23", "scan", "local programming mode?", "local address 1.1.23"]);
+    assert!(outcome.state.individual_address_loaded);
+    assert_eq!(outcome.state.serial_number, Some([0x00, 0xFA, 0, 0, 0, 1]));
+
+    // Its application cannot follow over the bus behind it.
+    let mut network =
+        Network { local: Some(interface(FACTORY, true, LinkLayer)), local_programming: true, ..Default::default() };
+    let options = DownloadOptions::INDIVIDUAL_ADDRESS | DownloadOptions::APPLICATION;
+
+    let mut target = Fake::new(0x0012);
+    let outcome = load_network(&mut network, &mut target, options, Default::default());
+
+    assert_eq!(outcome.result, Err(LoadError::InterfaceApplicationNeedsLocalConnection));
+    assert!(outcome.state.individual_address_loaded, "the address it took counts");
+    assert!(target.calls.is_empty(), "nothing is sent to the interface over the bus");
+}
+
+#[test]
+fn the_operator_puts_an_interface_without_a_button_into_programming_mode() {
+    use crate::access::LocalConnection::LinkLayer;
+
+    // The interface's programming mode is readable but never on by itself.
+    // The operator has the tool switch it on; the scan then finds it, it
+    // takes its address locally and leaves programming mode again.
+    let mut network = Network { local: Some(interface(FACTORY, true, LinkLayer)), ..Default::default() };
+    let mut callbacks = SwitchToSerial { scans: 0, asked: Vec::new(), then: ProgrammingModeWait::SwitchInterface };
+    let outcome = load_network_with(
+        &mut network,
+        &mut Fake::new(0x0012),
+        DownloadOptions::INDIVIDUAL_ADDRESS,
+        Default::default(),
+        &mut callbacks,
+    );
+    outcome.result.expect("the interface takes its address");
+
+    assert_eq!(network.calls, [
+        "present 1.1.23",
+        "local programming mode on",
+        "scan",
+        "local programming mode?",
+        "local programming mode off",
+        "local address 1.1.23",
+    ]);
+    assert!(!network.local_programming);
+    assert!(outcome.state.individual_address_loaded);
+
+    // A wait that ends without the interface found takes it out of
+    // programming mode too: here a device on the bus answers as well.
+    let mut network =
+        Network { local: Some(interface(FACTORY, true, LinkLayer)), programming: vec![FACTORY], ..Default::default() };
+    let mut callbacks = SwitchToSerial { scans: 0, asked: Vec::new(), then: ProgrammingModeWait::SwitchInterface };
+    let outcome = load_network_with(
+        &mut network,
+        &mut Fake::new(0x0012),
+        DownloadOptions::INDIVIDUAL_ADDRESS,
+        Default::default(),
+        &mut callbacks,
+    );
+
+    assert_eq!(outcome.result, Err(LoadError::MultipleDevicesInProgrammingMode { count: 2 }));
+    assert_eq!(network.calls.last().map(String::as_str), Some("local programming mode off"));
+    assert!(!network.local_programming);
+
+    // Through an interface whose programming mode the tool cannot read
+    // there is nothing to switch.
+    let mut network = Network::default();
+    let mut callbacks = SwitchToSerial { scans: 0, asked: Vec::new(), then: ProgrammingModeWait::SwitchInterface };
+    let outcome = load_network_with(
+        &mut network,
+        &mut Fake::new(0x0012),
+        DownloadOptions::INDIVIDUAL_ADDRESS,
+        Default::default(),
+        &mut callbacks,
+    );
+
+    assert!(matches!(outcome.result, Err(LoadError::Unsupported(_))));
+    assert!(!network.calls.iter().any(|call| call.starts_with("local programming mode")));
+}
+
+#[test]
+fn a_connection_to_the_interface_as_a_device_loads_it_without_a_search() {
+    use crate::access::LocalConnection::Local;
+
+    // An interface that holds another address gets the device's.
+    let mut network = Network { local: Some(interface(FACTORY, false, Local)), ..Default::default() };
+    let outcome =
+        load_network(&mut network, &mut Fake::new(0x0012), DownloadOptions::INDIVIDUAL_ADDRESS, Default::default());
+    outcome.result.expect("the interface takes its address");
+
+    assert_eq!(network.calls, ["local address 1.1.23"]);
+    assert!(outcome.state.individual_address_loaded);
+
+    // One that holds it already is written nothing.
+    let mut network = Network { local: Some(interface(TARGET, false, Local)), ..Default::default() };
+    let outcome =
+        load_network(&mut network, &mut Fake::new(0x0012), DownloadOptions::INDIVIDUAL_ADDRESS, Default::default());
+    outcome.result.expect("the address is there");
+
+    assert!(network.calls.is_empty());
+    assert!(outcome.state.individual_address_loaded);
+
+    // One that refuses the write is reported, and the load goes on
+    // without the address on record.
+    let mut network =
+        Network { local: Some(interface(FACTORY, false, Local)), local_refuses: true, ..Default::default() };
+    let outcome =
+        load_network(&mut network, &mut Fake::new(0x0012), DownloadOptions::INDIVIDUAL_ADDRESS, Default::default());
+    outcome.result.expect("a refused local write ends no load");
+
+    assert!(!outcome.state.individual_address_loaded);
+    assert!(outcome.warnings.contains(&LoadWarning::LocalNetworkConfigurationRefused));
 }
 
 // ================================================================================

@@ -66,6 +66,30 @@ impl Completion {
 /// connection timeout.
 const SYNC_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// How long the interface has to confirm a local device management
+/// request: 1 s (09/03 Couplers v01.04.03 §3.4.2).
+const LOCAL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The individual address the bus sends from, shared by the bus task and
+/// every handle to it. It changes only when a local write gives the
+/// interface another address.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedAddress(Arc<std::sync::atomic::AtomicU16>);
+
+impl SharedAddress {
+    pub(crate) fn new(address: IndividualAddress) -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU16::new(u16::from_be_bytes(address.0))))
+    }
+
+    pub(crate) fn get(&self) -> IndividualAddress {
+        IndividualAddress(self.0.load(Ordering::Relaxed).to_be_bytes())
+    }
+
+    fn set(&self, address: IndividualAddress) {
+        self.0.store(u16::from_be_bytes(address.0), Ordering::Relaxed);
+    }
+}
+
 // ============================================================================
 // Commands
 // ============================================================================
@@ -185,6 +209,12 @@ pub(crate) enum BusCommand {
     SetGroupKey { group: GroupAddress, key: [u8; 16], tx: oneshot::Sender<()> },
     /// Read the durable incoming floor for one managed device.
     DeviceSequenceFloor { serial: [u8; 6], tx: oneshot::Sender<u64> },
+    /// Send a local device management frame (`M_PropRead.req`,
+    /// `M_PropWrite.req`, `M_FuncPropCommand.req`) to the interface itself
+    /// and await its confirmation, which answers with the request's object
+    /// type, instance and property. Only a connector with local device
+    /// management takes it ([`ConnectorInfo::local`]).
+    Local { frame: Vec<u8>, tx: oneshot::Sender<Result<Vec<u8>>> },
     /// Tear the bus connection down and end the task.
     Shutdown { tx: oneshot::Sender<Result<()>> },
 }
@@ -379,6 +409,22 @@ enum Pending {
         tx: oneshot::Sender<Result<TlOpenResult>>,
     },
     TlRequest(ConnectedExchange),
+    Local(LocalExchange),
+}
+
+/// A local device management request awaiting the interface's
+/// confirmation.
+struct LocalExchange {
+    /// Expected cEMI confirmation code.
+    confirmation: CemiMessageCode,
+    /// Object type (2 octets), instance and property of the request, which
+    /// its confirmation repeats (03/06/03 §4.1.7.3).
+    addressing: [u8; 4],
+    /// Original request, retained so a confirmed write can update the interface
+    /// state.
+    request: Vec<u8>,
+    deadline: Instant,
+    tx: oneshot::Sender<Result<Vec<u8>>>,
 }
 
 impl Pending {
@@ -388,6 +434,7 @@ impl Pending {
             Pending::Scan { deadline, .. } => Some(*deadline),
             Pending::TlOpen { .. } | Pending::ConnectionlessOpen { .. } => None,
             Pending::TlRequest(exchange) => exchange.response_deadline,
+            Pending::Local(exchange) => Some(exchange.deadline),
         }
     }
 
@@ -397,6 +444,7 @@ impl Pending {
             Pending::Scan { tx, .. } => drop(tx.send(Err(err))),
             Pending::TlOpen { tx, .. } | Pending::ConnectionlessOpen { tx } => drop(tx.send(Err(err))),
             Pending::TlRequest(exchange) => drop(exchange.tx.send(Err(err))),
+            Pending::Local(exchange) => drop(exchange.tx.send(Err(err))),
         }
     }
 }
@@ -408,6 +456,9 @@ impl Pending {
 pub(crate) struct BusTask<C: KnxConnector> {
     connector: C,
     info: ConnectorInfo,
+    /// Current source address shared with bus handles. A confirmed local address
+    /// write updates this value and `info.assigned_address`.
+    address: SharedAddress,
     cmd_rx: mpsc::Receiver<BusCommand>,
     /// Terminal error shared with callers whose requests the task can no longer
     /// process.
@@ -445,6 +496,7 @@ impl<C: KnxConnector> BusTask<C> {
     pub fn new(
         connector: C,
         info: ConnectorInfo,
+        address: SharedAddress,
         cmd_rx: mpsc::Receiver<BusCommand>,
         stopped: StopCause,
         group_tx: broadcast::Sender<GroupTelegram>,
@@ -453,6 +505,7 @@ impl<C: KnxConnector> BusTask<C> {
         Self {
             connector,
             info,
+            address,
             cmd_rx,
             stopped,
             group_tx,
@@ -609,6 +662,8 @@ impl<C: KnxConnector> BusTask<C> {
             BusCommand::Unconnected { frame, matcher, tx } => {
                 self.start_unconnected_request(frame, matcher, None, tx).await;
             }
+
+            BusCommand::Local { frame, tx } => self.start_local_request(frame, tx).await,
 
             BusCommand::UnconnectedToolKeyWrite { frame, expected_apci, new_key, tx } => {
                 let dest = KnxMessageBuffer::from_buffer(frame.as_slice()).get_dest_addr();
@@ -936,6 +991,95 @@ impl<C: KnxConnector> BusTask<C> {
         }
     }
 
+    /// Send a local device management request to the interface.
+    async fn start_local_request(&mut self, frame: Vec<u8>, tx: oneshot::Sender<Result<Vec<u8>>>) {
+        if self.info.local.is_none() {
+            let _ = tx.send(Err(Error::Unsupported("the interface offers no local device management")));
+
+            return;
+        }
+
+        let confirmation = frame.first().and_then(|&code| CemiMessageCode::from(code).to_confirmation());
+
+        let (Some(confirmation), Some(addressing)) = (confirmation, frame.get(1..5)) else {
+            let _ = tx.send(Err(Error::Unsupported("not a local device management request")));
+
+            return;
+        };
+
+        let addressing = addressing.try_into().expect("four octets were taken");
+
+        match self.connector.send_cemi(&frame).await {
+            Ok(()) => {
+                self.pending = Some(Pending::Local(LocalExchange {
+                    confirmation,
+                    addressing,
+                    request: frame,
+                    deadline: Instant::now() + LOCAL_RESPONSE_TIMEOUT,
+                    tx,
+                }));
+            }
+            Err(error) => drop(tx.send(Err(error))),
+        }
+    }
+
+    /// Complete the pending local request with `cemi`, if it is the
+    /// confirmation that answers it. Returns whether it was.
+    fn complete_local(&mut self, cemi: &[u8]) -> bool {
+        let Some(Pending::Local(exchange)) = &self.pending else {
+            return false;
+        };
+
+        let code = cemi.first().map(|&code| CemiMessageCode::from(code));
+        if code != Some(exchange.confirmation) || cemi.get(1..5) != Some(&exchange.addressing[..]) {
+            return false;
+        }
+
+        let Some(Pending::Local(exchange)) = self.pending.take() else {
+            unreachable!("the pending local request was just matched");
+        };
+
+        self.note_local_address_write(&exchange.request, cemi);
+
+        let _ = exchange.tx.send(Ok(cemi.to_vec()));
+        true
+    }
+
+    /// Follow a confirmed write of one half of the interface's individual
+    /// address (device object PID 57 or 58): every frame after it is sent
+    /// from the new address, and the handles report it.
+    fn note_local_address_write(&mut self, request: &[u8], confirmation: &[u8]) {
+        const SUBNET: u8 = 57;
+        const DEVICE: u8 = 58;
+
+        // M_PropWrite.req, device object (type 0) instance 1, then the
+        // count nibble and start index, then the one octet written.
+        let ([0xF6, 0x00, 0x00, 0x01, property, _, _, octet], Some(counted)) = (request, confirmation.get(5)) else {
+            return;
+        };
+
+        // A refused write counts no element (03/06/03 §4.1.7.3.7).
+        if counted >> 4 == 0 {
+            return;
+        }
+
+        let mut address = self.info.assigned_address.0;
+
+        match *property {
+            SUBNET => address[0] = *octet,
+            DEVICE => address[1] = *octet,
+            _ => return,
+        }
+
+        let address = IndividualAddress(address);
+
+        if address != self.info.assigned_address {
+            log::info!("the interface now sends from {address} (was {})", self.info.assigned_address);
+            self.info.assigned_address = address;
+            self.address.set(address);
+        }
+    }
+
     /// End the connectionless secure session and any sync it started.
     fn close_connectionless(&mut self) {
         self.connectionless = None;
@@ -955,8 +1099,14 @@ impl<C: KnxConnector> BusTask<C> {
         };
 
         let msg_code = CemiMessageCode::from(code);
+
+        if self.complete_local(cemi) {
+            return Ok(());
+        }
+
         if !matches!(msg_code, CemiMessageCode::LDataCon | CemiMessageCode::LDataInd) {
             log::trace!("Ignoring cEMI {}", msg_code);
+
             return Ok(());
         }
 
@@ -964,6 +1114,7 @@ impl<C: KnxConnector> BusTask<C> {
         // it is dropped and that request runs into its own timeout.
         let Ok(internal) = frames::cemi_to_internal(cemi) else {
             log::debug!("Ignoring malformed cEMI {msg_code}: {cemi:02X?}");
+
             return Ok(());
         };
 
@@ -2031,6 +2182,13 @@ impl<C: KnxConnector> BusTask<C> {
                     let _ = tx.send(Ok(collected));
                 } else {
                     self.pending = Some(Pending::Scan { matcher, deadline, collected, tx });
+                }
+            }
+            Some(Pending::Local(exchange)) => {
+                if now >= exchange.deadline {
+                    let _ = exchange.tx.send(Err(Error::Timeout));
+                } else {
+                    self.pending = Some(Pending::Local(exchange));
                 }
             }
             Some(Pending::TlRequest(exchange)) => {

@@ -691,6 +691,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         if app.operations().assignment_prompt_active() {
             match code {
                 KeyCode::Char('s') | KeyCode::Char('S') => app.operations_mut().use_serial_number_for_assignment(),
+                KeyCode::Char('i') | KeyCode::Char('I') => app.operations_mut().switch_interface_for_assignment(),
                 KeyCode::Esc | KeyCode::Char('q') => app.operations_mut().cancel_assignment_prompt(),
                 _ => {}
             }

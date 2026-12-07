@@ -2418,11 +2418,12 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
         // current task and the optional programming-button prompt.
         let task_rows = chunks[0].height as usize;
         let mut lines: Vec<Line> = Vec::new();
-        let prompt_rows =
-            download.assignment_prompt.map_or(0, |prompt| 1 + usize::from(prompt.serial_number.is_some()))
-                + download.access_key_prompt.as_ref().map_or(0, |prompt| 2 + usize::from(prompt.error.is_some()))
-                + download.certificate_prompt.as_ref().map_or(0, |prompt| 2 + usize::from(prompt.error.is_some()))
-                + download.question_prompt.as_ref().map_or(0, |_| 2);
+        let prompt_rows = download
+            .assignment_prompt
+            .map_or(0, |prompt| 1 + usize::from(prompt.serial_number.is_some()) + usize::from(prompt.interface))
+            + download.access_key_prompt.as_ref().map_or(0, |prompt| 2 + usize::from(prompt.error.is_some()))
+            + download.certificate_prompt.as_ref().map_or(0, |prompt| 2 + usize::from(prompt.error.is_some()))
+            + download.question_prompt.as_ref().map_or(0, |_| 2);
         let history = task_rows.saturating_sub(1 + prompt_rows);
 
         for label in download.past.iter().rev().take(history).rev() {
@@ -2463,6 +2464,13 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
                     ),
                     Span::styled("  — press s to use it instead", Style::default().fg(Color::Cyan)),
                 ]));
+            }
+
+            if prompt.interface {
+                lines.push(Line::from(Span::styled(
+                    "    No button on the USB interface? Press i to put it into programming mode.",
+                    Style::default().fg(Color::Cyan),
+                )));
             }
         }
 
@@ -2550,9 +2558,17 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
         }
         (None, _) if download.question_prompt.is_some() => "y: yes, go on | n/Esc: decline",
         (None, DeviceOperation::Programming)
+            if download.assignment_prompt.is_some_and(|prompt| prompt.serial_number.is_some() && prompt.interface) =>
+        {
+            "s: use shown serial | i: interface into programming mode | Esc: cancel assignment"
+        }
+        (None, DeviceOperation::Programming)
             if download.assignment_prompt.is_some_and(|prompt| prompt.serial_number.is_some()) =>
         {
             "s: use shown serial | Esc: cancel assignment"
+        }
+        (None, DeviceOperation::Programming) if download.assignment_prompt.is_some_and(|prompt| prompt.interface) => {
+            "i: interface into programming mode | Esc: cancel assignment"
         }
         (None, DeviceOperation::Programming) if download.assignment_prompt.is_some() => {
             "waiting for programming button | Esc: cancel assignment"

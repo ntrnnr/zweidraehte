@@ -75,6 +75,12 @@ struct Args {
     /// its serial number, and keeps everything else it holds
     #[arg(long, global = true)]
     unload_conflicting_device: bool,
+    /// Where a load waits for a programming button, put the USB interface
+    /// itself into programming mode instead, for an interface that has no
+    /// button. The interface is then the device addressed; it leaves
+    /// programming mode again when the wait ends
+    #[arg(long, global = true)]
+    interface_programming_mode: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -645,6 +651,7 @@ async fn main() -> Result<()> {
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
                 unload_conflicting_device: args.unload_conflicting_device,
+                interface_programming_mode: args.interface_programming_mode,
                 dump_blobs: None,
             })
             .await
@@ -664,6 +671,7 @@ async fn main() -> Result<()> {
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
                 unload_conflicting_device: args.unload_conflicting_device,
+                interface_programming_mode: args.interface_programming_mode,
                 dump_blobs: dump_blobs.as_deref(),
             })
             .await
@@ -683,6 +691,7 @@ async fn main() -> Result<()> {
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
                 unload_conflicting_device: args.unload_conflicting_device,
+                interface_programming_mode: args.interface_programming_mode,
                 dump_blobs: dump_blobs.as_deref(),
             })
             .await
@@ -699,6 +708,7 @@ async fn main() -> Result<()> {
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
                 unload_conflicting_device: args.unload_conflicting_device,
+                interface_programming_mode: args.interface_programming_mode,
                 reading: false,
             };
 
@@ -715,6 +725,7 @@ async fn main() -> Result<()> {
                 accept_unexpected_key: false,
                 accept_replacement: false,
                 unload_conflicting_device: false,
+                interface_programming_mode: false,
                 reading: false,
             };
             run_reset(store, args.master_data.as_deref(), &args.target, &args.security, &device, observer).await
@@ -728,6 +739,7 @@ async fn main() -> Result<()> {
                 accept_unexpected_key: false,
                 accept_replacement: false,
                 unload_conflicting_device: false,
+                interface_programming_mode: false,
                 reading: true,
             };
 
@@ -755,6 +767,7 @@ async fn main() -> Result<()> {
                 accept_unexpected_key: false,
                 accept_replacement: false,
                 unload_conflicting_device: false,
+                interface_programming_mode: false,
                 reading: true,
             };
             run_info(store, args.master_data.as_deref(), &args.target, &args.security, &device, observer).await
@@ -768,6 +781,7 @@ async fn main() -> Result<()> {
                 accept_unexpected_key: false,
                 accept_replacement: false,
                 unload_conflicting_device: false,
+                interface_programming_mode: false,
                 reading: true,
             };
 
@@ -1380,6 +1394,7 @@ struct ProgrammingRun<'a> {
     accept_unexpected_key: bool,
     accept_replacement: bool,
     unload_conflicting_device: bool,
+    interface_programming_mode: bool,
     dump_blobs: Option<&'a Path>,
 }
 
@@ -1404,6 +1419,7 @@ async fn run_programming(
         accept_unexpected_key,
         accept_replacement,
         unload_conflicting_device,
+        interface_programming_mode,
         dump_blobs,
     } = run;
     let (selected, selection) = programming_selection(device, affected, all, operation)
@@ -1489,6 +1505,7 @@ async fn run_programming(
             accept_unexpected_key,
             accept_replacement,
             unload_conflicting_device,
+            interface_programming_mode,
             reading: false,
         })
         .await;
@@ -1536,6 +1553,9 @@ struct ProgressPrinter {
     /// `--unload-conflicting-device`: a device answering at the address
     /// another one is to get is moved out of the way.
     unload_conflicting_device: bool,
+    /// `--interface-programming-mode`: the wait for a programming button
+    /// puts the tool's own interface into programming mode.
+    interface_programming_mode: bool,
     /// The task reads the device instead of loading it, which is what
     /// its start line says then.
     reading: bool,
@@ -1569,6 +1589,14 @@ impl ProgrammingObserver for ProgressPrinter {
         address: IndividualAddress,
         waited: Duration,
     ) -> ProgrammingModeWait {
+        // The interface is switched once; the wait then goes on as for a
+        // button, until the scan finds it or the time is up.
+        if waited.is_zero() && self.interface_programming_mode {
+            println!("{device}: putting the interface into programming mode to give it {address}");
+
+            return ProgrammingModeWait::SwitchInterface;
+        }
+
         if waited.is_zero() {
             println!(
                 "{device}: press the programming button to give it {address} (waiting {} s)",
@@ -1941,15 +1969,20 @@ async fn run_interface_address(
 ) -> Result<()> {
     let target = require_target(target, security).context("while attempting to select the interface")?;
 
-    let BusTarget::Usb(selector) = &target else {
+    if !matches!(target, BusTarget::Usb(_)) {
         anyhow::bail!(
             "only a USB interface is given its address locally; load a KNX/IP interface as the device it is, through its tunnel"
         );
-    };
+    }
 
-    let previous = zweidraehte_client::readdress_usb_interface(selector, address)
-        .await
-        .context("while attempting to write the interface's address")?;
+    let bus = zweidraehte_client::KnxBus::connect(&target).await.context("while attempting to open the interface")?;
+    let previous = bus.assigned_address();
+
+    // The interface is closed whatever became of the write.
+    let written = bus.set_interface_address(address).await;
+    let closed = bus.disconnect().await;
+    written.context("while attempting to write the interface's address")?;
+    closed.context("while attempting to close the interface")?;
     println!("interface readdressed from {previous} to {address}");
 
     Ok(())
@@ -2558,11 +2591,40 @@ mod tests {
                 accept_unexpected_key: false,
                 accept_replacement: false,
                 unload_conflicting_device: decided,
+                interface_programming_mode: false,
                 reading: false,
             };
 
             assert_eq!(observer.unload_conflicting_device(&device, address).await, decided);
         }
+    }
+
+    #[tokio::test]
+    async fn the_interface_is_switched_into_programming_mode_once_where_asked() {
+        let device = ProjectDeviceId::new("usb").expect("literal is an identifier");
+        let address = IndividualAddress::new(1, 1, 250);
+        let mut observer = ProgressPrinter {
+            programming_mode_wait: PROGRAMMING_MODE_WAIT,
+            access_key: None,
+            device_certificate: None,
+            accept_unexpected_key: false,
+            accept_replacement: false,
+            unload_conflicting_device: false,
+            interface_programming_mode: true,
+            reading: false,
+        };
+
+        assert_eq!(
+            observer.awaiting_programming_mode(&device, address, Duration::ZERO).await,
+            ProgrammingModeWait::SwitchInterface
+        );
+        assert_eq!(
+            observer.awaiting_programming_mode(&device, address, Duration::from_secs(1)).await,
+            ProgrammingModeWait::Continue
+        );
+        assert!(
+            Args::try_parse_from(["knx-loader", "--usb", "address", "usb", "--interface-programming-mode"]).is_ok()
+        );
     }
 
     #[tokio::test]
@@ -2580,6 +2642,7 @@ mod tests {
             accept_unexpected_key: false,
             accept_replacement: false,
             unload_conflicting_device: false,
+            interface_programming_mode: false,
             reading: false,
         };
 

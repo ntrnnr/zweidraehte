@@ -20,8 +20,9 @@ use zweidraehte_proto::address::IndividualAddress;
 use super::{LoadCallbacks, LoadError, LoadRequest, ProgrammingModeWait};
 use crate::DeviceProfile;
 use crate::access::{
-    AccessErrorKind, Credential, DeviceManagement, IpDomainAddress, NetworkConfiguration, ObjectSelector,
-    OpenMediumDomainAddress, ProgrammingModeDevice, ProgrammingModeScan, SerialDomainAddress,
+    AccessErrorKind, Credential, DeviceManagement, IpDomainAddress, LocalConnection, LocalInterface,
+    NetworkConfiguration, ObjectSelector, OpenMediumDomainAddress, ProgrammingModeDevice, ProgrammingModeScan,
+    SerialDomainAddress,
 };
 use crate::options::DownloadOptions;
 use crate::path::{
@@ -62,6 +63,13 @@ pub(super) struct Addressed {
     /// The key a system-broadcast synchronisation proved before the
     /// address was written; the address session runs under it.
     pub key: Option<[u8; 16]>,
+    /// Whether the device is the tool's own interface, addressed through
+    /// its local management. No address session runs for it: there is no
+    /// connection over the bus to the interface itself.
+    pub local: bool,
+    /// Whether direct local management refused the requested configuration. The load
+    /// continues after a refusal.
+    pub local_refused: bool,
 }
 
 /// How the device was found: by its serial number, or at the address it
@@ -71,6 +79,8 @@ struct Found {
     serial: Option<[u8; 6]>,
     domain: Option<OpenMediumDomainAddress>,
     waited: Duration,
+    /// Whether the device in programming mode is the tool's own interface.
+    local: bool,
 }
 
 /// What the couplers on the way are opened for while the device's network
@@ -183,7 +193,13 @@ async fn unload_conflicting_device<D: DeviceManagement, N: NetworkConfiguration>
 /// `supplied_fdsk` takes the FDSK the caller handed over for the device,
 /// where it had to and the device answered under it; `replaced` the keys
 /// of a device that replaces the one the project loaded.
-// TODO: the local device of a USB interface.
+///
+/// The tool's own interface is a device too. On a connection to it as a
+/// device (local mode), it is the device loaded, and it is given its
+/// address and RF domain through its local management without a search.
+/// Through an interface whose programming mode can be read, the search
+/// asks the interface too, and an interface found in programming mode is
+/// addressed locally as well.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     device: &mut D,
@@ -200,6 +216,30 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
     let target = request.device.individual_address;
     let requirements = broadcasts.requirements;
     let form = requirements.local_form();
+
+    // On a connection to the interface as a device, the interface is the
+    // device loaded: nothing is searched for, and nothing goes over a bus.
+    let interface = network.local_interface();
+    if let Some(interface) = interface.filter(|interface| interface.connection == LocalConnection::Local) {
+        // A write the interface refuses leaves the address unloaded, and
+        // the load goes on with the device where it is: the connection to
+        // it does not depend on its address.
+        let taken = configure_locally(network, &request, interface).await.is_ok();
+        state.individual_address_loaded |= taken;
+
+        return Ok(Addressed { serial: interface.serial, key: None, local: true, local_refused: !taken });
+    }
+
+    // The interface the tool sends through keeps its address: a device
+    // given the same one could not be told apart from it. Only an
+    // interface that can say whether it is in programming mode may be the
+    // device looked for, and then only where it is that device.
+    let interface_address = interface.map(|interface| interface.address).or(device.interface_address());
+
+    let interface_searchable = interface.filter(|interface| interface.programming_mode_readable);
+    if interface_address == Some(target) && interface_searchable.is_none() {
+        return Err(LoadError::AddressOfInterface { address: target });
+    }
 
     // The address is checked first, while the user may still be on the
     // way to the device, unless the device is known to be the one there.
@@ -226,6 +266,7 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
             serial: Some(serial),
             domain: None,
             waited: Duration::ZERO,
+            local: false,
         },
         // Serial numbers are read in programming mode from a
         // secure-capable device, to synchronise with it by its serial
@@ -242,7 +283,18 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
                 ProgrammingModeScan::Address
             };
 
-            await_programming_mode(device, network, way, target, known_serial, scan, form, callbacks).await?
+            await_programming_mode(
+                device,
+                network,
+                way,
+                target,
+                known_serial,
+                scan,
+                form,
+                interface_searchable,
+                callbacks,
+            )
+            .await?
         }
     };
 
@@ -250,9 +302,7 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
         occupied = network.is_present(target).await?;
     }
 
-    // The interface the tool sends through keeps its address: a device
-    // given the same one could not be told apart from it.
-    if device.interface_address() == Some(target) {
+    if !found.local && interface_address == Some(target) {
         return Err(LoadError::AddressOfInterface { address: target });
     }
 
@@ -271,6 +321,23 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
         {
             return Err(LoadError::AddressOccupied { address: target });
         }
+    }
+
+    // The interface found in programming mode takes its domain and address
+    // locally; the bus never carries them to it.
+    if found.local {
+        way.found(device).await?;
+
+        let interface = interface_searchable.expect("only a searchable interface is found locally");
+        configure_locally(network, &request, interface).await?;
+
+        if let Some(serial) = found.serial {
+            state.serial_number = Some(serial);
+        }
+
+        state.individual_address_loaded = true;
+
+        return Ok(Addressed { serial: found.serial, key: None, local: true, local_refused: false });
     }
 
     // A secure-capable device found by its serial number is synchronised
@@ -439,7 +506,30 @@ pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration
 
     state.individual_address_loaded = true;
 
-    Ok(Addressed { serial: found.serial, key })
+    Ok(Addressed { serial: found.serial, key, local: false, local_refused: false })
+}
+
+/// Use local management to set the interface's RF domain and individual address.
+/// Skip writes for values already configured.
+async fn configure_locally<N: NetworkConfiguration>(
+    network: &mut N,
+    request: &LoadRequest<'_>,
+    interface: LocalInterface,
+) -> Result<(), LoadError> {
+    let target = request.device.individual_address;
+
+    // The domain first, as on the bus: the address belongs to the domain.
+    if let Some(DomainAddress::Rf(domain)) = request.device.topology.domain_address
+        && network.local_rf_domain().await? != Some(domain)
+    {
+        network.write_local_rf_domain(domain).await?;
+    }
+
+    if interface.address != target {
+        network.write_local_address(target).await?;
+    }
+
+    Ok(())
 }
 
 /// The domains of the device, as far as the provider describes them: its
@@ -555,7 +645,55 @@ async fn await_programming_mode<D: DeviceManagement, N: NetworkConfiguration, C:
     known_serial: Option<[u8; 6]>,
     scan: ProgrammingModeScan,
     form: BroadcastForm,
+    interface: Option<LocalInterface>,
     callbacks: &mut C,
+) -> Result<Found, LoadError> {
+    let mut switched = false;
+    let found = scan_for_programming_mode(
+        device,
+        network,
+        way,
+        target,
+        known_serial,
+        scan,
+        form,
+        interface,
+        callbacks,
+        &mut switched,
+    )
+    .await;
+
+    // An interface the tool put into programming mode is taken out of it
+    // again however the wait ended, as a device is once its button has
+    // done its work. Its local writes do not need the mode. A found
+    // interface that refuses is an error; after a failed wait the first
+    // error is the one reported, and the interface leaves programming
+    // mode at its next reset at the latest (03/05/01 §4.3.5).
+    if switched {
+        let cleared = network.write_local_programming_mode(false).await;
+
+        if found.is_ok() {
+            cleared?;
+        }
+    }
+
+    found
+}
+
+/// The rounds of [`await_programming_mode`]. `switched` tells it whether
+/// the tool put its interface into programming mode on the way.
+#[allow(clippy::too_many_arguments)]
+async fn scan_for_programming_mode<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
+    device: &mut D,
+    network: &mut N,
+    way: &mut crate::access::RfWay,
+    target: IndividualAddress,
+    known_serial: Option<[u8; 6]>,
+    scan: ProgrammingModeScan,
+    form: BroadcastForm,
+    interface: Option<LocalInterface>,
+    callbacks: &mut C,
+    switched: &mut bool,
 ) -> Result<Found, LoadError> {
     let scan_ms = u32::try_from(PROGRAMMING_MODE_SCAN.as_millis()).expect("one scan is shorter than 49 days");
     let mut waited = Duration::ZERO;
@@ -569,7 +707,20 @@ async fn await_programming_mode<D: DeviceManagement, N: NetworkConfiguration, C:
                 })?;
                 let current = network.address_of_serial(serial).await?.ok_or(LoadError::DeviceNotFound { serial })?;
 
-                return Ok(Found { current, serial: Some(serial), domain: None, waited });
+                return Ok(Found { current, serial: Some(serial), domain: None, waited, local: false });
+            }
+            // Only an interface whose programming mode the scan reads can
+            // be found in it (AN203 §2.5.1.1 makes the local write of
+            // PID_PROGMODE mandatory for such an interface).
+            ProgrammingModeWait::SwitchInterface => {
+                if interface.is_none() {
+                    return Err(LoadError::Unsupported(
+                        "putting an interface into programming mode that the tool cannot ask for it".into(),
+                    ));
+                }
+
+                *switched = true;
+                network.write_local_programming_mode(true).await?;
             }
             ProgrammingModeWait::Stop => return Err(LoadError::NoDeviceInProgrammingMode),
             ProgrammingModeWait::Cancel => return Err(LoadError::ProgrammingModeWaitCancelled),
@@ -594,11 +745,29 @@ async fn await_programming_mode<D: DeviceManagement, N: NetworkConfiguration, C:
             }
         }
 
+        // The interface answers no scan through itself; it is asked for its
+        // programming mode locally, and counts as one more device found.
+        // A read that fails counts as not in programming mode.
+        let local = match interface {
+            Some(interface) if network.local_programming_mode().await.unwrap_or(false) => Some(interface),
+            _ => None,
+        };
+
+        if let Some(interface) = local {
+            devices.push(ProgrammingModeDevice { address: interface.address, serial: interface.serial, domain: None });
+        }
+
         match <[ProgrammingModeDevice; 1]>::try_from(devices) {
             Ok([found]) => {
                 way.answered();
 
-                return Ok(Found { current: found.address, serial: found.serial, domain: found.domain, waited });
+                return Ok(Found {
+                    current: found.address,
+                    serial: found.serial,
+                    domain: found.domain,
+                    waited,
+                    local: local.is_some(),
+                });
             }
             Err(devices) if devices.is_empty() => {
                 waited += PROGRAMMING_MODE_SCAN;

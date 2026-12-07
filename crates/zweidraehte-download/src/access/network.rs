@@ -39,6 +39,38 @@ impl ProgrammingModeDevice {
     }
 }
 
+/// Local interface identity and management capabilities.
+///
+/// An interface has an individual address, a serial number and, on RF, a
+/// domain address like any device, and a project may hold it as one of
+/// its devices. It is the one device the tool cannot reach over the bus it
+/// opens through it, so what it holds is read and written through its
+/// local management instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalInterface {
+    /// The address the interface sends from.
+    pub address: IndividualAddress,
+    /// Interface serial number, if available.
+    pub serial: Option<[u8; 6]>,
+    /// Whether it answers a local read of its programming mode. Only then
+    /// can a search for the device in programming mode find the interface.
+    pub programming_mode_readable: bool,
+    /// Scope of the tool's connection.
+    pub connection: LocalConnection,
+}
+
+/// Whether the connection reaches the interface itself or the bus behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalConnection {
+    /// The bus behind the interface: frames go through it. The interface
+    /// itself answers its local management alone.
+    LinkLayer,
+    /// The interface as a device: the connection is to it (a USB
+    /// interface in local mode, a KNXnet/IP device management
+    /// connection), and every service of a load goes to it.
+    Local,
+}
+
 /// Broadcast address services on the bus the device is on, the couplers
 /// between the tool and that bus, and services on the device's secure
 /// peers.
@@ -146,4 +178,48 @@ pub trait NetworkConfiguration {
         key: [u8; 16],
         serial: Option<[u8; 6]>,
     ) -> AccessResult<u64>;
+
+    /// The interface the tool is plugged into, where it offers local
+    /// management. The default has none: the interface is then never the
+    /// device a load looks for.
+    fn local_interface(&self) -> Option<LocalInterface> {
+        None
+    }
+
+    /// Whether the interface itself is in programming mode. Asked only of
+    /// an interface whose programming mode is readable.
+    async fn local_programming_mode(&mut self) -> AccessResult<bool> {
+        Ok(false)
+    }
+
+    /// Put the interface itself into programming mode, or take it out.
+    /// The default has no interface to switch.
+    async fn write_local_programming_mode(&mut self, on: bool) -> AccessResult<()> {
+        let _ = on;
+        Err(super::AccessError::new(super::AccessErrorKind::Failed, "the interface offers no local management"))
+    }
+
+    /// RF domain address of the local interface, if available.
+    async fn local_rf_domain(&mut self) -> AccessResult<Option<[u8; 6]>> {
+        Ok(None)
+    }
+
+    /// Write the local interface's individual address. Subsequent tool frames use it
+    /// as their source.
+    async fn write_local_address(&mut self, address: IndividualAddress) -> AccessResult<()> {
+        Err(no_local_interface(address))
+    }
+
+    /// Write the RF domain address through the interface's local management service.
+    async fn write_local_rf_domain(&mut self, domain: [u8; 6]) -> AccessResult<()> {
+        let _ = domain;
+        Err(super::AccessError::new(super::AccessErrorKind::Failed, "the interface offers no local management"))
+    }
+}
+
+fn no_local_interface(address: IndividualAddress) -> super::AccessError {
+    super::AccessError::new(
+        super::AccessErrorKind::Failed,
+        format!("the interface offers no local management to take {address}"),
+    )
 }

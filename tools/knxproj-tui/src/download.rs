@@ -150,6 +150,9 @@ pub enum DownloadMsg {
     Data(u64, u64),
     AwaitingProgrammingMode {
         serial_number: Option<[u8; 6]>,
+        /// The bus runs through a USB interface, which the operator may
+        /// have put into programming mode in place of a button.
+        interface: bool,
     },
     /// The load asks for `device`'s access key: without one the device
     /// grants only `level`. Answer with [`DownloadControl::AccessKey`].
@@ -176,6 +179,9 @@ pub enum DownloadMsg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadControl {
     UseSerialNumber,
+    /// Put the USB interface into programming mode, for an interface
+    /// without a programming button.
+    SwitchInterface,
     Cancel,
     /// The operator's answer to an access-key request; `None` declines.
     AccessKey(Option<u32>),
@@ -333,6 +339,7 @@ async fn run_device_task(mut job: DeviceTaskJob, tx: &Sender<DownloadMsg>) -> Re
             tx,
             control: Some(&mut job.control),
             serial_number: None,
+            interface: false,
         })
         .await;
 
@@ -614,7 +621,12 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
 
     stage("Connecting to the bus");
 
-    let mut progress = WorkerProgress { tx, control: Some(&mut job.control), serial_number: assignment_serial };
+    // Only a USB interface is reached through local management while the
+    // load runs over the bus behind it; a device management connection
+    // loads its device without a wait.
+    let interface = matches!(job.target, BusTarget::Usb(_));
+    let mut progress =
+        WorkerProgress { tx, control: Some(&mut job.control), serial_number: assignment_serial, interface };
     let execution = programming
         .execute(|security| KnxBus::builder().with_security(security).connect(&job.target), &mut progress)
         .await;
@@ -643,6 +655,7 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
 fn programming_mode_decision(
     control: &mut UnboundedReceiver<DownloadControl>,
     serial_number: Option<[u8; 6]>,
+    interface: bool,
     waited: Duration,
 ) -> ProgrammingModeWait {
     loop {
@@ -650,9 +663,11 @@ fn programming_mode_decision(
             Ok(DownloadControl::UseSerialNumber) if serial_number.is_some() => {
                 return ProgrammingModeWait::UseSerialNumber;
             }
+            Ok(DownloadControl::SwitchInterface) if interface => return ProgrammingModeWait::SwitchInterface,
             // Answers left over from an earlier prompt.
             Ok(
                 DownloadControl::UseSerialNumber
+                | DownloadControl::SwitchInterface
                 | DownloadControl::AccessKey(_)
                 | DownloadControl::Certificate(_)
                 | DownloadControl::Answer(_),
@@ -677,7 +692,10 @@ async fn question_decision(control: &mut UnboundedReceiver<DownloadControl>) -> 
             // A serial-number shortcut or an access key left over from an
             // earlier prompt.
             Some(
-                DownloadControl::UseSerialNumber | DownloadControl::AccessKey(_) | DownloadControl::Certificate(_),
+                DownloadControl::UseSerialNumber
+                | DownloadControl::SwitchInterface
+                | DownloadControl::AccessKey(_)
+                | DownloadControl::Certificate(_),
             ) => {}
         }
     }
@@ -730,6 +748,7 @@ async fn run_unload(mut job: UnloadJob, tx: &Sender<DownloadMsg>) -> Result<Down
             tx,
             control: Some(&mut job.control),
             serial_number: None,
+            interface: false,
         })
         .await;
 
@@ -749,6 +768,9 @@ struct WorkerProgress<'a> {
     control: Option<&'a mut UnboundedReceiver<DownloadControl>>,
     /// The serial number the operator may switch to.
     serial_number: Option<[u8; 6]>,
+    /// Whether the operator may put the bus's USB interface into
+    /// programming mode.
+    interface: bool,
 }
 
 impl WorkerProgress<'_> {
@@ -791,7 +813,9 @@ impl ProgrammingObserver for WorkerProgress<'_> {
                 Some(DownloadControl::Cancel) | None => return None,
                 // A serial-number shortcut or an answer left over from an
                 // earlier prompt.
-                Some(DownloadControl::UseSerialNumber | DownloadControl::Answer(_)) => {}
+                Some(
+                    DownloadControl::UseSerialNumber | DownloadControl::SwitchInterface | DownloadControl::Answer(_),
+                ) => {}
             }
         }
     }
@@ -807,8 +831,12 @@ impl ProgrammingObserver for WorkerProgress<'_> {
                 Some(DownloadControl::Certificate(fdsk)) => return fdsk,
                 Some(DownloadControl::Cancel) | None => return None,
                 // Answers left over from an earlier prompt.
-                Some(DownloadControl::UseSerialNumber | DownloadControl::AccessKey(_) | DownloadControl::Answer(_)) => {
-                }
+                Some(
+                    DownloadControl::UseSerialNumber
+                    | DownloadControl::SwitchInterface
+                    | DownloadControl::AccessKey(_)
+                    | DownloadControl::Answer(_),
+                ) => {}
             }
         }
     }
@@ -845,10 +873,13 @@ impl ProgrammingObserver for WorkerProgress<'_> {
         };
 
         if waited.is_zero() {
-            let _ = self.tx.send(DownloadMsg::AwaitingProgrammingMode { serial_number: self.serial_number });
+            let _ = self.tx.send(DownloadMsg::AwaitingProgrammingMode {
+                serial_number: self.serial_number,
+                interface: self.interface,
+            });
         }
 
-        programming_mode_decision(control, self.serial_number, waited)
+        programming_mode_decision(control, self.serial_number, self.interface, waited)
     }
 }
 
@@ -1007,7 +1038,7 @@ mod tests {
         control.send(DownloadControl::UseSerialNumber).expect("control receiver remains alive");
         control.send(DownloadControl::Cancel).expect("control receiver remains alive");
 
-        assert_eq!(programming_mode_decision(&mut receiver, None, Duration::ZERO), ProgrammingModeWait::Cancel);
+        assert_eq!(programming_mode_decision(&mut receiver, None, false, Duration::ZERO), ProgrammingModeWait::Cancel);
     }
 
     #[test]
@@ -1015,17 +1046,41 @@ mod tests {
         let (control, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let serial = Some([0, 0xFA, 0, 0, 0, 1]);
 
-        assert_eq!(programming_mode_decision(&mut receiver, serial, Duration::ZERO), ProgrammingModeWait::Continue);
         assert_eq!(
-            programming_mode_decision(&mut receiver, serial, PROGRAMMING_MODE_TIMEOUT),
+            programming_mode_decision(&mut receiver, serial, false, Duration::ZERO),
+            ProgrammingModeWait::Continue
+        );
+        assert_eq!(
+            programming_mode_decision(&mut receiver, serial, false, PROGRAMMING_MODE_TIMEOUT),
             ProgrammingModeWait::Stop
         );
 
         control.send(DownloadControl::UseSerialNumber).expect("control receiver remains alive");
 
         assert_eq!(
-            programming_mode_decision(&mut receiver, serial, Duration::from_secs(3)),
+            programming_mode_decision(&mut receiver, serial, false, Duration::from_secs(3)),
             ProgrammingModeWait::UseSerialNumber
+        );
+    }
+
+    #[test]
+    fn the_wait_switches_the_interface_only_where_it_offers_it() {
+        let (control, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        // Through a tunnel the key does nothing.
+        control.send(DownloadControl::SwitchInterface).expect("control receiver remains alive");
+
+        assert_eq!(
+            programming_mode_decision(&mut receiver, None, false, Duration::ZERO),
+            ProgrammingModeWait::Continue
+        );
+
+        // Through a USB interface it switches the interface.
+        control.send(DownloadControl::SwitchInterface).expect("control receiver remains alive");
+
+        assert_eq!(
+            programming_mode_decision(&mut receiver, None, true, Duration::from_secs(1)),
+            ProgrammingModeWait::SwitchInterface
         );
     }
 

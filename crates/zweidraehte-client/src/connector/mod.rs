@@ -36,7 +36,7 @@ pub use ip_secure::{IpSecureTunnelConnector, SecureCredentials, SecureError, Sec
 pub use ip_tunnel::IpTunnelConnector;
 pub use target::BusTarget;
 #[cfg(feature = "usb")]
-pub use usb::{UsbConnector, UsbSelector, readdress as readdress_usb_interface};
+pub use usb::{UsbConnector, UsbSelector};
 
 /// What the driver learns from a connector once it is open.
 #[derive(Debug, Clone, Copy)]
@@ -54,11 +54,44 @@ pub struct ConnectorInfo {
     /// Whether the bus is reached through KNXnet/IP routing rather than
     /// through an interface.
     pub routing: bool,
+    /// The interface's own local device management, where the connector
+    /// offers it (a USB interface's cEMI server); `None` for tunnelling
+    /// and routing, which carry no local management to the interface.
+    pub local: Option<LocalAccess>,
+}
+
+/// Identity and capabilities obtained through local device management when the
+/// connector opens.
+///
+/// The interface is a KNX device of its own, with an individual address,
+/// a serial number and, on RF, a domain address. A load whose target is
+/// the interface writes them through these local services instead of over
+/// the bus, where the interface cannot address itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LocalAccess {
+    /// Interface serial number from device object PID 11, if available.
+    pub serial: Option<[u8; 6]>,
+    /// Whether the interface answers a local read of its programming mode
+    /// (device object PID 54). Only then can a search for the device in
+    /// programming mode tell whether the interface itself is that device.
+    pub programming_mode_readable: bool,
+}
+
+impl LocalAccess {
+    pub fn new(serial: Option<[u8; 6]>, programming_mode_readable: bool) -> Self {
+        Self { serial, programming_mode_readable }
+    }
 }
 
 impl ConnectorInfo {
     pub fn new(assigned_address: IndividualAddress, max_apdu: u16) -> Self {
-        Self { assigned_address, max_apdu, medium: None, routing: false }
+        Self { assigned_address, max_apdu, medium: None, routing: false, local: None }
+    }
+
+    pub fn with_local(mut self, local: Option<LocalAccess>) -> Self {
+        self.local = local;
+        self
     }
 
     pub fn with_medium(mut self, medium: Option<BusMedium>) -> Self {

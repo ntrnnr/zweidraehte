@@ -19,8 +19,8 @@ use zweidraehte_ets_files::schema::LoadControl;
 use zweidraehte_proto::address::IndividualAddress;
 
 use crate::access::{
-    AccessError, AccessErrorKind, AccessResult, Credential, DeviceManagement, MemorySpace, NetworkConfiguration,
-    ObjectSelector,
+    AccessError, AccessErrorKind, AccessResult, Credential, DeviceManagement, LocalConnection, MemorySpace,
+    NetworkConfiguration, ObjectSelector,
 };
 use crate::build::{BuildError, BuildInput, OnlineFacts};
 use crate::interp::{ExecutionError, PropertyTypes, Session, Target};
@@ -252,6 +252,14 @@ pub enum ProgrammingModeWait {
     /// Find the device by its known serial number instead. A device
     /// without one fails as unsupported.
     UseSerialNumber,
+    /// Put the tool's own interface into programming mode through its
+    /// local management, then go on waiting: the next scan finds it there.
+    /// This is for an interface without a programming button; the
+    /// operator chooses it, as they would press the button. The tool takes
+    /// the interface out of programming mode again when the wait ends.
+    /// Without an interface whose programming mode the tool can read, the
+    /// load fails as unsupported.
+    SwitchInterface,
     /// Give up; the load fails with [`LoadError::NoDeviceInProgrammingMode`].
     Stop,
     /// The user cancelled the wait; the load fails with
@@ -400,6 +408,10 @@ pub enum LoadWarning {
     /// than the device's mask and product data call for. The device's
     /// catalog says why (`QuirkCatalog::reason`).
     QuirkApplied(crate::Quirk),
+    /// On a connection to the tool's own interface as a device, the
+    /// interface refused the address or RF domain it was to take locally.
+    /// The load went on; the address is not recorded as loaded.
+    LocalNetworkConfigurationRefused,
 }
 
 /// Why a load stopped.
@@ -465,6 +477,12 @@ pub enum LoadError {
     /// interface's sending address.
     #[error("{address} is the address of the interface the tool sends through")]
     AddressOfInterface { address: IndividualAddress },
+    /// The device is the tool's own interface, addressed locally through a
+    /// connection to the bus behind it, and the load asks for more than its
+    /// address: that is loaded only over a connection to the interface as
+    /// a device (local mode).
+    #[error("the tool's own interface takes more than its address only over a connection to it as a device")]
+    InterfaceApplicationNeedsLocalConnection,
     /// The device did not report the address written to it.
     #[error("the device did not take address {address}")]
     AddressNotAccepted { address: IndividualAddress },
@@ -810,6 +828,18 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
 
             let addressed = addressed?;
 
+            // The tool's own interface took its address locally. There is
+            // no session over the bus to it: what the address session
+            // does is left to the application stage, which reconciles the
+            // device's security itself where it runs.
+            if addressed.local {
+                if addressed.local_refused {
+                    warnings.push(LoadWarning::LocalNetworkConfigurationRefused);
+                }
+
+                return Ok(None);
+            }
+
             // The address session's connection is the one connection the
             // path does not bound.
             device.bound = false;
@@ -818,8 +848,7 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
             let session = address_session(device, request, state, addressed, keys, callbacks.now(), quirks).await;
 
             device.bound = true;
-
-            session
+            session.map(Some)
         }
         .await;
 
@@ -828,7 +857,20 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
             let _ = network.close_path().await;
         }
 
-        Some(session?)
+        let session = session?;
+
+        // An interface addressed locally through a connection to the bus
+        // behind it cannot be reached as a device over that bus: its
+        // application is loaded only over a connection to it.
+        let interface = network.local_interface();
+        if session.is_none()
+            && interface.is_some_and(|interface| interface.connection == LocalConnection::LinkLayer)
+            && request.options.intersects(DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION)
+        {
+            return Err(LoadError::InterfaceApplicationNeedsLocalConnection);
+        }
+
+        session
     } else {
         None
     };

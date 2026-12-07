@@ -19,7 +19,7 @@ use zweidraehte_proto::messages::apdu::group_value::{
 use zweidraehte_proto::messages::knx::ApciCode;
 
 use self::error::{BusError as Error, BusResult as Result};
-use crate::bus::driver::{BusCommand, BusTask, Commands, LinkCredential, StopCause};
+use crate::bus::driver::{BusCommand, BusTask, Commands, LinkCredential, SharedAddress, StopCause};
 use crate::bus::group::GroupTelegram;
 use crate::connector::{BusTarget, ConnectorInfo, KnxConnector};
 mod error;
@@ -99,6 +99,9 @@ pub struct KnxBus {
     cmd_tx: Commands,
     group_tx: broadcast::Sender<GroupTelegram>,
     info: ConnectorInfo,
+    /// Current bus source address, including changes made by local management.
+    /// `info.assigned_address` records the initial value.
+    address: SharedAddress,
     task: JoinHandle<Result<()>>,
     /// Whether the interface is an RF Multi interface the caller set up
     /// as one ([`Self::set_rf_multi_frames`]).
@@ -158,14 +161,17 @@ impl KnxBus {
         let (group_tx, _) = broadcast::channel(GROUP_CHANNEL_CAPACITY);
 
         let stopped = StopCause::default();
-        let task =
-            tokio::spawn(BusTask::new(connector, info, cmd_rx, stopped.clone(), group_tx.clone(), security).run());
+        let address = SharedAddress::new(info.assigned_address);
+        let task = tokio::spawn(
+            BusTask::new(connector, info, address.clone(), cmd_rx, stopped.clone(), group_tx.clone(), security).run(),
+        );
 
         Self {
             instance_id,
             cmd_tx: Commands::new(cmd_tx, stopped),
             group_tx,
             info,
+            address,
             task,
             rf_multi: std::sync::atomic::AtomicBool::new(false),
         }
@@ -176,8 +182,11 @@ impl KnxBus {
     }
 
     /// The individual address this bus access sends from.
+    ///
+    /// That is where the bus opened, unless a local write gave the
+    /// interface another address since ([`Self::set_interface_address`]).
     pub fn assigned_address(&self) -> IndividualAddress {
-        self.info.assigned_address
+        self.address.get()
     }
 
     /// The interface-side maximum APDU length. The effective limit towards
@@ -218,7 +227,7 @@ impl KnxBus {
 
                 let value = *value;
                 frames::build_group_frame(
-                    self.info.assigned_address,
+                    self.assigned_address(),
                     group,
                     ApciCode::GroupValueWrite,
                     GroupValueWriteRequest::SHORT_MSG_LEN,
@@ -226,7 +235,7 @@ impl KnxBus {
                 )
             }
             GroupValueEncoding::Full => frames::build_group_frame(
-                self.info.assigned_address,
+                self.assigned_address(),
                 group,
                 ApciCode::GroupValueWrite,
                 GroupValueWriteRequest::full_msg_len(data.len()),
@@ -242,7 +251,7 @@ impl KnxBus {
     /// (KnxBus::group_events), like any other group traffic.
     pub async fn group_read(&self, group: GroupAddress) -> Result<()> {
         let frame = frames::build_group_frame(
-            self.info.assigned_address,
+            self.assigned_address(),
             group,
             ApciCode::GroupValueRead,
             GroupValueReadRequest::MSG_LEN,
@@ -334,7 +343,7 @@ impl KnxBus {
     /// Network-management operations (NM_*: programming-mode addressing,
     /// scanning, connectionless management).
     pub fn network_management(&self) -> NetworkManagement<'_> {
-        NetworkManagement::new(&self.cmd_tx, self.info.assigned_address)
+        NetworkManagement::new(&self.cmd_tx, self.assigned_address())
     }
 
     // ========================================================================
@@ -437,6 +446,7 @@ pub(crate) mod driver;
 pub(crate) mod frames;
 pub use frames::RfMultiFrames;
 pub(crate) mod group;
+mod local;
 pub(crate) mod management;
 mod network;
 #[cfg(feature = "download")]
@@ -459,7 +469,15 @@ mod scripted {
 
             let instance_id = NEXT_BUS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
             (
-                Self { instance_id, cmd_tx, group_tx, info, task, rf_multi: std::sync::atomic::AtomicBool::new(false) },
+                Self {
+                    instance_id,
+                    cmd_tx,
+                    group_tx,
+                    info,
+                    address: SharedAddress::new(info.assigned_address),
+                    task,
+                    rf_multi: std::sync::atomic::AtomicBool::new(false),
+                },
                 cmd_rx,
             )
         }

@@ -20,7 +20,7 @@ mod network;
 mod reception;
 mod rf_way;
 
-pub use network::{NetworkConfiguration, ProgrammingModeDevice, ProgrammingModeScan};
+pub use network::{LocalConnection, LocalInterface, NetworkConfiguration, ProgrammingModeDevice, ProgrammingModeScan};
 pub(crate) use reception::FastReception;
 pub use rf_way::RfFrames;
 pub(crate) use rf_way::{RfWay, Tool};

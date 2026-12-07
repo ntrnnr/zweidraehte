@@ -71,6 +71,9 @@ pub struct DownloadUi {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssignmentPrompt {
     pub serial_number: Option<[u8; 6]>,
+    /// The USB interface can be put into programming mode instead, for an
+    /// interface without a programming button.
+    pub interface: bool,
 }
 
 /// The access key being entered for a device that refused the stored one.
@@ -222,7 +225,7 @@ impl OperationUi {
                     crate::download::DownloadMsg::Data(done, total) => {
                         download.data = Some((done, total));
                     }
-                    crate::download::DownloadMsg::AwaitingProgrammingMode { serial_number } => {
+                    crate::download::DownloadMsg::AwaitingProgrammingMode { serial_number, interface } => {
                         if let Some(previous) = download.current.take() {
                             download.past.push(previous);
                         }
@@ -230,7 +233,7 @@ impl OperationUi {
                         download.current = Some("Waiting for one device in physical programming mode".into());
                         download.step = (0, 0);
                         download.data = None;
-                        download.assignment_prompt = Some(AssignmentPrompt { serial_number });
+                        download.assignment_prompt = Some(AssignmentPrompt { serial_number, interface });
                     }
                     crate::download::DownloadMsg::AccessKeyRequest { device, level } => {
                         download.access_key_prompt =
@@ -347,6 +350,24 @@ impl OperationUi {
             download.assignment_prompt = None;
             download.current =
                 Some(format!("Selecting device by serial {}", zweidraehte_project::format_serial(&serial)));
+        }
+    }
+
+    /// Put the USB interface into programming mode for the active IA
+    /// assignment prompt: the interface is then the device given the
+    /// address. The prompt stays, as the wait goes on until the scan finds
+    /// the interface.
+    pub fn switch_interface_for_assignment(&mut self) {
+        let Some(download) = &mut self.download else { return };
+        let Some(prompt) = &mut download.assignment_prompt else { return };
+
+        if !prompt.interface {
+            return;
+        }
+
+        if download.control.send(crate::download::DownloadControl::SwitchInterface).is_ok() {
+            prompt.interface = false;
+            download.current = Some("Putting the USB interface into programming mode".into());
         }
     }
 
