@@ -537,7 +537,7 @@ const MANAGEMENT_DESCRIPTOR: u16 = 72;
 pub(crate) const TABLE_REFERENCE: u16 = 7;
 
 /// Interpreter state carried between controls in a single procedure run.
-pub(crate) struct Context<'a, 't, D: DeviceManagement> {
+pub(crate) struct ProcedureRun<'a, 't, D: DeviceManagement> {
     pub(crate) target: &'a mut Target<'t, D>,
     pub(crate) image: &'a mut Image,
     pub(crate) variables: Variables,
@@ -1056,7 +1056,7 @@ impl<D: DeviceManagement> Target<'_, D> {
     /// memory service where the device has it, whatever a frame carries.
     /// It is for single values a task sets outside a load procedure; the
     /// procedure's own writes split, compare and verify in
-    /// `Context::write_memory`.
+    /// `ProcedureRun::write_memory`.
     pub(crate) async fn write_memory(
         &mut self,
         space: crate::access::MemorySpace,
@@ -1113,7 +1113,7 @@ impl<D: DeviceManagement> Target<'_, D> {
         image: &mut Image,
         progress: &mut dyn FnMut(usize, usize, crate::ProcedureStep),
     ) -> Result<Executed, ExecutionError> {
-        let mut context = Context {
+        let mut run = ProcedureRun {
             target: self,
             image,
             variables: Variables::default(),
@@ -1125,72 +1125,68 @@ impl<D: DeviceManagement> Target<'_, D> {
         let length = procedure.controls().len();
 
         for (index, control) in procedure.controls().iter().enumerate() {
-            if control.secure_only() && !context.target.session.is_secure() {
+            if control.secure_only() && !run.target.session.is_secure() {
                 continue;
             }
 
             progress(index, length, crate::ProcedureStep::of(control));
 
-            let Err(failure) = run(&mut context, control).await else { continue };
+            let Err(failure) = run.run_control(control).await else { continue };
 
             let handlers = control.as_record().map(LoadControl::on_errors).unwrap_or_default();
-            if handled(&context, handlers, control, &failure) {
+            if run.handled(handlers, control, &failure) {
                 continue;
             }
 
             return Err(ExecutionError { kind: failure.kind, control: index, message: failure.message });
         }
 
-        Ok(Executed { connection_open: context.target.session.is_connected() })
+        Ok(Executed { connection_open: run.target.session.is_connected() })
     }
 }
 
-/// Whether the control's handlers or the legacy error map absorb `failure`.
-fn handled<D: DeviceManagement>(
-    context: &Context<'_, '_, D>,
-    handlers: &[OnError],
-    control: &Control,
-    failure: &Failure,
-) -> bool {
-    if !handlers.is_empty() {
-        let cause = failure.kind.cause();
+impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
+    /// Whether the control's handlers or the legacy error map absorb `failure`.
+    fn handled(&self, handlers: &[OnError], control: &Control, failure: &Failure) -> bool {
+        if !handlers.is_empty() {
+            let cause = failure.kind.cause();
 
-        return handlers
-            .iter()
-            .find(|handler| Some(handler.cause.as_str()) == cause)
-            .is_some_and(|handler| handler.ignore == Some(true));
+            return handlers
+                .iter()
+                .find(|handler| Some(handler.cause.as_str()) == cause)
+                .is_some_and(|handler| handler.ignore == Some(true));
+        }
+
+        // Without handlers, the procedure's declared tolerances decide: the
+        // first one that covers this control and names the failure.
+        let ExecutionErrorKind::Access(kind) = failure.kind else { return false };
+
+        let indexed_write = match control.as_record() {
+            Some(LoadControl::LdCtrlWriteProp(write)) if write.obj_type.is_none() => Some(write.verify),
+            _ => None,
+        };
+
+        let lookup = |kind: AccessErrorKind| {
+            self.tolerances
+                .iter()
+                .find(|tolerance| {
+                    tolerance.failure == kind
+                        && match tolerance.scope {
+                            ToleranceScope::EveryControl => true,
+                            ToleranceScope::UnverifiedIndexedPropertyWrites => indexed_write == Some(false),
+                        }
+                })
+                .map(|tolerance| tolerance.tolerated)
+        };
+
+        // An index-addressed property write finds a missing property before
+        // it writes. A procedure that tolerates the write being refused means
+        // that case as well.
+        let missing_property = indexed_write.is_some() && kind == AccessErrorKind::ResourceNotFound;
+        lookup(kind)
+            .or_else(|| missing_property.then(|| lookup(AccessErrorKind::WriteProtected)).flatten())
+            .unwrap_or(false)
     }
-
-    // Without handlers, the procedure's declared tolerances decide: the
-    // first one that covers this control and names the failure.
-    let ExecutionErrorKind::Access(kind) = failure.kind else { return false };
-
-    let indexed_write = match control.as_record() {
-        Some(LoadControl::LdCtrlWriteProp(write)) if write.obj_type.is_none() => Some(write.verify),
-        _ => None,
-    };
-
-    let lookup = |kind: AccessErrorKind| {
-        context
-            .tolerances
-            .iter()
-            .find(|tolerance| {
-                tolerance.failure == kind
-                    && match tolerance.scope {
-                        ToleranceScope::EveryControl => true,
-                        ToleranceScope::UnverifiedIndexedPropertyWrites => indexed_write == Some(false),
-                    }
-            })
-            .map(|tolerance| tolerance.tolerated)
-    };
-
-    // An index-addressed property write finds a missing property before
-    // it writes. A procedure that tolerates the write being refused means
-    // that case as well.
-    let missing_property = indexed_write.is_some() && kind == AccessErrorKind::ResourceNotFound;
-    lookup(kind)
-        .or_else(|| missing_property.then(|| lookup(AccessErrorKind::WriteProtected)).flatten())
-        .unwrap_or(false)
 }
 
 /// A failure the procedure declared it tolerates, or one it declared to
@@ -1225,131 +1221,134 @@ fn named_failure(number: u32) -> Option<AccessErrorKind> {
     (number == REFUSED_WRITE).then_some(AccessErrorKind::WriteProtected)
 }
 
-async fn run<D: DeviceManagement>(context: &mut Context<'_, '_, D>, control: &Control) -> Outcome {
-    let Some(record) = control.as_record() else {
-        match control.as_internal() {
-            Some(InternalAction::Tolerate { failure, scope, tolerated }) => {
-                declare(&mut context.tolerances, *scope, *failure, tolerated.then_some(true));
+impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
+    async fn run_control(&mut self, control: &Control) -> Outcome {
+        let Some(record) = control.as_record() else {
+            match control.as_internal() {
+                Some(InternalAction::Tolerate { failure, scope, tolerated }) => {
+                    declare(&mut self.tolerances, *scope, *failure, tolerated.then_some(true));
+                }
+                // The device was just reset to factory data. Where it shows
+                // that it holds that data, the data is known device content.
+                Some(InternalAction::FactoryDataOptimization { erase_code, restored }) => {
+                    if self.holds_factory_data(&restored.proof, *erase_code).await? {
+                        let held =
+                            restored.segments.iter().map(|segment| (*segment.location(), segment.data().to_vec()));
+                        self.held.extend(held);
+                    }
+                }
+                // Reporting a credential is the caller's bookkeeping.
+                _ => {}
             }
-            // The device was just reset to factory data. Where it shows
-            // that it holds that data, the data is known device content.
-            Some(InternalAction::FactoryDataOptimization { erase_code, restored }) => {
-                if memory::holds_factory_data(context, &restored.proof, *erase_code).await? {
-                    let held = restored.segments.iter().map(|segment| (*segment.location(), segment.data().to_vec()));
-                    context.held.extend(held);
+
+            return Ok(());
+        };
+
+        // Every active control but the connection controls needs a connection.
+        if control.is_active() && !control.is_connect() && !control.is_disconnect() {
+            self.target.connect().await?;
+        }
+
+        match record {
+            LoadControl::LdCtrlConnect(_) => {
+                self.target.connect().await?;
+            }
+            LoadControl::LdCtrlDisconnect(_) => self.target.disconnect().await?,
+            // A restarting device drops its connection; the next control
+            // reconnects once the restart time has passed.
+            LoadControl::LdCtrlRestart(_) => {
+                self.target.device.restart().await?;
+                self.target.restarting((self.target.profile.restart_time() / 1000).max(3)).await?;
+            }
+            // Some devices take the master resets that erase links (5) and
+            // parameters (6) as a function of their first application object
+            // instead, and do not restart for it.
+            LoadControl::LdCtrlMasterReset(reset)
+                if reset.channel_number == 0
+                    && matches!(reset.erase_code, 5 | 6)
+                    && self.target.session.quirks.applies(crate::Quirk::MasterResetAsApplicationFunction) =>
+            {
+                let object = ObjectSelector::Index(u16::from(self.target.profile.first_app_object_index()));
+
+                let argument = if reset.erase_code == 5 { 0x10 } else { 0x04 };
+
+                self.target.device.function_property(object, RESET_FUNCTION, &[argument], false).await?;
+                self.target.device.delay(200).await;
+            }
+            LoadControl::LdCtrlMasterReset(reset) => {
+                let seconds = self.target.device.master_reset(reset.erase_code, reset.channel_number).await?;
+                self.target.restarting(u32::from(seconds).max(3)).await?;
+            }
+            LoadControl::LdCtrlDelay(delay) => self.target.device.delay(u32::from(delay.milli_seconds)).await,
+            LoadControl::LdCtrlSetControlVariable(variable) => {
+                let value = variable.value;
+
+                match variable.name.as_str() {
+                    "EnableSegmentWrite" => self.variables.segment_write = value,
+                    // A known switch that no write path consults: setting it
+                    // changes nothing.
+                    "EnableVerifyOnWriteDirect" => {}
+                    "EnableOptimisticWrite" => self.variables.optimistic_write = value,
+                    "EnableMemoryAutoVerify" => self.variables.memory_auto_verify = Some(value),
+                    other => return Err(Failure::unsupported(format!("control variable {other}"))),
                 }
             }
-            // Reporting a credential is the caller's bookkeeping.
-            _ => {}
-        }
-
-        return Ok(());
-    };
-
-    // Every active control but the connection controls needs a connection.
-    if control.is_active() && !control.is_connect() && !control.is_disconnect() {
-        context.target.connect().await?;
-    }
-
-    match record {
-        LoadControl::LdCtrlConnect(_) => {
-            context.target.connect().await?;
-        }
-        LoadControl::LdCtrlDisconnect(_) => context.target.disconnect().await?,
-        // A restarting device drops its connection; the next control
-        // reconnects once the restart time has passed.
-        LoadControl::LdCtrlRestart(_) => {
-            context.target.device.restart().await?;
-            context.target.restarting((context.target.profile.restart_time() / 1000).max(3)).await?;
-        }
-        // Some devices take the master resets that erase links (5) and
-        // parameters (6) as a function of their first application object
-        // instead, and do not restart for it.
-        LoadControl::LdCtrlMasterReset(reset)
-            if reset.channel_number == 0
-                && matches!(reset.erase_code, 5 | 6)
-                && context.target.session.quirks.applies(crate::Quirk::MasterResetAsApplicationFunction) =>
-        {
-            let object = ObjectSelector::Index(u16::from(context.target.profile.first_app_object_index()));
-
-            let argument = if reset.erase_code == 5 { 0x10 } else { 0x04 };
-
-            context.target.device.function_property(object, RESET_FUNCTION, &[argument], false).await?;
-            context.target.device.delay(200).await;
-        }
-        LoadControl::LdCtrlMasterReset(reset) => {
-            let seconds = context.target.device.master_reset(reset.erase_code, reset.channel_number).await?;
-            context.target.restarting(u32::from(seconds).max(3)).await?;
-        }
-        LoadControl::LdCtrlDelay(delay) => context.target.device.delay(u32::from(delay.milli_seconds)).await,
-        LoadControl::LdCtrlSetControlVariable(variable) => {
-            let value = variable.value;
-
-            match variable.name.as_str() {
-                "EnableSegmentWrite" => context.variables.segment_write = value,
-                // A known switch that no write path consults: setting it
-                // changes nothing.
-                "EnableVerifyOnWriteDirect" => {}
-                "EnableOptimisticWrite" => context.variables.optimistic_write = value,
-                "EnableMemoryAutoVerify" => context.variables.memory_auto_verify = Some(value),
-                other => return Err(Failure::unsupported(format!("control variable {other}"))),
+            // A map to zero tolerates the failure it names, a map to the same
+            // number withdraws an earlier map, and a map to another number
+            // keeps the failure one.
+            // TODO: `LdCtrlFilter`, which narrows a map to one kind of control;
+            // no procedure seen so far sets it, and a map that does is skipped.
+            LoadControl::LdCtrlMapError(map) => {
+                if let Some(failure) = named_failure(map.original_error)
+                    && map.ld_ctrl_filter.unwrap_or(0) == 0
+                {
+                    let tolerated = (map.mapped_error != map.original_error).then_some(map.mapped_error == 0);
+                    declare(&mut self.tolerances, ToleranceScope::EveryControl, failure, tolerated);
+                }
             }
-        }
-        // A map to zero tolerates the failure it names, a map to the same
-        // number withdraws an earlier map, and a map to another number
-        // keeps the failure one.
-        // TODO: `LdCtrlFilter`, which narrows a map to one kind of control;
-        // no procedure seen so far sets it, and a map that does is skipped.
-        LoadControl::LdCtrlMapError(map) => {
-            if let Some(failure) = named_failure(map.original_error)
-                && map.ld_ctrl_filter.unwrap_or(0) == 0
-            {
-                let tolerated = (map.mapped_error != map.original_error).then_some(map.mapped_error == 0);
-                declare(&mut context.tolerances, ToleranceScope::EveryControl, failure, tolerated);
+            LoadControl::LdCtrlDeclarePropDesc(declaration) => {
+                let object = property::selector(declaration.obj_idx, declaration.obj_type, declaration.occurrence)?;
+                let pdt = crate::PropertyDataType::from_name(&declaration.prop_type)
+                    .ok_or_else(|| Failure::invalid(format!("unknown property type {}", declaration.prop_type)))?;
+                let key = Session::descriptor_key(object, declaration.prop_id);
+                self.target.session.descriptors.insert(key, Descriptor { pdt: pdt.0 });
             }
+            LoadControl::LdCtrlClearCachedObjectTypes(_) => {
+                self.target.session.scanned_types.clear();
+                self.target.session.io_list = None;
+            }
+            LoadControl::LdCtrlProgressText(_) | LoadControl::LdCtrlMerge(_) => {}
+
+            LoadControl::LdCtrlUnload(_)
+            | LoadControl::LdCtrlLoad(_)
+            | LoadControl::LdCtrlLoadCompleted(_)
+            | LoadControl::LdCtrlAbsSegment(_)
+            | LoadControl::LdCtrlRelSegment(_)
+            | LoadControl::LdCtrlTaskSegment(_)
+            | LoadControl::LdCtrlTaskPtr(_)
+            | LoadControl::LdCtrlTaskCtrl1(_)
+            | LoadControl::LdCtrlTaskCtrl2(_)
+            | LoadControl::LdCtrlMaxLength(_) => self.drive_load_state_machine(control, record).await?,
+
+            LoadControl::LdCtrlWriteMem(write) => self.write_mem(write).await?,
+            LoadControl::LdCtrlWriteRelMem(write) => self.write_rel_mem(write).await?,
+            LoadControl::LdCtrlLoadImageMem(load) => self.load_image_mem(load).await?,
+            LoadControl::LdCtrlLoadImageRelMem(load) => self.load_image_rel_mem(load).await?,
+            LoadControl::LdCtrlCompareMem(comparison) => self.compare_mem(comparison).await?,
+            LoadControl::LdCtrlCompareRelMem(comparison) => self.compare_rel_mem(comparison).await?,
+
+            LoadControl::LdCtrlWriteProp(write) => self.write_prop(write).await?,
+            LoadControl::LdCtrlLoadImageProp(load) => self.load_image_prop(load).await?,
+            LoadControl::LdCtrlCompareProp(comparison) => self.compare_prop(comparison).await?,
+            LoadControl::LdCtrlInvokeFunctionProp(invoke) => self.invoke_function(invoke).await?,
+            LoadControl::LdCtrlReadFunctionProp(read) => self.read_function(read).await?,
+            LoadControl::LdCtrlClearLCFilterTable(clear) => self.clear_filter_table(clear).await?,
+
+            LoadControl::Choose(_) => return Err(Failure::invalid("an unexpanded choose")),
         }
-        LoadControl::LdCtrlDeclarePropDesc(declaration) => {
-            let object = property::selector(declaration.obj_idx, declaration.obj_type, declaration.occurrence)?;
-            let pdt = crate::PropertyDataType::from_name(&declaration.prop_type)
-                .ok_or_else(|| Failure::invalid(format!("unknown property type {}", declaration.prop_type)))?;
-            let key = Session::descriptor_key(object, declaration.prop_id);
-            context.target.session.descriptors.insert(key, Descriptor { pdt: pdt.0 });
-        }
-        LoadControl::LdCtrlClearCachedObjectTypes(_) => {
-            context.target.session.scanned_types.clear();
-            context.target.session.io_list = None;
-        }
-        LoadControl::LdCtrlProgressText(_) | LoadControl::LdCtrlMerge(_) => {}
 
-        LoadControl::LdCtrlUnload(_)
-        | LoadControl::LdCtrlLoad(_)
-        | LoadControl::LdCtrlLoadCompleted(_)
-        | LoadControl::LdCtrlAbsSegment(_)
-        | LoadControl::LdCtrlRelSegment(_)
-        | LoadControl::LdCtrlTaskSegment(_)
-        | LoadControl::LdCtrlTaskPtr(_)
-        | LoadControl::LdCtrlTaskCtrl1(_)
-        | LoadControl::LdCtrlTaskCtrl2(_)
-        | LoadControl::LdCtrlMaxLength(_) => lsm::run(context, control, record).await?,
-
-        LoadControl::LdCtrlWriteMem(write) => memory::write_mem(context, write).await?,
-        LoadControl::LdCtrlWriteRelMem(write) => memory::write_rel_mem(context, write).await?,
-        LoadControl::LdCtrlLoadImageMem(load) => memory::load_image_mem(context, load).await?,
-        LoadControl::LdCtrlLoadImageRelMem(load) => memory::load_image_rel_mem(context, load).await?,
-        LoadControl::LdCtrlCompareMem(comparison) => compare::compare_mem(context, comparison).await?,
-        LoadControl::LdCtrlCompareRelMem(comparison) => compare::compare_rel_mem(context, comparison).await?,
-
-        LoadControl::LdCtrlWriteProp(write) => property::write_prop(context, write).await?,
-        LoadControl::LdCtrlLoadImageProp(load) => property::load_image_prop(context, load).await?,
-        LoadControl::LdCtrlCompareProp(comparison) => compare::compare_prop(context, comparison).await?,
-        LoadControl::LdCtrlInvokeFunctionProp(invoke) => property::invoke_function(context, invoke).await?,
-        LoadControl::LdCtrlReadFunctionProp(read) => property::read_function(context, read).await?,
-        LoadControl::LdCtrlClearLCFilterTable(clear) => property::clear_filter_table(context, clear).await?,
-
-        LoadControl::Choose(_) => return Err(Failure::invalid("an unexpanded choose")),
+        Ok(())
     }
-
-    Ok(())
 }
 
 #[cfg(test)]

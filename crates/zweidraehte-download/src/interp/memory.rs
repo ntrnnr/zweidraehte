@@ -4,7 +4,7 @@
 use zweidraehte_ets_files::schema::{LdCtrlLoadImageMem, LdCtrlLoadImageRelMem, LdCtrlWriteMem, LdCtrlWriteRelMem};
 
 use super::property::selector;
-use super::{Context, Failure, Outcome, TABLE_REFERENCE};
+use super::{Failure, Outcome, ProcedureRun, TABLE_REFERENCE};
 use crate::access::{DeviceManagement, MemorySpace, ObjectSelector};
 use crate::factory::FactoryProof;
 use crate::location::{AddressSpace, ImageRange, ResourceLocation};
@@ -57,35 +57,37 @@ fn from_image(inline: Option<&str>, size: u32) -> bool {
 /// Bytes to send and their validity mask, `None` when fully valid.
 pub(super) type Selected = (Vec<u8>, Option<Vec<u8>>);
 
-/// Bytes and validity a write sends: inline data at least `size` long, else
-/// the image segment at `location`, clipped to that segment's end.
-pub(super) fn select_data<D: DeviceManagement>(
-    context: &Context<'_, '_, D>,
-    location: &ResourceLocation,
-    size: u32,
-    inline: Option<&str>,
-) -> Outcome<Option<Selected>> {
-    if let Some(inline) = inline {
-        let bytes = super::inline(inline)?;
-        if bytes.len() >= size as usize {
-            return Ok(Some((bytes[..size as usize].to_vec(), None)));
+impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
+    /// Bytes and validity a write sends: inline data at least `size` long, else
+    /// the image segment at `location`, clipped to that segment's end.
+    pub(super) fn select_data(
+        &self,
+        location: &ResourceLocation,
+        size: u32,
+        inline: Option<&str>,
+    ) -> Outcome<Option<Selected>> {
+        if let Some(inline) = inline {
+            let bytes = super::inline(inline)?;
+            if bytes.len() >= size as usize {
+                return Ok(Some((bytes[..size as usize].to_vec(), None)));
+            }
         }
+
+        let Some(index) = self.image.find(location) else { return Ok(None) };
+
+        let segment = self.image.get(index).expect("found segments exist");
+        let from = (location.start() - segment.location().start()) as usize;
+
+        let to = (from + size as usize).min(segment.data().len());
+        if from >= to {
+            return Ok(None);
+        }
+
+        Ok(Some((segment.data()[from..to].to_vec(), segment.mask().map(|mask| mask[from..to].to_vec()))))
     }
-
-    let Some(index) = context.image.find(location) else { return Ok(None) };
-
-    let segment = context.image.get(index).expect("found segments exist");
-    let from = (location.start() - segment.location().start()) as usize;
-
-    let to = (from + size as usize).min(segment.data().len());
-    if from >= to {
-        return Ok(None);
-    }
-
-    Ok(Some((segment.data()[from..to].to_vec(), segment.mask().map(|mask| mask[from..to].to_vec()))))
 }
 
-impl<D: DeviceManagement> Context<'_, '_, D> {
+impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
     fn auto_verify_enabled(&self) -> bool {
         self.variables.memory_auto_verify.unwrap_or_else(|| self.target.profile.supports_memory_verify_mode())
             && self.target.session.device_control != Some(None)
@@ -488,45 +490,43 @@ fn skip_runs(mask: &mut [u8], from: usize, to: usize, threshold: usize, holds: i
     }
 }
 
-/// Whether the device shows that it holds its factory data, after a master
-/// reset with `erase_code` returned it there. A device that does not
-/// answer the question does not.
-pub(super) async fn holds_factory_data<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    proof: &FactoryProof,
-    erase_code: u8,
-) -> Outcome<bool> {
-    match proof {
-        FactoryProof::None => Ok(true),
-        FactoryProof::Checksums(stamp) => {
-            context.target.connect().await?;
-            Ok(crate::load::holds_stamp(context.target.device, stamp).await)
-        }
-        FactoryProof::Values(values) => {
-            context.target.connect().await?;
-
-            for (location, expected) in values {
-                let Ok(read) = context.target.read_resource(location, expected.len() as u32).await else {
-                    return Ok(false);
-                };
-
-                // A value of four octets is two checksums: of the
-                // parameters, then of the links. A reset of one part proves
-                // only its own, and a reset of both is taken at its word.
-                let proven = match (expected.len(), erase_code) {
-                    (4, 5) => read.get(..2) == Some(&expected[..2]),
-                    (4, 6) => read.get(2..) == Some(&expected[2..]),
-                    (4, _) => true,
-                    _ => read == *expected,
-                };
-                if !proven {
-                    return Ok(false);
-                }
+impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
+    /// Whether the device shows that it holds its factory data, after a master
+    /// reset with `erase_code` returned it there. A device that does not
+    /// answer the question does not.
+    pub(super) async fn holds_factory_data(&mut self, proof: &FactoryProof, erase_code: u8) -> Outcome<bool> {
+        match proof {
+            FactoryProof::None => Ok(true),
+            FactoryProof::Checksums(stamp) => {
+                self.target.connect().await?;
+                Ok(crate::load::holds_stamp(self.target.device, stamp).await)
             }
+            FactoryProof::Values(values) => {
+                self.target.connect().await?;
 
-            Ok(true)
+                for (location, expected) in values {
+                    let Ok(read) = self.target.read_resource(location, expected.len() as u32).await else {
+                        return Ok(false);
+                    };
+
+                    // A value of four octets is two checksums: of the
+                    // parameters, then of the links. A reset of one part proves
+                    // only its own, and a reset of both is taken at its word.
+                    let proven = match (expected.len(), erase_code) {
+                        (4, 5) => read.get(..2) == Some(&expected[..2]),
+                        (4, 6) => read.get(2..) == Some(&expected[2..]),
+                        (4, _) => true,
+                        _ => read == *expected,
+                    };
+                    if !proven {
+                        return Ok(false);
+                    }
+                }
+
+                Ok(true)
+            }
+            _ => Ok(false),
         }
-        _ => Ok(false),
     }
 }
 
@@ -543,209 +543,184 @@ pub(super) fn relative_location(object: ObjectSelector, offset: u32) -> Resource
 // Controls
 // ================================================================================
 
-pub(super) async fn write_mem<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    write: &LdCtrlWriteMem,
-) -> Outcome {
-    let space = memory_space(write.address_space.as_deref())?;
-    let location = ResourceLocation::memory(image_space(space), write.address);
+impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
+    pub(super) async fn write_mem(&mut self, write: &LdCtrlWriteMem) -> Outcome {
+        let space = memory_space(write.address_space.as_deref())?;
+        let location = ResourceLocation::memory(image_space(space), write.address);
 
-    let Some((data, mut mask)) = select_data(context, &location, write.size, write.inline_data.as_deref())? else {
-        return Ok(());
-    };
+        let Some((data, mut mask)) = self.select_data(&location, write.size, write.inline_data.as_deref())? else {
+            return Ok(());
+        };
 
-    if from_image(write.inline_data.as_deref(), write.size) {
-        context.skip_fills(&location, &data, &mut mask);
-        context.skip_held_memory(&location, &data, &mut mask);
-    }
-
-    let policy = write_mem_policy(context, write.verify, space);
-    context.write_memory(space, write.address, &data, mask.as_deref(), policy).await
-}
-
-/// The policy of an absolute memory write.
-fn write_mem_policy<D: DeviceManagement>(context: &Context<'_, '_, D>, verify: bool, space: MemorySpace) -> Policy {
-    if !verify {
-        Policy::NoVerify
-    } else if context.auto_verify_enabled() {
-        Policy::AutoVerify
-    } else if context.variables.optimistic_write && space != MemorySpace::LcFilter {
-        Policy::Optimistic
-    } else {
-        Policy::Verify
-    }
-}
-
-/// Write an absolute range from the image, verified, as segment allocation
-/// does after a successful `AbsSegment`.
-pub(super) async fn write_image_range<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    address: u32,
-    size: u32,
-) -> Outcome {
-    let location = ResourceLocation::standard_memory(address);
-
-    let Some((data, mut mask)) = select_data(context, &location, size, None)? else { return Ok(()) };
-
-    // It is a write from the image like any other.
-    context.skip_fills(&location, &data, &mut mask);
-    context.skip_held_memory(&location, &data, &mut mask);
-
-    let policy = write_mem_policy(context, true, MemorySpace::Standard);
-    context.write_memory(MemorySpace::Standard, address, &data, mask.as_deref(), policy).await
-}
-
-pub(super) async fn write_rel_mem<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    write: &LdCtrlWriteRelMem,
-) -> Outcome {
-    let object = selector(write.obj_idx, write.obj_type, write.occurrence)?;
-    let location = relative_location(object, write.offset);
-
-    let Some((data, mask)) = select_data(context, &location, write.size, write.inline_data.as_deref())? else {
-        return Ok(());
-    };
-
-    let mut mask = mask;
-
-    if from_image(write.inline_data.as_deref(), write.size) {
-        context.skip_fills(&location, &data, &mut mask);
-        context.skip_held_memory(&location, &data, &mut mask);
-    }
-
-    // A write with nothing valid neither locates nor reads the base.
-    if mask.as_ref().is_some_and(|mask| mask.iter().all(|byte| *byte == 0)) {
-        return Ok(());
-    }
-
-    let address = context.relative_address(object, write.offset).await?;
-
-    // Relative writes are never optimistic.
-    let policy = if !write.verify {
-        Policy::NoVerify
-    } else if context.auto_verify_enabled() {
-        Policy::AutoVerify
-    } else {
-        Policy::Verify
-    };
-
-    // A device that is written without the extended services after one of
-    // them failed gets the whole segment again that way, wherever it
-    // lies: unlike an absolute location, a relative one is reached by the
-    // user memory service beyond 64 KiB.
-    //
-    // What is repeated is the access, not the memory service alone: it
-    // starts over with where the segment lies, so an object named by its
-    // type is looked up again. Its base address is still known.
-    // TODO: a relative read that falls back (`load_image_rel_mem`,
-    // `compare_rel_mem`) repeats the memory service only.
-    let extended = context.target.extended_memory();
-
-    match write_relative(context, address, &data, mask.as_deref(), policy).await {
-        Err(failure)
-            if extended
-                && matches!(failure.kind, super::ExecutionErrorKind::Access(_))
-                && context.target.falls_back_from_extended_memory(true) =>
-        {
-            let address = context.relative_address(object, write.offset).await?;
-            write_relative(context, address, &data, mask.as_deref(), policy).await
+        if from_image(write.inline_data.as_deref(), write.size) {
+            self.skip_fills(&location, &data, &mut mask);
+            self.skip_held_memory(&location, &data, &mut mask);
         }
-        outcome => outcome,
-    }
-}
 
-/// Write a relative segment's `data` at the absolute `address` it resolved
-/// to. Without extended memory services, memory from 10000h on is user
-/// memory; a write crossing it is split there.
-///
-/// A failed extended service is the caller's to answer, which knows how
-/// the address was found: the writes here do not fall back by themselves.
-async fn write_relative<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    address: u32,
-    data: &[u8],
-    mask: Option<&[u8]>,
-    policy: Policy,
-) -> Outcome {
-    let end = u64::from(address) + data.len() as u64;
-    if context.target.extended_memory() || end <= 0x1_0000 {
-        return context.write_memory_once(MemorySpace::Standard, address, data, mask, policy).await;
+        let policy = self.write_mem_policy(write.verify, space);
+        self.write_memory(space, write.address, &data, mask.as_deref(), policy).await
     }
 
-    if address >= 0x1_0000 {
-        return context.write_memory_once(MemorySpace::User, address, data, mask, policy).await;
+    /// The policy of an absolute memory write.
+    fn write_mem_policy(&self, verify: bool, space: MemorySpace) -> Policy {
+        if !verify {
+            Policy::NoVerify
+        } else if self.auto_verify_enabled() {
+            Policy::AutoVerify
+        } else if self.variables.optimistic_write && space != MemorySpace::LcFilter {
+            Policy::Optimistic
+        } else {
+            Policy::Verify
+        }
     }
 
-    let split = (0x1_0000 - address) as usize;
+    /// Write an absolute range from the image, verified, as segment allocation
+    /// does after a successful `AbsSegment`.
+    pub(super) async fn write_image_range(&mut self, address: u32, size: u32) -> Outcome {
+        let location = ResourceLocation::standard_memory(address);
 
-    let (low_mask, high_mask) = match mask {
-        Some(mask) => (Some(&mask[..split]), Some(&mask[split..])),
-        None => (None, None),
-    };
+        let Some((data, mut mask)) = self.select_data(&location, size, None)? else { return Ok(()) };
 
-    context.write_memory_once(MemorySpace::Standard, address, &data[..split], low_mask, policy).await?;
-    context.write_memory_once(MemorySpace::User, 0x1_0000, &data[split..], high_mask, policy).await
-}
-
-/// Fill the image's undefined bytes in a range from the device.
-async fn load_image<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    location: ResourceLocation,
-    size: u32,
-    space: MemorySpace,
-    address: u32,
-) -> Outcome {
-    let index = context.image.find_or_add(&location, size).map_err(|error| Failure::invalid(error.to_string()))?;
-    let segment = context.image.get(index).expect("found segments exist");
-    let from = (location.start() - segment.location().start()) as usize;
-    let to = (from + size as usize).min(segment.data().len());
-    let mask: Vec<u8> = segment.mask().map_or_else(|| vec![0; to - from], |mask| mask[from..to].to_vec());
-
-    // Fully valid bytes at either end are not read.
-    let Some(first) = mask.iter().position(|byte| *byte != 0xFF) else { return Ok(()) };
-
-    let last = mask.iter().rposition(|byte| *byte != 0xFF).expect("a byte is not valid");
-    let live = context.target.read_memory(space, address + first as u32, (last - first + 1) as u32).await?;
-
-    let segment = context.image.get_mut(index).expect("found segments exist");
-
-    if segment.mask().is_none() {
-        segment.set_mask(Some(vec![0; segment.data().len()])).map_err(|error| Failure::invalid(error.to_string()))?;
+        // It is a write from the image like any other.
+        self.skip_fills(&location, &data, &mut mask);
+        self.skip_held_memory(&location, &data, &mut mask);
+        let policy = self.write_mem_policy(true, MemorySpace::Standard);
+        self.write_memory(MemorySpace::Standard, address, &data, mask.as_deref(), policy).await
     }
 
-    // image = (image & mask) | (device & !mask); the read bytes are valid.
-    for (offset, byte) in live.iter().enumerate() {
-        let at = location.start() + (first + offset) as u32;
-        let valid = mask[first + offset];
-        segment.merge_byte(at, *byte, !valid).map_err(|error| Failure::invalid(error.to_string()))?;
+    pub(super) async fn write_rel_mem(&mut self, write: &LdCtrlWriteRelMem) -> Outcome {
+        let object = selector(write.obj_idx, write.obj_type, write.occurrence)?;
+        let location = relative_location(object, write.offset);
+
+        let Some((data, mask)) = self.select_data(&location, write.size, write.inline_data.as_deref())? else {
+            return Ok(());
+        };
+
+        let mut mask = mask;
+
+        if from_image(write.inline_data.as_deref(), write.size) {
+            self.skip_fills(&location, &data, &mut mask);
+            self.skip_held_memory(&location, &data, &mut mask);
+        }
+
+        // A write with nothing valid neither locates nor reads the base.
+        if mask.as_ref().is_some_and(|mask| mask.iter().all(|byte| *byte == 0)) {
+            return Ok(());
+        }
+
+        let address = self.relative_address(object, write.offset).await?;
+
+        // Relative writes are never optimistic.
+        let policy = if !write.verify {
+            Policy::NoVerify
+        } else if self.auto_verify_enabled() {
+            Policy::AutoVerify
+        } else {
+            Policy::Verify
+        };
+
+        // A device that is written without the extended services after one of
+        // them failed gets the whole segment again that way, wherever it
+        // lies: unlike an absolute location, a relative one is reached by the
+        // user memory service beyond 64 KiB.
+        //
+        // What is repeated is the access, not the memory service alone: it
+        // starts over with where the segment lies, so an object named by its
+        // type is looked up again. Its base address is still known.
+        // TODO: a relative read that falls back (`load_image_rel_mem`,
+        // `compare_rel_mem`) repeats the memory service only.
+        let extended = self.target.extended_memory();
+
+        match self.write_relative(address, &data, mask.as_deref(), policy).await {
+            Err(failure)
+                if extended
+                    && matches!(failure.kind, super::ExecutionErrorKind::Access(_))
+                    && self.target.falls_back_from_extended_memory(true) =>
+            {
+                let address = self.relative_address(object, write.offset).await?;
+                self.write_relative(address, &data, mask.as_deref(), policy).await
+            }
+            outcome => outcome,
+        }
     }
 
-    Ok(())
-}
+    /// Write a relative segment's `data` at the absolute `address` it resolved
+    /// to. Without extended memory services, memory from 10000h on is user
+    /// memory; a write crossing it is split there.
+    ///
+    /// A failed extended service is the caller's to answer, which knows how
+    /// the address was found: the writes here do not fall back by themselves.
+    async fn write_relative(&mut self, address: u32, data: &[u8], mask: Option<&[u8]>, policy: Policy) -> Outcome {
+        let end = u64::from(address) + data.len() as u64;
+        if self.target.extended_memory() || end <= 0x1_0000 {
+            return self.write_memory_once(MemorySpace::Standard, address, data, mask, policy).await;
+        }
 
-pub(super) async fn load_image_mem<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    load: &LdCtrlLoadImageMem,
-) -> Outcome {
-    let space = memory_space(load.address_space.as_deref())?;
-    let location = ResourceLocation::memory(image_space(space), load.address);
-    load_image(context, location, load.size, space, load.address).await
-}
+        if address >= 0x1_0000 {
+            return self.write_memory_once(MemorySpace::User, address, data, mask, policy).await;
+        }
 
-pub(super) async fn load_image_rel_mem<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    load: &LdCtrlLoadImageRelMem,
-) -> Outcome {
-    let object = selector(load.obj_idx, load.obj_type, load.occurrence)?;
-    let address = context.relative_address(object, load.offset).await?;
-    let space = relative_space(context, address);
-    load_image(context, relative_location(object, load.offset), load.size, space, address).await
-}
+        let split = (0x1_0000 - address) as usize;
 
-/// Extended memory services address all of memory as standard memory.
-/// Without them, memory from 10000h on is user memory, addressed
-/// absolutely.
-// TODO: split a read that crosses 10000h, as relative writes do.
-pub(super) fn relative_space<D: DeviceManagement>(context: &Context<'_, '_, D>, address: u32) -> MemorySpace {
-    if address < 0x1_0000 || context.target.extended_memory() { MemorySpace::Standard } else { MemorySpace::User }
+        let (low_mask, high_mask) = match mask {
+            Some(mask) => (Some(&mask[..split]), Some(&mask[split..])),
+            None => (None, None),
+        };
+
+        self.write_memory_once(MemorySpace::Standard, address, &data[..split], low_mask, policy).await?;
+        self.write_memory_once(MemorySpace::User, 0x1_0000, &data[split..], high_mask, policy).await
+    }
+
+    /// Fill the image's undefined bytes in a range from the device.
+    async fn load_image(&mut self, location: ResourceLocation, size: u32, space: MemorySpace, address: u32) -> Outcome {
+        let index = self.image.find_or_add(&location, size).map_err(|error| Failure::invalid(error.to_string()))?;
+        let segment = self.image.get(index).expect("found segments exist");
+        let from = (location.start() - segment.location().start()) as usize;
+        let to = (from + size as usize).min(segment.data().len());
+        let mask: Vec<u8> = segment.mask().map_or_else(|| vec![0; to - from], |mask| mask[from..to].to_vec());
+
+        // Fully valid bytes at either end are not read.
+        let Some(first) = mask.iter().position(|byte| *byte != 0xFF) else { return Ok(()) };
+
+        let last = mask.iter().rposition(|byte| *byte != 0xFF).expect("a byte is not valid");
+        let live = self.target.read_memory(space, address + first as u32, (last - first + 1) as u32).await?;
+
+        let segment = self.image.get_mut(index).expect("found segments exist");
+
+        if segment.mask().is_none() {
+            segment
+                .set_mask(Some(vec![0; segment.data().len()]))
+                .map_err(|error| Failure::invalid(error.to_string()))?;
+        }
+
+        // image = (image & mask) | (device & !mask); the read bytes are valid.
+        for (offset, byte) in live.iter().enumerate() {
+            let at = location.start() + (first + offset) as u32;
+            let valid = mask[first + offset];
+            segment.merge_byte(at, *byte, !valid).map_err(|error| Failure::invalid(error.to_string()))?;
+        }
+
+        Ok(())
+    }
+
+    pub(super) async fn load_image_mem(&mut self, load: &LdCtrlLoadImageMem) -> Outcome {
+        let space = memory_space(load.address_space.as_deref())?;
+        let location = ResourceLocation::memory(image_space(space), load.address);
+        self.load_image(location, load.size, space, load.address).await
+    }
+
+    pub(super) async fn load_image_rel_mem(&mut self, load: &LdCtrlLoadImageRelMem) -> Outcome {
+        let object = selector(load.obj_idx, load.obj_type, load.occurrence)?;
+        let address = self.relative_address(object, load.offset).await?;
+        let space = self.relative_space(address);
+        self.load_image(relative_location(object, load.offset), load.size, space, address).await
+    }
+
+    /// Extended memory services address all of memory as standard memory.
+    /// Without them, memory from 10000h on is user memory, addressed
+    /// absolutely.
+    // TODO: split a read that crosses 10000h, as relative writes do.
+    pub(super) fn relative_space(&self, address: u32) -> MemorySpace {
+        if address < 0x1_0000 || self.target.extended_memory() { MemorySpace::Standard } else { MemorySpace::User }
+    }
 }

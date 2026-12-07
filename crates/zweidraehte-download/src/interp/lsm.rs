@@ -4,7 +4,7 @@
 use zweidraehte_ets_files::schema::LoadControl;
 
 use super::property::selector;
-use super::{Context, ExecutionErrorKind, Failure, Outcome};
+use super::{ExecutionErrorKind, Failure, Outcome, ProcedureRun};
 use crate::access::{AccessErrorKind, DeviceManagement, MemorySpace, ObjectSelector};
 use crate::procedure::Control;
 use crate::profile::ResourceName;
@@ -128,164 +128,162 @@ fn unexpected(expected: u8, actual: u8) -> Failure {
     )
 }
 
-pub(super) async fn run<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    control: &Control,
-    record: &LoadControl,
-) -> Outcome {
-    let event = event(control, record)?;
+impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
+    pub(super) async fn drive_load_state_machine(&mut self, control: &Control, record: &LoadControl) -> Outcome {
+        let event = event(control, record)?;
 
-    if context.target.profile.has_memory_mapped_load_controls() {
-        memory_mapped(context, &event).await?;
-    } else {
-        property_mapped(context, &event).await?;
-    }
-
-    // A segment the device allocated at a fixed address is written from the
-    // image right away when it is EEPROM and the image holds it.
-    if let LoadControl::LdCtrlAbsSegment(segment) = record
-        && context.variables.segment_write
-        && segment.mem_type & 3 == 3
-        && context.image.find(&crate::ResourceLocation::standard_memory(u32::from(segment.address))).is_some()
-    {
-        super::memory::write_image_range(context, u32::from(segment.address), u32::from(segment.size)).await?;
-    }
-
-    // A relative segment allocated with mode 1 is filled by the device;
-    // later writes need not send runs of its fill byte. The image may hold
-    // the segment by type or by index; both are registered.
-    if let LoadControl::LdCtrlRelSegment(segment) = record
-        && segment.mode == 1
-    {
-        let object = selector(segment.lsm_idx, segment.obj_type, segment.occurrence)?;
-
-        if let ObjectSelector::Type { object_type, occurrence } = object {
-            let location = crate::ResourceLocation::relative_memory_by_object_type(object_type, occurrence, 0);
-            context.register_fill(&location, segment.size, segment.fill);
+        if self.target.profile.has_memory_mapped_load_controls() {
+            self.memory_mapped(&event).await?;
+        } else {
+            self.property_mapped(&event).await?;
         }
 
-        let index = context.target.indexed(object).await?;
-        context.register_fill(&crate::ResourceLocation::relative_memory(index, 0), segment.size, segment.fill);
-    }
-
-    Ok(())
-}
-
-async fn property_mapped<D: DeviceManagement>(context: &mut Context<'_, '_, D>, event: &Event) -> Outcome {
-    let object = selector(event.index, event.object_type, event.occurrence)?;
-
-    // A type-addressed machine is driven as a function on its type,
-    // answering a return code and the new state, where the extended
-    // services fit the frame: for the security object whatever the profile
-    // declares, for other objects only where it declares them. Other
-    // machines, and any machine on a standard frame, take a control write
-    // at their (located) index.
-    let function = match object {
-        ObjectSelector::Type { object_type: SECURITY_OBJECT, .. } => context.target.service_apdu() >= 16,
-        ObjectSelector::Type { .. } => {
-            context.target.profile.supports_property_extended_services() && context.target.service_apdu() >= 16
-        }
-        ObjectSelector::Index(_) => false,
-    };
-
-    let target = if function { object } else { ObjectSelector::Index(context.target.indexed(object).await?) };
-
-    // Driving a machine moves its relative memory, so the base found for
-    // it no longer holds. A machine driven by its type has to be located
-    // for that, where any base is known at all; the IP and security
-    // objects have no relative memory to forget.
-    let forgotten = match target {
-        ObjectSelector::Index(index) => Some(index),
-        ObjectSelector::Type { object_type, .. }
-            if !context.target.session.relative_bases.is_empty()
-                && !matches!(object_type, IP_OBJECT | SECURITY_OBJECT) =>
+        // A segment the device allocated at a fixed address is written from the
+        // image right away when it is EEPROM and the image holds it.
+        if let LoadControl::LdCtrlAbsSegment(segment) = record
+            && self.variables.segment_write
+            && segment.mem_type & 3 == 3
+            && self.image.find(&crate::ResourceLocation::standard_memory(u32::from(segment.address))).is_some()
         {
-            Some(context.target.indexed(object).await?)
+            self.write_image_range(u32::from(segment.address), u32::from(segment.size)).await?;
         }
-        ObjectSelector::Type { .. } => None,
-    };
 
-    if let Some(index) = forgotten {
-        context.target.session.relative_bases.remove(&index);
-    }
+        // A relative segment allocated with mode 1 is filled by the device;
+        // later writes need not send runs of its fill byte. The image may hold
+        // the segment by type or by index; both are registered.
+        if let LoadControl::LdCtrlRelSegment(segment) = record
+            && segment.mode == 1
+        {
+            let object = selector(segment.lsm_idx, segment.obj_type, segment.occurrence)?;
 
-    let mut data = vec![event.transition];
-    data.extend_from_slice(&event.payload);
-
-    let mut state = if function {
-        match context.target.device.function_property(target, LOAD_STATE_CONTROL, &data, false).await?[..] {
-            [0, state] => state,
-            ref reply => {
-                return Err(Failure::new(
-                    ExecutionErrorKind::Access(AccessErrorKind::ControlFailed),
-                    format!("the load control function answered {reply:02X?}"),
-                ));
+            if let ObjectSelector::Type { object_type, occurrence } = object {
+                let location = crate::ResourceLocation::relative_memory_by_object_type(object_type, occurrence, 0);
+                self.register_fill(&location, segment.size, segment.fill);
             }
-        }
-    } else {
-        context.target.device.control_property(target, LOAD_STATE_CONTROL, &data).await?
-    };
 
-    let wanted = expected(event.transition);
-    let mut waited = 0;
-
-    while Some(state) == temporary(event.transition) && waited < POLL_LIMIT_MS {
-        context.target.device.delay(POLL_INTERVAL_MS).await;
-        waited += POLL_INTERVAL_MS;
-        state = context
-            .target
-            .device
-            .read_property(target, LOAD_STATE_CONTROL, 1, 1, 1)
-            .await?
-            .first()
-            .copied()
-            .unwrap_or(3);
-    }
-
-    if state != wanted {
-        return Err(unexpected(wanted, state));
-    }
-
-    Ok(())
-}
-
-async fn memory_mapped<D: DeviceManagement>(context: &mut Context<'_, '_, D>, event: &Event) -> Outcome {
-    let machine = event.index.ok_or_else(|| Failure::invalid("a memory-mapped machine without an index"))?;
-
-    let status_name = match machine {
-        1 => ResourceName::GroupAddressTableLoadStatus,
-        2 => ResourceName::GroupAssociationTableLoadStatus,
-        3 => ResourceName::ApplicationLoadStatus,
-        4 => ResourceName::PeiprogLoadStatus,
-        other => return Err(Failure::unsupported(format!("memory-mapped load state machine {other}"))),
-    };
-
-    let status = context
-        .target
-        .profile
-        .remote_resource(status_name)
-        .and_then(|resource| resource.location)
-        .ok_or_else(|| Failure::invalid(format!("the mask has no {status_name:?} resource")))?;
-
-    // [(lsm << 4) | transition, payload[0], 00, payload[1..9]], unverified.
-    let mut block = vec![(machine << 4) | event.transition, event.payload[0], 0];
-    block.extend_from_slice(&event.payload[1..]);
-    context.target.device.write_memory(MemorySpace::Standard, LOAD_CONTROL_BLOCK, &block, false, false).await?;
-
-    let wanted = expected(event.transition);
-    let mut waited = 0;
-
-    loop {
-        context.target.device.delay(POLL_INTERVAL_MS).await;
-        waited += POLL_INTERVAL_MS;
-
-        let state = context.target.read_memory(MemorySpace::Standard, status.start(), 1).await?[0];
-        if state == wanted {
-            return Ok(());
+            let index = self.target.indexed(object).await?;
+            self.register_fill(&crate::ResourceLocation::relative_memory(index, 0), segment.size, segment.fill);
         }
 
-        if Some(state) != temporary(event.transition) || waited >= POLL_LIMIT_MS {
+        Ok(())
+    }
+
+    async fn property_mapped(&mut self, event: &Event) -> Outcome {
+        let object = selector(event.index, event.object_type, event.occurrence)?;
+
+        // A type-addressed machine is driven as a function on its type,
+        // answering a return code and the new state, where the extended
+        // services fit the frame: for the security object whatever the profile
+        // declares, for other objects only where it declares them. Other
+        // machines, and any machine on a standard frame, take a control write
+        // at their (located) index.
+        let function = match object {
+            ObjectSelector::Type { object_type: SECURITY_OBJECT, .. } => self.target.service_apdu() >= 16,
+            ObjectSelector::Type { .. } => {
+                self.target.profile.supports_property_extended_services() && self.target.service_apdu() >= 16
+            }
+            ObjectSelector::Index(_) => false,
+        };
+
+        let target = if function { object } else { ObjectSelector::Index(self.target.indexed(object).await?) };
+
+        // Driving a machine moves its relative memory, so the base found for
+        // it no longer holds. A machine driven by its type has to be located
+        // for that, where any base is known at all; the IP and security
+        // objects have no relative memory to forget.
+        let forgotten = match target {
+            ObjectSelector::Index(index) => Some(index),
+            ObjectSelector::Type { object_type, .. }
+                if !self.target.session.relative_bases.is_empty()
+                    && !matches!(object_type, IP_OBJECT | SECURITY_OBJECT) =>
+            {
+                Some(self.target.indexed(object).await?)
+            }
+            ObjectSelector::Type { .. } => None,
+        };
+
+        if let Some(index) = forgotten {
+            self.target.session.relative_bases.remove(&index);
+        }
+
+        let mut data = vec![event.transition];
+        data.extend_from_slice(&event.payload);
+
+        let mut state = if function {
+            match self.target.device.function_property(target, LOAD_STATE_CONTROL, &data, false).await?[..] {
+                [0, state] => state,
+                ref reply => {
+                    return Err(Failure::new(
+                        ExecutionErrorKind::Access(AccessErrorKind::ControlFailed),
+                        format!("the load control function answered {reply:02X?}"),
+                    ));
+                }
+            }
+        } else {
+            self.target.device.control_property(target, LOAD_STATE_CONTROL, &data).await?
+        };
+
+        let wanted = expected(event.transition);
+        let mut waited = 0;
+
+        while Some(state) == temporary(event.transition) && waited < POLL_LIMIT_MS {
+            self.target.device.delay(POLL_INTERVAL_MS).await;
+            waited += POLL_INTERVAL_MS;
+            state = self
+                .target
+                .device
+                .read_property(target, LOAD_STATE_CONTROL, 1, 1, 1)
+                .await?
+                .first()
+                .copied()
+                .unwrap_or(3);
+        }
+
+        if state != wanted {
             return Err(unexpected(wanted, state));
+        }
+
+        Ok(())
+    }
+
+    async fn memory_mapped(&mut self, event: &Event) -> Outcome {
+        let machine = event.index.ok_or_else(|| Failure::invalid("a memory-mapped machine without an index"))?;
+
+        let status_name = match machine {
+            1 => ResourceName::GroupAddressTableLoadStatus,
+            2 => ResourceName::GroupAssociationTableLoadStatus,
+            3 => ResourceName::ApplicationLoadStatus,
+            4 => ResourceName::PeiprogLoadStatus,
+            other => return Err(Failure::unsupported(format!("memory-mapped load state machine {other}"))),
+        };
+
+        let status = self
+            .target
+            .profile
+            .remote_resource(status_name)
+            .and_then(|resource| resource.location)
+            .ok_or_else(|| Failure::invalid(format!("the mask has no {status_name:?} resource")))?;
+
+        // [(lsm << 4) | transition, payload[0], 00, payload[1..9]], unverified.
+        let mut block = vec![(machine << 4) | event.transition, event.payload[0], 0];
+        block.extend_from_slice(&event.payload[1..]);
+        self.target.device.write_memory(MemorySpace::Standard, LOAD_CONTROL_BLOCK, &block, false, false).await?;
+
+        let wanted = expected(event.transition);
+        let mut waited = 0;
+
+        loop {
+            self.target.device.delay(POLL_INTERVAL_MS).await;
+            waited += POLL_INTERVAL_MS;
+
+            let state = self.target.read_memory(MemorySpace::Standard, status.start(), 1).await?[0];
+            if state == wanted {
+                return Ok(());
+            }
+
+            if Some(state) != temporary(event.transition) || waited >= POLL_LIMIT_MS {
+                return Err(unexpected(wanted, state));
+            }
         }
     }
 }

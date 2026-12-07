@@ -181,7 +181,7 @@ impl<'a> Source<'a> {
     fn window(&self, location: ResourceLocation) -> Option<(&'a [u8], Option<&'a [u8]>)> {
         let first = u16::from(self.profile.first_app_object_index());
         [location, location.to_app_property(first), location.to_system_property(first)].into_iter().find_map(|view| {
-            let segment = self.image.get(self.image.find_covering(&ImageRange::new(view, 1))?)?;
+            let segment = self.image.covering(view, 1)?;
             let at = view.start().checked_sub(segment.location().start())? as usize;
 
             Some((segment.data().get(at..)?, segment.mask().and_then(|mask| mask.get(at..))))
@@ -374,8 +374,7 @@ pub(crate) fn filter_table_in_use(image: &Image, profile: &DeviceProfile, style:
     let setting = |name: ResourceName, bits: u8| -> Option<(Option<ResourceFlavour>, Option<u8>)> {
         let resource = profile.resource(name, DeviceAccess::Remote, style)?;
         let location = resource.location.filter(|location| location.space() != AddressSpace::None)?;
-        let octet = image.find_covering(&ImageRange::new(location, 1)).and_then(|index| {
-            let segment = image.get(index)?;
+        let octet = image.covering(location, 1).and_then(|segment| {
             let at = (location.start() - segment.location().start()) as usize;
             segment.mask().is_none_or(|mask| mask[at] & bits != 0).then(|| segment.data()[at])
         });

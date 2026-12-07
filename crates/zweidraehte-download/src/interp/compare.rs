@@ -2,9 +2,9 @@
 
 use zweidraehte_ets_files::schema::{LdCtrlCompareMem, LdCtrlCompareProp, LdCtrlCompareRelMem};
 
-use super::memory::{memory_space, relative_location, relative_space, select_data};
-use super::property::{Range, property_data, range, selector};
-use super::{Context, ExecutionErrorKind, Failure, Outcome};
+use super::memory::{memory_space, relative_location};
+use super::property::{Range, range, selector};
+use super::{ExecutionErrorKind, Failure, Outcome, ProcedureRun};
 use crate::access::{DeviceManagement, MemorySpace};
 use crate::location::{AddressSpace, ResourceLocation};
 use zweidraehte_proto::pdt::PropertyDataType;
@@ -61,7 +61,7 @@ struct Number {
 
 impl Number {
     /// Memory of the device `context` runs against.
-    fn of_memory<D: DeviceManagement>(context: &Context<'_, '_, D>) -> Self {
+    fn of_memory<D: DeviceManagement>(context: &ProcedureRun<'_, '_, D>) -> Self {
         Self { little_endian: context.target.session.memory_little_endian, signed: false }
     }
 
@@ -191,208 +191,201 @@ fn check(
     Ok(Some(Check::Equal { expected, mask }))
 }
 
-/// Read until the check holds or the time-out passes.
-///
-/// Every read is remembered under the range it covers, for a later
-/// comparison of the same range that allows a cached value: a procedure
-/// that tests one property against several values asks the device once.
-/// Only a few reads are kept, and a cached value that does not hold is not
-/// trusted a second time.
-// What is kept is what the device sent. A comparison that narrows the same
-// range by another mask therefore sees all of it. Other tools keep one
-// value per range and narrow it in place by every comparison's mask, so a
-// later comparison with a wider mask sees zeros where an earlier mask cut
-// bits away. That is deliberately not done here: the device's octets are
-// the truth a comparison is about.
-async fn poll<D, F>(
-    context: &mut Context<'_, '_, D>,
-    check: &Check,
-    comparison: &Comparison<'_>,
-    (location, size): (ResourceLocation, u32),
-    mut read: F,
-) -> Outcome
-where
-    D: DeviceManagement,
-    F: AsyncFnMut(&mut Context<'_, '_, D>) -> Outcome<Vec<u8>>,
-{
-    let limit = u32::from(comparison.time_out) * 1000;
-    let mut waited = 0;
-    let mut allow_cached = comparison.allow_cached;
+impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
+    /// Read until the check holds or the time-out passes.
+    ///
+    /// Every read is remembered under the range it covers, for a later
+    /// comparison of the same range that allows a cached value: a procedure
+    /// that tests one property against several values asks the device once.
+    /// Only a few reads are kept, and a cached value that does not hold is not
+    /// trusted a second time.
+    // What is kept is what the device sent. A comparison that narrows the same
+    // range by another mask therefore sees all of it. Other tools keep one
+    // value per range and narrow it in place by every comparison's mask, so a
+    // later comparison with a wider mask sees zeros where an earlier mask cut
+    // bits away. That is deliberately not done here: the device's octets are
+    // the truth a comparison is about.
+    async fn poll<F>(
+        &mut self,
+        check: &Check,
+        comparison: &Comparison<'_>,
+        (location, size): (ResourceLocation, u32),
+        mut read: F,
+    ) -> Outcome
+    where
+        D: DeviceManagement,
+        F: AsyncFnMut(&mut ProcedureRun<'_, '_, D>) -> Outcome<Vec<u8>>,
+    {
+        let limit = u32::from(comparison.time_out) * 1000;
+        let mut waited = 0;
+        let mut allow_cached = comparison.allow_cached;
 
-    loop {
-        let kept = context.compared.iter().position(|(at, length, _)| *at == location && *length == size);
+        loop {
+            let kept = self.compared.iter().position(|(at, length, _)| *at == location && *length == size);
 
-        let live = match kept {
-            Some(kept) if allow_cached => context.compared[kept].2.clone(),
-            _ => {
-                let live = read(context).await?;
+            let live = match kept {
+                Some(kept) if allow_cached => self.compared[kept].2.clone(),
+                _ => {
+                    let live = read(self).await?;
 
-                if let Some(kept) = kept {
-                    context.compared.remove(kept);
+                    if let Some(kept) = kept {
+                        self.compared.remove(kept);
+                    }
+
+                    if self.compared.len() >= super::COMPARED_KEPT {
+                        self.compared.remove(0);
+                    }
+
+                    self.compared.push((location, size, live.clone()));
+
+                    live
                 }
+            };
 
-                if context.compared.len() >= super::COMPARED_KEPT {
-                    context.compared.remove(0);
-                }
+            allow_cached = false;
 
-                context.compared.push((location, size, live.clone()));
-
-                live
+            if check.holds(&live, comparison.invert) {
+                return Ok(());
             }
+
+            // Only the delays count as waited time, so a comparison without a
+            // retry interval stops after one read.
+            // TODO: with a time-out but no retry interval, other tools poll
+            // without pause until the time-out has passed, reads included.
+            // That needs a clock the device access does not have; no known
+            // program asks for it.
+            if comparison.retry_interval == 0 || waited >= limit {
+                return Err(Failure::new(
+                    ExecutionErrorKind::CompareMismatch,
+                    "the device holds other data than the comparison expects",
+                ));
+            }
+
+            self.target.device.delay(u32::from(comparison.retry_interval)).await;
+            waited += u32::from(comparison.retry_interval);
+        }
+    }
+
+    pub(super) async fn compare_mem(&mut self, control: &LdCtrlCompareMem) -> Outcome {
+        let space = memory_space(control.address_space.as_deref())?;
+
+        let image_space = match space {
+            MemorySpace::Standard => AddressSpace::StandardMemory,
+            MemorySpace::User => AddressSpace::UserMemory,
+            MemorySpace::LcSlave => AddressSpace::LcSlaveMemory,
+            MemorySpace::LcFilter => AddressSpace::LcFilterMemory,
         };
 
-        allow_cached = false;
+        let comparison = attributes(
+            control.inline_data.as_deref(),
+            control.mask.as_deref(),
+            control.range.as_deref(),
+            control.invert,
+            control.retry_interval,
+            control.time_out,
+            control.allow_cached_value,
+        );
+        let location = ResourceLocation::memory(image_space, control.address);
+        let selected = self.select_data(&location, control.size, comparison.inline)?;
 
-        if check.holds(&live, comparison.invert) {
-            return Ok(());
-        }
+        let number = Number::of_memory(self);
 
-        // Only the delays count as waited time, so a comparison without a
-        // retry interval stops after one read.
-        // TODO: with a time-out but no retry interval, other tools poll
-        // without pause until the time-out has passed, reads included.
-        // That needs a clock the device access does not have; no known
-        // program asks for it.
-        if comparison.retry_interval == 0 || waited >= limit {
-            return Err(Failure::new(
-                ExecutionErrorKind::CompareMismatch,
-                "the device holds other data than the comparison expects",
-            ));
-        }
+        let Some(check) = check(&comparison, selected, number)? else { return Ok(()) };
 
-        context.target.device.delay(u32::from(comparison.retry_interval)).await;
-        waited += u32::from(comparison.retry_interval);
+        let (address, size) = (control.address, control.size);
+        self.poll(&check, &comparison, (location, size), async move |run: &mut ProcedureRun<'_, '_, D>| {
+            Ok(run.target.read_memory(space, address, size).await?)
+        })
+        .await
     }
-}
 
-pub(super) async fn compare_mem<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    control: &LdCtrlCompareMem,
-) -> Outcome {
-    let space = memory_space(control.address_space.as_deref())?;
+    pub(super) async fn compare_rel_mem(&mut self, control: &LdCtrlCompareRelMem) -> Outcome {
+        let object = selector(control.obj_idx, control.obj_type, control.occurrence)?;
+        let comparison = attributes(
+            control.inline_data.as_deref(),
+            control.mask.as_deref(),
+            control.range.as_deref(),
+            control.invert,
+            control.retry_interval,
+            control.time_out,
+            control.allow_cached_value,
+        );
+        let location = relative_location(object, control.offset);
+        let selected = self.select_data(&location, control.size, comparison.inline)?;
 
-    let image_space = match space {
-        MemorySpace::Standard => AddressSpace::StandardMemory,
-        MemorySpace::User => AddressSpace::UserMemory,
-        MemorySpace::LcSlave => AddressSpace::LcSlaveMemory,
-        MemorySpace::LcFilter => AddressSpace::LcFilterMemory,
-    };
+        let number = Number::of_memory(self);
 
-    let comparison = attributes(
-        control.inline_data.as_deref(),
-        control.mask.as_deref(),
-        control.range.as_deref(),
-        control.invert,
-        control.retry_interval,
-        control.time_out,
-        control.allow_cached_value,
-    );
-    let location = ResourceLocation::memory(image_space, control.address);
-    let selected = select_data(context, &location, control.size, comparison.inline)?;
+        let Some(check) = check(&comparison, selected, number)? else { return Ok(()) };
 
-    let number = Number::of_memory(context);
+        // The object's memory is read where its table reference says it
+        // lies, as a relative image load reads it.
+        // TODO: split a read that crosses 10000h, as relative writes do.
+        let address = self.relative_address(object, control.offset).await?;
+        let space = self.relative_space(address);
+        let size = control.size;
+        self.poll(&check, &comparison, (location, size), async move |run: &mut ProcedureRun<'_, '_, D>| {
+            Ok(run.target.read_memory(space, address, size).await?)
+        })
+        .await
+    }
 
-    let Some(check) = check(&comparison, selected, number)? else { return Ok(()) };
+    pub(super) async fn compare_prop(&mut self, control: &LdCtrlCompareProp) -> Outcome {
+        let object = selector(control.obj_idx, control.obj_type, control.occurrence)?;
+        let pid = control.prop_id;
+        let start = control.start_element.unwrap_or(1);
+        let count = control.count.unwrap_or(1);
+        let comparison = attributes(
+            control.inline_data.as_deref(),
+            control.mask.as_deref(),
+            control.range.as_deref(),
+            control.invert,
+            control.retry_interval,
+            control.time_out,
+            control.allow_cached_value,
+        );
 
-    let (address, size) = (control.address, control.size);
-    poll(context, &check, &comparison, (location, size), async move |context: &mut Context<'_, '_, D>| {
-        Ok(context.target.read_memory(space, address, size).await?)
-    })
-    .await
-}
+        // The element count is two bytes; elements have the property's type.
+        // A range needs the type in either case, for the sign of its number.
+        // TODO: for the element count a tool asks the type only once it has
+        // the count; the order shows where the device has to describe the
+        // property first, which no product is known to need.
+        let pdt =
+            if start != 0 || comparison.range.is_some() { Some(self.target.pdt(object, pid).await?) } else { None };
 
-pub(super) async fn compare_rel_mem<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    control: &LdCtrlCompareRelMem,
-) -> Outcome {
-    let object = selector(control.obj_idx, control.obj_type, control.occurrence)?;
-    let comparison = attributes(
-        control.inline_data.as_deref(),
-        control.mask.as_deref(),
-        control.range.as_deref(),
-        control.invert,
-        control.retry_interval,
-        control.time_out,
-        control.allow_cached_value,
-    );
-    let location = relative_location(object, control.offset);
-    let selected = select_data(context, &location, control.size, comparison.inline)?;
+        let width = match pdt {
+            Some(pdt) if start != 0 => pdt.element_size(false),
+            _ => 2,
+        };
 
-    let number = Number::of_memory(context);
+        let number = pdt.map(Number::of_property).unwrap_or_default();
+        let Range { location, size } = range(object, pid, start, count, width);
 
-    let Some(check) = check(&comparison, selected, number)? else { return Ok(()) };
+        // A property the image holds bounds what is compared: the size is
+        // clamped to the image segment's end and only the elements that cover
+        // it are read, whatever `Count` says.
+        let first_app = u16::from(self.target.profile.first_app_object_index());
+        let size = self.image.find_either_view(&location, first_app).map_or(size, |(index, view)| {
+            let segment = self.image.get(index).expect("found segments exist");
+            let end = segment.location().start() + segment.data().len() as u32;
+            end.saturating_sub(view.start()).min(size)
+        });
 
-    // The object's memory is read where its table reference says it
-    // lies, as a relative image load reads it.
-    // TODO: split a read that crosses 10000h, as relative writes do.
-    let address = context.relative_address(object, control.offset).await?;
-    let space = relative_space(context, address);
-    let size = control.size;
-    poll(context, &check, &comparison, (location, size), async move |context: &mut Context<'_, '_, D>| {
-        Ok(context.target.read_memory(space, address, size).await?)
-    })
-    .await
-}
+        let count = if start == 0 || width == 0 {
+            count
+        } else {
+            u16::try_from(size.div_ceil(u32::from(width))).unwrap_or(count).clamp(1, count.max(1))
+        };
 
-pub(super) async fn compare_prop<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    control: &LdCtrlCompareProp,
-) -> Outcome {
-    let object = selector(control.obj_idx, control.obj_type, control.occurrence)?;
-    let pid = control.prop_id;
-    let start = control.start_element.unwrap_or(1);
-    let count = control.count.unwrap_or(1);
-    let comparison = attributes(
-        control.inline_data.as_deref(),
-        control.mask.as_deref(),
-        control.range.as_deref(),
-        control.invert,
-        control.retry_interval,
-        control.time_out,
-        control.allow_cached_value,
-    );
+        let inline = comparison.inline.map(super::inline).transpose()?;
+        let selected = self.property_data(&location, size, inline);
 
-    // The element count is two bytes; elements have the property's type.
-    // A range needs the type in either case, for the sign of its number.
-    // TODO: for the element count a tool asks the type only once it has
-    // the count; the order shows where the device has to describe the
-    // property first, which no product is known to need.
-    let pdt =
-        if start != 0 || comparison.range.is_some() { Some(context.target.pdt(object, pid).await?) } else { None };
+        let Some(check) = check(&comparison, selected, number)? else { return Ok(()) };
 
-    let width = match pdt {
-        Some(pdt) if start != 0 => pdt.element_size(false),
-        _ => 2,
-    };
-
-    let number = pdt.map(Number::of_property).unwrap_or_default();
-    let Range { location, size } = range(object, pid, start, count, width);
-
-    // A property the image holds bounds what is compared: the size is
-    // clamped to the image segment's end and only the elements that cover
-    // it are read, whatever `Count` says.
-    let first_app = u16::from(context.target.profile.first_app_object_index());
-    let size = context.image.find_either_view(&location, first_app).map_or(size, |(index, view)| {
-        let segment = context.image.get(index).expect("found segments exist");
-        let end = segment.location().start() + segment.data().len() as u32;
-        end.saturating_sub(view.start()).min(size)
-    });
-
-    let count = if start == 0 || width == 0 {
-        count
-    } else {
-        u16::try_from(size.div_ceil(u32::from(width))).unwrap_or(count).clamp(1, count.max(1))
-    };
-
-    let inline = comparison.inline.map(super::inline).transpose()?;
-    let selected = property_data(context, &location, size, inline);
-
-    let Some(check) = check(&comparison, selected, number)? else { return Ok(()) };
-
-    poll(context, &check, &comparison, (location, size), async move |context: &mut Context<'_, '_, D>| {
-        context.target.read_elements(object, pid, start, count, width).await
-    })
-    .await
+        self.poll(&check, &comparison, (location, size), async move |run: &mut ProcedureRun<'_, '_, D>| {
+            run.target.read_elements(object, pid, start, count, width).await
+        })
+        .await
+    }
 }
 
 fn attributes<'a>(

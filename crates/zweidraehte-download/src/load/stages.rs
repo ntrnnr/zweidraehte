@@ -586,8 +586,8 @@ impl<D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> ApplicationStage<
             let built_image = image.clone();
             let shortest = differential::shortest_skipped_run(self.target.max_apdu());
 
-            if differential::leave_out_recorded(&mut image, recorded, shortest) != 0 {
-                reduced = built.procedure.as_ref().map(|built| differential::without_unchanged_machines(built, &image));
+            if image.leave_out_recorded(recorded, shortest) != 0 {
+                reduced = built.procedure.as_ref().map(|built| built.without_unchanged_machines(&image));
                 complete = Some(built_image);
             }
         }

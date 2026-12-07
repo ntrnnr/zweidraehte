@@ -25,11 +25,11 @@
 use zweidraehte_ets_files::schema::{LdCtrlLoad, LdCtrlUnload, LdCtrlWriteProp, LoadControl};
 use zweidraehte_proto::address::IndividualAddress;
 
-use super::{overflow, write};
+use super::overflow;
 use crate::ImageError;
-use crate::build::{BuildError, Context, before_restart, control};
+use crate::build::{BuildError, Builder, before_restart, control};
 use crate::image::Image;
-use crate::location::{AddressSpace, ImageRange, ResourceLocation};
+use crate::location::{AddressSpace, ResourceLocation};
 use crate::procedure::{Control, Procedure};
 use crate::provider::{CouplerSide, ProxyFirewall};
 
@@ -53,94 +53,96 @@ const GROUP_CONFIGURATION_OF_A_PROXY: &str = "1F";
 /// memory. A proxy's are not written there.
 const LINE_CONFIGURATION_IN_MEMORY: [u32; 2] = [0x011B, 0x011C];
 
-/// Whether the device works as a security proxy: a program that can, on a
-/// device whose security is on and which is given a group filter table.
-///
-/// A coupler's security is on when it has a tool key. It has no group
-/// objects, so tables of secured group communication are no sign of it.
-fn is_proxy(context: &Context<'_>, filters: bool) -> bool {
-    let first = context.first();
-    filters
-        && first.options.max_security_proxy_group_key_table_entries().value > 0
-        && first.options.is_secure_enabled().value
-        && context.device().keys.tool_key().is_some()
-}
-
-/// The devices whose secured telegrams the proxy checks, each with the last
-/// sequence number known to be used up.
-pub(super) fn senders(context: &Context<'_>, filters: bool) -> Vec<(IndividualAddress, u64)> {
-    if !is_proxy(context, filters) {
-        return Vec::new();
+impl Builder<'_> {
+    /// Whether the device works as a security proxy: a program that can, on a
+    /// device whose security is on and which is given a group filter table.
+    ///
+    /// A coupler's security is on when it has a tool key. It has no group
+    /// objects, so tables of secured group communication are no sign of it.
+    fn is_proxy(&self, filters: bool) -> bool {
+        let first = self.first();
+        filters
+            && first.options.max_security_proxy_group_key_table_entries().value > 0
+            && first.options.is_secure_enabled().value
+            && self.device().keys.tool_key().is_some()
     }
 
-    let proxy = context.device().keys.security_proxy();
-    proxy.into_iter().flat_map(|proxy| proxy.groups()).flat_map(|group| group.senders.iter().copied()).collect()
-}
-
-/// Format the proxy's tables. `filters` says whether the device is given a
-/// group filter table at all: only a coupler that filters is a proxy.
-pub(super) fn format(context: &mut Context<'_>, filters: bool) -> Result<(), BuildError> {
-    if !is_proxy(context, filters) {
-        return Ok(());
-    }
-
-    let capacity = context.first().options.max_security_proxy_group_key_table_entries().value;
-
-    // ================================================================================
-    // The proxied groups, in address order
-    // ================================================================================
-
-    let proxy = context.device().keys.security_proxy();
-    let mut groups: Vec<_> = proxy.map(|proxy| proxy.groups().iter().collect()).unwrap_or_default();
-    groups.sort_by_key(|group| group.address.0);
-
-    if groups.len() > usize::from(capacity) {
-        return Err(overflow("security proxy group key"));
-    }
-
-    let mut rows = Vec::with_capacity(groups.len() * ROW);
-    for group in &groups {
-        rows.extend_from_slice(&group.address.0);
-        rows.extend_from_slice(group.key());
-
-        let side = match group.secured_side {
-            CouplerSide::Primary => 0x80,
-            CouplerSide::Secondary => 0x40,
-        };
-
-        rows.push(side | AUTHENTICATED_AND_ENCRYPTED);
-    }
-
-    // Where the installation does not say, the firewall is on exactly when
-    // the proxy has something to proxy.
-    let firewall = proxy
-        .and_then(|proxy| proxy.firewall())
-        .unwrap_or(ProxyFirewall { unicast: !groups.is_empty(), broadcast: !groups.is_empty() });
-    let count = groups.len() as u16;
-
-    write(context, ResourceLocation::property(ROUTER, 0, PROXIED_GROUPS, 0), &rows)?;
-
-    leave_line_settings_in_memory(&mut context.image)?;
-
-    let Some(procedure) = context.procedure.as_mut() else { return Ok(()) };
-
-    insert_controls(procedure, count, firewall);
-
-    for control in procedure.controls_mut() {
-        let Some(LoadControl::LdCtrlWriteProp(write)) = control.as_record_mut() else { continue };
-
-        if write.obj_type != Some(ROUTER) {
-            continue;
+    /// The devices whose secured telegrams the proxy checks, each with the last
+    /// sequence number known to be used up.
+    pub(super) fn proxy_senders(&self, filters: bool) -> Vec<(IndividualAddress, u64)> {
+        if !self.is_proxy(filters) {
+            return Vec::new();
         }
 
-        if LINE_CONFIGURATION.contains(&write.prop_id) {
-            write.inline_data = Some(LINE_CONFIGURATION_OF_A_PROXY.into());
-        } else if GROUP_CONFIGURATION.contains(&write.prop_id) {
-            write.inline_data = Some(GROUP_CONFIGURATION_OF_A_PROXY.into());
-        }
+        let proxy = self.device().keys.security_proxy();
+        proxy.into_iter().flat_map(|proxy| proxy.groups()).flat_map(|group| group.senders.iter().copied()).collect()
     }
 
-    Ok(())
+    /// Format the proxy's tables. `filters` says whether the device is given a
+    /// group filter table at all: only a coupler that filters is a proxy.
+    pub(super) fn format_proxy_tables(&mut self, filters: bool) -> Result<(), BuildError> {
+        if !self.is_proxy(filters) {
+            return Ok(());
+        }
+
+        let capacity = self.first().options.max_security_proxy_group_key_table_entries().value;
+
+        // ================================================================================
+        // The proxied groups, in address order
+        // ================================================================================
+
+        let proxy = self.device().keys.security_proxy();
+        let mut groups: Vec<_> = proxy.map(|proxy| proxy.groups().iter().collect()).unwrap_or_default();
+        groups.sort_by_key(|group| group.address.0);
+
+        if groups.len() > usize::from(capacity) {
+            return Err(overflow("security proxy group key"));
+        }
+
+        let mut rows = Vec::with_capacity(groups.len() * ROW);
+        for group in &groups {
+            rows.extend_from_slice(&group.address.0);
+            rows.extend_from_slice(group.key());
+
+            let side = match group.secured_side {
+                CouplerSide::Primary => 0x80,
+                CouplerSide::Secondary => 0x40,
+            };
+
+            rows.push(side | AUTHENTICATED_AND_ENCRYPTED);
+        }
+
+        // Where the installation does not say, the firewall is on exactly when
+        // the proxy has something to proxy.
+        let firewall = proxy
+            .and_then(|proxy| proxy.firewall())
+            .unwrap_or(ProxyFirewall { unicast: !groups.is_empty(), broadcast: !groups.is_empty() });
+        let count = groups.len() as u16;
+
+        self.write_table(ResourceLocation::property(ROUTER, 0, PROXIED_GROUPS, 0), &rows)?;
+
+        leave_line_settings_in_memory(&mut self.image)?;
+
+        let Some(procedure) = self.procedure.as_mut() else { return Ok(()) };
+
+        insert_controls(procedure, count, firewall);
+
+        for control in procedure.controls_mut() {
+            let Some(LoadControl::LdCtrlWriteProp(write)) = control.as_record_mut() else { continue };
+
+            if write.obj_type != Some(ROUTER) {
+                continue;
+            }
+
+            if LINE_CONFIGURATION.contains(&write.prop_id) {
+                write.inline_data = Some(LINE_CONFIGURATION_OF_A_PROXY.into());
+            } else if GROUP_CONFIGURATION.contains(&write.prop_id) {
+                write.inline_data = Some(GROUP_CONFIGURATION_OF_A_PROXY.into());
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Take the two line settings a memory-mapped coupler keeps out of what
@@ -150,9 +152,7 @@ fn leave_line_settings_in_memory(image: &mut Image) -> Result<(), ImageError> {
     for address in LINE_CONFIGURATION_IN_MEMORY {
         let location = ResourceLocation::memory(AddressSpace::StandardMemory, address);
 
-        let Some(index) = image.find_covering(&ImageRange::new(location, 1)) else { continue };
-
-        let segment = image.get_mut(index).expect("found segments exist");
+        let Some(segment) = image.covering_mut(location, 1) else { continue };
 
         // A segment without a mask is written whole; it gets one that says
         // so before the two octets are taken out of it.
@@ -273,32 +273,34 @@ fn sets_firewall(procedure: &Procedure) -> bool {
     })
 }
 
-/// Set the firewall of a program that can be a proxy where the tables above
-/// did not: a proxy that filters nothing, or whose security is off, still
-/// follows what the installation asks of its firewall.
-pub(in crate::build) fn set_firewall(context: &mut Context<'_>) {
-    if context.first().options.max_security_proxy_group_key_table_entries().value == 0 {
-        return;
-    }
+impl Builder<'_> {
+    /// Set the firewall of a program that can be a proxy where the tables above
+    /// did not: a proxy that filters nothing, or whose security is off, still
+    /// follows what the installation asks of its firewall.
+    pub(in crate::build) fn set_firewall(&mut self) {
+        if self.first().options.max_security_proxy_group_key_table_entries().value == 0 {
+            return;
+        }
 
-    let Some(firewall) = context.device().keys.security_proxy().and_then(|proxy| proxy.firewall()) else { return };
-    let Some(procedure) = context.procedure.as_mut() else { return };
+        let Some(firewall) = self.device().keys.security_proxy().and_then(|proxy| proxy.firewall()) else { return };
+        let Some(procedure) = self.procedure.as_mut() else { return };
 
-    let mut at = procedure
-        .find_first(|c| matches!(c.as_record(), Some(LoadControl::LdCtrlLoadCompleted(_))))
-        .unwrap_or_else(|| before_restart(procedure));
-    let write = |occurrence: u16, property: u16| LdCtrlWriteProp {
-        obj_type: Some(ROUTER),
-        occurrence: Some(occurrence),
-        prop_id: property,
-        start_element: Some(1),
-        count: Some(1),
-        verify: true,
-        ..Default::default()
-    };
+        let mut at = procedure
+            .find_first(|c| matches!(c.as_record(), Some(LoadControl::LdCtrlLoadCompleted(_))))
+            .unwrap_or_else(|| before_restart(procedure));
+        let write = |occurrence: u16, property: u16| LdCtrlWriteProp {
+            obj_type: Some(ROUTER),
+            occurrence: Some(occurrence),
+            prop_id: property,
+            start_element: Some(1),
+            count: Some(1),
+            verify: true,
+            ..Default::default()
+        };
 
-    for control in firewall_controls(procedure, firewall, write) {
-        procedure.insert(&mut at, control);
+        for control in firewall_controls(procedure, firewall, write) {
+            procedure.insert(&mut at, control);
+        }
     }
 }
 

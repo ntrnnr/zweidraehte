@@ -1,6 +1,6 @@
 //! Task 13: power-line configuration.
 
-use super::{BuildError, Context};
+use super::{BuildError, Builder};
 use crate::image::Segment;
 use crate::location::ImageRange;
 use crate::profile::{ResourceFlavour, ResourceName};
@@ -34,33 +34,34 @@ pub(crate) fn pl_repeater_patch(current: u8, topology: &crate::provider::Topolog
     if topology.pl_repeater { value & 0xEB } else { value | 0x14 }
 }
 
-/// Write the power-line configuration byte of BCU1 PL devices.
-///
-/// The byte starts with every bit set; bit 4 clears for a domain with a
-/// repeater, bits 2 and 4 for a device that is a repeater.
-pub(super) fn apply_pl_config(context: &mut Context<'_>) -> Result<(), BuildError> {
-    let profile = context.profile();
-    if profile.medium_type() != Some(PL110) && profile.other_medium_type() != Some(PL110) {
-        return Ok(());
+impl Builder<'_> {
+    /// Write the power-line configuration byte of BCU1 PL devices.
+    ///
+    /// The byte starts with every bit set; bit 4 clears for a domain with a
+    /// repeater, bits 2 and 4 for a device that is a repeater.
+    pub(super) fn apply_pl_config(&mut self) -> Result<(), BuildError> {
+        let profile = self.profile();
+        if profile.medium_type() != Some(PL110) && profile.other_medium_type() != Some(PL110) {
+            return Ok(());
+        }
+
+        let Some(resource) = self.resource(ResourceName::ReConfig) else { return Ok(()) };
+        let Some(location) = resource.image_or_access_location() else { return Ok(()) };
+
+        let location = self.image_location(location);
+        let length = resource.length.max(1);
+
+        if self.image.find_covering(&ImageRange::new(location, length)).is_none() {
+            self.image.merge(Segment::canvas(location, length));
+        }
+
+        if resource.flavour == Some(ResourceFlavour::ReConfigBcu1Pl) {
+            let value = pl_repeater_configuration(&self.input.device.topology);
+            self.image.covering_mut(location, 1).expect("the canvas covers it").set_byte(location.start(), value)?;
+        }
+
+        Ok(())
     }
-
-    let Some(resource) = context.resource(ResourceName::ReConfig) else { return Ok(()) };
-    let Some(location) = resource.image_or_access_location() else { return Ok(()) };
-
-    let location = context.image_location(location);
-    let length = resource.length.max(1);
-
-    if context.image.find_covering(&ImageRange::new(location, length)).is_none() {
-        context.image.merge(Segment::canvas(location, length));
-    }
-
-    if resource.flavour == Some(ResourceFlavour::ReConfigBcu1Pl) {
-        let value = pl_repeater_configuration(&context.input.device.topology);
-        let index = context.image.find_covering(&ImageRange::new(location, 1)).expect("the canvas covers it");
-        context.image.get_mut(index).expect("found segments exist").set_byte(location.start(), value)?;
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

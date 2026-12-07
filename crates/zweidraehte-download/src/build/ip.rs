@@ -9,7 +9,7 @@ use zweidraehte_ets_files::schema::{LdCtrlInvokeFunctionProp, LdCtrlLoadImagePro
 use zweidraehte_project::{IpAssignment, IpServiceSecurity};
 
 use super::transliteration::{Unspellable, transliterate};
-use super::{BuildError, Context, before_restart, control};
+use super::{BuildError, Builder, before_restart, control};
 use crate::access::AccessErrorKind;
 use crate::image::Segment;
 use crate::location::ResourceLocation;
@@ -70,80 +70,82 @@ fn configuration_cursor(procedure: &Procedure, router: bool) -> Cursor {
     cursor
 }
 
-/// Task 9.
-///
-/// A device the project gives no configuration has none of these
-/// properties written, although its product's IP side is the tool's.
-pub(super) fn add_ip_config_data(context: &mut Context<'_>) -> Result<(), BuildError> {
-    let first = context.first();
+impl Builder<'_> {
+    /// Task 9.
+    ///
+    /// A device the project gives no configuration has none of these
+    /// properties written, although its product's IP side is the tool's.
+    pub(super) fn add_ip_config_data(&mut self) -> Result<(), BuildError> {
+        let first = self.first();
 
-    if !context.options.contains(DownloadOptions::IP_CONFIGURATION)
-        || !context.device().has_tool_managed_ip_configuration()
-    {
-        return Ok(());
-    }
-
-    let Some(ip) = context.device().topology.ip.as_ref() else { return Ok(()) };
-
-    let router = context.device().is_ip_router();
-
-    // The image data each write sends; the MAC address is only read back.
-    let mut data: Vec<(u16, Vec<u8>)> = vec![(51, ip.project_installation_id.encode().to_be_bytes().to_vec())];
-    data.push((66, ip.routing_multicast_address.to_vec()));
-    data.push((67, vec![ip.multicast_ttl]));
-    data.push((76, friendly_name(&ip.friendly_name)?));
-    data.push((55, vec![if matches!(ip.assignment, IpAssignment::Fixed { .. }) { 0x01 } else { 0x04 }]));
-
-    if let IpAssignment::Fixed { address, subnet_mask, default_gateway } = ip.assignment {
-        data.push((60, address.to_vec()));
-        data.push((61, subnet_mask.to_vec()));
-        data.push((62, default_gateway.to_vec()));
-    }
-
-    let additional = first.options.additional_addresses_count().value;
-
-    if additional > 0 {
-        let device = u16::from_be_bytes(context.device().individual_address.0);
-        let mut words = vec![0xFFFF_u16; additional as usize];
-
-        for (word, address) in words.iter_mut().zip(&ip.additional_individual_addresses) {
-            *word = (device & 0xFF00) | (u16::from_be_bytes(address.0) & 0x00FF);
+        if !self.options.contains(DownloadOptions::IP_CONFIGURATION)
+            || !self.device().has_tool_managed_ip_configuration()
+        {
+            return Ok(());
         }
 
-        data.push((53, words.iter().flat_map(|word| word.to_be_bytes()).collect()));
+        let Some(ip) = self.device().topology.ip.as_ref() else { return Ok(()) };
+
+        let router = self.device().is_ip_router();
+
+        // The image data each write sends; the MAC address is only read back.
+        let mut data: Vec<(u16, Vec<u8>)> = vec![(51, ip.project_installation_id.encode().to_be_bytes().to_vec())];
+        data.push((66, ip.routing_multicast_address.to_vec()));
+        data.push((67, vec![ip.multicast_ttl]));
+        data.push((76, friendly_name(&ip.friendly_name)?));
+        data.push((55, vec![if matches!(ip.assignment, IpAssignment::Fixed { .. }) { 0x01 } else { 0x04 }]));
+
+        if let IpAssignment::Fixed { address, subnet_mask, default_gateway } = ip.assignment {
+            data.push((60, address.to_vec()));
+            data.push((61, subnet_mask.to_vec()));
+            data.push((62, default_gateway.to_vec()));
+        }
+
+        let additional = first.options.additional_addresses_count().value;
+
+        if additional > 0 {
+            let device = u16::from_be_bytes(self.device().individual_address.0);
+            let mut words = vec![0xFFFF_u16; additional as usize];
+
+            for (word, address) in words.iter_mut().zip(&ip.additional_individual_addresses) {
+                *word = (device & 0xFF00) | (u16::from_be_bytes(address.0) & 0x00FF);
+            }
+
+            data.push((53, words.iter().flat_map(|word| word.to_be_bytes()).collect()));
+        }
+
+        self.image.merge(Segment::canvas(location(64), 6));
+
+        for (property_id, bytes) in &data {
+            self.image.merge(Segment::unmasked(location(*property_id), bytes.clone()));
+        }
+
+        let Some(procedure) = self.procedure.as_mut() else { return Ok(()) };
+
+        let mut cursor = configuration_cursor(procedure, router);
+        procedure.insert(
+            &mut cursor,
+            control(LoadControl::LdCtrlLoadImageProp(LdCtrlLoadImageProp {
+                obj_type: Some(IP_PARAMETERS),
+                prop_id: 64,
+                ..Default::default()
+            })),
+        );
+
+        for (property_id, bytes) in &data {
+            let count = match property_id {
+                76 => Some(FRIENDLY_NAME_LENGTH as u16),
+                53 => Some((bytes.len() / 2) as u16),
+                _ => None,
+            };
+
+            procedure.insert(&mut cursor, write(*property_id, count));
+        }
+
+        self.require_restart = true;
+
+        Ok(())
     }
-
-    context.image.merge(Segment::canvas(location(64), 6));
-
-    for (property_id, bytes) in &data {
-        context.image.merge(Segment::unmasked(location(*property_id), bytes.clone()));
-    }
-
-    let Some(procedure) = context.procedure.as_mut() else { return Ok(()) };
-
-    let mut cursor = configuration_cursor(procedure, router);
-    procedure.insert(
-        &mut cursor,
-        control(LoadControl::LdCtrlLoadImageProp(LdCtrlLoadImageProp {
-            obj_type: Some(IP_PARAMETERS),
-            prop_id: 64,
-            ..Default::default()
-        })),
-    );
-
-    for (property_id, bytes) in &data {
-        let count = match property_id {
-            76 => Some(FRIENDLY_NAME_LENGTH as u16),
-            53 => Some((bytes.len() / 2) as u16),
-            _ => None,
-        };
-
-        procedure.insert(&mut cursor, write(*property_id, count));
-    }
-
-    context.require_restart = true;
-
-    Ok(())
 }
 
 /// The friendly name as 30 octets of Latin-1, zero-padded.
@@ -178,192 +180,195 @@ fn trim(name: &str) -> &str {
     name.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
 }
 
-/// Task 10.
-///
-/// Three service families are switched in the order routing (5), device
-/// management (3), tunnelling (4). Each family's data precedes the function
-/// call that enables or disables it. Disabling a family the device lacks is
-/// not an error, so that call is wrapped in a temporary error mapping.
-///
-/// Apply these settings to secure-capable products with tool-managed IP
-/// configuration. If the project supplies no IP security configuration, disable
-/// all three service families.
-pub(super) fn add_ip_security_config_data(context: &mut Context<'_>) -> Result<(), BuildError> {
-    if !context.options.contains(DownloadOptions::IP_CONFIGURATION)
-        || !context.first().options.is_secure_enabled().value
-        || !context.device().has_tool_managed_ip_configuration()
-    {
-        return Ok(());
-    }
-
-    let intent = context.device().topology.ip.as_ref().and_then(|ip| ip.security.as_ref());
-
-    // The keys belong to a configuration: without one none is used.
-    let secrets = intent.and_then(|_| context.device().keys.ip_secure());
-    let first = context.first();
-
-    // Routing is secured by the backbone key and the timing its
-    // configuration names.
-    let routing = intent
-        .filter(|intent| intent.routing == IpServiceSecurity::Secure)
-        .and_then(|intent| secrets?.backbone_key().map(|key| (key, intent)));
-    let hashes: Option<Vec<[u8; 16]>> = secrets
-        .map(|secrets| secrets.password_hashes().map(|(_, hash)| *hash).collect())
-        .filter(|hashes: &Vec<_>| !hashes.is_empty());
-    let authentication = secrets.and_then(|secrets| secrets.device_authentication_code());
-    let users = intent.filter(|intent| intent.tunnelling == IpServiceSecurity::Secure).map(|intent| {
-        let mut users: Vec<(u8, u8)> =
-            intent.tunnelling_users.iter().map(|user| (user.user_id.get(), user.address_index)).collect();
-        users.sort();
-        users.dedup();
-
-        users
-    });
-
-    if let Some(hashes) = &hashes
-        && hashes.len() > usize::from(first.options.max_user_entries().value)
-    {
-        return Err(BuildError::TableOverflow { table: "user" });
-    }
-
-    if let Some(users) = &users
-        && users.len() > usize::from(first.options.max_tunneling_user_entries().value)
-    {
-        return Err(BuildError::TableOverflow { table: "tunnelling user" });
-    }
-
-    let mut image: Vec<(u16, Vec<u8>)> = Vec::new();
-
-    let Some(procedure) = context.procedure.as_mut() else { return Ok(()) };
-
-    let mut cursor = before_restart(procedure);
-    let add = |procedure: &mut Procedure, cursor: &mut Cursor, mut control: Control| {
-        if control.as_record().is_some() {
-            control.set_secure_only(true);
+impl Builder<'_> {
+    /// Task 10.
+    ///
+    /// Three service families are switched in the order routing (5), device
+    /// management (3), tunnelling (4). Each family's data precedes the function
+    /// call that enables or disables it. Disabling a family the device lacks is
+    /// not an error, so that call is wrapped in a temporary error mapping.
+    ///
+    /// Apply these settings to secure-capable products with tool-managed IP
+    /// configuration. If the project supplies no IP security configuration, disable
+    /// all three service families.
+    pub(super) fn add_ip_security_config_data(&mut self) -> Result<(), BuildError> {
+        if !self.options.contains(DownloadOptions::IP_CONFIGURATION)
+            || !self.first().options.is_secure_enabled().value
+            || !self.device().has_tool_managed_ip_configuration()
+        {
+            return Ok(());
         }
 
-        procedure.insert(cursor, control);
-    };
-    let report = |credential| Control::internal(InternalAction::ReportCredential(credential));
-    let switch = |procedure: &mut Procedure, cursor: &mut Cursor, family: u8, enabled: bool| {
-        let invoke = control(LoadControl::LdCtrlInvokeFunctionProp(LdCtrlInvokeFunctionProp {
-            obj_type: Some(IP_PARAMETERS),
-            prop_id: 94,
-            inline_data: Some(format!("0000{family:02X}{:02X}", u8::from(enabled))),
-            ..Default::default()
-        }));
+        let intent = self.device().topology.ip.as_ref().and_then(|ip| ip.security.as_ref());
 
-        // A device may answer that it has no such function when a family
-        // is switched off; that is tolerated for this one call.
-        let tolerate = |tolerated| {
-            Control::internal(InternalAction::Tolerate {
-                failure: AccessErrorKind::ControlFailed,
-                scope: ToleranceScope::EveryControl,
-                tolerated,
-            })
-        };
-        let mut controls = vec![invoke];
+        // The keys belong to a configuration: without one none is used.
+        let secrets = intent.and_then(|_| self.device().keys.ip_secure());
+        let first = self.first();
 
-        if !enabled {
-            controls.insert(0, tolerate(true));
-            controls.push(tolerate(false));
+        // Routing is secured by the backbone key and the timing its
+        // configuration names.
+        let routing = intent
+            .filter(|intent| intent.routing == IpServiceSecurity::Secure)
+            .and_then(|intent| secrets?.backbone_key().map(|key| (key, intent)));
+        let hashes: Option<Vec<[u8; 16]>> = secrets
+            .map(|secrets| secrets.password_hashes().map(|(_, hash)| *hash).collect())
+            .filter(|hashes: &Vec<_>| !hashes.is_empty());
+        let authentication = secrets.and_then(|secrets| secrets.device_authentication_code());
+        let users = intent.filter(|intent| intent.tunnelling == IpServiceSecurity::Secure).map(|intent| {
+            let mut users: Vec<(u8, u8)> =
+                intent.tunnelling_users.iter().map(|user| (user.user_id.get(), user.address_index)).collect();
+            users.sort();
+            users.dedup();
+
+            users
+        });
+
+        if let Some(hashes) = &hashes
+            && hashes.len() > usize::from(first.options.max_user_entries().value)
+        {
+            return Err(BuildError::TableOverflow { table: "user" });
         }
 
-        for mut control in controls {
-            control.set_secure_only(true);
+        if let Some(users) = &users
+            && users.len() > usize::from(first.options.max_tunneling_user_entries().value)
+        {
+            return Err(BuildError::TableOverflow { table: "tunnelling user" });
+        }
+
+        let mut image: Vec<(u16, Vec<u8>)> = Vec::new();
+
+        let Some(procedure) = self.procedure.as_mut() else { return Ok(()) };
+
+        let mut cursor = before_restart(procedure);
+        let add = |procedure: &mut Procedure, cursor: &mut Cursor, mut control: Control| {
+            if control.as_record().is_some() {
+                control.set_secure_only(true);
+            }
+
             procedure.insert(cursor, control);
+        };
+        let report = |credential| Control::internal(InternalAction::ReportCredential(credential));
+        let switch = |procedure: &mut Procedure, cursor: &mut Cursor, family: u8, enabled: bool| {
+            let invoke = control(LoadControl::LdCtrlInvokeFunctionProp(LdCtrlInvokeFunctionProp {
+                obj_type: Some(IP_PARAMETERS),
+                prop_id: 94,
+                inline_data: Some(format!("0000{family:02X}{:02X}", u8::from(enabled))),
+                ..Default::default()
+            }));
+
+            // A device may answer that it has no such function when a family
+            // is switched off; that is tolerated for this one call.
+            let tolerate = |tolerated| {
+                Control::internal(InternalAction::Tolerate {
+                    failure: AccessErrorKind::ControlFailed,
+                    scope: ToleranceScope::EveryControl,
+                    tolerated,
+                })
+            };
+            let mut controls = vec![invoke];
+
+            if !enabled {
+                controls.insert(0, tolerate(true));
+                controls.push(tolerate(false));
+            }
+
+            for mut control in controls {
+                control.set_secure_only(true);
+                procedure.insert(cursor, control);
+            }
+        };
+
+        // Routing.
+        if let Some((key, intent)) = routing {
+            image.push((91, key.to_vec()));
+            add(procedure, &mut cursor, write(91, None));
+            add(procedure, &mut cursor, report(CredentialReport::IpRoutingBackboneKey));
+            image.push((95, intent.multicast_latency_tolerance_ms.to_be_bytes().to_vec()));
+            add(procedure, &mut cursor, write(95, None));
+            image.push((96, vec![intent.sync_latency_fraction]));
+            add(procedure, &mut cursor, write(96, None));
         }
-    };
 
-    // Routing.
-    if let Some((key, intent)) = routing {
-        image.push((91, key.to_vec()));
-        add(procedure, &mut cursor, write(91, None));
-        add(procedure, &mut cursor, report(CredentialReport::IpRoutingBackboneKey));
-        image.push((95, intent.multicast_latency_tolerance_ms.to_be_bytes().to_vec()));
-        add(procedure, &mut cursor, write(95, None));
-        image.push((96, vec![intent.sync_latency_fraction]));
-        add(procedure, &mut cursor, write(96, None));
-    }
+        switch(procedure, &mut cursor, 5, routing.is_some());
 
-    switch(procedure, &mut cursor, 5, routing.is_some());
+        // Device management, and the authentication data both families share.
+        let mut authenticated = false;
+        let mut authentication_data =
+            |procedure: &mut Procedure, cursor: &mut Cursor, image: &mut Vec<(u16, Vec<u8>)>| {
+                if authenticated || (hashes.is_none() && authentication.is_none()) {
+                    return;
+                }
 
-    // Device management, and the authentication data both families share.
-    let mut authenticated = false;
-    let mut authentication_data = |procedure: &mut Procedure, cursor: &mut Cursor, image: &mut Vec<(u16, Vec<u8>)>| {
-        if authenticated || (hashes.is_none() && authentication.is_none()) {
-            return;
+                authenticated = true;
+
+                if let Some(code) = authentication {
+                    image.push((92, code.to_vec()));
+                    add(procedure, cursor, write(92, None));
+                    add(procedure, cursor, report(CredentialReport::DeviceAuthenticationKey));
+                }
+
+                if let Some(hashes) = &hashes {
+                    let count = hashes.len() as u16;
+                    add(
+                        procedure,
+                        cursor,
+                        control(LoadControl::LdCtrlWriteProp(LdCtrlWriteProp {
+                            obj_type: Some(IP_PARAMETERS),
+                            prop_id: 93,
+                            start_element: Some(0),
+                            verify: true,
+                            inline_data: Some(format!("{count:04X}")),
+                            ..Default::default()
+                        })),
+                    );
+                    image.push((93, hashes.iter().flatten().copied().collect()));
+                    add(procedure, cursor, write(93, (count != 1).then_some(count)));
+                    add(procedure, cursor, report(CredentialReport::DeviceManagementPasswordHash));
+                }
+            };
+
+        if hashes.is_some() {
+            authentication_data(procedure, &mut cursor, &mut image);
         }
 
-        authenticated = true;
+        switch(procedure, &mut cursor, 3, hashes.is_some());
 
-        if let Some(code) = authentication {
-            image.push((92, code.to_vec()));
-            add(procedure, cursor, write(92, None));
-            add(procedure, cursor, report(CredentialReport::DeviceAuthenticationKey));
-        }
+        // Tunnelling.
+        if let Some(users) = &users {
+            authentication_data(procedure, &mut cursor, &mut image);
 
-        if let Some(hashes) = &hashes {
-            let count = hashes.len() as u16;
+            let count = users.len() as u16;
             add(
                 procedure,
-                cursor,
+                &mut cursor,
                 control(LoadControl::LdCtrlWriteProp(LdCtrlWriteProp {
                     obj_type: Some(IP_PARAMETERS),
-                    prop_id: 93,
+                    prop_id: 97,
                     start_element: Some(0),
                     verify: true,
                     inline_data: Some(format!("{count:04X}")),
                     ..Default::default()
                 })),
             );
-            image.push((93, hashes.iter().flatten().copied().collect()));
-            add(procedure, cursor, write(93, (count != 1).then_some(count)));
-            add(procedure, cursor, report(CredentialReport::DeviceManagementPasswordHash));
+
+            if count > 0 {
+                image.push((97, users.iter().flat_map(|(user, address)| [*user, *address]).collect()));
+                add(procedure, &mut cursor, write(97, (count != 1).then_some(count)));
+            }
         }
-    };
 
-    if hashes.is_some() {
-        authentication_data(procedure, &mut cursor, &mut image);
-    }
+        switch(procedure, &mut cursor, 4, users.is_some());
 
-    switch(procedure, &mut cursor, 3, hashes.is_some());
-
-    // Tunnelling.
-    if let Some(users) = &users {
-        authentication_data(procedure, &mut cursor, &mut image);
-
-        let count = users.len() as u16;
-        add(
-            procedure,
-            &mut cursor,
-            control(LoadControl::LdCtrlWriteProp(LdCtrlWriteProp {
-                obj_type: Some(IP_PARAMETERS),
-                prop_id: 97,
-                start_element: Some(0),
-                verify: true,
-                inline_data: Some(format!("{count:04X}")),
-                ..Default::default()
-            })),
-        );
-
-        if count > 0 {
-            image.push((97, users.iter().flat_map(|(user, address)| [*user, *address]).collect()));
-            add(procedure, &mut cursor, write(97, (count != 1).then_some(count)));
+        if image.iter().any(|(property_id, _)| matches!(property_id, 91..=93)) {
+            self.required_apdu_length = self.required_apdu_length.max(21);
         }
+
+        for (property_id, bytes) in image {
+            self.image.merge(Segment::unmasked(location(property_id), bytes));
+        }
+
+        Ok(())
     }
-
-    switch(procedure, &mut cursor, 4, users.is_some());
-
-    if image.iter().any(|(property_id, _)| matches!(property_id, 91..=93)) {
-        context.required_apdu_length = context.required_apdu_length.max(21);
-    }
-
-    for (property_id, bytes) in image {
-        context.image.merge(Segment::unmasked(location(property_id), bytes));
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

@@ -14,108 +14,110 @@
 
 use zweidraehte_ets_files::schema::LoadControl;
 
-use super::{COMMUNICATION, Tables, existing_byte, overflow, patch_first, write};
-use crate::build::{BuildError, Context};
+use super::{COMMUNICATION, Tables, overflow};
+use crate::build::{BuildError, Builder};
 use crate::location::ResourceLocation;
 use crate::procedure::{Control, Procedure};
 use crate::profile::ResourceName;
 
-pub(super) fn format(context: &mut Context<'_>, tables: &Tables) -> Result<(), BuildError> {
-    let first = context.first();
-    let address_capacity = first.tables.addresses.as_ref().and_then(|table| table.max_entries);
-    let association_capacity = first.tables.associations.as_ref().and_then(|table| table.max_entries);
+impl Builder<'_> {
+    pub(super) fn format_system_b_tables(&mut self, tables: &Tables) -> Result<(), BuildError> {
+        let first = self.first();
+        let address_capacity = first.tables.addresses.as_ref().and_then(|table| table.max_entries);
+        let association_capacity = first.tables.associations.as_ref().and_then(|table| table.max_entries);
 
-    if address_capacity.is_some_and(|capacity| tables.addresses.len() as u64 > u64::from(capacity))
-        || tables.addresses.len() > usize::from(u16::MAX)
-    {
-        return Err(overflow("group address"));
-    }
-
-    if association_capacity.is_some_and(|capacity| tables.associations.len() as u64 > u64::from(capacity))
-        || tables.associations.len() > usize::from(u16::MAX)
-    {
-        return Err(overflow("association"));
-    }
-
-    // Addresses.
-    let mut addresses = (tables.addresses.len() as u16).to_be_bytes().to_vec();
-
-    for address in &tables.addresses {
-        addresses.extend_from_slice(&address.to_be_bytes());
-    }
-
-    write(context, ResourceLocation::relative_memory(1, 0), &addresses)?;
-    resize_controls(context, 1, addresses.len() as u32);
-    acknowledgements(context, tables)?;
-
-    // Associations, in the width the device reports.
-    let wide = match context.input.online.association_entry_size {
-        Some(4) => true,
-        Some(2) => false,
-        Some(other) => return Err(BuildError::Unsupported(format!("{other}-byte association entries"))),
-        None => return Err(BuildError::Unsupported("the device's association entry size is unknown".into())),
-    };
-
-    let mut associations = (tables.associations.len() as u16).to_be_bytes().to_vec();
-
-    for association in &tables.associations {
-        let address = association.address + 1;
-
-        if wide {
-            associations.extend_from_slice(&(address as u16).to_be_bytes());
-            associations.extend_from_slice(&(association.object as u16).to_be_bytes());
-        } else {
-            // Oversized indices truncate, as the narrow rows cast them.
-            associations.push(address as u8);
-            associations.push(association.object as u8);
+        if address_capacity.is_some_and(|capacity| tables.addresses.len() as u64 > u64::from(capacity))
+            || tables.addresses.len() > usize::from(u16::MAX)
+        {
+            return Err(overflow("group address"));
         }
-    }
 
-    write(context, ResourceLocation::relative_memory(2, 0), &associations)?;
-    resize_controls(context, 2, associations.len() as u32);
-
-    // Objects. Object 0 is the dummy and has no row. An unused object keeps
-    // its row from the product, with communication switched off.
-    let rows = tables.objects.len().saturating_sub(1);
-    let mut objects = (rows as u16).to_be_bytes().to_vec();
-
-    for (index, object) in tables.objects.iter().enumerate().skip(1) {
-        let row = ResourceLocation::relative_memory(3, 2 + 2 * (index as u32 - 1));
-
-        if object.active {
-            objects.extend_from_slice(&[object.flags, object.size_code]);
-        } else {
-            let flags = existing_byte(context, row);
-            let size = existing_byte(context, row.offset(1));
-            objects.extend_from_slice(&[(flags & !COMMUNICATION) | (object.flags & COMMUNICATION), size]);
+        if association_capacity.is_some_and(|capacity| tables.associations.len() as u64 > u64::from(capacity))
+            || tables.associations.len() > usize::from(u16::MAX)
+        {
+            return Err(overflow("association"));
         }
+
+        // Addresses.
+        let mut addresses = (tables.addresses.len() as u16).to_be_bytes().to_vec();
+
+        for address in &tables.addresses {
+            addresses.extend_from_slice(&address.to_be_bytes());
+        }
+
+        self.write_table(ResourceLocation::relative_memory(1, 0), &addresses)?;
+        self.resize_controls(1, addresses.len() as u32);
+        self.write_acknowledgements(tables)?;
+
+        // Associations, in the width the device reports.
+        let wide = match self.input.online.association_entry_size {
+            Some(4) => true,
+            Some(2) => false,
+            Some(other) => return Err(BuildError::Unsupported(format!("{other}-byte association entries"))),
+            None => return Err(BuildError::Unsupported("the device's association entry size is unknown".into())),
+        };
+
+        let mut associations = (tables.associations.len() as u16).to_be_bytes().to_vec();
+
+        for association in &tables.associations {
+            let address = association.address + 1;
+
+            if wide {
+                associations.extend_from_slice(&(address as u16).to_be_bytes());
+                associations.extend_from_slice(&(association.object as u16).to_be_bytes());
+            } else {
+                // Oversized indices truncate, as the narrow rows cast them.
+                associations.push(address as u8);
+                associations.push(association.object as u8);
+            }
+        }
+
+        self.write_table(ResourceLocation::relative_memory(2, 0), &associations)?;
+        self.resize_controls(2, associations.len() as u32);
+
+        // Objects. Object 0 is the dummy and has no row. An unused object keeps
+        // its row from the product, with communication switched off.
+        let rows = tables.objects.len().saturating_sub(1);
+        let mut objects = (rows as u16).to_be_bytes().to_vec();
+
+        for (index, object) in tables.objects.iter().enumerate().skip(1) {
+            let row = ResourceLocation::relative_memory(3, 2 + 2 * (index as u32 - 1));
+
+            if object.active {
+                objects.extend_from_slice(&[object.flags, object.size_code]);
+            } else {
+                let flags = self.image.byte_at(row);
+                let size = self.image.byte_at(row.offset(1));
+                objects.extend_from_slice(&[(flags & !COMMUNICATION) | (object.flags & COMMUNICATION), size]);
+            }
+        }
+
+        self.write_table(ResourceLocation::relative_memory(3, 0), &objects)?;
+        self.resize_controls(3, objects.len() as u32);
+
+        Ok(())
     }
 
-    write(context, ResourceLocation::relative_memory(3, 0), &objects)?;
-    resize_controls(context, 3, objects.len() as u32);
+    /// Write which group addresses the device acknowledges, for a mask that
+    /// keeps them in a table of their own (power line): one bit per address
+    /// table entry, the first entry in the lowest bit of the first octet.
+    ///
+    /// The procedure's write of that property carries as many octets as the
+    /// table has; with no address there is nothing to write and the control
+    /// goes.
+    fn write_acknowledgements(&mut self, tables: &Tables) -> Result<(), BuildError> {
+        let Some(resource) = self.resource(ResourceName::GroupAcknowledgeTable) else { return Ok(()) };
+        let Some(location) = resource.image_or_access_location() else { return Ok(()) };
 
-    Ok(())
-}
+        let table = acknowledge_bits(tables.addresses.len(), &tables.acknowledge);
+        self.write_table(location, &table)?;
 
-/// Write which group addresses the device acknowledges, for a mask that
-/// keeps them in a table of their own (power line): one bit per address
-/// table entry, the first entry in the lowest bit of the first octet.
-///
-/// The procedure's write of that property carries as many octets as the
-/// table has; with no address there is nothing to write and the control
-/// goes.
-fn acknowledgements(context: &mut Context<'_>, tables: &Tables) -> Result<(), BuildError> {
-    let Some(resource) = context.resource(ResourceName::GroupAcknowledgeTable) else { return Ok(()) };
-    let Some(location) = resource.image_or_access_location() else { return Ok(()) };
+        if let Some(procedure) = self.procedure.as_mut() {
+            fit_acknowledge_write(procedure, location.object() as u8, location.property_id(), table.len());
+        }
 
-    let table = acknowledge_bits(tables.addresses.len(), &tables.acknowledge);
-    write(context, location, &table)?;
-
-    if let Some(procedure) = context.procedure.as_mut() {
-        fit_acknowledge_write(procedure, location.object() as u8, location.property_id(), table.len());
+        Ok(())
     }
-
-    Ok(())
 }
 
 /// Make the procedure's first write of property `pid` of object `object`
@@ -157,26 +159,26 @@ fn acknowledge_bits(entries: usize, acknowledge: &[bool]) -> Vec<u8> {
     table
 }
 
-/// Size the first allocation and write of `machine` to `size` bytes.
-fn resize_controls(context: &mut Context<'_>, machine: u8, size: u32) {
-    patch_first(
-        context,
-        |record| matches!(record, LoadControl::LdCtrlRelSegment(segment) if segment.lsm_idx == Some(machine)),
-        |record| {
-            if let LoadControl::LdCtrlRelSegment(segment) = record {
-                segment.size = size;
-            }
-        },
-    );
-    patch_first(
-        context,
-        |record| matches!(record, LoadControl::LdCtrlWriteRelMem(write) if write.obj_idx == Some(machine)),
-        |record| {
-            if let LoadControl::LdCtrlWriteRelMem(write) = record {
-                write.size = size;
-            }
-        },
-    );
+impl Builder<'_> {
+    /// Size the first allocation and write of `machine` to `size` bytes.
+    fn resize_controls(&mut self, machine: u8, size: u32) {
+        self.patch_first(
+            |record| matches!(record, LoadControl::LdCtrlRelSegment(segment) if segment.lsm_idx == Some(machine)),
+            |record| {
+                if let LoadControl::LdCtrlRelSegment(segment) = record {
+                    segment.size = size;
+                }
+            },
+        );
+        self.patch_first(
+            |record| matches!(record, LoadControl::LdCtrlWriteRelMem(write) if write.obj_idx == Some(machine)),
+            |record| {
+                if let LoadControl::LdCtrlWriteRelMem(write) = record {
+                    write.size = size;
+                }
+            },
+        );
+    }
 }
 
 #[cfg(test)]

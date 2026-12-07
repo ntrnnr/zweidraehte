@@ -5,7 +5,7 @@ use zweidraehte_ets_files::schema::{
     LdCtrlClearLCFilterTable, LdCtrlInvokeFunctionProp, LdCtrlLoadImageProp, LdCtrlReadFunctionProp, LdCtrlWriteProp,
 };
 
-use super::{Context, Descriptor, ExecutionErrorKind, Failure, Outcome, Target};
+use super::{Descriptor, ExecutionErrorKind, Failure, Outcome, ProcedureRun, Target};
 use crate::access::{AccessErrorKind, DeviceManagement, ObjectSelector};
 use crate::location::{PROPERTY_COUNT_START, ResourceLocation};
 use zweidraehte_proto::pdt::PropertyDataType;
@@ -19,10 +19,12 @@ const OBJECT_INDEX_END: u16 = 255;
 const RF_MEDIUM: u16 = 19;
 const RF_MODE: u16 = 51;
 
-fn is_rf_medium<D: DeviceManagement>(context: &Context<'_, '_, D>, object: ObjectSelector) -> bool {
-    match object {
-        ObjectSelector::Type { object_type, .. } => object_type == RF_MEDIUM,
-        ObjectSelector::Index(index) => context.target.object_type_at(index) == Some(RF_MEDIUM),
+impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
+    fn is_rf_medium(&self, object: ObjectSelector) -> bool {
+        match object {
+            ObjectSelector::Type { object_type, .. } => object_type == RF_MEDIUM,
+            ObjectSelector::Index(index) => self.target.object_type_at(index) == Some(RF_MEDIUM),
+        }
     }
 }
 
@@ -448,44 +450,46 @@ pub(super) fn range(object: ObjectSelector, pid: u16, start: u16, count: u16, wi
     Range { location: image_location(object, pid, offset), size: u32::from(count) * u32::from(width) }
 }
 
-/// The bytes and validity a property control sends or expects: inline
-/// data long enough, with the image's valid bits laid over it, else the
-/// image segment at `location`, clipped to its end.
-pub(super) fn property_data<D: DeviceManagement>(
-    context: &Context<'_, '_, D>,
-    location: &ResourceLocation,
-    size: u32,
-    inline: Option<Vec<u8>>,
-) -> Option<super::memory::Selected> {
-    let first_app = u16::from(context.target.profile.first_app_object_index());
-    let segment = context.image.find_either_view(location, first_app).map(|(index, view)| (index, view.start()));
+impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
+    /// The bytes and validity a property control sends or expects: inline
+    /// data long enough, with the image's valid bits laid over it, else the
+    /// image segment at `location`, clipped to its end.
+    pub(super) fn property_data(
+        &self,
+        location: &ResourceLocation,
+        size: u32,
+        inline: Option<Vec<u8>>,
+    ) -> Option<super::memory::Selected> {
+        let first_app = u16::from(self.target.profile.first_app_object_index());
+        let segment = self.image.find_either_view(location, first_app).map(|(index, view)| (index, view.start()));
 
-    match (inline, segment) {
-        (Some(inline), segment) if inline.len() >= size as usize => {
-            let mut data = inline[..size as usize].to_vec();
+        match (inline, segment) {
+            (Some(inline), segment) if inline.len() >= size as usize => {
+                let mut data = inline[..size as usize].to_vec();
 
-            if let Some((index, start)) = segment {
-                let segment = context.image.get(index).expect("found segments exist");
-                let from = (start - segment.location().start()) as usize;
+                if let Some((index, start)) = segment {
+                    let segment = self.image.get(index).expect("found segments exist");
+                    let from = (start - segment.location().start()) as usize;
 
-                for (offset, byte) in data.iter_mut().enumerate() {
-                    let Some(value) = segment.data().get(from + offset) else { break };
+                    for (offset, byte) in data.iter_mut().enumerate() {
+                        let Some(value) = segment.data().get(from + offset) else { break };
 
-                    let valid = segment.mask().map_or(0xFF, |mask| mask[from + offset]);
-                    *byte = (*value & valid) | (*byte & !valid);
+                        let valid = segment.mask().map_or(0xFF, |mask| mask[from + offset]);
+                        *byte = (*value & valid) | (*byte & !valid);
+                    }
                 }
+
+                Some((data, None))
             }
+            (_, Some((index, start))) => {
+                let segment = self.image.get(index).expect("found segments exist");
+                let from = (start - segment.location().start()) as usize;
+                let to = (from + size as usize).min(segment.data().len());
 
-            Some((data, None))
+                Some((segment.data()[from..to].to_vec(), segment.mask().map(|mask| mask[from..to].to_vec())))
+            }
+            _ => None,
         }
-        (_, Some((index, start))) => {
-            let segment = context.image.get(index).expect("found segments exist");
-            let from = (start - segment.location().start()) as usize;
-            let to = (from + size as usize).min(segment.data().len());
-
-            Some((segment.data()[from..to].to_vec(), segment.mask().map(|mask| mask[from..to].to_vec())))
-        }
-        _ => None,
     }
 }
 
@@ -493,227 +497,205 @@ pub(super) fn property_data<D: DeviceManagement>(
 // Controls
 // ================================================================================
 
-pub(super) async fn write_prop<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    write: &LdCtrlWriteProp,
-) -> Outcome {
-    let object = selector(write.obj_idx, write.obj_type, write.occurrence)?;
-    let start = write.start_element.unwrap_or(1);
-    let count = write.count.unwrap_or(1);
+impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
+    pub(super) async fn write_prop(&mut self, write: &LdCtrlWriteProp) -> Outcome {
+        let object = selector(write.obj_idx, write.obj_type, write.occurrence)?;
+        let start = write.start_element.unwrap_or(1);
+        let count = write.count.unwrap_or(1);
 
-    let width = if start == 0 { 2 } else { context.target.pdt(object, write.prop_id).await?.element_size(true) };
+        let width = if start == 0 { 2 } else { self.target.pdt(object, write.prop_id).await?.element_size(true) };
 
-    let Range { location, size } = range(object, write.prop_id, start, count, width);
+        let Range { location, size } = range(object, write.prop_id, start, count, width);
 
-    let inline = write.inline_data.as_deref().map(super::inline).transpose()?;
+        let inline = write.inline_data.as_deref().map(super::inline).transpose()?;
 
-    let Some((mut data, mut mask)) = property_data(context, &location, size, inline) else { return Ok(()) };
+        let Some((mut data, mut mask)) = self.property_data(&location, size, inline) else { return Ok(()) };
 
-    // Whatever the write takes from the image, the device may hold from
-    // the factory already.
-    let first_app = u16::from(context.target.profile.first_app_object_index());
+        // Whatever the write takes from the image, the device may hold from
+        // the factory already.
+        let first_app = u16::from(self.target.profile.first_app_object_index());
 
-    if let Some((_, in_image)) = context.image.find_either_view(&location, first_app) {
-        context.skip_held_property(&in_image, &mut data, &mut mask, usize::from(width));
-    }
+        if let Some((_, in_image)) = self.image.find_either_view(&location, first_app) {
+            self.skip_held_property(&in_image, &mut data, &mut mask, usize::from(width));
+        }
 
-    let offset = if start == 0 { PROPERTY_COUNT_START } else { location.start() };
+        let offset = if start == 0 { PROPERTY_COUNT_START } else { location.start() };
 
-    let property = PropertyRef { object, pid: write.prop_id };
+        let property = PropertyRef { object, pid: write.prop_id };
 
-    // The RF medium mode (OT 19, PID 51) is read first and only written
-    // when it changes. A device that changes between RF Ready and RF
-    // Multi changes how it is spoken to, and a transport connection does
-    // not live through that. So the connection is closed, the mode is
-    // written without one, and the connection is opened again, as it was
-    // opened before: secured under the same key. The new connection is
-    // not authorized anew.
-    if write.prop_id == RF_MODE && start >= 1 && is_rf_medium(context, object) {
-        let current = context.target.read_elements(object, write.prop_id, start, count, width).await?;
-        if current == data {
+        // The RF medium mode (OT 19, PID 51) is read first and only written
+        // when it changes. A device that changes between RF Ready and RF
+        // Multi changes how it is spoken to, and a transport connection does
+        // not live through that. So the connection is closed, the mode is
+        // written without one, and the connection is opened again, as it was
+        // opened before: secured under the same key. The new connection is
+        // not authorized anew.
+        if write.prop_id == RF_MODE && start >= 1 && self.is_rf_medium(object) {
+            let current = self.target.read_elements(object, write.prop_id, start, count, width).await?;
+            if current == data {
+                return Ok(());
+            }
+
+            self.target.disconnect().await?;
+            self.target.reopen(true).await?;
+            let written =
+                self.target.write_property_bytes(property, offset, &data, mask.as_deref(), width, write.verify).await;
+            let closed = self.target.disconnect().await;
+            written?;
+            closed?;
+            self.target.reopen(false).await?;
+
             return Ok(());
         }
 
-        context.target.disconnect().await?;
-        context.target.reopen(true).await?;
-        let written =
-            context.target.write_property_bytes(property, offset, &data, mask.as_deref(), width, write.verify).await;
-        let closed = context.target.disconnect().await;
-        written?;
-        closed?;
-        context.target.reopen(false).await?;
-
-        return Ok(());
+        self.target.write_property_bytes(property, offset, &data, mask.as_deref(), width, write.verify).await
     }
 
-    context.target.write_property_bytes(property, offset, &data, mask.as_deref(), width, write.verify).await
-}
+    pub(super) async fn load_image_prop(&mut self, load: &LdCtrlLoadImageProp) -> Outcome {
+        let object = selector(load.obj_idx, load.obj_type, load.occurrence)?;
+        let start = load.start_element.unwrap_or(1);
+        let count = load.count.unwrap_or(1);
 
-pub(super) async fn load_image_prop<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    load: &LdCtrlLoadImageProp,
-) -> Outcome {
-    let object = selector(load.obj_idx, load.obj_type, load.occurrence)?;
-    let start = load.start_element.unwrap_or(1);
-    let count = load.count.unwrap_or(1);
+        let width = if start == 0 { 2 } else { self.target.pdt(object, load.prop_id).await?.element_size(false) };
 
-    let width = if start == 0 { 2 } else { context.target.pdt(object, load.prop_id).await?.element_size(false) };
+        let Range { location, size } = range(object, load.prop_id, start, count, width);
 
-    let Range { location, size } = range(object, load.prop_id, start, count, width);
+        let index = self.image.find_or_add(&location, size).map_err(|error| Failure::invalid(error.to_string()))?;
+        let segment = self.image.get(index).expect("found segments exist");
+        let from = (location.start() - segment.location().start()) as usize;
+        let to = (from + size as usize).min(segment.data().len());
+        let mask: Vec<u8> = segment.mask().map_or_else(|| vec![0; to - from], |mask| mask[from..to].to_vec());
 
-    let index = context.image.find_or_add(&location, size).map_err(|error| Failure::invalid(error.to_string()))?;
-    let segment = context.image.get(index).expect("found segments exist");
-    let from = (location.start() - segment.location().start()) as usize;
-    let to = (from + size as usize).min(segment.data().len());
-    let mask: Vec<u8> = segment.mask().map_or_else(|| vec![0; to - from], |mask| mask[from..to].to_vec());
+        // Fully valid bytes at either end need no read.
+        let Some(first) = mask.iter().position(|byte| *byte != 0xFF) else { return Ok(()) };
 
-    // Fully valid bytes at either end need no read.
-    let Some(first) = mask.iter().position(|byte| *byte != 0xFF) else { return Ok(()) };
+        let last = mask.iter().rposition(|byte| *byte != 0xFF).expect("a byte is not valid");
+        let width = u32::from(width.max(1));
+        let first_element = (location.start() + first as u32) / width;
+        let end = (location.start() + last as u32 + 1).div_ceil(width);
+        let live = self
+            .target
+            .read_elements(object, load.prop_id, 1 + first_element as u16, (end - first_element) as u16, width as u16)
+            .await?;
 
-    let last = mask.iter().rposition(|byte| *byte != 0xFF).expect("a byte is not valid");
-    let width = u32::from(width.max(1));
-    let first_element = (location.start() + first as u32) / width;
-    let end = (location.start() + last as u32 + 1).div_ceil(width);
-    let live = context
-        .target
-        .read_elements(object, load.prop_id, 1 + first_element as u16, (end - first_element) as u16, width as u16)
-        .await?;
+        let base = first_element * width;
+        let segment = self.image.get_mut(index).expect("found segments exist");
 
-    let base = first_element * width;
-    let segment = context.image.get_mut(index).expect("found segments exist");
+        // A segment without a mask counts as undefined, as the read assumed.
+        if segment.mask().is_none() {
+            segment
+                .set_mask(Some(vec![0; segment.data().len()]))
+                .map_err(|error| Failure::invalid(error.to_string()))?;
+        }
 
-    // A segment without a mask counts as undefined, as the read assumed.
-    if segment.mask().is_none() {
-        segment.set_mask(Some(vec![0; segment.data().len()])).map_err(|error| Failure::invalid(error.to_string()))?;
+        let segment_start = segment.location().start();
+        let validity = segment.mask().expect("checked").to_vec();
+
+        // image = (image & mask) | (device & !mask); the read bytes are valid.
+        for (offset, byte) in live.iter().enumerate() {
+            let address = base + offset as u32;
+
+            if address >= segment_start && address < segment_start + segment.size() {
+                let valid = validity[(address - segment_start) as usize];
+                segment.merge_byte(address, *byte, !valid).map_err(|error| Failure::invalid(error.to_string()))?;
+            }
+        }
+
+        Ok(())
     }
 
-    let segment_start = segment.location().start();
-    let validity = segment.mask().expect("checked").to_vec();
+    /// The input of a function control: inline data, else the image segment at
+    /// the function property.
+    fn function_input(&self, object: ObjectSelector, pid: u16, inline: Option<&str>) -> Outcome<Vec<u8>> {
+        if let Some(inline) = inline {
+            return super::inline(inline);
+        }
 
-    // image = (image & mask) | (device & !mask); the read bytes are valid.
-    for (offset, byte) in live.iter().enumerate() {
-        let address = base + offset as u32;
+        let first_app = u16::from(self.target.profile.first_app_object_index());
+        let location = image_location(object, pid, 0);
 
-        if address >= segment_start && address < segment_start + segment.size() {
-            let valid = validity[(address - segment_start) as usize];
-            segment.merge_byte(address, *byte, !valid).map_err(|error| Failure::invalid(error.to_string()))?;
+        Ok(self
+            .image
+            .find_either_view(&location, first_app)
+            .and_then(|(index, _)| self.image.get(index))
+            .map(|segment| segment.data().to_vec())
+            .unwrap_or_default())
+    }
+
+    async fn call_function(&mut self, object: ObjectSelector, pid: u16, input: &[u8], read: bool) -> Outcome<Vec<u8>> {
+        let extended = matches!(object, ObjectSelector::Type { .. })
+            && self.target.profile.supports_property_extended_services()
+            && self.target.service_apdu() > 15;
+
+        let target = if extended { object } else { ObjectSelector::Index(self.target.indexed(object).await?) };
+
+        let reply = self.target.device.function_property(target, pid, input, read).await?;
+
+        // The first reply byte is the return code; anything but zero failed.
+        if reply.first().is_some_and(|code| *code != 0) {
+            return Err(Failure::new(
+                ExecutionErrorKind::Access(AccessErrorKind::ControlFailed),
+                format!("function PID {pid} returned {:02X}", reply[0]),
+            ));
+        }
+
+        Ok(reply)
+    }
+
+    pub(super) async fn invoke_function(&mut self, invoke: &LdCtrlInvokeFunctionProp) -> Outcome {
+        let object = selector(invoke.obj_idx, invoke.obj_type, invoke.occurrence)?;
+        let input = self.function_input(object, invoke.prop_id, invoke.inline_data.as_deref())?;
+
+        // TODO: store the reply in an image segment when there was no inline
+        // input.
+        self.call_function(object, invoke.prop_id, &input, false).await.map(|_| ())
+    }
+
+    pub(super) async fn read_function(&mut self, read: &LdCtrlReadFunctionProp) -> Outcome {
+        let object = selector(read.obj_idx, read.obj_type, read.occurrence)?;
+        self.call_function(object, read.prop_id, &[], true).await.map(|_| ())
+    }
+
+    /// The coupler's filter table clear, in the variant the control names: by
+    /// a function of the router object, or by the coupler's memory.
+    pub(super) async fn clear_filter_table(&mut self, clear: &LdCtrlClearLCFilterTable) -> Outcome {
+        if clear.use_function_prop == Some(true) {
+            self.clear_filter_table_by_function().await
+        } else {
+            self.clear_filter_table_by_memory().await
         }
     }
 
-    Ok(())
-}
+    /// The filter table clear of a coupler that has the function: function
+    /// 0001h of the router object holding the filter table. A device without
+    /// the function is left alone; one that clears its table has it filled
+    /// with zeros, which later image writes need not send.
+    async fn clear_filter_table_by_function(&mut self) -> Outcome {
+        const ROUTER: u16 = 6;
+        const FILTER_TABLE_CLEAR: u16 = 56;
 
-/// The input of a function control: inline data, else the image segment at
-/// the function property.
-fn function_input<D: DeviceManagement>(
-    context: &Context<'_, '_, D>,
-    object: ObjectSelector,
-    pid: u16,
-    inline: Option<&str>,
-) -> Outcome<Vec<u8>> {
-    if let Some(inline) = inline {
-        return super::inline(inline);
-    }
+        let table = self.target.profile.remote_resource(crate::profile::ResourceName::GroupFilterTable);
+        let occurrence = table
+            .and_then(|table| table.location)
+            .filter(|location| location.space() == crate::AddressSpace::RelativeMemoryByObjectType)
+            .map_or(0, |location| location.occurrence());
+        let index = self.target.locate(ROUTER, occurrence).await?;
 
-    let first_app = u16::from(context.target.profile.first_app_object_index());
-    let location = image_location(object, pid, 0);
+        match self.call_function(ObjectSelector::Index(index), FILTER_TABLE_CLEAR, &[0, 1], false).await {
+            Err(failure) if failure.kind == ExecutionErrorKind::Access(AccessErrorKind::VerificationMismatch) => {
+                return Ok(());
+            }
+            other => other?,
+        };
 
-    Ok(context
-        .image
-        .find_either_view(&location, first_app)
-        .and_then(|(index, _)| context.image.get(index))
-        .map(|segment| segment.data().to_vec())
-        .unwrap_or_default())
-}
-
-async fn call_function<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    object: ObjectSelector,
-    pid: u16,
-    input: &[u8],
-    read: bool,
-) -> Outcome<Vec<u8>> {
-    let extended = matches!(object, ObjectSelector::Type { .. })
-        && context.target.profile.supports_property_extended_services()
-        && context.target.service_apdu() > 15;
-
-    let target = if extended { object } else { ObjectSelector::Index(context.target.indexed(object).await?) };
-
-    let reply = context.target.device.function_property(target, pid, input, read).await?;
-
-    // The first reply byte is the return code; anything but zero failed.
-    if reply.first().is_some_and(|code| *code != 0) {
-        return Err(Failure::new(
-            ExecutionErrorKind::Access(AccessErrorKind::ControlFailed),
-            format!("function PID {pid} returned {:02X}", reply[0]),
-        ));
-    }
-
-    Ok(reply)
-}
-
-pub(super) async fn invoke_function<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    invoke: &LdCtrlInvokeFunctionProp,
-) -> Outcome {
-    let object = selector(invoke.obj_idx, invoke.obj_type, invoke.occurrence)?;
-    let input = function_input(context, object, invoke.prop_id, invoke.inline_data.as_deref())?;
-
-    // TODO: store the reply in an image segment when there was no inline
-    // input.
-    call_function(context, object, invoke.prop_id, &input, false).await.map(|_| ())
-}
-
-pub(super) async fn read_function<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    read: &LdCtrlReadFunctionProp,
-) -> Outcome {
-    let object = selector(read.obj_idx, read.obj_type, read.occurrence)?;
-    call_function(context, object, read.prop_id, &[], true).await.map(|_| ())
-}
-
-/// The coupler's filter table clear, in the variant the control names: by
-/// a function of the router object, or by the coupler's memory.
-pub(super) async fn clear_filter_table<D: DeviceManagement>(
-    context: &mut Context<'_, '_, D>,
-    clear: &LdCtrlClearLCFilterTable,
-) -> Outcome {
-    if clear.use_function_prop == Some(true) {
-        clear_filter_table_by_function(context).await
-    } else {
-        clear_filter_table_by_memory(context).await
-    }
-}
-
-/// The filter table clear of a coupler that has the function: function
-/// 0001h of the router object holding the filter table. A device without
-/// the function is left alone; one that clears its table has it filled
-/// with zeros, which later image writes need not send.
-async fn clear_filter_table_by_function<D: DeviceManagement>(context: &mut Context<'_, '_, D>) -> Outcome {
-    const ROUTER: u16 = 6;
-    const FILTER_TABLE_CLEAR: u16 = 56;
-
-    let table = context.target.profile.remote_resource(crate::profile::ResourceName::GroupFilterTable);
-    let occurrence = table
-        .and_then(|table| table.location)
-        .filter(|location| location.space() == crate::AddressSpace::RelativeMemoryByObjectType)
-        .map_or(0, |location| location.occurrence());
-    let index = context.target.locate(ROUTER, occurrence).await?;
-
-    match call_function(context, ObjectSelector::Index(index), FILTER_TABLE_CLEAR, &[0, 1], false).await {
-        Err(failure) if failure.kind == ExecutionErrorKind::Access(AccessErrorKind::VerificationMismatch) => {
-            return Ok(());
+        if let Some(table) = table
+            && let Some(location) = table.image_or_access_location()
+        {
+            self.register_fill(&location, table.length, 0);
         }
-        other => other?,
-    };
 
-    if let Some(table) = table
-        && let Some(location) = table.image_or_access_location()
-    {
-        context.register_fill(&location, table.length, 0);
+        Ok(())
     }
-
-    Ok(())
 }
 
 // ================================================================================
@@ -740,36 +722,36 @@ const FILTER_TABLE_VALID: u8 = 0x01;
 /// The shortest wait for a coupler that restarts to clear its table.
 const CLEAR_RESTART_MS: u32 = 2000;
 
-/// The filter table clear of a coupler without the function: the coupler
-/// clears the table itself as it restarts, when asked to in its memory.
-///
-/// The coupler's configuration is kept across the clear. A coupler may
-/// come back with another one, and then it is written again, to both of
-/// the coupler's sides, and the coupler restarted once more to take it.
-///
-/// This way of clearing is one for a coupler at a coupler address. The
-/// builder leaves the control out for other devices, but keeps it for a
-/// segment coupler, which sits at a device address: there the control does
-/// nothing, and the table is not taken as cleared.
-async fn clear_filter_table_by_memory<D: DeviceManagement>(context: &mut Context<'_, '_, D>) -> Outcome {
-    use super::memory::Policy;
-    use crate::access::MemorySpace;
+impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
+    /// The filter table clear of a coupler without the function: the coupler
+    /// clears the table itself as it restarts, when asked to in its memory.
+    ///
+    /// The coupler's configuration is kept across the clear. A coupler may
+    /// come back with another one, and then it is written again, to both of
+    /// the coupler's sides, and the coupler restarted once more to take it.
+    ///
+    /// This way of clearing is one for a coupler at a coupler address. The
+    /// builder leaves the control out for other devices, but keeps it for a
+    /// segment coupler, which sits at a device address: there the control does
+    /// nothing, and the table is not taken as cleared.
+    async fn clear_filter_table_by_memory(&mut self) -> Outcome {
+        use super::memory::Policy;
+        use crate::access::MemorySpace;
 
-    if context.target.session.individual_address.is_some_and(|address| address.0[1] != 0) {
-        return Ok(());
-    }
+        if self.target.session.individual_address.is_some_and(|address| address.0[1] != 0) {
+            return Ok(());
+        }
 
-    // TODO: an IP router loaded through itself (its own tunnel, a direct
-    // connection, routing) needs longer to come back, and connects that
-    // are tried again for a minute.
-    let restart_seconds = context.target.profile.restart_time().max(CLEAR_RESTART_MS).div_ceil(1000);
+        // TODO: an IP router loaded through itself (its own tunnel, a direct
+        // connection, routing) needs longer to come back, and connects that
+        // are tried again for a minute.
+        let restart_seconds = self.target.profile.restart_time().max(CLEAR_RESTART_MS).div_ceil(1000);
 
-    // First, the configuration to keep, the table declared invalid, and
-    // the request itself.
-    let saved = context.target.read_memory(MemorySpace::Standard, COUPLER_CONFIGURATION, 1).await?[0];
+        // First, the configuration to keep, the table declared invalid, and
+        // the request itself.
+        let saved = self.target.read_memory(MemorySpace::Standard, COUPLER_CONFIGURATION, 1).await?[0];
 
-    context
-        .write_memory(
+        self.write_memory(
             MemorySpace::Standard,
             COUPLER_MODE,
             &[!FILTER_TABLE_VALID],
@@ -777,35 +759,38 @@ async fn clear_filter_table_by_memory<D: DeviceManagement>(context: &mut Context
             Policy::Verify,
         )
         .await?;
-    context.write_memory(MemorySpace::LcFilter, FILTER_TABLE_STATE, &[CLEAR_REQUESTED], None, Policy::Verify).await?;
+        self.write_memory(MemorySpace::LcFilter, FILTER_TABLE_STATE, &[CLEAR_REQUESTED], None, Policy::Verify).await?;
 
-    // The coupler clears its table while it restarts.
-    context.target.device.restart().await?;
-    context.target.restarting(restart_seconds).await?;
-    context.target.connect().await?;
+        // The coupler clears its table while it restarts.
+        self.target.device.restart().await?;
+        self.target.restarting(restart_seconds).await?;
+        self.target.connect().await?;
 
-    let state = context.target.read_memory(MemorySpace::LcFilter, FILTER_TABLE_STATE, 1).await?[0];
-    if state != CLEARED {
-        // TODO: a coupler that does not clear its table by itself is first
-        // given a configuration program that does, which differs by mask.
-        return Err(Failure::unsupported(format!("the coupler did not clear its filter table (state {state:02X}h)")));
-    }
-
-    context.write_memory(MemorySpace::LcFilter, FILTER_TABLE_STATE, &[IDLE], None, Policy::Verify).await?;
-
-    // Then, the configuration it had, where the restart changed it.
-    let current = context.target.read_memory(MemorySpace::Standard, COUPLER_CONFIGURATION, 1).await?[0];
-
-    if current != saved {
-        for (address, value) in [(COUPLER_CONFIGURATION, saved), (COUPLER_ERROR, 0xFF)] {
-            context.write_memory(MemorySpace::Standard, address, &[value], None, Policy::Verify).await?;
-            context.write_memory(MemorySpace::LcSlave, address, &[value], None, Policy::Verify).await?;
+        let state = self.target.read_memory(MemorySpace::LcFilter, FILTER_TABLE_STATE, 1).await?[0];
+        if state != CLEARED {
+            // TODO: a coupler that does not clear its table by itself is first
+            // given a configuration program that does, which differs by mask.
+            return Err(Failure::unsupported(format!(
+                "the coupler did not clear its filter table (state {state:02X}h)"
+            )));
         }
 
-        context.target.device.restart().await?;
-        context.target.restarting(restart_seconds).await?;
-        context.target.connect().await?;
-    }
+        self.write_memory(MemorySpace::LcFilter, FILTER_TABLE_STATE, &[IDLE], None, Policy::Verify).await?;
 
-    Ok(())
+        // Then, the configuration it had, where the restart changed it.
+        let current = self.target.read_memory(MemorySpace::Standard, COUPLER_CONFIGURATION, 1).await?[0];
+
+        if current != saved {
+            for (address, value) in [(COUPLER_CONFIGURATION, saved), (COUPLER_ERROR, 0xFF)] {
+                self.write_memory(MemorySpace::Standard, address, &[value], None, Policy::Verify).await?;
+                self.write_memory(MemorySpace::LcSlave, address, &[value], None, Policy::Verify).await?;
+            }
+
+            self.target.device.restart().await?;
+            self.target.restarting(restart_seconds).await?;
+            self.target.connect().await?;
+        }
+
+        Ok(())
+    }
 }

@@ -422,7 +422,7 @@ fn unchecked_memory(image: &Image, mask_version: u16) -> Option<ImageRange> {
     }
 
     let location = ResourceLocation::standard_memory(CHECK_LIMIT);
-    let segment = image.get(image.find_covering(&ImageRange::new(location, 1))?)?;
+    let segment = image.covering(location, 1)?;
     let limit = segment.data()[(CHECK_LIMIT - segment.location().start()) as usize];
 
     // A limit at the end of the page leaves nothing out.

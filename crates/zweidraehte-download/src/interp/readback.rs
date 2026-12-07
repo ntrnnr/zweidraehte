@@ -501,10 +501,7 @@ pub(crate) fn differing_octets(
             let views =
                 [location, location.to_app_property(first_app_object), location.to_system_property(first_app_object)];
 
-            let Some((held, view)) = views.iter().find_map(|view| {
-                let held = image.find_covering(&ImageRange::new(*view, 1))?;
-                Some((image.get(held).expect("found segments exist"), *view))
-            }) else {
+            let Some((held, view)) = views.iter().find_map(|view| Some((image.covering(*view, 1)?, *view))) else {
                 continue;
             };
 

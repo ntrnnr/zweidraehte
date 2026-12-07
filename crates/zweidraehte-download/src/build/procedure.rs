@@ -13,135 +13,136 @@ use zweidraehte_ets_files::schema::{
 };
 
 use super::expand::{expand, hex};
-use super::{BuildError, Context, control};
+use super::{BuildError, Builder, control};
 use crate::access::AccessErrorKind;
 use crate::procedure::{Control, InternalAction, Procedure, ToleranceScope, select_mask_procedure};
 use crate::profile::{ManagementModel, ProcedureKind, ResourceName};
 use crate::provider::Application;
 use crate::{AppliesTo, DownloadOptions};
 
-pub(super) fn basic_load_procedure(context: &mut Context<'_>) -> Result<(), BuildError> {
-    if context.ip_configuration_only() {
-        return Ok(());
-    }
-
-    let first = context.first();
-
-    let mut procedure = Procedure::new();
-
-    // Legacy option injections, prepended in this order.
-    let options = &first.options;
-
-    if options.legacy_no_optimistic_write().value {
-        procedure.append(control(LoadControl::LdCtrlSetControlVariable(LdCtrlSetControlVariable {
-            name: "EnableOptimisticWrite".into(),
-            value: false,
-            ..Default::default()
-        })));
-    }
-
-    if options.legacy_no_memory_verify_mode().value {
-        procedure.append(control(LoadControl::LdCtrlSetControlVariable(LdCtrlSetControlVariable {
-            name: "EnableMemoryAutoVerify".into(),
-            value: false,
-            ..Default::default()
-        })));
-    }
-
-    if options.legacy_do_not_report_property_write_errors().value {
-        procedure.append(Control::internal(InternalAction::Tolerate {
-            failure: AccessErrorKind::WriteProtected,
-            scope: ToleranceScope::UnverifiedIndexedPropertyWrites,
-            tolerated: true,
-        }));
-    }
-
-    let has_second = context.second().is_some();
-    let mask_procedure = || {
-        select_mask_procedure(context.profile(), ProcedureKind::Load, context.options, has_second, context.input.access)
-    };
-
-    match first.load_style {
-        LoadProcedureStyle::Default => {
-            let Some(selected) = mask_procedure()? else {
-                context.procedure = None;
-
-                return Ok(());
-            };
-
-            procedure
-                .append_all(selected.into_controls().into_iter().filter(|c| c.applies_to().includes(context.options)));
-
-            // A device on a line address, or a segment coupler, keeps its
-            // filter table.
-            let address = u16::from_be_bytes(context.device().individual_address.0);
-
-            if address & 0xFF != 0
-                && context.device().topology.segment_coupler.is_none()
-                && let Some(clear) =
-                    procedure.find_first(|c| matches!(c.as_record(), Some(LoadControl::LdCtrlClearLCFilterTable(_))))
-            {
-                procedure.remove(clear);
-            }
+impl Builder<'_> {
+    pub(super) fn basic_load_procedure(&mut self) -> Result<(), BuildError> {
+        if self.ip_configuration_only() {
+            return Ok(());
         }
-        LoadProcedureStyle::Product => {
-            let own = product_procedure(context, first, false)?;
 
-            match context.second() {
-                Some(second) => {
-                    let second_controls = product_procedure(context, second, true)?;
+        let first = self.first();
 
-                    if second_controls.is_empty() {
-                        procedure.append_all(own);
-                    } else {
-                        procedure.append_all(second_controls);
-                        splice_first_application(&mut procedure, own);
-                    }
-                }
-                None => procedure.append_all(own),
-            }
+        let mut procedure = Procedure::new();
+
+        // Legacy option injections, prepended in this order.
+        let options = &first.options;
+
+        if options.legacy_no_optimistic_write().value {
+            procedure.append(control(LoadControl::LdCtrlSetControlVariable(LdCtrlSetControlVariable {
+                name: "EnableOptimisticWrite".into(),
+                value: false,
+                ..Default::default()
+            })));
         }
-        LoadProcedureStyle::Merged => {
-            let Some(selected) = mask_procedure()? else {
-                context.procedure = None;
 
-                return Ok(());
-            };
+        if options.legacy_no_memory_verify_mode().value {
+            procedure.append(control(LoadControl::LdCtrlSetControlVariable(LdCtrlSetControlVariable {
+                name: "EnableMemoryAutoVerify".into(),
+                value: false,
+                ..Default::default()
+            })));
+        }
 
-            for mask_control in selected.into_controls() {
-                let Some(LoadControl::LdCtrlMerge(merge)) = mask_control.as_record() else {
-                    if mask_control.applies_to().includes(context.options) {
-                        procedure.append(mask_control);
-                    }
+        if options.legacy_do_not_report_property_write_errors().value {
+            procedure.append(Control::internal(InternalAction::Tolerate {
+                failure: AccessErrorKind::WriteProtected,
+                scope: ToleranceScope::UnverifiedIndexedPropertyWrites,
+                tolerated: true,
+            }));
+        }
 
-                    continue;
+        let has_second = self.second().is_some();
+        let mask_procedure =
+            || select_mask_procedure(self.profile(), ProcedureKind::Load, self.options, has_second, self.input.access);
+
+        match first.load_style {
+            LoadProcedureStyle::Default => {
+                let Some(selected) = mask_procedure()? else {
+                    self.procedure = None;
+
+                    return Ok(());
                 };
 
-                for (application, second) in context.applications().iter().zip([false, true]) {
-                    for fragment in application.fragments.iter().filter(|fragment| {
-                        fragment.module_instance.is_none() && fragment.merge_id == Some(merge.merge_id)
-                    }) {
-                        for mut control in wrap(context, application, second, &fragment.controls)? {
-                            if control.applies_to() == AppliesTo::Auto {
-                                control.set_applies_to(AppliesTo::All);
-                            }
+                procedure
+                    .append_all(selected.into_controls().into_iter().filter(|c| c.applies_to().includes(self.options)));
 
-                            if control.applies_to().includes(context.options) {
-                                procedure.append(control);
+                // A device on a line address, or a segment coupler, keeps its
+                // filter table.
+                let address = u16::from_be_bytes(self.device().individual_address.0);
+
+                if address & 0xFF != 0
+                    && self.device().topology.segment_coupler.is_none()
+                    && let Some(clear) = procedure
+                        .find_first(|c| matches!(c.as_record(), Some(LoadControl::LdCtrlClearLCFilterTable(_))))
+                {
+                    procedure.remove(clear);
+                }
+            }
+            LoadProcedureStyle::Product => {
+                let own = self.product_procedure(first, false)?;
+
+                match self.second() {
+                    Some(second) => {
+                        let second_controls = self.product_procedure(second, true)?;
+
+                        if second_controls.is_empty() {
+                            procedure.append_all(own);
+                        } else {
+                            procedure.append_all(second_controls);
+                            splice_first_application(&mut procedure, own);
+                        }
+                    }
+                    None => procedure.append_all(own),
+                }
+            }
+            LoadProcedureStyle::Merged => {
+                let Some(selected) = mask_procedure()? else {
+                    self.procedure = None;
+
+                    return Ok(());
+                };
+
+                for mask_control in selected.into_controls() {
+                    let Some(LoadControl::LdCtrlMerge(merge)) = mask_control.as_record() else {
+                        if mask_control.applies_to().includes(self.options) {
+                            procedure.append(mask_control);
+                        }
+
+                        continue;
+                    };
+
+                    for (application, second) in self.applications().iter().zip([false, true]) {
+                        for fragment in application.fragments.iter().filter(|fragment| {
+                            fragment.module_instance.is_none() && fragment.merge_id == Some(merge.merge_id)
+                        }) {
+                            for mut control in self.wrap_product_procedure(application, second, &fragment.controls)? {
+                                if control.applies_to() == AppliesTo::Auto {
+                                    control.set_applies_to(AppliesTo::All);
+                                }
+
+                                if control.applies_to().includes(self.options) {
+                                    procedure.append(control);
+                                }
                             }
                         }
                     }
                 }
+
+                complete_router_objects(&mut procedure, &first.coupler_capabilities);
             }
-
-            complete_router_objects(&mut procedure, &first.coupler_capabilities);
         }
+
+        procedure.correct_anomalies()?;
+        self.procedure = Some(procedure);
+
+        Ok(())
     }
-
-    procedure.correct_anomalies()?;
-    context.procedure = Some(procedure);
-
-    Ok(())
 }
 
 /// The interface object type of a router object.
@@ -239,65 +240,67 @@ fn complete_router_objects(procedure: &mut Procedure, capabilities: &[CouplerCap
     }
 }
 
-/// The unload procedure for `context.options`.
-///
-/// A mask that confirms restarts is unloaded by one master reset: a factory
-/// reset when the network configuration goes too, else a reset that keeps
-/// the address. Any other mask runs its Unload procedure, ranked as for a
-/// device holding a second application, with each merge marker replaced by
-/// the first application's fragment for it.
-// TODO: the resource fallbacks of the unload task, once a product
-// exercises them.
-pub(super) fn unload_procedure(context: &Context<'_>) -> Result<Option<Procedure>, BuildError> {
-    let network = context.options.intersects(DownloadOptions::NETWORK_CONFIGURATION);
+impl Builder<'_> {
+    /// The unload procedure for `self.options`.
+    ///
+    /// A mask that confirms restarts is unloaded by one master reset: a factory
+    /// reset when the network configuration goes too, else a reset that keeps
+    /// the address. Any other mask runs its Unload procedure, ranked as for a
+    /// device holding a second application, with each merge marker replaced by
+    /// the first application's fragment for it.
+    // TODO: the resource fallbacks of the unload task, once a product
+    // exercises them.
+    pub(super) fn unload_procedure(&self) -> Result<Option<Procedure>, BuildError> {
+        let network = self.options.intersects(DownloadOptions::NETWORK_CONFIGURATION);
 
-    if context.profile().supports_confirmed_restart() {
-        let mut procedure = Procedure::new();
-        procedure.append(control(LoadControl::LdCtrlMasterReset(LdCtrlMasterReset {
-            erase_code: if network { FACTORY_RESET } else { RESET_TO_DEFAULT },
-            channel_number: 0,
-            ..Default::default()
-        })));
+        if self.profile().supports_confirmed_restart() {
+            let mut procedure = Procedure::new();
+            procedure.append(control(LoadControl::LdCtrlMasterReset(LdCtrlMasterReset {
+                erase_code: if network { FACTORY_RESET } else { RESET_TO_DEFAULT },
+                channel_number: 0,
+                ..Default::default()
+            })));
 
-        return Ok(Some(procedure));
-    }
+            return Ok(Some(procedure));
+        }
 
-    let Some(selected) =
-        select_mask_procedure(context.profile(), ProcedureKind::Unload, context.options, true, context.input.access)?
-    else {
-        return Ok(None);
-    };
-
-    let mut procedure = Procedure::new();
-
-    for mask_control in selected.into_controls() {
-        let Some(LoadControl::LdCtrlMerge(merge)) = mask_control.as_record() else {
-            if mask_control.applies_to().includes(context.options) {
-                procedure.append(mask_control);
-            }
-
-            continue;
+        let Some(selected) =
+            select_mask_procedure(self.profile(), ProcedureKind::Unload, self.options, true, self.input.access)?
+        else {
+            return Ok(None);
         };
-        let Some(first) = context.applications().first() else { continue };
 
-        for fragment in first
-            .fragments
-            .iter()
-            .filter(|fragment| fragment.module_instance.is_none() && fragment.merge_id == Some(merge.merge_id))
-        {
-            for mut control in wrap(context, first, false, &fragment.controls)? {
-                if control.applies_to() == AppliesTo::Auto {
-                    control.set_applies_to(AppliesTo::All);
+        let mut procedure = Procedure::new();
+
+        for mask_control in selected.into_controls() {
+            let Some(LoadControl::LdCtrlMerge(merge)) = mask_control.as_record() else {
+                if mask_control.applies_to().includes(self.options) {
+                    procedure.append(mask_control);
                 }
 
-                if control.applies_to().includes(context.options) {
-                    procedure.append(control);
+                continue;
+            };
+            let Some(first) = self.applications().first() else { continue };
+
+            for fragment in first
+                .fragments
+                .iter()
+                .filter(|fragment| fragment.module_instance.is_none() && fragment.merge_id == Some(merge.merge_id))
+            {
+                for mut control in self.wrap_product_procedure(first, false, &fragment.controls)? {
+                    if control.applies_to() == AppliesTo::Auto {
+                        control.set_applies_to(AppliesTo::All);
+                    }
+
+                    if control.applies_to().includes(self.options) {
+                        procedure.append(control);
+                    }
                 }
             }
         }
-    }
 
-    Ok(Some(procedure))
+        Ok(Some(procedure))
+    }
 }
 
 /// Master reset erase codes: a factory reset clears the individual address
@@ -306,20 +309,19 @@ pub(crate) const FACTORY_RESET: u8 = 2;
 pub(crate) const RESET_INDIVIDUAL_ADDRESS: u8 = 3;
 pub(crate) const RESET_TO_DEFAULT: u8 = 7;
 
-/// An application's complete procedure, expanded, corrected and filtered.
-fn product_procedure(
-    context: &Context<'_>,
-    application: &Application,
-    second: bool,
-) -> Result<Vec<Control>, BuildError> {
-    let Some(fragment) = application.fragments.iter().find(|fragment| fragment.merge_id.is_none()) else {
-        return Ok(Vec::new());
-    };
+impl Builder<'_> {
+    /// An application's complete procedure, expanded, corrected and filtered.
+    fn product_procedure(&self, application: &Application, second: bool) -> Result<Vec<Control>, BuildError> {
+        let Some(fragment) = application.fragments.iter().find(|fragment| fragment.merge_id.is_none()) else {
+            return Ok(Vec::new());
+        };
 
-    Ok(wrap(context, application, second, &fragment.controls)?
-        .into_iter()
-        .filter(|control| control.applies_to().includes(context.options))
-        .collect())
+        Ok(self
+            .wrap_product_procedure(application, second, &fragment.controls)?
+            .into_iter()
+            .filter(|control| control.applies_to().includes(self.options))
+            .collect())
+    }
 }
 
 /// Insert the first application's controls into the second's procedure: its
@@ -349,71 +351,68 @@ fn splice_first_application(procedure: &mut Procedure, controls: Vec<Control>) {
     }
 }
 
-/// Expand product content, apply the legacy corrections and wrap it.
-fn wrap(
-    context: &Context<'_>,
-    application: &Application,
-    second: bool,
-    controls: &[LoadControl],
-) -> Result<Vec<Control>, BuildError> {
-    let mut expanded = expand(controls, application, &context.device().selectors)?;
-    correct_legacy_controls(context, application, second, &mut expanded);
-    expanded.into_iter().map(|record| Control::record(record).map_err(BuildError::from)).collect()
-}
+impl Builder<'_> {
+    /// Expand product content, apply the legacy corrections and wrap it.
+    fn wrap_product_procedure(
+        &self,
+        application: &Application,
+        second: bool,
+        controls: &[LoadControl],
+    ) -> Result<Vec<Control>, BuildError> {
+        let mut expanded = expand(controls, application, &self.device().selectors)?;
+        self.correct_legacy_controls(application, second, &mut expanded);
+        expanded.into_iter().map(|record| Control::record(record).map_err(BuildError::from)).collect()
+    }
 
-/// Corrections for older product procedures.
-fn correct_legacy_controls(
-    context: &Context<'_>,
-    application: &Application,
-    second: bool,
-    controls: &mut Vec<LoadControl>,
-) {
-    let mask = context.mask();
+    /// Corrections for older product procedures.
+    fn correct_legacy_controls(&self, application: &Application, second: bool, controls: &mut Vec<LoadControl>) {
+        let mask = self.mask();
 
-    // An application-ID comparison on the application or group-object
-    // object, written with the mask `00 00 FF FF 00`, means PID 13; System B
-    // programs that named object 3 meant object 4.
-    for record in controls.iter_mut() {
-        if let LoadControl::LdCtrlCompareProp(compare) = record
-            && let Some(index @ (3 | 4)) = compare.obj_idx
-            && compare.mask.as_deref().and_then(hex).as_deref() == Some(&[0x00, 0x00, 0xFF, 0xFF, 0x00][..])
-        {
-            if compare.prop_id == 12 {
-                compare.prop_id = 13;
-            }
+        // An application-ID comparison on the application or group-object
+        // object, written with the mask `00 00 FF FF 00`, means PID 13; System B
+        // programs that named object 3 meant object 4.
+        for record in controls.iter_mut() {
+            if let LoadControl::LdCtrlCompareProp(compare) = record
+                && let Some(index @ (3 | 4)) = compare.obj_idx
+                && compare.mask.as_deref().and_then(hex).as_deref() == Some(&[0x00, 0x00, 0xFF, 0xFF, 0x00][..])
+            {
+                if compare.prop_id == 12 {
+                    compare.prop_id = 13;
+                }
 
-            if index == 3 && mask & 0x0FF0 == 0x07B0 {
-                compare.obj_idx = Some(4);
+                if index == 3 && mask & 0x0FF0 == 0x07B0 {
+                    compare.obj_idx = Some(4);
+                }
             }
         }
-    }
 
-    // Masks without a group object table load control ignore the address
-    // announcement legacy programs made at state machine 5.
-    if context.resource(ResourceName::GroupObjectTableLoadControl).is_none() {
-        controls.retain(|record| {
-            !matches!(record,
-                LoadControl::LdCtrlLoad(load) if load.lsm_idx == Some(5))
-                && !matches!(record, LoadControl::LdCtrlTaskSegment(task) if task.lsm_idx == Some(5))
-        });
-    }
+        // Masks without a group object table load control ignore the address
+        // announcement legacy programs made at state machine 5.
+        if self.resource(ResourceName::GroupObjectTableLoadControl).is_none() {
+            controls.retain(|record| {
+                !matches!(record,
+                    LoadControl::LdCtrlLoad(load) if load.lsm_idx == Some(5))
+                    && !matches!(record, LoadControl::LdCtrlTaskSegment(task) if task.lsm_idx == Some(5))
+            });
+        }
 
-    // System 7: the first application owns state machines 1 to 3, the second
-    // state machine 4. Without a second application the first keeps its
-    // `Unload` of state machine 4.
-    if context.profile().management_model() == ManagementModel::BimM112
-        && !context.input.device.quirks_of(application).has(crate::Quirk::KeepControlsOfEveryLoadStateMachine)
-    {
-        let has_second = context.second().is_some();
-        controls.retain(|record| {
-            let Some(machine) = system7_state_machine(record) else { return true };
+        // System 7: the first application owns state machines 1 to 3, the second
+        // state machine 4. Without a second application the first keeps its
+        // `Unload` of state machine 4.
+        if self.profile().management_model() == ManagementModel::BimM112
+            && !self.input.device.quirks_of(application).has(crate::Quirk::KeepControlsOfEveryLoadStateMachine)
+        {
+            let has_second = self.second().is_some();
+            controls.retain(|record| {
+                let Some(machine) = system7_state_machine(record) else { return true };
 
-            if second {
-                machine >= 4
-            } else {
-                machine != 4 || (!has_second && matches!(record, LoadControl::LdCtrlUnload(_)))
-            }
-        });
+                if second {
+                    machine >= 4
+                } else {
+                    machine != 4 || (!has_second && matches!(record, LoadControl::LdCtrlUnload(_)))
+                }
+            });
+        }
     }
 }
 

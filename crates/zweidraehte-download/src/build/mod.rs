@@ -1,6 +1,6 @@
 //! Building a device image and its load procedure.
 //!
-//! A build runs sixteen tasks in a fixed order over one [`Context`]. Each task
+//! A build runs sixteen tasks in a fixed order over one [`Builder`]. Each task
 //! tests the download options first and does nothing when they do not ask
 //! for it. Tasks only read the provider records and the device profile; the
 //! live device is consulted solely through [`OnlineFacts`], which the
@@ -263,7 +263,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<Build, BuildError> {
 
     let options = if has_second { input.options } else { input.options.without(DownloadOptions::SECOND_APPLICATION) };
 
-    let mut context = Context {
+    let mut builder = Builder {
         input: *input,
         options,
         style: input.profile.build_management_style(input.access, first.load_style),
@@ -273,28 +273,28 @@ pub fn build(input: &BuildInput<'_>) -> Result<Build, BuildError> {
         required_apdu_length: MINIMUM_APDU_LENGTH,
     };
 
-    identity::verify_compatible_mask(&context)?;
-    procedure::basic_load_procedure(&mut context)?;
-    code::add_code_segments(&mut context)?;
-    code::apply_fixups(&mut context)?;
-    parameters::apply_parameters(&mut context)?;
-    tables::apply_group_communication_tables(&mut context)?;
-    identity::patch_application_ids(&mut context)?;
-    identity::patch_pei_type(&mut context)?;
-    ip::add_ip_config_data(&mut context)?;
-    ip::add_ip_security_config_data(&mut context)?;
-    rf::add_rf_config_data(&mut context)?;
-    router::add_router_config_data(&mut context)?;
-    pl::apply_pl_config(&mut context)?;
-    slave::copy_lc_slave_memory_data(&mut context)?;
-    finalize::finalize_procedure(&mut context)?;
-    finalize::verify_additional_resources(&context)?;
-    finalize::finalize(&mut context);
+    builder.verify_compatible_mask()?;
+    builder.basic_load_procedure()?;
+    builder.add_code_segments()?;
+    builder.apply_fixups()?;
+    builder.apply_parameters()?;
+    builder.apply_group_communication_tables()?;
+    builder.patch_application_ids()?;
+    builder.patch_pei_type()?;
+    builder.add_ip_config_data()?;
+    builder.add_ip_security_config_data()?;
+    builder.add_rf_config_data()?;
+    builder.add_router_config_data()?;
+    builder.apply_pl_config()?;
+    builder.copy_lc_slave_memory_data()?;
+    builder.finalize_procedure()?;
+    builder.verify_additional_resources()?;
+    builder.finalize();
 
     Ok(Build {
-        image: Some(context.image),
-        procedure: context.procedure,
-        required_apdu_length: context.required_apdu_length,
+        image: Some(builder.image),
+        procedure: builder.procedure,
+        required_apdu_length: builder.required_apdu_length,
     })
 }
 
@@ -305,7 +305,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<Build, BuildError> {
 ///
 /// `None` means the mask offers no unload procedure.
 pub fn build_unload(input: &BuildInput<'_>) -> Result<Option<Procedure>, BuildError> {
-    let context = Context {
+    let builder = Builder {
         input: *input,
         options: input.options,
         // An unload works on the device as it is, not as a download would
@@ -325,14 +325,16 @@ pub fn build_unload(input: &BuildInput<'_>) -> Result<Option<Procedure>, BuildEr
         require_restart: false,
         required_apdu_length: MINIMUM_APDU_LENGTH,
     };
-    procedure::unload_procedure(&context)
+    builder.unload_procedure()
 }
 
 // ================================================================================
-// Shared build state
+// The builder
 // ================================================================================
 
-pub(crate) struct Context<'a> {
+/// Build inputs and the image and procedure produced so far. Each build stage
+/// updates this state.
+pub(crate) struct Builder<'a> {
     input: BuildInput<'a>,
     options: DownloadOptions,
     style: ManagementStyle,
@@ -344,7 +346,7 @@ pub(crate) struct Context<'a> {
     required_apdu_length: u16,
 }
 
-impl<'a> Context<'a> {
+impl<'a> Builder<'a> {
     fn device(&self) -> &'a Device {
         self.input.device
     }

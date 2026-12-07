@@ -129,65 +129,66 @@ pub(super) fn shortest_skipped_run(max_apdu: u16) -> u32 {
     u32::from(max_apdu.saturating_sub(7)).min(31)
 }
 
-/// Take out of `image` the bytes `recorded` already put on the device, and
-/// return how many that were.
-///
-/// Byte by byte, a run of equal bytes builds up while the image and the
-/// record own the byte and agree on it; a byte the image does not own
-/// extends a run that has begun. A run is taken out where it starts the
-/// image's segment, is at least `shortest` long, or reaches the end of
-/// what the two segments share.
-pub(super) fn leave_out_recorded(image: &mut Image, recorded: &Image, shortest: u32) -> u32 {
-    let mut left_out = 0;
+impl Image {
+    /// Remove bytes already present in `recorded` from the pending image and return
+    /// the number omitted.
+    ///
+    /// A matching run starts where both images own a byte and agree on it. Undefined
+    /// bytes in the pending image can extend an existing run. Omit a run at the
+    /// start of a segment, at the end of the overlap, or when it reaches `shortest`
+    /// bytes.
+    pub(super) fn leave_out_recorded(&mut self, recorded: &Image, shortest: u32) -> u32 {
+        let mut left_out = 0;
 
-    for held in recorded.iter() {
-        let held_owned = |at: usize| held.mask().is_none_or(|mask| mask[at] != 0);
-        let mut at = 0;
+        for held in recorded.iter() {
+            let held_owned = |at: usize| held.mask().is_none_or(|mask| mask[at] != 0);
+            let mut at = 0;
 
-        while at < held.data().len() {
-            // Only a byte the record owns completely starts a comparison.
-            let found = match held.mask().is_none_or(|mask| mask[at] == 0xFF) {
-                true => image.find(&held.location().offset(at as i64)),
-                false => None,
-            };
+            while at < held.data().len() {
+                // Only a byte the record owns completely starts a comparison.
+                let found = match held.mask().is_none_or(|mask| mask[at] == 0xFF) {
+                    true => self.find(&held.location().offset(at as i64)),
+                    false => None,
+                };
 
-            let Some(segment) = found.and_then(|index| image.get_mut(index)) else {
-                at += 1;
+                let Some(segment) = found.and_then(|index| self.get_mut(index)) else {
+                    at += 1;
 
-                continue;
-            };
+                    continue;
+                };
 
-            let mut inside = (held.location().start() + at as u32 - segment.location().start()) as usize;
-            let shared = (held.data().len() - at).min(segment.data().len() - inside);
-            let mut run = 0;
+                let mut inside = (held.location().start() + at as u32 - segment.location().start()) as usize;
+                let shared = (held.data().len() - at).min(segment.data().len() - inside);
+                let mut run = 0;
 
-            for _ in 0..shared {
-                let unowned = segment.mask().is_some_and(|mask| mask[inside] == 0);
-                let differs = unowned || !held_owned(at) || segment.data()[inside] != held.data()[at];
+                for _ in 0..shared {
+                    let unowned = segment.mask().is_some_and(|mask| mask[inside] == 0);
+                    let differs = unowned || !held_owned(at) || segment.data()[inside] != held.data()[at];
 
-                if differs && unowned && run != 0 {
-                    run += 1;
-                } else if differs {
-                    if run != 0 && (inside == run || run as u32 >= shortest) {
-                        left_out += disown(segment, inside - run, run);
+                    if differs && unowned && run != 0 {
+                        run += 1;
+                    } else if differs {
+                        if run != 0 && (inside == run || run as u32 >= shortest) {
+                            left_out += disown(segment, inside - run, run);
+                        }
+
+                        run = 0;
+                    } else {
+                        run += 1;
                     }
 
-                    run = 0;
-                } else {
-                    run += 1;
+                    at += 1;
+                    inside += 1;
                 }
 
-                at += 1;
-                inside += 1;
-            }
-
-            if run != 0 {
-                left_out += disown(segment, inside - run, run);
+                if run != 0 {
+                    left_out += disown(segment, inside - run, run);
+                }
             }
         }
-    }
 
-    left_out
+        left_out
+    }
 }
 
 /// Mark `length` bytes of `segment` from `start` as not the image's, and
@@ -211,95 +212,98 @@ fn disown(segment: &mut Segment, start: usize, length: usize) -> u32 {
     disowned
 }
 
-/// `procedure` without the controls of every load state machine `image`
-/// has nothing left to write for.
-///
-/// A machine has something to write where a segment the procedure
-/// allocates for it still owns a byte: an absolute segment's range in
-/// memory, or the machine's relative memory. A machine with one such
-/// segment keeps all its controls.
-pub(super) fn without_unchanged_machines(procedure: &Procedure, image: &Image) -> Procedure {
-    let owns = |segment: &Segment, from: usize, to: usize| {
-        segment.mask().is_none_or(|mask| mask[from..to].iter().any(|owned| *owned != 0))
-    };
-
-    let mut unchanged = std::collections::BTreeSet::new();
-    let mut changed = std::collections::BTreeSet::new();
-
-    for control in procedure.controls() {
-        let absolute = match (control.as_record(), control.transformed_from()) {
-            (Some(LoadControl::LdCtrlAbsSegment(segment)), _) | (_, Some(LoadControl::LdCtrlAbsSegment(segment))) => {
-                Some(segment)
-            }
-            _ => None,
+impl Procedure {
+    /// `self` without the controls of every load state machine `image`
+    /// has nothing left to write for.
+    ///
+    /// A machine has something to write where a segment the self
+    /// allocates for it still owns a byte: an absolute segment's range in
+    /// memory, or the machine's relative memory. A machine with one such
+    /// segment keeps all its controls.
+    pub(super) fn without_unchanged_machines(&self, image: &Image) -> Procedure {
+        let owns = |segment: &Segment, from: usize, to: usize| {
+            segment.mask().is_none_or(|mask| mask[from..to].iter().any(|owned| *owned != 0))
         };
 
-        let (machine, writes) = if let Some(absolute) = absolute {
-            let Some(machine) = absolute.lsm_idx else { continue };
+        let mut unchanged = std::collections::BTreeSet::new();
+        let mut changed = std::collections::BTreeSet::new();
 
-            let start = u32::from(absolute.address);
-            let end = start + u32::from(absolute.size);
+        for control in self.controls() {
+            let absolute = match (control.as_record(), control.transformed_from()) {
+                (Some(LoadControl::LdCtrlAbsSegment(segment)), _)
+                | (_, Some(LoadControl::LdCtrlAbsSegment(segment))) => Some(segment),
+                _ => None,
+            };
 
-            let range = ImageRange::new(ResourceLocation::standard_memory(start), u32::from(absolute.size));
-            let writes = image.iter().filter(|segment| segment.range().overlaps(&range)).any(|segment| {
-                let first = segment.location().start();
-                let from = start.saturating_sub(first) as usize;
-                let to = segment.data().len() - (first + segment.size()).saturating_sub(end) as usize;
-                owns(segment, from, to.max(from))
-            });
-            (machine, writes)
-        } else if let Some(LoadControl::LdCtrlRelSegment(relative)) = control.as_record() {
-            let Some(machine) = relative.lsm_idx else { continue };
+            let (machine, writes) = if let Some(absolute) = absolute {
+                let Some(machine) = absolute.lsm_idx else { continue };
 
-            // The machine's last segment in the image decides.
-            let writes = image
-                .iter()
-                .filter(|segment| {
-                    segment.location().space() == crate::AddressSpace::RelativeMemory
-                        && segment.location().object() == u16::from(machine)
-                })
-                .last()
-                .is_some_and(|segment| owns(segment, 0, segment.data().len()));
-            (machine, writes)
-        } else {
-            continue;
-        };
+                let start = u32::from(absolute.address);
+                let end = start + u32::from(absolute.size);
 
-        if writes {
-            changed.insert(machine)
-        } else {
-            unchanged.insert(machine)
-        };
+                let range = ImageRange::new(ResourceLocation::standard_memory(start), u32::from(absolute.size));
+                let writes = image.iter().filter(|segment| segment.range().overlaps(&range)).any(|segment| {
+                    let first = segment.location().start();
+                    let from = start.saturating_sub(first) as usize;
+                    let to = segment.data().len() - (first + segment.size()).saturating_sub(end) as usize;
+                    owns(segment, from, to.max(from))
+                });
+                (machine, writes)
+            } else if let Some(LoadControl::LdCtrlRelSegment(relative)) = control.as_record() {
+                let Some(machine) = relative.lsm_idx else { continue };
+
+                // The machine's last segment in the image decides.
+                let writes = image
+                    .iter()
+                    .filter(|segment| {
+                        segment.location().space() == crate::AddressSpace::RelativeMemory
+                            && segment.location().object() == u16::from(machine)
+                    })
+                    .last()
+                    .is_some_and(|segment| owns(segment, 0, segment.data().len()));
+                (machine, writes)
+            } else {
+                continue;
+            };
+
+            if writes {
+                changed.insert(machine)
+            } else {
+                unchanged.insert(machine)
+            };
+        }
+
+        unchanged.retain(|machine| !changed.contains(machine));
+
+        if unchanged.is_empty() {
+            return self.clone();
+        }
+
+        let kept = self.controls().iter().filter(|control| {
+            // The machine a control works on; a property write counts for the
+            // properties that describe a machine's memory.
+            let machine = match control.as_record() {
+                Some(LoadControl::LdCtrlAbsSegment(record)) => record.lsm_idx,
+                Some(LoadControl::LdCtrlRelSegment(record)) => record.lsm_idx,
+                Some(LoadControl::LdCtrlTaskCtrl1(record)) => record.lsm_idx,
+                Some(LoadControl::LdCtrlTaskCtrl2(record)) => record.lsm_idx,
+                Some(LoadControl::LdCtrlTaskPtr(record)) => record.lsm_idx,
+                Some(LoadControl::LdCtrlTaskSegment(record)) => record.lsm_idx,
+                Some(LoadControl::LdCtrlLoad(record)) => record.lsm_idx,
+                Some(LoadControl::LdCtrlUnload(record)) => record.lsm_idx,
+                Some(LoadControl::LdCtrlLoadCompleted(record)) => record.lsm_idx,
+                Some(LoadControl::LdCtrlWriteRelMem(record)) => record.obj_idx,
+                Some(LoadControl::LdCtrlWriteProp(record)) if matches!(record.prop_id, MCB_TABLE | 13) => {
+                    record.obj_idx
+                }
+                _ => None,
+            };
+
+            // Machine 0 is the device's own and always stays.
+            !machine.is_some_and(|machine| machine != 0 && unchanged.contains(&machine))
+        });
+        Procedure::from_controls(kept.cloned().collect())
     }
-
-    unchanged.retain(|machine| !changed.contains(machine));
-
-    if unchanged.is_empty() {
-        return procedure.clone();
-    }
-
-    let kept = procedure.controls().iter().filter(|control| {
-        // The machine a control works on; a property write counts for the
-        // properties that describe a machine's memory.
-        let machine = match control.as_record() {
-            Some(LoadControl::LdCtrlAbsSegment(record)) => record.lsm_idx,
-            Some(LoadControl::LdCtrlRelSegment(record)) => record.lsm_idx,
-            Some(LoadControl::LdCtrlTaskCtrl1(record)) => record.lsm_idx,
-            Some(LoadControl::LdCtrlTaskCtrl2(record)) => record.lsm_idx,
-            Some(LoadControl::LdCtrlTaskPtr(record)) => record.lsm_idx,
-            Some(LoadControl::LdCtrlTaskSegment(record)) => record.lsm_idx,
-            Some(LoadControl::LdCtrlLoad(record)) => record.lsm_idx,
-            Some(LoadControl::LdCtrlUnload(record)) => record.lsm_idx,
-            Some(LoadControl::LdCtrlLoadCompleted(record)) => record.lsm_idx,
-            Some(LoadControl::LdCtrlWriteRelMem(record)) => record.obj_idx,
-            Some(LoadControl::LdCtrlWriteProp(record)) if matches!(record.prop_id, MCB_TABLE | 13) => record.obj_idx,
-            _ => None,
-        };
-
-        // Machine 0 is the device's own and always stays.
-        !machine.is_some_and(|machine| machine != 0 && unchanged.contains(&machine))
-    });
-    Procedure::from_controls(kept.cloned().collect())
 }
 
 // ================================================================================
@@ -569,7 +573,7 @@ mod tests {
         let mut held = Image::new();
         held.merge(recorded);
 
-        let count = leave_out_recorded(&mut built, &held, shortest);
+        let count = built.leave_out_recorded(&held, shortest);
         let segment = &built.segments()[0];
         (segment.mask().map_or_else(|| vec![0xFF; segment.data().len()], <[u8]>::to_vec), count)
     }
@@ -636,7 +640,7 @@ mod tests {
             Segment::new(ResourceLocation::relative_memory(4, 0), vec![1, 2], Some(vec![0, 0xFF])).expect("fixture"),
         );
 
-        let reduced = without_unchanged_machines(&built, &image);
+        let reduced = built.without_unchanged_machines(&image);
 
         // The connect, the property write that describes no memory, and
         // all of machine 4 stay.
@@ -651,7 +655,7 @@ mod tests {
         image.merge(Segment::unmasked(ResourceLocation::relative_memory(3, 0), vec![1]));
         image.merge(Segment::unmasked(ResourceLocation::relative_memory(4, 0), vec![1]));
 
-        assert_eq!(without_unchanged_machines(&built, &image).len(), built.len());
+        assert_eq!(built.without_unchanged_machines(&image).len(), built.len());
     }
 
     #[test]

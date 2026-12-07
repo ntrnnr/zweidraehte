@@ -408,6 +408,56 @@ impl Image {
         covers.then_some(index)
     }
 
+    /// The segment containing `length` bytes at `location`.
+    pub fn covering(&self, location: ResourceLocation, length: u32) -> Option<&Segment> {
+        let index = self.find_covering(&ImageRange::new(location, length))?;
+
+        self.segments.get(index)
+    }
+
+    /// The segment containing `length` bytes at `location`, to write into.
+    pub fn covering_mut(&mut self, location: ResourceLocation, length: u32) -> Option<&mut Segment> {
+        let index = self.find_covering(&ImageRange::new(location, length))?;
+
+        self.segments.get_mut(index)
+    }
+
+    /// The segment containing `length` bytes at `location`, laid down as a
+    /// canvas where the image holds none. `None` where the canvas could
+    /// not be merged into the image so that one segment holds the range.
+    pub fn covering_or_canvas(&mut self, location: ResourceLocation, length: u32) -> Option<&mut Segment> {
+        let range = ImageRange::new(location, length);
+
+        if self.find_covering(&range).is_none() {
+            self.merge(Segment::canvas(location, length));
+        }
+
+        let index = self.find_covering(&range)?;
+
+        self.segments.get_mut(index)
+    }
+
+    /// The byte at `location`, or zero where the image holds none there.
+    pub fn byte_at(&self, location: ResourceLocation) -> u8 {
+        self.covering(location, 1)
+            .and_then(|segment| segment.data().get(location.start().wrapping_sub(segment.location().start()) as usize))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The validity mask of the byte at `location`: zero where the image
+    /// holds no byte there, or holds one it does not define.
+    pub fn mask_at(&self, location: ResourceLocation) -> u8 {
+        self.covering(location, 1)
+            .and_then(|segment| {
+                segment
+                    .mask()
+                    .and_then(|mask| mask.get(location.start().wrapping_sub(segment.location().start()) as usize))
+            })
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// The index of the segment containing `location`, adding a zero canvas of
     /// `size` bytes when there is none and growing a shorter one.
     pub fn find_or_add(&mut self, location: &ResourceLocation, size: u32) -> Result<usize, ImageError> {

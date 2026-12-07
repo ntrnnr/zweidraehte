@@ -32,7 +32,7 @@
 
 use zweidraehte_ets_files::schema::{LdCtrlWriteProp, LoadControl, OnError};
 
-use crate::build::{Context, before_restart, control};
+use crate::build::{Builder, before_restart, control};
 use crate::image::Segment;
 use crate::location::ResourceLocation;
 use crate::procedure::Procedure;
@@ -139,44 +139,46 @@ impl Rows {
     }
 }
 
-/// Add the RF Multi tables of an RF Multi program that has the table they
-/// are keyed by: an end device its address table (`addresses`, in table
-/// order), a coupler its filter table.
-// TODO: an interface device's receive table (interface object 8, PID 70).
-pub(super) fn apply(context: &mut Context<'_>, coupler: bool, addresses: &[u16]) {
-    if !context.device().rf.multi_program {
-        return;
-    }
-
-    let receives_slowly = context.device().rf.receives_slowly();
-    let topology = &context.device().topology;
-
-    let rows = if !coupler {
-        Rows::of_end_device(&topology.rf_multi, addresses)
-    } else if crate::build::router::is_rf_media_coupler(context) {
-        let passed = topology.group_filter.iter().flat_map(|filter| &filter.addresses);
-        Rows::of_coupler(&topology.rf_multi, passed.map(|group| u16::from_be_bytes(group.0)))
-    } else {
-        // A device of a coupler mask that couples nothing has the two
-        // tables emptied and no rows for them.
-        Rows::default()
-    };
-
-    let (transmit, receive) = if coupler { COUPLER } else { END_DEVICE };
-
-    // The rows are the image's, every octet of them; their writes name
-    // how many there are.
-    for (table, octets) in [(transmit, &rows.transmit), (receive, &rows.receive)] {
-        if !octets.is_empty() {
-            let location = ResourceLocation::property(RF_MEDIUM, 0, table, 0);
-            let written = Segment::new(location, octets.clone(), Some(vec![0xFF; octets.len()]))
-                .expect("a mask as long as its data");
-            context.image.merge(written);
+impl Builder<'_> {
+    /// Add the RF Multi tables of an RF Multi program that has the table they
+    /// are keyed by: an end device its address table (`addresses`, in table
+    /// order), a coupler its filter table.
+    // TODO: an interface device's receive table (interface object 8, PID 70).
+    pub(super) fn apply_rf_multi_tables(&mut self, coupler: bool, addresses: &[u16]) {
+        if !self.device().rf.multi_program {
+            return;
         }
-    }
 
-    if let Some(procedure) = context.procedure.as_mut() {
-        add(procedure, coupler, receives_slowly, &rows);
+        let receives_slowly = self.device().rf.receives_slowly();
+        let topology = &self.device().topology;
+
+        let rows = if !coupler {
+            Rows::of_end_device(&topology.rf_multi, addresses)
+        } else if self.is_rf_media_coupler() {
+            let passed = topology.group_filter.iter().flat_map(|filter| &filter.addresses);
+            Rows::of_coupler(&topology.rf_multi, passed.map(|group| u16::from_be_bytes(group.0)))
+        } else {
+            // A device of a coupler mask that couples nothing has the two
+            // tables emptied and no rows for them.
+            Rows::default()
+        };
+
+        let (transmit, receive) = if coupler { COUPLER } else { END_DEVICE };
+
+        // The rows are the image's, every octet of them; their writes name
+        // how many there are.
+        for (table, octets) in [(transmit, &rows.transmit), (receive, &rows.receive)] {
+            if !octets.is_empty() {
+                let location = ResourceLocation::property(RF_MEDIUM, 0, table, 0);
+                let written = Segment::new(location, octets.clone(), Some(vec![0xFF; octets.len()]))
+                    .expect("a mask as long as its data");
+                self.image.merge(written);
+            }
+        }
+
+        if let Some(procedure) = self.procedure.as_mut() {
+            add(procedure, coupler, receives_slowly, &rows);
+        }
     }
 }
 

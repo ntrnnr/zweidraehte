@@ -2,7 +2,7 @@
 
 use zweidraehte_ets_files::schema::{LdCtrlMasterReset, LdCtrlWriteMem, LoadControl};
 
-use super::{BuildError, Context, control};
+use super::{BuildError, Builder, control};
 use crate::location::{AddressSpace, ResourceLocation};
 use std::sync::Arc;
 
@@ -11,118 +11,125 @@ use crate::procedure::{Control, InternalAction, Procedure};
 use crate::profile::{ResourceFlavour, ResourceName};
 use crate::{AppliesTo, Image, Segment};
 
-/// Task 15: adapt the procedure to a partial download and normalize it.
-pub(super) fn finalize_procedure(context: &mut Context<'_>) -> Result<(), BuildError> {
-    let full = context.full();
-    let parameters = context.parameters();
-    let group = context.group_communication();
-    let has_second = context.second().is_some();
-    let mask = context.mask();
-    let profile = context.profile();
-    let confirmed_restart = profile.supports_confirmed_restart();
+impl Builder<'_> {
+    /// Task 15: adapt the procedure to a partial download and normalize it.
+    pub(super) fn finalize_procedure(&mut self) -> Result<(), BuildError> {
+        let full = self.full();
+        let parameters = self.parameters();
+        let group = self.group_communication();
+        let has_second = self.second().is_some();
+        let mask = self.mask();
+        let profile = self.profile();
+        let confirmed_restart = profile.supports_confirmed_restart();
 
-    // Step 2 reads the image before the procedure is borrowed.
-    let group_parameters_write = if group && !parameters {
-        context.procedure.as_ref().and_then(|procedure| {
-            procedure.find_first(|control| {
-                matches!(control.as_record(), Some(LoadControl::LdCtrlWriteProp(write))
-                    if write.obj_idx.is_none() && write.obj_type == Some(9) && write.prop_id == 52)
+        // Step 2 reads the image before the procedure is borrowed.
+        let group_parameters_write = if group && !parameters {
+            self.procedure.as_ref().and_then(|procedure| {
+                procedure.find_first(|control| {
+                    matches!(control.as_record(), Some(LoadControl::LdCtrlWriteProp(write))
+                        if write.obj_idx.is_none() && write.obj_type == Some(9) && write.prop_id == 52)
+                })
             })
-        })
-    } else {
-        None
-    };
-
-    let removable_group_write = group_parameters_write.filter(|cursor| {
-        let procedure = context.procedure.as_ref().expect("a cursor implies a procedure");
-
-        let Some(LoadControl::LdCtrlWriteProp(write)) = procedure.get(*cursor).and_then(Control::as_record) else {
-            return false;
+        } else {
+            None
         };
 
-        let location = ResourceLocation::property(9, write.occurrence.unwrap_or(0), 52, 0);
+        let removable_group_write = group_parameters_write.filter(|cursor| {
+            let procedure = self.procedure.as_ref().expect("a cursor implies a procedure");
 
-        match context.image.find(&location).and_then(|index| context.image.get(index)) {
-            None => true,
-            Some(segment) => segment.is_empty() || segment.mask().is_none_or(|mask| mask.iter().all(|byte| *byte == 0)),
-        }
-    });
-
-    // Step 4 asks the context which factory segments are the object table.
-    let factory = context.factory();
-    let object_table: Vec<ResourceLocation> = factory
-        .into_iter()
-        .flat_map(|factory| factory.image.iter())
-        .map(|held| *held.location())
-        .filter(|location| context.is_object_table(location))
-        .collect();
-
-    let Some(procedure) = context.procedure.as_mut() else { return Ok(()) };
-
-    // 1. Partial downloads convert `auto` controls.
-    if !full {
-        convert_auto_controls(procedure, profile, parameters, group, has_second);
-    }
-
-    // 2. A group-only download drops the application's group parameter
-    // write when there is nothing to write.
-    if let Some(cursor) = removable_group_write {
-        procedure.remove(cursor);
-    }
-
-    // 3. A System B parameter download without a second application leaves
-    // the controls of object 5 out.
-    if parameters && !full && mask & 0x0FF0 == 0x07B0 && !has_second {
-        procedure.retain(|control| !addresses_object_5(control));
-    }
-
-    // 4. A master reset to factory data makes the device hold what it
-    // left the factory with: the parameters (erase code 5), the links (6)
-    // or both (7). Right after such a reset the download checks that and
-    // from then on leaves out what the device has.
-    if let Some(factory) = factory {
-        let mut cursor = procedure.begin();
-
-        while let Some(control) = procedure.get(cursor) {
-            let reset = match control.as_record() {
-                Some(LoadControl::LdCtrlMasterReset(reset)) if reset.channel_number == 0 => Some(reset.erase_code),
-                _ => None,
+            let Some(LoadControl::LdCtrlWriteProp(write)) = procedure.get(*cursor).and_then(Control::as_record) else {
+                return false;
             };
 
-            cursor.advance();
+            let location = ResourceLocation::property(9, write.occurrence.unwrap_or(0), 52, 0);
 
-            let Some(erase_code @ 5..=7) = reset else { continue };
+            match self.image.find(&location).and_then(|index| self.image.get(index)) {
+                None => true,
+                Some(segment) => {
+                    segment.is_empty() || segment.mask().is_none_or(|mask| mask.iter().all(|byte| *byte == 0))
+                }
+            }
+        });
 
-            let restored = factory
-                .image
-                .iter()
-                .filter(|held| match object_table.contains(held.location()) {
-                    true => erase_code != 5,
-                    false => erase_code != 6,
-                })
-                .cloned()
-                .collect();
-            let restored = Restored { proof: factory.proof.clone(), segments: restored };
-            procedure.insert(
-                &mut cursor,
-                Control::internal(InternalAction::FactoryDataOptimization { erase_code, restored: Arc::new(restored) }),
-            );
+        // Step 4 asks the self which factory segments are the object table.
+        let factory = self.factory();
+        let object_table: Vec<ResourceLocation> = factory
+            .into_iter()
+            .flat_map(|factory| factory.image.iter())
+            .map(|held| *held.location())
+            .filter(|location| self.is_object_table(location))
+            .collect();
+
+        let Some(procedure) = self.procedure.as_mut() else { return Ok(()) };
+
+        // 1. Partial downloads convert `auto` controls.
+        if !full {
+            convert_auto_controls(procedure, profile, parameters, group, has_second);
         }
-    }
 
-    // 5. Connection bracketing.
-    procedure.correct_anomalies()?;
+        // 2. A group-only download drops the application's group parameter
+        // write when there is nothing to write.
+        if let Some(cursor) = removable_group_write {
+            procedure.remove(cursor);
+        }
 
-    // 6. Devices that confirm restarts restart through a master reset.
-    if confirmed_restart {
-        for control in procedure.controls_mut() {
-            if control.is_restart() {
-                *control = super::control(master_reset());
+        // 3. A System B parameter download without a second application leaves
+        // the controls of object 5 out.
+        if parameters && !full && mask & 0x0FF0 == 0x07B0 && !has_second {
+            procedure.retain(|control| !addresses_object_5(control));
+        }
+
+        // 4. A master reset to factory data makes the device hold what it
+        // left the factory with: the parameters (erase code 5), the links (6)
+        // or both (7). Right after such a reset the download checks that and
+        // from then on leaves out what the device has.
+        if let Some(factory) = factory {
+            let mut cursor = procedure.begin();
+
+            while let Some(control) = procedure.get(cursor) {
+                let reset = match control.as_record() {
+                    Some(LoadControl::LdCtrlMasterReset(reset)) if reset.channel_number == 0 => Some(reset.erase_code),
+                    _ => None,
+                };
+
+                cursor.advance();
+
+                let Some(erase_code @ 5..=7) = reset else { continue };
+
+                let restored = factory
+                    .image
+                    .iter()
+                    .filter(|held| match object_table.contains(held.location()) {
+                        true => erase_code != 5,
+                        false => erase_code != 6,
+                    })
+                    .cloned()
+                    .collect();
+                let restored = Restored { proof: factory.proof.clone(), segments: restored };
+                procedure.insert(
+                    &mut cursor,
+                    Control::internal(InternalAction::FactoryDataOptimization {
+                        erase_code,
+                        restored: Arc::new(restored),
+                    }),
+                );
             }
         }
-    }
 
-    Ok(())
+        // 5. Connection bracketing.
+        procedure.correct_anomalies()?;
+
+        // 6. Devices that confirm restarts restart through a master reset.
+        if confirmed_restart {
+            for control in procedure.controls_mut() {
+                if control.is_restart() {
+                    *control = super::control(master_reset());
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 fn master_reset() -> LoadControl {
@@ -290,28 +297,30 @@ const HARDWARE_CONFIGURATIONS: [ResourceName; 4] = [
     ResourceName::HardwareConfig4,
 ];
 
-/// Task 16: the hardware configuration read from the device must agree with
-/// the finished image.
-pub(super) fn verify_additional_resources(context: &Context<'_>) -> Result<(), BuildError> {
-    if !context.application() {
-        return Ok(());
-    }
-
-    for (number, (name, device)) in
-        HARDWARE_CONFIGURATIONS.iter().zip(&context.input.online.hardware_config).enumerate()
-    {
-        let (Some(resource), Some(device)) = (context.resource(*name), device) else { continue };
-        let Some(location) = resource.image_or_access_location() else { continue };
-
-        let location = context.image_location(location);
-
-        let expected = context.first().hardware_type.as_deref();
-        if !hardware_agrees(&context.image, &location, expected, resource.flavour, device) {
-            return Err(BuildError::IncompatibleHardware { index: number as u8 + 1 });
+impl Builder<'_> {
+    /// Task 16: the hardware configuration read from the device must agree with
+    /// the finished image.
+    pub(super) fn verify_additional_resources(&self) -> Result<(), BuildError> {
+        if !self.application() {
+            return Ok(());
         }
-    }
 
-    Ok(())
+        for (number, (name, device)) in
+            HARDWARE_CONFIGURATIONS.iter().zip(&self.input.online.hardware_config).enumerate()
+        {
+            let (Some(resource), Some(device)) = (self.resource(*name), device) else { continue };
+            let Some(location) = resource.image_or_access_location() else { continue };
+
+            let location = self.image_location(location);
+
+            let expected = self.first().hardware_type.as_deref();
+            if !hardware_agrees(&self.image, &location, expected, resource.flavour, device) {
+                return Err(BuildError::IncompatibleHardware { index: number as u8 + 1 });
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Compare the reported hardware configuration with the image at `location`. If the
@@ -368,31 +377,33 @@ fn hardware_agrees(
     }
 }
 
-/// Join adjacent segments and add the restart a task asked for.
-pub(super) fn finalize(context: &mut Context<'_>) {
-    context.image.combine_adjacent();
+impl Builder<'_> {
+    /// Join adjacent segments and add the restart a task asked for.
+    pub(super) fn finalize(&mut self) {
+        self.image.combine_adjacent();
 
-    let confirmed = context.profile().supports_confirmed_restart();
+        let confirmed = self.profile().supports_confirmed_restart();
 
-    if !context.require_restart {
-        return;
+        if !self.require_restart {
+            return;
+        }
+
+        let Some(procedure) = self.procedure.as_mut() else { return };
+
+        let restarts = procedure.controls().iter().any(|control| {
+            control.is_restart()
+                || matches!(control.as_record(), Some(LoadControl::LdCtrlMasterReset(reset)) if reset.erase_code == 1)
+        });
+        if restarts {
+            return;
+        }
+
+        let mut cursor = procedure.find_last(Control::is_disconnect).unwrap_or_else(|| procedure.end());
+
+        let restart = if confirmed { master_reset() } else { LoadControl::LdCtrlRestart(Default::default()) };
+
+        procedure.insert(&mut cursor, control(restart));
     }
-
-    let Some(procedure) = context.procedure.as_mut() else { return };
-
-    let restarts = procedure.controls().iter().any(|control| {
-        control.is_restart()
-            || matches!(control.as_record(), Some(LoadControl::LdCtrlMasterReset(reset)) if reset.erase_code == 1)
-    });
-    if restarts {
-        return;
-    }
-
-    let mut cursor = procedure.find_last(Control::is_disconnect).unwrap_or_else(|| procedure.end());
-
-    let restart = if confirmed { master_reset() } else { LoadControl::LdCtrlRestart(Default::default()) };
-
-    procedure.insert(&mut cursor, control(restart));
 }
 
 #[cfg(test)]

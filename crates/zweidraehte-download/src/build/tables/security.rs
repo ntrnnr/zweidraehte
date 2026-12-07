@@ -19,107 +19,112 @@ use zweidraehte_ets_files::schema::{
 
 use zweidraehte_proto::address::IndividualAddress;
 
-use super::{Tables, overflow, write};
-use crate::build::{BuildError, Context, control};
+use super::{Tables, overflow};
+use crate::build::{BuildError, Builder, control};
 use crate::location::ResourceLocation;
 use crate::procedure::{Control, Procedure};
 
 /// The interface object type of the security object.
 const SECURITY: u16 = 17;
 
-/// Format the security object's tables. `more_peers` are peers beyond those
-/// of the device's own secured communication.
-pub(super) fn format(
-    context: &mut Context<'_>,
-    tables: &Tables,
-    objects: bool,
-    more_peers: &[(IndividualAddress, u64)],
-) -> Result<(), BuildError> {
-    let first = context.first();
-    if !first.options.is_secure_enabled().value {
-        return Ok(());
-    }
+impl Builder<'_> {
+    /// Format the security object's tables. `more_peers` are peers beyond those
+    /// of the device's own secured communication.
+    pub(super) fn format_security_tables(
+        &mut self,
+        tables: &Tables,
+        objects: bool,
+        more_peers: &[(IndividualAddress, u64)],
+    ) -> Result<(), BuildError> {
+        let first = self.first();
+        if !first.options.is_secure_enabled().value {
+            return Ok(());
+        }
 
-    let security = context.device().keys.application_security();
+        let security = self.device().keys.application_security();
 
-    // Keyed addresses, by their one-based index in the sorted table, and the
-    // objects that use them.
-    let mut keys: Vec<(u16, [u8; 16])> = Vec::new();
-    let mut protected = vec![false; tables.objects.len()];
+        // Keyed addresses, by their one-based index in the sorted table, and the
+        // objects that use them.
+        let mut keys: Vec<(u16, [u8; 16])> = Vec::new();
+        let mut protected = vec![false; tables.objects.len()];
 
-    if let Some(security) = security {
-        for association in &tables.associations {
-            let address = tables.addresses[association.address];
+        if let Some(security) = security {
+            for association in &tables.associations {
+                let address = tables.addresses[association.address];
 
-            let Some((_, key)) = security.group_keys().find(|(group, _)| u16::from_be_bytes(group.0) == address) else {
-                continue;
-            };
+                let Some((_, key)) = security.group_keys().find(|(group, _)| u16::from_be_bytes(group.0) == address)
+                else {
+                    continue;
+                };
 
-            protected[association.object] = true;
+                protected[association.object] = true;
 
-            let index = association.address as u16 + 1;
+                let index = association.address as u16 + 1;
 
-            if !keys.iter().any(|(known, _)| *known == index) {
-                keys.push((index, *key));
+                if !keys.iter().any(|(known, _)| *known == index) {
+                    keys.push((index, *key));
+                }
             }
         }
-    }
 
-    keys.sort_by_key(|(index, _)| *index);
+        keys.sort_by_key(|(index, _)| *index);
 
-    // Peers: the first row of an address wins.
-    let mut peers: Vec<(u16, u64)> = Vec::new();
+        // Peers: the first row of an address wins.
+        let mut peers: Vec<(u16, u64)> = Vec::new();
 
-    for (address, sequence) in security.map(|security| security.siat()).unwrap_or_default().iter().chain(more_peers) {
-        let address = u16::from_be_bytes(address.0);
+        for (address, sequence) in security.map(|security| security.siat()).unwrap_or_default().iter().chain(more_peers)
+        {
+            let address = u16::from_be_bytes(address.0);
 
-        if !peers.iter().any(|(known, _)| *known == address) {
-            peers.push((address, *sequence));
+            if !peers.iter().any(|(known, _)| *known == address) {
+                peers.push((address, *sequence));
+            }
         }
+
+        peers.sort_by_key(|(address, _)| *address);
+
+        if first.options.max_security_group_key_table_entries().value < keys.len() as u16 && !keys.is_empty() {
+            return Err(overflow("group key"));
+        }
+
+        if first.options.max_security_individual_address_entries().value < peers.len() as u16 && !peers.is_empty() {
+            return Err(overflow("security individual address"));
+        }
+
+        if security.is_some() {
+            self.required_apdu_length = self.required_apdu_length.max(19);
+        }
+
+        let mut key_rows = Vec::with_capacity(keys.len() * 18);
+
+        for (index, key) in &keys {
+            key_rows.extend_from_slice(&index.to_be_bytes());
+            key_rows.extend_from_slice(key);
+        }
+
+        let mut peer_rows = Vec::with_capacity(peers.len() * 8);
+
+        for (address, sequence) in &peers {
+            peer_rows.extend_from_slice(&address.to_be_bytes());
+            peer_rows.extend_from_slice(&sequence.to_be_bytes()[2..]);
+        }
+
+        // The System B and System 300 object tables start with a dummy object.
+        let skip = usize::from(matches!(self.profile().group_object_table_flavour(), 6 | 7));
+        let object_rows: Vec<u8> =
+            protected.iter().skip(skip).map(|protected| if *protected { 3 } else { 0 }).collect();
+
+        self.write_table(ResourceLocation::property(SECURITY, 0, 53, 0), &key_rows)?;
+        self.write_table(ResourceLocation::property(SECURITY, 0, 54, 0), &peer_rows)?;
+        self.write_table(ResourceLocation::property(SECURITY, 0, 61, 0), &object_rows)?;
+
+        let Some(procedure) = self.procedure.as_mut() else { return Ok(()) };
+
+        let objects = objects.then_some(object_rows.len() as u16);
+        insert_controls(procedure, keys.len() as u16, peers.len() as u16, objects);
+
+        Ok(())
     }
-
-    peers.sort_by_key(|(address, _)| *address);
-
-    if first.options.max_security_group_key_table_entries().value < keys.len() as u16 && !keys.is_empty() {
-        return Err(overflow("group key"));
-    }
-
-    if first.options.max_security_individual_address_entries().value < peers.len() as u16 && !peers.is_empty() {
-        return Err(overflow("security individual address"));
-    }
-
-    if security.is_some() {
-        context.required_apdu_length = context.required_apdu_length.max(19);
-    }
-
-    let mut key_rows = Vec::with_capacity(keys.len() * 18);
-
-    for (index, key) in &keys {
-        key_rows.extend_from_slice(&index.to_be_bytes());
-        key_rows.extend_from_slice(key);
-    }
-
-    let mut peer_rows = Vec::with_capacity(peers.len() * 8);
-
-    for (address, sequence) in &peers {
-        peer_rows.extend_from_slice(&address.to_be_bytes());
-        peer_rows.extend_from_slice(&sequence.to_be_bytes()[2..]);
-    }
-
-    // The System B and System 300 object tables start with a dummy object.
-    let skip = usize::from(matches!(context.profile().group_object_table_flavour(), 6 | 7));
-    let object_rows: Vec<u8> = protected.iter().skip(skip).map(|protected| if *protected { 3 } else { 0 }).collect();
-
-    write(context, ResourceLocation::property(SECURITY, 0, 53, 0), &key_rows)?;
-    write(context, ResourceLocation::property(SECURITY, 0, 54, 0), &peer_rows)?;
-    write(context, ResourceLocation::property(SECURITY, 0, 61, 0), &object_rows)?;
-
-    let Some(procedure) = context.procedure.as_mut() else { return Ok(()) };
-
-    let objects = objects.then_some(object_rows.len() as u16);
-    insert_controls(procedure, keys.len() as u16, peers.len() as u16, objects);
-
-    Ok(())
 }
 
 fn insert_controls(procedure: &mut Procedure, keys: u16, peers: u16, objects: Option<u16>) {
