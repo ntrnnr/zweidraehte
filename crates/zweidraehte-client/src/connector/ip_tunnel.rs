@@ -15,7 +15,7 @@ use std::time::Instant;
 use tokio::net::UdpSocket;
 
 use crate::bus::{BusError as Error, BusResult as Result};
-use crate::connector::ip_tunnel::session::{Effect, SessionError, TunnelSession};
+use crate::connector::ip_tunnel::session::{ConnectionKind, Effect, SessionError, Transport, TunnelSession};
 use crate::connector::{ConnectorInfo, KnxConnector};
 use zweidraehte_proto::messages::knxip::substructs::HPAI;
 use zweidraehte_proto::messages::knxip::{KNXnetIPServiceType, peek_service_type};
@@ -41,8 +41,21 @@ pub struct IpTunnelConnector {
 impl IpTunnelConnector {
     /// Open a tunneling connection to a KNX/IP interface.
     pub async fn connect(server: SocketAddrV4) -> Result<(Self, ConnectorInfo)> {
+        Self::open(server, ConnectionKind::Tunnel(None)).await
+    }
+
+    /// Open a device management connection to the KNXnet/IP device at
+    /// `server` (03/08/03): the frames it carries are the device's own
+    /// cEMI local management and, where it offers that, its cEMI transport
+    /// layer, not bus traffic. The info names no address: the device's
+    /// own is read through the connection.
+    pub async fn connect_device_management(server: SocketAddrV4) -> Result<(Self, ConnectorInfo)> {
+        Self::open(server, ConnectionKind::DeviceManagement).await
+    }
+
+    async fn open(server: SocketAddrV4, kind: ConnectionKind) -> Result<(Self, ConnectorInfo)> {
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
-        let (session, effects) = TunnelSession::start(Instant::now());
+        let (session, effects) = TunnelSession::start_kind(Instant::now(), Transport::Udp, kind);
 
         let mut connector = Self {
             socket,
@@ -62,10 +75,12 @@ impl IpTunnelConnector {
             if let Some(err) = connector.fatal {
                 return Err(connector.map_error(err));
             }
+
             opened = connector.drive_once().await?;
         }
 
         let info = opened.expect("loop exits only with Some");
+
         Ok((connector, info))
     }
 
@@ -160,6 +175,8 @@ fn data_endpoint(server: SocketAddrV4, advertised: Option<HPAI>) -> SocketAddrV4
     }
 }
 
+/// Whether `packet` travels on the data endpoint: the services of an open
+/// tunnel or device management connection (03/08/02 §5.3).
 fn is_tunnel_packet(packet: &[u8]) -> bool {
     matches!(
         peek_service_type(packet),
@@ -168,7 +185,9 @@ fn is_tunnel_packet(packet: &[u8]) -> bool {
             | KNXnetIPServiceType::TunnelingFeatureGet
             | KNXnetIPServiceType::TunnelingFeatureResponse
             | KNXnetIPServiceType::TunnelingFeatureSet
-            | KNXnetIPServiceType::TunnelingFeatureInfo)
+            | KNXnetIPServiceType::TunnelingFeatureInfo
+            | KNXnetIPServiceType::DeviceConfigurationRequest
+            | KNXnetIPServiceType::DeviceConfigurationAck)
     )
 }
 

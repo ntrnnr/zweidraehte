@@ -3,7 +3,8 @@
 use std::net::SocketAddrV4;
 
 use crate::connector::{
-    IpRoutingConnector, IpSecureTunnelConnector, IpTunnelConnector, RoutingTarget, SecureTunnelTarget,
+    DeviceManagementConnector, DeviceManagementTarget, IpRoutingConnector, IpSecureTunnelConnector, IpTunnelConnector,
+    RoutingTarget, SecureTunnelTarget,
 };
 use crate::{BusResult, KnxBus, SecurityStore};
 
@@ -21,6 +22,9 @@ pub enum BusTarget {
     IpRouting(RoutingTarget),
     /// A KNX IP Secure tunnelling interface, through a secure session.
     IpSecureTunnel(SecureTunnelTarget),
+    /// A KNXnet/IP device itself, over a device management connection: the
+    /// bus is that one device, loaded as the tool's own interface is.
+    IpDeviceManagement(DeviceManagementTarget),
     /// A KNX USB interface. Unavailable connectors cannot be selected.
     #[cfg(feature = "usb")]
     Usb(super::UsbSelector),
@@ -46,6 +50,13 @@ impl BusTarget {
                 );
 
                 let (connector, info) = IpSecureTunnelConnector::connect(target.clone()).await?;
+
+                Ok(KnxBus::start(connector, info, security))
+            }
+            Self::IpDeviceManagement(target) => {
+                log::info!("Connecting to the KNXnet/IP device at {} for device management...", target.server());
+
+                let (connector, info) = DeviceManagementConnector::connect(target.clone()).await?;
 
                 Ok(KnxBus::start(connector, info, security))
             }

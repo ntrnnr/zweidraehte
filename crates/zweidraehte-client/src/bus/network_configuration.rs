@@ -315,16 +315,19 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
             .ok_or_else(|| AccessError::new(AccessErrorKind::NoSecureResponse, format!("{peer} did not synchronise")))
     }
 
-    /// The interface the bus runs through, where it has local management
-    /// (USB). The bus reaches the line behind it: the interface itself is
-    /// reached through its local management alone.
+    /// Return the local management interface, if available. USB provides access to
+    /// the interface separately from traffic on its bus. A KNXnet/IP
+    /// device-management connection addresses the device itself.
     fn local_interface(&self) -> Option<LocalInterface> {
         let local = self.bus.local_interface()?;
         Some(LocalInterface {
-            address: self.bus.assigned_address(),
+            address: self.bus.interface_address()?,
             serial: local.serial,
             programming_mode_readable: local.programming_mode_readable,
-            connection: LocalConnection::LinkLayer,
+            connection: match local.direct {
+                Some(_) => LocalConnection::Local,
+                None => LocalConnection::LinkLayer,
+            },
         })
     }
 

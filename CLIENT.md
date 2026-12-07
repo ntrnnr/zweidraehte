@@ -2,8 +2,9 @@
 
 The host-side KNX client provides bus access, explicit management services and
 ETS-style configuration downloads. It supports KNX/IP tunneling (plain over
-UDP, KNX IP Secure over TCP), KNXnet/IP routing and USB, with Data Secure above
-the connector. The device and client stacks share the pure
+UDP, KNX IP Secure over TCP), KNXnet/IP routing (plain and KNX IP Secure), a
+KNXnet/IP device management connection to a KNX/IP device itself (plain or
+secure) and cEMI USB interfaces, with Data Secure above the connector. The device and client stacks share the pure
 transport state machine and packet codecs in `zweidraehte-proto`.
 
 `IndividualAddress` and `GroupAddress` implement allocation-free `FromStr` with
@@ -61,8 +62,10 @@ individual address of its own, on a routing multicast address and host
 interface the caller names (`RoutingTarget`). Routing is unconfirmed, so the
 connector confirms each frame locally once it is on the network, after the
 ROUTING_BUSY flow control of 03/08/05 §2.3.5. System broadcasts go out as
-ROUTING_SYSTEM_BROADCAST on 224.0.23.12. KNX IP Secure routing is not yet
-supported.
+ROUTING_SYSTEM_BROADCAST on 224.0.23.12. On a secured routing group the
+connector wraps every frame with the group's backbone key and a group-wide
+48-bit timer, which it learns from the group before it sends or delivers
+anything (03/08/09 §2.2.2). The client keeps no timer across runs.
 
 The KNX IP Secure tunnelling connector runs the same tunnel state machine in
 its TCP mode (route-back endpoints, no TUNNELLING_ACK, sequence counters not
@@ -72,10 +75,38 @@ authentication, SECURE_WRAPPER with 48-bit sequence numbers, and keepalives
 (03/08/09 §2.2.3, §2.4.1). `SecureTunnelTarget::from_keyring` takes the user,
 password and authentication code of a tunnelling slot from an ETS keyring.
 
+The device management connector reaches a KNX/IP device itself rather than
+the bus behind it (03/08/03), over the same tunnel state machine with the
+device management connection type, plain or inside a secure session as the
+management user (`SecureTunnelTarget::device_management_from_keyring`). The
+connection carries the device's cEMI local management and, from device
+management version 2 on, its cEMI transport layer (§2.6). The connector
+translates between that transport layer and the link-layer frames the bus
+task speaks, so the bus task, device management and every load run
+unchanged over it: the bus is the one device. The connection reopens on the
+next use after it dropped, for up to 60 s; a tunnel does not reconnect.
+
+A USB interface is a device of its own. `KnxBus::read_local_property` and
+`write_local_property` reach its properties through cEMI local management
+(`M_PropRead`/`M_PropWrite`, answered in link-layer mode as well), and
+`set_interface_address`, `set_interface_rf_domain` and
+`set_local_programming_mode` build on them. Writing the interface's address
+changes the address the bus sends from at once. Tunnelling and routing
+offer no local management and return `BusError::Unsupported`; over a device
+management connection the device's local management is the connection's.
+
+During a load, the project session moves a KNX/IP device to a direct device
+management connection once its address and IP configuration are loaded,
+where a search finds it by serial number and it offers device management
+version 2 (`BusDeviceManagement::switching_to_direct`). A device managed
+under Data Secure stays on the bus it started on, as its sequence counters
+belong to that bus's security store.
+
 `connector::BusTarget` (also exported at the crate root) holds an endpoint before
 it is opened. It is available without `cli`: use `BusTarget::Ip(address)`,
-`BusTarget::IpRouting(target)` or `BusTarget::IpSecureTunnel(target)` in a
-bus-only build, or `BusTarget::Usb(selector)` with `usb`. Open it with
+`BusTarget::IpRouting(target)`, `BusTarget::IpSecureTunnel(target)` or
+`BusTarget::IpDeviceManagement(target)` in a bus-only build, or
+`BusTarget::Usb(selector)` with `usb`. Open it with
 `KnxBus::builder().with_security(store).connect(&target)`, or with
 `KnxBus::connect(&target)` for an empty store. Nothing on this path reads CLI
 arguments, environment variables or credential files. `KnxBus::connect_ip` is

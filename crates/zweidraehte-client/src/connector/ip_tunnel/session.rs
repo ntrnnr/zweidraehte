@@ -1,5 +1,12 @@
 //! Sans-io KNX/IP tunneling session state machine (03/08/04).
 //!
+//! The same machine runs a KNXnet/IP device management connection
+//! (03/08/03 §4): it differs in its connection type, its request and
+//! acknowledgement services (`DEVICE_CONFIGURATION_REQUEST`/`_ACK` in place
+//! of `TUNNELLING_REQUEST`/`_ACK`) and in having no tunnelling features to
+//! query; sequence counters, the one-frame window, the retry and the
+//! heartbeat are the same (03/08/03 §4.2).
+//!
 //! Everything protocol-shaped about a tunneling connection lives here:
 //! the CONNECT handshake, the MAX_APDU feature query, TunnelingRequest/Ack
 //! sequence numbers on both directions, the heartbeat, and disconnects —
@@ -148,9 +155,21 @@ pub enum Transport {
     Tcp,
 }
 
+/// KNXnet/IP connection type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionKind {
+    /// Link-layer tunnel to the bus, optionally requesting a specific tunnelling
+    /// address (03/08/04).
+    Tunnel(Option<IndividualAddress>),
+    /// Device management of the server itself: cEMI local management and,
+    /// where the server offers it, the cEMI transport layer (03/08/03).
+    DeviceManagement,
+}
+
 /// The tunneling session state machine. See the module docs.
 #[derive(Debug)]
 pub struct TunnelSession {
+    kind: ConnectionKind,
     transport: Transport,
     state: State,
     data_endpoint: Option<HPAI>,
@@ -204,6 +223,7 @@ impl TunnelSession {
 
     /// Start a new session over UDP: emits the CONNECT_REQUEST (NAT mode,
     /// link-layer tunnel) and arms the connect timeout.
+    #[cfg(test)]
     pub fn start(now: Instant) -> (Self, Vec<Effect>) {
         Self::start_with(now, Transport::Udp, None)
     }
@@ -212,14 +232,25 @@ impl TunnelSession {
     /// an extended CRI (03/08/04 §5.4.3.2): the server opens the tunnel on
     /// that tunnelling address or refuses; without one it picks a free
     /// address the client may use.
+    #[cfg(test)]
     pub fn start_with(now: Instant, transport: Transport, address: Option<IndividualAddress>) -> (Self, Vec<Effect>) {
-        let cri = CRI::Tunnel(match address {
-            Some(address) => TunnelingCRI::new_extended(TunnelingLayer::LinkLayer, address),
-            None => TunnelingCRI::new(TunnelingLayer::LinkLayer),
-        });
+        Self::start_kind(now, transport, ConnectionKind::Tunnel(address))
+    }
+
+    /// Start a session of `kind` over `transport`.
+    pub fn start_kind(now: Instant, transport: Transport, kind: ConnectionKind) -> (Self, Vec<Effect>) {
+        let cri = match kind {
+            ConnectionKind::Tunnel(Some(address)) => {
+                CRI::Tunnel(TunnelingCRI::new_extended(TunnelingLayer::LinkLayer, address))
+            }
+            ConnectionKind::Tunnel(None) => CRI::Tunnel(TunnelingCRI::new(TunnelingLayer::LinkLayer)),
+            ConnectionKind::DeviceManagement => CRI::DeviceManagement(DeviceManagementCRI),
+        };
+
         let req = ConnectRequestBuilder::new(route_back(transport), route_back(transport), cri);
 
         let session = Self {
+            kind,
             transport,
             state: State::AwaitingConnectResponse { deadline: now + CONNECT_TIMEOUT },
             data_endpoint: None,
@@ -277,9 +308,9 @@ impl TunnelSession {
             let mut effects = Vec::new();
 
             while let Some(cemi) = self.send_queue.pop_front() {
-                let req = TunnelingRequestBuilder::with_payload(self.channel_id, self.send_seq, &cemi);
+                let packet = self.request_packet(&cemi);
                 self.send_seq = self.send_seq.wrapping_add(1);
-                effects.push(Effect::Send(serialize(&req)));
+                effects.push(Effect::Send(packet));
                 effects.push(Effect::SendComplete(Ok(())));
             }
 
@@ -290,10 +321,65 @@ impl TunnelSession {
             return Vec::new();
         };
 
-        let req = TunnelingRequestBuilder::with_payload(self.channel_id, self.send_seq, &cemi);
-        let packet = serialize(&req);
+        let packet = self.request_packet(&cemi);
         self.awaiting_ack = Some(AwaitingAck { packet: packet.clone(), deadline: now + ACK_TIMEOUT, retried: false });
         vec![Effect::Send(packet)]
+    }
+
+    /// The request carrying `cemi` on this connection's channel, under the
+    /// current send sequence number.
+    fn request_packet(&self, cemi: &[u8]) -> Vec<u8> {
+        match self.kind {
+            ConnectionKind::Tunnel(_) => {
+                serialize(&TunnelingRequestBuilder::with_payload(self.channel_id, self.send_seq, cemi))
+            }
+            ConnectionKind::DeviceManagement => {
+                serialize(&DeviceConfigurationRequestBuilder::with_payload(self.channel_id, self.send_seq, cemi))
+            }
+        }
+    }
+
+    /// Channel and sequence number of a request the server sent, where
+    /// `data` is this connection's request service.
+    fn parse_request(&self, data: &[u8]) -> Option<(u8, u8)> {
+        let mut slice = data;
+
+        match self.kind {
+            ConnectionKind::Tunnel(_) => {
+                slice.parse::<TunnelingRequest>().ok().map(|req| (req.communication_channel_id, req.sequence_counter))
+            }
+            ConnectionKind::DeviceManagement => slice
+                .parse::<DeviceConfigurationRequest>()
+                .ok()
+                .map(|req| (req.communication_channel_id, req.sequence_counter)),
+        }
+    }
+
+    /// Channel, sequence number and status of an acknowledgement, where
+    /// `data` is this connection's acknowledgement service.
+    fn parse_ack(&self, data: &[u8]) -> Option<(u8, u8, ConnectionStatus)> {
+        let mut slice = data;
+
+        match self.kind {
+            ConnectionKind::Tunnel(_) => slice
+                .parse::<TunnelingAck>()
+                .ok()
+                .map(|ack| (ack.communication_channel_id, ack.sequence_counter, ack.status)),
+            ConnectionKind::DeviceManagement => slice
+                .parse::<DeviceConfigurationAck>()
+                .ok()
+                .map(|ack| (ack.communication_channel_id, ack.sequence_counter, ack.status)),
+        }
+    }
+
+    /// The request and acknowledgement services of this connection.
+    fn data_services(&self) -> (KNXnetIPServiceType, KNXnetIPServiceType) {
+        match self.kind {
+            ConnectionKind::Tunnel(_) => (KNXnetIPServiceType::TunnelingRequest, KNXnetIPServiceType::TunnelingAck),
+            ConnectionKind::DeviceManagement => {
+                (KNXnetIPServiceType::DeviceConfigurationRequest, KNXnetIPServiceType::DeviceConfigurationAck)
+            }
+        }
     }
 
     // ========================================================================
@@ -464,10 +550,17 @@ impl TunnelSession {
             return vec![Effect::Fatal(SessionError::Refused(response.status))];
         }
 
-        let Some(CRD::Tunnel(crd)) = response.crd else {
-            self.state = State::Dead;
+        // The server answers with the connection type asked for; a tunnel
+        // names the address it opened on, a device management connection
+        // names none (the server is its own address).
+        let assigned = match (self.kind, response.crd) {
+            (ConnectionKind::Tunnel(_), Some(CRD::Tunnel(crd))) => Some(crd.individual_address),
+            (ConnectionKind::DeviceManagement, Some(CRD::DeviceManagement(_))) => None,
+            _ => {
+                self.state = State::Dead;
 
-            return vec![Effect::Fatal(SessionError::Malformed)];
+                return vec![Effect::Fatal(SessionError::Malformed)];
+            }
         };
 
         self.channel_id = response.communication_channel_id;
@@ -485,7 +578,16 @@ impl TunnelSession {
         }
 
         self.data_endpoint = Some(response.data_endpoint);
-        self.assigned_address = crd.individual_address;
+
+        let Some(assigned) = assigned else {
+            // A device management connection has no tunnelling features
+            // to ask for: it is open once accepted.
+            log::info!("Device management connected: channel_id={}", self.channel_id);
+
+            return self.enter_connected(now);
+        };
+
+        self.assigned_address = assigned;
         log::info!("Tunnel connected: channel_id={}, assigned_address={}", self.channel_id, self.assigned_address);
 
         // Query the tunnel's IP-side max APDU (feature 0x07). This consumes
@@ -579,14 +681,12 @@ impl TunnelSession {
 
     fn handle_connected(&mut self, service_type: KNXnetIPServiceType, data: &[u8], now: Instant) -> Vec<Effect> {
         match service_type {
-            KNXnetIPServiceType::TunnelingRequest => {
-                let mut slice: &[u8] = data;
-
-                let Ok(req) = slice.parse::<TunnelingRequest>() else {
+            request if request == self.data_services().0 => {
+                let Some((channel, sequence_counter)) = self.parse_request(data) else {
                     return Vec::new();
                 };
 
-                if req.communication_channel_id != self.channel_id {
+                if channel != self.channel_id {
                     return Vec::new();
                 }
 
@@ -603,49 +703,44 @@ impl TunnelSession {
                 let expected = self.recv_seq;
                 let previous = self.recv_seq.wrapping_sub(1);
 
-                if req.sequence_counter == expected {
+                if sequence_counter == expected {
                     self.recv_seq = self.recv_seq.wrapping_add(1);
 
-                    let mut effects = vec![Effect::Send(self.ack_packet(req.sequence_counter))];
+                    let mut effects = vec![Effect::Send(self.ack_packet(sequence_counter))];
 
                     if data.len() > CEMI_OFFSET {
                         effects.push(Effect::DeliverCemi(data[CEMI_OFFSET..].to_vec()));
                     }
 
                     effects
-                } else if req.sequence_counter == previous {
-                    vec![Effect::Send(self.ack_packet(req.sequence_counter))]
+                } else if sequence_counter == previous {
+                    vec![Effect::Send(self.ack_packet(sequence_counter))]
                 } else {
-                    log::warn!("Discarding TunnelingRequest with seq {} (expected {})", req.sequence_counter, expected);
+                    log::warn!("Discarding {request} with seq {sequence_counter} (expected {expected})");
                     Vec::new()
                 }
             }
 
             // Received acknowledgements are ignored on TCP (§2.6.2).
-            KNXnetIPServiceType::TunnelingAck if self.transport == Transport::Tcp => Vec::new(),
-            KNXnetIPServiceType::TunnelingAck => {
-                let mut slice: &[u8] = data;
-
-                let Ok(ack) = slice.parse::<TunnelingAck>() else {
+            ack if ack == self.data_services().1 && self.transport == Transport::Tcp => Vec::new(),
+            ack if ack == self.data_services().1 => {
+                let Some((channel, sequence_counter, status)) = self.parse_ack(data) else {
                     return Vec::new();
                 };
 
-                if ack.communication_channel_id != self.channel_id || self.awaiting_ack.is_none() {
+                if channel != self.channel_id || self.awaiting_ack.is_none() {
                     return Vec::new();
                 }
 
-                if ack.sequence_counter != self.send_seq {
+                if sequence_counter != self.send_seq {
                     return Vec::new();
                 }
 
                 self.awaiting_ack = None;
                 self.send_seq = self.send_seq.wrapping_add(1);
 
-                let result = if ack.status == ConnectionStatus::NoError {
-                    Ok(())
-                } else {
-                    Err(SessionError::NegativeAck(ack.status))
-                };
+                let result =
+                    if status == ConnectionStatus::NoError { Ok(()) } else { Err(SessionError::NegativeAck(status)) };
 
                 let mut effects = vec![Effect::SendComplete(result)];
                 effects.extend(self.pump_send_queue(now));
@@ -695,12 +790,18 @@ impl TunnelSession {
     }
 
     fn ack_packet(&self, sequence_counter: u8) -> Vec<u8> {
-        let ack = TunnelingAckBuilder {
-            communication_channel_id: self.channel_id,
-            sequence_counter,
-            status: ConnectionStatus::NoError,
-        };
-        serialize(&ack)
+        match self.kind {
+            ConnectionKind::Tunnel(_) => serialize(&TunnelingAckBuilder {
+                communication_channel_id: self.channel_id,
+                sequence_counter,
+                status: ConnectionStatus::NoError,
+            }),
+            ConnectionKind::DeviceManagement => serialize(&DeviceConfigurationAckBuilder::new(
+                self.channel_id,
+                sequence_counter,
+                ConnectionStatus::NoError,
+            )),
+        }
     }
 }
 
@@ -813,6 +914,57 @@ mod tests {
             cemi.to_vec()
         )]);
         assert!(session.handle_packet(&server_ack(2), now).is_empty());
+    }
+
+    #[test]
+    fn a_device_management_connection_opens_without_features_and_uses_its_own_services() {
+        let now = t0();
+        let (mut session, effects) = TunnelSession::start_kind(now, Transport::Udp, ConnectionKind::DeviceManagement);
+
+        let [Effect::Send(request)] = &effects[..] else { panic!("one CONNECT_REQUEST") };
+
+        let request = { &request[..] }.parse::<ConnectRequest>().expect("a CONNECT_REQUEST");
+        assert!(matches!(request.cri, CRI::DeviceManagement(_)));
+
+        // A tunnel's answer is not one to a device management request.
+        let mut refused = TunnelSession::start_kind(now, Transport::Udp, ConnectionKind::DeviceManagement).0;
+        assert_eq!(refused.handle_packet(&server_connect_response(), now), [Effect::Fatal(SessionError::Malformed)]);
+
+        // The server's answer opens the connection at once: there are no
+        // tunnelling features to ask for, and no address is assigned.
+        let crd = CRD::DeviceManagement(DeviceManagementCRD);
+        let response =
+            serialize(&ConnectResponseBuilder::new(CHANNEL, ConnectionStatus::NoError, nat_hpai(), Some(crd)));
+        let effects = session.handle_packet(&response, now);
+        assert!(
+            matches!(effects[..], [Effect::Opened { assigned_address, .. }] if assigned_address == IndividualAddress::new(0, 0, 0))
+        );
+
+        // A frame goes out as a DEVICE_CONFIGURATION_REQUEST under sequence
+        // number 0, and its DEVICE_CONFIGURATION_ACK completes it.
+        let read = [0xFC, 0x00, 0x00, 0x01, 0x39, 0x10, 0x01];
+
+        let [Effect::Send(packet)] = &session.send_cemi(read.to_vec(), now)[..] else { panic!("one request") };
+
+        assert_eq!(peek_service_type(packet), Ok(KNXnetIPServiceType::DeviceConfigurationRequest));
+        assert_eq!(&packet[CEMI_OFFSET..], read);
+
+        // A tunnelling acknowledgement does not answer it.
+        assert!(session.handle_packet(&server_ack(0), now).is_empty());
+
+        let ack = serialize(&DeviceConfigurationAckBuilder::new(CHANNEL, 0, ConnectionStatus::NoError));
+        assert_eq!(session.handle_packet(&ack, now), [Effect::SendComplete(Ok(()))]);
+
+        // The device's confirmation arrives as its own request: it is
+        // acknowledged and delivered.
+        let confirmation = [0xFB, 0x00, 0x00, 0x01, 0x39, 0x10, 0x01, 0x11];
+        let request = serialize(&DeviceConfigurationRequestBuilder::with_payload(CHANNEL, 0, &confirmation));
+        let effects = session.handle_packet(&request, now);
+
+        let [Effect::Send(ack), Effect::DeliverCemi(delivered)] = &effects[..] else { panic!("an ack and the frame") };
+
+        assert_eq!(peek_service_type(ack), Ok(KNXnetIPServiceType::DeviceConfigurationAck));
+        assert_eq!(delivered, &confirmation);
     }
 
     fn server_descriptor_response(mask_version: u16) -> Vec<u8> {

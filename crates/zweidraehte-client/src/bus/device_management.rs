@@ -57,7 +57,7 @@ enum Link {
 /// by `connect` and closed by `disconnect`; [`close`](Self::close) ends one
 /// a procedure left open.
 pub struct BusDeviceManagement<'a> {
-    bus: &'a KnxBus,
+    bus: BusRef<'a>,
     address: IndividualAddress,
     link: Link,
     /// Credential pending synchronization. Requests use plaintext until
@@ -80,9 +80,102 @@ pub struct BusDeviceManagement<'a> {
     /// Optional task-specific limit on memory bytes per service, in addition to the
     /// frame-size limit.
     memory_service_limit: Option<usize>,
+    /// Discovery and connection settings for switching to direct device management.
+    direct: Option<DirectSwitch<'a>>,
+}
+
+/// Either the caller's bus or a direct connection owned by this management session.
+enum BusRef<'a> {
+    Borrowed(&'a KnxBus),
+    Owned(Box<KnxBus>),
+}
+
+impl std::ops::Deref for BusRef<'_> {
+    type Target = KnxBus;
+
+    fn deref(&self) -> &KnxBus {
+        match self {
+            Self::Borrowed(bus) => bus,
+            Self::Owned(bus) => bus,
+        }
+    }
+}
+
+/// Settings for discovering the target on IP and switching to direct device
+/// management after network configuration.
+pub struct DirectSwitch<'a> {
+    search: crate::connector::IpSearch,
+    secure:
+        Option<Box<dyn Fn(std::net::SocketAddrV4) -> Option<crate::connector::SecureTunnelTarget> + Send + Sync + 'a>>,
+}
+
+impl<'a> DirectSwitch<'a> {
+    /// Search the local network for the device, and open a plain device
+    /// management connection to it.
+    pub fn new(search: crate::connector::IpSearch) -> Self {
+        Self { search, secure: None }
+    }
+
+    /// Use the secure target returned by `secure` for the discovered server
+    /// endpoint, if available.
+    pub fn secured_by(
+        mut self,
+        secure: impl Fn(std::net::SocketAddrV4) -> Option<crate::connector::SecureTunnelTarget> + Send + Sync + 'a,
+    ) -> Self {
+        self.secure = Some(Box::new(secure));
+        self
+    }
 }
 
 impl<'a> BusDeviceManagement<'a> {
+    /// Allow the load to switch to a direct connection once the target's network
+    /// configuration is in place.
+    #[must_use]
+    pub fn switching_to_direct(mut self, switch: DirectSwitch<'a>) -> Self {
+        self.direct = Some(switch);
+        self
+    }
+
+    /// Find the device by serial number, open a direct management connection, and
+    /// verify that its individual address matches the target.
+    async fn open_direct(&self, switch: &DirectSwitch<'a>, serial: [u8; 6]) -> Result<KnxBus, String> {
+        use crate::connector::{BusTarget, DeviceManagementTarget, InterfaceAccess, find_by_serial};
+
+        let found = find_by_serial(serial, switch.search)
+            .await
+            .map_err(|error| format!("the search failed: {error}"))?
+            .ok_or("no KNXnet/IP device answers with that serial number")?;
+
+        let InterfaceAccess::Ip { control, device_management, .. } = found.access else {
+            return Err("the device found is no KNXnet/IP device".into());
+        };
+
+        // Version 1 carries local management alone; a load needs the
+        // transport layer of version 2 (03/08/03 §2.6).
+        if device_management.is_none_or(|version| version < 2) {
+            return Err(format!(
+                "the device offers no device management with a transport layer ({device_management:?})"
+            ));
+        }
+
+        let target = match switch.secure.as_ref().and_then(|secure| secure(control)) {
+            Some(secure) => DeviceManagementTarget::Secure(secure),
+            None => DeviceManagementTarget::Plain(control),
+        };
+
+        let bus = KnxBus::connect(&BusTarget::IpDeviceManagement(target))
+            .await
+            .map_err(|error| format!("the connection to {control} failed: {error}"))?;
+        if bus.interface_address() != Some(self.address) {
+            let at = bus.interface_address();
+            let _ = bus.disconnect().await;
+
+            return Err(format!("the device at {control} has address {at:?}, not {}", self.address));
+        }
+
+        Ok(bus)
+    }
+
     /// Renew the tool's segment registration between management services.
     #[must_use]
     pub fn below(mut self, registration: Option<&'a SegmentRegistration>) -> Self {
@@ -97,14 +190,15 @@ impl<'a> BusDeviceManagement<'a> {
     async fn keep_registered(&self) {
         if let Some(registration) = self.registration {
             let session_free = !self.is_connectionless() && self.coupler.is_none();
-            registration.keep(self.bus, session_free).await;
+            registration.keep(&self.bus, session_free).await;
         }
     }
 
     /// The services of the device at `address`.
     pub fn new(bus: &'a KnxBus, address: IndividualAddress) -> Self {
         Self {
-            bus,
+            bus: BusRef::Borrowed(bus),
+            direct: None,
             address,
             link: Link::Closed,
             securing: None,
@@ -166,7 +260,14 @@ impl<'a> BusDeviceManagement<'a> {
 
     /// Close a connection or connectionless session the procedure left open.
     pub async fn close(mut self) -> Result<(), BusError> {
-        self.close_link().await
+        let closed = self.close_link().await;
+
+        // A bus the management opened to the device itself ends with it.
+        if let BusRef::Owned(bus) = self.bus {
+            bus.disconnect().await?;
+        }
+
+        closed
     }
 
     async fn close_link(&mut self) -> Result<(), BusError> {
@@ -421,16 +522,47 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         Some(self.bus.assigned_address())
     }
 
+    async fn switch_to_direct(&mut self, serial: [u8; 6], credential: &Credential) -> bool {
+        let Some(switch) = self.direct.take() else { return false };
+
+        // A device managed under Data Secure stays on the bus: its
+        // sequence counters are the bus's, which a second bus would not
+        // share.
+        // TODO: share the security store with the direct bus, so that a
+        // Data Secure device is loaded over it too.
+        if credential.is_secure() {
+            log::info!("{} stays on the bus: its management is secured", self.address);
+
+            return false;
+        }
+
+        if let Err(error) = self.close_link().await {
+            log::warn!("closing the link to {} before a direct connection: {error}", self.address);
+        }
+
+        match self.open_direct(&switch, serial).await {
+            Ok(bus) => {
+                log::info!("{} is loaded on over a device management connection to it", self.address);
+                self.bus = BusRef::Owned(Box::new(bus));
+
+                // The tool's registration below a segment coupler is no
+                // longer what reaches the device.
+                self.registration = None;
+                true
+            }
+            Err(reason) => {
+                log::info!("{} stays on the bus: {reason}", self.address);
+                false
+            }
+        }
+    }
+
     fn limit_memory_services(&mut self, octets: Option<u16>) {
         self.memory_service_limit = octets.map(usize::from);
     }
 
     async fn accept_unacknowledged_frames(&mut self) {
         self.bus.accept_unacknowledged(self.address).await;
-    }
-
-    fn envelope(&self) -> u16 {
-        self.envelope
     }
 
     fn rf_multi_interface(&self) -> bool {
@@ -455,6 +587,10 @@ impl DeviceManagement for BusDeviceManagement<'_> {
             .set_rf_multi_frames(Some(frames))
             .await
             .map_err(|error| AccessError::new(AccessErrorKind::Failed, error.to_string()))
+    }
+
+    fn envelope(&self) -> u16 {
+        self.envelope
     }
 
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {

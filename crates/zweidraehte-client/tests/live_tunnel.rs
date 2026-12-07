@@ -338,6 +338,7 @@ async fn system7_load_states_readable() {
     if facts.descriptor != 0x0705 {
         eprintln!("skipped: {target} is mask {:04X}, not System 7 (0705)", facts.descriptor);
         device.disconnect().await.expect("connection closes");
+        drop(device);
         bus.disconnect().await.expect("tunnel disconnects");
 
         return;
@@ -358,6 +359,7 @@ async fn system7_load_states_readable() {
     assert_eq!(&adt_head[1..3], target.as_bytes(), "the address table holds the device's own IA");
 
     device.disconnect().await.expect("connection closes");
+    drop(device);
     bus.disconnect().await.expect("tunnel disconnects");
 }
 

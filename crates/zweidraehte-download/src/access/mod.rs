@@ -306,6 +306,17 @@ pub trait DeviceManagement {
     /// Wait without addressing the device.
     async fn delay(&mut self, milliseconds: u32);
 
+    /// Attempt to switch to direct KNXnet/IP device management for the device
+    /// identified by `serial`, using `credential`. Return true if subsequent
+    /// services use that connection and no longer traverse the couplers.
+    ///
+    /// Asked once a device's network configuration is loaded and it has
+    /// restarted on it, with no connection open. The default stays.
+    async fn switch_to_direct(&mut self, serial: [u8; 6], credential: &Credential) -> bool {
+        let _ = (serial, credential);
+        false
+    }
+
     // The services below reach the couplers between the tool and the
     // device. They belong to the device's access because they are asked
     // for its connection: how long a frame that connection may carry is

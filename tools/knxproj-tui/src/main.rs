@@ -1,7 +1,7 @@
 //! KNX project and product TUI.
 //!
-//! A terminal user interface for viewing and exploring KNX ApplicationProgram
-//! MTXML files.
+//! A terminal user interface for editing a KNX project and programming its
+//! devices, and for inspecting product files (`.knxprod`, MTXML) on their own.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -68,8 +68,8 @@ struct Args {
     #[arg(short, long)]
     language: Option<String>,
 
-    /// Bus access for programming the device with `p` (KNX/IP
-    /// tunneling or USB)
+    /// Bus access for programming and device tasks; `i` chooses another
+    /// interface at runtime
     #[command(flatten)]
     target: zweidraehte_client::cli::OptionalTargetArgs,
 
@@ -786,6 +786,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
             KeyCode::Up => app.operations_mut().move_interface_selection(-1),
             KeyCode::Down => app.operations_mut().move_interface_selection(1),
             KeyCode::Char('r') => app.refresh_interface_menu(),
+            KeyCode::Char('d') => app.confirm_interface_direct(),
             KeyCode::Enter => app.confirm_interface(),
             _ => {}
         }

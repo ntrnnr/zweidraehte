@@ -2496,6 +2496,48 @@ impl App {
         self.navigation.status_message = Some(format!("Interface: {label}"));
     }
 
+    /// Take the highlighted KNXnet/IP device itself as what every later task
+    /// reaches, over a device management connection: the device is then
+    /// the only one there, and is loaded as the tool's own interface is.
+    /// Secured with the device's management password where the keyring
+    /// holds one for its address.
+    pub fn confirm_interface_direct(&mut self) {
+        let Some(found) = self.operations.interface_menu.as_ref().and_then(|menu| menu.highlighted()).cloned() else {
+            return;
+        };
+        let Some(mut target) = found.device_management_target() else {
+            self.navigation.status_message = Some("This interface offers no device management to load over".into());
+
+            return;
+        };
+
+        if let (zweidraehte_client::BusTarget::IpDeviceManagement(plain), Some(address), Some(context)) =
+            (&target, found.individual_address, &self.operations.download_context)
+        {
+            let server = plain.server();
+
+            // A keyring that cannot be read is no reason to refuse the
+            // plain connection: the device says when it wants a secure one.
+            if let Ok(Some(keyring)) = context.security.load_keyring()
+                && let Ok(secure) =
+                    zweidraehte_client::SecureTunnelTarget::device_management_from_keyring(server, &keyring, address)
+            {
+                target = zweidraehte_client::BusTarget::IpDeviceManagement(
+                    zweidraehte_client::DeviceManagementTarget::Secure(secure),
+                );
+            }
+        }
+
+        let label = crate::download::target_label(&target);
+
+        if let Some(context) = &mut self.operations.download_context {
+            context.target = Some(target);
+        }
+
+        self.operations.interface_menu = None;
+        self.navigation.status_message = Some(format!("Interface: {label}"));
+    }
+
     /// The interface in use, as the chooser names it. `None` where none is
     /// chosen.
     pub fn interface_in_use(&self) -> Option<String> {
@@ -4747,8 +4789,14 @@ mod project_editor_tests {
             control,
             tunnelling: false,
             routing: Some(Ipv4Addr::new(224, 0, 23, 12)),
+            device_management: None,
         });
-        let tunnel = FoundInterface::new("Line 1", InterfaceAccess::Ip { control, tunnelling: true, routing: None });
+        let tunnel = FoundInterface::new("Line 1", InterfaceAccess::Ip {
+            control,
+            tunnelling: true,
+            routing: None,
+            device_management: None,
+        });
         tx.send(InterfaceSearch { found: vec![router, tunnel], errors: vec!["USB: no access".to_owned()] })
             .expect("the chooser listens");
 
@@ -4781,6 +4829,38 @@ mod project_editor_tests {
             app.operations.download_context.as_ref().and_then(|context| context.target.as_ref()),
             Some(BusTarget::Ip(target)) if *target == control
         ));
+
+        // The device itself is taken over device management only where it
+        // offers a version a load can run over; the tunnel offers none.
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        app.operations.interface_menu = Some(InterfaceMenu::new(rx));
+
+        let managed = FoundInterface::new("Router", InterfaceAccess::Ip {
+            control,
+            tunnelling: true,
+            routing: None,
+            device_management: Some(2),
+        });
+        let tunnel = FoundInterface::new("Line 1", InterfaceAccess::Ip {
+            control,
+            tunnelling: true,
+            routing: None,
+            device_management: Some(1),
+        });
+        tx.send(InterfaceSearch { found: vec![tunnel, managed], errors: Vec::new() }).expect("the chooser listens");
+
+        assert!(app.operations.poll_interface_search());
+
+        app.confirm_interface_direct();
+
+        assert!(app.operations.interface_menu_active(), "version 1 carries no load");
+
+        app.operations.move_interface_selection(1);
+        app.confirm_interface_direct();
+
+        assert!(!app.operations.interface_menu_active());
+        assert_eq!(app.interface_in_use().as_deref(), Some("KNX/IP device management 192.168.1.20:3671"));
 
         // A search whose worker died says so and does not search for ever.
         let (tx, rx) = std::sync::mpsc::channel::<InterfaceSearch>();

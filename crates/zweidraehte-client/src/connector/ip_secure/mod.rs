@@ -26,7 +26,9 @@ use zweidraehte_proto::address::IndividualAddress;
 use self::session::{Effect as SecureEffect, SecureSession};
 pub use self::session::{SecureCredentials, SecureError};
 use crate::bus::{BusError as Error, BusResult as Result};
-use crate::connector::ip_tunnel::session::{Effect as TunnelEffect, SessionError, Transport, TunnelSession};
+use crate::connector::ip_tunnel::session::{
+    ConnectionKind, Effect as TunnelEffect, SessionError, Transport, TunnelSession,
+};
 use crate::connector::{ConnectorInfo, KnxConnector};
 
 /// The KNXnet/IP header: length 06h and protocol version 10h.
@@ -44,11 +46,60 @@ pub struct SecureTunnelTarget {
     pub tunnel_address: Option<IndividualAddress>,
     /// The KNX serial number the client's wrappers carry.
     pub serial: [u8; 6],
+    /// Open a device management connection to the server itself instead
+    /// of a tunnel (03/08/03); `tunnel_address` is then not asked for.
+    /// Only the management user (01h) may open one (03/08/09 §2.3.1).
+    pub device_management: bool,
 }
 
 impl SecureTunnelTarget {
     pub fn new(server: SocketAddrV4, credentials: SecureCredentials) -> Self {
-        Self { server, credentials, tunnel_address: None, serial: [0; 6] }
+        Self { server, credentials, tunnel_address: None, serial: [0; 6], device_management: false }
+    }
+
+    /// A secure device management connection to the server at `server`,
+    /// as the management user under the device management password's
+    /// hash `password_hash` (§2.3.1.3).
+    pub fn device_management(
+        server: SocketAddrV4,
+        password_hash: [u8; 16],
+        device_authentication_code: Option<[u8; 16]>,
+    ) -> Self {
+        let credentials = SecureCredentials { user_id: 1, password_hash, device_authentication_code };
+        Self { device_management: true, ..Self::new(server, credentials) }
+    }
+
+    /// The secure device management connection an ETS keyring describes
+    /// for the KNXnet/IP device at `address`, served at `server`: its
+    /// device management password and its Device Authentication Code.
+    #[cfg(feature = "keyring")]
+    pub fn device_management_from_keyring(
+        server: SocketAddrV4,
+        keyring: &crate::security::Keyring,
+        address: IndividualAddress,
+    ) -> core::result::Result<Self, KeyringTunnelError> {
+        use zweidraehte_ets_files::keyring::{derive_ip_device_authentication_code, derive_ip_user_password_hash};
+
+        let device = keyring
+            .devices
+            .iter()
+            .find(|device| device.individual_address == address)
+            .ok_or(KeyringTunnelError::NoDevice(address))?;
+        let password = device.management_password().ok_or(KeyringTunnelError::NoManagementPassword(address))?;
+
+        Ok(Self::device_management(
+            server,
+            derive_ip_user_password_hash(password),
+            device.authentication().map(derive_ip_device_authentication_code),
+        ))
+    }
+
+    fn kind(&self) -> ConnectionKind {
+        if self.device_management {
+            ConnectionKind::DeviceManagement
+        } else {
+            ConnectionKind::Tunnel(self.tunnel_address)
+        }
     }
 
     /// The secure tunnel an ETS keyring describes for tunnelling address
@@ -101,6 +152,10 @@ pub enum KeyringTunnelError {
     NoUser(IndividualAddress),
     #[error("the keyring's tunnelling interface {0} has no password")]
     NoPassword(IndividualAddress),
+    #[error("the keyring has no device {0}")]
+    NoDevice(IndividualAddress),
+    #[error("the keyring's device {0} has no device management password")]
+    NoManagementPassword(IndividualAddress),
 }
 
 pub struct IpSecureTunnelConnector {
@@ -109,6 +164,8 @@ pub struct IpSecureTunnelConnector {
     secure: SecureSession,
     /// Started once the session is authenticated.
     tunnel: Option<TunnelSession>,
+    /// Payload type carried by the connection inside the secure session.
+    kind: ConnectionKind,
     /// Octets received but not yet a whole frame.
     received: Vec<u8>,
     /// Frames to write to the stream.
@@ -137,6 +194,7 @@ impl IpSecureTunnelConnector {
         let mut entropy = [0u8; 32];
         getrandom::fill(&mut entropy).expect("OS CSPRNG is available");
 
+        let kind = target.kind();
         let (secure, effects) = SecureSession::start(Instant::now(), entropy, target.credentials, target.serial);
 
         let mut connector = Self {
@@ -144,6 +202,7 @@ impl IpSecureTunnelConnector {
             server: target.server,
             secure,
             tunnel: None,
+            kind,
             received: Vec::new(),
             outbox: VecDeque::new(),
             inbox: VecDeque::new(),
@@ -152,7 +211,7 @@ impl IpSecureTunnelConnector {
             fatal: None,
             closed: false,
         };
-        connector.secure_effects(effects, target.tunnel_address);
+        connector.secure_effects(effects);
 
         loop {
             if let Some(fatal) = connector.fatal {
@@ -163,13 +222,13 @@ impl IpSecureTunnelConnector {
                 return Ok((connector, info));
             }
 
-            connector.drive_once(target.tunnel_address).await?;
+            connector.drive_once().await?;
         }
     }
 
     /// Execute secure-session effects. Delivered frames belong to the
     /// tunnel; authentication starts it.
-    fn secure_effects(&mut self, effects: Vec<SecureEffect>, tunnel_address: Option<IndividualAddress>) {
+    fn secure_effects(&mut self, effects: Vec<SecureEffect>) {
         for effect in effects {
             match effect {
                 SecureEffect::Send(frame) => self.outbox.push_back(frame),
@@ -180,7 +239,7 @@ impl IpSecureTunnelConnector {
                     }
                 }
                 SecureEffect::Authenticated => {
-                    let (tunnel, effects) = TunnelSession::start_with(Instant::now(), Transport::Tcp, tunnel_address);
+                    let (tunnel, effects) = TunnelSession::start_kind(Instant::now(), Transport::Tcp, self.kind);
                     self.tunnel = Some(tunnel);
                     self.tunnel_effects(effects);
                 }
@@ -196,7 +255,7 @@ impl IpSecureTunnelConnector {
             match effect {
                 TunnelEffect::Send(packet) => {
                     let frames = self.secure.send(&packet, Instant::now());
-                    self.secure_effects(frames, None);
+                    self.secure_effects(frames);
                 }
                 TunnelEffect::DeliverCemi(cemi) => self.inbox.push_back(cemi),
                 TunnelEffect::SendComplete(result) => self.completions.push_back(result),
@@ -219,7 +278,7 @@ impl IpSecureTunnelConnector {
     /// One step: write pending frames, then wait for stream data or the
     /// next timer. Cancel-safe: a frame leaves the outbox only once
     /// written whole, and `read` loses no data when dropped.
-    async fn drive_once(&mut self, tunnel_address: Option<IndividualAddress>) -> Result<()> {
+    async fn drive_once(&mut self) -> Result<()> {
         while let Some(frame) = self.outbox.front() {
             self.stream.write_all(frame).await?;
             self.outbox.pop_front();
@@ -250,12 +309,12 @@ impl IpSecureTunnelConnector {
 
                 while let Some(frame) = self.next_frame()? {
                     let effects = self.secure.handle_frame(&frame, now);
-                    self.secure_effects(effects, tunnel_address);
+                    self.secure_effects(effects);
                 }
             }
             None => {
                 let effects = self.secure.poll(now);
-                self.secure_effects(effects, tunnel_address);
+                self.secure_effects(effects);
 
                 if let Some(tunnel) = &mut self.tunnel {
                     let effects = tunnel.poll(now);
@@ -327,7 +386,7 @@ impl KnxConnector for IpSecureTunnelConnector {
                 return Err(self.map_error(fatal));
             }
 
-            self.drive_once(None).await?;
+            self.drive_once().await?;
         }
     }
 
@@ -341,7 +400,7 @@ impl KnxConnector for IpSecureTunnelConnector {
                 return Err(self.map_error(fatal));
             }
 
-            self.drive_once(None).await?;
+            self.drive_once().await?;
         }
     }
 
@@ -355,12 +414,12 @@ impl KnxConnector for IpSecureTunnelConnector {
             self.tunnel_effects(effects);
 
             while !self.closed && self.fatal.is_none() {
-                self.drive_once(None).await?;
+                self.drive_once().await?;
             }
         }
 
         let effects = self.secure.close(Instant::now());
-        self.secure_effects(effects, None);
+        self.secure_effects(effects);
 
         while let Some(frame) = self.outbox.pop_front() {
             self.stream.write_all(&frame).await?;

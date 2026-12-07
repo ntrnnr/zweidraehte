@@ -16,7 +16,9 @@ use zweidraehte_proto::messages::knxip::ConnectionStatus;
 
 use super::multicast::{McastNet, advance_dut_clock, make_authentic};
 use super::{DutMode, IpSecureHarness, IpSecureTest};
-use crate::ipc::ip_secure::{DUT_BACKBONE_KEY, DUT_DEVICE_AUTH_CODE, DUT_USER2_PASSWORD_HASH, DUT_USER3_PASSWORD_HASH};
+use crate::ipc::ip_secure::{
+    DUT_BACKBONE_KEY, DUT_DEVICE_AUTH_CODE, DUT_USER1_PASSWORD_HASH, DUT_USER2_PASSWORD_HASH, DUT_USER3_PASSWORD_HASH,
+};
 
 pub fn tests() -> Vec<IpSecureTest> {
     use DutMode::{SecureRouting, SecureUnicast};
@@ -33,6 +35,11 @@ pub fn tests() -> Vec<IpSecureTest> {
         },
         IpSecureTest { name: "ip_secure_client_wrong_password_fails", run: wrong_password_fails, mode: SecureUnicast },
         IpSecureTest {
+            name: "ip_secure_client_device_management_reaches_the_device",
+            run: device_management_reaches_the_device,
+            mode: SecureUnicast,
+        },
+        IpSecureTest {
             name: "ip_secure_client_wrong_device_code_fails",
             run: wrong_device_code_fails,
             mode: SecureUnicast,
@@ -43,6 +50,52 @@ pub fn tests() -> Vec<IpSecureTest> {
             mode: SecureUnicast,
         },
     ]
+}
+
+/// The management user opens a device management connection to the DUT,
+/// and the client's bus runs over it as over a bus with the DUT alone on
+/// it (03/08/03 §2.6): the connection reports the DUT's own address, and a
+/// transport connection to that address carries a device descriptor read
+/// to the DUT's application layer and its answer back.
+fn device_management_reaches_the_device(harness: &IpSecureHarness) -> Result<(), String> {
+    use zweidraehte_client::{BusTarget, DeviceManagementTarget, KnxBus};
+
+    let target = DeviceManagementTarget::Secure(SecureTunnelTarget::device_management(
+        harness.addr(),
+        DUT_USER1_PASSWORD_HASH,
+        Some(DUT_DEVICE_AUTH_CODE),
+    ));
+
+    run(async move {
+        let bus = tokio::time::timeout(Duration::from_secs(5), KnxBus::connect(&BusTarget::IpDeviceManagement(target)))
+            .await
+            .map_err(|_| "the connection did not open".to_string())?
+            .map_err(|error| format!("connect: {error}"))?;
+        let device = bus.interface_address().ok_or("the connection names no device address")?;
+
+        let local = bus.local_interface().ok_or("the connection offers no local management")?;
+        if local.direct != Some(device) {
+            return Err(format!("expected a direct connection to {device}, got {local:?}"));
+        }
+
+        let mut connection = tokio::time::timeout(Duration::from_secs(5), bus.connect_device(device))
+            .await
+            .map_err(|_| "the transport connection did not open".to_string())?
+            .map_err(|error| format!("connect to {device}: {error}"))?;
+
+        let descriptor = tokio::time::timeout(Duration::from_secs(5), connection.device_descriptor_read(0))
+            .await
+            .map_err(|_| "no device descriptor".to_string())?
+            .map_err(|error| format!("device descriptor: {error}"))?;
+
+        // The DUT's stack is a System B one behind its KNX IP side.
+        if descriptor != [0x07, 0xB0] {
+            return Err(format!("expected the DUT's mask version 07B0, got {descriptor:02X?}"));
+        }
+
+        connection.close().await.map_err(|error| format!("close: {error}"))?;
+        bus.disconnect().await.map_err(|error| format!("disconnect: {error}"))
+    })
 }
 
 /// User 2, linked to tunnelling address 15.15.1.

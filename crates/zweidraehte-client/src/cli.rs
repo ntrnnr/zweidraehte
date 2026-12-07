@@ -23,6 +23,11 @@
 //!                          the user, password and authentication code the
 //!                          ETS keyring holds for IA, e.g.
 //!                          --secure-tunnel=1.1.250@192.168.1.100
+//! --device-management=[IA@]HOST[:PORT]
+//!                          KNXnet/IP device management of the KNX/IP
+//!                          device at HOST itself; with IA@, securely with
+//!                          the device management password the ETS keyring
+//!                          holds for IA
 //! --usb[=VID:PID]          KNX USB interface (first known one, or by
 //!                          hex VID:PID, e.g. --usb=147B:5120)
 //!
@@ -37,7 +42,10 @@ use std::path::{Path, PathBuf};
 
 use crate::connector::{KeyringRoutingError, KeyringTunnelError};
 use crate::security::{Keyring, KnxKeysError};
-use crate::{BusTarget, IndividualAddress, RoutingSecurity, RoutingTarget, SecureTunnelTarget, UsbSelector};
+use crate::{
+    BusTarget, DeviceManagementTarget, IndividualAddress, RoutingSecurity, RoutingTarget, SecureTunnelTarget,
+    UsbSelector,
+};
 
 /// The default KNXnet/IP port (03/08/02 §8.6.3.3).
 const KNXNETIP_PORT: u16 = 3671;
@@ -67,6 +75,13 @@ pub struct TargetArgs {
     #[arg(long, value_name = "IA@HOST[:PORT]", value_parser = parse_secure_tunnel)]
     secure_tunnel: Option<SecureTunnelArg>,
 
+    /// KNXnet/IP device management of the device itself: its server, or
+    /// its address and server to connect securely with its device
+    /// management password from the ETS keyring, e.g. 192.168.1.100 or
+    /// 1.1.0@192.168.1.100
+    #[arg(long, value_name = "[IA@]HOST[:PORT]", value_parser = parse_device_management)]
+    device_management: Option<DeviceManagementArg>,
+
     /// KNX USB interface: first known one, or a hex VID:PID (e.g. --usb=147B:5120)
     #[arg(long, value_name = "VID:PID", num_args = 0..=1, require_equals = true,
           default_missing_value = "auto", value_parser = parse_usb_selector)]
@@ -77,13 +92,15 @@ impl TargetArgs {
     /// The selected bus target. A secure tunnel takes its credentials from
     /// `keyring`; see [`wants_keyring`](Self::wants_keyring).
     pub fn to_target(&self, keyring: Option<&Keyring>) -> Result<BusTarget, TargetArgsError> {
-        select_target(&self.server, &self.routing, &self.secure_routing, &self.secure_tunnel, &self.usb, keyring)
-            .map(|target| target.expect("clap group requires one target flag"))
+        let flags = (&self.server, &self.routing, &self.secure_routing, &self.secure_tunnel, &self.device_management);
+        select_target(flags, &self.usb, keyring).map(|target| target.expect("clap group requires one target flag"))
     }
 
     /// Whether the selected target needs the ETS keyring.
     pub fn wants_keyring(&self) -> bool {
-        self.secure_routing.is_some() || self.secure_tunnel.is_some()
+        self.secure_routing.is_some()
+            || self.secure_tunnel.is_some()
+            || self.device_management.is_some_and(|target| target.device.is_some())
     }
 }
 
@@ -112,6 +129,13 @@ pub struct OptionalTargetArgs {
     #[arg(long, value_name = "IA@HOST[:PORT]", value_parser = parse_secure_tunnel)]
     secure_tunnel: Option<SecureTunnelArg>,
 
+    /// KNXnet/IP device management of the device itself: its server, or
+    /// its address and server to connect securely with its device
+    /// management password from the ETS keyring, e.g. 192.168.1.100 or
+    /// 1.1.0@192.168.1.100
+    #[arg(long, value_name = "[IA@]HOST[:PORT]", value_parser = parse_device_management)]
+    device_management: Option<DeviceManagementArg>,
+
     /// KNX USB interface: first known one, or a hex VID:PID (e.g. --usb=147B:5120)
     #[arg(long, value_name = "VID:PID", num_args = 0..=1, require_equals = true,
           default_missing_value = "auto", value_parser = parse_usb_selector)]
@@ -122,12 +146,15 @@ impl OptionalTargetArgs {
     /// The selected bus target, if any. A secure tunnel takes its
     /// credentials from `keyring`; see [`wants_keyring`](Self::wants_keyring).
     pub fn to_target(&self, keyring: Option<&Keyring>) -> Result<Option<BusTarget>, TargetArgsError> {
-        select_target(&self.server, &self.routing, &self.secure_routing, &self.secure_tunnel, &self.usb, keyring)
+        let flags = (&self.server, &self.routing, &self.secure_routing, &self.secure_tunnel, &self.device_management);
+        select_target(flags, &self.usb, keyring)
     }
 
     /// Whether the selected target needs the ETS keyring.
     pub fn wants_keyring(&self) -> bool {
-        self.secure_routing.is_some() || self.secure_tunnel.is_some()
+        self.secure_routing.is_some()
+            || self.secure_tunnel.is_some()
+            || self.device_management.is_some_and(|target| target.device.is_some())
     }
 }
 
@@ -148,11 +175,30 @@ pub struct SecureTunnelArg {
     pub server: SocketAddrV4,
 }
 
+/// Parse a device-management server endpoint and, for secure access, the individual
+/// address identifying its keyring entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceManagementArg {
+    pub device: Option<IndividualAddress>,
+    pub server: SocketAddrV4,
+}
+
+/// The flags of the KNXnet/IP targets, in the order they are chosen in.
+type IpFlags<'a> = (
+    &'a Option<SocketAddrV4>,
+    &'a Option<RoutingTarget>,
+    &'a Option<SecureRoutingArg>,
+    &'a Option<SecureTunnelArg>,
+    &'a Option<DeviceManagementArg>,
+);
+
 /// A selected bus target that cannot be opened as given.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TargetArgsError {
-    #[error("--secure-routing and --secure-tunnel take their keys from an ETS keyring; give --keyring")]
+    #[error(
+        "--secure-routing, --secure-tunnel and a secured --device-management take their keys from an ETS keyring; give --keyring"
+    )]
     MissingKeyring,
     #[error(transparent)]
     Keyring(#[from] KeyringTunnelError),
@@ -162,13 +208,31 @@ pub enum TargetArgsError {
 
 /// The target of whichever flag clap's group let through.
 fn select_target(
-    server: &Option<SocketAddrV4>,
-    routing: &Option<RoutingTarget>,
-    secure_routing: &Option<SecureRoutingArg>,
-    secure_tunnel: &Option<SecureTunnelArg>,
+    (server, routing, secure_routing, secure_tunnel, device_management): IpFlags<'_>,
     usb: &Option<UsbSelector>,
     keyring: Option<&Keyring>,
 ) -> Result<Option<BusTarget>, TargetArgsError> {
+    if server.is_none()
+        && routing.is_none()
+        && secure_routing.is_none()
+        && secure_tunnel.is_none()
+        && let Some(target) = device_management
+    {
+        let target = match target.device {
+            Some(device) => {
+                let keyring = keyring.ok_or(TargetArgsError::MissingKeyring)?;
+                DeviceManagementTarget::Secure(SecureTunnelTarget::device_management_from_keyring(
+                    target.server,
+                    keyring,
+                    device,
+                )?)
+            }
+            None => DeviceManagementTarget::Plain(target.server),
+        };
+
+        return Ok(Some(BusTarget::IpDeviceManagement(target)));
+    }
+
     Ok(Some(match (server, routing, secure_routing, secure_tunnel, usb) {
         (Some(addr), ..) => BusTarget::Ip(*addr),
         (None, Some(target), ..) => BusTarget::IpRouting(*target),
@@ -302,6 +366,23 @@ fn parse_secure_tunnel(s: &str) -> Result<SecureTunnelArg, String> {
     Ok(SecureTunnelArg { tunnel_address: parse_ia(address)?, server })
 }
 
+fn parse_device_management(s: &str) -> Result<DeviceManagementArg, String> {
+    let (device, server) = match s.split_once('@') {
+        Some((device, server)) => (Some(parse_ia(device)?), server),
+        None => (None, s),
+    };
+
+    let server = match server.parse::<SocketAddrV4>() {
+        Ok(server) => server,
+        Err(_) => SocketAddrV4::new(
+            server.parse().map_err(|_| format!("'{server}': expected an IPv4 address with an optional port"))?,
+            KNXNETIP_PORT,
+        ),
+    };
+
+    Ok(DeviceManagementArg { device, server })
+}
+
 /// Parse an individual address in `area.line.device` notation.
 pub fn parse_ia(s: &str) -> Result<IndividualAddress, String> {
     s.parse().map_err(|error| format!("'{s}': {error}; expected area.line.device"))
@@ -421,15 +502,34 @@ mod tests {
         });
 
         assert!(matches!(
-            select_target(&None, &None, &None, &secure, &None, None),
+            select_target((&None, &None, &None, &secure, &None), &None, None),
             Err(TargetArgsError::MissingKeyring)
         ));
-        assert!(matches!(select_target(&None, &None, &None, &None, &None, None), Ok(None)));
+        assert!(matches!(select_target((&None, &None, &None, &None, &None), &None, None), Ok(None)));
 
         let routing = Some(parse_secure_routing("1.0.250%127.0.0.2").expect("secure routing"));
         assert!(matches!(
-            select_target(&None, &None, &routing, &None, &None, None),
+            select_target((&None, &None, &routing, &None, &None), &None, None),
             Err(TargetArgsError::MissingKeyring)
         ));
+    }
+
+    #[test]
+    fn device_management_is_plain_by_server_and_secured_by_address() {
+        let plain = parse_device_management("192.168.1.100").expect("a server");
+        assert_eq!(plain, DeviceManagementArg { device: None, server: "192.168.1.100:3671".parse().expect("literal") });
+        assert!(matches!(
+            select_target((&None, &None, &None, &None, &Some(plain)), &None, None),
+            Ok(Some(BusTarget::IpDeviceManagement(DeviceManagementTarget::Plain(server)))) if server == plain.server
+        ));
+
+        let secure = parse_device_management("1.1.0@192.168.1.100:3700").expect("an address and a server");
+        assert_eq!(secure.device, Some(IndividualAddress::new(1, 1, 0)));
+        assert_eq!(secure.server.port(), 3700);
+        assert!(matches!(
+            select_target((&None, &None, &None, &None, &Some(secure)), &None, None),
+            Err(TargetArgsError::MissingKeyring)
+        ));
+        assert!(parse_device_management("1.1@192.168.1.100").is_err());
     }
 }

@@ -336,7 +336,8 @@ impl ProjectCommissioningSession {
     /// Log discovery or registration failures and continue the queue. An unreachable
     /// target then reports its own communication failure.
     async fn below_segment_coupler(&self, bus: &KnxBus, inputs: &ProjectProgrammingInputs<'_>) -> Option<Below> {
-        if bus.is_routing() {
+        // A connection to a device itself is below no coupler.
+        if bus.is_routing() || bus.local_interface().is_some_and(|local| local.direct.is_some()) {
             return None;
         }
 
@@ -612,6 +613,12 @@ impl ProjectCommissioningSession {
         bus: &KnxBus,
         below: Option<IndividualAddress>,
     ) -> Result<CommunicationPath> {
+        // A connection to the device itself passes no coupler, whatever
+        // the project puts between the tool and the device.
+        if bus.local_interface().is_some_and(|local| local.direct.is_some()) {
+            return Ok(CommunicationPath::direct());
+        }
+
         let interface = Interface {
             address: bus.assigned_address(),
             medium: bus.medium().map(project_medium),
@@ -762,6 +769,23 @@ async fn run(
     // Below a segment coupler both keep the tool's registration there
     // alive between their services, for as long as the task takes.
     let mut device = BusDeviceManagement::new(bus, address).below(registration);
+
+    // A load goes on over a device management connection to a KNXnet/IP
+    // device once its network configuration stands, where the tool can
+    // open one: the device is found by its serial number on the tool's
+    // network, and connected to securely where the keyring holds its device
+    // management password. A bus that is such a connection already has
+    // nothing to switch to.
+    if matches!(planned.task, ProjectTask::Update | ProjectTask::Load(_))
+        && bus.local_interface().is_none_or(|local| local.direct.is_none())
+    {
+        let keyring = inputs.keyring;
+        let switch = crate::bus::DirectSwitch::new(crate::connector::IpSearch::new()).secured_by(move |server| {
+            crate::connector::SecureTunnelTarget::device_management_from_keyring(server, keyring?, address).ok()
+        });
+        device = device.switching_to_direct(switch);
+    }
+
     let mut network = BusNetworkConfiguration::new(bus).below(registration);
 
     let mut callbacks = DeviceCallbacks { device: &planned.id, observer, replace };

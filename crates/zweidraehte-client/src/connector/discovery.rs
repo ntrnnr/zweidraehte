@@ -60,6 +60,9 @@ pub enum InterfaceAccess {
         tunnelling: bool,
         /// Multicast group advertised by a routing server.
         routing: Option<Ipv4Addr>,
+        /// Advertised KNXnet/IP device-management version, if supported. Version 2
+        /// can carry the cEMI transport services used by a download (03/08/03 §2.6).
+        device_management: Option<u8>,
     },
     /// A KNX USB interface, by its USB vendor and product ID.
     Usb { vendor_id: u16, product_id: u16 },
@@ -89,6 +92,21 @@ impl FoundInterface {
             }
             #[cfg(not(feature = "usb"))]
             InterfaceAccess::Usb { .. } => None,
+        }
+    }
+}
+
+impl FoundInterface {
+    /// Construct a plaintext device-management target when the server supports
+    /// version 2. For a device requiring secure management, use
+    /// [`SecureTunnelTarget::device_management_from_keyring`](super::SecureTunnelTarget)
+    /// with its keyring entry.
+    pub fn device_management_target(&self) -> Option<BusTarget> {
+        match self.access {
+            InterfaceAccess::Ip { control, device_management: Some(version), .. } if version >= 2 => {
+                Some(BusTarget::IpDeviceManagement(super::DeviceManagementTarget::Plain(control)))
+            }
+            _ => None,
         }
     }
 }
@@ -260,8 +278,26 @@ fn search_response(datagram: &[u8], sender: SocketAddrV4) -> Option<FoundInterfa
             control,
             tunnelling: offers(ServiceFamily::Tunneling),
             routing: offers(ServiceFamily::Routing).then_some(device.routing_multicast_address),
+            device_management: response
+                .supported_services
+                .iter()
+                .filter(|service| service.family == ServiceFamily::DeviceManagement)
+                .map(|service| service.version)
+                .max(),
         },
     })
+}
+
+/// The KNXnet/IP device with serial number `serial`, as a search finds it.
+///
+/// KNXnet/IP search has no serial-number filter (03/08/02 §7.8). Check all responses
+/// and return the first endpoint advertising the requested serial number.
+///
+/// # Errors
+///
+/// As [`search_ip`].
+pub async fn find_by_serial(serial: [u8; 6], search: IpSearch) -> Result<Option<FoundInterface>> {
+    Ok(search_ip(search).await?.into_iter().find(|found| found.serial_number == Some(serial)))
 }
 
 /// The KNX USB interfaces plugged into this machine, by the vendor and
@@ -331,8 +367,15 @@ mod tests {
             mac_address: Default::default(),
             friendly_name,
         };
-        let services: Vec<SupportedService> =
-            families.iter().map(|family| SupportedService { family: *family, version: 1 }).collect();
+        let services: Vec<SupportedService> = families
+            .iter()
+            .map(|family| SupportedService {
+                family: *family,
+                // Device management is offered in its version with
+                // the cEMI transport layer.
+                version: if *family == ServiceFamily::DeviceManagement { 2 } else { 1 },
+            })
+            .collect();
 
         let builder = SearchResponseBuilder::new(control, device, &services);
         let mut octets = vec![0u8; builder.bytes_len()];
@@ -359,8 +402,24 @@ mod tests {
 
         // The endpoint the server names goes before where it answered from.
         let control = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 21), 3671);
-        assert_eq!(found.access, InterfaceAccess::Ip { control, tunnelling: true, routing: None });
+        assert_eq!(found.access, InterfaceAccess::Ip {
+            control,
+            tunnelling: true,
+            routing: None,
+            device_management: None
+        });
         assert!(matches!(found.target(), Some(BusTarget::Ip(target)) if target == control));
+
+        // A server that offers device management says in which version.
+        let managed = search_response(
+            &response(named, "Router", &[ServiceFamily::Core, ServiceFamily::DeviceManagement]),
+            sender,
+        )
+        .expect("a search response");
+
+        assert!(matches!(managed.access, InterfaceAccess::Ip { device_management: Some(2), .. }));
+        assert!(matches!(managed.device_management_target(), Some(BusTarget::IpDeviceManagement(_))));
+        assert!(found.device_management_target().is_none());
 
         // A server behind address translation is reached where it answered
         // from; one that only routes cannot be opened without an address.
@@ -372,7 +431,8 @@ mod tests {
         assert_eq!(router.access, InterfaceAccess::Ip {
             control: sender,
             tunnelling: false,
-            routing: Some(SYSTEM_SETUP_MULTICAST_ADDRESS)
+            routing: Some(SYSTEM_SETUP_MULTICAST_ADDRESS),
+            device_management: None
         });
         assert!(router.target().is_none());
 
@@ -415,7 +475,44 @@ mod tests {
 
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "Loopback");
-        assert_eq!(found[0].access, InterfaceAccess::Ip { control: at, tunnelling: true, routing: None });
+        assert_eq!(found[0].access, InterfaceAccess::Ip {
+            control: at,
+            tunnelling: true,
+            routing: None,
+            device_management: None
+        });
+    }
+
+    /// The device of a serial number is the server that names it; another
+    /// number finds nothing.
+    #[tokio::test]
+    async fn a_device_is_found_by_its_serial_number() {
+        for (serial, found) in [([0x00, 0xFA, 1, 2, 3, 4], true), ([0x00, 0xFA, 9, 9, 9, 9], false)] {
+            let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("a loopback socket");
+
+            let SocketAddr::V4(at) = server.local_addr().expect("a bound socket") else { panic!("an IPv4 socket") };
+
+            let serving = tokio::spawn(async move {
+                let mut datagram = [0u8; 64];
+                let (length, _) = server.recv_from(&mut datagram).await.expect("a request");
+
+                let mut slice = &datagram[..length];
+                let request = slice.parse::<SearchRequest>().expect("a search request");
+
+                let HPAI::Ipv4Udp { addr, port } = request.discovery_endpoint else { panic!("a UDP endpoint") };
+
+                let answer = response(HPAI::Ipv4Udp { addr: *at.ip(), port: at.port() }, "Router", &[
+                    ServiceFamily::Core,
+                    ServiceFamily::DeviceManagement,
+                ]);
+                server.send_to(&answer, (addr, port)).await.expect("an answer");
+            });
+            let search = IpSearch::new().to(at).waiting(Duration::from_millis(300));
+            let device = find_by_serial(serial, search).await.expect("a search");
+            serving.await.expect("the server ran");
+
+            assert_eq!(device.is_some(), found, "serial {serial:02x?}");
+        }
     }
 
     #[tokio::test]

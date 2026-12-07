@@ -183,6 +183,8 @@ struct Fake {
     delays: Vec<u32>,
     /// The individual address the tool's interface sends from.
     interface_address: Option<IndividualAddress>,
+    /// Whether the tool can open a connection to the device itself.
+    direct: bool,
     /// The couplers that answer, by address: each one's descriptor and
     /// its properties by object index and PID.
     couplers: HashMap<IndividualAddress, (u16, HashMap<(u16, u16), Vec<u8>>)>,
@@ -217,6 +219,7 @@ impl Fake {
             no_extended_memory: false,
             delays: Vec::new(),
             interface_address: None,
+            direct: false,
             couplers: HashMap::new(),
             asked: None,
             calls: Vec::new(),
@@ -592,6 +595,11 @@ impl DeviceManagement for Fake {
 
     async fn delay(&mut self, milliseconds: u32) {
         self.delays.push(milliseconds);
+    }
+
+    async fn switch_to_direct(&mut self, serial: [u8; 6], credential: &Credential) -> bool {
+        self.calls.push(format!("direct {serial:02x?} {}", if credential.is_secure() { "secure" } else { "plain" }));
+        self.direct
     }
 }
 
@@ -5987,6 +5995,48 @@ fn a_connection_to_the_interface_as_a_device_loads_it_without_a_search() {
 
     assert!(!outcome.state.individual_address_loaded);
     assert!(outcome.warnings.contains(&LoadWarning::LocalNetworkConfigurationRefused));
+}
+
+#[test]
+fn a_device_with_a_known_serial_number_is_loaded_on_directly_where_the_tool_can() {
+    let options = DownloadOptions::APPLICATION | DownloadOptions::INDIVIDUAL_ADDRESS;
+
+    // The address session reads the device's serial number; the switch is
+    // asked for it after the session's restart, before the application's
+    // connection, whatever the tool answers.
+    for direct in [false, true] {
+        let mut network =
+            Network { programming: vec![FACTORY], programming_serial: Some(SERIAL), ..Default::default() };
+        let mut target = secure_target(false, Some(FDSK));
+        target.direct = direct;
+
+        let outcome = load_secure_with(options, &mut network, false, &mut target, Default::default(), &mut NoCallbacks);
+        outcome.result.expect("the address and application load");
+
+        let switched = target
+            .calls
+            .iter()
+            .position(|call| call.starts_with("direct"))
+            .unwrap_or_else(|| panic!("no switch in {:?}", target.calls));
+
+        assert_eq!(target.calls[switched], format!("direct {SERIAL:02x?} plain"));
+        assert!(
+            target.calls[..switched].iter().any(|call| call.starts_with("restart") || call.starts_with("master reset")),
+            "after the restart: {:?}",
+            target.calls
+        );
+        assert_eq!(target.calls[switched + 2], "connect", "before the application's connection");
+    }
+
+    // A device whose serial number the session did not learn is not.
+    let mut network = Network { programming: vec![FACTORY], ..Default::default() };
+    let mut target = Fake::new(0x0012);
+    target.memory.insert(0x60, 0x81);
+
+    let outcome = load_network(&mut network, &mut target, options, DeviceProgrammingState::default());
+    outcome.result.expect("the address and application load");
+
+    assert!(!target.calls.iter().any(|call| call.starts_with("direct")));
 }
 
 // ================================================================================

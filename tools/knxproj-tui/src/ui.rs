@@ -2281,7 +2281,7 @@ fn render_interface_menu(frame: &mut Frame, menu: &crate::app::InterfaceMenu, in
     frame.render_widget(List::new(items), chunks[2]);
 
     frame.render_widget(
-        Paragraph::new("↑/↓: Select | Enter: Use | r: Search again | Esc: Cancel")
+        Paragraph::new("↑/↓: Select | Enter: Use | d: Device itself | r: Search again | Esc: Cancel")
             .alignment(Alignment::Center)
             .style(Style::default().fg(Color::Cyan)),
         chunks[3],
@@ -2908,7 +2908,12 @@ mod layout_tests {
         assert!(searching.contains("Searching the local network and USB"));
 
         let control = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
-        let tunnel = FoundInterface::new("Line 1", InterfaceAccess::Ip { control, tunnelling: true, routing: None });
+        let tunnel = FoundInterface::new("Line 1", InterfaceAccess::Ip {
+            control,
+            tunnelling: true,
+            routing: None,
+            device_management: None,
+        });
         let usb = FoundInterface::new("Stick", InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120 });
         tx.send(InterfaceSearch { found: vec![tunnel, usb], errors: vec!["USB: no access".to_owned()] })
             .expect("the chooser listens");

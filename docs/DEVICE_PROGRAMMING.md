@@ -13,8 +13,8 @@ selected `.knxprod`, while mask procedures come independently from
 `knx_master.xml`; the project supplies the installation-specific
 identity, parameters, object flags, group memberships, medium configuration,
 and security policy.
-Powerline and KNX IoT profiles are retained in the Master Data catalog for
-diagnostics but cannot be authored or executed by these tools.
+KNX IoT profiles are retained in the Master Data catalog for diagnostics but
+cannot be authored or executed by these tools.
 
 ```mermaid
 flowchart LR
@@ -58,6 +58,48 @@ project planning and bus access.
 > micro System 7 targets. The micro System 7 secure light switch has also been
 > exercised on hardware. System B and the full System 7 paths have software-DUT
 > coverage; qualify each connector/product combination before deploying it.
+> Loading the tool's own USB interface and the KNXnet/IP device management
+> connection have not met real hardware yet.
+
+## Connections
+
+Every command that reaches the bus takes exactly one connection:
+
+| Flag | Connection |
+| --- | --- |
+| `-s`, `--server HOST:PORT` | KNX/IP tunnelling over UDP |
+| `--secure-tunnel IA@HOST[:PORT]` | KNX IP Secure tunnelling; user, password and authentication code of tunnelling address `IA` from the keyring |
+| `--routing IA[@GROUP][%IFADDR]` | KNXnet/IP routing, sending from `IA` |
+| `--secure-routing IA[@GROUP][%IFADDR]` | KNX IP Secure routing; backbone key and latency tolerance from the keyring |
+| `--device-management [IA@]HOST[:PORT]` | A KNX/IP device itself over a device management connection; with `IA@`, secure with the device's management password from the keyring |
+| `--usb[=VID:PID]` | A cEMI USB interface |
+
+`knx-loader interfaces` lists the KNXnet/IP servers that answer a search and
+the USB interfaces plugged in; the TUI's interface chooser shows the same
+list, and `d` there connects to a KNX/IP device itself.
+
+The interface the tool sends through is a device too. Through a USB
+interface whose programming mode can be read, the programming-mode search
+also asks the interface; an interface found in programming mode takes its
+address and RF domain through its local management, without anything sent
+over the bus. A USB interface without a programming button can be put into
+programming mode by the tool: `--interface-programming-mode` in
+`knx-loader`, or `i` at the TUI's programming-button prompt. The tool takes
+it out of programming mode again when the wait ends. A device management
+connection is a connection to the device loaded, so its address is written
+locally without a search. `knx-loader interface-address IA` writes the
+address of the selected USB interface or device management device directly,
+outside any project.
+
+A USB interface's own application cannot be loaded: that needs the cEMI
+transport layer of a local connection, which the USB connector does not
+offer. A KNX/IP device's application can, over `--device-management`.
+
+When a load has given a KNX/IP device its address and IP configuration, it
+looks for the device by serial number and, if the device offers device
+management version 2, loads the rest over a direct device management
+connection. A device managed under Data Secure stays on the connection the
+load started on.
 
 ## Project directory
 
@@ -853,9 +895,23 @@ cargo run --bin knx-loader -- --project project.knx --usb unload button --applic
 # Return the selected device completely to factory state.
 cargo run --bin knx-loader -- --project project.knx --usb unload button --all
 
+# Compare the device with the project without writing anything (exit 1
+# when it differs, 2 when it cannot be compared), ask it what it holds, or
+# read the parameters its user can change on the device itself.
+cargo run --bin knx-loader -- --project project.knx --usb compare button
+cargo run --bin knx-loader -- --project project.knx --usb info button
+cargo run --bin knx-loader -- --project project.knx --usb read-parameters button
+
+# Restart the device; nothing it holds is erased.
+cargo run --bin knx-loader -- --project project.knx --usb reset button
+
 # Synchronise or reconstruct secure mutable state.
 cargo run --bin knx-loader -- --project project.knx --usb sync
 cargo run --bin knx-loader -- --project project.knx --usb recover-state
+
+# List the interfaces, and give a USB interface its own address.
+cargo run --bin knx-loader -- interfaces
+cargo run --bin knx-loader -- --usb interface-address 1.1.250
 ```
 
 `add` accepts exactly the authored topology values; it does not infer them
@@ -917,11 +973,14 @@ in those contexts an extracted application may use a sibling `Hardware.xml`
 only when it resolves to one unambiguous relation. It is never a live
 project's durable product authority. A standalone primary MTXML without either
 relation has unknown AP2 status, not known absence, while a standalone
-`PeiProgram` is not a complete product. The current loader/compiler does not
-yet combine two application documents: known AP2, unknown AP2 required for
-programming, and a loose `PeiProgram` therefore fail before any bus I/O. A
-package-bound one-reference product is authoritatively AP1-only and remains
-supported. Reading the fixed Peiprog object cannot fill this metadata gap.
+`PeiProgram` is not a complete product. A package-bound product with two
+references is built from both documents: the second application program's
+part of the procedure is loaded with the first. A product whose second
+program was not loaded with it fails before any bus I/O
+(`SecondApplicationMissing`), as does a second program with parameters or
+objects of its own, which no known product has. A package-bound
+one-reference product is authoritatively AP1-only. Reading the fixed Peiprog
+object cannot fill this metadata gap.
 
 A partial download (parameters or group communication) reuses the
 application the device already holds. The load task checks the device's
@@ -1055,7 +1114,17 @@ project-wide affected-device operation. Programming a selected device never
 silently programs another physical device. If its network/security
 configuration changes, secure SIAT consumers are instead marked `Grp` stale.
 `A` performs a partial combined operation for every stale active device, and
-`u` opens the selected device's unload dialog.
+`u` opens the selected device's unload dialog. `t` offers the device tasks
+that write nothing lasting: compare, info, read and restart.
+
+The connection comes from the command line's target flags, or from the
+interface chooser that `i` opens: it searches the network for KNXnet/IP
+servers and lists the USB interfaces plugged in (`r` searches again).
+`Enter` connects through the selected interface; `d` connects to a KNX/IP
+device itself over a device management connection. While a load waits for
+a programming button over USB, `s` switches to the device's known serial
+number where there is one, and `i` puts the USB interface itself into
+programming mode.
 
 ## What the download does
 

@@ -932,6 +932,22 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
     // securely, synchronised. A device that answers at the address and
     // then cannot say what it is, or does not hold the key, may be any
     // device; nothing about the configured one is known yet.
+    // A device whose network configuration was just loaded and that is
+    // known by its serial number is loaded on over a connection to itself
+    // where the tool can open one. The tool decides whether it can: it
+    // finds the device by its serial number.
+    //
+    // TODO: look resources up for local access (`local2`) once the load
+    // has switched. Every KNXnet/IP mask's `local2` resources are
+    // its `remote` ones (Master Data checked 2026-12-07), so the remote
+    // lookups stand; a mask whose local resources differ would need the
+    // access passed to the profile.
+    if addressed.is_some()
+        && let Some(serial) = state.serial_number.filter(|serial| *serial != [0; 6])
+    {
+        device.switch_to_direct(serial, &credential).await;
+    }
+
     callbacks.progress(LoadStage::Connecting);
 
     // A secured device takes its keys in frames longer than a standard
@@ -1520,6 +1536,11 @@ async fn await_restart<D: DeviceManagement, N: NetworkConfiguration>(
 
     // Some devices must be left alone for longer before the first ask.
     let quiet_ms = quirks.quiet_after_restart().map_or(RESTART_PING_DELAY_MS, |quiet| quiet.max(RESTART_PING_DELAY_MS));
+
+    // TODO: decide whether to also wait, up to the limit, for an IP-enabled
+    // device with a known serial number to answer a search on the IP side.
+    // A device the tool's search cannot see would cost the whole limit for
+    // nothing, and the switch to a direct connection searches anyway.
     let mut waited_ms = quiet_ms;
     device.delay(quiet_ms).await;
 

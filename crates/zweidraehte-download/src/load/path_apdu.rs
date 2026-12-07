@@ -743,6 +743,17 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
         self.inner.interface_address()
     }
 
+    async fn switch_to_direct(&mut self, serial: [u8; 6], credential: &Credential) -> bool {
+        let switched = self.inner.switch_to_direct(serial, credential).await;
+
+        // A connection to the device itself passes no coupler.
+        if switched {
+            self.couplers = &[];
+        }
+
+        switched
+    }
+
     fn rf_multi_interface(&self) -> bool {
         self.inner.rf_multi_interface()
     }

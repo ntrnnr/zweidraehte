@@ -17,6 +17,7 @@ use zweidraehte_proto::address::IndividualAddress;
 use crate::bus::BusResult as Result;
 
 mod discovery;
+mod ip_device_management;
 mod ip_routing;
 mod ip_secure;
 mod ip_tunnel;
@@ -26,7 +27,8 @@ mod usb;
 
 #[cfg(feature = "usb")]
 pub use discovery::search_usb;
-pub use discovery::{FoundInterface, InterfaceAccess, IpSearch, search_ip};
+pub use discovery::{FoundInterface, InterfaceAccess, IpSearch, find_by_serial, search_ip};
+pub use ip_device_management::{DeviceManagementConnector, DeviceManagementTarget};
 #[cfg(feature = "keyring")]
 pub use ip_routing::KeyringRoutingError;
 pub use ip_routing::{IpRoutingConnector, RoutingSecurity, RoutingTarget};
@@ -76,11 +78,22 @@ pub struct LocalAccess {
     /// (device object PID 54). Only then can a search for the device in
     /// programming mode tell whether the interface itself is that device.
     pub programming_mode_readable: bool,
+    /// The device's own address where the connection is to the device
+    /// itself (KNXnet/IP device management) rather than to a bus behind
+    /// it. The connection's assigned address is then only a stand-in for
+    /// the tool's, which no frame carries.
+    pub direct: Option<IndividualAddress>,
 }
 
 impl LocalAccess {
     pub fn new(serial: Option<[u8; 6]>, programming_mode_readable: bool) -> Self {
-        Self { serial, programming_mode_readable }
+        Self { serial, programming_mode_readable, direct: None }
+    }
+
+    /// Local access over a connection to the device at `address` itself.
+    pub fn direct(mut self, address: IndividualAddress) -> Self {
+        self.direct = Some(address);
+        self
     }
 }
 

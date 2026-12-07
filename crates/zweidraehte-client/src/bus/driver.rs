@@ -459,6 +459,9 @@ pub(crate) struct BusTask<C: KnxConnector> {
     /// Current source address shared with bus handles. A confirmed local address
     /// write updates this value and `info.assigned_address`.
     address: SharedAddress,
+    /// Interface address exposed to handles. On a direct device-management
+    /// connection this is the device's own address.
+    interface: SharedAddress,
     cmd_rx: mpsc::Receiver<BusCommand>,
     /// Terminal error shared with callers whose requests the task can no longer
     /// process.
@@ -497,6 +500,7 @@ impl<C: KnxConnector> BusTask<C> {
         connector: C,
         info: ConnectorInfo,
         address: SharedAddress,
+        interface: SharedAddress,
         cmd_rx: mpsc::Receiver<BusCommand>,
         stopped: StopCause,
         group_tx: broadcast::Sender<GroupTelegram>,
@@ -506,6 +510,7 @@ impl<C: KnxConnector> BusTask<C> {
             connector,
             info,
             address,
+            interface,
             cmd_rx,
             stopped,
             group_tx,
@@ -1063,7 +1068,7 @@ impl<C: KnxConnector> BusTask<C> {
             return;
         }
 
-        let mut address = self.info.assigned_address.0;
+        let mut address = self.interface.get().0;
 
         match *property {
             SUBNET => address[0] = *octet,
@@ -1072,8 +1077,14 @@ impl<C: KnxConnector> BusTask<C> {
         }
 
         let address = IndividualAddress(address);
+        self.interface.set(address);
 
-        if address != self.info.assigned_address {
+        // A connection to the device itself sends from a stand-in that no
+        // frame carries; only an interface in front of a bus sends from
+        // its own address.
+        let direct = self.info.local.is_some_and(|local| local.direct.is_some());
+
+        if !direct && address != self.info.assigned_address {
             log::info!("the interface now sends from {address} (was {})", self.info.assigned_address);
             self.info.assigned_address = address;
             self.address.set(address);

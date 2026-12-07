@@ -451,11 +451,20 @@ pub fn interface_label(interface: &zweidraehte_client::FoundInterface) -> String
     use zweidraehte_client::InterfaceAccess;
 
     let access = match &interface.access {
-        InterfaceAccess::Ip { control, tunnelling, routing } => match (tunnelling, routing) {
-            (true, _) => format!("KNX/IP tunnel {control}"),
-            (false, Some(group)) => format!("KNX/IP router {control}, routes on {group}"),
-            (false, None) => format!("KNX/IP {control}, no bus access"),
-        },
+        InterfaceAccess::Ip { control, tunnelling, routing, device_management } => {
+            let access = match (tunnelling, routing) {
+                (true, _) => format!("KNX/IP tunnel {control}"),
+                (false, Some(group)) => format!("KNX/IP router {control}, routes on {group}"),
+                (false, None) => format!("KNX/IP {control}, no bus access"),
+            };
+
+            // A device a load can run over directly (`d` in the chooser).
+            if device_management.is_some_and(|version| version >= 2) {
+                format!("{access}, device management")
+            } else {
+                access
+            }
+        }
         InterfaceAccess::Usb { vendor_id, product_id } => format!("USB {vendor_id:04X}:{product_id:04X}"),
         _ => "unknown".to_owned(),
     };
@@ -474,6 +483,10 @@ pub fn target_label(target: &BusTarget) -> String {
         BusTarget::Ip(server) => format!("KNX/IP tunnel {server}"),
         BusTarget::IpRouting(routing) => format!("KNX/IP routing on {} as {}", routing.group, routing.address),
         BusTarget::IpSecureTunnel(tunnel) => format!("secure KNX/IP tunnel {}", tunnel.server),
+        BusTarget::IpDeviceManagement(zweidraehte_client::DeviceManagementTarget::Secure(target)) => {
+            format!("secure KNX/IP device management {}", target.server)
+        }
+        BusTarget::IpDeviceManagement(target) => format!("KNX/IP device management {}", target.server()),
         BusTarget::Usb(_) => "USB interface".to_owned(),
         _ => "interface".to_owned(),
     }
@@ -966,8 +979,12 @@ mod tests {
 
         // A server says its address and medium; a USB interface says
         // neither before it is opened.
-        let mut tunnel =
-            FoundInterface::new("Line 1", InterfaceAccess::Ip { control, tunnelling: true, routing: None });
+        let mut tunnel = FoundInterface::new("Line 1", InterfaceAccess::Ip {
+            control,
+            tunnelling: true,
+            routing: None,
+            device_management: None,
+        });
         tunnel.individual_address = Some(IndividualAddress::new(1, 1, 0));
         tunnel.medium = Some(BusMedium::Tp1);
 
@@ -980,10 +997,25 @@ mod tests {
             control,
             tunnelling: false,
             routing: Some(Ipv4Addr::new(224, 0, 23, 12)),
+            device_management: None,
         });
 
         assert_eq!(interface_label(&router), "Router — KNX/IP router 192.168.1.20:3671, routes on 224.0.23.12");
         assert!(router.target().is_none());
+
+        // A device a load can run over directly says so, and is named as
+        // such once chosen.
+        let managed = FoundInterface::new("IP router", InterfaceAccess::Ip {
+            control,
+            tunnelling: true,
+            routing: None,
+            device_management: Some(2),
+        });
+
+        assert_eq!(interface_label(&managed), "IP router — KNX/IP tunnel 192.168.1.20:3671, device management");
+
+        let direct = managed.device_management_target().expect("a device management target");
+        assert_eq!(target_label(&direct), "KNX/IP device management 192.168.1.20:3671");
     }
 
     #[test]

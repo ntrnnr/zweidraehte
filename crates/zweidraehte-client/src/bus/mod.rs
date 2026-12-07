@@ -26,7 +26,7 @@ mod error;
 use crate::security::{SecurityEntry, SecurityStore};
 pub use device::{DeviceConnection, MemorySpace, RestartAck, WriteCheck};
 #[cfg(feature = "download")]
-pub use device_management::BusDeviceManagement;
+pub use device_management::{BusDeviceManagement, DirectSwitch};
 pub use error::{BusError, BusResult};
 pub use management::{FunctionPropertyResult, PropertyAddress, PropertyDescription};
 pub use network::{
@@ -102,6 +102,9 @@ pub struct KnxBus {
     /// Current bus source address, including changes made by local management.
     /// `info.assigned_address` records the initial value.
     address: SharedAddress,
+    /// The interface's own address: the sending one, or the device's on a
+    /// connection to the device itself.
+    interface: SharedAddress,
     task: JoinHandle<Result<()>>,
     /// Whether the interface is an RF Multi interface the caller set up
     /// as one ([`Self::set_rf_multi_frames`]).
@@ -162,8 +165,19 @@ impl KnxBus {
 
         let stopped = StopCause::default();
         let address = SharedAddress::new(info.assigned_address);
+        let interface = SharedAddress::new(Self::interface_of(&info));
         let task = tokio::spawn(
-            BusTask::new(connector, info, address.clone(), cmd_rx, stopped.clone(), group_tx.clone(), security).run(),
+            BusTask::new(
+                connector,
+                info,
+                address.clone(),
+                interface.clone(),
+                cmd_rx,
+                stopped.clone(),
+                group_tx.clone(),
+                security,
+            )
+            .run(),
         );
 
         Self {
@@ -172,9 +186,24 @@ impl KnxBus {
             group_tx,
             info,
             address,
+            interface,
             task,
             rf_multi: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The interface's own address at the start: the device's on a
+    /// connection to the device itself, else the address the bus sends
+    /// from.
+    fn interface_of(info: &ConnectorInfo) -> IndividualAddress {
+        info.local.and_then(|local| local.direct).unwrap_or(info.assigned_address)
+    }
+
+    /// The interface's own address, where it offers local management:
+    /// the address it sends from, or on a connection to a device itself,
+    /// that device's. A local write of it changes it.
+    pub fn interface_address(&self) -> Option<IndividualAddress> {
+        self.info.local.map(|_| self.interface.get())
     }
 
     pub(crate) const fn instance_id(&self) -> u64 {
@@ -475,6 +504,7 @@ mod scripted {
                     group_tx,
                     info,
                     address: SharedAddress::new(info.assigned_address),
+                    interface: SharedAddress::new(Self::interface_of(&info)),
                     task,
                     rf_multi: std::sync::atomic::AtomicBool::new(false),
                 },

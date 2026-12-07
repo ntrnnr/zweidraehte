@@ -7,17 +7,41 @@
  o--'  '--'  '--o
 ```
 
-A KNX device stack in Rust — *zwei Drähte*, "two wires", after the TP1
-twisted pair.
+A KNX stack in Rust — *zwei Drähte*, "two wires", after the TP1
+twisted pair — for both ends of the wire:
+
+- the **device stack**, which a KNX device runs: a `no_std`,
+  allocation-free core for bare-metal microcontrollers and embedded
+  Linux, with reference firmware;
+- the **client and programming engine**, which a PC runs to reach the
+  bus and to commission devices: a management client with its
+  connectors, a download engine that builds and loads a product's
+  configuration from its `.knxprod` and the KNX Master Data, and project
+  tooling on top of it.
+
+Both share the protocol vocabulary, codecs and the transport state
+machine in `zweidraehte-proto`. Apart from that they are independent:
+the client does not run the device stack, and a device built on the
+stack needs nothing from the client. The ETS tooling sits beside them: a
+device declares its ETS product in the generator DSL, and the client
+reads products, Master Data and keyrings through `zweidraehte-ets-files`.
+
+This is a work in progress. Each half has parts that are solid and
+tested, parts that are implemented without rigorous testing yet, and
+known gaps; the status sections below say which is which.
+
+- [Device stack](#device-stack)
+- [Client and programming engine](#client-and-programming-engine)
+- [ETS files and product tooling](#ets-files-and-product-tooling)
+
+## Device stack
 
 zweidraehte implements the full KNX device side (System B profile, plus
-System 7 on TP1) with a `no_std`, allocation-free core that
-runs unchanged on bare-metal microcontrollers and on embedded Linux.
-Devices are composed at compile time: layers, medium extensions,
-interface objects, and storage are all selected through trait-level
-composition and monomorphized, no dynamic dispatch on the hot path, no
-runtime registries, and features a device doesn't use contribute zero
-code.
+System 7 on TP1). Devices are composed at compile time: layers, medium
+extensions, interface objects, and storage are all selected through
+trait-level composition and monomorphized, no dynamic dispatch on the hot
+path, no runtime registries, and features a device doesn't use contribute
+zero code.
 
 There is also `zweidraehte-microdevice`, a separate and much smaller
 polling TP1 stack for fixed-map BCU-era hardware: one owner, a
@@ -33,30 +57,7 @@ the "generic" core really is generic. It is young, thinly tested
 compared to the full stack, and has no production use behind it. Build
 on it only if you are willing to debug it.
 
-Alongside the stack, the workspace contains an ETS product-definition
-DSL: devices declare their parameters, communication objects, and ETS
-UI pages in Rust macros, and a generator emits the matching
-MTXML/`.knxprod` files. The separate `zweidraehte-ets-files` foundation
-owns ETS XML schemas and parsing, normalized product data, `.knxprod` /
-`.knxproj` archives, `.knxkeys`, master data, and signing so those formats
-can also be used without the generator DSL.
-
-It also contains the other side of the wire: `zweidraehte-client`, a
-PC-side management client (the Falcon analogue) that connects over a
-KNX/IP tunnel or USB, does group traffic and KNX Data Secure, and
-commissions devices with an ETS-style configuration download — reading
-the mask facts from independently selected `knx_master.xml` and the product
-layout from an exact catalogue leaf in a project-local immutable `.knxprod`
-store, exactly as ETS does.
-
-This is a work in progress: the core is solid and conformance-tested,
-but some parts are implemented without rigorous testing yet, and others
-are known gaps. See [Project status](#project-status) for an honest
-breakdown of what works, what needs testing, and what is missing.
-
-## Features
-
-**Protocol stack**
+### Features
 
 - Standard full-stack presets for System B TP1/RF/IP/IP-interface and
   their secure variants, plus System 7 TP1 plain/secure. Normal firmware
@@ -76,62 +77,40 @@ breakdown of what works, what needs testing, and what is missing.
   device management, remote configuration), USB HID, and a composite
   KNX/IP↔TP1 link layer for building IP-interface products
 - KNX Data Secure (Secure Application Layer, tool key management,
-  group/P2P keys, sequence-number persistence) and KNX IP Secure
-  (secure multicast routing with timer synchronisation)
+  group/P2P keys, sequence-number persistence) and KNX IP Secure: secure
+  multicast routing with timer synchronisation, and secure unicast
+  sessions over TCP for secure tunnelling and device management
 - Synchronous NL/TL/AL layers driven by one async router loop with a
   compile-time dispatch table; link layers run as async tasks
   (embassy on embedded, std executors on Linux)
-- Unified storage layer: region-anchored flash/FRAM layouts with
-  wear-levelling, plus JSON file backends for Linux hosts
+- Power-cut-safe storage in `zweidraehte-nv`: configuration as an
+  append-only CRC log with guarded compaction on flash, or in
+  double-buffered generation slots on FRAM, EEPROM and files; a
+  wear-levelled key-value store; sequence-number, SIAT and IP Secure
+  timer stores shared by the full and the micro stack
 - Ultra-lightweight no-async TP1 stack for BCU1/BCU2 and fixed-map
   System 7 devices, with EEPROM tables parsed in place and bounded
   `heapless` outputs — **experimental**, see the note above
-
-**Tooling**
-
-- ETS DSL and a KNXPROD/MTXML generator with signing
-- Shared ETS file-format foundation for canonical XML, normalized product
-  data, lossless `.knxprod`/`.knxproj` editing, encrypted `.knxkeys`, master
-  data, and multi-manufacturer project package generation
-- Semantic MTXML comparison (`compare_programs`) for verifying
-  generated product data against manufacturer references
-- Project TUI with a virtual catalogue over imported `.knxprod` packages,
-  exact package-leaf device creation, parameters/object/link editing, and
-  programming; direct MTXML/archive inspection remains available
-- Device provisioning tool (serial numbers, FDSKs) via probe-rs
-- KNX **client** library (`zweidraehte-client`) — a Falcon-style
-  management client for Linux: KNX/IP tunneling and USB connectors,
-  group traffic, connected/connectionless device management, KNX Data
-  Secure, and ETS-style **configuration download**, driven the way ETS
-  is — from independently selected `knx_master.xml` and an immutable stored
-  `.knxprod` relation. Loose MTXML remains a generator/editor and low-level
-  inspection input, not a live project source. Covers
-  the System B, System 7 (BIM M112), BCU2 and BCU1 management models,
-  including the BCU-era specifics: RT1/RT2 table codings, diffed EEPROM
-  writes, relocation under Dynamic Table Management, and the no-load-
-  state-machine direct path of mask 0012h. Verified against real
-  hardware (an MDT System 7 push button, over USB and tunneling)
-- **Project and commissioning tooling** on top of the client: a small,
-  human-editable `project.knx` language, separate credential and durable
-  sequence/SIAT state stores, a content-addressed local product-package store,
-  project-aware `knx-loader` address/program/load/unload/read/sync/recovery operations, and
-  `knxproj-tui` as an interactive product/project editor. See
-  [`docs/DEVICE_PROGRAMMING.md`](docs/DEVICE_PROGRAMMING.md)
+- Device provisioning tool (serial numbers, FDSKs, FDSK labels) via
+  probe-rs
 
 **Reference firmware** (in `firmware/`, a separate workspace)
 
 - STM32G0: TP1 and KNX-RF light switches (plain and Data Secure),
   System 7 TP1 light switches (plain and Data Secure — same hardware
   and device definition as their System B siblings, different
-  management model), an RF retransmitter, and — on the experimental
-  micro stack — BCU2 and micro-System-7 polling light switches
+  management model), a plain KNX-RF device, a Data Secure RF
+  retransmitter, and — on the experimental micro stack — BCU2 and
+  micro-System-7 light switches (plain and Data Secure)
 - RP2040: KNX/IP light switches over W5500 Ethernet (plain and IP
   Secure), WiFi (Pico W), TP1, and a KNX/IP↔TP1 interface (tunneling
   server bridging Ethernet to the TP1 bus)
+- Linux: KNX/IP light switches (plain and IP Secure) and a probe device
+  for group objects wider than 14 octets
 
-## Project status
+### Status
 
-### Works, conformance-tested
+#### Works, conformance-tested
 
 - **TP1 devices incl. KNX Data Secure**: the in-repo conformance
   suite (transport layer, management, load/run state machines, group
@@ -149,45 +128,27 @@ breakdown of what works, what needs testing, and what is missing.
   secure group telegrams with System B secure devices on real
   hardware, but a full ETS Data Secure download onto the 0705h mask is
   still unverified.
-- **Storage layer**: region-anchored flash/FRAM layouts,
-  wear-levelled key-value store, sequence-number persistence; runs on
-  the real hardware targets.
-- **ETS product generation**: the demo devices and the module test
-  device generate importable `.knxprod` packages; the MDT replication
-  matches the reference on communication objects and is verified with
-  `compare_programs`.
+- **Storage layer**: the configuration stores, wear-levelled key-value
+  store and sequence-number persistence run on the real hardware
+  targets; the power-cut guarantees are tested against a mock flash
+  that cuts power after a budget of writes.
 
-### Implemented, not rigorously tested yet
+#### Implemented, not rigorously tested yet
 
 - **KNX/IP tunneling (server side)**: implemented and used by the
   demo devices, but not conformance-tested yet.
-- **KNX IP Secure**: secure multicast routing with timer sync is
-  implemented; coverage so far is unit tests and a first socket-level
-  suite, well short of rigorous.
+- **KNX IP Secure**: secure routing with timer sync, and the secure
+  unicast session server. Coverage is unit tests, a socket-level suite,
+  and the client's secure tunnelling, secure routing and secure device
+  management cases, which run against the IP Secure DUT; well short of
+  rigorous.
 - **KNX-RF**: the codec is spec-verified (CRC/Manchester/framing
   against the standard's worked examples) and live reception from a
   certified transmitter decodes end-to-end; transmit and
   listen-before-talk are wired but the CCA thresholds and Tx-done
-  detection still want bench calibration. RF-Ready Standard frames
-  only (no LTE, RF Multi, BiBat).
+  detection still want bench calibration.
 - **USB HID link layer**: functional, exercised by the `usb_test`
   utility rather than a test suite.
-- **`zweidraehte-client`**: group traffic, connected/connectionless
-  device management, and KNX Data Secure work over tunneling and USB.
-  The ETS-style **configuration download** (unload → allocate → write
-  tables and parameters → load → restart) runs end to end against the
-  full System 7, micro System 7, System B and BCU2 conformance DUTs — the client
-  generates each DUT's product file, reads it back, downloads, and
-  verifies the device rewired. Hardware coverage is specific to tested
-  products and connector combinations; see
-  [Programming Real Devices](docs/DEVICE_PROGRAMMING.md).
-  The client uses a sequential command channel and
-  the shared protocol transport state machine; automatic reconnection
-  is not implemented. Explicit partial downloads select exact published
-  procedures, and Automatic selects the smallest safe supported procedure.
-  Products requiring two application programs remain unsupported. Secure BCU2 first
-  commissioning is covered by the configuration runner; broader secure
-  real-device download coverage is still missing.
 - **ip_interface link layer**: the composite KNX/IP↔TP1 bridge behind
   the IP-interface firmware — implemented, but untested so far.
 - **`zweidraehte-microdevice`** (experimental throughout): BCU2 and
@@ -205,24 +166,18 @@ breakdown of what works, what needs testing, and what is missing.
 
 ### Known gaps
 
-- **KNX/IP**: tunneling client side of the link layer, discovery with
-  multiple service containers, and the secure unicast services
-  (0x09xx) are not implemented. Remote Logging (Part 6) and Object
-  Server (Part 8) are out of scope.
+- **KNX/IP**: the tunneling client side of the link layer and discovery
+  with multiple service containers are not implemented. Remote Logging
+  (Part 6) and Object Server (Part 8) are out of scope.
 - **Bus monitor mode is not implemented**: tunneling connections
   requesting the Busmonitor (or Raw) layer are rejected, and the USB
   interface has no busmonitor support either. The standalone `busmon`
   tool works around this by putting a TP-UART chip into monitor mode
   directly.
-- **Config persistence** is single-copy erase-then-write — a power cut
-  during the save window loses the ETS configuration (A/B two-sector
-  scheme planned before real deployments).
+- **KNX-RF**: RF-Ready Standard frames only; no RF Multi, BiBat or LTE.
 - **IP Secure mc_timer** survives power-off via a persisted watermark,
   not an RTC; cold-boot timer authenticity on a lonely segment takes
   up to ~17 s by design.
-- **Generator**: KNX Information Model (`Semantics=`) annotations for
-  ETS Smart Linking are not emitted yet; the MDT replication still has
-  parameter/page-layout differences against the vendor XML.
 - **DPT coverage is thin**: only ~two dozen Data Point Types are
   implemented (the ones the demo devices need, e.g. 1.xxx switching,
   3.007 dimming, 5.001 scaling, 9.001 temperature, 17/18 scenes,
@@ -244,26 +199,176 @@ breakdown of what works, what needs testing, and what is missing.
   application-parameter adapter, like the full stack's writable typed
   parameter table, also still relies on downloaded bytes containing
   valid Rust enum discriminants.
-- **Embedded platform**: no reusable STM32 `Platform` impl, Pico W
-  WiFi credentials lack a provisioning mechanism, TCP on the RP2040
-  targets is stubbed.
+- **Embedded platform**: no reusable STM32 `Platform` impl, and Pico W
+  WiFi credentials are compiled in from `WIFI_SSID`/`WIFI_PASS` rather
+  than provisioned.
+
+## Client and programming engine
+
+The other side of the wire: what a PC runs to reach the bus and to
+commission devices, in three layers.
+
+- `zweidraehte-client` is the management client for Linux: connectors,
+  group traffic, connected and connectionless device management, KNX
+  Data Secure, and the bus side of a download.
+- `zweidraehte-download` is the download engine. It reads the mask facts
+  from independently selected KNX Master Data (`knx_master.xml`) and the
+  product layout from an exact catalogue leaf of a stored `.knxprod`,
+  builds what the device is to hold, and runs the load, unload and read
+  tasks against the live device.
+- `zweidraehte-project` with `knx-loader` and `knxproj-tui` is the
+  project tooling: a small, human-editable `project.knx` language,
+  separate credential and sequence/SIAT state stores, a content-addressed
+  local product-package store, and the operator's commands.
+
+### Features
+
+**Connections**
+
+- KNX/IP tunnelling over UDP, and KNX IP Secure tunnelling over TCP
+  with the user's credentials from an ETS keyring
+- KNXnet/IP routing and KNX IP Secure routing (timer synchronisation,
+  backbone key from the keyring)
+- A KNXnet/IP device management connection to a KNX/IP device itself,
+  plain or secure: the device is loaded as one device, over the cEMI
+  transport layer
+- USB interfaces speaking cEMI, including a passive bus monitor mode
+- Discovery of KNXnet/IP servers and USB interfaces
+- The tool's own USB interface as a device: its address, RF domain and
+  programming mode are read and written through cEMI local management,
+  and the bus sends from a new address at once. An interface without a
+  programming button can be put into programming mode by the tool.
+
+**Download engine**
+
+- Management models from Master Data rather than a list of masks:
+  BCU1, BCU2 (incl. the BCU-era specifics: RT1/RT2 table codings,
+  diffed EEPROM writes, relocation under Dynamic Table Management, the
+  no-load-state-machine direct path of mask 0012h), System 7 (BIM M112),
+  System B and the property-based (System 300) table formats
+- Couplers and routers (masks 09xx): router object, group filter
+  tables, security proxy tables, line coupler slave processors, and the
+  path's APDU length bounded by the couplers on it
+- KNX/IP devices: IP configuration and IP Secure; a backbone key is
+  never sent in a plain system broadcast
+- KNX-RF: RF Ready and RF Multi (type sets, acknowledgement slots),
+  retransmitters, slow resenders, RF domains; PL110 domains
+- Individual address by programming button or serial number, with a
+  check that the address is free and an optional move of the device
+  that holds it
+- Application downloads, full or partial (parameters, group
+  communication, IP configuration), through the smallest procedure the
+  product allows; products with a second application program
+- Unload of the application or of everything, read, compare, device
+  info, parameter read-back, restart and master reset
+- KNX Data Secure commissioning: Security Mode, FDSK, tool key, key
+  trials, device replacement, certificates entered at the prompt
+- After a KNX/IP device's address and IP configuration, the rest of the
+  load moves to a direct device management connection where the device
+  offers one
+
+**Project tooling**
+
+- `knx-loader`: project setup (`init`, `import-product`, `add`), offline
+  `check`/`status`, `address`, `load`, `program` (one device or every
+  affected one), `read`, `compare`, `info`, `read-parameters`, `unload`,
+  `reset`, secure state `sync`/`recover-state`, keyring import and
+  export, RF Multi slot allocation, `interfaces` and `interface-address`
+- `knxproj-tui`: a project and product editor with a virtual catalogue
+  over the stored packages, parameters, object flags, group links and
+  security, programming status per device, programming, unloading and
+  device tasks, and an interface chooser that searches the network and
+  the USB ports
+
+### Status
+
+- **Checked in a lab**: a separate lab loads the products of the KNX
+  product catalogue on a device simulator and checks what the engine
+  would send. In the latest run (December 2026) every checkable
+  program came out as expected: 7029 network configurations, 7002
+  application builds and 7002 unloads, plus 1035 coupler and router
+  network configurations and 1026 coupler and router application
+  builds and unloads. Not checkable: 534 programs that need a
+  manufacturer plug-in, and 128 programs of masks without a download
+  of their own.
+- **Conformance DUTs**: the configuration runner downloads end to end
+  into the full System 7, micro System 7, System B (TP1, KNX-RF 27B0
+  plain and secure, KNX/IP 57B0 with Data Secure), BCU2 and BCU1 DUTs:
+  the client generates each DUT's product file, reads it back,
+  downloads, and verifies the device rewired. Secure first commissioning
+  runs for System 7, System B, BCU2 0021h and micro System 7. The secure
+  tunnelling, secure routing and secure device management connectors
+  run against the IP Secure DUT.
+- **Hardware**: an MDT System 7 push button over USB and tunnelling;
+  BCU1, plain and secure BCU2, and plain and secure micro System 7
+  targets. Coverage is specific to the products and connectors tried;
+  see [Programming Real Devices](docs/DEVICE_PROGRAMMING.md). The local
+  interface access and the device management connection have not met
+  real hardware yet, and RF Multi has met no device.
+
+### Known gaps
+
+- **Plug-ins**: products that need a manufacturer plug-in, UI plug-in,
+  data handler, external software or a system plug-in on every mask
+  variant are refused, and VBScript parameter calculations are not run.
+- **Products refused**: procedures that open with a Disconnect, System 7
+  applications without an association table, modules with a conditional
+  load procedure, and a second application program with parameters or
+  objects of its own (no known product has one).
+- **USB**: cEMI interfaces only (no EMI1/EMI2), and a USB interface's own
+  application cannot be loaded: that needs the cEMI transport layer of a
+  local connection, which the USB connector does not offer.
+- **Direct connection**: a KNX/IP device managed under Data Secure stays
+  on the bus connection the load started on.
+- **Reconnection**: tunnels do not reconnect; a device management
+  connection reopens for up to 60 s.
+- **RF**: RF media couplers, the RF Multi interface's receive table and
+  RF Multi commands are not built.
+
+## ETS files and product tooling
+
+- `zweidraehte-ets-files`: canonical ETS XML, normalized product data,
+  lossless `.knxprod`/`.knxproj` editing, encrypted `.knxkeys`, Master
+  Data, and multi-manufacturer project package generation
+- An ETS product-definition DSL: devices declare their parameters,
+  communication objects, and ETS UI pages in Rust macros, and a
+  generator emits the matching MTXML/`.knxprod` files with signing
+- Semantic MTXML comparison (`compare_programs`) for verifying
+  generated product data against manufacturer references
+
+The demo devices and the module test device generate importable
+`.knxprod` packages; the MDT replication matches the vendor product on
+communication objects and is verified with `compare_programs`. KNX
+Information Model (`Semantics=`) annotations for ETS Smart Linking are
+not emitted yet, and the MDT replication still has parameter and
+page-layout differences against the vendor XML.
 
 ## Repository layout
 
 ```
 crates/
-  zweidraehte-proto/         Protocol types (messages, encoding, addresses, DPTs)
-  zweidraehte-device/        Full async-capable device stack (layers, BCUs, storage)
+  Shared
+  zweidraehte-proto/         Protocol types (messages, encoding, addresses, DPTs, crypto)
+  zweidraehte-util/          Small embedded utilities
+
+  Device stack
+  zweidraehte-device/        Full async-capable device stack (layers, link layers, BCUs)
   zweidraehte-microdevice/   Polling TP1 stack for BCU1/BCU2/System 7 (experimental)
   zweidraehte-device-macros/ Proc-macros (interface objects, service registry, extension state)
+  zweidraehte-nv/            HAL-free non-volatile storage (config, KV, sequence, SIAT stores)
+  zweidraehte-platform/      Platform abstraction (serial, sockets, Linux)
+  zweidraehte-fdsk-label/    FDSK label codec with text and QR rendering
+
+  Client and programming engine
+  zweidraehte-client/        Management client (connectors, secure, bus side of a download)
+  zweidraehte-download/      Download engine (Master Data profiles, builds, load/unload/read tasks)
+  zweidraehte-project/       Host-only project grammar, keys, and mutable state
+
+  ETS files and product tooling
   zweidraehte-ets/           Proc-macros for ETS parameter/com-object definitions
   zweidraehte-ets-model/     Stack-neutral ETS metadata emitted by those macros
   zweidraehte-ets-files/     ETS XML/product/project/archive/keyring/signing formats
   zweidraehte-knxprod/       Rust product-definition DSL + MTXML/.knxprod generator
-  zweidraehte-client/        Management client (tunnel/USB, secure, download)
-  zweidraehte-project/       Host-only project grammar, keys, and mutable state
-  zweidraehte-platform/      Platform abstraction (serial, sockets, Linux)
-  zweidraehte-util/          Small embedded utilities
 
 examples/
   devices/                   Stack-neutral device/application definitions
@@ -274,18 +379,20 @@ conformance/                 Hand-written, vendor-EITT, and download runners
 
 tools/
   knxproj-tui/               Project/product TUI (parameters, object flags,
-                             GA links, affected device programming)
+                             GA links, programming, interface chooser)
   knx-config/                Project-aware knx-loader (package import,
                              check/status/address/program/load/read/unload,
-                             keyring import/export, sync)
+                             compare/info, keyring import/export, sync,
+                             interfaces)
   compare-programs/          Semantic MTXML comparison
   bus-tools/                 busmon, tpuart, usb_test hardware utilities
   knx-provision/             Factory provisioning via probe-rs
   xtask/                     Workspace and conformance orchestration
 
 firmware/                    Embedded targets (separate cargo workspace)
-  common/                    Chip-agnostic crates (incl. the SX1211 KNX-RF driver)
-  stm32/                     STM32G0 devices + family HAL glue
+  common/                    Chip-agnostic crates (SX1211 KNX-RF driver, FM25L16B
+                             FRAM, provisioning build support)
+  stm32/                     STM32G0 devices + family HAL glue (incl. micro stack)
   rp2040/                    Raspberry Pi Pico devices + family HAL glue
   linux/                     Host-target KNX/IP device shells
 
@@ -297,6 +404,8 @@ docs/                        Architecture and reference documentation
 The workspace pins a nightly toolchain via `rust-toolchain.toml`
 (unstable const-trait features; see the comments in that file).
 `rustup` picks it up automatically.
+
+The device stack:
 
 ```bash
 # Run the KNX/IP light switch device (host target). The network interface is
@@ -318,6 +427,13 @@ cargo run --bin gen_ip_interface_mtxml -- --knxprod   # the KNX/IP<->TP1 interfa
 # Inspect a generated ApplicationProgram in editor-only TUI mode. This is not
 # a durable product source for a live project.
 cargo run -p knxproj-tui -- out/DerGeraet/M-00FA/ApplicationProgram1.mtxml
+```
+
+The client and programming engine:
+
+```bash
+# List the KNXnet/IP servers on the network and the USB interfaces plugged in.
+cargo run --bin knx-loader -- interfaces
 
 # Create a project, import a complete .knxprod and select a catalogue leaf.
 # `add` asks when several leaves match; --catalog-item ID selects one exactly.
@@ -343,6 +459,20 @@ cargo run --bin knx-loader -- --project project.knx \
 # The affected operation is explicitly project-wide.
 cargo run --bin knx-loader -- --project project.knx --usb \
   --keyring project.knxkeys program --affected
+
+# Other connections: a tunnel (-s), IP Secure tunnelling (--secure-tunnel),
+# routing (--routing, --secure-routing), or a KNX/IP device itself over a
+# device management connection; IA@ makes that one secure with the
+# device's management password from the keyring.
+cargo run --bin knx-loader -- --project project.knx \
+  --device-management 192.168.1.20 program router
+
+# A USB interface without a programming button: the tool puts it into
+# programming mode itself when the load waits for the button.
+cargo run --bin knx-loader -- --project project.knx --usb \
+  --interface-programming-mode address usb-interface
+# Or give the interface its own address directly, outside any project.
+cargo run --bin knx-loader -- --usb interface-address 1.1.250
 ```
 
 Do **not** run `cargo build --workspace` from the repo root and expect
@@ -456,8 +586,9 @@ comparison.
 
 ## Documentation
 
-- [`CLIENT.md`](CLIENT.md) — client ownership, evaluated configuration,
-  compilation, execution, project operations and build boundaries.
+- [`CLIENT.md`](CLIENT.md) — the client: connectors, bus ownership,
+  evaluated configuration, compilation, execution, project operations and
+  build boundaries.
 - [`docs/STACK_ARCHITECTURE.md`](docs/STACK_ARCHITECTURE.md) — design
   philosophy, core components, context traits, extensions/augments,
   storage. Read this first when touching stack internals.
@@ -603,6 +734,13 @@ and ETS can discover, commission, and download devices running this stack
 (individual address, parameters, group addresses, and diagnostics). The MDT
 device replication is developed against real ETS project files to keep the
 generator honest.
+
+From the other side, the programming engine reads the same product files
+and Master Data ETS reads, imports and exports ETS keyrings, and is
+checked across the product catalogue in a separate lab (see the
+[client status](#client-and-programming-engine)). It does not read or
+write ETS projects (`.knxproj`) as its project format; `project.knx` is
+its own.
 
 ## License
 

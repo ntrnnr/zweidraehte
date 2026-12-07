@@ -107,9 +107,10 @@ enum Command {
         #[arg(long, value_name = "ADDRESS")]
         from: Option<std::net::Ipv4Addr>,
     },
-    /// Give the USB interface selected by --usb another individual address
-    /// of its own. The address is written to the interface locally; nothing
-    /// is sent to the bus, and no project is read or changed
+    /// Give the USB interface selected by --usb, or the KNX/IP device
+    /// selected by --device-management, another individual address of its
+    /// own. The address is written to it locally; nothing is sent to a bus,
+    /// and no project is read or changed
     InterfaceAddress {
         /// The address the interface is to have
         #[arg(value_parser = zweidraehte_client::cli::parse_ia)]
@@ -1933,7 +1934,7 @@ async fn run_interfaces(wait: Duration, from: Option<std::net::Ipv4Addr>) -> Res
 
     for interface in found {
         let access = match interface.access {
-            InterfaceAccess::Ip { control, tunnelling, routing } => {
+            InterfaceAccess::Ip { control, tunnelling, routing, .. } => {
                 let services = match (tunnelling, routing) {
                     (true, Some(group)) => format!("tunnelling, routing on {group}"),
                     (true, None) => "tunnelling".to_owned(),
@@ -1955,11 +1956,12 @@ async fn run_interfaces(wait: Duration, from: Option<std::net::Ipv4Addr>) -> Res
     Ok(())
 }
 
-/// Give the selected USB interface `address` as its own.
+/// Give the selected USB interface or KNX/IP device `address` as its own.
 ///
-/// Only a USB interface is addressed this way. A KNX/IP interface is a
-/// device like any other behind its own tunnel, and gets its address by a
-/// load through that tunnel.
+/// Only an interface reached locally is addressed this way: a USB one, or
+/// a KNX/IP device over a device management connection to it. Through a
+/// tunnel a KNX/IP interface is a device like any other on the bus, and
+/// gets its address by a load.
 // TODO: tell the project that one of its devices is this interface, so
 // that the device's address counts as loaded.
 async fn run_interface_address(
@@ -1969,14 +1971,14 @@ async fn run_interface_address(
 ) -> Result<()> {
     let target = require_target(target, security).context("while attempting to select the interface")?;
 
-    if !matches!(target, BusTarget::Usb(_)) {
+    if !matches!(target, BusTarget::Usb(_) | BusTarget::IpDeviceManagement(_)) {
         anyhow::bail!(
-            "only a USB interface is given its address locally; load a KNX/IP interface as the device it is, through its tunnel"
+            "an address is written locally to a USB interface or, over --device-management, to a KNX/IP device; a tunnel reaches the bus behind the interface"
         );
     }
 
     let bus = zweidraehte_client::KnxBus::connect(&target).await.context("while attempting to open the interface")?;
-    let previous = bus.assigned_address();
+    let previous = bus.interface_address().context("while attempting to find the interface's local management")?;
 
     // The interface is closed whatever became of the write.
     let written = bus.set_interface_address(address).await;
