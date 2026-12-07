@@ -1,15 +1,24 @@
-//! Device management services, at the level a load procedure is executed
-//! against.
+//! Device-management services used by the download engine to execute load
+//! procedures.
 //!
-//! [`DeviceManagement`] is one call per management service: memory and
-//! property access with explicit element ranges, load-state control,
-//! function properties and restarts. Above it, the interpreter
-//! decides service selection, widths, verification policy and write
-//! optimizations; below it, an implementation turns each call into
-//! telegrams (the client's bus) or answers it in memory (tests, a
-//! simulated device).
+//! The management traits distinguish three recipients.
 //!
-//! The trait is async without requiring `Send`, so the crate needs no
+//! | Trait | Receiver |
+//! | --- | --- |
+//! | [`DeviceManagement`] | The device, and the connection to it |
+//! | [`InterfaceControl`] | The tool's own interface to the bus |
+//! | [`CouplerAccess`] | A coupler on the way to the device |
+//!
+//! [`DeviceManagement`] exposes memory and property transfers, load-state controls,
+//! function properties and restarts. The interpreter selects services, element
+//! widths, verification and write optimizations. Implementations translate requests
+//! into bus telegrams or handle them in memory for tests.
+//!
+//! A task uses [`ToolAccess`] to combine target management, local interface control
+//! and coupler access. Together these provide the transfer limits on the route from
+//! the tool to the device.
+//!
+//! The traits are async without requiring `Send`, so the crate needs no
 //! runtime; an implementation may block inside its futures.
 
 use std::fmt;
@@ -155,7 +164,12 @@ impl fmt::Debug for Credential {
     }
 }
 
-/// The management services of one device.
+/// Management services and transfer limits for a single device.
+///
+/// The tool reaches a device through its interface and past the couplers
+/// on the way. Those are two more things it talks to, and each has a trait
+/// of its own: [`InterfaceControl`] and [`CouplerAccess`]. An access that
+/// has all three is a [`ToolAccess`], which is what a task works through.
 ///
 /// Memory services name whether they use the extended (32-bit address)
 /// variant; a type-addressed property service is the extended property
@@ -271,21 +285,6 @@ pub trait DeviceManagement {
     // coupler that is told to send them; this access names neither.
     async fn keep_fast_reception(&mut self, seconds: u8, credential: &Credential) -> AccessResult<()>;
 
-    /// Set the RF coupler's unicast and broadcast frame modes. A `None` argument
-    /// preserves that mode. Write the router object's function properties (type 6,
-    /// PIDs 79 and 114, AN186 §2.3.3.3) without opening a connection to the
-    /// downstream device. The selected modes remain active on the coupler.
-    ///
-    /// A coupler that has no such control fails as
-    /// [`AccessErrorKind::ResourceUnavailable`]. With both `None` nothing
-    /// is sent.
-    async fn set_rf_coupler_frames(
-        &mut self,
-        coupler: IndividualAddress,
-        unicast: Option<RfFrames>,
-        broadcast: Option<RfFrames>,
-    ) -> AccessResult<()>;
-
     async fn restart(&mut self) -> AccessResult<()>;
 
     /// Returns the restart time in seconds the device reports.
@@ -315,44 +314,6 @@ pub trait DeviceManagement {
     async fn switch_to_direct(&mut self, serial: [u8; 6], credential: &Credential) -> bool {
         let _ = (serial, credential);
         false
-    }
-
-    // The services below reach the couplers between the tool and the
-    // device. They belong to the device's access because they are asked
-    // for its connection: how long a frame that connection may carry is
-    // what the couplers on its way pass on.
-
-    /// The longest APDU the interface these services go through sends,
-    /// known without a connection. The default is the longest an extended
-    /// frame carries.
-    fn interface_apdu(&self) -> u16 {
-        254
-    }
-
-    /// The individual address the interface these services go through
-    /// sends from, where it is known. The default knows none.
-    fn interface_address(&self) -> Option<IndividualAddress> {
-        None
-    }
-
-    /// Whether the interface these services go through is an RF Multi
-    /// interface set to RF Multi: one that sends, and listens for, the
-    /// kind of RF frames it is told ([`Self::set_interface_frames`]). Any
-    /// other interface on RF sends RF Ready frames only (AN186 1.3.2.1).
-    /// The default is none.
-    fn rf_multi_interface(&self) -> bool {
-        false
-    }
-
-    /// Select `frames` for subsequent RF Multi transmissions and reception,
-    /// including broadcasts and coupler commands, until the next call. Only
-    /// interfaces reporting [`Self::rf_multi_interface`] use this setting. The
-    /// default sends no command.
-    // A cEMI RF Multi interface takes the kind with every frame, as the
-    // cEMI additional information 08h (AN186 3.1.7).
-    async fn set_interface_frames(&mut self, frames: RfFrames) -> AccessResult<()> {
-        let _ = frames;
-        Ok(())
     }
 
     /// Limit outgoing APDUs to the route's `max_apdu` bytes. Return the resulting
@@ -394,6 +355,68 @@ pub trait DeviceManagement {
     /// connection fails as it opens. Said before the first connection.
     /// The default changes nothing.
     async fn accept_unacknowledged_frames(&mut self) {}
+}
+
+/// Local bus interface capabilities and controls used by a programming task.
+///
+/// Every method has a default: an interface that says nothing of itself
+/// sends the longest frames from an address nobody knows, and is no RF
+/// Multi interface.
+#[allow(async_fn_in_trait)]
+pub trait InterfaceControl {
+    /// The longest APDU the interface sends,
+    /// known without a connection. The default is the longest an extended
+    /// frame carries.
+    fn interface_apdu(&self) -> u16 {
+        254
+    }
+
+    /// Individual address the interface uses for transmission, if known.
+    fn interface_address(&self) -> Option<IndividualAddress> {
+        None
+    }
+
+    /// Whether this interface can select its RF Multi frame format using
+    /// [`Self::set_interface_frames`]. Other RF interfaces use Ready frames (AN186
+    /// §1.3.2.1). The default returns false.
+    fn rf_multi_interface(&self) -> bool {
+        false
+    }
+
+    /// Select `frames` for subsequent RF Multi transmissions and reception,
+    /// including broadcasts and coupler commands, until the next call. Only
+    /// interfaces reporting [`Self::rf_multi_interface`] use this setting. The
+    /// default sends no command.
+    // A cEMI RF Multi interface takes the kind with every frame, as the
+    // cEMI additional information 08h (AN186 3.1.7).
+    async fn set_interface_frames(&mut self, frames: RfFrames) -> AccessResult<()> {
+        let _ = frames;
+        Ok(())
+    }
+}
+
+/// The couplers between the tool and a device.
+///
+/// They are asked for the device's sake: how long a frame its connection
+/// may carry is what the couplers on its way pass on, and an RF media
+/// coupler has to be told in which kind of frames to send to it. Each is
+/// reached while the device's own connection stays as it is.
+#[allow(async_fn_in_trait)]
+pub trait CouplerAccess {
+    /// Set the RF coupler's unicast and broadcast frame modes. A `None` argument
+    /// preserves that mode. Write the router object's function properties (type 6,
+    /// PIDs 79 and 114, AN186 §2.3.3.3) without opening a connection to the
+    /// downstream device. The selected modes remain active on the coupler.
+    ///
+    /// A coupler that has no such control fails as
+    /// [`AccessErrorKind::ResourceUnavailable`]. With both `None` nothing
+    /// is sent.
+    async fn set_rf_coupler_frames(
+        &mut self,
+        coupler: IndividualAddress,
+        unicast: Option<RfFrames>,
+        broadcast: Option<RfFrames>,
+    ) -> AccessResult<()>;
 
     /// Query `coupler` using plaintext management while keeping the target's
     /// transport connection open. The default implementation provides no coupler
@@ -433,3 +456,10 @@ pub trait DeviceManagement {
         Ok(())
     }
 }
+
+/// Device, interface and coupler services available to a task.
+///
+/// Nothing implements this by hand; whatever is all three is one.
+pub trait ToolAccess: DeviceManagement + InterfaceControl + CouplerAccess {}
+
+impl<T: DeviceManagement + InterfaceControl + CouplerAccess> ToolAccess for T {}

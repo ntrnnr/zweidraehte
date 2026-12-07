@@ -55,16 +55,16 @@ use zweidraehte_conformance::harness::client_bridge::{self, BridgeMedium, DutCon
 use zweidraehte_conformance::harness::{ChildLifecycle, DutMode};
 use zweidraehte_conformance::logger;
 use zweidraehte_download::access::{
-    AccessResult, ConnectionFacts, Credential, DeviceManagement, MemorySpace as AccessMemorySpace, ObjectSelector,
-    PropertyDescription,
+    AccessResult, ConnectionFacts, CouplerAccess, Credential, DeviceManagement, InterfaceControl,
+    MemorySpace as AccessMemorySpace, ObjectSelector, PropertyDescription,
 };
 use zweidraehte_download::provider::{
     Device, EncodedConfiguration, EncodedParameter, GroupObjectProtection, GroupObjectSecurity,
     InstallationConfiguration, ObjectMembership, ResolvedKeyMaterial, SecurityConfig as DownloadSecurityConfig,
 };
 use zweidraehte_download::{
-    AddressSpace, BuildInput, DeviceProgrammingState, DownloadOptions, LoadCallbacks, LoadRequest, OnlineFacts,
-    UnloadRequest,
+    AddressSpace, BuildInput, DeviceLink, DeviceProgrammingState, DownloadOptions, Load, LoadCallbacks, OnlineFacts,
+    TaskRequest, Unload,
 };
 use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::keyring::{Keyring, KeyringDevice, KeyringInterface, KeyringInterfaceType};
@@ -102,7 +102,7 @@ fn tester_ia() -> IndividualAddress {
 // ============================================================================
 //
 // Every download and unload runs the library's load task
-// (`zweidraehte_download::load_device` / `unload_device`) over the client's
+// (`zweidraehte_download::Load` / `Unload`) over the client's
 // bus implementation of device management, exactly as a project batch
 // does. The scenarios then check three kinds of evidence: the services the
 // task sent (recorded below), the programming state it reports, and what
@@ -331,15 +331,6 @@ impl DeviceManagement for Recording<'_> {
         self.inner.keep_fast_reception(seconds, credential).await
     }
 
-    async fn set_rf_coupler_frames(
-        &mut self,
-        coupler: IndividualAddress,
-        unicast: Option<zweidraehte_download::access::RfFrames>,
-        broadcast: Option<zweidraehte_download::access::RfFrames>,
-    ) -> AccessResult<()> {
-        self.inner.set_rf_coupler_frames(coupler, unicast, broadcast).await
-    }
-
     async fn restart(&mut self) -> AccessResult<()> {
         self.services.push(Service::Restart);
         self.inner.restart().await
@@ -368,6 +359,19 @@ impl DeviceManagement for Recording<'_> {
 
     async fn delay(&mut self, milliseconds: u32) {
         self.inner.delay(milliseconds).await;
+    }
+}
+
+impl InterfaceControl for Recording<'_> {}
+
+impl CouplerAccess for Recording<'_> {
+    async fn set_rf_coupler_frames(
+        &mut self,
+        coupler: IndividualAddress,
+        unicast: Option<zweidraehte_download::access::RfFrames>,
+        broadcast: Option<zweidraehte_download::access::RfFrames>,
+    ) -> AccessResult<()> {
+        self.inner.set_rf_coupler_frames(coupler, unicast, broadcast).await
     }
 }
 
@@ -439,37 +443,26 @@ async fn load(
 
     let mut device = Recording::new(bus, configured.device.individual_address);
     let mut decisions = Decisions::default();
-    let request = LoadRequest {
-        device: &configured.device,
-        master_data: &configured.master_data,
-        options,
-        access_key: None,
-        // The runner's interface stands on the DUT's own segment, in its
-        // domain. A device on an IP line has no domain address of its own:
-        // the IP configuration the tool manages says it is on one.
-        local: zweidraehte_download::path::Domain::new(
-            match configured.device.topology.domain_address {
-                Some(zweidraehte_project::DomainAddress::Pl(_)) => zweidraehte_project::Medium::Pl110,
-                Some(zweidraehte_project::DomainAddress::Rf(_)) => zweidraehte_project::Medium::Rf,
-                Some(zweidraehte_project::DomainAddress::Ip(_)) => zweidraehte_project::Medium::Ip,
-                None if configured.device.topology.ip.is_some() => zweidraehte_project::Medium::Ip,
-                None => zweidraehte_project::Medium::Tp1,
-            },
-            configured.device.topology.domain_address,
-        ),
-        path: &zweidraehte_download::path::CommunicationPath::direct(),
-        ip_routing: false,
-        local_address: None,
-    };
-    let outcome = zweidraehte_download::load_device(
-        &mut device,
-        &mut BusNetworkConfiguration::new(bus),
-        request,
-        state,
-        &mut decisions,
-    )
-    .await;
 
+    // The runner's interface stands on the DUT's own segment, in its
+    // domain. A device on an IP line has no domain address of its own:
+    // the IP configuration the tool manages says it is on one.
+    let local = zweidraehte_download::path::Domain::new(
+        match configured.device.topology.domain_address {
+            Some(zweidraehte_project::DomainAddress::Pl(_)) => zweidraehte_project::Medium::Pl110,
+            Some(zweidraehte_project::DomainAddress::Rf(_)) => zweidraehte_project::Medium::Rf,
+            Some(zweidraehte_project::DomainAddress::Ip(_)) => zweidraehte_project::Medium::Ip,
+            None if configured.device.topology.ip.is_some() => zweidraehte_project::Medium::Ip,
+            None => zweidraehte_project::Medium::Tp1,
+        },
+        configured.device.topology.domain_address,
+    );
+    let path = zweidraehte_download::path::CommunicationPath::direct();
+    let request = TaskRequest::new(&configured.device, &configured.master_data, &path).with_interface(local);
+
+    let mut network = BusNetworkConfiguration::new(bus);
+    let outcome =
+        DeviceLink::new(&mut device, request).perform(Load::new(options, &mut network, &mut decisions), state).await;
     let Recording { inner, services, mask, secured, .. } = device;
     let _ = inner.close().await;
     outcome.result.map_err(|error| format!("{context}: load: {error}"))?;
@@ -520,24 +513,15 @@ async fn unload(bus: &KnxBus, configured: &Configured, options: DownloadOptions,
     };
     let mut device = Recording::new(bus, configured.device.individual_address);
     let mut decisions = Decisions::default();
-    let request = UnloadRequest {
-        device: &configured.device,
-        master_data: &configured.master_data,
-        options,
-        access_key: None,
-        path: &zweidraehte_download::path::CommunicationPath::direct(),
-        // The conformance device is on the interface's own line; its
-        // medium is never RF here.
-        local: None,
-    };
-    let outcome = zweidraehte_download::unload_device(
-        &mut device,
-        &mut BusNetworkConfiguration::new(bus),
-        request,
-        state,
-        &mut decisions,
-    )
-    .await;
+
+    // The conformance device is on the interface's own line; its medium
+    // is never RF here, so the request names no interface.
+    let path = zweidraehte_download::path::CommunicationPath::direct();
+    let request = TaskRequest::new(&configured.device, &configured.master_data, &path);
+
+    let mut network = BusNetworkConfiguration::new(bus);
+    let outcome =
+        DeviceLink::new(&mut device, request).perform(Unload::new(options, &mut network, &mut decisions), state).await;
     let Recording { inner, services, mask, secured, .. } = device;
     let _ = inner.close().await;
     outcome.result.map_err(|error| format!("{context}: unload: {error}"))?;

@@ -26,7 +26,7 @@ flowchart LR
     Resolve --> ProjectPlan
     ProjectPlan --> Batch["ProgrammingBatchPlan"]
     Batch --> Session["ProjectCommissioningSession: execute / persist"]
-    Session --> Task["load_device / unload_device"]
+    Session --> Task["DeviceLink::perform: Load, Unload, …"]
     Task --> Network["BusNetworkConfiguration"]
     Task --> Device["BusDeviceManagement"]
     Device --> Connection["DeviceConnection"]
@@ -41,7 +41,8 @@ that same configuration, selector values, credentials, SIAT and catalog binding.
 The peer scope supplies image inputs without expanding the physical target set.
 `ProgrammingBatchPlan` holds each planned device and its download options;
 `ProjectCommissioningSession` owns execution and journal updates. It delegates
-every physical device operation to the download crate's load and unload tasks,
+every physical device operation to the download crate's tasks (`Load`,
+`Unload`, `Compare`, `Info`, `Read`, `Reset`), run through a `DeviceLink`,
 which reach the device through `BusDeviceManagement` and
 `BusNetworkConfiguration` over the existing `DeviceConnection` and
 `NetworkManagement` wire implementations rather than a second management

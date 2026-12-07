@@ -1,0 +1,514 @@
+//! Management operations shared by tasks after identifying the device mask.
+//!
+//! A [`Target`] uses the mask's resources and the current session to read identity,
+//! check access levels, and manage programming mode. Callers need no mask-specific
+//! resource addresses.
+
+use zweidraehte_ets_files::MasterData;
+use zweidraehte_proto::pdt::PropertyDataType;
+
+use super::link::{LONGEST_APDU, STANDARD_APDU};
+use super::record::Record;
+use super::{DOWNLOAD_LEVEL, LoadCallbacks, LoadError, LoadWarning, NO_KEY};
+use crate::access::{AccessErrorKind, AccessResult, DeviceManagement, MemorySpace, ObjectSelector};
+use crate::build::OnlineFacts;
+use crate::interp::Target;
+use crate::location::AddressSpace;
+use crate::profile::{DeviceAccess, ResourceFlavour, ResourceName};
+use crate::provider::Device;
+
+/// The device object's manufacturer identifier and maximum APDU length.
+const MANUFACTURER_ID: u16 = 12;
+const MAX_APDU_LENGTH: u16 = 56;
+/// The BCU programming mode byte, where a mask names no `ProgrammingMode`
+/// resource.
+const BCU_PROGRAMMING_MODE: u32 = 0x60;
+
+// ================================================================================
+// What the device says of itself
+// ================================================================================
+
+impl<D: DeviceManagement> Target<'_, D> {
+    /// Read a mask resource; `None` when the mask has none, or when the device
+    /// does not have it and the resource is `optional`.
+    // TODO: resources in other spaces (user memory, relative memory,
+    // application properties); the pre-download checks read none there.
+    pub(super) async fn named_resource(
+        &mut self,
+        name: ResourceName,
+        optional: bool,
+    ) -> Result<Option<Vec<u8>>, LoadError> {
+        // Which realization of a resource the device has depends on how it
+        // says it is managed, where its mask leaves that to it.
+        let style = self.session.management_style();
+
+        let Some(resource) = self.profile.resource(name, DeviceAccess::Remote, style) else { return Ok(None) };
+        let Some(location) = resource.location else { return Ok(None) };
+
+        if !matches!(
+            location.space(),
+            AddressSpace::StandardMemory
+                | AddressSpace::SystemProperty
+                | AddressSpace::AppProperty
+                | AddressSpace::Property
+        ) {
+            return Ok(None);
+        }
+
+        let read = self.read_resource(&location, resource.length).await;
+
+        match read {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error)
+                if optional
+                    && matches!(
+                        error.kind,
+                        AccessErrorKind::ResourceUnavailable
+                            | AccessErrorKind::ValueVoid
+                            | AccessErrorKind::ResourceNotFound
+                    ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Read the device serial number when the mask and applicable quirks permit it.
+    ///
+    /// Address programming replaces the old record with the identity of the device
+    /// now at that address. Clear the recorded number if no unique serial is
+    /// available. During application programming, update the record on a reported
+    /// number and retain the existing record if the device supplies none.
+    pub(super) async fn serial_number(&mut self) -> Result<Option<[u8; 6]>, LoadError> {
+        if self.session.quirks().applies(crate::Quirk::NeverReadSerialNumber) {
+            return Ok(None);
+        }
+
+        Ok(self
+            .named_resource(ResourceName::DeviceSerialNumber, true)
+            .await?
+            .and_then(|bytes| <[u8; 6]>::try_from(bytes).ok()))
+    }
+
+    /// The width of one association table entry, for masks whose table may
+    /// have two- or four-octet entries (System B): the type of the table
+    /// object's table property (`PID_TABLE`), `PDT_GENERIC_02` or
+    /// `PDT_GENERIC_04`. Other masks have a fixed row format.
+    pub(super) async fn association_entry_size(&mut self) -> Result<Option<u8>, LoadError> {
+        const TABLE: u16 = 23;
+
+        if !self.profile.may_have_4_byte_association_entries() {
+            return Ok(None);
+        }
+
+        let Some(location) =
+            self.profile.remote_resource(ResourceName::GroupAssociationTable).and_then(|resource| resource.location)
+        else {
+            return Ok(None);
+        };
+
+        let object = match location.space() {
+            AddressSpace::RelativeMemory | AddressSpace::SystemProperty => ObjectSelector::Index(location.object()),
+            AddressSpace::RelativeMemoryByObjectType | AddressSpace::Property => {
+                ObjectSelector::Type { object_type: location.object(), occurrence: location.occurrence() }
+            }
+            _ => return Ok(None),
+        };
+
+        let pdt = self.property_type(object, TABLE).await?;
+
+        Ok(match PropertyDataType(pdt) {
+            PropertyDataType::GENERIC_02 => Some(2),
+            PropertyDataType::GENERIC_04 => Some(4),
+            _ => None,
+        })
+    }
+
+    /// The routing APDU length the coupler behind `self` reports.
+    ///
+    /// The TP1 line-coupler masks 0900, 0910, 0911 and 1900 pass standard
+    /// frames and are not asked. Any other coupler is asked for its mask's
+    /// routing-length resource (the router object's PID 58). One that does not
+    /// have it, or whose mask names none and which is asked `in_any_case`, is
+    /// asked for the device object's own APDU length instead; one that has
+    /// neither passes standard frames. A length outside 15..=254 is none.
+    pub(super) async fn routing_apdu_length(&mut self, descriptor: u16, in_any_case: bool) -> AccessResult<u16> {
+        if matches!(descriptor, 0x0900 | 0x0910 | 0x0911 | 0x1900) {
+            return Ok(STANDARD_APDU);
+        }
+
+        // The routing length, where the mask places it.
+        let resource = self.profile.remote_resource(ResourceName::MaxRoutingApduLength);
+
+        let located = resource.and_then(|resource| Some((resource.location?, resource.length)));
+        if located.is_none() && !in_any_case {
+            return Ok(STANDARD_APDU);
+        }
+
+        let mut reported = None;
+
+        if let Some((location, length)) = located {
+            match self.read_resource(&location, length).await {
+                Ok(bytes) => reported = Some(bytes),
+                Err(error) if absent(error.kind) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        // Else the device object's own length.
+        let reported = match reported {
+            Some(reported) => reported,
+            None => match self.device.read_property(ObjectSelector::Index(0), MAX_APDU_LENGTH, 1, 1, 2).await {
+                Ok(bytes) => bytes,
+                Err(error) if absent(error.kind) => return Ok(STANDARD_APDU),
+                Err(error) => return Err(error),
+            },
+        };
+
+        let mut length = match reported[..] {
+            [single] => u16::from(single),
+            [high, low, ..] => u16::from_be_bytes([high, low]),
+            [] => STANDARD_APDU,
+        };
+
+        // Line couplers of mask 0912 from manufacturer 0002 report 255 and
+        // pass 56 octets.
+        if length == 255 && descriptor == 0x0912 {
+            let manufacturer = self.device.read_property(ObjectSelector::Index(0), MANUFACTURER_ID, 1, 1, 2).await;
+
+            if matches!(manufacturer.as_deref(), Ok([0, 2])) {
+                length = 56;
+            }
+        }
+
+        Ok(if (STANDARD_APDU..=LONGEST_APDU).contains(&length) { length } else { STANDARD_APDU })
+    }
+
+    /// Read how long a frame the device passes on: a coupler is asked what it
+    /// will pass on for the devices behind it, and one whose mask places no
+    /// routing length is asked for its own length instead. No other device is
+    /// asked, whatever its mask names.
+    ///
+    /// The answer is kept for the tasks that pass this coupler on their way to
+    /// another device. Nothing of this load depends on it, so a failed read is
+    /// not the load's: it leaves what was known before.
+    pub(super) async fn coupler_routing_apdu(&mut self, descriptor: u16) -> Option<u16> {
+        if !self.profile.is_coupler() {
+            return None;
+        }
+
+        self.routing_apdu_length(descriptor, true).await.ok()
+    }
+
+    /// The pre-download checks' reads, in order: the manufacturer, the current
+    /// application identifier for products that patch it, and the hardware
+    /// configuration the build compares.
+    pub(super) async fn pre_download_checks(
+        &mut self,
+        configured: &Device,
+        master_data: &MasterData,
+    ) -> Result<OnlineFacts, LoadError> {
+        let mut online = OnlineFacts::default();
+
+        let Some(first) = configured.applications.first() else { return Ok(online) };
+
+        // The device's manufacturer must be the program's, or one Master Data
+        // puts into the program's compatibility group. What a device reports
+        // may stand for another manufacturer, which is a quirk of such devices
+        // and known only now that the device has answered.
+        if !first.options.legacy_do_not_check_manufacturer_id().value
+            && let Some(reported) = self.named_resource(ResourceName::DeviceManufacturerId, true).await?
+            && !reported.is_empty()
+        {
+            // A one-octet resource (BCU 1) holds the identifier's low octet.
+            let id = first.identity.application_id;
+
+            let (device_id, program) = match reported[..] {
+                [low] => (u16::from(low), u16::from(id[1])),
+                [high, low, ..] => (u16::from_be_bytes([high, low]), u16::from_be_bytes([id[0], id[1]])),
+                [] => unreachable!("checked non-empty"),
+            };
+
+            let reporting = configured.quirks.select(&configured.quirk_subject().reporting_manufacturer(device_id));
+            self.session.adopt_quirks(&reporting);
+
+            let device_id = self.session.quirks().manufacturer_standing_in().unwrap_or(device_id);
+            if !master_data.manufacturers_compatible(device_id, program) {
+                return Err(LoadError::IncompatibleManufacturer { device: device_id, program });
+            }
+        }
+
+        // Products that announce the device's manufacturer in their task
+        // segment need its current application identifier. Such a program is
+        // made for hardware that ships with another manufacturer's application,
+        // so the manufacturer of what the device holds says whether it is that
+        // hardware: the program's own, the one the program was first made for,
+        // or one compatible with either. This check is the option's own and
+        // does not ask whether the device's manufacturer is checked otherwise.
+        if first.options.legacy_patch_manufacturer_id_in_task_segment().value {
+            online.application_id = self.named_resource(ResourceName::ApplicationId, true).await?;
+
+            // An identifier of another width names no manufacturer in full and
+            // is not checked.
+            if let Some(&[high, low, _, _, _]) = online.application_id.as_deref() {
+                let device_id = u16::from_be_bytes([high, low]);
+                let id = first.identity.application_id;
+                let program = u16::from_be_bytes([id[0], id[1]]);
+
+                let accepted = master_data.manufacturers_compatible(device_id, program)
+                    || first
+                        .original_manufacturer()
+                        .is_some_and(|original| master_data.manufacturers_compatible(device_id, original));
+                if !accepted {
+                    return Err(LoadError::IncompatibleManufacturer { device: device_id, program });
+                }
+            }
+        }
+
+        for (slot, name) in online.hardware_config.iter_mut().zip([
+            ResourceName::HardwareConfig1,
+            ResourceName::HardwareConfig2,
+            ResourceName::HardwareConfig3,
+            ResourceName::HardwareConfig4,
+        ]) {
+            *slot = self.named_resource(name, true).await?;
+        }
+
+        Ok(online)
+    }
+}
+
+// ================================================================================
+// Access
+// ================================================================================
+
+/// Access key and its source.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Key {
+    pub(super) value: u32,
+    /// Whether the caller supplied it during this load; such a key also
+    /// locks the device.
+    pub(super) supplied: bool,
+}
+
+/// The access level a download runs at, with the device's access key when
+/// one is known; the unprotected key is none.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Access {
+    pub(super) level: u8,
+    pub(super) key: Option<Key>,
+}
+
+impl Access {
+    pub(super) fn supplied_key(self) -> Option<u32> {
+        self.key.filter(|key| key.supplied).map(|key| key.value)
+    }
+}
+
+impl<D: DeviceManagement> Target<'_, D> {
+    /// Masks with access levels need level 2 or better. The connection is
+    /// authorized with the project's key as every connection is
+    /// ([`crate::interp::authorize_connection`]); a project without one asks
+    /// what the unset key grants. Where that does not do, the caller may
+    /// supply a key.
+    pub(super) async fn authorize_for_download<C: LoadCallbacks>(
+        &mut self,
+        project_key: Option<u32>,
+        callbacks: &mut C,
+    ) -> Result<Option<Access>, LoadError> {
+        if self.profile.authorize_levels() == 0 {
+            return Ok(None);
+        }
+
+        let level =
+            match crate::interp::authorize_connection(self.device, &self.profile, project_key, self.session.quirks())
+                .await?
+            {
+                // The key reported back is the one a locking download writes:
+                // the project's where the device was open, else the one that
+                // worked, which may be the project's with its octets reversed.
+                Some(granted) if granted.level <= DOWNLOAD_LEVEL => {
+                    let value = if granted.key == NO_KEY { project_key.unwrap_or(NO_KEY) } else { granted.key };
+
+                    return Ok(Some(Access { level: granted.level, key: Some(Key { value, supplied: false }) }));
+                }
+                Some(granted) => granted.level,
+                None => {
+                    let level = self.device.authorize(NO_KEY).await?;
+                    if level <= DOWNLOAD_LEVEL {
+                        let key = project_key.map(|value| Key { value, supplied: false });
+
+                        return Ok(Some(Access { level, key }));
+                    }
+
+                    level
+                }
+            };
+        if let Some(value) = callbacks.access_key(level).await {
+            let level = self.device.authorize(value).await?;
+            if level <= DOWNLOAD_LEVEL {
+                return Ok(Some(Access { level, key: Some(Key { value, supplied: true }) }));
+            }
+
+            return Err(LoadError::AccessDenied { level });
+        }
+
+        Err(LoadError::AccessDenied { level })
+    }
+
+    /// Set the access key of every level from the granted one to the download
+    /// level, so the device is protected after the download. A failed key
+    /// write is reported and the download continues.
+    pub(super) async fn lock(&mut self, granted: u8, key: u32, record: &mut Record) {
+        for level in granted..=DOWNLOAD_LEVEL {
+            if self.device.write_key(level, key).await.is_err() {
+                record.warn(LoadWarning::LockingFailed { level });
+            }
+        }
+    }
+
+    /// Give every access level from the `granted` one to the mask's last the
+    /// unset key, so that the device answers anybody again.
+    ///
+    /// A connection cannot change the key of a level above the one it was
+    /// granted, so the levels above stay as they are. A key write that fails
+    /// fails the unload: a device left half unlocked is not what was asked
+    /// for, where a load that fails to lock has still loaded.
+    pub(super) async fn unlock(&mut self, granted: u8) -> Result<(), LoadError> {
+        let levels = self.profile.authorize_levels();
+
+        for level in granted..levels {
+            self.device.write_key(level, NO_KEY).await?;
+        }
+
+        Ok(())
+    }
+}
+
+// ================================================================================
+// Programming mode and what a load patches in place
+// ================================================================================
+
+impl<D: DeviceManagement> Target<'_, D> {
+    /// Switch the device's programming mode off. A memory byte is the BCU
+    /// system status: only its programming-mode bit changes, and bit 7 keeps
+    /// the byte's even parity. A property holds the mode alone.
+    pub(super) async fn leave_programming_mode(&mut self) -> Result<(), LoadError> {
+        let Some(location) =
+            self.profile.remote_resource(ResourceName::ProgrammingMode).and_then(|resource| resource.location)
+        else {
+            return Ok(());
+        };
+
+        match location.space() {
+            AddressSpace::StandardMemory => {
+                let status = self.read_memory(MemorySpace::Standard, location.start(), 1).await?;
+                let mut value = status.first().copied().unwrap_or(0) & !(0x80 | 0x01);
+
+                if !value.count_ones().is_multiple_of(2) {
+                    value |= 0x80;
+                }
+
+                if status.first() != Some(&value) {
+                    self.write_memory(MemorySpace::Standard, location.start(), &[value], true).await?;
+                }
+            }
+            space => {
+                if let Some(object) = property_selector(space, location.object(), location.occurrence()) {
+                    self.device.write_property(object, location.property_id(), 1, 1, &[0], true).await?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Switch the device's programming mode on. A memory byte is the BCU system
+    /// status: only its programming-mode bit changes, and bit 7 keeps the byte's
+    /// even parity. A mask without the resource keeps the mode in the BCU byte.
+    pub(super) async fn enter_programming_mode(&mut self) -> Result<(), LoadError> {
+        let location =
+            self.profile.remote_resource(ResourceName::ProgrammingMode).and_then(|resource| resource.location);
+
+        match location {
+            Some(location) if location.space() != AddressSpace::StandardMemory => {
+                if let Some(object) = property_selector(location.space(), location.object(), location.occurrence()) {
+                    self.device.write_property(object, location.property_id(), 1, 1, &[1], true).await?;
+                }
+            }
+            _ => {
+                let address = location.map_or(BCU_PROGRAMMING_MODE, |location| location.start());
+                let status = self.read_memory(MemorySpace::Standard, address, 1).await?;
+                let mut value = (status.first().copied().unwrap_or(0) & !0x80) | 0x01;
+
+                if !value.count_ones().is_multiple_of(2) {
+                    value |= 0x80;
+                }
+
+                if status.first() != Some(&value) {
+                    self.write_memory(MemorySpace::Standard, address, &[value], true).await?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Patch the power-line configuration byte of a BCU1 PL device during the
+    /// address session (`build::pl::pl_repeater_patch`); the other bits stay as
+    /// the device has them. The byte is written, and verified, even when it
+    /// does not change.
+    pub(super) async fn load_pl_repeater_configuration(
+        &mut self,
+        topology: &crate::provider::TopologyConfiguration,
+    ) -> Result<(), LoadError> {
+        let Some(resource) = self.profile.remote_resource(ResourceName::ReConfig) else { return Ok(()) };
+        let Some(location) = resource.location else { return Ok(()) };
+
+        if resource.flavour != Some(ResourceFlavour::ReConfigBcu1Pl) {
+            return Ok(());
+        }
+
+        let current = self.read_resource(&location, 1).await?;
+        let value = crate::build::pl::pl_repeater_patch(current.first().copied().unwrap_or(0), topology);
+
+        match location.space() {
+            AddressSpace::StandardMemory => {
+                self.write_memory(MemorySpace::Standard, location.start(), &[value], true).await?;
+            }
+            space => match property_selector(space, location.object(), location.occurrence()) {
+                Some(object) => {
+                    let start = 1 + u16::try_from(location.start()).expect("a property element index fits 16 bits");
+                    self.device.write_property(object, location.property_id(), start, 1, &[value], true).await?;
+                }
+                None => {
+                    return Err(LoadError::Unsupported(format!("writing the power-line configuration in {space:?}")));
+                }
+            },
+        }
+
+        Ok(())
+    }
+}
+
+/// Whether the error represents an unavailable or denied resource that the caller
+/// may skip.
+fn absent(kind: AccessErrorKind) -> bool {
+    matches!(
+        kind,
+        AccessErrorKind::ResourceUnavailable
+            | AccessErrorKind::ValueVoid
+            | AccessErrorKind::WriteProtected
+            | AccessErrorKind::ResourceNotFound
+    )
+}
+
+/// The selector of a property-located resource, `None` for memory.
+fn property_selector(space: AddressSpace, object: u16, occurrence: u16) -> Option<ObjectSelector> {
+    match space {
+        AddressSpace::SystemProperty => Some(ObjectSelector::Index(object)),
+        AddressSpace::Property => Some(ObjectSelector::Type { object_type: object, occurrence }),
+        _ => None,
+    }
+}

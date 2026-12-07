@@ -17,19 +17,23 @@ use zweidraehte_project::IpServiceSecurity;
 use zweidraehte_project::Medium;
 use zweidraehte_proto::address::IndividualAddress;
 
-use super::{LoadCallbacks, LoadError, LoadRequest, ProgrammingModeWait};
+use super::link::DeviceLink;
+use super::record::Record;
+use super::security::{DeviceKeys, Security};
+use super::stages::{LoadParameters, Loading};
+use super::task::TaskRequest;
+use super::{LoadCallbacks, LoadError, ProgrammingModeWait};
 use crate::DeviceProfile;
 use crate::access::{
-    AccessErrorKind, Credential, DeviceManagement, IpDomainAddress, LocalConnection, LocalInterface,
-    NetworkConfiguration, ObjectSelector, OpenMediumDomainAddress, ProgrammingModeDevice, ProgrammingModeScan,
-    SerialDomainAddress,
+    AccessErrorKind, Credential, DeviceManagement, InterfaceControl, IpDomainAddress, LocalConnection, LocalInterface,
+    NetworkConfiguration, ObjectSelector, OpenMediumDomainAddress, ProgrammingModeDevice, ProgrammingModeScan, RfWay,
+    SerialDomainAddress, ToolAccess,
 };
 use crate::options::DownloadOptions;
 use crate::path::{
     BroadcastForm, BroadcastRequirements, DeviceDomains, Domain, OpenedPath, broadcast_requirements,
     load_system_broadcast,
 };
-use crate::state::DeviceProgrammingState;
 
 /// How long one scan for a device in programming mode listens before the
 /// caller is asked whether to go on waiting. Short, so that the caller can
@@ -83,36 +87,6 @@ struct Found {
     local: bool,
 }
 
-/// What the couplers on the way are opened for while the device's network
-/// configuration runs, and the broadcast forms that leaves the tool.
-pub(super) fn broadcasts(request: &LoadRequest<'_>) -> Broadcasts {
-    // Whether the device is reached only by system broadcasts decides what
-    // the couplers on the way are opened for; those, the device's domains
-    // and the interface's decide whether the tool sends system broadcasts
-    // itself. That in turn decides the form of the serial and domain
-    // broadcasts below, and the SBC flag of the synchronisation.
-    // A product handles system broadcasts on KNX/IP when it says so, and
-    // when it is an IP Secure product whose IP configuration the tool
-    // manages.
-    // The device's declared mask says which medium it is built for; its
-    // profile is looked up once for everything addressing asks of it.
-    let device = request.device;
-    let profile = device
-        .applications
-        .first()
-        .and_then(|first| crate::build::device_profile(request.master_data, &first.mask_version, device).ok());
-    let domains = device_domains(device, profile.as_ref());
-
-    let product_ip_system_broadcast =
-        request.device.applications.first().is_some_and(|first| first.options.supports_ip_system_broadcast().value)
-            || super::security::ip_secure_capable(request.device);
-    let path = request.path.for_broadcast(load_system_broadcast(&domains, product_ip_system_broadcast));
-    let requirements = broadcast_requirements(&domains, &request.local, product_ip_system_broadcast, &path);
-    let mask_on_open_medium = profile.is_some_and(|profile| matches!(profile.medium_type(), Some(PL110 | RF)));
-
-    Broadcasts { path, requirements, mask_on_open_medium, domains }
-}
-
 /// Coupler forwarding actions and broadcast types for this network stage.
 pub(super) struct Broadcasts {
     pub path: OpenedPath,
@@ -125,6 +99,36 @@ pub(super) struct Broadcasts {
 }
 
 impl Broadcasts {
+    /// Plan coupler forwarding and select the tool's broadcast formats for the
+    /// network configuration stage.
+    pub(super) fn of(request: &TaskRequest<'_>, local: &Domain) -> Self {
+        // Whether the device is reached only by system broadcasts decides what
+        // the couplers on the way are opened for; those, the device's domains
+        // and the interface's decide whether the tool sends system broadcasts
+        // itself. That in turn decides the form of the serial and domain
+        // broadcasts below, and the SBC flag of the synchronisation.
+        // A product handles system broadcasts on KNX/IP when it says so, and
+        // when it is an IP Secure product whose IP configuration the tool
+        // manages.
+        // The device's declared mask says which medium it is built for; its
+        // profile is looked up once for everything addressing asks of it.
+        let device = request.device;
+        let profile = device
+            .applications
+            .first()
+            .and_then(|first| crate::build::device_profile(request.master_data, &first.mask_version, device).ok());
+        let domains = device_domains(device, profile.as_ref());
+
+        let product_ip_system_broadcast =
+            request.device.applications.first().is_some_and(|first| first.options.supports_ip_system_broadcast().value)
+                || super::security::ip_secure_capable(request.device);
+        let path = request.path.for_broadcast(load_system_broadcast(&domains, product_ip_system_broadcast));
+        let requirements = broadcast_requirements(&domains, local, product_ip_system_broadcast, &path);
+        let mask_on_open_medium = profile.is_some_and(|profile| matches!(profile.medium_type(), Some(PL110 | RF)));
+
+        Broadcasts { path, requirements, mask_on_open_medium, domains }
+    }
+
     /// Whether the tool sends the system broadcasts that find the device as
     /// such on its own medium.
     pub(super) fn local_system_broadcast(&self) -> bool {
@@ -138,398 +142,586 @@ const SERIAL_NUMBER: u16 = 11;
 /// The individual address of a device that has none.
 const NO_ADDRESS: IndividualAddress = IndividualAddress([0xFF, 0xFF]);
 
-/// Try to free a conflicting individual address. Read the occupant's serial
-/// number over a plaintext connection and use it to assign the unloaded address.
-/// This requires a usable serial number. Return true only if the address is free
-/// afterward.
-async fn unload_conflicting_device<D: DeviceManagement, N: NetworkConfiguration>(
-    device: &mut D,
-    network: &mut N,
-    request: LoadRequest<'_>,
-    address: IndividualAddress,
-) -> bool {
-    // The connection is to whoever answers at the address, which is where
-    // the configured device will be.
-    let serial = match device.connect(false, &Credential::Plain).await {
-        Ok(facts) => {
-            // A mask without interface objects has no serial number to
-            // read; such a device is not asked.
-            let mask = format!("MV-{:04X}", facts.descriptor);
-            let has_properties = DeviceProfile::from_master_data(request.master_data, &mask, 0, Vec::new())
-                .is_ok_and(|profile| profile.supports_interface_objects());
+// ================================================================================
+// The stage
+// ================================================================================
 
-            if has_properties {
-                device.read_property(ObjectSelector::Index(DEVICE_OBJECT), SERIAL_NUMBER, 1, 1, 6).await.ok()
-            } else {
-                None
-            }
-        }
-        Err(_) => None,
-    };
-
-    if device.is_connected() {
-        let _ = device.disconnect().await;
-    }
-
-    let Some(serial) = serial.and_then(|serial| <[u8; 6]>::try_from(serial).ok()) else { return false };
-
-    // A number that names several devices would take the address from
-    // every one of them.
-    if crate::serials::is_shared(&serial) {
-        return false;
-    }
-
-    if network.write_address_by_serial(serial, NO_ADDRESS, None).await.is_err() {
-        return false;
-    }
-
-    matches!(network.is_present(address).await, Ok(false))
+/// Requested identity and discovery method for one programming-mode scan.
+#[derive(Clone, Copy)]
+struct Search {
+    target: IndividualAddress,
+    known_serial: Option<[u8; 6]>,
+    scan: ProgrammingModeScan,
+    form: BroadcastForm,
+    /// The tool's interface, where the search can ask it for its
+    /// programming mode.
+    interface: Option<LocalInterface>,
 }
 
-/// Give the configured device its individual address, and an RF device or a
-/// KNXnet/IP device whose IP configuration the tool manages its domain
-/// address, the couplers on the way opened as `broadcasts` says.
-///
-/// `supplied_fdsk` takes the FDSK the caller handed over for the device,
-/// where it had to and the device answered under it; `replaced` the keys
-/// of a device that replaces the one the project loaded.
-///
-/// The tool's own interface is a device too. On a connection to it as a
-/// device (local mode), it is the device loaded, and it is given its
-/// address and RF domain through its local management without a search.
-/// Through an interface whose programming mode can be read, the search
-/// asks the interface too, and an interface found in programming mode is
-/// addressed locally as well.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn program_address<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
-    device: &mut D,
-    network: &mut N,
-    request: LoadRequest<'_>,
-    broadcasts: &Broadcasts,
-    way: &mut crate::access::RfWay,
-    state: &mut DeviceProgrammingState,
-    supplied_fdsk: &mut Option<zweidraehte_util::secret::SecretBytes>,
-    replaced: &mut Option<super::security::DeviceKeys>,
+/// A load finding its device and giving it its address.
+pub(super) struct Addressing<'s, 'l, D, N, C> {
+    link: &'s mut DeviceLink<'l, D>,
+    network: &'s mut N,
+    callbacks: &'s mut C,
+    record: &'s mut Record,
+    request: TaskRequest<'l>,
+    what: LoadParameters,
+    /// Coupler forwarding settings for the duration of the search.
+    broadcasts: &'s Broadcasts,
+    /// RF format selections used during discovery. The device link takes ownership
+    /// of them at the end of the network stage.
+    way: RfWay,
+    /// Whether the address is checked for another device first; not
+    /// where the device is known to be the one there.
     check_address: bool,
-    callbacks: &mut C,
-) -> Result<Addressed, LoadError> {
-    let target = request.device.individual_address;
-    let requirements = broadcasts.requirements;
-    let form = requirements.local_form();
+}
 
-    // On a connection to the interface as a device, the interface is the
-    // device loaded: nothing is searched for, and nothing goes over a bus.
-    let interface = network.local_interface();
-    if let Some(interface) = interface.filter(|interface| interface.connection == LocalConnection::Local) {
-        // A write the interface refuses leaves the address unloaded, and
-        // the load goes on with the device where it is: the connection to
-        // it does not depend on its address.
-        let taken = configure_locally(network, &request, interface).await.is_ok();
-        state.individual_address_loaded |= taken;
+impl<'s, 'l, D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Addressing<'s, 'l, D, N, C> {
+    pub(super) fn of(
+        loading: &'s mut Loading<'_, 'l, D, N, C>,
+        broadcasts: &'s Broadcasts,
+        check_address: bool,
+    ) -> Self {
+        let way = loading.link.way.clone();
 
-        return Ok(Addressed { serial: interface.serial, key: None, local: true, local_refused: !taken });
-    }
-
-    // The interface the tool sends through keeps its address: a device
-    // given the same one could not be told apart from it. Only an
-    // interface that can say whether it is in programming mode may be the
-    // device looked for, and then only where it is that device.
-    let interface_address = interface.map(|interface| interface.address).or(device.interface_address());
-
-    let interface_searchable = interface.filter(|interface| interface.programming_mode_readable);
-    if interface_address == Some(target) && interface_searchable.is_none() {
-        return Err(LoadError::AddressOfInterface { address: target });
-    }
-
-    // The address is checked first, while the user may still be on the
-    // way to the device, unless the device is known to be the one there.
-    // The way to an RF device is told how to send it first.
-    if check_address {
-        way.before_check(device).await?;
-    }
-
-    let mut occupied = check_address && network.is_present(target).await?;
-
-    // The way is told how to send before the search, whether the address
-    // was checked or not.
-    way.before_search(device).await?;
-
-    // A stored serial number is used without the button only when the
-    // request says it and the address belong together. Otherwise the
-    // button selects the device.
-    let known_serial = state.serial_number.or(request.device.keys.serial_number()).filter(|serial| *serial != [0; 6]);
-    let valid = known_serial.filter(|_| request.options.contains(DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID));
-
-    let found = match valid {
-        Some(serial) => Found {
-            current: network.address_of_serial(serial).await?.ok_or(LoadError::DeviceNotFound { serial })?,
-            serial: Some(serial),
-            domain: None,
-            waited: Duration::ZERO,
-            local: false,
-        },
-        // Serial numbers are read in programming mode from a
-        // secure-capable device, to synchronise with it by its serial
-        // number, and from a device on an RF line. Any other device on a
-        // PL110 or RF line reports its domain with its address.
-        None => {
-            let scan = if super::security::secure_capable(request.device)
-                || matches!(request.device.topology.domain_address, Some(DomainAddress::Rf(_)))
-            {
-                ProgrammingModeScan::Serial
-            } else if broadcasts.mask_on_open_medium {
-                ProgrammingModeScan::Domain
-            } else {
-                ProgrammingModeScan::Address
-            };
-
-            await_programming_mode(
-                device,
-                network,
-                way,
-                target,
-                known_serial,
-                scan,
-                form,
-                interface_searchable,
-                callbacks,
-            )
-            .await?
+        Self {
+            link: &mut *loading.link,
+            network: &mut *loading.network,
+            callbacks: &mut *loading.callbacks,
+            record: &mut *loading.record,
+            request: loading.request,
+            what: loading.what,
+            broadcasts,
+            way,
+            check_address,
         }
-    };
-
-    if check_address && found.waited >= RECHECK_ADDRESS_AFTER {
-        occupied = network.is_present(target).await?;
     }
 
-    if !found.local && interface_address == Some(target) {
-        return Err(LoadError::AddressOfInterface { address: target });
+    /// Give the configured device its individual address, and an RF device
+    /// or a KNXnet/IP device whose IP configuration the tool manages its
+    /// domain address. The link sends the way the search left it from
+    /// here on, however the search ended.
+    pub(super) async fn program(mut self) -> Result<Addressed, LoadError> {
+        let addressed = self.find_and_address().await;
+
+        self.link.way = self.way;
+
+        addressed
     }
 
-    if occupied {
-        let at_target = match found.serial {
-            Some(serial) => network.address_of_serial(serial).await?,
-            None => Some(found.current),
+    /// The security stage on this stage's device, for a replacement the
+    /// search turns up.
+    fn security(&mut self) -> Security<'_, 'l, D, C> {
+        Security {
+            link: &mut *self.link,
+            callbacks: &mut *self.callbacks,
+            record: &mut *self.record,
+            request: self.request,
+        }
+    }
+
+    /// Give the configured device its individual address, and an RF device or a
+    /// KNXnet/IP device whose IP configuration the tool manages its domain
+    /// address, the couplers on the way opened as `broadcasts` says.
+    ///
+    /// `supplied_fdsk` takes the FDSK the caller handed over for the device,
+    /// where it had to and the device answered under it; `replaced` the keys
+    /// of a device that replaces the one the project loaded.
+    ///
+    /// The tool's own interface is a device too. On a connection to it as a
+    /// device (local mode), it is the device loaded, and it is given its
+    /// address and RF domain through its local management without a search.
+    /// Through an interface whose programming mode can be read, the search
+    /// asks the interface too, and an interface found in programming mode is
+    /// addressed locally as well.
+    async fn find_and_address(&mut self) -> Result<Addressed, LoadError> {
+        let broadcasts = self.broadcasts;
+        let check_address = self.check_address;
+        let target = self.request.device.individual_address;
+        let requirements = broadcasts.requirements;
+        let form = requirements.local_form();
+
+        // On a connection to the interface as a device, the interface is the
+        // device loaded: nothing is searched for, and nothing goes over a bus.
+        let interface = self.network.local_interface();
+        if let Some(interface) = interface.filter(|interface| interface.connection == LocalConnection::Local) {
+            // A write the interface refuses leaves the address unloaded, and
+            // the load goes on with the device where it is: the connection to
+            // it does not depend on its address.
+            let taken = self.configure_locally(interface).await.is_ok();
+
+            if taken {
+                self.record.address_loaded();
+            }
+
+            return Ok(Addressed { serial: interface.serial, key: None, local: true, local_refused: !taken });
+        }
+
+        // The interface the tool sends through keeps its address: a device
+        // given the same one could not be told apart from it. Only an
+        // interface that can say whether it is in programming mode may be the
+        // device looked for, and then only where it is that self.link.
+        let interface_address = interface.map(|interface| interface.address).or(self.link.interface_address());
+
+        let interface_searchable = interface.filter(|interface| interface.programming_mode_readable);
+        if interface_address == Some(target) && interface_searchable.is_none() {
+            return Err(LoadError::AddressOfInterface { address: target });
+        }
+
+        // The address is checked first, while the user may still be on the
+        // way to the device, unless the device is known to be the one there.
+        // The way to an RF device is told how to send it first.
+        if check_address {
+            self.way.before_check(self.link).await?;
+        }
+
+        let mut occupied = check_address && self.network.is_present(target).await?;
+
+        // The way is told how to send before the search, whether the address
+        // was checked or not.
+        self.way.before_search(self.link).await?;
+
+        // A stored serial number is used without the button only when the
+        // request says it and the address belong together. Otherwise the
+        // button selects the self.link.
+        let known_serial = self
+            .record
+            .state()
+            .serial_number
+            .or(self.request.device.keys.serial_number())
+            .filter(|serial| *serial != [0; 6]);
+        let valid =
+            known_serial.filter(|_| self.what.options.contains(DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID));
+
+        let found = match valid {
+            Some(serial) => Found {
+                current: self.network.address_of_serial(serial).await?.ok_or(LoadError::DeviceNotFound { serial })?,
+                serial: Some(serial),
+                domain: None,
+                waited: Duration::ZERO,
+                local: false,
+            },
+            // Serial numbers are read in programming mode from a
+            // secure-capable device, to synchronise with it by its serial
+            // number, and from a device on an RF line. Any other device on a
+            // PL110 or RF line reports its domain with its address.
+            None => {
+                let scan = if super::security::secure_capable(self.request.device)
+                    || matches!(self.request.device.topology.domain_address, Some(DomainAddress::Rf(_)))
+                {
+                    ProgrammingModeScan::Serial
+                } else if broadcasts.mask_on_open_medium {
+                    ProgrammingModeScan::Domain
+                } else {
+                    ProgrammingModeScan::Address
+                };
+
+                self.await_programming_mode(Search {
+                    target,
+                    known_serial,
+                    scan,
+                    form,
+                    interface: interface_searchable,
+                })
+                .await?
+            }
         };
 
-        // Another device has the address. It gives it up only where the
-        // caller says so and the device can be told to; anything short of
-        // that leaves the address occupied.
-        if at_target != Some(target)
-            && !(callbacks.unload_conflicting_device(target).await
-                && unload_conflicting_device(device, network, request, target).await)
-        {
-            return Err(LoadError::AddressOccupied { address: target });
-        }
-    }
-
-    // The interface found in programming mode takes its domain and address
-    // locally; the bus never carries them to it.
-    if found.local {
-        way.found(device).await?;
-
-        let interface = interface_searchable.expect("only a searchable interface is found locally");
-        configure_locally(network, &request, interface).await?;
-
-        if let Some(serial) = found.serial {
-            state.serial_number = Some(serial);
+        if check_address && found.waited >= RECHECK_ADDRESS_AFTER {
+            occupied = self.network.is_present(target).await?;
         }
 
-        state.individual_address_loaded = true;
-
-        return Ok(Addressed { serial: found.serial, key: None, local: true, local_refused: false });
-    }
-
-    // A secure-capable device found by its serial number is synchronised
-    // by its serial number before it gets its address: under the key it
-    // was left with, its FDSK, then the project's tool key. The writes by
-    // serial number that follow reuse the synchronisation.
-    let mut key = None;
-
-    // A secure-capable device's keys are bound to its serial number, so
-    // one that reports a number shared with other devices is not loaded.
-    if let Some(serial) = found.serial
-        && super::security::secure_capable(request.device)
-        && crate::serials::is_shared(&serial)
-    {
-        return Err(LoadError::SerialNumberNotUnique { serial });
-    }
-
-    // The device is found and may be loaded: the way sends in the frames
-    // the device answered in from here on.
-    way.found(device).await?;
-
-    if let Some(serial) = found.serial
-        && super::security::secure_capable(request.device)
-    {
-        let project = &request.device.keys;
-        let wanted = project.application_security().is_some() || project.ip_secure().is_some();
-
-        if let Some(previous) = state.serial_number
-            && previous != serial
-            && wanted
-        {
-            let project_tool_key = project.tool_key().copied();
-            *replaced = Some(super::security::replace(state, previous, serial, project_tool_key, callbacks).await?);
+        if !found.local && interface_address == Some(target) {
+            return Err(LoadError::AddressOfInterface { address: target });
         }
 
-        let keys = super::security::DeviceKeys::of(request, *replaced);
+        if occupied {
+            let at_target = match found.serial {
+                Some(serial) => self.network.address_of_serial(serial).await?,
+                None => Some(found.current),
+            };
 
-        for candidate in super::security::key_candidates(state, keys) {
-            match network
-                .synchronize_by_serial(serial, found.current, candidate, requirements.system_broadcast, form)
-                .await
+            // Another device has the address. It gives it up only where the
+            // caller says so and the device can be told to; anything short of
+            // that leaves the address occupied.
+            if at_target != Some(target)
+                && !(self.callbacks.unload_conflicting_device(target).await
+                    && self.unload_conflicting_device(target).await)
             {
-                Ok(()) => {
-                    key = Some(candidate);
-
-                    break;
-                }
-                Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {}
-                Err(error) => return Err(error.into()),
+                return Err(LoadError::AddressOccupied { address: target });
             }
         }
 
-        // A device that is to be secured and answers none of the project's
-        // keys answers its FDSK alone: it came from the factory, or was
-        // reset to that state since it was loaded. Where the project has
-        // no FDSK for it, the caller may have the device's certificate.
-        if key.is_none()
-            && wanted
-            && keys.fdsk.is_none()
-            && let Some(fdsk) = callbacks.device_certificate(serial).await
+        // The interface found in programming mode takes its domain and address
+        // locally; the bus never carries them to it.
+        if found.local {
+            self.way.found(self.link).await?;
+
+            let interface = interface_searchable.expect("only a searchable interface is found locally");
+            self.configure_locally(interface).await?;
+
+            if let Some(serial) = found.serial {
+                self.record.serial_reported(serial);
+            }
+
+            self.record.address_loaded();
+
+            return Ok(Addressed { serial: found.serial, key: None, local: true, local_refused: false });
+        }
+
+        // A secure-capable device found by its serial number is synchronised
+        // by its serial number before it gets its address: under the key it
+        // was left with, its FDSK, then the project's tool key. The writes by
+        // serial number that follow reuse the synchronisation.
+        let mut key = None;
+
+        // A secure-capable device's keys are bound to its serial number, so
+        // one that reports a number shared with other devices is not loaded.
+        if let Some(serial) = found.serial
+            && super::security::secure_capable(self.request.device)
+            && crate::serials::is_shared(&serial)
         {
-            match network.synchronize_by_serial(serial, found.current, fdsk, requirements.system_broadcast, form).await
+            return Err(LoadError::SerialNumberNotUnique { serial });
+        }
+
+        // The device is found and may be loaded: the way sends in the frames
+        // the device answered in from here on.
+        self.way.found(self.link).await?;
+
+        if let Some(serial) = found.serial
+            && super::security::secure_capable(self.request.device)
+        {
+            let project = &self.request.device.keys;
+            let wanted = project.application_security().is_some() || project.ip_secure().is_some();
+
+            if let Some(previous) = self.record.state().serial_number
+                && previous != serial
+                && wanted
             {
-                Ok(()) => {
-                    key = Some(fdsk);
-                    *supplied_fdsk = Some(fdsk.into());
-                }
-                Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-
-        if key.is_none() && wanted {
-            return Err(LoadError::KeyDidNotWork);
-        }
-
-        // The FDSK a replacement's certificate gave is the caller's to
-        // keep where the device answered under it.
-        if key.is_some() && replaced.is_some_and(|replacement| replacement.fdsk == key) {
-            *supplied_fdsk = key.map(Into::into);
-        }
-
-        // A device that synchronised under another key than the one the
-        // last load left it with is not what the project records. The
-        // caller decides; going on records the key that worked, and the
-        // session at the new address then installs the project's.
-        //
-        // The record is that of one device: a key left in a device with
-        // another serial number says nothing about this one. Nothing is
-        // asked either when no key worked; a device that is not to be
-        // secured is then addressed plainly.
-        if let Some(used) = key
-            && state.serial_number.is_none_or(|recorded| recorded == serial)
-            && state.loaded_key.key().is_some_and(|recorded| *recorded != used)
-        {
-            if !callbacks.confirm_unexpected_key().await {
-                return Err(LoadError::UnexpectedKeyDeclined);
+                self.security().replace(previous, serial).await?;
             }
 
-            state.loaded_key = crate::state::LoadedKey::Key(used.into());
-        }
+            let keys = DeviceKeys::of(self.request.device, self.record.replaced());
 
-        state.serial_number = Some(serial);
-    }
-
-    // A device found by its serial number gets its domain before its
-    // address, by serial number too, whatever domain it has: the address
-    // write must reach it in the domain it will be loaded in. A device the
-    // button selected is not an RF device (those are scanned by serial
-    // number), and a KNX/IP domain is only ever written by serial number.
-    if let Some(serial) = found.serial
-        && let Some(domain) = domain_address(&request, &broadcasts.domains)
-    {
-        if domain.is_secret() && key.is_none() {
-            return Err(LoadError::SecretOverPlainConnection);
-        }
-
-        network.write_domain_by_serial(serial, domain, key, form).await?;
-
-        // A KNXnet/IP device rejoins the network in its new routing domain;
-        // the last coupler stops forwarding system broadcasts to the old
-        // one, the device is given a second, then asked for its address
-        // every half second until it answers, for up to a minute. One that
-        // stays silent is still given its address.
-        if matches!(domain, SerialDomainAddress::Ip(_)) {
-            if let Some(coupler) = broadcasts.path.last_system_broadcast_coupler() {
-                network.close_for_system_broadcast(coupler.address).await?;
-            }
-
-            device.delay(IP_DOMAIN_SETTLE_MS).await;
-
-            let mut waited_ms = 0;
-
-            loop {
-                device.delay(IP_DOMAIN_POLL_MS).await;
-                waited_ms += IP_DOMAIN_POLL_MS;
-
-                if matches!(network.address_of_serial(serial).await, Ok(Some(_)))
-                    || waited_ms >= IP_DOMAIN_POLL_LIMIT_MS
+            for candidate in super::security::key_candidates(self.record.state(), keys) {
+                match self
+                    .network
+                    .synchronize_by_serial(serial, found.current, candidate, requirements.system_broadcast, form)
+                    .await
                 {
-                    break;
+                    Ok(()) => {
+                        key = Some(candidate);
+
+                        break;
+                    }
+                    Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+
+            // A device that is to be secured and answers none of the project's
+            // keys answers its FDSK alone: it came from the factory, or was
+            // reset to that state since it was loaded. Where the project has
+            // no FDSK for it, the caller may have the device's certificate.
+            if key.is_none()
+                && wanted
+                && keys.fdsk.is_none()
+                && let Some(fdsk) = self.callbacks.device_certificate(serial).await
+            {
+                match self
+                    .network
+                    .synchronize_by_serial(serial, found.current, fdsk, requirements.system_broadcast, form)
+                    .await
+                {
+                    Ok(()) => {
+                        key = Some(fdsk);
+                        self.record.fdsk_supplied(fdsk);
+                    }
+                    Err(error) if error.kind == AccessErrorKind::NoSecureResponse => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+
+            if key.is_none() && wanted {
+                return Err(LoadError::KeyDidNotWork);
+            }
+
+            // The FDSK a replacement's certificate gave is the caller's to
+            // keep where the device answered under it.
+            if let Some(key) = key
+                && self.record.replaced().is_some_and(|replacement| replacement.fdsk == Some(key))
+            {
+                self.record.fdsk_supplied(key);
+            }
+
+            // A device that synchronised under another key than the one the
+            // last load left it with is not what the project records. The
+            // caller decides; going on records the key that worked, and the
+            // session at the new address then installs the project's.
+            //
+            // The record is that of one device: a key left in a device with
+            // another serial number says nothing about this one. Nothing is
+            // asked either when no key worked; a device that is not to be
+            // secured is then addressed plainly.
+            if let Some(used) = key
+                && self.record.state().serial_number.is_none_or(|recorded| recorded == serial)
+                && self.record.state().loaded_key.key().is_some_and(|recorded| *recorded != used)
+            {
+                if !self.callbacks.confirm_unexpected_key().await {
+                    return Err(LoadError::UnexpectedKeyDeclined);
+                }
+
+                self.record.holds_key(used);
+            }
+
+            self.record.serial_reported(serial);
+        }
+
+        // A device found by its serial number gets its domain before its
+        // address, by serial number too, whatever domain it has: the address
+        // write must reach it in the domain it will be loaded in. A device the
+        // button selected is not an RF device (those are scanned by serial
+        // number), and a KNX/IP domain is only ever written by serial number.
+        if let Some(serial) = found.serial
+            && let Some(domain) = domain_address(self.request.device, self.what.local_address, &broadcasts.domains)
+        {
+            if domain.is_secret() && key.is_none() {
+                return Err(LoadError::SecretOverPlainConnection);
+            }
+
+            self.network.write_domain_by_serial(serial, domain, key, form).await?;
+
+            // A KNXnet/IP device rejoins the network in its new routing domain;
+            // the last coupler stops forwarding system broadcasts to the old
+            // one, the device is given a second, then asked for its address
+            // every half second until it answers, for up to a minute. One that
+            // stays silent is still given its address.
+            if matches!(domain, SerialDomainAddress::Ip(_)) {
+                if let Some(coupler) = broadcasts.path.last_system_broadcast_coupler() {
+                    self.network.close_for_system_broadcast(coupler.address).await?;
+                }
+
+                self.link.delay(IP_DOMAIN_SETTLE_MS).await;
+
+                let mut waited_ms = 0;
+
+                loop {
+                    self.link.delay(IP_DOMAIN_POLL_MS).await;
+                    waited_ms += IP_DOMAIN_POLL_MS;
+
+                    if matches!(self.network.address_of_serial(serial).await, Ok(Some(_)))
+                        || waited_ms >= IP_DOMAIN_POLL_LIMIT_MS
+                    {
+                        break;
+                    }
                 }
             }
         }
+
+        // A device the button selected on a PL110 or RF line gets the line's
+        // domain in programming mode before its address, unless it reported
+        // that domain already. One that reported none is left as it is: it
+        // cannot be told whether it has a domain at all.
+        if found.serial.is_none()
+            && let Some(domain) = open_medium_domain_address(self.request.device)
+            && found.domain.is_some_and(|current| current != domain)
+        {
+            self.network.write_domain(domain).await?;
+        }
+
+        // The address is written without reading it back: the session that
+        // follows reaches the device at it or fails.
+        if found.current != target {
+            match found.serial {
+                Some(serial) => self.network.write_address_by_serial(serial, target, key).await?,
+                None => self.network.write_address(target).await?,
+            }
+        }
+
+        self.record.address_loaded();
+
+        Ok(Addressed { serial: found.serial, key, local: false, local_refused: false })
     }
 
-    // A device the button selected on a PL110 or RF line gets the line's
-    // domain in programming mode before its address, unless it reported
-    // that domain already. One that reported none is left as it is: it
-    // cannot be told whether it has a domain at all.
-    if found.serial.is_none()
-        && let Some(domain) = open_medium_domain_address(request.device)
-        && found.domain.is_some_and(|current| current != domain)
-    {
-        network.write_domain(domain).await?;
+    /// Try to free a conflicting individual address. Read the occupant's serial
+    /// number over a plaintext connection and use it to assign the unloaded address.
+    /// This requires a usable serial number. Return true only if the address is free
+    /// afterward.
+    async fn unload_conflicting_device(&mut self, address: IndividualAddress) -> bool {
+        // The connection is to whoever answers at the address, which is where
+        // the configured device will be.
+        let serial = match self.link.connect(false, &Credential::Plain).await {
+            Ok(facts) => {
+                // A mask without interface objects has no serial number to
+                // read; such a device is not asked.
+                let mask = format!("MV-{:04X}", facts.descriptor);
+                let has_properties = DeviceProfile::from_master_data(self.request.master_data, &mask, 0, Vec::new())
+                    .is_ok_and(|profile| profile.supports_interface_objects());
+
+                if has_properties {
+                    self.link.read_property(ObjectSelector::Index(DEVICE_OBJECT), SERIAL_NUMBER, 1, 1, 6).await.ok()
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+
+        if self.link.is_connected() {
+            let _ = self.link.disconnect().await;
+        }
+
+        let Some(serial) = serial.and_then(|serial| <[u8; 6]>::try_from(serial).ok()) else { return false };
+
+        // A number that names several devices would take the address from
+        // every one of them.
+        if crate::serials::is_shared(&serial) {
+            return false;
+        }
+
+        if self.network.write_address_by_serial(serial, NO_ADDRESS, None).await.is_err() {
+            return false;
+        }
+
+        matches!(self.network.is_present(address).await, Ok(false))
     }
 
-    // The address is written without reading it back: the session that
-    // follows reaches the device at it or fails.
-    if found.current != target {
-        match found.serial {
-            Some(serial) => network.write_address_by_serial(serial, target, key).await?,
-            None => network.write_address(target).await?,
+    /// Use local management to set the interface's RF domain and individual address.
+    /// Skip writes for values already configured.
+    async fn configure_locally(&mut self, interface: LocalInterface) -> Result<(), LoadError> {
+        let target = self.request.device.individual_address;
+
+        // The domain first, as on the bus: the address belongs to the domain.
+        if let Some(DomainAddress::Rf(domain)) = self.request.device.topology.domain_address
+            && self.network.local_rf_domain().await? != Some(domain)
+        {
+            self.network.write_local_rf_domain(domain).await?;
+        }
+
+        if interface.address != target {
+            self.network.write_local_address(target).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Scan for the one device in programming mode until it appears or the
+    /// caller stops waiting, reading what `scan` asks for with its address. The
+    /// caller may switch to the known serial number while the user is at the
+    /// device; the device is then looked up by it. Elapsed time is counted in scans, not read from a clock, so a
+    /// network that answers at once cannot spin the wait.
+    async fn await_programming_mode(&mut self, search: Search) -> Result<Found, LoadError> {
+        let mut switched = false;
+        let found = self.scan_for_programming_mode(search, &mut switched).await;
+
+        // An interface the tool put into programming mode is taken out of it
+        // again however the wait ended, as a device is once its button has
+        // done its work. Its local writes do not need the mode. A found
+        // interface that refuses is an error; after a failed wait the first
+        // error is the one reported, and the interface leaves programming
+        // mode at its next reset at the latest (03/05/01 §4.3.5).
+        if switched {
+            let cleared = self.network.write_local_programming_mode(false).await;
+
+            if found.is_ok() {
+                cleared?;
+            }
+        }
+
+        found
+    }
+
+    /// Run the scans for [`await_programming_mode`]. Set `switched` if the tool puts
+    /// its own interface into programming mode.
+    async fn scan_for_programming_mode(&mut self, search: Search, switched: &mut bool) -> Result<Found, LoadError> {
+        let Search { target, known_serial, scan, form, interface } = search;
+        let scan_ms = u32::try_from(PROGRAMMING_MODE_SCAN.as_millis()).expect("one scan is shorter than 49 days");
+        let mut waited = Duration::ZERO;
+
+        loop {
+            match self.callbacks.awaiting_programming_mode(target, waited).await {
+                ProgrammingModeWait::Continue => {}
+                ProgrammingModeWait::UseSerialNumber => {
+                    let serial = known_serial.ok_or_else(|| {
+                        LoadError::Unsupported("addressing a device without a known serial number by it".into())
+                    })?;
+                    let current =
+                        self.network.address_of_serial(serial).await?.ok_or(LoadError::DeviceNotFound { serial })?;
+
+                    return Ok(Found { current, serial: Some(serial), domain: None, waited, local: false });
+                }
+                // Only an interface whose programming mode the scan reads can
+                // be found in it (AN203 §2.5.1.1 makes the local write of
+                // PID_PROGMODE mandatory for such an interface).
+                ProgrammingModeWait::SwitchInterface => {
+                    if interface.is_none() {
+                        return Err(LoadError::Unsupported(
+                            "putting an interface into programming mode that the tool cannot ask for it".into(),
+                        ));
+                    }
+
+                    *switched = true;
+                    self.network.write_local_programming_mode(true).await?;
+                }
+                ProgrammingModeWait::Stop => return Err(LoadError::NoDeviceInProgrammingMode),
+                ProgrammingModeWait::Cancel => return Err(LoadError::ProgrammingModeWaitCancelled),
+            }
+
+            // Each round is sent in the frames the way is told for it.
+            self.way.before_round(self.link).await?;
+
+            // A device's domain answer may be lost while its address answer
+            // arrives; when no device reported a domain, the scan is repeated
+            // once and its answers kept if one did.
+            let mut devices = self.network.programming_mode_devices(scan, scan_ms, form).await?;
+
+            if scan == ProgrammingModeScan::Domain
+                && !devices.is_empty()
+                && devices.iter().all(|device| device.domain.is_none())
+            {
+                let again = self.network.programming_mode_devices(scan, scan_ms, form).await?;
+
+                if again.iter().any(|device| device.domain.is_some()) {
+                    devices = again;
+                }
+            }
+
+            // The interface answers no scan through itself; it is asked for its
+            // programming mode locally, and counts as one more device found.
+            // A read that fails counts as not in programming mode.
+            let local = match interface {
+                Some(interface) if self.network.local_programming_mode().await.unwrap_or(false) => Some(interface),
+                _ => None,
+            };
+
+            if let Some(interface) = local {
+                devices.push(ProgrammingModeDevice {
+                    address: interface.address,
+                    serial: interface.serial,
+                    domain: None,
+                });
+            }
+
+            match <[ProgrammingModeDevice; 1]>::try_from(devices) {
+                Ok([found]) => {
+                    self.way.answered();
+
+                    return Ok(Found {
+                        current: found.address,
+                        serial: found.serial,
+                        domain: found.domain,
+                        waited,
+                        local: local.is_some(),
+                    });
+                }
+                Err(devices) if devices.is_empty() => {
+                    waited += PROGRAMMING_MODE_SCAN;
+                    self.way.unanswered();
+                }
+                Err(devices) => return Err(LoadError::MultipleDevicesInProgrammingMode { count: devices.len() }),
+            }
         }
     }
-
-    state.individual_address_loaded = true;
-
-    Ok(Addressed { serial: found.serial, key, local: false, local_refused: false })
-}
-
-/// Use local management to set the interface's RF domain and individual address.
-/// Skip writes for values already configured.
-async fn configure_locally<N: NetworkConfiguration>(
-    network: &mut N,
-    request: &LoadRequest<'_>,
-    interface: LocalInterface,
-) -> Result<(), LoadError> {
-    let target = request.device.individual_address;
-
-    // The domain first, as on the bus: the address belongs to the domain.
-    if let Some(DomainAddress::Rf(domain)) = request.device.topology.domain_address
-        && network.local_rf_domain().await? != Some(domain)
-    {
-        network.write_local_rf_domain(domain).await?;
-    }
-
-    if interface.address != target {
-        network.write_local_address(target).await?;
-    }
-
-    Ok(())
 }
 
 /// The domains of the device, as far as the provider describes them: its
@@ -590,8 +782,11 @@ fn serves_the_tool(router: IndividualAddress, local: Option<IndividualAddress>) 
 /// for a serial-number domain write. A secured KNX/IP domain includes security
 /// version 1 and the backbone key. Preserve the domain of a KNXnet/IP router that
 /// carries the tool's own traffic.
-fn domain_address(request: &LoadRequest<'_>, domains: &DeviceDomains) -> Option<SerialDomainAddress> {
-    let device = request.device;
+fn domain_address(
+    device: &crate::provider::Device,
+    local_address: Option<IndividualAddress>,
+    domains: &DeviceDomains,
+) -> Option<SerialDomainAddress> {
     if let Some(DomainAddress::Rf(domain)) = device.topology.domain_address {
         return Some(OpenMediumDomainAddress::Rf(domain).into());
     }
@@ -606,7 +801,7 @@ fn domain_address(request: &LoadRequest<'_>, domains: &DeviceDomains) -> Option<
         return None;
     }
 
-    if device.is_ip_router() && serves_the_tool(device.individual_address, request.local_address) {
+    if device.is_ip_router() && serves_the_tool(device.individual_address, local_address) {
         return None;
     }
 
@@ -629,151 +824,4 @@ fn domain_address(request: &LoadRequest<'_>, domains: &DeviceDomains) -> Option<
         }
         .into(),
     )
-}
-
-/// Scan for the one device in programming mode until it appears or the
-/// caller stops waiting, reading what `scan` asks for with its address. The
-/// caller may switch to the known serial number while the user is at the
-/// device; the device is then looked up by it. Elapsed time is counted in scans, not read from a clock, so a
-/// network that answers at once cannot spin the wait.
-#[allow(clippy::too_many_arguments)]
-async fn await_programming_mode<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
-    device: &mut D,
-    network: &mut N,
-    way: &mut crate::access::RfWay,
-    target: IndividualAddress,
-    known_serial: Option<[u8; 6]>,
-    scan: ProgrammingModeScan,
-    form: BroadcastForm,
-    interface: Option<LocalInterface>,
-    callbacks: &mut C,
-) -> Result<Found, LoadError> {
-    let mut switched = false;
-    let found = scan_for_programming_mode(
-        device,
-        network,
-        way,
-        target,
-        known_serial,
-        scan,
-        form,
-        interface,
-        callbacks,
-        &mut switched,
-    )
-    .await;
-
-    // An interface the tool put into programming mode is taken out of it
-    // again however the wait ended, as a device is once its button has
-    // done its work. Its local writes do not need the mode. A found
-    // interface that refuses is an error; after a failed wait the first
-    // error is the one reported, and the interface leaves programming
-    // mode at its next reset at the latest (03/05/01 §4.3.5).
-    if switched {
-        let cleared = network.write_local_programming_mode(false).await;
-
-        if found.is_ok() {
-            cleared?;
-        }
-    }
-
-    found
-}
-
-/// The rounds of [`await_programming_mode`]. `switched` tells it whether
-/// the tool put its interface into programming mode on the way.
-#[allow(clippy::too_many_arguments)]
-async fn scan_for_programming_mode<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
-    device: &mut D,
-    network: &mut N,
-    way: &mut crate::access::RfWay,
-    target: IndividualAddress,
-    known_serial: Option<[u8; 6]>,
-    scan: ProgrammingModeScan,
-    form: BroadcastForm,
-    interface: Option<LocalInterface>,
-    callbacks: &mut C,
-    switched: &mut bool,
-) -> Result<Found, LoadError> {
-    let scan_ms = u32::try_from(PROGRAMMING_MODE_SCAN.as_millis()).expect("one scan is shorter than 49 days");
-    let mut waited = Duration::ZERO;
-
-    loop {
-        match callbacks.awaiting_programming_mode(target, waited).await {
-            ProgrammingModeWait::Continue => {}
-            ProgrammingModeWait::UseSerialNumber => {
-                let serial = known_serial.ok_or_else(|| {
-                    LoadError::Unsupported("addressing a device without a known serial number by it".into())
-                })?;
-                let current = network.address_of_serial(serial).await?.ok_or(LoadError::DeviceNotFound { serial })?;
-
-                return Ok(Found { current, serial: Some(serial), domain: None, waited, local: false });
-            }
-            // Only an interface whose programming mode the scan reads can
-            // be found in it (AN203 §2.5.1.1 makes the local write of
-            // PID_PROGMODE mandatory for such an interface).
-            ProgrammingModeWait::SwitchInterface => {
-                if interface.is_none() {
-                    return Err(LoadError::Unsupported(
-                        "putting an interface into programming mode that the tool cannot ask for it".into(),
-                    ));
-                }
-
-                *switched = true;
-                network.write_local_programming_mode(true).await?;
-            }
-            ProgrammingModeWait::Stop => return Err(LoadError::NoDeviceInProgrammingMode),
-            ProgrammingModeWait::Cancel => return Err(LoadError::ProgrammingModeWaitCancelled),
-        }
-
-        // Each round is sent in the frames the way is told for it.
-        way.before_round(device).await?;
-
-        // A device's domain answer may be lost while its address answer
-        // arrives; when no device reported a domain, the scan is repeated
-        // once and its answers kept if one did.
-        let mut devices = network.programming_mode_devices(scan, scan_ms, form).await?;
-
-        if scan == ProgrammingModeScan::Domain
-            && !devices.is_empty()
-            && devices.iter().all(|device| device.domain.is_none())
-        {
-            let again = network.programming_mode_devices(scan, scan_ms, form).await?;
-
-            if again.iter().any(|device| device.domain.is_some()) {
-                devices = again;
-            }
-        }
-
-        // The interface answers no scan through itself; it is asked for its
-        // programming mode locally, and counts as one more device found.
-        // A read that fails counts as not in programming mode.
-        let local = match interface {
-            Some(interface) if network.local_programming_mode().await.unwrap_or(false) => Some(interface),
-            _ => None,
-        };
-
-        if let Some(interface) = local {
-            devices.push(ProgrammingModeDevice { address: interface.address, serial: interface.serial, domain: None });
-        }
-
-        match <[ProgrammingModeDevice; 1]>::try_from(devices) {
-            Ok([found]) => {
-                way.answered();
-
-                return Ok(Found {
-                    current: found.address,
-                    serial: found.serial,
-                    domain: found.domain,
-                    waited,
-                    local: local.is_some(),
-                });
-            }
-            Err(devices) if devices.is_empty() => {
-                waited += PROGRAMMING_MODE_SCAN;
-                way.unanswered();
-            }
-            Err(devices) => return Err(LoadError::MultipleDevicesInProgrammingMode { count: devices.len() }),
-        }
-    }
 }

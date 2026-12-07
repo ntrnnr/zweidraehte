@@ -20,47 +20,16 @@
 //! pass for the whole of it.
 
 use super::compare::same_program;
-use super::{LoadError, Target, path_apdu};
+use super::record::Record;
+use super::task::{DeviceTask, TaskRequest};
+use super::{LoadError, Target, link};
 use crate::ResourceLocation;
-use crate::access::{AccessError, AccessErrorKind, AccessResult, Credential, DeviceManagement, ObjectSelector};
-use crate::interp::{PropertyTypes, Session};
-use crate::path::{CommunicationPath, Domain};
+use crate::access::{AccessError, AccessErrorKind, AccessResult, DeviceManagement, ObjectSelector, ToolAccess};
+use crate::interp::Session;
 use crate::profile::{DeviceAccess, ResourceFlavour, ResourceName};
-use crate::provider::Device;
 use crate::state::DeviceProgrammingState;
 use std::collections::HashMap;
-use zweidraehte_ets_files::MasterData;
 use zweidraehte_proto::address::IndividualAddress;
-
-/// The device to ask about itself.
-#[derive(Debug, Clone, Copy)]
-#[non_exhaustive]
-pub struct InfoRequest<'a> {
-    /// The configured device, from the provider: its address, and the
-    /// product its mask's profile is settled with.
-    pub device: &'a Device,
-    pub master_data: &'a MasterData,
-    /// The couplers between the tool's interface and the device.
-    pub path: &'a CommunicationPath,
-    /// The medium and domain of the tool's interface, where the caller
-    /// knows them ([`Self::with_interface`]). Without them a device on RF
-    /// is never taken to be reached by radio, and the tool is on RF only
-    /// where the path first passes a coupler upwards from RF.
-    pub local: Option<Domain>,
-}
-
-impl<'a> InfoRequest<'a> {
-    pub fn new(device: &'a Device, master_data: &'a MasterData, path: &'a CommunicationPath) -> Self {
-        Self { device, master_data, path, local: None }
-    }
-
-    /// The same request from a tool whose interface is on `local`.
-    #[must_use]
-    pub fn with_interface(mut self, local: Domain) -> Self {
-        self.local = Some(local);
-        self
-    }
-}
 
 /// Information returned by the device-info task.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,8 +288,8 @@ const RADIO_FREQUENCY: [Asked; 6] = [
 // The task
 // ================================================================================
 
-/// Ask the device behind `device` about itself. `request` says which
-/// device it is taken to be, `state` how to reach it.
+/// Ask a device about itself. The request says which device it is taken
+/// to be, the state the task starts from how to reach it.
 ///
 /// # Errors
 ///
@@ -331,69 +300,45 @@ const RADIO_FREQUENCY: [Asked; 6] = [
 // size and group addresses) and a coupler's filter table, which a caller
 // asks for besides.
 // TODO: a device's firmware object is found below and not asked yet.
-pub async fn device_info<D: DeviceManagement>(
-    device: &mut D,
-    request: InfoRequest<'_>,
-    state: &DeviceProgrammingState,
-) -> super::TaskOutcome<DeviceInfo> {
-    if let Some(reason) = request.device.programmability.unreachable() {
-        return super::TaskOutcome::unsent(Err(crate::BuildError::Unprogrammable(reason).into()));
-    }
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Info;
 
-    super::prepare_bus(device, &request.device.product_quirks()).await;
+impl super::task::sealed::Sealed for Info {}
+
+impl DeviceTask for Info {
+    type Output = DeviceInfo;
 
     // The connection is bounded by the path as a load's is; nothing long
     // is sent, and reads take what the way to the device carries.
-    let mut bounded = path_apdu::Bounded::new(
-        device,
-        &request.path.couplers,
-        request.master_data,
-        request.device,
-        crate::access::Tool::of(request.local, &request.path.couplers),
-    );
-    let mut association_entry_size = None;
-    let result = info(&mut bounded, request, state, &mut association_entry_size).await;
+    async fn perform<D: ToolAccess>(
+        self,
+        link: &mut link::DeviceLink<'_, D>,
+        record: &mut Record,
+    ) -> Result<DeviceInfo, LoadError> {
+        let request = link.request();
+        let mut learned = None;
+        let asked = info(link, request, record.state(), &mut learned).await;
 
-    // A failed task leaves the device's connection closed, as a completed
-    // one does.
-    bounded.close_after(result.is_err()).await;
-    let coupler_lengths = bounded.take_reported();
+        if let Some(size) = learned {
+            record.association_entries(size);
+        }
 
-    super::TaskOutcome { result, coupler_lengths, association_entry_size }
+        asked
+    }
 }
 
 /// `learned` takes the device's association entry width, as a load asks
 /// it, for the caller to keep.
-async fn info<D: DeviceManagement>(
-    device: &mut D,
-    request: InfoRequest<'_>,
+async fn info<D: ToolAccess>(
+    device: &mut link::DeviceLink<'_, D>,
+    request: TaskRequest<'_>,
     state: &DeviceProgrammingState,
     learned: &mut Option<u8>,
 ) -> Result<DeviceInfo, LoadError> {
     // A device left with a tool key is read securely under it.
-    let credential =
-        state.loaded_key.key().map_or(Credential::Plain, |key| Credential::secure(*key, state.serial_number));
-
-    let facts = device.connect(false, &credential).await?;
-    let mask = crate::interp::device_mask_id(device, facts).await?;
-    let profile = crate::build::device_profile(request.master_data, &mask, request.device)
-        .map_err(|source| LoadError::Profile { mask: mask.clone(), source })?;
-    let management_style = crate::interp::management_style(device, &profile, facts.max_apdu).await;
-
-    if credential.is_secure() {
-        device.synchronize().await?;
-    }
-
-    let mut session = Session::new(credential);
-    session.connected(facts);
-    session.management_style = management_style;
-    session.quirks = request.device.product_quirks();
-    session.individual_address = Some(request.device.individual_address);
-    session.memory_little_endian = request.device.memory_little_endian();
-
-    let property_types = PropertyTypes::from_master_data(request.master_data);
+    let session = Session::of(request.device, state.credential()).at(request.device.individual_address);
     let mut asking = Asking {
-        target: Target::new(device, &profile, &property_types, session),
+        target: device.open(session).await?,
         address: request.device.individual_address,
         objects: HashMap::new(),
         items: Vec::new(),
@@ -401,7 +346,7 @@ async fn info<D: DeviceManagement>(
 
     // Asked as a load asks it; a device that does not say is described
     // all the same, as the width is not part of what it is asked for.
-    *learned = super::association_entry_size(&mut asking.target).await.unwrap_or(None);
+    *learned = asking.target.association_entry_size().await.unwrap_or(None);
 
     // Which of the sections that belong to an object the device has is
     // settled before anything is read, so that the list of sections is
@@ -409,7 +354,7 @@ async fn info<D: DeviceManagement>(
     // interface objects is not asked.
     let mut sections = [(IP_PARAMETERS, false), (SECURITY, false), (RF_MEDIUM, false), (FIRMWARE, false)];
 
-    if profile.supports_interface_objects() {
+    if asking.target.profile.supports_interface_objects() {
         for (object_type, present) in &mut sections {
             *present = asking.has_object(*object_type, 0).await?;
         }
@@ -482,7 +427,7 @@ async fn info<D: DeviceManagement>(
     asking.target.device.disconnect().await?;
 
     Ok(DeviceInfo {
-        mask_version: profile.mask_version(),
+        mask_version: asking.target.profile.mask_version(),
         individual_address: request.device.individual_address,
         items: asking.items,
     })
@@ -501,7 +446,7 @@ struct Asking<'t, D> {
     items: Vec<InfoItem>,
 }
 
-impl<D: DeviceManagement> Asking<'_, D> {
+impl<D: ToolAccess> Asking<'_, D> {
     /// Whether the address is a coupler's: the first of its line.
     fn at_coupler_address(&self) -> bool {
         self.address.0[1] == 0
@@ -537,7 +482,7 @@ impl<D: DeviceManagement> Asking<'_, D> {
 
     /// Ask for the mask resource `name`, where the device's mask has it.
     async fn resource(&mut self, section: InfoSection, name: ResourceName) -> Result<(), LoadError> {
-        let style = self.target.session.management_style;
+        let style = self.target.session.management_style();
         let resource = self.target.profile.resource(name, DeviceAccess::Remote, style);
         let flavour = resource.and_then(|resource| resource.flavour);
 
@@ -746,8 +691,7 @@ impl<D: DeviceManagement> Asking<'_, D> {
     /// The kind of coupler the device is, `None` for a device that is
     /// none or does not let its kind be read.
     async fn coupler_kind(&mut self) -> Result<Option<CouplerKind>, LoadError> {
-        let profile = self.target.profile;
-        if profile.mask_version() & 0x0F00 != 0x0900 {
+        if self.target.profile.mask_version() & 0x0F00 != 0x0900 {
             return Ok(None);
         }
 

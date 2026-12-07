@@ -23,7 +23,7 @@ use zweidraehte_ets_files::schema::{RfCapabilities, RfReception, RfTransmission}
 use zweidraehte_project::{DomainAddress, Medium};
 use zweidraehte_proto::address::IndividualAddress;
 
-use super::{AccessErrorKind, AccessResult, DeviceManagement};
+use super::{AccessErrorKind, AccessResult, CouplerAccess, InterfaceControl};
 use crate::path::PathCoupler;
 use crate::provider::Device;
 
@@ -85,7 +85,7 @@ pub(crate) struct Tool {
     /// RF domain address reported by the interface, if available.
     pub domain: Option<DomainAddress>,
     /// It is an RF Multi interface
-    /// ([`DeviceManagement::rf_multi_interface`]).
+    /// ([`InterfaceControl::rf_multi_interface`]).
     pub multi: bool,
     /// Whether the tool sends discovery system broadcasts directly on its local
     /// medium.
@@ -219,7 +219,7 @@ impl RfWay {
     // ============================================================================
 
     /// Send a frame-selection command to `coupler` using the route's current format.
-    async fn tell<D: DeviceManagement>(
+    async fn tell<D: InterfaceControl + CouplerAccess>(
         &self,
         device: &mut D,
         coupler: RfCoupler,
@@ -232,7 +232,7 @@ impl RfWay {
 
     /// Select the route format on the RF Multi interface before opening or closing
     /// the path or waiting for the device to restart.
-    pub(crate) async fn say_way<D: DeviceManagement>(&self, device: &mut D) -> AccessResult<()> {
+    pub(crate) async fn say_way<D: InterfaceControl + CouplerAccess>(&self, device: &mut D) -> AccessResult<()> {
         match self.levels {
             Some(levels) => device.set_interface_frames(levels.way).await,
             None => Ok(()),
@@ -241,7 +241,7 @@ impl RfWay {
 
     /// Select the discovery format on the RF Multi interface before an address
     /// check, scan round, or serial-number write.
-    pub(crate) async fn say_finding<D: DeviceManagement>(&self, device: &mut D) -> AccessResult<()> {
+    pub(crate) async fn say_finding<D: InterfaceControl + CouplerAccess>(&self, device: &mut D) -> AccessResult<()> {
         match self.levels {
             Some(levels) => device.set_interface_frames(levels.finding).await,
             None => Ok(()),
@@ -254,7 +254,11 @@ impl RfWay {
     /// configure the target-side coupler when it supports RF Multi or the requested
     /// format requires it. Configure a separate tool-side RF Multi coupler first so
     /// it matches the interface.
-    async fn switch<D: DeviceManagement>(&mut self, device: &mut D, frames: RfFrames) -> AccessResult<()> {
+    async fn switch<D: InterfaceControl + CouplerAccess>(
+        &mut self,
+        device: &mut D,
+        frames: RfFrames,
+    ) -> AccessResult<()> {
         let behind_multi = self.other_domain && self.first_rf.is_some_and(|first| first.multi);
         if let Some(levels) = &mut self.levels
             && (self.tool.local_system_broadcast || behind_multi)
@@ -270,7 +274,11 @@ impl RfWay {
     /// Configure both forwarding directions on the target-side coupler for `frames`,
     /// if required. First match any tool-side RF Multi coupler to the local
     /// interface.
-    async fn couplers<D: DeviceManagement>(&self, device: &mut D, frames: RfFrames) -> AccessResult<()> {
+    async fn couplers<D: InterfaceControl + CouplerAccess>(
+        &self,
+        device: &mut D,
+        frames: RfFrames,
+    ) -> AccessResult<()> {
         let Some(media) = self.media else { return Ok(()) };
 
         if let Some(own) = self.own().filter(|own| own.multi) {
@@ -293,7 +301,10 @@ impl RfWay {
     /// Select Ready frames on the target's RF Multi coupler for the initial unicast
     /// address check. Use Ready on a directly connected RF Multi interface in the
     /// target's domain as well.
-    pub(crate) async fn before_check<D: DeviceManagement>(&mut self, device: &mut D) -> AccessResult<()> {
+    pub(crate) async fn before_check<D: InterfaceControl + CouplerAccess>(
+        &mut self,
+        device: &mut D,
+    ) -> AccessResult<()> {
         if let Some(media) = self.media.filter(|media| media.multi && self.device_on_rf) {
             self.tell(device, media, Some(RfFrames::Ready), None).await?;
         }
@@ -315,7 +326,10 @@ impl RfWay {
     /// program. Otherwise match the tool's interface and its media coupler. Use Fast
     /// when both support RF Multi and Ready when only one does. Continue discovery
     /// after a configuration failure.
-    pub(crate) async fn before_search<D: DeviceManagement>(&mut self, device: &mut D) -> AccessResult<()> {
+    pub(crate) async fn before_search<D: InterfaceControl + CouplerAccess>(
+        &mut self,
+        device: &mut D,
+    ) -> AccessResult<()> {
         let first = self.first.map(|(first, _, _)| first);
 
         let switched = first.map_or(self.levels.is_some() && !self.rf.multi_program, |first| first.multi);
@@ -362,7 +376,10 @@ impl RfWay {
     /// requires per-round coupler configuration, set the target-side coupler
     /// instead. An RF Multi interface in another domain behind a TP1-to-RF Multi
     /// coupler otherwise sends Fast.
-    pub(crate) async fn before_round<D: DeviceManagement>(&mut self, device: &mut D) -> AccessResult<()> {
+    pub(crate) async fn before_round<D: InterfaceControl + CouplerAccess>(
+        &mut self,
+        device: &mut D,
+    ) -> AccessResult<()> {
         let behind_multi = self.other_domain && self.first_tp1_rf.is_some_and(|coupler| coupler.multi);
 
         if let Some(levels) = &mut self.levels
@@ -401,7 +418,7 @@ impl RfWay {
     /// After discovery, use the observed response format if known, otherwise the
     /// hardware's receive format. Keep the existing configuration if neither is
     /// known.
-    pub(crate) async fn found<D: DeviceManagement>(&mut self, device: &mut D) -> AccessResult<()> {
+    pub(crate) async fn found<D: InterfaceControl + CouplerAccess>(&mut self, device: &mut D) -> AccessResult<()> {
         let frames = match (self.answered, self.rf.receives) {
             (Some(answered), _) => answered,
             (None, Some(RfReception::Ready)) => RfFrames::Ready,
@@ -421,7 +438,7 @@ impl RfWay {
 
     /// Switch to fast frames once this task has configured the target for RF Multi,
     /// including for its address session.
-    pub(crate) async fn made_multi<D: DeviceManagement>(&mut self, device: &mut D) -> AccessResult<()> {
+    pub(crate) async fn made_multi<D: InterfaceControl + CouplerAccess>(&mut self, device: &mut D) -> AccessResult<()> {
         self.made_multi = true;
         self.switch(device, RfFrames::Fast).await
     }
@@ -430,7 +447,7 @@ impl RfWay {
     /// unload. When a tool-side RF Multi interface and coupler reach a wired target,
     /// switch them to Fast. Keep the discovery settings for an RF Multi program.
     /// Configuration is best effort.
-    pub(crate) async fn before_device_work<D: DeviceManagement>(&mut self, device: &mut D) {
+    pub(crate) async fn before_device_work<D: InterfaceControl + CouplerAccess>(&mut self, device: &mut D) {
         if self.rf.multi_program || self.by_radio || self.levels.is_none() {
             return;
         }
@@ -462,7 +479,7 @@ impl RfWay {
     ///
     /// For a routed RF target, configure the tool-side coupler for the interface's
     /// unicast format before configuring the target-side coupler for the receiver.
-    pub(crate) async fn before_connection<D: DeviceManagement>(
+    pub(crate) async fn before_connection<D: InterfaceControl + CouplerAccess>(
         &mut self,
         device: &mut D,
         session: bool,
@@ -553,7 +570,7 @@ impl RfWay {
 
     /// Select the connection's frame format on the RF Multi interface, using the
     /// route default if there is no override.
-    pub(crate) async fn say_connection<D: DeviceManagement>(
+    pub(crate) async fn say_connection<D: InterfaceControl + CouplerAccess>(
         &self,
         device: &mut D,
         frames: Option<RfFrames>,
@@ -568,7 +585,7 @@ impl RfWay {
     /// Make a best-effort attempt to wake a slow receiver using `frames`. Set the
     /// target coupler's unicast format or, for a direct radio path, the interface
     /// format.
-    pub(crate) async fn try_wake_in<D: DeviceManagement>(&self, device: &mut D, frames: RfFrames) {
+    pub(crate) async fn try_wake_in<D: InterfaceControl + CouplerAccess>(&self, device: &mut D, frames: RfFrames) {
         match self.media.filter(|_| self.device_on_rf) {
             Some(media) => {
                 let _ = self.tell(device, media, Some(frames), None).await;
@@ -589,7 +606,7 @@ impl RfWay {
 
 /// Configure the RF format at `address`. Accept an unsupported control only when the
 /// requested format is RF Ready, which the coupler already uses.
-async fn tell<D: DeviceManagement>(
+async fn tell<D: InterfaceControl + CouplerAccess>(
     device: &mut D,
     address: IndividualAddress,
     unicast: Option<RfFrames>,

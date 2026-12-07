@@ -386,8 +386,8 @@ impl<D: DeviceManagement> Target<'_, D> {
             && let Some(location) = resource
                 .location
                 .filter(|location| !matches!(location.space(), AddressSpace::None | AddressSpace::Pointer))
-            && filter_table_in_use(image, self.profile, style)
-            && filter_table_in_use(&read, self.profile, style)
+            && filter_table_in_use(image, &self.profile, style)
+            && filter_table_in_use(&read, &self.profile, style)
         {
             units.push(Unit::whole(location, resource.length));
         }

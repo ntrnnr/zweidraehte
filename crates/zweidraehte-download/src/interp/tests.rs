@@ -164,15 +164,6 @@ impl DeviceManagement for Recording {
         Ok(vec![0])
     }
 
-    async fn set_rf_coupler_frames(
-        &mut self,
-        _coupler: zweidraehte_proto::address::IndividualAddress,
-        _unicast: Option<crate::access::RfFrames>,
-        _broadcast: Option<crate::access::RfFrames>,
-    ) -> AccessResult<()> {
-        unreachable!("a procedure tells no coupler")
-    }
-
     async fn keep_fast_reception(&mut self, seconds: u8, _credential: &Credential) -> AccessResult<()> {
         self.calls.push(format!("fast reception {seconds}"));
         Ok(())
@@ -378,7 +369,7 @@ fn every_connection_a_procedure_opens_is_authorized_anew() {
     session.access_key = Some(0x1122_3344);
 
     let property_types = PropertyTypes::default();
-    let mut target = Target::new(&mut device, &profile, &property_types, session);
+    let mut target = Target::new(&mut device, profile, std::sync::Arc::new(property_types), session);
     futures_lite_block_on(target.execute(&procedure, &mut Image::default(), &mut |_, _, _| {})).unwrap();
 
     assert_eq!(device.calls, ["connect", "authorize 11223344", "disconnect", "connect", "authorize 11223344"]);
@@ -940,7 +931,8 @@ fn a_resource_in_an_objects_memory_is_read_where_its_table_reference_points() {
     let profile = profile("MV-07B0");
 
     let property_types = PropertyTypes::default();
-    let mut target = Target::new(&mut device, &profile, &property_types, Session::new(Credential::Plain));
+    let mut target =
+        Target::new(&mut device, profile, std::sync::Arc::new(property_types), Session::new(Credential::Plain));
 
     let location = crate::ResourceLocation::relative_memory(4, 2);
 
@@ -962,7 +954,8 @@ fn a_constant_resource_is_its_value_and_asks_the_device_nothing() {
     let profile = profile("MV-0020");
 
     let property_types = PropertyTypes::default();
-    let mut target = Target::new(&mut device, &profile, &property_types, Session::new(Credential::Plain));
+    let mut target =
+        Target::new(&mut device, profile, std::sync::Arc::new(property_types), Session::new(Credential::Plain));
 
     // A mask that keeps its address table at a fixed place says so with
     // a pointer of the constant 0116h.

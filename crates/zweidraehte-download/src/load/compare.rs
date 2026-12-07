@@ -17,12 +17,13 @@
 //! Return differences as findings in a successful result. An error means the task
 //! could not determine the result.
 
-use super::{LoadError, Target, association_entry_size, path_apdu, read_resource};
-use crate::access::{AccessErrorKind, Credential, DeviceManagement};
+use super::record::Record;
+use super::task::{DeviceTask, TaskRequest};
+use super::{LoadError, Target, link};
+use crate::access::{AccessErrorKind, DeviceManagement, ToolAccess};
 use crate::build::decode::{DecodedTables, Source, filter_table_in_use};
 use crate::build::{BuildInput, OnlineFacts};
-use crate::interp::{OctetDifference, PropertyTypes, Session, differing_octets};
-use crate::path::{CommunicationPath, Domain};
+use crate::interp::{OctetDifference, Session, differing_octets};
 use crate::profile::{DeviceAccess, ResourceName};
 use crate::provider::{Application, Device};
 use crate::state::DeviceProgrammingState;
@@ -30,35 +31,6 @@ use crate::{DownloadOptions, Image, ImageRange, ResourceLocation};
 use core::fmt;
 use zweidraehte_ets_files::MasterData;
 use zweidraehte_proto::address::GroupAddress;
-
-/// The device to compare with its configuration.
-#[derive(Debug, Clone, Copy)]
-#[non_exhaustive]
-pub struct CompareRequest<'a> {
-    /// The configured device, from the provider.
-    pub device: &'a Device,
-    pub master_data: &'a MasterData,
-    /// The couplers between the tool's interface and the device.
-    pub path: &'a CommunicationPath,
-    /// The medium and domain of the tool's interface, where the caller
-    /// knows them ([`Self::with_interface`]). Without them a device on RF
-    /// is never taken to be reached by radio, and the tool is on RF only
-    /// where the path first passes a coupler upwards from RF.
-    pub local: Option<Domain>,
-}
-
-impl<'a> CompareRequest<'a> {
-    pub fn new(device: &'a Device, master_data: &'a MasterData, path: &'a CommunicationPath) -> Self {
-        Self { device, master_data, path, local: None }
-    }
-
-    /// The same request from a tool whose interface is on `local`.
-    #[must_use]
-    pub fn with_interface(mut self, local: Domain) -> Self {
-        self.local = Some(local);
-        self
-    }
-}
 
 /// Device configuration checks and the differences they found.
 ///
@@ -225,8 +197,8 @@ fn hex(formatter: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
     bytes.iter().try_for_each(|byte| write!(formatter, "{byte:02X}"))
 }
 
-/// Compare the device behind `device` with `request`'s configuration.
-/// `state` says how to reach it.
+/// Compare a device with its configuration. The state the task starts
+/// from says how to reach the device.
 ///
 /// A device that does not answer at its address is a finding like any
 /// other: the installation differs from the project in that device.
@@ -237,80 +209,71 @@ fn hex(formatter: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
 /// do without. A profile that does not exist for the device's mask.
 // TODO: parameters a customer adjusts on the device itself are asked to be
 // left out (`EXCLUDE_CUSTOMER_ADJUSTABLE`), which no build honours yet.
-pub async fn compare_device<D: DeviceManagement>(
-    device: &mut D,
-    request: CompareRequest<'_>,
-    state: &DeviceProgrammingState,
-) -> super::TaskOutcome<Comparison> {
-    if let Some(reason) = request.device.programmability.unreachable() {
-        return super::TaskOutcome::unsent(Err(crate::BuildError::Unprogrammable(reason).into()));
-    }
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Compare;
 
-    super::prepare_bus(device, &request.device.product_quirks()).await;
+impl super::task::sealed::Sealed for Compare {}
+
+impl DeviceTask for Compare {
+    type Output = Comparison;
+
+    fn prepare<D: ToolAccess>(&self, link: &mut link::DeviceLink<'_, D>) {
+        let request = link.request();
+
+        link.use_tool(crate::access::Tool::of(request.local, &request.path.couplers));
+        link.tell_per_connection_only();
+    }
 
     // The connection is bounded by the path as a load's is. No frame
     // length is demanded beforehand: a comparison sends nothing long, and
     // reads as much at a time as the way to the device carries.
-    let mut bounded = path_apdu::Bounded::new(
-        device,
-        &request.path.couplers,
-        request.master_data,
-        request.device,
-        crate::access::Tool::of(request.local, &request.path.couplers),
-    )
-    .telling_per_connection_only();
-    let mut association_entry_size = None;
-    let result = compare(&mut bounded, request, state, &mut association_entry_size).await;
+    async fn perform<D: ToolAccess>(
+        self,
+        link: &mut link::DeviceLink<'_, D>,
+        record: &mut Record,
+    ) -> Result<Comparison, LoadError> {
+        let request = link.request();
+        let mut learned = None;
+        let compared = compare(link, request, record.state(), &mut learned).await;
 
-    // A failed comparison leaves the device's connection closed, as a
-    // completed one does.
-    bounded.close_after(result.is_err()).await;
-    let coupler_lengths = bounded.take_reported();
+        // The width is the caller's to keep even where the comparison
+        // failed after the device said it.
+        if let Some(size) = learned {
+            record.association_entries(size);
+        }
 
-    super::TaskOutcome { result, coupler_lengths, association_entry_size }
+        compared
+    }
 }
 
 /// `learned` takes the device's association entry width once it said it,
 /// for the caller to keep even where the comparison fails later.
-async fn compare<D: DeviceManagement>(
-    device: &mut D,
-    request: CompareRequest<'_>,
+async fn compare<D: ToolAccess>(
+    device: &mut link::DeviceLink<'_, D>,
+    request: TaskRequest<'_>,
     state: &DeviceProgrammingState,
     learned: &mut Option<u8>,
 ) -> Result<Comparison, LoadError> {
     // A device left with a tool key is read securely under it.
-    let credential =
-        state.loaded_key.key().map_or(Credential::Plain, |key| Credential::secure(*key, state.serial_number));
+    let session = Session::of(request.device, state.credential()).at(request.device.individual_address);
 
-    let facts = match device.connect(false, &credential).await {
-        Ok(facts) => facts,
-        Err(error) if error.kind == AccessErrorKind::DeviceNotFound => return Ok(Comparison::device_not_found()),
-        Err(error) => return Err(error.into()),
+    let mut target = match device.open(session).await {
+        Ok(target) => target,
+        // Nothing answers at the address: a finding, not a failure. Only
+        // the connection itself is taken so; a device that stops answering
+        // once it stands fails the comparison.
+        Err(link::OpenFailure { error: LoadError::Access(error), connected: None })
+            if error.kind == AccessErrorKind::DeviceNotFound =>
+        {
+            return Ok(Comparison::device_not_found());
+        }
+        Err(failure) => return Err(failure.error),
     };
-
-    let mask = crate::interp::device_mask_id(device, facts).await?;
-    let profile = crate::build::device_profile(request.master_data, &mask, request.device)
-        .map_err(|source| LoadError::Profile { mask: mask.clone(), source })?;
-    let management_style = crate::interp::management_style(device, &profile, facts.max_apdu).await;
-
-    if credential.is_secure() {
-        device.synchronize().await?;
-    }
-
-    let mut session = Session::new(credential);
-    session.connected(facts);
-    session.management_style = management_style;
-    session.quirks = request.device.product_quirks();
-    session.individual_address = Some(request.device.individual_address);
-    session.memory_little_endian = request.device.memory_little_endian();
-
-    let property_types = PropertyTypes::from_master_data(request.master_data);
-    let mut target = Target::new(device, &profile, &property_types, session);
 
     // The width of the device's association entries is asked before
     // anything else, as a load asks it: what is built for the device
     // depends on it.
-    let association_entry_size = association_entry_size(&mut target).await?;
+    let association_entry_size = target.association_entry_size().await?;
     *learned = association_entry_size;
 
     // The device answered where the project has it.
@@ -334,7 +297,7 @@ async fn compare<D: DeviceManagement>(
 
 /// Compare the installed parameter and group communication data against the ranges
 /// the corresponding download would write.
-async fn contents<D: DeviceManagement>(
+async fn contents<D: ToolAccess>(
     target: &mut Target<'_, D>,
     configured: &Device,
     association_entry_size: Option<u8>,
@@ -349,7 +312,7 @@ async fn contents<D: DeviceManagement>(
     // project's side of the comparison.
     let built = crate::build(&BuildInput {
         device: configured,
-        profile: target.profile,
+        profile: &target.profile,
         options: DownloadOptions::PARAMETERS
             | DownloadOptions::GROUP_COMMUNICATION
             | DownloadOptions::EXCLUDE_CUSTOMER_ADJUSTABLE,
@@ -369,8 +332,8 @@ async fn contents<D: DeviceManagement>(
         image,
         procedure: Some(procedure),
         device: configured,
-        profile: target.profile,
-        style: target.session.management_style,
+        profile: &target.profile,
+        style: target.session.management_style(),
         association_entry_size,
     };
 
@@ -385,7 +348,7 @@ async fn contents<D: DeviceManagement>(
 
     // A coupler's group communication is its filter table.
     if target.profile.has_filter_table() {
-        let style = target.session.management_style;
+        let style = target.session.management_style();
 
         let loaded = match (&built_tables.filter, &read_tables.filter) {
             (Some(built), Some(read)) => {
@@ -399,8 +362,8 @@ async fn contents<D: DeviceManagement>(
             }
             // No table to compare, and neither side filters by one:
             // the coupler routes as configured.
-            _ if !filter_table_in_use(image, target.profile, style)
-                && !filter_table_in_use(&read, target.profile, style) =>
+            _ if !filter_table_in_use(image, &target.profile, style)
+                && !filter_table_in_use(&read, &target.profile, style) =>
             {
                 Some(true)
             }
@@ -535,13 +498,13 @@ const LOADED: u8 = 1;
 ///
 /// A mask that names no place for an application identifier has nothing to
 /// tell programs apart by; its program counts as loaded unasked.
-async fn application_check<D: DeviceManagement>(
+async fn application_check<D: ToolAccess>(
     target: &mut Target<'_, D>,
     configured: &Device,
     master_data: &MasterData,
     comparison: &mut Comparison,
 ) -> Result<(), LoadError> {
-    let style = target.session.management_style;
+    let style = target.session.management_style();
     if target.profile.resource(ResourceName::ApplicationId, DeviceAccess::Remote, style).is_none() {
         comparison.application_program_loaded = Some(true);
 
@@ -570,7 +533,7 @@ async fn application_check<D: DeviceManagement>(
 
         // A mask without a place for the second program's identifier
         // reports none, which is not the configured one.
-        let reported = read_resource(target, name, false).await?.unwrap_or_default();
+        let reported = target.named_resource(name, false).await?.unwrap_or_default();
 
         if !same_program(&reported, application, compatible_allowed, master_data) {
             comparison.other_program(Difference::OtherApplication {
@@ -594,12 +557,12 @@ async fn application_check<D: DeviceManagement>(
 /// A device that does not answer the question counts as not loaded: that
 /// is a finding about the device, where a failed read elsewhere leaves the
 /// comparison without an answer.
-async fn is_loaded<D: DeviceManagement>(target: &mut Target<'_, D>, second: bool) -> Result<bool, LoadError> {
-    let style = target.session.management_style;
+async fn is_loaded<D: ToolAccess>(target: &mut Target<'_, D>, second: bool) -> Result<bool, LoadError> {
+    let style = target.session.management_style();
 
     let status = if second { ResourceName::PeiprogLoadStatus } else { ResourceName::ApplicationLoadStatus };
     if target.profile.resource(status, DeviceAccess::Remote, style).is_some() {
-        return match read_resource(target, status, false).await {
+        return match target.named_resource(status, false).await {
             Ok(state) => Ok(state.and_then(|state| state.first().copied()) == Some(LOADED)),
             Err(LoadError::Access(_)) => Ok(false),
             Err(error) => Err(error),
@@ -614,7 +577,7 @@ async fn is_loaded<D: DeviceManagement>(target: &mut Target<'_, D>, second: bool
         return Ok(false);
     }
 
-    if let Ok(Some(flags)) = read_resource(target, ResourceName::RunError, false).await
+    if let Ok(Some(flags)) = target.named_resource(ResourceName::RunError, false).await
         && flags.first() == Some(&0)
     {
         return Ok(false);

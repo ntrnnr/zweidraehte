@@ -3,16 +3,144 @@ use std::sync::Arc;
 
 use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::product::ProductData;
+use zweidraehte_ets_files::schema::LoadControl;
 use zweidraehte_proto::address::IndividualAddress;
 
 use super::*;
-use crate::access::{AccessResult, ConnectionFacts, Credential, PropertyDescription};
+use crate::access::{
+    AccessResult, ConnectionFacts, CouplerAccess, Credential, DeviceManagement, InterfaceControl, MemorySpace,
+    ObjectSelector, PropertyDescription, ToolAccess,
+};
 use crate::access::{NetworkConfiguration, OpenMediumDomainAddress, ProgrammingModeDevice, ProgrammingModeScan};
+use crate::build::{BuildInput, OnlineFacts};
+use crate::options::DownloadOptions;
+use crate::path::{CommunicationPath, Domain};
 use crate::path::{CouplerFeatures, OpenedPath, PathCoupler};
+use crate::profile::DeviceAccess;
+use crate::profile::ResourceName;
+use crate::provider::Device;
 use crate::provider::SecurityConfig;
 use crate::provider::{EncodedConfiguration, InstallationConfiguration, ResolvedKeyMaterial};
+use crate::state::DeviceProgrammingState;
 use crate::state::LoadedKey;
 use zweidraehte_project::Medium;
+
+// ================================================================================
+// The tasks, as the tests call them
+// ================================================================================
+//
+// A test names a task and everything it is given in one call. These spell
+// that call out through the link, so that each test still says what it
+// loads, into what, and from which state.
+
+/// Target and requested download options.
+#[derive(Clone, Copy)]
+struct LoadRequest<'a> {
+    device: &'a Device,
+    master_data: &'a MasterData,
+    options: DownloadOptions,
+    access_key: Option<u32>,
+    local: Domain,
+    path: &'a CommunicationPath,
+    ip_routing: bool,
+    local_address: Option<IndividualAddress>,
+}
+
+impl<'a> LoadRequest<'a> {
+    /// Device and route shared by all task types.
+    fn target(&self) -> TaskRequest<'a> {
+        TaskRequest::new(self.device, self.master_data, self.path)
+            .with_interface(self.local)
+            .with_access_key(self.access_key)
+    }
+}
+
+/// Target and requested unload options.
+#[derive(Clone, Copy)]
+struct UnloadRequest<'a> {
+    device: &'a Device,
+    master_data: &'a MasterData,
+    options: DownloadOptions,
+    access_key: Option<u32>,
+    path: &'a CommunicationPath,
+    local: Option<Domain>,
+}
+
+/// Construct a test route from `tool` to `device` through the supplied couplers.
+fn link_past<'a>(
+    target: &'a mut Fake,
+    path: &'a CommunicationPath,
+    catalog: &'a MasterData,
+    device: &'a Device,
+    tool: crate::access::Tool,
+) -> DeviceLink<'a, Fake> {
+    DeviceLink::with_tool(target, TaskRequest::new(device, catalog, path), tool)
+}
+
+type CompareRequest<'a> = TaskRequest<'a>;
+type InfoRequest<'a> = TaskRequest<'a>;
+type ReadRequest<'a> = TaskRequest<'a>;
+type ResetRequest<'a> = TaskRequest<'a>;
+
+async fn load_device<D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks>(
+    device: &mut D,
+    network: &mut N,
+    request: LoadRequest<'_>,
+    state: DeviceProgrammingState,
+    callbacks: &mut C,
+) -> LoadOutcome {
+    let load = Load::new(request.options, network, callbacks)
+        .over_routing(request.ip_routing)
+        .from_address(request.local_address);
+
+    DeviceLink::new(device, request.target()).perform(load, state).await
+}
+
+async fn unload_device<D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks>(
+    device: &mut D,
+    network: &mut N,
+    request: UnloadRequest<'_>,
+    state: DeviceProgrammingState,
+    callbacks: &mut C,
+) -> LoadOutcome {
+    let mut target =
+        TaskRequest::new(request.device, request.master_data, request.path).with_access_key(request.access_key);
+    target.local = request.local;
+
+    DeviceLink::new(device, target).perform(Unload::new(request.options, network, callbacks), state).await
+}
+
+async fn compare_device<D: ToolAccess>(
+    device: &mut D,
+    request: CompareRequest<'_>,
+    state: &DeviceProgrammingState,
+) -> TaskOutcome<Comparison> {
+    DeviceLink::new(device, request).perform(Compare, state.clone()).await
+}
+
+async fn device_info<D: ToolAccess>(
+    device: &mut D,
+    request: InfoRequest<'_>,
+    state: &DeviceProgrammingState,
+) -> TaskOutcome<DeviceInfo> {
+    DeviceLink::new(device, request).perform(Info, state.clone()).await
+}
+
+async fn read_device<D: ToolAccess>(
+    device: &mut D,
+    request: ReadRequest<'_>,
+    state: &DeviceProgrammingState,
+) -> TaskOutcome<Vec<AdjustedParameter>> {
+    DeviceLink::new(device, request).perform(Read, state.clone()).await
+}
+
+async fn reset_device<D: ToolAccess>(
+    device: &mut D,
+    request: ResetRequest<'_>,
+    state: &DeviceProgrammingState,
+) -> TaskOutcome<()> {
+    DeviceLink::new(device, request).perform(Reset, state.clone()).await
+}
 
 /// The path of a device on the tool's own segment.
 static DIRECT: CommunicationPath = CommunicationPath { couplers: Vec::new() };
@@ -272,14 +400,6 @@ impl DeviceManagement for Fake {
         Ok(ConnectionFacts { descriptor: self.descriptor, max_apdu: self.max_apdu })
     }
 
-    fn interface_apdu(&self) -> u16 {
-        self.interface_apdu
-    }
-
-    fn interface_address(&self) -> Option<IndividualAddress> {
-        self.interface_address
-    }
-
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
         self.calls.push(format!("limit {max_apdu}"));
         self.sending = max_apdu;
@@ -287,74 +407,11 @@ impl DeviceManagement for Fake {
         max_apdu
     }
 
-    async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {
-        self.calls.push(format!("coupler {coupler} connect"));
-        let (descriptor, _) = self
-            .couplers
-            .get(&coupler)
-            .ok_or_else(|| AccessError::new(AccessErrorKind::Failed, format!("{coupler} does not answer")))?;
-
-        self.asked = Some(coupler);
-
-        Ok(ConnectionFacts { descriptor: *descriptor, max_apdu: 15 })
-    }
-
-    async fn read_coupler_property(
-        &mut self,
-        object: ObjectSelector,
-        pid: u16,
-        _start: u16,
-        _count: u16,
-        _element_size: u16,
-    ) -> AccessResult<Vec<u8>> {
-        let coupler = self.asked.expect("a coupler is asked only once it is connected");
-        self.calls.push(format!("coupler {coupler} read {pid}"));
-
-        let ObjectSelector::Index(index) = object else { return Err(unavailable(format!("{object:?}"))) };
-
-        self.couplers[&coupler].1.get(&(index, pid)).cloned().ok_or_else(|| unavailable(format!("pid {pid}")))
-    }
-
-    async fn describe_coupler_property(
-        &mut self,
-        object: ObjectSelector,
-        pid: u16,
-    ) -> AccessResult<PropertyDescription> {
-        let coupler = self.asked.expect("a coupler is asked only once it is connected");
-
-        let ObjectSelector::Index(index) = object else { return Err(unavailable(format!("{object:?}"))) };
-
-        let value = self.couplers[&coupler].1.get(&(index, pid)).ok_or_else(|| unavailable(format!("pid {pid}")))?;
-
-        Ok(PropertyDescription { property_id: pid, pdt: 16 + value.len() as u8, max_elements: 1, writable: false })
-    }
-
-    async fn disconnect_coupler(&mut self) -> AccessResult<()> {
-        let coupler = self.asked.take().expect("only a connected coupler is disconnected");
-        self.calls.push(format!("coupler {coupler} disconnect"));
-
-        Ok(())
-    }
-
     async fn disconnect(&mut self) -> AccessResult<()> {
         self.calls.push("disconnect".into());
         self.open = false;
 
         Ok(())
-    }
-
-    async fn set_rf_coupler_frames(
-        &mut self,
-        coupler: IndividualAddress,
-        unicast: Option<crate::access::RfFrames>,
-        broadcast: Option<crate::access::RfFrames>,
-    ) -> AccessResult<()> {
-        self.calls.push(format!("coupler {coupler} frames {unicast:?} {broadcast:?}"));
-
-        match self.rf_multi_couplers {
-            true => Ok(()),
-            false => Err(unavailable("no such control".into())),
-        }
     }
 
     async fn keep_fast_reception(&mut self, seconds: u8, credential: &Credential) -> AccessResult<()> {
@@ -600,6 +657,81 @@ impl DeviceManagement for Fake {
     async fn switch_to_direct(&mut self, serial: [u8; 6], credential: &Credential) -> bool {
         self.calls.push(format!("direct {serial:02x?} {}", if credential.is_secure() { "secure" } else { "plain" }));
         self.direct
+    }
+}
+
+impl InterfaceControl for Fake {
+    fn interface_apdu(&self) -> u16 {
+        self.interface_apdu
+    }
+
+    fn interface_address(&self) -> Option<IndividualAddress> {
+        self.interface_address
+    }
+}
+
+impl CouplerAccess for Fake {
+    async fn set_rf_coupler_frames(
+        &mut self,
+        coupler: IndividualAddress,
+        unicast: Option<crate::access::RfFrames>,
+        broadcast: Option<crate::access::RfFrames>,
+    ) -> AccessResult<()> {
+        self.calls.push(format!("coupler {coupler} frames {unicast:?} {broadcast:?}"));
+
+        match self.rf_multi_couplers {
+            true => Ok(()),
+            false => Err(unavailable("no such control".into())),
+        }
+    }
+
+    async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {
+        self.calls.push(format!("coupler {coupler} connect"));
+        let (descriptor, _) = self
+            .couplers
+            .get(&coupler)
+            .ok_or_else(|| AccessError::new(AccessErrorKind::Failed, format!("{coupler} does not answer")))?;
+
+        self.asked = Some(coupler);
+
+        Ok(ConnectionFacts { descriptor: *descriptor, max_apdu: 15 })
+    }
+
+    async fn read_coupler_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        _start: u16,
+        _count: u16,
+        _element_size: u16,
+    ) -> AccessResult<Vec<u8>> {
+        let coupler = self.asked.expect("a coupler is asked only once it is connected");
+        self.calls.push(format!("coupler {coupler} read {pid}"));
+
+        let ObjectSelector::Index(index) = object else { return Err(unavailable(format!("{object:?}"))) };
+
+        self.couplers[&coupler].1.get(&(index, pid)).cloned().ok_or_else(|| unavailable(format!("pid {pid}")))
+    }
+
+    async fn describe_coupler_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+    ) -> AccessResult<PropertyDescription> {
+        let coupler = self.asked.expect("a coupler is asked only once it is connected");
+
+        let ObjectSelector::Index(index) = object else { return Err(unavailable(format!("{object:?}"))) };
+
+        let value = self.couplers[&coupler].1.get(&(index, pid)).ok_or_else(|| unavailable(format!("pid {pid}")))?;
+
+        Ok(PropertyDescription { property_id: pid, pdt: 16 + value.len() as u8, max_elements: 1, writable: false })
+    }
+
+    async fn disconnect_coupler(&mut self) -> AccessResult<()> {
+        let coupler = self.asked.take().expect("only a connected coupler is disconnected");
+        self.calls.push(format!("coupler {coupler} disconnect"));
+
+        Ok(())
     }
 }
 
@@ -3369,18 +3501,21 @@ fn ip_domain_load_of(
         state.loaded_key = LoadedKey::Key(key.into());
     }
 
-    block_on(super::network::program_address(
-        &mut Fake::new(0x0012),
+    // The address stage alone, on a load that has got as far as it.
+    let mut device = Fake::new(0x0012);
+    let mut link = DeviceLink::with_tool(&mut device, request.target(), crate::access::Tool::default());
+
+    let mut record = Record::starting_from(state, configured.product_quirks());
+    let mut loading = super::stages::Loading {
+        link: &mut link,
         network,
-        request,
-        &super::network::broadcasts(&request),
-        &mut crate::access::RfWay::new(&request.path.couplers, &configured, crate::access::Tool::default()),
-        &mut state,
-        &mut None,
-        &mut None,
-        true,
-        &mut NoCallbacks,
-    ))
+        callbacks: &mut NoCallbacks,
+        record: &mut record,
+        request: request.target(),
+        what: super::stages::LoadParameters { options: request.options, ip_routing: false, local_address },
+    };
+    let broadcasts = super::network::Broadcasts::of(&request.target(), &request.local);
+    block_on(super::network::Addressing::of(&mut loading, &broadcasts, true).program())
 }
 
 #[test]
@@ -3734,7 +3869,8 @@ fn secure_peers_that_answer_update_their_siat_entries_and_absent_ones_keep_their
 
     let mut network =
         Network { sequences: HashMap::from([(answering, 0x100), (known, 0x200), (zero, 0)]), ..Default::default() };
-    let peered = block_on(read_peer_sequences(&mut network, &configured)).expect("the device has secure peers");
+    let peered =
+        block_on(super::stages::read_peer_sequences(&mut network, &configured)).expect("the device has secure peers");
 
     assert_eq!(network.calls, ["sequence 1.1.30 key 77", "sequence 1.1.31 key 77", "sequence 1.1.33 key 77"]);
 
@@ -3783,7 +3919,7 @@ fn a_slow_receiver_is_asked_to_receive_fast_around_every_connection() {
     let secured = Credential::secure([0x5a; 16], None);
 
     let mut target = Fake::new(0x0012);
-    let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, &slow, crate::access::Tool::default());
+    let mut bounded = link_past(&mut target, &DIRECT, &catalog, &slow, crate::access::Tool::default());
     block_on(bounded.connect(false, &Credential::Plain)).expect("the device connects");
     block_on(bounded.disconnect()).expect("the connection closes");
 
@@ -3811,7 +3947,7 @@ fn a_slow_receiver_is_asked_to_receive_fast_around_every_connection() {
     let mut target = Fake::new(0x0012);
     target.asleep = 3;
 
-    let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, &slow, crate::access::Tool::default());
+    let mut bounded = link_past(&mut target, &DIRECT, &catalog, &slow, crate::access::Tool::default());
     block_on(bounded.connect(false, &Credential::Plain)).expect("the device connects");
 
     assert_eq!(target.calls[..2], ["fast reception 30 plain", "fast reception 30 plain"]);
@@ -3819,7 +3955,7 @@ fn a_slow_receiver_is_asked_to_receive_fast_around_every_connection() {
 
     // A task that failed with its connection open closes it the same way.
     let mut target = Fake::new(0x0012);
-    let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, &slow, crate::access::Tool::default());
+    let mut bounded = link_past(&mut target, &DIRECT, &catalog, &slow, crate::access::Tool::default());
     block_on(bounded.connect(false, &Credential::Plain)).expect("the device connects");
     block_on(bounded.close_after(false));
     block_on(bounded.close_after(true));
@@ -3831,7 +3967,7 @@ fn a_slow_receiver_is_asked_to_receive_fast_around_every_connection() {
     let mut target = Fake::new(0x0012);
     target.absent = true;
 
-    let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, &slow, crate::access::Tool::default());
+    let mut bounded = link_past(&mut target, &DIRECT, &catalog, &slow, crate::access::Tool::default());
     block_on(bounded.connect(false, &Credential::Plain)).expect_err("nothing answers");
     block_on(bounded.disconnect()).expect("nothing is open");
 
@@ -3839,8 +3975,8 @@ fn a_slow_receiver_is_asked_to_receive_fast_around_every_connection() {
 
     // Any other device is asked nothing.
     let mut target = Fake::new(0x0012);
-    let mut bounded =
-        path_apdu::Bounded::new(&mut target, &[], &catalog, &device(&catalog), crate::access::Tool::default());
+    let configured = device(&catalog);
+    let mut bounded = link_past(&mut target, &DIRECT, &catalog, &configured, crate::access::Tool::default());
     block_on(bounded.connect(false, &Credential::Plain)).expect("the device connects");
     block_on(bounded.disconnect()).expect("the connection closes");
 
@@ -3857,8 +3993,8 @@ fn an_extended_service_that_fails_on_long_frames_is_repeated_once_on_shorter_one
         target.max_apdu = 55;
         target.passes = Some(passes);
 
-        let mut bounded =
-            path_apdu::Bounded::new(&mut target, &[], &catalog, &device(&catalog), crate::access::Tool::default());
+        let configured = device(&catalog);
+        let mut bounded = link_past(&mut target, &DIRECT, &catalog, &configured, crate::access::Tool::default());
         block_on(bounded.connect(false, &Credential::Plain)).expect("the device connects");
 
         let answer = block_on(bounded.read_memory(MemorySpace::Standard, 0x4000, 1, extended));
@@ -3925,18 +4061,8 @@ fn a_mask_that_leaves_its_management_style_to_the_device_has_it_read() {
     let mut target = Fake::new(0x0012);
     target.device_key = Some(TOOL_KEY);
 
-    let request = LoadRequest {
-        device: &configured,
-        master_data: &catalog,
-        options: DownloadOptions::APPLICATION,
-        access_key: None,
-        local: Domain::new(Medium::Tp1, None),
-        path: &DIRECT,
-        ip_routing: false,
-        local_address: None,
-    };
-    block_on(super::security::reach(&mut target, request, false, &Credential::secure(TOOL_KEY, None)))
-        .expect("the device holds the key");
+    let mut link = link_past(&mut target, &DIRECT, &catalog, &configured, crate::access::Tool::default());
+    block_on(link.reach(false, &Credential::secure(TOOL_KEY, None))).expect("the device holds the key");
 
     assert_eq!(target.calls, ["credential key 70", "connect", "read 0x115 1", "synchronize"]);
 
@@ -5448,7 +5574,7 @@ fn told_around_connections(
     rf: zweidraehte_ets_files::schema::RfCapabilities,
     multi_coupler: bool,
     tells_for_task: bool,
-    connect: impl FnOnce(&mut path_apdu::Bounded<'_, Fake>),
+    connect: impl FnOnce(&mut link::DeviceLink<'_, Fake>),
 ) -> Vec<String> {
     let catalog = catalog("", "");
     let mut device = device(&catalog);
@@ -5459,14 +5585,14 @@ fn told_around_connections(
     coupler.features.rf_multi = multi_coupler;
 
     let couplers = [coupler];
+    let path = CommunicationPath { couplers: couplers.to_vec() };
     let mut target = Fake::new(0x0012);
     target.rf_multi_couplers = multi_coupler;
 
-    let mut bounded =
-        path_apdu::Bounded::new(&mut target, &couplers, &catalog, &device, crate::access::Tool::along(&couplers));
+    let mut bounded = link_past(&mut target, &path, &catalog, &device, crate::access::Tool::along(&couplers));
 
     if !tells_for_task {
-        bounded = bounded.telling_per_connection_only();
+        bounded.tell_per_connection_only();
     }
 
     connect(&mut bounded);
@@ -5479,7 +5605,7 @@ fn told_around_connections(
 fn a_media_coupler_is_told_how_to_send_before_a_tasks_connections() {
     use zweidraehte_ets_files::schema::{RfCapabilities, RfReception, RfTransmission};
 
-    let connections = |bounded: &mut path_apdu::Bounded<'_, Fake>| {
+    let connections = |bounded: &mut link::DeviceLink<'_, Fake>| {
         // What a task asks without a transport connection, its own
         // connection, and one more.
         for connectionless in [true, false, false] {
@@ -5487,7 +5613,7 @@ fn a_media_coupler_is_told_how_to_send_before_a_tasks_connections() {
             block_on(bounded.disconnect()).expect("the connection closes");
         }
     };
-    let one = |bounded: &mut path_apdu::Bounded<'_, Fake>| {
+    let one = |bounded: &mut link::DeviceLink<'_, Fake>| {
         block_on(bounded.connect(false, &Credential::Plain)).map(|_| ()).unwrap_or(());
     };
 
@@ -5550,14 +5676,14 @@ fn the_tools_own_media_coupler_is_told_before_a_tasks_connection_to_a_wired_devi
         own.features.rf_multi = multi;
 
         let couplers = [own];
+        let path = CommunicationPath { couplers: couplers.to_vec() };
         let mut target = Fake::new(0x0012);
         target.rf_multi_couplers = multi;
 
-        let mut bounded =
-            path_apdu::Bounded::new(&mut target, &couplers, &catalog, &device, crate::access::Tool::along(&couplers));
+        let mut bounded = link_past(&mut target, &path, &catalog, &device, crate::access::Tool::along(&couplers));
 
         if !tells_for_task {
-            bounded = bounded.telling_per_connection_only();
+            bounded.tell_per_connection_only();
         }
 
         for connectionless in [true, false, false] {
@@ -5632,7 +5758,7 @@ fn an_unanswered_rf_multi_program_is_tried_once_more() {
         let mut target = Fake::new(0x0012);
         target.unanswered_connections = unanswered;
 
-        let mut bounded = path_apdu::Bounded::new(&mut target, &[], &catalog, device, crate::access::Tool::default());
+        let mut bounded = link_past(&mut target, &DIRECT, &catalog, device, crate::access::Tool::default());
         let first = block_on(bounded.connect(false, &Credential::Plain)).is_ok();
         drop(bounded);
         (first, target.calls.iter().filter(|call| *call == "connect").count())
@@ -5697,6 +5823,7 @@ fn an_rf_multi_type_is_set_in_the_frames_the_device_was_found_in() {
 fn no_media_coupler_is_told_where_none_carries_the_frames() {
     let catalog = catalog("", "");
     let couplers = [path_coupler(RF_COUPLER, Medium::Tp1, Medium::Rf, true)];
+    let path = CommunicationPath { couplers: couplers.to_vec() };
     let mut on_rf = device(&catalog);
     on_rf.topology.domain_address = Some(zweidraehte_project::DomainAddress::Rf([1, 2, 3, 4, 5, 6]));
 
@@ -5705,7 +5832,7 @@ fn no_media_coupler_is_told_where_none_carries_the_frames() {
 
     for (device, tool) in [(&on_rf, by_radio), (&device(&catalog), crate::access::Tool::default())] {
         let mut target = Fake::new(0x0012);
-        let mut bounded = path_apdu::Bounded::new(&mut target, &couplers, &catalog, device, tool);
+        let mut bounded = link_past(&mut target, &path, &catalog, device, tool);
         block_on(bounded.connect(false, &Credential::Plain)).expect("the device connects");
 
         assert_eq!(target.calls, ["credential plain", "connect"]);

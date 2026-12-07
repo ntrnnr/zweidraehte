@@ -6,7 +6,7 @@
 //! configured one. The second application (PEI program) is checked too,
 //! unless the product opts out.
 
-use super::{LoadError, LoadWarning, Target, read_resource};
+use super::{LoadError, LoadWarning, Target};
 use crate::access::DeviceManagement;
 use crate::profile::ResourceName;
 use crate::provider::{Application, Device};
@@ -31,15 +31,15 @@ pub(super) async fn eligibility<D: DeviceManagement>(
         return Ok(Err("the device has no application program to extend".into()));
     };
 
-    crate::build::identity::runs_on(target.profile, first)?;
+    crate::build::identity::runs_on(&target.profile, first)?;
 
-    if let Some(status) = read_resource(target, ResourceName::ApplicationLoadStatus, true).await?
+    if let Some(status) = target.named_resource(ResourceName::ApplicationLoadStatus, true).await?
         && status.first() != Some(&LOADED)
     {
         return Ok(Err(format!("the application's load state is {:02X}", status.first().copied().unwrap_or(0))));
     }
 
-    if let Some(reported) = read_resource(target, ResourceName::ApplicationId, true).await?
+    if let Some(reported) = target.named_resource(ResourceName::ApplicationId, true).await?
         && !same_program(&reported, first)
     {
         return Ok(Err(format!("the device holds application {}", hex(&reported))));
@@ -55,7 +55,7 @@ pub(super) async fn eligibility<D: DeviceManagement>(
         // An assigned second program must be loaded and be this one; a
         // failed read stops the download.
         Some(second) => {
-            if let Some(status) = read_resource(target, ResourceName::PeiprogLoadStatus, false).await?
+            if let Some(status) = target.named_resource(ResourceName::PeiprogLoadStatus, false).await?
                 && status.first() != Some(&LOADED)
             {
                 return Ok(Err(format!(
@@ -64,7 +64,7 @@ pub(super) async fn eligibility<D: DeviceManagement>(
                 )));
             }
 
-            if let Some(reported) = read_resource(target, ResourceName::PeiprogId, false).await?
+            if let Some(reported) = target.named_resource(ResourceName::PeiprogId, false).await?
                 && !same_program(&reported, second)
             {
                 return Ok(Err(format!("the device holds second application {}", hex(&reported))));
@@ -74,7 +74,7 @@ pub(super) async fn eligibility<D: DeviceManagement>(
         // slot in another state only when it identifies no program. A
         // failed status read is ignored.
         None => {
-            let status = match read_resource(target, ResourceName::PeiprogLoadStatus, true).await {
+            let status = match target.named_resource(ResourceName::PeiprogLoadStatus, true).await {
                 Ok(status) => status.and_then(|status| status.first().copied()),
                 Err(LoadError::Access(_)) => None,
                 Err(error) => return Err(error),
@@ -84,7 +84,7 @@ pub(super) async fn eligibility<D: DeviceManagement>(
                 None | Some(UNLOADED) => {}
                 Some(LOADED) => warnings.push(LoadWarning::UnassignedSecondApplicationLoaded),
                 Some(state) => {
-                    let id = read_resource(target, ResourceName::PeiprogId, true).await?;
+                    let id = target.named_resource(ResourceName::PeiprogId, true).await?;
 
                     if id.is_some_and(|id| id.iter().all(|byte| *byte == 0)) {
                         warnings.push(LoadWarning::UnassignedSecondApplicationState { state });

@@ -15,8 +15,8 @@ use zweidraehte_client::security::{Keyring, SecurityStore};
 use zweidraehte_download::path::{CommunicationPath, Domain};
 use zweidraehte_download::state::DeviceProgrammingState;
 use zweidraehte_download::{
-    AdjustedParameter, CompareRequest, Comparison, DeviceInfo, DownloadOptions, InfoRequest, LoadCallbacks,
-    LoadOutcome, LoadRequest, LoadStage, LoadWarning, ReadRequest, ResetRequest, UnloadRequest,
+    AdjustedParameter, Compare, Comparison, DeviceInfo, DeviceLink, DownloadOptions, Info, Load, LoadCallbacks,
+    LoadOutcome, LoadStage, LoadWarning, Read, Reset, TaskRequest, Unload,
 };
 use zweidraehte_ets_files::product::ProductData;
 use zweidraehte_ets_files::runtime::model::ParameterValue;
@@ -798,107 +798,37 @@ async fn run(
     // The tool's interface: its medium, and no domain yet (see `Interface`
     // above).
     let local = Domain::new(bus.medium().and_then(project_medium).unwrap_or(Medium::Tp1), None);
+    let request =
+        TaskRequest::new(&configured, &master_data, path).with_interface(local).with_access_key(planned.access_key());
+    let link = DeviceLink::new(&mut device, request);
 
+    // Every task leaves the same kind of outcome. A task that leaves the
+    // device as it found it gives the state back as it was, with what the
+    // device said of its association entries, which is kept for its
+    // offline builds; what it found is reported and changes nothing of
+    // the project.
     let outcome = match planned.task {
-        ProjectTask::Unload(options) => {
-            let request = UnloadRequest {
-                device: &configured,
-                master_data: &master_data,
-                options,
-                access_key: planned.access_key(),
-                path,
-                local: Some(local),
-            };
-            zweidraehte_download::unload_device(&mut device, &mut network, request, state, &mut callbacks).await
-        }
-        ProjectTask::Reset => {
-            let request = ResetRequest::new(&configured, &master_data, path).with_interface(local);
-            let reset = zweidraehte_download::reset_device(&mut device, request, &state).await;
-
-            // The device restarts with what it holds, so the state it
-            // started from is the state it is left in.
-            LoadOutcome {
-                state,
-                warnings: Vec::new(),
-                supplied_access_key: None,
-                supplied_fdsk: None,
-                coupler_lengths: reset.coupler_lengths,
-                result: reset.result,
-            }
-        }
+        ProjectTask::Unload(options) => link.perform(Unload::new(options, &mut network, &mut callbacks), state).await,
+        ProjectTask::Reset => link.perform(Reset, state).await,
         ProjectTask::Compare => {
-            let request = CompareRequest::new(&configured, &master_data, path).with_interface(local);
-            let compared = zweidraehte_download::compare_device(&mut device, request, &state).await;
+            let (outcome, found) = link.perform(Compare, state).await.split();
+            findings.comparison = found;
 
-            // What the device said of its association entries is kept for
-            // its offline builds; nothing else of the state changes.
-            let mut state = state;
-            state.association_entry_size = compared.association_entry_size.or(state.association_entry_size);
-
-            let result = match compared.result {
-                Ok(found) => {
-                    findings.comparison = Some(found);
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            };
-
-            // Nothing was written: the device is left as it was found.
-            LoadOutcome {
-                state,
-                warnings: Vec::new(),
-                supplied_access_key: None,
-                supplied_fdsk: None,
-                coupler_lengths: compared.coupler_lengths,
-                result,
-            }
+            outcome
         }
         ProjectTask::Info => {
-            let request = InfoRequest::new(&configured, &master_data, path).with_interface(local);
-            let asked = zweidraehte_download::device_info(&mut device, request, &state).await;
-            let mut state = state;
-            state.association_entry_size = asked.association_entry_size.or(state.association_entry_size);
+            let (outcome, found) = link.perform(Info, state).await.split();
+            findings.info = found;
 
-            let result = match asked.result {
-                Ok(found) => {
-                    findings.info = Some(found);
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            };
-
-            // Nothing was written here either.
-            LoadOutcome {
-                state,
-                warnings: Vec::new(),
-                supplied_access_key: None,
-                supplied_fdsk: None,
-                coupler_lengths: asked.coupler_lengths,
-                result,
-            }
+            outcome
         }
         ProjectTask::Read => {
-            let request = ReadRequest::new(&configured, &master_data, path).with_interface(local);
-            let read_out = zweidraehte_download::read_device(&mut device, request, &state).await;
+            let (outcome, read) = link.perform(Read, state).await.split();
 
-            let result = match read_out.result {
-                Ok(read) => {
-                    findings.adjusted = Some(read_parameters(product, &configured, read));
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            };
+            // What was read is the caller's to take over or to leave.
+            findings.adjusted = read.map(|read| read_parameters(product, &configured, read));
 
-            // Nor here: the project is not changed by what was read, which
-            // is the caller's to take over or to leave.
-            LoadOutcome {
-                state,
-                warnings: Vec::new(),
-                supplied_access_key: None,
-                supplied_fdsk: None,
-                coupler_lengths: read_out.coupler_lengths,
-                result,
-            }
+            outcome
         }
         ProjectTask::Update | ProjectTask::Load(_) => {
             // A known serial number finds the device unless its programming
@@ -909,17 +839,10 @@ async fn run(
                 planned.options
             };
 
-            let request = LoadRequest {
-                device: &configured,
-                master_data: &master_data,
-                options,
-                access_key: planned.access_key(),
-                local,
-                path,
-                ip_routing: bus.is_routing(),
-                local_address: Some(bus.assigned_address()),
-            };
-            zweidraehte_download::load_device(&mut device, &mut network, request, state, &mut callbacks).await
+            let load = Load::new(options, &mut network, &mut callbacks)
+                .over_routing(bus.is_routing())
+                .from_address(Some(bus.assigned_address()));
+            link.perform(load, state).await
         }
     };
 

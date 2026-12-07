@@ -10,7 +10,7 @@
 //! connections: a task's bounded access, or a procedure that is run
 //! without a task.
 
-use super::{AccessErrorKind, Credential, DeviceManagement, RfFrames, RfWay};
+use super::{AccessErrorKind, Credential, DeviceManagement, RfFrames, RfWay, ToolAccess};
 
 /// Fast-reception timeout requested on connection setup, in seconds. Each addressed
 /// frame restarts this timer, so it bounds the idle interval before the device
@@ -44,7 +44,24 @@ impl FastReception {
     /// Return false for a device without slow reception or when the first request
     /// went unanswered, even if the retry succeeds. [`Self::wake_through`] also
     /// selects the frame format on a configurable RF route.
-    pub(crate) async fn wake<D: DeviceManagement>(
+    pub(crate) async fn wake<D: DeviceManagement>(&self, device: &mut D, credential: &Credential) -> bool {
+        if !self.receives_slowly {
+            return false;
+        }
+
+        let first = device.keep_fast_reception(WHILE_CONNECTED_SECONDS, credential).await;
+        let unanswered = first.is_err_and(|error| error.kind == AccessErrorKind::Unanswered);
+
+        if unanswered {
+            let _ = device.keep_fast_reception(WHILE_CONNECTED_SECONDS, credential).await;
+        }
+
+        !unanswered
+    }
+
+    /// Run [`Self::wake`] through the RF route. Select the frame format for each
+    /// attempt and leave the path configured for Fast frames afterward.
+    pub(crate) async fn wake_through<D: ToolAccess>(
         &self,
         device: &mut D,
         credential: &Credential,
@@ -54,27 +71,22 @@ impl FastReception {
             return false;
         }
 
-        let way = way.filter(|way| way.wakes_through_the_way());
+        let Some(way) = way.filter(|way| way.wakes_through_the_way()) else {
+            return self.wake(device, credential).await;
+        };
 
-        if let Some(way) = way {
-            way.try_wake_in(device, RfFrames::Fast).await;
-        }
+        way.try_wake_in(device, RfFrames::Fast).await;
 
         let first = device.keep_fast_reception(WHILE_CONNECTED_SECONDS, credential).await;
         let unanswered = first.is_err_and(|error| error.kind == AccessErrorKind::Unanswered);
 
         if unanswered {
-            if let Some(way) = way {
-                way.try_wake_in(device, RfFrames::Slow).await;
-            }
+            way.try_wake_in(device, RfFrames::Slow).await;
 
             let _ = device.keep_fast_reception(WHILE_CONNECTED_SECONDS, credential).await;
         }
 
-        if let Some(way) = way {
-            way.try_wake_in(device, RfFrames::Fast).await;
-        }
-
+        way.try_wake_in(device, RfFrames::Fast).await;
         !unanswered
     }
 

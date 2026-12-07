@@ -42,11 +42,11 @@ pub use build::{Build, BuildError, BuildInput, OnlineFacts, build};
 pub use error::ImageError;
 pub use image::{Image, Segment};
 pub use load::{
-    AddressLoad, AdjustedParameter, ApduRestriction, CompareRequest, Comparison, CouplerKind, DeviceInfo, Difference,
-    DifferentialRecord, DownloadStamp, InfoItem, InfoRequest, InfoSection, InfoValue, LoadCallbacks, LoadError,
-    LoadOutcome, LoadRequest, LoadStage, LoadWarning, NoCallbacks, ObjectFlags, ObjectStamp, PROGRAMMING_MODE_WAIT,
-    ProgrammingModeWait, ReadRequest, Replacement, ResetRequest, SecuredServiceFamily, SegmentStamp, TaskOutcome,
-    UnloadRequest, compare_device, device_info, load_device, read_device, reset_device, unload_device,
+    AddressLoad, AdjustedParameter, ApduRestriction, Compare, Comparison, CouplerKind, DeviceInfo, DeviceLink,
+    DeviceTask, Difference, DifferentialRecord, DownloadStamp, Info, InfoItem, InfoSection, InfoValue, Load,
+    LoadCallbacks, LoadError, LoadOutcome, LoadStage, LoadWarning, NoCallbacks, ObjectFlags, ObjectStamp,
+    PROGRAMMING_MODE_WAIT, ProgrammingModeWait, Read, Record, Replacement, Reset, SecuredServiceFamily, SegmentStamp,
+    TaskOutcome, TaskRequest, Unload,
 };
 pub use location::{AddressSpace, ImageRange, PROPERTY_COUNT_START, ResourceLocation};
 pub use options::{AppliesTo, DownloadOptions, UnknownAppliesTo};

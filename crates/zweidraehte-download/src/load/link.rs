@@ -1,48 +1,40 @@
-//! How long a frame the path to a device carries.
+//! Device access and route limits shared by programming tasks.
 //!
-//! A connection's APDU length is the interface's and the device's own. A
-//! coupler on the way may pass on less, so a connection above a standard
-//! frame is bounded by every coupler between the tool and the device. Each
-//! is asked once per task, over a connection of its own, for the routing
-//! APDU length its router object reports.
+//! [`DeviceLink::perform`] runs a task. [`DeviceLink::open`] creates a target with
+//! its management connection, mask profile and effective transfer limits. The link
+//! also manages fast-reception windows for slow RF Multi receivers
+//! ([`FastReception`]).
 //!
-//! [`Bounded`] wraps a task's device access and applies the bound to every
-//! connection the task opens, so no stage has to remember it.
+//! A connection starts with the APDU limit supported by the interface and target.
+//! For extended frames, each intervening coupler can impose a smaller routing limit.
+//! Reuse known limits from [`PathCoupler::routing_apdu`], query previously unknown
+//! couplers, and apply the smallest limit to each connection. Return new
+//! observations in [`super::LoadOutcome::coupler_lengths`] so later tasks can reuse
+//! them.
 //!
-//! The same wrapper keeps a device that receives slowly in RF Multi
-//! listening around each connection ([`FastReception`]).
-//!
-//! A connection of long frames may still turn out to carry less than it
-//! was opened for: something on the way drops what it cannot pass on, and
-//! the tool sees its request go unanswered. An extended memory or property
-//! service that fails so is therefore repeated once over frames of
-//! [`FALLBACK_APDU`], which the connection then keeps.
-//!
-//! A coupler is asked once and for all, not once per task: what it
-//! reports goes back to the caller ([`super::LoadOutcome::coupler_lengths`]),
-//! who keeps it with the coupler and hands it in again
-//! ([`PathCoupler::routing_apdu`]), together with what a coupler's product
-//! declares. The tasks that record nothing else report the same
-//! ([`super::TaskOutcome::coupler_lengths`]).
+//! An unanswered extended memory or property transfer may indicate that a coupler
+//! dropped an oversized frame. Retry once with [`FALLBACK_APDU`] and retain that
+//! reduced limit for the connection.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use zweidraehte_ets_files::MasterData;
 use zweidraehte_proto::address::IndividualAddress;
 
+use super::task::TaskRequest;
 use crate::access::{
-    AccessError, AccessErrorKind, AccessResult, ConnectionFacts, Credential, DeviceManagement, FastReception,
-    MemorySpace, ObjectSelector, PropertyDescription, RfFrames, RfWay, Tool,
+    AccessError, AccessErrorKind, AccessResult, ConnectionFacts, CouplerAccess, Credential, DeviceManagement,
+    FastReception, InterfaceControl, MemorySpace, ObjectSelector, PropertyDescription, RfFrames, RfWay, Tool,
+    ToolAccess,
 };
 use crate::interp::{PropertyTypes, Session, Target};
 use crate::path::PathCoupler;
-use crate::profile::{DeviceProfile, ResourceName};
-use crate::provider::Device;
+use crate::profile::DeviceProfile;
 
 /// The APDU length of a standard frame, which every coupler passes on.
-const STANDARD_APDU: u16 = 15;
+pub(super) const STANDARD_APDU: u16 = 15;
 /// The longest APDU an extended frame carries.
-const LONGEST_APDU: u16 = 254;
+pub(super) const LONGEST_APDU: u16 = 254;
 /// The APDU of a property write that carries one 16-octet key: the
 /// service's five octets and the key.
 const KEY_WRITE_APDU: u16 = 5 + 16;
@@ -76,24 +68,30 @@ impl std::fmt::Display for ApduRestriction {
     }
 }
 
+/// The device object's serial number property.
+const SERIAL_NUMBER: u16 = 11;
+
 /// The APDU length a connection of longer frames falls back to when an
 /// extended service fails on it.
 const FALLBACK_APDU: u16 = 40;
-
-/// The device object's manufacturer identifier and maximum APDU length.
-const MANUFACTURER_ID: u16 = 12;
-const MAX_APDU_LENGTH: u16 = 56;
 
 // ================================================================================
 // A device access whose connections are bounded by the path
 // ================================================================================
 
-/// A device access that bounds each connection it opens by what the
-/// couplers on the way to the device pass on.
-pub(super) struct Bounded<'a, D> {
+/// Management access to one device through a route. Each connection observes the
+/// APDU limits of the intervening couplers. The link implements the same
+/// device-access interface as its underlying transport.
+pub struct DeviceLink<'a, D> {
     inner: &'a mut D,
+    /// The device the link leads to and how the tool reaches it.
+    request: TaskRequest<'a>,
+    /// The couplers still on the way: the request's, until the tool
+    /// connects to the device itself.
     couplers: &'a [PathCoupler],
-    master_data: &'a MasterData,
+    /// Master Data's property types, built when the first target needs
+    /// them and shared by every target of the task.
+    property_types: Option<Arc<PropertyTypes>>,
     /// Additional upper bound on APDU size, applied even when the route supports
     /// longer frames.
     ceiling: Option<u16>,
@@ -126,19 +124,25 @@ pub(super) struct Bounded<'a, D> {
     tells_for_task: bool,
 }
 
-impl<'a, D: DeviceManagement> Bounded<'a, D> {
-    pub(super) fn new(
-        inner: &'a mut D,
-        couplers: &'a [PathCoupler],
-        master_data: &'a MasterData,
-        device: &Device,
-        tool: Tool,
-    ) -> Self {
+impl<'a, D: ToolAccess> DeviceLink<'a, D> {
+    /// Create a device link from the target and route in `request` and the
+    /// management services in `device`.
+    pub fn new(device: &'a mut D, request: TaskRequest<'a>) -> Self {
+        Self::with_tool(device, request, Tool::of(request.local, &request.path.couplers))
+    }
+
+    /// The same way for a tool that is what `tool` says. Whether its
+    /// interface is an RF Multi one the interface says itself.
+    pub(super) fn with_tool(inner: &'a mut D, request: TaskRequest<'a>, tool: Tool) -> Self {
         let tool = Tool { multi: inner.rf_multi_interface(), ..tool };
+        let device = request.device;
+        let couplers = &request.path.couplers[..];
+
         Self {
             inner,
+            request,
             couplers,
-            master_data,
+            property_types: None,
             // The project's ceiling for the device holds whatever the
             // path carries.
             ceiling: device.max_apdu,
@@ -162,12 +166,34 @@ impl<'a, D: DeviceManagement> Bounded<'a, D> {
         }
     }
 
-    /// A task that tells a media coupler only what each of its
-    /// connections tells it: a comparison, which reads a device as the
-    /// load before it left the coupler.
-    pub(super) fn telling_per_connection_only(mut self) -> Self {
+    /// The device the link leads to, and how the tool reaches it.
+    pub(super) fn request(&self) -> TaskRequest<'a> {
+        self.request
+    }
+
+    /// The tool is what `tool` says, for a task that knows more of it
+    /// than the request does. Said before the first connection: the way
+    /// starts over.
+    pub(super) fn use_tool(&mut self, tool: Tool) {
+        let tool = Tool { multi: self.inner.rf_multi_interface(), ..tool };
+
+        self.way = RfWay::new(self.couplers, self.request.device, tool);
+    }
+
+    /// Apply product-specific communication quirks before the first bus request.
+    /// Apply mask-dependent quirks later, once [`Target::new`] has identified the
+    /// device.
+    pub(super) async fn prepare_bus(&mut self, quirks: &crate::QuirkSet) {
+        if quirks.applies(crate::Quirk::UnacknowledgedFramesAccepted) {
+            self.inner.accept_unacknowledged_frames().await;
+        }
+    }
+
+    /// The task tells a media coupler only what each of its connections
+    /// tells it: a comparison, which reads a device as the load before it
+    /// left the coupler.
+    pub(super) fn tell_per_connection_only(&mut self) {
         self.tells_for_task = false;
-        self
     }
 
     /// The device was made an RF Multi device ([`RfWay::made_multi`]).
@@ -188,7 +214,7 @@ impl<'a, D: DeviceManagement> Bounded<'a, D> {
     /// Open a connection with `credential`. Use `known_by` to wake a slow receiver
     /// first. A secure device can require its key for the wake request even when the
     /// subsequent connection uses plaintext.
-    async fn open(
+    async fn open_connection(
         &mut self,
         connectionless: bool,
         credential: &Credential,
@@ -205,7 +231,7 @@ impl<'a, D: DeviceManagement> Bounded<'a, D> {
 
         // A slow receiver that heard the command in fast frames is then
         // spoken to fast.
-        if self.reception.wake(self.inner, known_by, self.bound.then_some(&self.way)).await
+        if self.reception.wake_through(self.inner, known_by, self.bound.then_some(&self.way)).await
             && frames == Some(RfFrames::Slow)
         {
             frames = Some(RfFrames::Fast);
@@ -238,10 +264,130 @@ impl<'a, D: DeviceManagement> Bounded<'a, D> {
         Ok(facts)
     }
 
+    // ================================================================================
+    // Before the mask is known
+    // ================================================================================
+
+    /// Ask the device behind the fresh connection `facts` describes how it is
+    /// managed, for a connection that has no profile of the device at hand
+    /// ([`crate::interp::management_style`]). Every connection to a device
+    /// whose mask leaves the style to it asks, whatever it is opened for.
+    ///
+    /// Returns the profile the descriptor names, for what else such a
+    /// connection owes the device.
+    pub(super) async fn ask_management_style(&mut self, facts: ConnectionFacts) -> Option<DeviceProfile> {
+        // A mask version that needs more than its descriptor to be told apart
+        // names no style of its own.
+        if facts.descriptor & 0x0FFF == 0x0300 {
+            return None;
+        }
+
+        let mask = format!("MV-{:04X}", facts.descriptor);
+        let profile = crate::build::device_profile(self.request.master_data, &mask, self.request.device).ok()?;
+        crate::interp::management_style(self, &profile, facts.max_apdu).await;
+
+        Some(profile)
+    }
+
+    /// The device object's serial number, where the device has one. Security
+    /// reconciliation reads it before the mask is known; later stages read the
+    /// mask's serial-number resource.
+    pub(super) async fn device_object_serial(&mut self) -> Result<Option<[u8; 6]>, super::LoadError> {
+        match self.read_property(ObjectSelector::Index(0), SERIAL_NUMBER, 1, 1, 6).await {
+            Ok(bytes) => Ok(bytes.try_into().ok()),
+            Err(error) if matches!(error.kind, AccessErrorKind::ResourceUnavailable | AccessErrorKind::ValueVoid) => {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    // ================================================================================
+    // From a connection to a known device
+    // ================================================================================
+
+    /// Master Data's property types.
+    pub(super) fn property_types(&mut self) -> Arc<PropertyTypes> {
+        let master_data = self.request.master_data;
+
+        self.property_types.get_or_insert_with(|| Arc::new(PropertyTypes::from_master_data(master_data))).clone()
+    }
+
+    /// The profile of the device the fresh connection `facts` describes
+    /// reached: its exact mask is asked for, and Master Data and the
+    /// configured device's program say what that mask can do.
+    ///
+    /// # Errors
+    ///
+    /// A failed read of the mask's variant, and [`LoadError::Profile`]
+    /// where Master Data holds no profile for the mask.
+    ///
+    /// [`LoadError::Profile`]: super::LoadError::Profile
+    pub(super) async fn identify(&mut self, facts: ConnectionFacts) -> Result<DeviceProfile, super::LoadError> {
+        let mask = crate::interp::device_mask_id(self, facts).await?;
+
+        crate::build::device_profile(self.request.master_data, &mask, self.request.device)
+            .map_err(|source| super::LoadError::Profile { mask, source })
+    }
+
+    /// The target a task works on, from the connection `facts` describes
+    /// to a device of `profile`. The device is asked how it is managed
+    /// where its mask leaves that to it, and a secured `session` agrees on
+    /// its sequence number, in that order: the question is asked in plain.
+    pub(super) async fn settle(
+        &mut self,
+        facts: ConnectionFacts,
+        profile: DeviceProfile,
+        session: Session,
+    ) -> Result<Target<'_, Self>, super::LoadError> {
+        let management_style = crate::interp::management_style(self, &profile, facts.max_apdu).await;
+
+        if session.is_secure() {
+            self.synchronize().await?;
+        }
+
+        Ok(self.adopt(facts, profile, session.managed(management_style)))
+    }
+
+    /// Construct a target from the open connection, its reported capabilities and
+    /// the resolved device profile.
+    pub(super) fn adopt(
+        &mut self,
+        facts: ConnectionFacts,
+        profile: DeviceProfile,
+        mut session: Session,
+    ) -> Target<'_, Self> {
+        session.connected(facts);
+
+        let property_types = self.property_types();
+
+        Target::new(self, profile, property_types, session)
+    }
+
+    /// Connect to the device as `session` is secured, identify it and hand
+    /// back the target a task works on ([`Self::identify`],
+    /// [`Self::settle`]).
+    ///
+    /// # Errors
+    ///
+    /// The step that failed, with what the connection reported where it
+    /// stood by then: a task records the frame length it carried whatever
+    /// became of it afterwards.
+    pub(super) async fn open(&mut self, session: Session) -> Result<Target<'_, Self>, OpenFailure> {
+        let facts = self
+            .connect(false, session.credential())
+            .await
+            .map_err(|error| OpenFailure { error: error.into(), connected: None })?;
+        let failed = |error| OpenFailure { error, connected: Some(facts) };
+        let profile = self.identify(facts).await.map_err(failed)?;
+
+        self.settle(facts, profile, session).await.map_err(failed)
+    }
+
     /// Open a plain connection without a transport connection to a device
     /// that holds the key of `known_by`.
     pub(super) async fn connect_in_plain(&mut self, known_by: &Credential) -> AccessResult<ConnectionFacts> {
-        self.open(true, &Credential::Plain, known_by).await
+        self.open_connection(true, &Credential::Plain, known_by).await
     }
 
     /// Leave a slow receiver awake as it is when the open connection is
@@ -371,98 +517,36 @@ impl<'a, D: DeviceManagement> Bounded<'a, D> {
     /// as its bare mask describes it.
     async fn coupler_length(&mut self, facts: ConnectionFacts) -> AccessResult<u16> {
         let mask = format!("MV-{:04X}", facts.descriptor);
-        let profile = DeviceProfile::from_master_data(self.master_data, &mask, 0, Vec::new())
+        let profile = DeviceProfile::from_master_data(self.request.master_data, &mask, 0, Vec::new())
             .map_err(|error| AccessError::new(AccessErrorKind::Failed, format!("profile of mask {mask}: {error}")))?;
-        let property_types = PropertyTypes::from_master_data(self.master_data);
+        let property_types = self.property_types();
 
         let mut session = Session::new(Credential::Plain);
         session.connected(facts);
 
         let mut access = Coupler(&mut *self.inner);
-        let mut target = Target::new(&mut access, &profile, &property_types, session);
-        routing_apdu_length(&mut target, facts.descriptor, true).await
+        let mut target = Target::new(&mut access, profile, property_types, session);
+        target.routing_apdu_length(facts.descriptor, true).await
+    }
+}
+
+/// A connection that did not become a target ([`DeviceLink::open`]).
+#[derive(Debug)]
+pub(super) struct OpenFailure {
+    pub(super) error: super::LoadError,
+    /// Capabilities reported by the connection, or `None` if it never opened.
+    pub(super) connected: Option<ConnectionFacts>,
+}
+
+impl From<OpenFailure> for super::LoadError {
+    fn from(failure: OpenFailure) -> Self {
+        failure.error
     }
 }
 
 // ================================================================================
 // What a coupler passes on
 // ================================================================================
-
-/// The routing APDU length the coupler behind `target` reports.
-///
-/// The TP1 line-coupler masks 0900, 0910, 0911 and 1900 pass standard
-/// frames and are not asked. Any other coupler is asked for its mask's
-/// routing-length resource (the router object's PID 58). One that does not
-/// have it, or whose mask names none and which is asked `in_any_case`, is
-/// asked for the device object's own APDU length instead; one that has
-/// neither passes standard frames. A length outside 15..=254 is none.
-pub(super) async fn routing_apdu_length<D: DeviceManagement>(
-    target: &mut Target<'_, D>,
-    descriptor: u16,
-    in_any_case: bool,
-) -> AccessResult<u16> {
-    if matches!(descriptor, 0x0900 | 0x0910 | 0x0911 | 0x1900) {
-        return Ok(STANDARD_APDU);
-    }
-
-    // The routing length, where the mask places it.
-    let resource = target.profile.remote_resource(ResourceName::MaxRoutingApduLength);
-
-    let located = resource.and_then(|resource| Some((resource.location?, resource.length)));
-    if located.is_none() && !in_any_case {
-        return Ok(STANDARD_APDU);
-    }
-
-    let mut reported = None;
-
-    if let Some((location, length)) = located {
-        match target.read_resource(&location, length).await {
-            Ok(bytes) => reported = Some(bytes),
-            Err(error) if absent(error.kind) => {}
-            Err(error) => return Err(error),
-        }
-    }
-
-    // Else the device object's own length.
-    let reported = match reported {
-        Some(reported) => reported,
-        None => match target.device.read_property(ObjectSelector::Index(0), MAX_APDU_LENGTH, 1, 1, 2).await {
-            Ok(bytes) => bytes,
-            Err(error) if absent(error.kind) => return Ok(STANDARD_APDU),
-            Err(error) => return Err(error),
-        },
-    };
-
-    let mut length = match reported[..] {
-        [single] => u16::from(single),
-        [high, low, ..] => u16::from_be_bytes([high, low]),
-        [] => STANDARD_APDU,
-    };
-
-    // Line couplers of mask 0912 from manufacturer 0002 report 255 and
-    // pass 56 octets.
-    if length == 255 && descriptor == 0x0912 {
-        let manufacturer = target.device.read_property(ObjectSelector::Index(0), MANUFACTURER_ID, 1, 1, 2).await;
-
-        if matches!(manufacturer.as_deref(), Ok([0, 2])) {
-            length = 56;
-        }
-    }
-
-    Ok(if (STANDARD_APDU..=LONGEST_APDU).contains(&length) { length } else { STANDARD_APDU })
-}
-
-/// Whether the error represents an unavailable or denied resource that the caller
-/// may skip.
-fn absent(kind: AccessErrorKind) -> bool {
-    matches!(
-        kind,
-        AccessErrorKind::ResourceUnavailable
-            | AccessErrorKind::ValueVoid
-            | AccessErrorKind::WriteProtected
-            | AccessErrorKind::ResourceNotFound
-    )
-}
 
 /// Management adapter restricted to the coupler services needed to read its routing
 /// APDU limit.
@@ -472,7 +556,7 @@ fn not_on_a_coupler<T>() -> AccessResult<T> {
     Err(AccessError::new(AccessErrorKind::Failed, "a coupler on the way is only asked for its properties"))
 }
 
-impl<D: DeviceManagement> DeviceManagement for Coupler<'_, D> {
+impl<D: ToolAccess> DeviceManagement for Coupler<'_, D> {
     async fn connect(&mut self, _connectionless: bool, _credential: &Credential) -> AccessResult<ConnectionFacts> {
         not_on_a_coupler()
     }
@@ -532,15 +616,6 @@ impl<D: DeviceManagement> DeviceManagement for Coupler<'_, D> {
         not_on_a_coupler()
     }
 
-    async fn set_rf_coupler_frames(
-        &mut self,
-        _: IndividualAddress,
-        _: Option<RfFrames>,
-        _: Option<RfFrames>,
-    ) -> AccessResult<()> {
-        not_on_a_coupler()
-    }
-
     async fn keep_fast_reception(&mut self, _: u8, _: &Credential) -> AccessResult<()> {
         not_on_a_coupler()
     }
@@ -578,9 +653,9 @@ impl<D: DeviceManagement> DeviceManagement for Coupler<'_, D> {
 // The bounded access is the device's access
 // ================================================================================
 
-impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
+impl<D: ToolAccess> DeviceManagement for DeviceLink<'_, D> {
     async fn connect(&mut self, connectionless: bool, credential: &Credential) -> AccessResult<ConnectionFacts> {
-        self.open(connectionless, credential, credential).await
+        self.open_connection(connectionless, credential, credential).await
     }
 
     async fn disconnect(&mut self) -> AccessResult<()> {
@@ -698,15 +773,6 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
         self.inner.keep_fast_reception(seconds, credential).await
     }
 
-    async fn set_rf_coupler_frames(
-        &mut self,
-        coupler: IndividualAddress,
-        unicast: Option<RfFrames>,
-        broadcast: Option<RfFrames>,
-    ) -> AccessResult<()> {
-        self.inner.set_rf_coupler_frames(coupler, unicast, broadcast).await
-    }
-
     async fn restart(&mut self) -> AccessResult<()> {
         self.inner.restart().await
     }
@@ -735,14 +801,6 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
         self.inner.delay(milliseconds).await;
     }
 
-    fn interface_apdu(&self) -> u16 {
-        self.inner.interface_apdu()
-    }
-
-    fn interface_address(&self) -> Option<IndividualAddress> {
-        self.inner.interface_address()
-    }
-
     async fn switch_to_direct(&mut self, serial: [u8; 6], credential: &Credential) -> bool {
         let switched = self.inner.switch_to_direct(serial, credential).await;
 
@@ -752,14 +810,6 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
         }
 
         switched
-    }
-
-    fn rf_multi_interface(&self) -> bool {
-        self.inner.rf_multi_interface()
-    }
-
-    async fn set_interface_frames(&mut self, frames: RfFrames) -> AccessResult<()> {
-        self.inner.set_interface_frames(frames).await
     }
 
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
@@ -773,6 +823,35 @@ impl<D: DeviceManagement> DeviceManagement for Bounded<'_, D> {
 
     async fn accept_unacknowledged_frames(&mut self) {
         self.inner.accept_unacknowledged_frames().await;
+    }
+}
+
+impl<D: ToolAccess> InterfaceControl for DeviceLink<'_, D> {
+    fn interface_apdu(&self) -> u16 {
+        self.inner.interface_apdu()
+    }
+
+    fn interface_address(&self) -> Option<IndividualAddress> {
+        self.inner.interface_address()
+    }
+
+    fn rf_multi_interface(&self) -> bool {
+        self.inner.rf_multi_interface()
+    }
+
+    async fn set_interface_frames(&mut self, frames: RfFrames) -> AccessResult<()> {
+        self.inner.set_interface_frames(frames).await
+    }
+}
+
+impl<D: ToolAccess> CouplerAccess for DeviceLink<'_, D> {
+    async fn set_rf_coupler_frames(
+        &mut self,
+        coupler: IndividualAddress,
+        unicast: Option<RfFrames>,
+        broadcast: Option<RfFrames>,
+    ) -> AccessResult<()> {
+        self.inner.set_rf_coupler_frames(coupler, unicast, broadcast).await
     }
 
     async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {

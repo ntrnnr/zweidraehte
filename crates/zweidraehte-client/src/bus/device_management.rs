@@ -8,8 +8,8 @@
 use std::time::Duration;
 
 use zweidraehte_download::access::{
-    AccessError, AccessErrorKind, AccessResult, ConnectionFacts, Credential, DeviceManagement, MemorySpace as Space,
-    ObjectSelector, PropertyDescription as Description, RfFrames,
+    AccessError, AccessErrorKind, AccessResult, ConnectionFacts, CouplerAccess, Credential, DeviceManagement,
+    InterfaceControl, MemorySpace as Space, ObjectSelector, PropertyDescription as Description, RfFrames,
 };
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::device::MaskFamily;
@@ -514,14 +514,6 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         self.close_link().await.map_err(access_error)
     }
 
-    fn interface_apdu(&self) -> u16 {
-        self.bus.max_apdu().min(LONGEST_APDU)
-    }
-
-    fn interface_address(&self) -> Option<IndividualAddress> {
-        Some(self.bus.assigned_address())
-    }
-
     async fn switch_to_direct(&mut self, serial: [u8; 6], credential: &Credential) -> bool {
         let Some(switch) = self.direct.take() else { return false };
 
@@ -565,30 +557,6 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         self.bus.accept_unacknowledged(self.address).await;
     }
 
-    fn rf_multi_interface(&self) -> bool {
-        self.bus.is_rf_multi()
-    }
-
-    /// Set the frame format for subsequent transmissions on an RF Multi interface
-    /// ([`KnxBus::set_rf_multi_frames`]). Other interfaces continue using RF Ready
-    /// frames.
-    async fn set_interface_frames(&mut self, frames: RfFrames) -> AccessResult<()> {
-        if !self.bus.is_rf_multi() {
-            return Ok(());
-        }
-
-        let frames = match frames {
-            RfFrames::Ready => crate::bus::RfMultiFrames::Ready,
-            RfFrames::Fast => crate::bus::RfMultiFrames::Fast,
-            RfFrames::Slow => crate::bus::RfMultiFrames::Slow,
-        };
-
-        self.bus
-            .set_rf_multi_frames(Some(frames))
-            .await
-            .map_err(|error| AccessError::new(AccessErrorKind::Failed, error.to_string()))
-    }
-
     fn envelope(&self) -> u16 {
         self.envelope
     }
@@ -599,44 +567,8 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         self.max_apdu
     }
 
-    /// Probe the coupler with an individually addressed, connectionless descriptor
-    /// read. This leaves the bus's transport connection available for the target
-    /// device.
-    async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {
-        self.keep_registered().await;
-        let descriptor =
-            self.bus.network_management().device_descriptor_read(coupler, 0).await.map_err(access_error)?;
-
-        let [high, low, ..] = descriptor[..] else {
-            return Err(AccessError::new(AccessErrorKind::Failed, "device descriptor 0 is shorter than two octets"));
-        };
-
-        self.coupler = Some(coupler);
-
-        Ok(ConnectionFacts { descriptor: u16::from_be_bytes([high, low]), max_apdu: SHORT_FRAME_APDU })
-    }
-
-    async fn read_coupler_property(
-        &mut self,
-        object: ObjectSelector,
-        pid: u16,
-        start: u16,
-        count: u16,
-        _element_size: u16,
-    ) -> AccessResult<Vec<u8>> {
-        let coupler =
-            self.coupler.ok_or_else(|| AccessError::new(AccessErrorKind::Failed, "no coupler is being asked"))?;
-        let property = property_address(object, pid)?;
-        self.bus.network_management().property_read(coupler, property, start, count).await.map_err(access_error)
-    }
-
     // TODO: read a coupler's property descriptions. Without them a
     // property Master Data does not type is read as untyped.
-
-    async fn disconnect_coupler(&mut self) -> AccessResult<()> {
-        self.coupler = None;
-        Ok(())
-    }
 
     fn is_connected(&self) -> bool {
         !matches!(self.link, Link::Closed)
@@ -955,6 +887,90 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         }
     }
 
+    async fn restart(&mut self) -> AccessResult<()> {
+        self.connection()?.restart().await.map_err(access_error)
+    }
+
+    async fn master_reset(&mut self, erase_code: u8, channel: u8) -> AccessResult<u16> {
+        self.keep_registered().await;
+        let acknowledgement =
+            self.connection()?.master_reset(EraseCode::from(erase_code), channel).await.map_err(access_error)?;
+
+        Ok(u16::try_from(acknowledgement.process_time.as_secs()).unwrap_or(u16::MAX))
+    }
+
+    async fn authorize(&mut self, key: u32) -> AccessResult<u8> {
+        self.keep_registered().await;
+        self.connection()?.authorize(&key.to_be_bytes()).await.map_err(access_error)
+    }
+
+    async fn write_tool_key(&mut self, key: [u8; 16]) -> AccessResult<()> {
+        if self.is_connectionless() {
+            return self.bus.network_management().write_tool_key(self.address, key).await.map_err(access_error);
+        }
+
+        self.connection()?.write_tool_key(key).await.map_err(access_error)
+    }
+
+    async fn write_key(&mut self, level: u8, key: u32) -> AccessResult<u8> {
+        let confirmed = self.connection()?.key_write(level, &key.to_be_bytes()).await.map_err(access_error)?;
+        if confirmed == 0xFF {
+            return Err(AccessError::new(
+                AccessErrorKind::WriteProtected,
+                format!("the device refused the key of level {level}"),
+            ));
+        }
+
+        Ok(confirmed)
+    }
+
+    async fn read_adc(&mut self, channel: u8, count: u8) -> AccessResult<u16> {
+        self.keep_registered().await;
+        self.connection()?.adc_read(channel, count).await.map_err(access_error)
+    }
+
+    async fn delay(&mut self, milliseconds: u32) {
+        // A wait is where a registration runs out unnoticed.
+        self.keep_registered().await;
+        tokio::time::sleep(Duration::from_millis(u64::from(milliseconds))).await;
+    }
+}
+
+impl InterfaceControl for BusDeviceManagement<'_> {
+    fn interface_apdu(&self) -> u16 {
+        self.bus.max_apdu().min(LONGEST_APDU)
+    }
+
+    fn interface_address(&self) -> Option<IndividualAddress> {
+        Some(self.bus.assigned_address())
+    }
+
+    fn rf_multi_interface(&self) -> bool {
+        self.bus.is_rf_multi()
+    }
+
+    /// Set the frame format for subsequent transmissions on an RF Multi interface
+    /// ([`KnxBus::set_rf_multi_frames`]). Other interfaces continue using RF Ready
+    /// frames.
+    async fn set_interface_frames(&mut self, frames: RfFrames) -> AccessResult<()> {
+        if !self.bus.is_rf_multi() {
+            return Ok(());
+        }
+
+        let frames = match frames {
+            RfFrames::Ready => crate::bus::RfMultiFrames::Ready,
+            RfFrames::Fast => crate::bus::RfMultiFrames::Fast,
+            RfFrames::Slow => crate::bus::RfMultiFrames::Slow,
+        };
+
+        self.bus
+            .set_rf_multi_frames(Some(frames))
+            .await
+            .map_err(|error| AccessError::new(AccessErrorKind::Failed, error.to_string()))
+    }
+}
+
+impl CouplerAccess for BusDeviceManagement<'_> {
     /// Set the RF coupler mode with a connectionless function-property command on
     /// its router object. The payload contains a reserved byte, service 00h (write
     /// mode), and a mode byte. Bits 0–2 select fast, slow, and RF Ready
@@ -1027,52 +1043,40 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         Ok(())
     }
 
-    async fn restart(&mut self) -> AccessResult<()> {
-        self.connection()?.restart().await.map_err(access_error)
-    }
-
-    async fn master_reset(&mut self, erase_code: u8, channel: u8) -> AccessResult<u16> {
+    /// Probe the coupler with an individually addressed, connectionless descriptor
+    /// read. This leaves the bus's transport connection available for the target
+    /// device.
+    async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {
         self.keep_registered().await;
-        let acknowledgement =
-            self.connection()?.master_reset(EraseCode::from(erase_code), channel).await.map_err(access_error)?;
+        let descriptor =
+            self.bus.network_management().device_descriptor_read(coupler, 0).await.map_err(access_error)?;
 
-        Ok(u16::try_from(acknowledgement.process_time.as_secs()).unwrap_or(u16::MAX))
+        let [high, low, ..] = descriptor[..] else {
+            return Err(AccessError::new(AccessErrorKind::Failed, "device descriptor 0 is shorter than two octets"));
+        };
+
+        self.coupler = Some(coupler);
+
+        Ok(ConnectionFacts { descriptor: u16::from_be_bytes([high, low]), max_apdu: SHORT_FRAME_APDU })
     }
 
-    async fn authorize(&mut self, key: u32) -> AccessResult<u8> {
-        self.keep_registered().await;
-        self.connection()?.authorize(&key.to_be_bytes()).await.map_err(access_error)
+    async fn read_coupler_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        start: u16,
+        count: u16,
+        _element_size: u16,
+    ) -> AccessResult<Vec<u8>> {
+        let coupler =
+            self.coupler.ok_or_else(|| AccessError::new(AccessErrorKind::Failed, "no coupler is being asked"))?;
+        let property = property_address(object, pid)?;
+        self.bus.network_management().property_read(coupler, property, start, count).await.map_err(access_error)
     }
 
-    async fn write_tool_key(&mut self, key: [u8; 16]) -> AccessResult<()> {
-        if self.is_connectionless() {
-            return self.bus.network_management().write_tool_key(self.address, key).await.map_err(access_error);
-        }
-
-        self.connection()?.write_tool_key(key).await.map_err(access_error)
-    }
-
-    async fn write_key(&mut self, level: u8, key: u32) -> AccessResult<u8> {
-        let confirmed = self.connection()?.key_write(level, &key.to_be_bytes()).await.map_err(access_error)?;
-        if confirmed == 0xFF {
-            return Err(AccessError::new(
-                AccessErrorKind::WriteProtected,
-                format!("the device refused the key of level {level}"),
-            ));
-        }
-
-        Ok(confirmed)
-    }
-
-    async fn read_adc(&mut self, channel: u8, count: u8) -> AccessResult<u16> {
-        self.keep_registered().await;
-        self.connection()?.adc_read(channel, count).await.map_err(access_error)
-    }
-
-    async fn delay(&mut self, milliseconds: u32) {
-        // A wait is where a registration runs out unnoticed.
-        self.keep_registered().await;
-        tokio::time::sleep(Duration::from_millis(u64::from(milliseconds))).await;
+    async fn disconnect_coupler(&mut self) -> AccessResult<()> {
+        self.coupler = None;
+        Ok(())
     }
 }
 

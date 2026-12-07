@@ -201,16 +201,6 @@ impl DeviceManagement for Recording {
         Err(AccessError::new(AccessErrorKind::ResourceUnavailable, format!("no property {pid} on {object:?}")))
     }
 
-    async fn set_rf_coupler_frames(
-        &mut self,
-        coupler: zweidraehte_proto::address::IndividualAddress,
-        unicast: Option<zweidraehte_download::access::RfFrames>,
-        broadcast: Option<zweidraehte_download::access::RfFrames>,
-    ) -> AccessResult<()> {
-        self.calls.push(format!("coupler {coupler} frames {unicast:?} {broadcast:?}"));
-        Ok(())
-    }
-
     async fn keep_fast_reception(
         &mut self,
         seconds: u8,

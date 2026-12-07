@@ -39,304 +39,355 @@
 
 use zweidraehte_proto::address::IndividualAddress;
 
-use super::{
-    Access, LoadCallbacks, LoadError, LoadOutcome, LoadStage, Record, Target, authorize, leave_programming_mode,
-    read_resource,
-};
+use super::record::Record;
+use super::target::Access;
+use super::task::{DeviceTask, TaskRequest};
+use super::{LoadCallbacks, LoadError, LoadStage, Target};
 use crate::access::{
-    Credential, DeviceManagement, MemorySpace, NetworkConfiguration, ObjectSelector, ProgrammingModeScan,
+    DeviceManagement, InterfaceControl, NetworkConfiguration, ObjectSelector, ProgrammingModeScan, ToolAccess,
 };
 use crate::build::{BuildInput, FACTORY_RESET, OnlineFacts, RESET_INDIVIDUAL_ADDRESS, RESET_TO_DEFAULT, build_unload};
-use crate::interp::{NO_ACCESS_KEY, PropertyTypes, Session};
-use crate::path::{BroadcastForm, CommunicationPath, Domain};
+use crate::interp::{NO_ACCESS_KEY, Session};
+use crate::path::BroadcastForm;
 use crate::procedure::Procedure;
 use crate::profile::{DeviceAccess, ResourceName};
-use crate::provider::Device;
-use crate::state::{DeviceProgrammingState, LoadedKey};
-use crate::{AddressSpace, DownloadOptions, Image};
-use zweidraehte_ets_files::MasterData;
+use crate::{DownloadOptions, Image};
 use zweidraehte_ets_files::schema::LoadControl;
-
-/// What to unload from which device.
-#[derive(Debug, Clone, Copy)]
-pub struct UnloadRequest<'a> {
-    /// The configured device, from the provider; its first application
-    /// fills the unload procedure's merge markers.
-    pub device: &'a Device,
-    pub master_data: &'a MasterData,
-    /// `APPLICATION`, and `NETWORK_CONFIGURATION` to unload the individual
-    /// address too. `LOCK_DEVICE` means its opposite here, as the bit
-    /// does to other tools: the device's access keys are taken away, so
-    /// that whoever gets the unloaded device next needs none.
-    pub options: DownloadOptions,
-    /// The device's access key, when the project knows one.
-    pub access_key: Option<u32>,
-    /// The couplers between the tool's interface and the device.
-    pub path: &'a CommunicationPath,
-    /// The medium and domain of the tool's interface, where the caller
-    /// knows them. Without them a device on RF is never taken to be
-    /// reached by radio, and the tool is on RF only where the path first
-    /// passes a coupler upwards from RF.
-    pub local: Option<Domain>,
-}
 
 /// How often a device readdressed in programming mode is asked whether it
 /// left programming mode after its restart.
 const PROGRAMMING_MODE_CHECKS: usize = 4;
 
-/// The BCU programming mode byte, where a mask names no `ProgrammingMode`
-/// resource.
-const BCU_PROGRAMMING_MODE: u32 = 0x60;
+/// Unload a device: its application and, where asked for, its network
+/// configuration.
+pub struct Unload<'n, N, C> {
+    options: DownloadOptions,
+    network: &'n mut N,
+    callbacks: &'n mut C,
+}
 
-/// Unload `request` from the device behind `device`, starting from `state`.
-pub async fn unload_device<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
-    device: &mut D,
-    network: &mut N,
-    request: UnloadRequest<'_>,
-    state: DeviceProgrammingState,
-    callbacks: &mut C,
-) -> LoadOutcome {
+impl<'n, N: NetworkConfiguration, C: LoadCallbacks> Unload<'n, N, C> {
+    /// Unload the parts selected by `options`. `APPLICATION` removes the
+    /// application. `NETWORK_CONFIGURATION` also restores the unloaded individual
+    /// address. On unload, `LOCK_DEVICE` clears access keys so the next owner does
+    /// not need them.
+    ///
+    /// Use `network` to restore the address. Use `callbacks` for progress and for an
+    /// access key when the project has none.
+    pub fn new(options: DownloadOptions, network: &'n mut N, callbacks: &'n mut C) -> Self {
+        Self { options, network, callbacks }
+    }
+}
+
+impl<N, C> super::task::sealed::Sealed for Unload<'_, N, C> {}
+
+impl<N: NetworkConfiguration, C: LoadCallbacks> DeviceTask for Unload<'_, N, C> {
+    type Output = ();
+
     // An unload reads and writes the device as a load does, so the
-    // device's quirks hold for it too. It raises no warnings and so does
-    // not report the ones it acted on.
-    let mut record = Record::starting_from(state, request.device.product_quirks());
+    // device's quirks hold for it too, and it reports the ones it acted
+    // on as a load does.
+    async fn perform<D: ToolAccess>(
+        self,
+        link: &mut super::link::DeviceLink<'_, D>,
+        record: &mut Record,
+    ) -> Result<(), LoadError> {
+        let request = link.request();
+        let unloaded = async {
+            // A device left with a tool key is unloaded securely, in
+            // frames the way to it has to carry.
+            if record.state().loaded_key.key().is_some() {
+                link.require(super::link::SECURED_FRAME_APDU).await?;
+            }
 
-    if let Some(reason) = request.device.programmability.unreachable() {
-        return record.ended(Err(crate::BuildError::Unprogrammable(reason).into()));
+            // The way of a tool behind its own RF Multi coupler is put on
+            // fast frames before the device is connected to.
+            link.before_device_work().await;
+
+            // An unload raises no warnings.
+            // Nor does it look for a key, so it asks for no certificate.
+            // A device left with a tool key is managed securely under it.
+            //
+            // The session is not told the device's address: an unload
+            // procedure runs as written wherever the device sits.
+            let session = Session::of(request.device, record.state().credential())
+                .with_quirks(record.quirks().clone())
+                .with_access_key(request.access_key);
+
+            self.callbacks.progress(LoadStage::Connecting);
+
+            let target = link.open(session).await?;
+            let unloading = Unloading {
+                target,
+                network: self.network,
+                callbacks: self.callbacks,
+                record: &mut *record,
+                request,
+                options: self.options,
+            };
+
+            unloading.run().await
+        }
+        .await;
+
+        record.report_quirks();
+
+        unloaded
     }
-
-    super::prepare_bus(device, &record.quirks).await;
-
-    // The unload's connections are bounded by the path as a load's are.
-    let mut bounded = super::path_apdu::Bounded::new(
-        device,
-        &request.path.couplers,
-        request.master_data,
-        request.device,
-        crate::access::Tool::of(request.local, &request.path.couplers),
-    );
-
-    // A device left with a tool key is unloaded securely, in frames the
-    // way to it has to carry.
-    let carried = match record.state.loaded_key.key() {
-        Some(_) => bounded.require(super::path_apdu::SECURED_FRAME_APDU).await,
-        None => Ok(()),
-    };
-
-    // The way of a tool behind its own RF Multi coupler is put on fast
-    // frames before the device is connected to.
-    if carried.is_ok() {
-        bounded.before_device_work().await;
-    }
-
-    let result = match carried {
-        Ok(()) => unload(&mut bounded, network, request, &mut record, callbacks).await,
-        Err(error) => Err(error),
-    };
-
-    // A failed unload leaves the device's connection closed, as a completed
-    // one does.
-    bounded.close_after(result.is_err()).await;
-    record.coupler_lengths = bounded.take_reported();
-    record.ended(result)
 }
 
-async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
-    device: &mut D,
-    network: &mut N,
-    request: UnloadRequest<'_>,
-    record: &mut Record,
-    callbacks: &mut C,
-) -> Result<(), LoadError> {
-    // An unload raises no warnings.
-    // Nor does it look for a key, so it asks for no certificate.
-    let Record {
-        state,
-        supplied_access_key,
-        supplied_fdsk: _,
-        replaced: _,
-        coupler_lengths: _,
-        warnings: _,
-        serial_unrecorded: _,
-        quirks,
-    } = record;
+// ================================================================================
+// Over the connection
+// ================================================================================
 
-    // A device left with a tool key is managed securely under it.
-    let credential =
-        state.loaded_key.key().map_or(Credential::Plain, |key| Credential::secure(*key, state.serial_number));
-
-    callbacks.progress(LoadStage::Connecting);
-
-    let facts = device.connect(false, &credential).await?;
-    let mask = crate::interp::device_mask_id(device, facts).await?;
-    let profile = crate::build::device_profile(request.master_data, &mask, request.device)
-        .map_err(|source| LoadError::Profile { mask: mask.clone(), source })?;
-    let management_style = crate::interp::management_style(device, &profile, facts.max_apdu).await;
-
-    if credential.is_secure() {
-        device.synchronize().await?;
-    }
-
-    let mut session = Session::new(credential);
-    session.connected(facts);
-    session.management_style = management_style;
-    session.quirks = quirks.clone();
-    session.access_key = request.access_key;
-    session.memory_little_endian = request.device.memory_little_endian();
-
-    let property_types = PropertyTypes::from_master_data(request.master_data);
-    let mut target = Target::new(device, &profile, &property_types, session);
-    let access = authorize(target.device, target.profile, request.access_key, callbacks, quirks).await?;
-    *supplied_access_key = access.and_then(|access| access.supplied_key());
-
-    // A mask without an unload procedure (line couplers) has only its
-    // address to unload.
-    let mut procedure = build_unload(&BuildInput {
-        device: request.device,
-        profile: target.profile,
-        options: request.options,
-        access: DeviceAccess::Remote,
-        // The procedure is built for the device as it says it is managed.
-        online: &OnlineFacts { management_style: target.session.management_style, ..Default::default() },
-    })?;
-
-    // The task opened the connection and goes on with it, so the procedure
-    // neither opens nor closes it.
-    if let Some(procedure) = &mut procedure {
-        procedure.strip_outer_connection();
-    }
-
-    if let Some(procedure) = &procedure {
-        target
-            .execute(procedure, &mut Image::new(), &mut |control, of, step| {
-                callbacks.progress(LoadStage::Executing { control, of, step })
-            })
-            .await?;
-    }
-
-    let application = request.options.intersects(DownloadOptions::APPLICATION);
-    let network_configuration = request.options.intersects(DownloadOptions::NETWORK_CONFIGURATION);
-
-    // What the procedure's master resets did decides what is left to do.
-    let resets = procedure.as_ref().map(master_resets).unwrap_or_default();
-    let factory_reset = resets.contains(&FACTORY_RESET);
-    let address_reset = factory_reset || resets.contains(&RESET_INDIVIDUAL_ADDRESS);
-
-    // Either reset to the ex-factory state makes a secure-capable device's
-    // FDSK its active key again, so the key it was loaded with is no longer
-    // its key (03/05/01 §6.1.4).
-    //
-    // - A factory reset also switches security off (§6.3.5.4): the device
-    //   holds no tool key and runs plainly.
-    // - A reset that keeps the address leaves the security mode as it was.
-    //   A device that ran under a tool key may still demand secure access,
-    //   now under its FDSK, so its key is unknown and the next load looks
-    //   for it. Keeping the stale key recorded would make that load ask
-    //   about an unexpected key the unload itself caused.
-    if super::security::secure_capable(request.device) {
-        if factory_reset {
-            state.loaded_key = LoadedKey::None;
-        } else if resets.contains(&RESET_TO_DEFAULT) && state.loaded_key.key().is_some() {
-            state.loaded_key = LoadedKey::Unknown;
-        }
-    }
-
-    // The access keys go once the device's own part is unloaded and before
-    // its address does: a device at its unloaded address is found by
-    // nobody who would know its key.
-    //
-    // Only a key the device actually holds is taken away, on the
-    // connection that key opened. A reset to the ex-factory state, with
-    // or without the address, left none.
-    // TODO: a procedure that restarted the device has ended that
-    // connection. Tools then connect again and free what the unset key
-    // lets them, which on a locked device is not the levels that matter;
-    // no mask's unload procedure restarts without a reset.
-    let keys_reset = factory_reset || resets.contains(&RESET_TO_DEFAULT);
-
-    if let Some(Access { level, key: Some(key) }) = access
-        && (request.options.contains(DownloadOptions::LOCK_DEVICE) || key.supplied)
-        && key.value != NO_ACCESS_KEY
-        && !keys_reset
-        && target.session.is_connected()
-    {
-        unlock(target.device, level, target.profile.authorize_levels()).await?;
-    }
-
-    // What is recorded follows what was done, step by step: an unload that
-    // fails on the way to the unloaded address has still unloaded the
-    // application. `unloaded` records that, once the device's own part is
-    // over and before anything is broadcast.
-    let unloaded = |state: &mut DeviceProgrammingState| {
-        if application {
-            state.application_program_loaded = false;
-            state.parameters_loaded = false;
-            state.communication_part_loaded = false;
-
-            // Nothing of what the last download recorded is left to build on.
-            state.differential = None;
-        }
-    };
-
-    // Only a restart ends the shared connection inside the procedure, and a
-    // restart also ends programming mode.
-    let restarted = procedure.is_some() && !target.session.is_connected();
-
-    if network_configuration && !address_reset {
-        callbacks.progress(LoadStage::ResettingAddress);
-
-        let ip = request.device.is_ip_enabled();
-
-        // The address goes back by broadcast, through couplers opened for
-        // ordinary broadcasts only: the unloaded device keeps its domain.
-        // They are opened once the device's own part is over, and closed
-        // whatever comes of the broadcast.
-        let path = request.path.for_broadcast(false);
-        let mut opened = false;
-        let broadcast_path = path.opens_any().then_some(&path);
-        let reset =
-            reset_address(&mut target, network, restarted, ip, broadcast_path, &mut opened, &mut || unloaded(state))
-                .await;
-
-        if opened {
-            let _ = network.close_path().await;
-        }
-
-        reset?;
-    } else {
-        if !restarted {
-            leave_programming_mode(&mut target).await?;
-            target.device.disconnect().await?;
-        }
-
-        unloaded(state);
-    }
-
-    if network_configuration {
-        state.individual_address_loaded = false;
-        state.medium_config_loaded = false;
-
-        // The slot is free for any device: the next one loaded there is
-        // not a replacement of this one.
-        state.serial_number = None;
-    }
-
-    Ok(())
+/// An unload over its connection to the device.
+struct Unloading<'s, 'l, D, N, C> {
+    target: Target<'s, super::link::DeviceLink<'l, D>>,
+    network: &'s mut N,
+    callbacks: &'s mut C,
+    record: &'s mut Record,
+    request: TaskRequest<'l>,
+    options: DownloadOptions,
 }
 
-/// Give every access level from the `granted` one to the mask's last the
-/// unset key, so that the device answers anybody again.
-///
-/// A connection cannot change the key of a level above the one it was
-/// granted, so the levels above stay as they are. A key write that fails
-/// fails the unload: a device left half unlocked is not what was asked
-/// for, where a load that fails to lock has still loaded.
-async fn unlock<D: DeviceManagement>(device: &mut D, granted: u8, levels: u8) -> Result<(), LoadError> {
-    for level in granted..levels {
-        device.write_key(level, NO_ACCESS_KEY).await?;
+impl<D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Unloading<'_, '_, D, N, C> {
+    /// Unload the device's own part and, where asked for, return the device
+    /// to its unloaded address.
+    async fn run(mut self) -> Result<(), LoadError> {
+        let access = self.target.authorize_for_download(self.request.access_key, self.callbacks).await?;
+        self.record.access_key_supplied(access.and_then(|access| access.supplied_key()));
+
+        // A mask without an unload procedure (line couplers) has only its
+        // address to unload.
+        let mut procedure = build_unload(&BuildInput {
+            device: self.request.device,
+            profile: &self.target.profile,
+            options: self.options,
+            access: DeviceAccess::Remote,
+            // The procedure is built for the device as it says it is managed.
+            online: &OnlineFacts { management_style: self.target.session.management_style(), ..Default::default() },
+        })?;
+
+        // The task opened the connection and goes on with it, so the procedure
+        // neither opens nor closes it.
+        if let Some(procedure) = &mut procedure {
+            procedure.strip_outer_connection();
+        }
+
+        if let Some(procedure) = &procedure {
+            let callbacks = &mut *self.callbacks;
+            self.target
+                .execute(procedure, &mut Image::new(), &mut |control, of, step| {
+                    callbacks.progress(LoadStage::Executing { control, of, step })
+                })
+                .await?;
+        }
+
+        let network_configuration = self.options.intersects(DownloadOptions::NETWORK_CONFIGURATION);
+
+        // What the procedure's master resets did decides what is left to do.
+        let resets = procedure.as_ref().map(master_resets).unwrap_or_default();
+        let factory_reset = resets.contains(&FACTORY_RESET);
+        let address_reset = factory_reset || resets.contains(&RESET_INDIVIDUAL_ADDRESS);
+
+        // Either reset to the ex-factory state makes a secure-capable device's
+        // FDSK its active key again, so the key it was loaded with is no longer
+        // its key (03/05/01 §6.1.4).
+        //
+        // - A factory reset also switches security off (§6.3.5.4): the device
+        //   holds no tool key and runs plainly.
+        // - A reset that keeps the address leaves the security mode as it was.
+        //   A device that ran under a tool key may still demand secure access,
+        //   now under its FDSK, so its key is unknown and the next load looks
+        //   for it. Keeping the stale key recorded would make that load ask
+        //   about an unexpected key the unload itself caused.
+        if super::security::secure_capable(self.request.device) {
+            if factory_reset {
+                self.record.runs_plainly();
+            } else if resets.contains(&RESET_TO_DEFAULT) && self.record.state().loaded_key.key().is_some() {
+                self.record.key_unknown();
+            }
+        }
+
+        // The access keys go once the device's own part is unloaded and before
+        // its address does: a device at its unloaded address is found by
+        // nobody who would know its key.
+        //
+        // Only a key the device actually holds is taken away, on the
+        // connection that key opened. A reset to the ex-factory state, with
+        // or without the address, left none.
+        // TODO: a procedure that restarted the device has ended that
+        // connection. Tools then connect again and free what the unset key
+        // lets them, which on a locked device is not the levels that matter;
+        // no mask's unload procedure restarts without a reset.
+        let keys_reset = factory_reset || resets.contains(&RESET_TO_DEFAULT);
+
+        if let Some(Access { level, key: Some(key) }) = access
+            && (self.options.contains(DownloadOptions::LOCK_DEVICE) || key.supplied)
+            && key.value != NO_ACCESS_KEY
+            && !keys_reset
+            && self.target.session.is_connected()
+        {
+            self.target.unlock(level).await?;
+        }
+
+        // Only a restart ends the shared connection inside the procedure, and a
+        // restart also ends programming mode.
+        let restarted = procedure.is_some() && !self.target.session.is_connected();
+
+        if network_configuration && !address_reset {
+            self.callbacks.progress(LoadStage::ResettingAddress);
+            let ip = self.request.device.is_ip_enabled();
+
+            // The address goes back by broadcast, through couplers opened for
+            // ordinary broadcasts only: the unloaded device keeps its domain.
+            // They are opened once the device's own part is over, and closed
+            // whatever comes of the broadcast.
+            let path = self.request.path.for_broadcast(false);
+            let mut opened = false;
+            let broadcast_path = path.opens_any().then_some(&path);
+            let reset = self.reset_address(restarted, ip, broadcast_path, &mut opened).await;
+
+            if opened {
+                let _ = self.network.close_path().await;
+            }
+
+            reset?;
+        } else {
+            if !restarted {
+                self.target.leave_programming_mode().await?;
+                self.target.device.disconnect().await?;
+            }
+
+            self.device_part_done();
+        }
+
+        if network_configuration {
+            self.record.network_configuration_unloaded();
+        }
+
+        Ok(())
     }
 
-    Ok(())
+    /// Record application unload before the address broadcast. A later addressing
+    /// failure must preserve the successfully completed application unload.
+    fn device_part_done(&mut self) {
+        if self.options.intersects(DownloadOptions::APPLICATION) {
+            self.record.application_unloaded();
+        }
+    }
+
+    /// Restore the unloaded individual address defined by the device mask.
+    async fn reset_address(
+        &mut self,
+        restarted: bool,
+        ip: bool,
+        broadcast_path: Option<&crate::path::OpenedPath>,
+        opened: &mut bool,
+    ) -> Result<(), LoadError> {
+        // The procedure may have ended its connection.
+        self.target.resume().await?;
+
+        let unloaded = IndividualAddress(self.target.profile.unloaded_individual_address().to_be_bytes());
+
+        if ip {
+            self.clear_additional_addresses().await;
+        }
+
+        let serial = self
+            .target
+            .named_resource(ResourceName::DeviceSerialNumber, true)
+            .await?
+            .and_then(|bytes| <[u8; 6]>::try_from(bytes).ok())
+            .filter(usable_serial);
+
+        match serial {
+            Some(serial) => {
+                // A restart already ended programming mode.
+                if !restarted {
+                    self.target.leave_programming_mode().await?;
+                }
+
+                self.target.device.disconnect().await?;
+                self.device_part_done();
+
+                if let Some(path) = broadcast_path {
+                    self.network.open_path(path).await?;
+                    *opened = true;
+                }
+
+                self.network.write_address_by_serial(serial, unloaded, None).await?;
+            }
+            None => {
+                self.target.enter_programming_mode().await?;
+                self.target.device.disconnect().await?;
+                self.device_part_done();
+
+                if let Some(path) = broadcast_path {
+                    self.network.open_path(path).await?;
+                    *opened = true;
+                }
+
+                self.network.write_address(unloaded).await?;
+                self.network.restart_device(unloaded).await?;
+
+                let mut left = false;
+
+                for _ in 0..PROGRAMMING_MODE_CHECKS {
+                    let scan = self
+                        .network
+                        .programming_mode_devices(ProgrammingModeScan::Address, 0, BroadcastForm::Ordinary)
+                        .await?;
+                    if !scan.iter().any(|device| device.address == unloaded) {
+                        left = true;
+
+                        break;
+                    }
+                }
+
+                if !left {
+                    return Err(LoadError::ProgrammingModeNotLeft { address: unloaded });
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Unset the IP parameter object's additional individual addresses (the
+    /// tunnelling addresses): each becomes `FFFFh`. They stay as they are where
+    /// the tool's own interface address is one of them, since the tool then
+    /// reaches the bus through this very device. A device without them, or
+    /// refusing any step, is left as it is: the unload goes on.
+    async fn clear_additional_addresses(&mut self) {
+        let target = &mut self.target;
+        let cleared: Result<(), LoadError> = async {
+            let index = target.locate_object(IP_PARAMETERS, 0).await?;
+            let object = ObjectSelector::Index(index);
+            let count = target.device.read_property(object, ADDITIONAL_ADDRESSES, 0, 1, 2).await?;
+
+            let count = count.get(..2).map_or(0, |count| u16::from_be_bytes([count[0], count[1]]));
+            if count == 0 {
+                return Ok(());
+            }
+
+            let addresses = target.device.read_property(object, ADDITIONAL_ADDRESSES, 1, count, 2).await?;
+
+            let own = target.device.interface_address();
+            if addresses.chunks_exact(2).any(|address| own == Some(IndividualAddress([address[0], address[1]]))) {
+                return Ok(());
+            }
+
+            let unset = vec![0xFF; usize::from(count) * 2];
+            target.device.write_property(object, ADDITIONAL_ADDRESSES, 1, count, &unset, true).await?;
+
+            Ok(())
+        }
+        .await;
+
+        // Nothing later depends on these addresses.
+        let _ = cleared;
+    }
 }
 
 /// The erase codes of the master resets `procedure` runs.
@@ -351,132 +402,6 @@ fn master_resets(procedure: &Procedure) -> Vec<u8> {
         .collect()
 }
 
-/// Restore the unloaded individual address defined by the device mask.
-async fn reset_address<D: DeviceManagement, N: NetworkConfiguration>(
-    target: &mut Target<'_, D>,
-    network: &mut N,
-    restarted: bool,
-    ip: bool,
-    broadcast_path: Option<&crate::path::OpenedPath>,
-    opened: &mut bool,
-    device_done: &mut dyn FnMut(),
-) -> Result<(), LoadError> {
-    // The procedure may have ended its connection.
-    if !target.session.is_connected() {
-        let facts = target.device.connect(false, &target.session.credential).await?;
-        target.session.management_style =
-            crate::interp::management_style(target.device, target.profile, facts.max_apdu).await;
-
-        if target.session.is_secure() {
-            target.device.synchronize().await?;
-        }
-
-        crate::interp::authorize_connection(
-            target.device,
-            target.profile,
-            target.session.access_key,
-            &target.session.quirks,
-        )
-        .await?;
-        target.session.connected(facts);
-    }
-
-    let unloaded = IndividualAddress(target.profile.unloaded_individual_address().to_be_bytes());
-
-    if ip {
-        clear_additional_addresses(target).await;
-    }
-
-    let serial = read_resource(target, ResourceName::DeviceSerialNumber, true)
-        .await?
-        .and_then(|bytes| <[u8; 6]>::try_from(bytes).ok())
-        .filter(usable_serial);
-
-    match serial {
-        Some(serial) => {
-            // A restart already ended programming mode.
-            if !restarted {
-                leave_programming_mode(target).await?;
-            }
-
-            target.device.disconnect().await?;
-            device_done();
-
-            if let Some(path) = broadcast_path {
-                network.open_path(path).await?;
-                *opened = true;
-            }
-
-            network.write_address_by_serial(serial, unloaded, None).await?;
-        }
-        None => {
-            enter_programming_mode(target).await?;
-            target.device.disconnect().await?;
-            device_done();
-
-            if let Some(path) = broadcast_path {
-                network.open_path(path).await?;
-                *opened = true;
-            }
-
-            network.write_address(unloaded).await?;
-            network.restart_device(unloaded).await?;
-
-            let mut left = false;
-
-            for _ in 0..PROGRAMMING_MODE_CHECKS {
-                let scan =
-                    network.programming_mode_devices(ProgrammingModeScan::Address, 0, BroadcastForm::Ordinary).await?;
-                if !scan.iter().any(|device| device.address == unloaded) {
-                    left = true;
-
-                    break;
-                }
-            }
-
-            if !left {
-                return Err(LoadError::ProgrammingModeNotLeft { address: unloaded });
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Unset the IP parameter object's additional individual addresses (the
-/// tunnelling addresses): each becomes `FFFFh`. They stay as they are where
-/// the tool's own interface address is one of them, since the tool then
-/// reaches the bus through this very device. A device without them, or
-/// refusing any step, is left as it is: the unload goes on.
-async fn clear_additional_addresses<D: DeviceManagement>(target: &mut Target<'_, D>) {
-    let cleared: Result<(), LoadError> = async {
-        let index = target.locate_object(IP_PARAMETERS, 0).await?;
-        let object = ObjectSelector::Index(index);
-        let count = target.device.read_property(object, ADDITIONAL_ADDRESSES, 0, 1, 2).await?;
-
-        let count = count.get(..2).map_or(0, |count| u16::from_be_bytes([count[0], count[1]]));
-        if count == 0 {
-            return Ok(());
-        }
-
-        let addresses = target.device.read_property(object, ADDITIONAL_ADDRESSES, 1, count, 2).await?;
-
-        let own = target.device.interface_address();
-        if addresses.chunks_exact(2).any(|address| own == Some(IndividualAddress([address[0], address[1]]))) {
-            return Ok(());
-        }
-
-        let unset = vec![0xFF; usize::from(count) * 2];
-        target.device.write_property(object, ADDITIONAL_ADDRESSES, 1, count, &unset, true).await?;
-
-        Ok(())
-    }
-    .await;
-
-    // Nothing later depends on these addresses.
-    let _ = cleared;
-}
-
 /// The IP parameter object and its additional individual addresses.
 const IP_PARAMETERS: u16 = 11;
 const ADDITIONAL_ADDRESSES: u16 = 53;
@@ -485,34 +410,4 @@ const ADDITIONAL_ADDRESSES: u16 = 53;
 /// several devices would take the address from all of them.
 fn usable_serial(serial: &[u8; 6]) -> bool {
     !crate::serials::is_shared(serial)
-}
-
-/// Switch the device's programming mode on. A memory byte is the BCU system
-/// status: only its programming-mode bit changes, and bit 7 keeps the byte's
-/// even parity. A mask without the resource keeps the mode in the BCU byte.
-async fn enter_programming_mode<D: DeviceManagement>(target: &mut Target<'_, D>) -> Result<(), LoadError> {
-    let location = target.profile.remote_resource(ResourceName::ProgrammingMode).and_then(|resource| resource.location);
-
-    match location {
-        Some(location) if location.space() != AddressSpace::StandardMemory => {
-            if let Some(object) = super::property_selector(location.space(), location.object(), location.occurrence()) {
-                target.device.write_property(object, location.property_id(), 1, 1, &[1], true).await?;
-            }
-        }
-        _ => {
-            let address = location.map_or(BCU_PROGRAMMING_MODE, |location| location.start());
-            let status = target.read_memory(MemorySpace::Standard, address, 1).await?;
-            let mut value = (status.first().copied().unwrap_or(0) & !0x80) | 0x01;
-
-            if !value.count_ones().is_multiple_of(2) {
-                value |= 0x80;
-            }
-
-            if status.first() != Some(&value) {
-                target.write_memory(MemorySpace::Standard, address, &[value], true).await?;
-            }
-        }
-    }
-
-    Ok(())
 }

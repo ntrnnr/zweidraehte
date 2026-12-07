@@ -1214,8 +1214,9 @@ Structure (concrete owners with a private bus driver):
   `ProjectTask` options on `ProgrammingBatchPlan`, per-part build digests for
   status (`build.rs`), and execution/persistence on the lock-owning
   `ProjectCommissioningSession`. `ProjectProgramming` owns its inputs and plan and
-  is the only public batch execution path; it runs `load_device`/`unload_device`
-  per device and journals a `DeviceProgrammingRecord`. `ProjectOperation` owns
+  is the only public batch execution path; it runs one download task (`Load`,
+  `Unload`, …) per device through a `DeviceLink` and journals a
+  `DeviceProgrammingRecord`. `ProjectOperation` owns
   bus lifetime, serial reconciliation and finalization. Frontends hear progress
   and make the load task's decisions through `ProgrammingObserver`.
   Status inputs and snapshots bind cached results to exact input revisions.

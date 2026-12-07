@@ -22,6 +22,7 @@ pub(crate) use readback::differing_octets;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use zweidraehte_ets_files::schema::{LoadControl, OnError};
 
@@ -167,8 +168,10 @@ pub struct Executed {
 /// to subsequent stages.
 pub struct Target<'a, D> {
     pub(crate) device: &'a mut D,
-    pub(crate) profile: &'a DeviceProfile,
-    pub(crate) property_types: &'a PropertyTypes,
+    /// Mask profile owned by this target.
+    pub(crate) profile: DeviceProfile,
+    /// Master Data's property types, shared by every target a task opens.
+    pub(crate) property_types: Arc<PropertyTypes>,
     pub(crate) session: Session,
 }
 
@@ -192,8 +195,8 @@ impl<'a, D: DeviceManagement> Target<'a, D> {
     /// It is said here, once, for every connection the target opens.
     pub fn new(
         device: &'a mut D,
-        profile: &'a DeviceProfile,
-        property_types: &'a PropertyTypes,
+        profile: DeviceProfile,
+        property_types: Arc<PropertyTypes>,
         session: Session,
     ) -> Self {
         let short =
@@ -561,46 +564,46 @@ pub(crate) const COMPARED_KEPT: usize = 3;
 /// property descriptions keyed by type.
 #[derive(Debug, Clone, Default)]
 pub struct Session {
-    pub(crate) connection: Connection,
+    connection: Connection,
     /// Receiver timing for standalone [`execute`] calls. An enclosing task can
     /// instead manage wake-up around its own connections.
-    pub(crate) reception: FastReception,
+    reception: FastReception,
     /// Declared or discovered property descriptions, under
     /// [`Session::descriptor_key`].
-    pub(crate) descriptors: HashMap<(ObjectSelector, u16), Descriptor>,
+    descriptors: HashMap<(ObjectSelector, u16), Descriptor>,
     /// The object type each scanned index reported.
-    pub(crate) scanned_types: HashMap<u16, u16>,
+    scanned_types: HashMap<u16, u16>,
     /// The device's IO list once it was read.
-    pub(crate) io_list: Option<Vec<u16>>,
+    io_list: Option<Vec<u16>>,
     /// The base address each object's table reference (PID 7) points at.
-    pub(crate) relative_bases: HashMap<u16, u32>,
+    relative_bases: HashMap<u16, u32>,
     /// The device control byte (device object PID 14) once read, or `None`
     /// after reading it failed and automatic verification is off.
-    pub(crate) device_control: Option<Option<u8>>,
+    device_control: Option<Option<u8>>,
     /// How the session's connections are secured.
-    pub(crate) credential: Credential,
+    credential: Credential,
     /// How the device says it is managed, where its mask leaves that to
     /// the device ([`management_style`]). It selects which of the mask's
     /// resources the device has.
-    pub(crate) management_style: Option<ManagementStyle>,
-    /// The device's quirks, as far as they are known by now.
-    pub(crate) quirks: crate::QuirkSet,
+    management_style: Option<ManagementStyle>,
+    /// Device quirks identified so far.
+    quirks: crate::QuirkSet,
     /// The access key the project holds for the device. Every connection
     /// the session opens authorizes with it ([`authorize_connection`]).
-    pub(crate) access_key: Option<u32>,
+    access_key: Option<u32>,
     /// The individual address the device is loaded under, where a load
     /// runs the procedure. What a coupler does for its main line it does
     /// only at a coupler address.
-    pub(crate) individual_address: Option<zweidraehte_proto::address::IndividualAddress>,
+    individual_address: Option<zweidraehte_proto::address::IndividualAddress>,
     /// Whether an extended memory service failed on a device that then
     /// takes the standard ones
     /// ([`crate::Quirk::StandardMemoryAfterFailedExtended`]). It holds for
     /// the rest of the session, across its connections.
-    pub(crate) standard_memory_only: bool,
+    standard_memory_only: bool,
     /// Whether numbers in the device's memory have their least significant
     /// octet first (`provider::Device::memory_little_endian`), for a
     /// comparison of memory with a range.
-    pub(crate) memory_little_endian: bool,
+    memory_little_endian: bool,
 }
 
 /// The session's management connection and who closes it.
@@ -637,6 +640,68 @@ impl Session {
     /// `credential`.
     pub fn new(credential: Credential) -> Self {
         Self { credential, ..Self::default() }
+    }
+
+    /// The session of a task on the configured device `configured`: it
+    /// knows the device's quirks and the byte order of its memory.
+    ///
+    /// What only some tasks tell a session (the project's access key, the
+    /// address the device is loaded under) they add themselves.
+    pub(crate) fn of(configured: &crate::provider::Device, credential: Credential) -> Self {
+        Self {
+            credential,
+            quirks: configured.product_quirks(),
+            memory_little_endian: configured.memory_little_endian(),
+            ..Self::default()
+        }
+    }
+
+    /// Act on `quirks`, a task's own set: every part of a task shares one
+    /// log of the quirks acted on.
+    pub(crate) fn with_quirks(mut self, quirks: crate::QuirkSet) -> Self {
+        self.quirks = quirks;
+        self
+    }
+
+    /// Authorize every connection the session opens with the project's
+    /// access key for the device.
+    pub(crate) fn with_access_key(mut self, access_key: Option<u32>) -> Self {
+        self.access_key = access_key;
+        self
+    }
+
+    /// The individual address the device is loaded under.
+    pub(crate) fn at(mut self, address: zweidraehte_proto::address::IndividualAddress) -> Self {
+        self.individual_address = Some(address);
+        self
+    }
+
+    /// How the device behind the session's connection said it is managed
+    /// ([`management_style`]).
+    pub(crate) fn managed(mut self, style: Option<ManagementStyle>) -> Self {
+        self.management_style = style;
+        self
+    }
+
+    /// How the device says it is managed, where its mask leaves that to
+    /// the device.
+    pub(crate) fn management_style(&self) -> Option<ManagementStyle> {
+        self.management_style
+    }
+
+    /// How the session's connections are secured.
+    pub(crate) fn credential(&self) -> &Credential {
+        &self.credential
+    }
+
+    /// Device quirks identified so far.
+    pub(crate) fn quirks(&self) -> &crate::QuirkSet {
+        &self.quirks
+    }
+
+    /// Take on the quirks a task learned of only from the device itself.
+    pub(crate) fn adopt_quirks(&mut self, more: &crate::QuirkSet) {
+        self.quirks.adopt(more);
     }
 
     /// Key used to cache a property description.
@@ -775,7 +840,7 @@ impl<D: DeviceManagement> Target<'_, D> {
             self.device.delay(milliseconds).await;
         }
 
-        self.session.reception.wake(self.device, &self.session.credential, None).await;
+        self.session.reception.wake(self.device, &self.session.credential).await;
         let facts = self.device.connect(false, &self.session.credential).await?;
         self.session.reception.opened(&self.session.credential);
         self.session.connection = Connection::Open(facts);
@@ -798,7 +863,7 @@ impl<D: DeviceManagement> Target<'_, D> {
     /// secured like the one it replaces and owes nothing else: the device
     /// is known, and no access level is asked for.
     pub(crate) async fn reopen(&mut self, connectionless: bool) -> Outcome<ConnectionFacts> {
-        self.session.reception.wake(self.device, &self.session.credential, None).await;
+        self.session.reception.wake(self.device, &self.session.credential).await;
         let facts = self.device.connect(connectionless, &self.session.credential).await?;
         self.session.reception.opened(&self.session.credential);
         self.session.connection = Connection::Open(facts);
@@ -818,7 +883,7 @@ impl<D: DeviceManagement> Target<'_, D> {
     /// controls.
     async fn settle(&mut self, facts: ConnectionFacts) -> Outcome {
         device_mask_id(self.device, facts).await?;
-        self.session.management_style = management_style(self.device, self.profile, facts.max_apdu).await;
+        self.session.management_style = management_style(self.device, &self.profile, facts.max_apdu).await;
 
         // A secured session agrees on its sequence number before any
         // procedure service.
@@ -828,7 +893,31 @@ impl<D: DeviceManagement> Target<'_, D> {
 
         // An access level is the connection's, and ends with it: a new
         // connection is authorized anew.
-        authorize_connection(self.device, self.profile, self.session.access_key, &self.session.quirks).await?;
+        authorize_connection(self.device, &self.profile, self.session.access_key, &self.session.quirks).await?;
+
+        Ok(())
+    }
+
+    /// Open the session's connection again for a task that goes on with
+    /// the device after its procedure ended the connection.
+    ///
+    /// The device is known and is not asked for its mask again. It is
+    /// asked how it is managed, synchronised with where the session is
+    /// secured, and authorized, as on every connection.
+    pub(crate) async fn resume(&mut self) -> AccessResult<()> {
+        if self.session.is_connected() {
+            return Ok(());
+        }
+
+        let facts = self.device.connect(false, &self.session.credential).await?;
+        self.session.management_style = management_style(self.device, &self.profile, facts.max_apdu).await;
+
+        if self.session.is_secure() {
+            self.device.synchronize().await?;
+        }
+
+        authorize_connection(self.device, &self.profile, self.session.access_key, &self.session.quirks).await?;
+        self.session.connected(facts);
 
         Ok(())
     }
@@ -866,6 +955,11 @@ impl<D: DeviceManagement> Target<'_, D> {
         self.session.device_control = None;
 
         Ok(())
+    }
+
+    /// Capabilities reported at connection time, or `None` if disconnected.
+    pub(crate) fn facts(&self) -> Option<ConnectionFacts> {
+        self.session.connection.facts()
     }
 
     /// Current APDU limit, including any fallback to shorter frames since connection
@@ -906,7 +1000,7 @@ impl<D: DeviceManagement> Target<'_, D> {
             return self.device.read_memory(space, address, count, false).await;
         }
 
-        let read = read_device_memory(self.device, self.profile, max_apdu, space, address, count).await;
+        let read = read_device_memory(self.device, &self.profile, max_apdu, space, address, count).await;
 
         match read {
             Err(_) if self.falls_back_to_standard_memory(address, count as usize) => {
@@ -1005,7 +1099,7 @@ pub async fn execute<D: DeviceManagement>(
         session.connected(facts);
     }
 
-    let mut target = Target::new(device, profile, property_types, session);
+    let mut target = Target::new(device, profile.clone(), Arc::new(property_types.clone()), session);
     target.execute(procedure, image, &mut |_, _, _| {}).await
 }
 

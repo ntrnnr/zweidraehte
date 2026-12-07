@@ -173,12 +173,25 @@ Everything a download writes and runs comes from the download crate:
 2. `build::device_profile` resolves the mask's profile from Master Data.
 3. `build` makes the image and procedure for a set of `DownloadOptions`; it
    refuses an unprogrammable product with `BuildError::Unprogrammable`.
-4. `load_device` and `unload_device` run the whole task against a device:
-   address assignment, Data Secure reconciliation, mask identification,
-   authorization, pre-download checks, the build and the procedure.
+4. A task runs against a device through a `DeviceLink`, the way to that one
+   device: `DeviceLink::new(&mut device, request).perform(task, state)`.
+   The tasks are `Load`, `Unload`, `Compare`, `Info`, `Read` and `Reset`.
+   A load is the whole of it: address assignment, Data Secure
+   reconciliation, mask identification, authorization, pre-download
+   checks, the build and the procedure.
 
-The client supplies the device services. `BusDeviceManagement` implements
-`DeviceManagement` for one device behind a `KnxBus`, and
+A `TaskRequest` names the configured device, its Master Data, the couplers
+on the way, the tool's interface and the project's access key. What only
+one task needs is that task's own: a `Load` takes its `DownloadOptions`,
+the network services and the callbacks. Every task leaves a
+`TaskOutcome<T>`: the state the device is in as far as the task
+established it, warnings, what the couplers on the way reported, and the
+result. `LoadOutcome` is the outcome of a task that finds nothing.
+
+The client supplies the device services. `BusDeviceManagement` is the
+`ToolAccess` to one device behind a `KnxBus`: it implements
+`DeviceManagement` for the device and its connection, `InterfaceControl`
+for the bus's interface and `CouplerAccess` for the couplers on the way.
 `BusNetworkConfiguration` implements `NetworkConfiguration` for address and
 serial-number services. Both need the `download` feature. The task reports its
 stages through `LoadCallbacks` and asks the caller for decisions it cannot make

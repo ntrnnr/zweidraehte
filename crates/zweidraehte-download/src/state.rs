@@ -59,6 +59,17 @@ impl LoadedKey {
     }
 }
 
+impl DeviceProgrammingState {
+    /// Select the credential for a task that preserves the device's security state.
+    /// Use the last known active tool key and recorded serial number, or plaintext
+    /// when no active key is known.
+    pub fn credential(&self) -> crate::access::Credential {
+        use crate::access::Credential;
+
+        self.loaded_key.key().map_or(Credential::Plain, |key| Credential::secure(*key, self.serial_number))
+    }
+}
+
 impl std::fmt::Debug for LoadedKey {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

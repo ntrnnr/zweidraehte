@@ -23,44 +23,15 @@
 //! with the product's type definition can use [`crate::provider::decode_value`] to
 //! convert them to a typed value.
 
-use super::{LoadError, Target, path_apdu};
-use crate::access::{Credential, DeviceManagement};
-use crate::interp::{PropertyTypes, Session};
-use crate::path::{CommunicationPath, Domain};
+use super::record::Record;
+use super::task::{DeviceTask, TaskRequest};
+use super::{LoadError, link};
+use crate::access::{DeviceManagement, ToolAccess};
+use crate::interp::Session;
 use crate::provider::{Device, Parameter};
 use crate::state::DeviceProgrammingState;
 use crate::{AddressSpace, ResourceLocation};
-use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::product::{CustomerAdjustableParameterBehavior, ParameterByteOrder};
-
-/// The device whose adjusted parameters are to be read.
-#[derive(Debug, Clone, Copy)]
-#[non_exhaustive]
-pub struct ReadRequest<'a> {
-    /// The configured device, from the provider.
-    pub device: &'a Device,
-    pub master_data: &'a MasterData,
-    /// The couplers between the tool's interface and the device.
-    pub path: &'a CommunicationPath,
-    /// The medium and domain of the tool's interface, where the caller
-    /// knows them ([`Self::with_interface`]). Without them a device on RF
-    /// is never taken to be reached by radio, and the tool is on RF only
-    /// where the path first passes a coupler upwards from RF.
-    pub local: Option<Domain>,
-}
-
-impl<'a> ReadRequest<'a> {
-    pub fn new(device: &'a Device, master_data: &'a MasterData, path: &'a CommunicationPath) -> Self {
-        Self { device, master_data, path, local: None }
-    }
-
-    /// The same request from a tool whose interface is on `local`.
-    #[must_use]
-    pub fn with_interface(mut self, local: Domain) -> Self {
-        self.local = Some(local);
-        self
-    }
-}
 
 /// One parameter as the device holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,8 +46,8 @@ pub struct AdjustedParameter {
     pub value: Vec<u8>,
 }
 
-/// Read the parameters of `request`'s device that its user may have
-/// changed on the device. `state` says how to reach it.
+/// Read the parameters of a device that its user may have changed on the
+/// device. The state the task starts from says how to reach it.
 ///
 /// A product that does not ask for this, or has no such parameter, is
 /// answered with nothing, and nothing is sent.
@@ -91,37 +62,36 @@ pub struct AdjustedParameter {
 // TODO: the list holds every stored parameter of the device, also one the
 // configuration has switched off; a tool that reads only the active ones
 // asks for fewer octets.
-pub async fn read_device<D: DeviceManagement>(
-    device: &mut D,
-    request: ReadRequest<'_>,
-    state: &DeviceProgrammingState,
-) -> super::TaskOutcome<Vec<AdjustedParameter>> {
-    if let Some(reason) = request.device.programmability.unreachable() {
-        return super::TaskOutcome::unsent(Err(crate::BuildError::Unprogrammable(reason).into()));
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Read;
+
+impl super::task::sealed::Sealed for Read {}
+
+impl DeviceTask for Read {
+    type Output = Vec<AdjustedParameter>;
+
+    fn before_bus(
+        &self,
+        request: &TaskRequest<'_>,
+        _record: &mut Record,
+    ) -> Option<Result<Vec<AdjustedParameter>, LoadError>> {
+        if let Some(unreachable) = request.unreachable() {
+            return Some(Err(unreachable));
+        }
+
+        adjustable_parameters(request.device).is_empty().then(|| Ok(Vec::new()))
     }
 
-    let adjustable = adjustable_parameters(request.device);
-    if adjustable.is_empty() {
-        return super::TaskOutcome::unsent(Ok(Vec::new()));
+    async fn perform<D: ToolAccess>(
+        self,
+        link: &mut link::DeviceLink<'_, D>,
+        record: &mut Record,
+    ) -> Result<Vec<AdjustedParameter>, LoadError> {
+        let request = link.request();
+        let adjustable = adjustable_parameters(request.device);
+
+        read(link, request, record.state(), &adjustable).await
     }
-
-    super::prepare_bus(device, &request.device.product_quirks()).await;
-
-    let mut bounded = path_apdu::Bounded::new(
-        device,
-        &request.path.couplers,
-        request.master_data,
-        request.device,
-        crate::access::Tool::of(request.local, &request.path.couplers),
-    );
-    let result = read(&mut bounded, request, state, &adjustable).await;
-
-    // A failed read leaves the device's connection closed, as a completed
-    // one does.
-    bounded.close_after(result.is_err()).await;
-    let coupler_lengths = bounded.take_reported();
-
-    super::TaskOutcome { result, coupler_lengths, association_entry_size: None }
 }
 
 /// Select adjustable parameters from the first application in storage order when the
@@ -198,38 +168,17 @@ fn field(parameter: &Parameter, octets: &[u8]) -> Vec<u8> {
     value
 }
 
-async fn read<D: DeviceManagement>(
-    device: &mut D,
-    request: ReadRequest<'_>,
+async fn read<D: ToolAccess>(
+    device: &mut link::DeviceLink<'_, D>,
+    request: TaskRequest<'_>,
     state: &DeviceProgrammingState,
     adjustable: &[&Parameter],
 ) -> Result<Vec<AdjustedParameter>, LoadError> {
     // A device left with a tool key is read securely under it.
-    let credential =
-        state.loaded_key.key().map_or(Credential::Plain, |key| Credential::secure(*key, state.serial_number));
-
-    let facts = device.connect(false, &credential).await?;
-    let mask = crate::interp::device_mask_id(device, facts).await?;
-    let profile = crate::build::device_profile(request.master_data, &mask, request.device)
-        .map_err(|source| LoadError::Profile { mask: mask.clone(), source })?;
-    let management_style = crate::interp::management_style(device, &profile, facts.max_apdu).await;
-
-    if credential.is_secure() {
-        device.synchronize().await?;
-    }
-
-    let mut session = Session::new(credential);
-    session.connected(facts);
-    session.management_style = management_style;
-    session.quirks = request.device.product_quirks();
-    session.individual_address = Some(request.device.individual_address);
-    session.memory_little_endian = request.device.memory_little_endian();
-
-    let property_types = PropertyTypes::from_master_data(request.master_data);
-    let mut target = Target::new(device, &profile, &property_types, session);
+    let session = Session::of(request.device, state.credential()).at(request.device.individual_address);
+    let mut target = device.open(session).await?;
 
     let mut read = Vec::new();
-
     for (location, length) in runs(adjustable) {
         read.push((location, target.read_resource(&location, length).await?));
     }
