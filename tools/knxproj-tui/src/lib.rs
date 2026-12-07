@@ -3,7 +3,9 @@
 pub mod app;
 pub mod catalog_view;
 pub mod download;
+pub mod help;
 pub mod project_view;
+pub mod search_networks;
 mod status;
 pub mod topology_form;
 pub mod ui;

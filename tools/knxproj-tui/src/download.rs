@@ -415,18 +415,19 @@ pub struct InterfaceSearch {
 }
 
 /// Search for interfaces on a thread of its own and send what was found.
-/// Nothing is opened: the search asks the local network who is there and
-/// lists the machine's USB devices.
-pub fn spawn_interface_search(tx: Sender<InterfaceSearch>) {
+/// Nothing is opened: the search asks the KNXnet/IP servers on `networks`
+/// (local addresses) who is there and lists the machine's USB devices.
+/// `notes` go to the chooser with what was found.
+pub fn spawn_interface_search(tx: Sender<InterfaceSearch>, networks: Vec<std::net::Ipv4Addr>, notes: Vec<String>) {
     std::thread::spawn(move || {
         let search = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime.block_on(async {
-                use zweidraehte_client::{IpSearch, search_ip, search_usb};
+                use zweidraehte_client::{IpSearch, search_ip_on, search_usb};
 
                 // Neither search waits for the other.
-                let (ip, usb) = tokio::join!(search_ip(IpSearch::new()), search_usb());
+                let (ip, usb) = tokio::join!(search_ip_on(IpSearch::new(), &networks), search_usb());
 
-                let mut search = InterfaceSearch::default();
+                let mut search = InterfaceSearch { errors: notes, ..Default::default() };
                 for (medium, result) in [("KNXnet/IP", ip), ("USB", usb)] {
                     match result {
                         Ok(found) => search.found.extend(found),

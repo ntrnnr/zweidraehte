@@ -107,15 +107,18 @@ impl PaneLayout {
 ///
 /// Storing this below `.zweidraehte/` avoids changing `project.knx` whenever
 /// someone opens the project with different display preferences.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct TuiPreferences {
     panes: PaneLayout,
     highlight_non_default_parameters: bool,
+    /// The networks the interface search goes out on, by interface name;
+    /// `None` searches every network that is up.
+    search_networks: Option<Vec<String>>,
 }
 
 impl Default for TuiPreferences {
     fn default() -> Self {
-        Self { panes: PaneLayout::default(), highlight_non_default_parameters: true }
+        Self { panes: PaneLayout::default(), highlight_non_default_parameters: true, search_networks: None }
     }
 }
 
@@ -179,10 +182,26 @@ impl TuiPreferences {
                 defaults.highlight_non_default_parameters,
                 &path,
             )?,
+            search_networks: match document
+                .get("interface_search")
+                .and_then(toml_edit::Item::as_table_like)
+                .and_then(|table| table.get("networks"))
+            {
+                None => None,
+                Some(item) => Some(
+                    item.as_array()
+                        .and_then(|networks| {
+                            networks.iter().map(|name| name.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()
+                        })
+                        .ok_or_else(|| {
+                            format!("{} has an `interface_search.networks` that is no list of names", path.display())
+                        })?,
+                ),
+            },
         }))
     }
 
-    fn persist(self, project_path: &Path) -> Result<(), String> {
+    fn persist(&self, project_path: &Path) -> Result<(), String> {
         let path = Self::state_path(project_path);
         let directory = path.parent().expect("TUI state path has a parent");
         fs::create_dir_all(directory).map_err(|error| format!("creating {}: {error}", directory.display()))?;
@@ -196,18 +215,39 @@ impl TuiPreferences {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml_edit::DocumentMut::new(),
             Err(error) => return Err(format!("reading {}: {error}", path.display())),
         };
+
         document["version"] = toml_edit::value(1);
+
         if !document.get("panes").is_some_and(toml_edit::Item::is_table_like) {
             document["panes"] = toml_edit::table();
         }
+
         document["panes"]["project_width"] = toml_edit::value(i64::from(self.panes.project_width));
         document["panes"]["topology_percent"] = toml_edit::value(i64::from(self.panes.topology_percent));
         document["panes"]["parameter_sidebar_width"] = toml_edit::value(i64::from(self.panes.parameter_sidebar_width));
         document["panes"]["memory_sidebar_width"] = toml_edit::value(i64::from(self.panes.memory_sidebar_width));
+
         if !document.get("parameters").is_some_and(toml_edit::Item::is_table_like) {
             document["parameters"] = toml_edit::table();
         }
+
         document["parameters"]["highlight_non_default"] = toml_edit::value(self.highlight_non_default_parameters);
+
+        match &self.search_networks {
+            Some(networks) => {
+                if !document.get("interface_search").is_some_and(toml_edit::Item::is_table_like) {
+                    document["interface_search"] = toml_edit::table();
+                }
+
+                document["interface_search"]["networks"] =
+                    toml_edit::value(networks.iter().map(String::as_str).collect::<toml_edit::Array>());
+            }
+            None => {
+                if let Some(table) = document.get_mut("interface_search").and_then(toml_edit::Item::as_table_like_mut) {
+                    table.remove("networks");
+                }
+            }
+        }
 
         let temporary = directory.join(format!(
             ".tui.{}.{}.tmp",
@@ -221,6 +261,7 @@ impl TuiPreferences {
             .map_err(|error| format!("creating {}: {error}", temporary.display()))?;
         file.write_all(document.to_string().as_bytes())
             .map_err(|error| format!("writing {}: {error}", temporary.display()))?;
+
         file.sync_all().map_err(|error| format!("syncing {}: {error}", temporary.display()))?;
         fs::rename(&temporary, &path)
             .inspect_err(|_| {
@@ -230,6 +271,7 @@ impl TuiPreferences {
         File::open(directory)
             .and_then(|directory| directory.sync_all())
             .map_err(|error| format!("syncing {}: {error}", directory.display()))?;
+
         Ok(())
     }
 
@@ -430,6 +472,11 @@ pub struct App {
     /// A confirmed topology edit awaiting the binary, which may have to
     /// open another device before applying it.
     pending_topology_action: Option<crate::topology_form::TopologyAction>,
+    /// The key help (`?`), while it is open: how far it is scrolled.
+    help_scroll: Option<u16>,
+    /// The dialog that chooses the networks the interface search goes out
+    /// on, while it is open.
+    network_dialog: Option<crate::search_networks::NetworkDialog>,
 }
 
 impl App {
@@ -473,6 +520,8 @@ impl App {
             topology_form: None,
             topology_deletion: None,
             pending_topology_action: None,
+            help_scroll: None,
+            network_dialog: None,
         };
 
         // Build initial data
@@ -699,6 +748,29 @@ impl App {
 
     pub fn dismiss_startup_status(&mut self) {
         self.project.dismiss_status();
+    }
+
+    /// `?`: the key help.
+    pub fn open_help(&mut self) {
+        self.help_scroll = Some(0);
+    }
+
+    pub fn close_help(&mut self) {
+        self.help_scroll = None;
+    }
+
+    /// How far the open help is scrolled, `None` while it is closed.
+    pub fn help_scroll(&self) -> Option<u16> {
+        self.help_scroll
+    }
+
+    /// Scroll the open help by `lines`, within its length.
+    pub fn scroll_help(&mut self, lines: i32) {
+        let last = u16::try_from(crate::help::help_lines().len().saturating_sub(1)).unwrap_or(u16::MAX);
+
+        if let Some(scroll) = &mut self.help_scroll {
+            *scroll = u16::try_from((i32::from(*scroll) + lines).clamp(0, i32::from(last))).unwrap_or(0);
+        }
     }
 
     pub fn project_overview_active(&self) -> bool {
@@ -2482,7 +2554,10 @@ impl App {
         }
 
         if self.operations.download_context.as_ref().and_then(|context| context.target.as_ref()).is_none() {
-            self.navigation.status_message = Some("Start the TUI with --server or --usb to unload the device".into());
+            self.navigation.status_message = Some(
+                "Choose an interface with i (or start the TUI with --server or --usb) to unload the device".into(),
+            );
+
             return;
         }
 
@@ -2509,9 +2584,63 @@ impl App {
             return;
         }
 
+        // The networks the project chose, or every one that is up.
+        let (networks, notes) = match zweidraehte_client::local_networks() {
+            Ok(present) => {
+                let plan =
+                    crate::search_networks::plan(&present, self.navigation.tui_preferences.search_networks.as_deref());
+                (plan.addresses, plan.notes)
+            }
+            Err(error) => (Vec::new(), vec![format!("Listing this machine's networks: {error}")]),
+        };
+
         let (tx, rx) = std::sync::mpsc::channel();
-        crate::download::spawn_interface_search(tx);
+        crate::download::spawn_interface_search(tx, networks, notes);
         self.operations.set_interface_menu(InterfaceMenu::new(rx));
+    }
+
+    /// `n` in the chooser: the dialog of the networks to search.
+    pub fn open_network_dialog(&mut self) {
+        match zweidraehte_client::local_networks() {
+            Ok(present) => {
+                self.network_dialog = Some(crate::search_networks::NetworkDialog::new(
+                    &present,
+                    self.navigation.tui_preferences.search_networks.as_deref(),
+                ));
+            }
+            Err(error) => self.set_status_message(format!("Cannot list this machine's networks: {error}")),
+        }
+    }
+
+    pub fn network_dialog(&self) -> Option<&crate::search_networks::NetworkDialog> {
+        self.network_dialog.as_ref()
+    }
+
+    pub fn network_dialog_mut(&mut self) -> Option<&mut crate::search_networks::NetworkDialog> {
+        self.network_dialog.as_mut()
+    }
+
+    pub fn close_network_dialog(&mut self) {
+        self.network_dialog = None;
+    }
+
+    /// Save the chosen networks as the project's list, replacing the one
+    /// before, and search again on them.
+    pub fn save_network_dialog(&mut self) {
+        let Some(dialog) = self.network_dialog.take() else { return };
+
+        self.navigation.tui_preferences.search_networks = Some(dialog.chosen());
+        self.navigation.tui_preferences_dirty = true;
+
+        if let Err(error) = self.persist_tui_preferences() {
+            self.set_status_message(format!("Cannot save the networks to search: {error}"));
+        }
+
+        if self.operations.interface_menu.as_ref().is_some_and(|menu| !menu.searching()) {
+            self.operations.interface_menu = None;
+        }
+
+        self.open_interface_menu();
     }
 
     /// Search again, keeping the chooser open.
@@ -2703,7 +2832,9 @@ impl App {
 
     fn start_unload(&mut self, scope: crate::download::UnloadScope) {
         let Some(target) = self.operations.download_context.as_ref().and_then(|context| context.target.clone()) else {
-            self.navigation.status_message = Some("Start the TUI with --server or --usb to unload the device".into());
+            self.navigation.status_message = Some(
+                "Choose an interface with i (or start the TUI with --server or --usb) to unload the device".into(),
+            );
 
             return;
         };
@@ -2750,8 +2881,10 @@ impl App {
         }
 
         let Some(target) = self.operations.download_context.as_ref().and_then(|c| c.target.clone()) else {
-            self.navigation.status_message =
-                Some("Start the TUI with --server or --usb to program the device".to_string());
+            self.navigation.status_message = Some(
+                "Choose an interface with i (or start the TUI with --server or --usb) to program the device"
+                    .to_string(),
+            );
 
             return;
         };
@@ -2872,7 +3005,8 @@ impl App {
             return Ok(());
         }
 
-        self.navigation.tui_preferences.persist(&context.path)?;
+        let preferences = self.navigation.tui_preferences.clone();
+        preferences.persist(&context.path)?;
         self.navigation.tui_preferences_dirty = false;
 
         Ok(())
@@ -4786,6 +4920,7 @@ mod project_editor_tests {
 
         let previous =
             TuiPreferences::load(&project).expect("existing TUI preferences load").expect("preferences file exists");
+
         assert!(previous.highlight_non_default_parameters);
 
         let preferences = TuiPreferences {
@@ -4796,14 +4931,23 @@ mod project_editor_tests {
                 memory_sidebar_width: 40,
             },
             highlight_non_default_parameters: false,
+            search_networks: Some(vec!["eth0".into(), "wlan0".into()]),
         };
         preferences.persist(&project).expect("TUI preferences persist");
 
-        assert_eq!(TuiPreferences::load(&project).expect("TUI preferences load"), Some(preferences));
+        assert_eq!(TuiPreferences::load(&project).expect("TUI preferences load"), Some(preferences.clone()));
+
         let source = fs::read_to_string(state_directory.join(TuiPreferences::STATE_FILE)).expect("preferences read");
         assert!(source.contains("# retained editor setting"));
         assert!(source.contains("future_setting = true"));
         assert!(source.contains("highlight_non_default = false"));
+        assert!(source.contains("networks = [\"eth0\", \"wlan0\"]"), "{source}");
+
+        // Searching every network again drops the list.
+        let all = TuiPreferences { search_networks: None, ..preferences };
+        all.persist(&project).expect("TUI preferences persist");
+
+        assert_eq!(TuiPreferences::load(&project).expect("TUI preferences load"), Some(all));
     }
 
     #[test]

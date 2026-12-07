@@ -96,8 +96,9 @@ fn parse_access_key_arg(value: &str) -> std::result::Result<u32, String> {
 #[derive(Subcommand)]
 enum Command {
     /// List the interfaces found: the KNXnet/IP servers that answer a
-    /// search on the local network and the KNX USB interfaces plugged in.
-    /// Needs no project and opens none of them
+    /// search on any of this machine's IPv4 networks that is up (or on the
+    /// one `--from` names) and the KNX USB interfaces plugged in. Needs no
+    /// project and opens none of them
     Interfaces {
         /// Seconds to wait for the answers of KNXnet/IP servers
         #[arg(long, value_name = "SECONDS", default_value_t = 3)]
@@ -1799,16 +1800,23 @@ async fn run_reset(
 /// Print the interfaces a search finds, a line each: how it is reached, its
 /// individual address and medium where it says them, and its name.
 async fn run_interfaces(wait: Duration, from: Option<std::net::Ipv4Addr>) -> Result<()> {
-    use zweidraehte_client::connector::{InterfaceAccess, IpSearch, search_ip, search_usb};
+    use zweidraehte_client::connector::{InterfaceAccess, IpSearch, local_networks, search_ip_on, search_usb};
 
-    let mut search = IpSearch::new().waiting(wait);
+    let search = IpSearch::new().waiting(wait);
 
-    if let Some(from) = from {
-        search = search.from_interface(from);
-    }
+    // Every network that is up, unless one is named.
+    let networks: Vec<_> = match from {
+        Some(from) => vec![from],
+        None => local_networks()
+            .context("while attempting to list this machine's networks")?
+            .into_iter()
+            .filter(|network| network.up)
+            .map(|network| network.address)
+            .collect(),
+    };
 
     // The two searches do not wait for each other.
-    let (ip, usb) = tokio::join!(search_ip(search), search_usb());
+    let (ip, usb) = tokio::join!(search_ip_on(search, &networks), search_usb());
     let mut found = ip.context("while attempting to search for KNXnet/IP servers")?;
     found.extend(usb.context("while attempting to list the KNX USB interfaces")?);
 

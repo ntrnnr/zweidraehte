@@ -107,6 +107,14 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_topology_deletion(frame, deletion);
     }
 
+    if let Some(dialog) = app.network_dialog() {
+        render_network_dialog(frame, dialog);
+    }
+
+    if let Some(scroll) = app.help_scroll() {
+        render_help(frame, scroll);
+    }
+
     // The download popup outranks everything.
     if app.operations().download().is_some() {
         render_download_popup(frame, app);
@@ -339,6 +347,7 @@ fn programming_status_line_with_requirements(
 fn render_project_overview(frame: &mut Frame, app: &App) {
     let area = centered_rect(92, 88, frame.area());
     frame.render_widget(Clear, area);
+
     let lines = app
         .project_overview()
         .expect("overview presence checked")
@@ -347,7 +356,7 @@ fn render_project_overview(frame: &mut Frame, app: &App) {
         .map(Line::from)
         .collect::<Vec<_>>();
     let paragraph = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(" Project / nets / masked keys / state  [P/Esc close] "))
+        .block(Block::default().borders(Borders::ALL).title(" Project / nets / masked keys / state  [o/Esc close] "))
         .wrap(Wrap { trim: false });
     frame.render_widget(paragraph, area);
 }
@@ -630,6 +639,78 @@ fn catalog_popup_area(area: Rect) -> Rect {
         width,
         height,
     }
+}
+
+/// The networks the interface search goes out on, each to choose.
+fn render_network_dialog(frame: &mut Frame, dialog: &crate::search_networks::NetworkDialog) {
+    let rows = u16::try_from(dialog.rows.len()).unwrap_or(u16::MAX).clamp(1, 20);
+    let area = fixed_centered_rect(64, rows + 5, frame.area());
+    frame.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+        .title(" Networks to search ")
+        .style(Style::default().bg(Color::Black));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines: Vec<Line> = dialog
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let mark = if row.chosen { "[x]" } else { "[ ]" };
+            let state = match row.address {
+                Some(address) if row.up => address.to_string(),
+                Some(address) => format!("{address}  (down)"),
+                None => "(not present)".to_owned(),
+            };
+
+            let style = if index == dialog.selected {
+                Style::default().fg(Color::Black).bg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::White)
+            };
+
+            Line::from(Span::styled(format!("{mark} {:<16} {state}", row.name), style))
+        })
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "↑/↓: Select | Space: Choose | Enter: Save and search | Esc: Cancel",
+        Style::default().fg(Color::DarkGray),
+    )));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The key help: every key by where it acts, scrolled to `scroll`.
+fn render_help(frame: &mut Frame, scroll: u16) {
+    let area = centered_rect(80, 86, frame.area());
+    frame.render_widget(Clear, area);
+
+    let lines: Vec<Line> = crate::help::help_lines()
+        .into_iter()
+        .map(|(title, line)| {
+            let style = if title {
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+
+            Line::from(Span::styled(line, style))
+        })
+        .collect();
+    let paragraph = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title(" Keys  [↑/↓ PgUp/PgDn: scroll | ?/Esc: close] ")
+                .style(Style::default().bg(Color::Black)),
+        )
+        .scroll((scroll, 0));
+    frame.render_widget(paragraph, area);
 }
 
 /// A topology form: one row per shown field, the focused one highlighted,
@@ -2136,32 +2217,32 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
         (EditMode::ObjectFlagsInput { .. }, _, _) => {
             "Edit C/R/W/T/U/I as 1, 0, or -; P as system/high/alarm/low/- | Enter: Confirm | Esc: Cancel"
         }
+        // Each legend names the keys of the moment, few enough to fit;
+        // `?` lists every key.
         (EditMode::None, _, Focus::Project) => {
-            "↑/↓: Navigate | Enter: Open/edit | a/+: Add device | N: Area | n: Line/segment | m: Move | T: Settings | x: Delete | r: Rename GA | Tab: Focus | q: Quit"
+            "?: Help | Enter: Open/edit | a: Add | N/n: Area/line | m: Move | T: Settings | x: Delete | e: Save | p: Program | i: Interface"
         }
         (EditMode::None, _, Focus::Tabs) => {
-            "←/→: Tab | Tab: Focus | a/+: Add device | p: Program | A: All affected | u: Unload | t: Compare/Info/Read/Restart | i: Interface | o: Project | K: Keys | q: Quit"
+            "?: Help | ←/→: Tab | Tab: Focus | e: Save | p: Program | t: Tasks | i: Interface | o: Project | q: Quit"
         }
         (EditMode::None, MainTab::Parameters, Focus::Sidebar) => {
-            "↑/↓: Navigate | Enter: Expand | h: Changes | Ctrl+←/→: Width | Tab/Shift+Tab: Focus | q: Quit"
+            "?: Help | ↑/↓: Navigate | Enter: Expand | h: Changes | e: Save | Tab: Focus | q: Quit"
         }
         (EditMode::None, MainTab::Parameters, Focus::Content) => {
-            "↑/↓: Navigate | Enter: Edit | h: Changes | Ctrl+←/→: Page width | Tab/Shift+Tab: Focus | q: Quit"
+            "?: Help | ↑/↓: Navigate | Enter: Edit | h: Changes | e: Save | Tab: Focus | q: Quit"
         }
         (EditMode::None, MainTab::CommObjects, Focus::Content) => {
-            "↑/↓: Navigate | Enter: GA | f: Flags | s: Net security | d: Data Secure | R: RF retransmit | W: Slow resender | e: Save | o: Project | Tab/Shift+Tab: Focus"
+            "?: Help | Enter: Group addresses | f: Flags | s: Net security | d: Data Secure | e: Save | Tab: Focus"
         }
         (EditMode::None, MainTab::CommObjects, Focus::Sidebar) => {
             // Shouldn't happen
-            "Tab/Shift+Tab: Focus | q: Quit"
+            "?: Help | Tab: Focus | q: Quit"
         }
         (EditMode::None, MainTab::Memory, Focus::Sidebar) => {
-            "↑/↓: Select segment | Ctrl+←/→: Width | Enter: View | Tab/Shift+Tab: Focus | q: Quit"
+            "?: Help | ↑/↓: Select segment | Enter: View | Tab: Focus | q: Quit"
         }
-        (EditMode::None, MainTab::Procedure, _) => "↑/↓/PgUp/PgDn: Select step | Tab/Shift+Tab: Focus | q: Quit",
-        (EditMode::None, MainTab::Memory, Focus::Content) => {
-            "↑/↓/←/→: Navigate bytes | Ctrl+←/→: Segment width | Tab/Shift+Tab: Focus | q: Quit"
-        }
+        (EditMode::None, MainTab::Procedure, _) => "?: Help | ↑/↓/PgUp/PgDn: Select step | Tab: Focus | q: Quit",
+        (EditMode::None, MainTab::Memory, Focus::Content) => "?: Help | arrows: Navigate bytes | Tab: Focus | q: Quit",
     };
 
     // Build device info string from master data
@@ -2399,7 +2480,7 @@ fn render_interface_menu(frame: &mut Frame, menu: &crate::app::InterfaceMenu, in
         .collect();
 
     if menu.searching() {
-        items.push(ListItem::new("  Searching the local network and USB…").style(Style::default().fg(Color::Yellow)));
+        items.push(ListItem::new("  Searching the networks and USB…").style(Style::default().fg(Color::Yellow)));
     } else if menu.found().is_empty() && menu.errors().is_empty() {
         items.push(ListItem::new("  No interface found").style(Style::default().fg(Color::Yellow)));
     }
@@ -2410,7 +2491,7 @@ fn render_interface_menu(frame: &mut Frame, menu: &crate::app::InterfaceMenu, in
     frame.render_widget(List::new(items), chunks[2]);
 
     frame.render_widget(
-        Paragraph::new("↑/↓: Select | Enter: Use | d: Device itself | r: Search again | Esc: Cancel")
+        Paragraph::new("↑/↓: Select | Enter: Use | d: Device itself | r: Search again | n: Networks | Esc: Cancel")
             .alignment(Alignment::Center)
             .style(Style::default().fg(Color::Cyan)),
         chunks[3],
@@ -3034,7 +3115,7 @@ mod layout_tests {
 
         let searching = draw(&operations, None);
         assert!(searching.contains("In use: none"));
-        assert!(searching.contains("Searching the local network and USB"));
+        assert!(searching.contains("Searching the networks and USB"));
 
         let control = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
         let tunnel = FoundInterface::new("Line 1", InterfaceAccess::Ip {
@@ -3079,6 +3160,22 @@ mod layout_tests {
         assert!(text.contains("ta-4"));
         assert!(text.contains("1.1.1"));
         assert!(text.contains("Package files remain untouched"));
+    }
+
+    #[test]
+    fn the_help_lists_the_keys_by_where_they_act_and_scrolls() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal initializes");
+        terminal.draw(|frame| render_help(frame, 0)).expect("the help renders");
+
+        let text = rendered_text(&terminal);
+
+        assert!(text.contains("Everywhere (outside an edit field)"));
+        assert!(text.contains("save the project"));
+
+        let lines = crate::help::help_lines().len() as u16;
+        terminal.draw(|frame| render_help(frame, lines - 3)).expect("the scrolled help renders");
+
+        assert!(!rendered_text(&terminal).contains("save the project"), "scrolled past the first group");
     }
 
     #[test]

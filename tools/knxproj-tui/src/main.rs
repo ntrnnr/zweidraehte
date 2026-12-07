@@ -944,8 +944,29 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         return;
     }
 
+    // The dialog of the networks to search sits on the chooser.
+    if app.network_dialog().is_some() {
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => app.close_network_dialog(),
+            KeyCode::Enter => app.save_network_dialog(),
+            code => {
+                let dialog = app.network_dialog_mut().expect("the dialog is open");
+
+                match code {
+                    KeyCode::Up => dialog.move_selection(-1),
+                    KeyCode::Down => dialog.move_selection(1),
+                    KeyCode::Char(' ') => dialog.toggle(),
+                    _ => {}
+                }
+            }
+        }
+
+        return;
+    }
+
     if app.operations().interface_menu_active() {
         match code {
+            KeyCode::Char('n') => app.open_network_dialog(),
             KeyCode::Esc | KeyCode::Char('q') => app.operations_mut().cancel_interface_menu(),
             KeyCode::Up => app.operations_mut().move_interface_selection(-1),
             KeyCode::Down => app.operations_mut().move_interface_selection(1),
@@ -982,6 +1003,22 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         return;
     }
 
+    // The key help owns the keyboard while it is open.
+    if app.help_scroll().is_some() {
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => app.close_help(),
+            KeyCode::Up => app.scroll_help(-1),
+            KeyCode::Down => app.scroll_help(1),
+            KeyCode::PageUp => app.scroll_help(-10),
+            KeyCode::PageDown => app.scroll_help(10),
+            KeyCode::Home => app.scroll_help(i32::from(u16::MIN) - i32::from(u16::MAX)),
+            KeyCode::End => app.scroll_help(i32::from(u16::MAX)),
+            _ => {}
+        }
+
+        return;
+    }
+
     if app.key_editor_active() {
         match code {
             KeyCode::Esc => app.key_editor_cancel(),
@@ -995,6 +1032,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
             KeyCode::Char(character) => app.key_editor_char(character),
             _ => {}
         }
+
         return;
     }
 
@@ -1009,6 +1047,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
             KeyCode::Down => app.resize_focused_pane(0, 1),
             _ => {}
         }
+
         if matches!(code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down) {
             return;
         }
@@ -1017,6 +1056,9 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
     match code {
         KeyCode::Char('q') if !in_edit_mode => {
             app.request_quit();
+        }
+        KeyCode::Char('?') if !in_edit_mode => {
+            app.open_help();
         }
         KeyCode::Char('e') if !in_edit_mode => {
             app.export_project();

@@ -6968,6 +6968,7 @@ dependencies = [
  "tokio",
  "zweidraehte-download",
  "zweidraehte-ets-files",
+ "zweidraehte-platform",
  "zweidraehte-project",
  "zweidraehte-proto",
  "zweidraehte-util",

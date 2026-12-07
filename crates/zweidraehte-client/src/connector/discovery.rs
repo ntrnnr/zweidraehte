@@ -160,15 +160,106 @@ impl IpSearch {
     }
 }
 
-/// Search for KNXnet/IP servers and return those that answered, in the
-/// order of their answers.
+/// One network of this machine a search can go out on: the interface's
+/// name and its IPv4 address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LocalNetwork {
+    /// The interface's name, as the system names it (`eth0`, `enp3s0`).
+    pub name: String,
+    pub address: Ipv4Addr,
+    /// Up and carrying a link: a search can go out on it.
+    pub up: bool,
+    pub loopback: bool,
+}
+
+impl LocalNetwork {
+    /// A network of `name` at `address`, for frontends that keep or
+    /// simulate the list.
+    pub fn new(name: impl Into<String>, address: Ipv4Addr, up: bool, loopback: bool) -> Self {
+        Self { name: name.into(), address, up, loopback }
+    }
+}
+
+/// The IPv4 networks of this machine, one per interface.
 ///
 /// # Errors
 ///
-/// A socket that cannot be opened or sent from. A search nobody answers
-/// is no error: it found nothing.
-// TODO: the networks of a machine that is on several, each from its own
-// address; the search goes out on one.
+/// The system's list of interfaces cannot be read.
+pub fn local_networks() -> Result<Vec<LocalNetwork>> {
+    let interfaces = zweidraehte_platform::ipv4_interfaces()
+        .map_err(|error| crate::bus::BusError::Io(std::io::Error::from(error)))?;
+
+    Ok(interfaces
+        .into_iter()
+        .map(|interface| LocalNetwork {
+            name: interface.name,
+            address: interface.address,
+            up: interface.up,
+            loopback: interface.loopback,
+        })
+        .collect())
+}
+
+/// Search on each of `networks` at once, each from its own address, and
+/// return every server that answered on any of them, once.
+///
+/// A server is found where a search reaches it: a machine on several
+/// networks, as a tool on a bench often is, finds the servers of each only
+/// by searching each. A network a search cannot go out on (its link went
+/// down since it was listed) is passed over.
+///
+/// # Errors
+///
+/// No search could go out at all, with the first network's reason.
+pub async fn search_ip_on(search: IpSearch, networks: &[Ipv4Addr]) -> Result<Vec<FoundInterface>> {
+    let mut searches = tokio::task::JoinSet::new();
+
+    for (index, network) in networks.iter().enumerate() {
+        let search = search.from_interface(*network);
+        searches.spawn(async move { (index, search_ip(search).await) });
+    }
+
+    let mut results: Vec<_> = searches.join_all().await;
+    results.sort_by_key(|(index, _)| *index);
+
+    let mut found: Vec<FoundInterface> = Vec::new();
+    let mut first_error = None;
+    let mut any_went_out = false;
+
+    for (_, result) in results {
+        match result {
+            Ok(answers) => {
+                any_went_out = true;
+
+                for answer in answers {
+                    if !found.iter().any(|known| known.access == answer.access) {
+                        found.push(answer);
+                    }
+                }
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+
+    match first_error {
+        Some(error) if !any_went_out => Err(error),
+        _ => Ok(found),
+    }
+}
+
+/// Search for KNXnet/IP servers and return those that answered, in the
+/// order of their answers.
+///
+/// Search the network selected by `search.interface`, or let the operating system
+/// choose the outgoing interface. Use [`search_ip_on`] to search several networks.
+///
+/// # Errors
+///
+/// Return socket setup and send errors. An unanswered search returns an empty
+/// result.
 pub async fn search_ip(search: IpSearch) -> Result<Vec<FoundInterface>> {
     // A server answers to the endpoint the request names. The address the
     // machine would send from is asked of its routes by a socket that
@@ -485,6 +576,52 @@ mod tests {
 
     /// The device of a serial number is the server that names it; another
     /// number finds nothing.
+    #[tokio::test]
+    async fn a_search_on_several_networks_finds_each_server_once_and_passes_over_a_dead_one() {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("a loopback socket");
+
+        let SocketAddr::V4(at) = server.local_addr().expect("a bound socket") else { panic!("an IPv4 socket") };
+
+        let serving = tokio::spawn(async move {
+            // Both searches reach it, and it answers both.
+            for _ in 0..2 {
+                let mut datagram = [0u8; 64];
+                let (length, _) = server.recv_from(&mut datagram).await.expect("a request");
+
+                let mut slice = &datagram[..length];
+                let request = slice.parse::<SearchRequest>().expect("a search request");
+
+                let HPAI::Ipv4Udp { addr, port } = request.discovery_endpoint else { panic!("a UDP endpoint") };
+
+                let answer = response(HPAI::Ipv4Udp { addr: *at.ip(), port: at.port() }, "Loopback", &[
+                    ServiceFamily::Core,
+                    ServiceFamily::Tunneling,
+                ]);
+                server.send_to(&answer, (addr, port)).await.expect("an answer");
+            }
+        });
+
+        // 192.0.2.1 is no address of this machine: no search goes out there.
+        let search = IpSearch::new().to(at).waiting(Duration::from_millis(300));
+
+        let networks = [Ipv4Addr::LOCALHOST, Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::LOCALHOST];
+        let found = search_ip_on(search, &networks).await.expect("two searches went out");
+        serving.await.expect("the server ran");
+
+        assert_eq!(found.len(), 1, "one server, found twice");
+
+        let error = search_ip_on(search, &[Ipv4Addr::new(192, 0, 2, 1)]).await;
+
+        assert!(error.is_err(), "no search could go out");
+        assert!(search_ip_on(search, &[]).await.expect("nothing to search").is_empty());
+    }
+
+    #[test]
+    fn the_local_networks_include_the_loopback() {
+        let networks = local_networks().expect("the interfaces are listed");
+        assert!(networks.iter().any(|network| network.loopback && network.address == Ipv4Addr::LOCALHOST));
+    }
+
     #[tokio::test]
     async fn a_device_is_found_by_its_serial_number() {
         for (serial, found) in [([0x00, 0xFA, 1, 2, 3, 4], true), ([0x00, 0xFA, 9, 9, 9, 9], false)] {

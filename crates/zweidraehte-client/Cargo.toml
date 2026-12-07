@@ -34,6 +34,7 @@ zweidraehte-util = { version = "0.1.0", path = "../zweidraehte-util", default-fe
 time = { version = "0.3.47", features = ["formatting"], optional = true }
 zweidraehte-download = { version = "0.1.0", path = "../zweidraehte-download", optional = true }
 socket2 = { version = "0.6", features = ["all"] }
+zweidraehte-platform = { version = "0.1.0", path = "../zweidraehte-platform", features = ["linux"] }
 
 [features]
 default = []
