@@ -7,7 +7,7 @@ use std::net::Ipv4Addr;
 use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use zweidraehte_client::project::{
+use zweidraehte_commissioning::{
     BatchSelection, Error as ClientError, KeyringExport, ManagementSources, MemoryReadOptions, ProgrammingObserver,
     ProgrammingPolicy, ProjectCommissioningSession, ProjectInputRequest, ProjectOperation, ProjectOperationInputs,
     ProjectProduct, ProjectProgramming, ProjectSetupRequirement, ProjectStatusCache, ProjectStatusInputs,
@@ -19,8 +19,8 @@ use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use dialoguer::{Select, theme::ColorfulTheme};
 
 use zweidraehte_client::cli::{OptionalTargetArgs, SecurityArgs};
-use zweidraehte_client::project::report::{comparison_lines, info_lines, read_lines};
 use zweidraehte_client::{BusTarget, IndividualAddress, KnxBus};
+use zweidraehte_commissioning::report::{comparison_lines, info_lines, read_lines};
 use zweidraehte_download::{
     AddressSpace, DownloadOptions, LoadError, LoadStage, PROGRAMMING_MODE_WAIT, ProgrammingModeWait,
 };
@@ -1135,7 +1135,7 @@ fn run_allocate_rf_slots(store: ProjectStore, dry_run: bool) -> Result<()> {
     let products =
         ProjectProduct::load_active(&store).context("while attempting to load the products of the active devices")?;
 
-    let changed = zweidraehte_client::project::allocate_rf_ack_slots(store.authored(), &products)
+    let changed = zweidraehte_commissioning::allocate_rf_ack_slots(store.authored(), &products)
         .context("while attempting to allocate the acknowledge slots")?;
     if changed.is_empty() {
         println!("every RF Multi receiver holds its acknowledge slots");
@@ -2069,7 +2069,7 @@ async fn run_sync(
     result.map(|_| ()).context("while attempting to synchronize project state")
 }
 
-fn print_build(build: &zweidraehte_client::project::DownloadBuild) {
+fn print_build(build: &zweidraehte_commissioning::DownloadBuild) {
     let steps = build.build.procedure.as_ref().map_or(0, |procedure| procedure.len());
     let segments = build.build.image.as_ref().map_or(&[][..], |image| image.segments());
     let transfer_bytes: u64 = segments.iter().map(|segment| u64::from(segment.size())).sum();

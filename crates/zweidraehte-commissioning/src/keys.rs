@@ -10,14 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use zweidraehte_project::IpServiceSecurity;
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
-use crate::project::error::{Error, Result};
-use crate::project::{MaterializedDevice, Unkeyed};
+use crate::error::{Error, Result};
+use crate::{MaterializedDevice, Unkeyed};
 use zweidraehte_download::provider::{
     GroupObjectProtection, GroupObjectSecurity, NetSecurityPolicy, ResolvedIpSecureConfiguration, ResolvedKeyMaterial,
     SecurityConfig,
 };
 
-use crate::project::ErrorDetail;
+use crate::ErrorDetail;
 use zweidraehte_ets_files::keyring::{Keyring, KeyringDevice};
 use zweidraehte_project::{
     KeyEncoding, KeyId, KeyKind, KeyMaterialSource, KeyMetadata, KeyOrigin, KeyRecord, KeyScope, KeyState,

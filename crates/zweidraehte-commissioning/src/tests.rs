@@ -1,6 +1,6 @@
 //! Project planning tests.
-use crate::security::KeyringDevice;
 use std::collections::{BTreeMap, BTreeSet};
+use zweidraehte_client::security::KeyringDevice;
 use zweidraehte_download::provider::{ProcedureParameter, ProcedureParameterValue, ResolvedKeyMaterial};
 use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::product::SelectedProduct;
@@ -60,7 +60,7 @@ fn an_unloaded_application_removes_a_sender_from_regenerated_siat() {
     assert!(!application_may_send(&sender, Some(&state)));
 }
 
-pub(in crate::project) struct SecureFixture {
+pub(crate) struct SecureFixture {
     pub project: AuthoredProject,
     pub products: BTreeMap<ProjectDeviceId, ProjectProduct>,
     pub catalog: std::sync::Arc<MasterData>,
@@ -70,7 +70,7 @@ pub(in crate::project) struct SecureFixture {
     pub sender: IndividualAddress,
 }
 
-pub(in crate::project) fn secure_fixture() -> SecureFixture {
+pub(crate) fn secure_fixture() -> SecureFixture {
     let project = AuthoredProject::parse(
         r#"
 ga lighting = 1/0/1

@@ -1,6 +1,6 @@
 use super::*;
-use crate::project::tests::secure_fixture;
-use crate::project::{ProjectStatusCache, ProjectStatusRequest, SerialAddressingSupport};
+use crate::tests::secure_fixture;
+use crate::{ProjectStatusCache, ProjectStatusRequest, SerialAddressingSupport};
 use std::fs;
 use zweidraehte_download::DownloadOptions;
 use zweidraehte_ets_files::MasterData;
@@ -33,7 +33,7 @@ fn secure_inputs(selection: BatchSelection, task: ProjectTask) -> (tempfile::Tem
 
     let store = ProjectStore::open(&path).expect("reader").initialize().expect("initialize");
     let selected = vec![ProjectDeviceId::new("receiver").expect("literal is an identifier")];
-    let scope = crate::project::product_scope(store.authored(), &selected, selection, task);
+    let scope = crate::product_scope(store.authored(), &selected, selection, task);
 
     // Reuse semantic product fixtures; their package-reader contract is tested
     // by ETS-files. Filesystem acquisition itself is exercised independently.
@@ -319,20 +319,17 @@ fn missing_credentials_and_tool_key_generation_are_typed() {
     let (_directory, mut inputs) =
         secure_inputs(BatchSelection::Selected, ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS));
 
-    let receiver = crate::IndividualAddress::new(1, 1, 10);
+    let receiver = zweidraehte_client::IndividualAddress::new(1, 1, 10);
 
     inputs.keyring = Some(Keyring::new("fixture".into(), "test".into(), "test".into()));
 
     assert!(matches!(inputs.plan(), Err(Error::ProjectSetup(ProjectSetupRequirement::ManagementCredential { device }))
         if device == ProjectDeviceId::new("receiver").expect("literal is an identifier")));
 
-    inputs.keyring = Some(
-        inputs
-            .keyring
-            .take()
-            .expect("keyring")
-            .with_devices(vec![crate::security::KeyringDevice::new(receiver).with_fdsk(Some([0x11; 16]))]),
-    );
+    inputs.keyring =
+        Some(inputs.keyring.take().expect("keyring").with_devices(vec![
+            zweidraehte_client::security::KeyringDevice::new(receiver).with_fdsk(Some([0x11; 16])),
+        ]));
     let plan = inputs.plan().expect("FDSK permits initial commissioning");
 
     assert!(inputs.requirements(&plan).contains(&ProjectSetupRequirement::GenerateToolKey {

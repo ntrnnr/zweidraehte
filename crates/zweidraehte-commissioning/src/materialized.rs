@@ -63,7 +63,7 @@ impl KeyState for Keyed {
 ///
 /// ```compile_fail
 /// use zweidraehte_client::IndividualAddress;
-/// use zweidraehte_client::project::MaterializedDevice;
+/// use zweidraehte_commissioning::MaterializedDevice;
 /// use zweidraehte_download::provider::{EncodedConfiguration, InstallationConfiguration};
 /// use zweidraehte_ets_files::product::ProductData;
 ///
@@ -343,7 +343,6 @@ mod tests {
     }
 }
 
-#[cfg(feature = "project")]
 mod project {
     use super::*;
 

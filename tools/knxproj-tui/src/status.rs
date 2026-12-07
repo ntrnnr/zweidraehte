@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use zweidraehte_client::cli::SecurityArgs;
-use zweidraehte_client::project::{DownloadBuild, ProgrammingSnapshot, ProjectStatusCache, ProjectStatusRequest};
+use zweidraehte_commissioning::{DownloadBuild, ProgrammingSnapshot, ProjectStatusCache, ProjectStatusRequest};
 use zweidraehte_project::{AuthoredProject, ProjectDeviceId};
 
 pub(crate) struct StatusRefreshJob {

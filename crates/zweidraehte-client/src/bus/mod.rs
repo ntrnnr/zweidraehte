@@ -485,7 +485,7 @@ pub(crate) mod reads;
 mod secure_tests;
 mod segment;
 
-#[cfg(all(test, feature = "project"))]
+#[cfg(all(test, feature = "download"))]
 mod scripted {
     use super::*;
 

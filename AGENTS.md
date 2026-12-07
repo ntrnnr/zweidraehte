@@ -48,7 +48,7 @@ download API rather than the step interpreter.
   group-object, network-layer, transport-layer, load/run-state-machine,
   management and data-security templates work so far; see below.
 - **`conformance-configuration`** generates/loads product data through
-  `zweidraehte-client` and verifies complete configuration downloads for the
+  `zweidraehte-commissioning` and verifies complete configuration downloads for the
   System B, full System 7, micro System 7, and BCU2 fixtures, and the network
   load (domain, then address) of the plain and secure KNX-RF light switch and
   the Data Secure KNX/IP light switch.
@@ -509,6 +509,7 @@ crates/
   zweidraehte-knxprod/       Rust product-definition DSL + MTXML/.knxprod generator
   zweidraehte-client/        PC-side management client (tunnel/USB, secure, ETS-style download)
   zweidraehte-project/       Host-only project grammar, keys, state, journals and writer exclusion
+  zweidraehte-commissioning/ Project planning, programming, status and sync over the client
   zweidraehte-util/          Shared utilities (button input, formatting, optional secret storage)
   zweidraehte-nv/            HAL-free NV seams, append log, config stores, KV store, Data Secure seq state
 
@@ -549,7 +550,7 @@ firmware/                  Device targets (separate workspace)
   `crates/zweidraehte-nv/src/stores/config/byte_nv.rs`. Don't bunch phases into dense
   uninterrupted blocks.
 - After changing an API consumed outside its crate, run `cargo test --workspace --no-run`; package-local tests do not compile reverse dependencies such as the conformance DUTs
-- New public errors, options, reports and growing enums in `zweidraehte-client` are `#[non_exhaustive]`; give options a `Default` or a constructor. A type that must stay matchable says "Exhaustive by design" and why. Frontends branch on typed error kinds, never on message text
+- New public errors, options, reports and growing enums in `zweidraehte-client` and `zweidraehte-commissioning` are `#[non_exhaustive]`; give options a `Default` or a constructor. A type that must stay matchable says "Exhaustive by design" and why. Frontends branch on typed error kinds, never on message text
 - **Preserve compile-time device composition.** In both device stacks, choices
   fixed by the device definition belong in generic parameters, associated
   types, const generics or zero-sized policy types. Carry them through helpers
@@ -1132,12 +1133,12 @@ Key modules:
   `ManufacturerContent`: decoded segments, parameter/property locations,
   communication objects, fixups, security capacities, application identity,
   and load procedures. Installation-specific effective objects stay with the
-  client's `MaterializedDevice`; never mutate product facts
+  commissioning crate's `MaterializedDevice`; never mutate product facts
 - `archive/` - `RawArchive` retains every path and payload, while
   `KnxprodArchive` / `KnxprojArchive` parse known entries on demand. Unknown
   entries survive edits byte-for-byte; a dirty signed directory must be
   re-signed. `product::SelectedProduct` retains the checked document, compilation
-  metadata and hardware relation independently of archive support; client project
+  metadata and hardware relation independently of archive support; commissioning
   products share that immutable selection. `product_loader` is the shared
   loose/multi-program selector used
   by low-level consumers and `knx-config`. `PackageArchive` shares the store's

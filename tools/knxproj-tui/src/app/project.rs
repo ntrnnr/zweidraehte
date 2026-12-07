@@ -5,7 +5,7 @@ use super::{DownloadContext, ProductView, ProjectContext};
 use crate::project_view::{EditableKey, ProjectNavigation, ProjectNavigationTarget};
 use crate::topology_form::TopologyAction;
 use std::collections::{BTreeMap, BTreeSet};
-use zweidraehte_client::project::{ProgrammingSnapshot, ProjectStatusCache};
+use zweidraehte_commissioning::{ProgrammingSnapshot, ProjectStatusCache};
 use zweidraehte_ets_files::runtime::configuration::{
     ProductConfiguration, ProductDptReferences, configuration_from_device, effective_com_objects,
 };
@@ -568,7 +568,7 @@ impl ProjectEditor {
         // is said, and `check` keeps saying it.
         self.notice = None;
 
-        match zweidraehte_client::project::allocate_rf_ack_slots_in_source(&checked) {
+        match zweidraehte_commissioning::allocate_rf_ack_slots_in_source(&checked) {
             Ok(None) => {}
             Ok(Some(allocated)) => {
                 checked = project.reparse(allocated.clone()).map_err(|error| error.to_string())?;

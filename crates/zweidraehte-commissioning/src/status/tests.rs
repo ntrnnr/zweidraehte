@@ -1,5 +1,5 @@
 use super::*;
-use crate::project::tests::secure_fixture;
+use crate::tests::secure_fixture;
 use std::path::PathBuf;
 use zweidraehte_project::{KeyOrigin, MutableProjectState};
 

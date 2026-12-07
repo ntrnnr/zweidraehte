@@ -17,7 +17,7 @@ path = "src/bin/knx_loader.rs"
 [dependencies]
 # Fetch and cache the product-selected Master Data generation when the caller
 # does not supply an explicit document.
-zweidraehte-client = { path = "../../crates/zweidraehte-client", features = ["cli", "project", "javascript", "master-data-download"] }
+zweidraehte-client = { path = "../../crates/zweidraehte-client", features = ["cli", "javascript", "master-data-download"] }
 
 anyhow = "1"
 clap = { workspace = true }
@@ -29,6 +29,7 @@ dialoguer = { version = "0.12", default-features = false }
 time = { version = "0.3.47", features = ["formatting"] }
 zweidraehte-ets-files = { version = "0.1.0", path = "../../crates/zweidraehte-ets-files", features = ["signing"] }
 zweidraehte-download = { version = "0.1.0", path = "../../crates/zweidraehte-download" }
+zweidraehte-commissioning = { version = "0.1.0", path = "../../crates/zweidraehte-commissioning", features = ["cli"] }
 
 [dev-dependencies]
 insta = "1.48.0"

@@ -24,7 +24,7 @@ use knxproj_tui::catalog_view::CatalogAddRequest;
 use knxproj_tui::error_message;
 use knxproj_tui::topology_form::TopologyAction;
 use knxproj_tui::ui;
-use zweidraehte_client::project::{ProjectProduct, product_configuration as project_product_configuration};
+use zweidraehte_commissioning::{ProjectProduct, product_configuration as project_product_configuration};
 use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::archive::{
     KnxprodDevice, PackageArchive, PackageCatalogIndex, PackageCatalogLeaf, PackageCatalogSelector, PackageDigest,

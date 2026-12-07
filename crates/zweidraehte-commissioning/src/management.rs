@@ -7,16 +7,15 @@ use super::{
     ProjectCommissioningSession, ProjectFinalizationFailure, ProjectOperation, ProjectSetupRequirement,
     SerialAddressingSupport,
 };
-use crate::bus::access::{ManagementCredential, ManagementKeys};
-use crate::project::ErrorDetail;
-use crate::project::error::{Error, Result};
-use crate::security::Keyring;
-use crate::security::channel::seq_from_bytes;
-use crate::{AddressTarget, PropertyAddress};
-use crate::{BusError, DeviceConnection, IndividualAddress, InterfaceObjectType, KnxBus};
+use crate::ErrorDetail;
+use crate::error::{Error, Result};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
+use zweidraehte_client::security::Keyring;
+use zweidraehte_client::{AddressTarget, PropertyAddress};
+use zweidraehte_client::{BusError, DeviceConnection, IndividualAddress, InterfaceObjectType, KnxBus};
+use zweidraehte_client::{ManagementCredential, ManagementKeys};
 use zweidraehte_download::provider::ResolvedKeyMaterial;
 use zweidraehte_project::{
     AuthoredProject, KeyMaterialSource, ProjectDevice, ProjectDeviceId, ProjectStore, SenderIdentity, format_serial,
@@ -54,7 +53,19 @@ impl ProjectManagementTarget {
         self.keys.serial_number()
     }
     pub fn keys(&self) -> ManagementKeys<'_> {
-        ManagementKeys::from_parts(self.keys.serial_number(), self.keys.tool_key(), self.keys.fdsk())
+        // The client builds the credentials up from what is known; each
+        // part of the resolved keys may be missing.
+        let keys = self.keys.serial_number().map_or_else(ManagementKeys::plaintext, ManagementKeys::for_serial);
+
+        let keys = match self.keys.tool_key() {
+            Some(tool_key) => keys.with_tool_key(tool_key),
+            None => keys,
+        };
+
+        match self.keys.fdsk() {
+            Some(fdsk) => keys.with_fdsk(fdsk),
+            None => keys,
+        }
     }
     pub fn has_credentials(&self) -> bool {
         self.keys.tool_key().is_some() || self.keys.fdsk().is_some()
@@ -479,12 +490,17 @@ async fn recover_device_state(
     Ok(())
 }
 
+/// A Data Secure sequence number as the security object holds it: six
+/// octets, most significant first.
 fn decode_u48(bytes: &[u8]) -> Result<u64> {
     let bytes: [u8; 6] = bytes.try_into().map_err(|_| BusError::Parse("expected a six-octet sequence number"))?;
-    Ok(seq_from_bytes(&bytes))
+    let mut wide = [0; 8];
+    wide[2..].copy_from_slice(&bytes);
+
+    Ok(u64::from_be_bytes(wide))
 }
 
-fn finish_connection(result: Result<()>, close: crate::BusResult<()>) -> Result<()> {
+fn finish_connection(result: Result<()>, close: zweidraehte_client::BusResult<()>) -> Result<()> {
     match (result, close.map_err(Error::from)) {
         (Err(source), Err(cleanup)) => {
             Err(Error::ManagementCleanup { source: Box::new(source), cleanup: Box::new(cleanup) })

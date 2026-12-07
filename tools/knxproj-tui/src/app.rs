@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use zweidraehte_client::project::Error as ProjectError;
+use zweidraehte_commissioning::Error as ProjectError;
 #[cfg(test)]
-use zweidraehte_client::project::{ProgrammingSnapshot, ProjectStatusCache};
+use zweidraehte_commissioning::{ProgrammingSnapshot, ProjectStatusCache};
 use zweidraehte_ets_files::archive::{PackageCatalogIndex, PackageCatalogSelector};
 #[cfg(test)]
 use zweidraehte_ets_files::product::SelectedProduct;
@@ -4095,7 +4095,7 @@ mod project_editor_tests {
 
     #[test]
     fn download_completion_retains_typed_failure_and_ignores_another_projects_serials() {
-        use zweidraehte_client::project::{ProjectBatchFailure, ProjectBatchFailureStage, ProjectBatchReport};
+        use zweidraehte_commissioning::{ProjectBatchFailure, ProjectBatchFailureStage, ProjectBatchReport};
 
         let (_directory, mut app, button) = app_with_project();
         let (tx, receiver) = std::sync::mpsc::channel();
@@ -4197,13 +4197,16 @@ mod project_editor_tests {
     // Use real planner output: tests must not manufacture revision/view pairs
     // that production callers cannot construct.
     fn status_snapshot(app: &App, scope: BTreeSet<ProjectDeviceId>) -> ProgrammingSnapshot {
-        use zweidraehte_client::project::{ProjectPlanner, ProjectProduct};
+        use zweidraehte_commissioning::{ProjectPlanner, ProjectProduct};
+
         let mut project = app.project.context().expect("context").authored.clone().expect("project");
+
         // These tests exercise delivery and invalidation, independently of the
         // parameter editor's richer fixture and its absent package archive.
         for device in project.devices.values_mut() {
             device.objects.clear();
         }
+
         let xml = r#"<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-00FA">
           <ApplicationPrograms><ApplicationProgram Id="M-00FA_A-1" ApplicationNumber="1" ApplicationVersion="1"
           ProgramType="ApplicationProgram" MaskVersion="MV-0012" Name="Button" LoadProcedureStyle="DefaultProcedure"
@@ -4438,10 +4441,12 @@ mod project_editor_tests {
 
     #[test]
     fn queued_status_rejects_external_file_changes_before_display() {
-        use zweidraehte_client::project::ProjectStatusRequest;
+        use zweidraehte_commissioning::ProjectStatusRequest;
+
         let (_directory, mut app, button) = app_with_project();
         let path = app.project.context().expect("context").path.clone();
         fs::write(&path, "# empty saved project\n").expect("source");
+
         let snapshot = ProjectStatusCache::default()
             .load(ProjectStatusRequest::new(&path), || Ok(None), |_, _, _| {})
             .expect("coherent inputs")
@@ -4458,6 +4463,7 @@ mod project_editor_tests {
             })),
         })
         .expect("queued result");
+
         fs::write(&path, "# external modification\n").expect("external edit");
 
         assert!(app.poll_startup_status());
@@ -5062,7 +5068,7 @@ mod project_editor_tests {
     #[test]
     fn what_a_read_found_differing_is_taken_over_into_the_shown_references() {
         use crate::download::DeviceTask;
-        use zweidraehte_client::project::{ProjectBatchReport, ProjectDeviceReport, ProjectTask, ReadParameter};
+        use zweidraehte_commissioning::{ProjectBatchReport, ProjectDeviceReport, ProjectTask, ReadParameter};
         use zweidraehte_project::ProjectDeviceId;
 
         const SHOWN: &str = "M-00FA_A-1_P-1_R-1";

@@ -76,7 +76,9 @@ async-io = "2"
 # Conformance configuration downloads are host-side integration tests. Let
 # them resolve the published master data the same way ETS does: an explicit
 # Resolve each fixture product's Master Data through the versioned cache/download.
-zweidraehte-client = { path = "../crates/zweidraehte-client", features = ["project", "javascript", "master-data-download"] }
+zweidraehte-client = { path = "../crates/zweidraehte-client", features = ["javascript", "master-data-download"] }
+# The project batch the configuration runner downloads through.
+zweidraehte-commissioning = { version = "0.1.0", path = "../crates/zweidraehte-commissioning" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 futures-lite = { workspace = true }
 tempfile = "3"

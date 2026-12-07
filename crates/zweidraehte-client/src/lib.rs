@@ -29,15 +29,14 @@
 //! - `download`: `BusDeviceManagement` and `BusNetworkConfiguration`,
 //!   the bus side of `zweidraehte-download`'s load and unload tasks.
 //! - `keyring`: `.knxkeys` import.
-//! - `project`: planning and executing downloads of an authored project;
-//!   implies `download` and `keyring`.
 //! - `javascript`: product parameter calculations.
 //! - `master-data-download`: fetching Master Data instead of supplying it.
 //! - `cli`: the shared `--server`/`--usb` argument vocabulary.
 //!
-//! Bus operations use [`BusError`]/[`BusResult`]; project errors and results
-//! live under `project`, alongside its planning and execution APIs. Each
-//! module's "Errors" section lists the error types that cross it.
+//! Bus operations use [`BusError`]/[`BusResult`]. Each module's "Errors"
+//! section lists the error types that cross it. Planning, programming and
+//! synchronising the devices of an authored project build on this crate in
+//! `zweidraehte-commissioning`.
 //! [`BusTarget`] stores a built-in endpoint without depending on CLI parsing;
 //! the `usb` feature adds its USB choice.
 //!
@@ -73,8 +72,6 @@ pub mod bus;
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod connector;
-#[cfg(feature = "project")]
-pub mod project;
 pub mod security;
 
 pub use bus::access::{ManagementCredential, ManagementKeys};

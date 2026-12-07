@@ -1170,7 +1170,6 @@ mod tests {
         assert_eq!(kind(BusError::Disconnected), AccessErrorKind::Failed);
     }
 
-    #[cfg(feature = "project")]
     #[tokio::test]
     async fn a_task_bounds_how_much_memory_one_service_carries() {
         let (bus, _commands) = KnxBus::scripted(crate::ConnectorInfo::new(IndividualAddress::new(1, 1, 250), 254));

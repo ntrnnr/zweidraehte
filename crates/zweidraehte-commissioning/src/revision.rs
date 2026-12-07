@@ -1,6 +1,6 @@
 //! Content guards shared by input acquisition and reviewed imports.
 
-use crate::project::error::{Error, Result};
+use crate::error::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

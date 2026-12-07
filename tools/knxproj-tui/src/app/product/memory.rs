@@ -9,7 +9,7 @@
 
 use super::ProductEditor;
 use crate::app::ProjectContext;
-use zweidraehte_client::project::{DownloadBuild, MaterializedDevice, product_object_flags};
+use zweidraehte_commissioning::{DownloadBuild, MaterializedDevice, product_object_flags};
 use zweidraehte_download::provider::ProgramSegment;
 use zweidraehte_download::provider::{
     InstallationConfiguration, MembershipRole as ClientMembershipRole, ObjectMembership as ClientObjectMembership,

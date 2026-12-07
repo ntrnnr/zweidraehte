@@ -23,7 +23,7 @@ log = { workspace = true }
 simplelog = "0.12"
 # Status generation and programming use the same cached current Master Data
 # resolver as knx-loader. It reads the versioned cache before any download.
-zweidraehte-client = { version = "0.1.0", path = "../../crates/zweidraehte-client", features = ["cli", "project", "javascript", "master-data-download"] }
+zweidraehte-client = { version = "0.1.0", path = "../../crates/zweidraehte-client", features = ["cli", "javascript", "master-data-download"] }
 tokio = { version = "1.53.1", features = ["rt", "macros", "sync"] }
 zweidraehte-project = { version = "0.1.0", path = "../../crates/zweidraehte-project" }
 zweidraehte-proto = { version = "0.1.0", path = "../../crates/zweidraehte-proto" }
@@ -34,3 +34,4 @@ unicode-width = "0.2.2"
 tempfile = "=3.25.0"
 zweidraehte-download = { version = "0.1.0", path = "../../crates/zweidraehte-download" }
 quick-xml.workspace = true
+zweidraehte-commissioning = { version = "0.1.0", path = "../../crates/zweidraehte-commissioning", features = ["cli"] }

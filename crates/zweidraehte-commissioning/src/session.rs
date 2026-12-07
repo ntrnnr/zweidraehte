@@ -6,12 +6,12 @@
 //! or unload task over the bus, and what it left is journaled before the
 //! next device starts, also after a failure.
 
-use crate::KnxBus;
-use crate::bus::{BusDeviceManagement, BusNetworkConfiguration, SegmentRegistration};
-use crate::project::error::{Error, Result};
-use crate::security::{Keyring, SecurityStore};
+use crate::error::{Error, Result};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use zweidraehte_client::KnxBus;
+use zweidraehte_client::bus::{BusDeviceManagement, BusNetworkConfiguration, SegmentRegistration};
+use zweidraehte_client::security::{Keyring, SecurityStore};
 use zweidraehte_download::path::{CommunicationPath, Domain};
 use zweidraehte_download::state::DeviceProgrammingState;
 use zweidraehte_download::{
@@ -37,7 +37,7 @@ use super::{
 };
 use zweidraehte_download::path::{Interface, segment_is_open};
 
-/// What one device's task did.
+/// Result of running one task on one device.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct ProjectDeviceReport {
@@ -621,7 +621,7 @@ impl ProjectCommissioningSession {
 
         let interface = Interface {
             address: bus.assigned_address(),
-            medium: bus.medium().map(project_medium),
+            medium: bus.medium().and_then(project_medium),
             // TODO: the domain of RF and PL110 interfaces that report one.
             domain: None,
             routing: bus.is_routing(),
@@ -732,7 +732,7 @@ async fn run(
     let configured = planned
         .device
         .provider_device()
-        .map_err(|error| Error::ProductData(crate::project::ErrorDetail::new(error.to_string())))?;
+        .map_err(|error| Error::ProductData(crate::ErrorDetail::new(error.to_string())))?;
     let product = planned.device.product();
 
     let master_data = match product.master_data() {
@@ -756,7 +756,7 @@ async fn run(
             .and_then(|value| <[u8; 6]>::try_from(value).ok())
             .filter(|serial| *serial != [0; 6])
             .ok_or_else(|| {
-                Error::Unsupported(crate::project::ErrorDetail::new(format!(
+                Error::Unsupported(crate::ErrorDetail::new(format!(
                     "the device at {current} reports no serial number to readdress it by"
                 )))
             })?;
@@ -780,9 +780,13 @@ async fn run(
         && bus.local_interface().is_none_or(|local| local.direct.is_none())
     {
         let keyring = inputs.keyring;
-        let switch = crate::bus::DirectSwitch::new(crate::connector::IpSearch::new()).secured_by(move |server| {
-            crate::connector::SecureTunnelTarget::device_management_from_keyring(server, keyring?, address).ok()
-        });
+        let switch = zweidraehte_client::bus::DirectSwitch::new(zweidraehte_client::connector::IpSearch::new())
+            .secured_by(move |server| {
+                zweidraehte_client::connector::SecureTunnelTarget::device_management_from_keyring(
+                    server, keyring?, address,
+                )
+                .ok()
+            });
         device = device.switching_to_direct(switch);
     }
 
@@ -793,7 +797,7 @@ async fn run(
 
     // The tool's interface: its medium, and no domain yet (see `Interface`
     // above).
-    let local = Domain::new(bus.medium().map_or(Medium::Tp1, project_medium), None);
+    let local = Domain::new(bus.medium().and_then(project_medium).unwrap_or(Medium::Tp1), None);
 
     let outcome = match planned.task {
         ProjectTask::Unload(options) => {
@@ -953,19 +957,23 @@ fn read_parameters(
         .collect()
 }
 
-/// The project's name for the medium of the interface's bus.
-fn project_medium(medium: crate::BusMedium) -> Medium {
-    match medium {
-        crate::BusMedium::Tp1 => Medium::Tp1,
-        crate::BusMedium::Pl110 => Medium::Pl110,
-        crate::BusMedium::Rf => Medium::Rf,
-        crate::BusMedium::Ip => Medium::Ip,
-    }
+/// The project's name for the medium of the interface's bus. A medium the
+/// client learns to tell apart later is one the project has no name for
+/// yet, and stays unknown.
+fn project_medium(medium: zweidraehte_client::BusMedium) -> Option<Medium> {
+    Some(match medium {
+        zweidraehte_client::BusMedium::Tp1 => Medium::Tp1,
+        zweidraehte_client::BusMedium::Pl110 => Medium::Pl110,
+        zweidraehte_client::BusMedium::Rf => Medium::Rf,
+        zweidraehte_client::BusMedium::Ip => Medium::Ip,
+        _ => return None,
+    })
 }
 
 /// `PID_SERIAL_NUMBER` of the device object.
-fn serial_number_property() -> crate::PropertyAddress {
-    crate::PropertyAddress::indexed(0, crate::pid::SERIAL_NUMBER).expect("PID_SERIAL_NUMBER fits one octet")
+fn serial_number_property() -> zweidraehte_client::PropertyAddress {
+    zweidraehte_client::PropertyAddress::indexed(0, zweidraehte_client::pid::SERIAL_NUMBER)
+        .expect("PID_SERIAL_NUMBER fits one octet")
 }
 
 /// The load task's callbacks for one device of the batch.
@@ -1067,7 +1075,7 @@ fn project_batch_error(
 pub struct ProjectBatchFailure {
     /// Absent for project-wide setup/finalization failures.
     pub device: Option<ProjectDeviceId>,
-    pub stage: crate::project::ProjectBatchFailureStage,
+    pub stage: crate::ProjectBatchFailureStage,
     /// The devices programmed before the failure, and the failed device
     /// itself when its operation ran. Callers can therefore tell a device
     /// that failed from one programmed but not recorded.

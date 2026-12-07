@@ -176,7 +176,7 @@ impl SegmentRegistration {
 }
 
 /// The scan and the registration over a scripted bus.
-#[cfg(all(test, feature = "project"))]
+#[cfg(all(test, feature = "download"))]
 mod tests {
     use tokio::sync::mpsc;
     use zweidraehte_proto::messages::apdu::function_property::{FunctionPropertyHeader, FunctionPropertyResponse};

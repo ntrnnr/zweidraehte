@@ -1,7 +1,7 @@
 //! Modal state and worker progress. The client operation owns bus execution.
 
 use zweidraehte_client::BusTarget;
-use zweidraehte_client::project::{ProjectBatchReport, Result as ProjectResult};
+use zweidraehte_commissioning::{ProjectBatchReport, Result as ProjectResult};
 
 /// The live download popup's state, fed by the worker thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,7 +285,7 @@ impl OperationUi {
 
     /// What a finished read task read from its device. `None` for any
     /// other task, and for a read that failed.
-    pub fn read_parameters(&self) -> Option<&[zweidraehte_client::project::ReadParameter]> {
+    pub fn read_parameters(&self) -> Option<&[zweidraehte_commissioning::ReadParameter]> {
         let download = self.download.as_ref()?;
         if download.operation != DeviceOperation::Task(crate::download::DeviceTask::Read) {
             return None;

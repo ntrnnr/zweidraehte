@@ -8,8 +8,8 @@ use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::master_data::MasterDataInstallation;
 use zweidraehte_ets_files::product::ProductData;
 
-use crate::project::ErrorDetail;
-use crate::project::error::{Error, Result};
+use crate::ErrorDetail;
+use crate::error::{Error, Result};
 
 /// The installation Master Data every product of a project compiles against.
 ///

@@ -6,6 +6,7 @@ members = [
     "crates/zweidraehte-microdevice",
     "crates/zweidraehte-platform",
     "crates/zweidraehte-client",
+    "crates/zweidraehte-commissioning",
     "crates/zweidraehte-download",
     "crates/zweidraehte-ets",
     "crates/zweidraehte-ets-files",

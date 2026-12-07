@@ -6,7 +6,7 @@ use zweidraehte_project::{ProjectEvent, ProjectStore, ProjectWriter, SenderIdent
 use zweidraehte_proto::address::IndividualAddress;
 
 use super::session::LockedProjectStore;
-use crate::security::SeqNumberStore;
+use zweidraehte_client::security::SeqNumberStore;
 
 /// Share the locked project session with the bus task without giving the
 /// project crate a dependency back on the client.
@@ -104,9 +104,11 @@ mod tests {
             let directory = tempfile::tempdir().expect("temporary directory");
             let path = directory.path().join("project.knx");
             fs::write(&path, PROJECT).expect("project writes");
+
             let mut project = ProjectStore::open(&path).expect("project opens");
             project = project.initialize().expect("project initializes");
-            let session = crate::project::ProjectCommissioningSession::begin(project).expect("session locks");
+
+            let session = crate::ProjectCommissioningSession::begin(project).expect("session locks");
             let mut adapter = session.sequence_store();
             assert_eq!(adapter.reserve_client_seq(40).expect("first reservation"), 40);
 
@@ -115,13 +117,15 @@ mod tests {
             } else {
                 drop(session);
             }
+
             let other = ProjectStore::open(&path).expect("read-only open");
             assert!(other.into_writer().is_err(), "surviving writer retains exclusion");
             assert_eq!(adapter.reserve_client_seq(1).expect("retained reservation"), 41);
+
             drop(adapter);
 
             let reopened = ProjectStore::open(&path).expect("reopen after final writer drops");
-            let session = crate::project::ProjectCommissioningSession::begin(reopened).expect("lock is released");
+            let session = crate::ProjectCommissioningSession::begin(reopened).expect("lock is released");
             let mut adapter = session.sequence_store();
             assert_eq!(adapter.reserve_client_seq(1).expect("reopened reservation"), 42);
         }
@@ -132,13 +136,17 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("project.knx");
         fs::write(&path, PROJECT).expect("project writes");
+
         let mut project = ProjectStore::open(&path).expect("project opens");
         project = project.initialize().expect("project initializes");
-        let session = crate::project::ProjectCommissioningSession::begin(project).expect("session locks");
+
+        let session = crate::ProjectCommissioningSession::begin(project).expect("session locks");
         let mut adapter = session.sequence_store();
 
         assert_eq!(adapter.reserve_client_seq(40).expect("sequence reserves"), 40);
+
         adapter.save_device_seq(&[0x00, 0xFA, 0, 0, 0, 1], 73).expect("observation saves");
+
         assert_eq!(adapter.load_client_seq(), 41);
         assert_eq!(adapter.load_device_seq(&[0x00, 0xFA, 0, 0, 0, 1]), 73);
     }

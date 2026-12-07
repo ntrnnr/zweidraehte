@@ -18,7 +18,7 @@ use zweidraehte_project::{
 use zweidraehte_proto::address::IndividualAddress;
 
 use super::{DownloadBuild, DownloadBuildError};
-use crate::project::MaterializedDevice;
+use crate::MaterializedDevice;
 
 /// Each part a download loads on its own, and the options of its build.
 pub(crate) const PARTS: [(LoadedPart, DownloadOptions); 4] = [

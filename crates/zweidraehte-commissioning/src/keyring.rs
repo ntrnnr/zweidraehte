@@ -6,13 +6,13 @@
 
 use super::revision::FileRevision;
 use super::session::LockedProjectStore;
-use crate::project::ErrorDetail;
-use crate::project::error::{Error, Result};
-use crate::security::Keyring;
+use crate::ErrorDetail;
+use crate::error::{Error, Result};
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU8;
 use std::sync::Arc;
+use zweidraehte_client::security::Keyring;
 use zweidraehte_ets_files::keyring::{
     KeyringDevice, KeyringInterface, derive_ip_device_authentication_code, derive_ip_user_password_hash,
 };

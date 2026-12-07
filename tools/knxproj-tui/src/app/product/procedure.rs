@@ -6,7 +6,7 @@
 //! executing, so the management traffic of a download is not visible here.
 
 use crate::status::DownloadPreview;
-use zweidraehte_client::project::DownloadBuild;
+use zweidraehte_commissioning::DownloadBuild;
 use zweidraehte_download::procedure::{Control, InternalAction};
 
 /// The procedure tab's rows, or why none could be built.

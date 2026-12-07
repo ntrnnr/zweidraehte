@@ -1,9 +1,9 @@
 //! Record load and unload results in the project journal and export project
 //! credentials to an ETS keyring.
 
-use crate::project::error::{Error, Result};
-use crate::security::{Keyring, KeyringDevice};
+use crate::error::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
+use zweidraehte_client::security::{Keyring, KeyringDevice};
 use zweidraehte_download::LoadOutcome;
 use zweidraehte_ets_files::keyring::KeyringBackbone;
 use zweidraehte_project::{
@@ -13,7 +13,7 @@ use zweidraehte_project::{
 
 use super::session::LockedProjectStore;
 use super::{PlannedProjectDevice, ProjectTask, build, credential_commitments};
-use crate::project::ErrorDetail;
+use crate::ErrorDetail;
 
 /// Header of an exported ETS keyring.
 #[derive(Debug, Clone, PartialEq, Eq)]

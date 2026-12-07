@@ -9,10 +9,10 @@ use super::{
     ProjectCommissioningSession, ProjectProgrammingInputs,
 };
 use super::{ProgrammingObserver, ProjectTask};
-use crate::project::error::{Error, Result};
-use crate::security::{Keyring, SecurityStore};
-use crate::{BusResult, KnxBus};
+use crate::error::{Error, Result};
 use std::future::Future;
+use zweidraehte_client::security::{Keyring, SecurityStore};
+use zweidraehte_client::{BusResult, KnxBus};
 use zweidraehte_download::DownloadOptions;
 use zweidraehte_project::ProjectDeviceId;
 
@@ -172,7 +172,7 @@ fn capture(result: Result<ProjectBatchReport>) -> Outcome {
 impl ProjectBatchFailure {
     /// A failure at `stage` that retains `report`, for frontends that replay
     /// or simulate a batch outcome.
-    pub fn new(stage: crate::project::ProjectBatchFailureStage, report: ProjectBatchReport) -> Self {
+    pub fn new(stage: crate::ProjectBatchFailureStage, report: ProjectBatchReport) -> Self {
         Self { device: None, stage, report, source: None, state_errors: Vec::new(), finalization: Vec::new() }
     }
 }

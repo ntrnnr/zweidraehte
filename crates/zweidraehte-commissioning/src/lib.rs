@@ -1,17 +1,27 @@
-//! Project evaluation and download planning.
+//! Commissioning the devices of an authored KNX project: planning,
+//! programming, status and synchronisation.
+//!
+//! This crate joins three others. `zweidraehte-project` holds the project
+//! (its source, keys and journalled state), `zweidraehte-download` builds
+//! and runs a device's load procedure, and `zweidraehte-client` reaches the
+//! device over the bus. Neither of the first two knows the bus, and the
+//! client knows no project; what ties them together lives here.
 //!
 //! The planner evaluates authored devices into load-task inputs, compares
 //! what each device would be loaded with against its programming record
 //! (see `build`), and plans one [`ProjectTask`] per selected device.
 //!
+//! The `cli` feature converts the client's shared CLI argument errors into
+//! [`Error`].
+//!
 //! # Errors
 //!
 //! Planning, inputs, persistence and keyring import or export return
-//! [`Error`]. It wraps lower-layer failures ([`crate::BusError`], the load
-//! task's [`zweidraehte_download::LoadError`],
-//! [`crate::project::ConfigurationError`], Master Data and project-store
-//! errors) instead of flattening them into text. Two operations return richer
-//! failures that keep partial results:
+//! [`Error`]. It wraps lower-layer failures ([`zweidraehte_client::BusError`],
+//! the load task's [`zweidraehte_download::LoadError`],
+//! [`ConfigurationError`], Master Data and project-store errors) instead of
+//! flattening them into text. Two operations return richer failures that
+//! keep partial results:
 //!
 //! - Executing a batch fails with [`Error::ProjectBatch`], whose
 //!   [`ProjectBatchFailure`] retains completed device reports and any
@@ -23,8 +33,8 @@
 //! [`ProjectSetupRequirement`] is not a failure of the operation itself. It
 //! names a missing serial, key or state initialization that setup must supply.
 
-use crate::security::Keyring;
 use std::collections::{BTreeMap, BTreeSet};
+use zweidraehte_client::security::Keyring;
 use zweidraehte_download::DownloadOptions;
 use zweidraehte_download::provider::SecurePeer;
 use zweidraehte_download::provider::{GroupObjectProtection, ResolvedKeyMaterial};
@@ -151,7 +161,7 @@ impl ProjectTask {
 /// acknowledge slots and object flags, go into its image.
 /// Project-wide operations necessarily inspect every active device before
 /// deciding their physical target set.
-pub(super) fn product_scope(
+pub(crate) fn product_scope(
     project: &AuthoredProject,
     selected: &[ProjectDeviceId],
     selection: BatchSelection,
@@ -278,7 +288,7 @@ pub struct ProgrammingView {
 /// Evaluated identity and scope cannot be replaced without replanning.
 ///
 /// ```compile_fail
-/// use zweidraehte_client::project::PlannedProjectDevice;
+/// use zweidraehte_commissioning::PlannedProjectDevice;
 /// fn replace_identity(device: &mut PlannedProjectDevice) {
 ///     device.id = zweidraehte_project::ProjectDeviceId::new("other").expect("literal is an identifier");
 /// }
@@ -493,7 +503,7 @@ impl<'a> ProjectPlanner<'a> {
     ///
     /// ```
     /// # use std::collections::BTreeMap;
-    /// # use zweidraehte_client::project::{ProjectPlanner, ProjectProduct};
+    /// # use zweidraehte_commissioning::{ProjectPlanner, ProjectProduct};
     /// # use zweidraehte_client::security::Keyring;
     /// # use zweidraehte_project::{AuthoredProject, KeyMaterialSource, MutableProjectState, ProjectDeviceId};
     /// fn installation_planner<'a>(
@@ -512,7 +522,7 @@ impl<'a> ProjectPlanner<'a> {
 
     /// The planner for a project store's durable state and keys, as every
     /// store-backed input acquisition builds it.
-    pub(super) fn for_store(
+    pub(crate) fn for_store(
         project: &'a AuthoredProject,
         store: &'a zweidraehte_project::ProjectStore,
         products: &'a BTreeMap<ProjectDeviceId, ProjectProduct>,
@@ -1068,6 +1078,8 @@ fn reject_deployed_group_key_change(state: Option<&MutableProjectState>, materia
     Ok(())
 }
 
+#[cfg(test)]
+mod secure_peer;
 #[cfg(test)]
 mod tests;
 

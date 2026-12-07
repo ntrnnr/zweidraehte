@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 #[cfg(feature = "images")]
 use std::collections::HashMap;
 use std::sync::Arc;
-use zweidraehte_client::project::product_object_flags;
+use zweidraehte_commissioning::product_object_flags;
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_ets_files::runtime::configuration::{
     EffectiveValueSource, ObjectSetting, ProductConfiguration, apply_configuration, configuration_from_device,

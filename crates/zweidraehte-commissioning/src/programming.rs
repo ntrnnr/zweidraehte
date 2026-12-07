@@ -8,11 +8,11 @@
 use super::inputs::{ProjectOperationInputs, ProjectSetupRequirement};
 use super::operation::execute_batch;
 use super::{ProgrammingBatchPlan, ProjectBatchReport};
-use crate::project::error::Result;
-use crate::security::SecurityStore;
-use crate::{BusResult, KnxBus};
+use crate::error::Result;
 use std::future::Future;
 use std::time::Duration;
+use zweidraehte_client::security::SecurityStore;
+use zweidraehte_client::{BusResult, KnxBus};
 use zweidraehte_download::{DownloadOptions, LoadStage, PROGRAMMING_MODE_WAIT, ProgrammingModeWait};
 use zweidraehte_project::ProjectDeviceId;
 use zweidraehte_proto::address::IndividualAddress;

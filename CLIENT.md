@@ -32,7 +32,7 @@ ordering must not be replaced by a universal sort.
 | `zweidraehte-project` | Authored project data, keys, mutable programming state, journals and writer exclusion |
 | `zweidraehte-download` | Provider normalization, profiles, offline builds, refusals, the procedure interpreter and the load and unload tasks over abstract device management |
 | Client `bus` (`download` feature) | `BusDeviceManagement` and `BusNetworkConfiguration`: the load task's services over a `KnxBus` |
-| Client `project` | Product acquisition, key resolution, planning, status, batch execution and persisted programming records |
+| `zweidraehte-commissioning` | Product acquisition, key resolution, planning, status, batch execution and persisted programming records, over the client's bus |
 | CLI / TUI | Commands, interaction and presentation over the shared project operations |
 
 The boundaries follow ownership and lifetime. Editable product data belongs to
@@ -144,7 +144,7 @@ Its resolved product retains the sorted active module instances and final
 allocator arguments used for geometry (`ProductData::modules()`);
 `into_product()` transfers it.
 
-`project::MaterializedDevice::from_evaluated` encodes that result with
+`zweidraehte_commissioning::MaterializedDevice::from_evaluated` encodes that result with
 `zweidraehte_download::provider::encode` and combines it with an
 `InstallationConfiguration` (address, links, topology, optional APDU ceiling).
 It returns a `MaterializedDevice<Unkeyed>` holding the authored
@@ -201,10 +201,11 @@ allocation.
 ## Errors and API stability
 
 Connectors and bus services return `BusResult<T>` / `BusError`; those errors
-contain no project outcomes. `project::Error` converts upward at project
-boundaries and wraps a failed task as `Error::Load(LoadError)`.
-`project::Error::ProjectBatch` owns a boxed `ProjectBatchFailure`, including the
-reports of devices programmed before the failure. `project::Error` names
+contain no project outcomes. `zweidraehte_commissioning::Error` converts
+upward at project boundaries and wraps a failed task as
+`Error::Load(LoadError)`. `Error::ProjectBatch` owns a boxed
+`ProjectBatchFailure`, including the reports of devices programmed before the
+failure. The commissioning `Error` names
 devices and nets with their typed identifiers. Its other variants classify the
 failure by domain and carry an `ErrorDetail` for display that only the library
 constructs. Frontends report their own failures with their own error types.
@@ -215,9 +216,9 @@ then assign fields; match such enums with a wildcard arm. Types whose
 documentation says "Exhaustive by design" stay matchable.
 
 Raw management accepts a borrowed `ManagementKeys` view, assembled from serial,
-Tool Key and FDSK references. `project` owns key lookup, generation and
-provenance. Secret accessors borrow redacted, zeroizing storage.
-`project::resolve_project_key_material` is the resolver.
+Tool Key and FDSK references. `zweidraehte-commissioning` owns key lookup,
+generation and provenance. Secret accessors borrow redacted, zeroizing storage.
+`zweidraehte_commissioning::resolve_project_key_material` is the resolver.
 
 ## Project programming
 
@@ -263,10 +264,10 @@ Master Data acquisition is explicit: use the owned input bundle or call
 `ProjectMasterData::load_for` and `ProjectPlanner::with_master_data` before
 planning. Without it, only product-bound documents are available; missing
 inputs return `Error::MissingCatalog`.
-`project/product.rs` owns product loading and evaluation; `project/mod.rs` owns
-planning; `project/session.rs` owns batch execution; `project/operation.rs` owns
-bus lifetime and finalization; `project/persistence.rs` owns outcome journaling
-and persisted image conversion.
+In `crates/zweidraehte-commissioning/src/`, `product.rs` owns product loading
+and evaluation; `lib.rs` owns planning; `session.rs` owns batch execution;
+`operation.rs` owns bus lifetime and finalization; `persistence.rs` owns outcome
+journaling and persisted image conversion.
 
 `ProjectProduct` shares one immutable `SelectedProduct` per exact package digest
 and catalogue item. Its borrowed `program()`, `product()` and `document()` views
@@ -452,17 +453,17 @@ deployment evidence is ignored, and secure sequence counters survive.
 
 ## Application APIs
 
-The crate root provides bus access, credentials and common protocol values.
-Higher-level APIs have one owning namespace:
+The client's crate root provides bus access, credentials and common protocol
+values. Higher-level APIs have one owning crate:
 
-| Namespace | Public responsibility |
+| Crate | Public responsibility |
 | --- | --- |
-| `project` | Product acquisition, `MaterializedDevice`, planning, status, execution, persistence and their `Error`/`Result`. |
+| `zweidraehte_commissioning` | Product acquisition, `MaterializedDevice`, planning, status, execution, persistence and their `Error`/`Result`. |
 | `zweidraehte_download` | Provider values, builds, refusals, the interpreter and the load and unload tasks. |
 
-Project APIs are not duplicated at the root: import, for example,
-`project::{ProjectPlanner, ProjectProduct}`. Bus response parsing remains
-internal.
+Import project APIs from their crate, for example
+`zweidraehte_commissioning::{ProjectPlanner, ProjectProduct}`. Bus response
+parsing remains internal to the client.
 
 Normal callers obtain `MaterializedDevice` through
 `MaterializedDevice::from_evaluated(...).into_keyed(keys)`. The expert
@@ -482,7 +483,6 @@ JavaScript, USB or clap dependencies.
 | `usb` | USB HID connector and `BusTarget::Usb`. |
 | `download` | `BusDeviceManagement` and `BusNetworkConfiguration` for the download crate's load task. |
 | `keyring` | ETS `.knxkeys` import, including `SecurityStore::import_keyring`; no project dependency. |
-| `project` | Project planning, status, execution and persistence; includes `download`, `keyring`, project storage and ETS archives. |
 | `javascript` | Product script execution via Boa. Scripts run only when an edit triggers them, so downloading defaults or a stored project never needs it; without it, a scripted edit returns an explicit error. |
 | `cli` | Shared clap arguments, including the existing USB and keyring options; includes `usb` and `keyring`. |
 | `master-data-download` | Fetching/caching Master Data. Without it, supply Master Data explicitly. |
@@ -492,13 +492,20 @@ with the connector; ETS keyring import lives in a separate security adapter.
 Project-only mutation helpers stay in child modules beside the private values
 they update. No fields or enum variants change with features.
 
-Bus operations use `BusError`/`BusResult`. Product lowering returns
-`project::ConfigurationError`/`ConfigurationResult`; project operations
-convert these into `project::Error`/`project::Result`. CLI keyring loading uses
-`cli::SecurityArgsError` so its password errors do not depend on project storage.
+Project planning, status, execution and persistence are not a client feature:
+they live in `zweidraehte-commissioning`, which depends on the client with
+`download` and `keyring` and adds project storage and ETS archives.
 
-The CLI and TUI explicitly select `cli`, `project`, `javascript` and
-`master-data-download`; configuration conformance selects the latter three.
+Bus operations use `BusError`/`BusResult`. Product lowering returns
+`zweidraehte_commissioning::ConfigurationError`/`ConfigurationResult`; project
+operations convert these into the commissioning `Error`/`Result`. CLI keyring
+loading uses `cli::SecurityArgsError` so its password errors do not depend on
+project storage; the commissioning crate's `cli` feature converts them.
+
+The CLI and TUI select the client's `cli`, `javascript` and
+`master-data-download` features and depend on `zweidraehte-commissioning` with
+`cli`; configuration conformance selects the latter two client features and the
+commissioning crate.
 Examples require `--features cli`. A caller that builds provider devices with
 `zweidraehte-download` directly needs only `javascript`.
 Package signing and RSA remain outside the client's dependency requirements.
@@ -556,7 +563,8 @@ cargo test -p zweidraehte-project --no-default-features
 cargo test -p zweidraehte-project --no-default-features --features syntax
 cargo test -p zweidraehte-client --no-default-features
 cargo test -p zweidraehte-client --no-default-features --features download
-cargo test -p zweidraehte-client --features cli,project,javascript
+cargo test -p zweidraehte-client --features cli,download,javascript
+cargo test -p zweidraehte-commissioning --all-features
 cargo test -p zweidraehte-client -p zweidraehte-project -p knx-config -p knxproj-tui
 cargo test --workspace --no-run
 cargo xtask conformance configuration

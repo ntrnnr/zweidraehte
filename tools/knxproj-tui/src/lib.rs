@@ -30,10 +30,11 @@ mod tests {
 
     #[test]
     fn catalog_error_display_includes_the_source_path_and_io_cause() {
-        let error = zweidraehte_client::project::Error::from(MasterDataError::Io {
+        let error = zweidraehte_commissioning::Error::from(MasterDataError::Io {
             path: "knx_master.xml".into(),
             source: std::io::Error::new(std::io::ErrorKind::NotFound, "fixture file is missing"),
         });
+
         assert_eq!(
             error_message(&error),
             "cannot load Master Data: cannot read ETS master data from knx_master.xml: fixture file is missing"

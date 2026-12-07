@@ -11,9 +11,9 @@
 //! device in the domain to resolve those flags. The download engine checks whether
 //! the resulting tables fit the target.
 
-use crate::project::ErrorDetail;
-use crate::project::error::{Error, Result};
-use crate::project::product::ProjectProduct;
+use crate::ErrorDetail;
+use crate::error::{Error, Result};
+use crate::product::ProjectProduct;
 use std::collections::{BTreeMap, BTreeSet};
 use zweidraehte_download::provider::{RfMultiAcknowledgers, RfMultiCoupling, RfMultiTables};
 use zweidraehte_ets_files::runtime::configuration::EffectiveComObject;
@@ -908,12 +908,12 @@ mod tests {
 
     #[test]
     fn a_selected_device_brings_its_domain_into_the_product_scope() {
-        use crate::project::{BatchSelection, ProjectTask};
+        use crate::{BatchSelection, ProjectTask};
         use zweidraehte_download::DownloadOptions;
 
         let (project, _) = domain();
         let id = |id: &str| ProjectDeviceId::new(id).expect("literal is an identifier");
-        let scope = |task| crate::project::product_scope(&project, &[id("fast")], BatchSelection::Selected, task);
+        let scope = |task| crate::product_scope(&project, &[id("fast")], BatchSelection::Selected, task);
 
         // Its image is read off the whole domain, but not off the line
         // beyond the coupler.

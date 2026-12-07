@@ -36,14 +36,14 @@ use zweidraehte_client::{AddressTarget, MemorySpace, PropertyAddress, Protection
 
 use log::LevelFilter;
 
-use zweidraehte_client::project::PlannedProjectDevice;
-use zweidraehte_client::project::{
-    BatchSelection, ProgrammingPolicy, ProjectBatchReport, ProjectInputRequest, ProjectMasterData,
-    ProjectOperationInputs, ProjectPlanner, ProjectProduct, ProjectStatusCache, ProjectStatusRequest, ProjectTask,
-};
 use zweidraehte_client::{
     BusDeviceManagement, BusNetworkConfiguration, ConnectorInfo, DeviceConnection, GroupAddress, GroupService,
     GroupValueEncoding, IndividualAddress, InterfaceObjectType, KnxBus, SecurityEntry,
+};
+use zweidraehte_commissioning::PlannedProjectDevice;
+use zweidraehte_commissioning::{
+    BatchSelection, ProgrammingPolicy, ProjectBatchReport, ProjectInputRequest, ProjectMasterData,
+    ProjectOperationInputs, ProjectPlanner, ProjectProduct, ProjectStatusCache, ProjectStatusRequest, ProjectTask,
 };
 use zweidraehte_conformance::dut::fixture_common::SECURE_FDSK;
 use zweidraehte_conformance::dut::{

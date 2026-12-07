@@ -7,10 +7,10 @@ use super::{
     BatchSelection, ProgrammingBatchPlan, ProjectCommissioningSession, ProjectMasterData, ProjectPlanner,
     ProjectProduct, ProjectProgramming, ProjectProgrammingInputs,
 };
-use crate::project::error::{Error, Result};
-use crate::security::Keyring;
+use crate::error::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use zweidraehte_client::security::Keyring;
 use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId, ProjectStore};
 
 /// Explicit file sources. A fallback catalog cannot replace a package's own

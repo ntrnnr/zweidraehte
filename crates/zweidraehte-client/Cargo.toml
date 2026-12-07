@@ -13,25 +13,18 @@ tokio = { version = "1", features = ["net", "time", "sync", "rt", "macros", "sig
 log = { workspace = true }
 thiserror = { workspace = true }
 
-# Data Secure: OS CSPRNG for the sync-handshake challenge. serde gives the
-# project status its canonical form.
+# Data Secure: OS CSPRNG for the sync-handshake challenge.
 getrandom = "0.4"
-serde = { workspace = true, features = ["std"] }
-serde_json = { workspace = true }
 
 # USB connector: KNX USB interfaces are HID devices. async-hid brings its
 # own reactor threads, so it composes with tokio without a bridge.
 async-hid = { workspace = true, optional = true }
 futures-lite = { workspace = true, optional = true }
 
-sha2 = { workspace = true, optional = true }
-
 # `cli` feature: the shared --server/--usb argument block for binaries
 # built on this client (our examples, tools/knx-config).
 clap = { workspace = true, optional = true }
-zweidraehte-project = { version = "0.1.0", path = "../zweidraehte-project", default-features = false, optional = true }
 zweidraehte-util = { version = "0.1.0", path = "../zweidraehte-util", default-features = false, features = ["secrets"] }
-time = { version = "0.3.47", features = ["formatting"], optional = true }
 zweidraehte-download = { version = "0.1.0", path = "../zweidraehte-download", optional = true }
 socket2 = { version = "0.6", features = ["all"] }
 zweidraehte-platform = { version = "0.1.0", path = "../zweidraehte-platform", features = ["linux"] }
@@ -43,7 +36,6 @@ usb = ["dep:async-hid", "dep:futures-lite", "zweidraehte-proto/usb-hid"]
 # download crate's load task (`BusDeviceManagement`, `BusNetworkConfiguration`).
 download = ["dep:zweidraehte-download"]
 keyring = ["dep:zweidraehte-ets-files", "zweidraehte-ets-files/knxkeys"]
-project = ["download", "zweidraehte-download/topology", "keyring", "dep:zweidraehte-project", "zweidraehte-project/storage", "zweidraehte-ets-files/archives", "dep:time", "dep:sha2"]
 javascript = ["dep:zweidraehte-ets-files", "zweidraehte-ets-files/javascript"]
 
 # The shared bus-target CLI vocabulary (`cli::TargetArgs`), so every

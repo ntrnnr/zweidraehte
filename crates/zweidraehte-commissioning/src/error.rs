@@ -1,6 +1,6 @@
 //! Project-operation errors, including adaptation from bus and product lowering.
 
-use crate::project::ErrorDetail;
+use crate::ErrorDetail;
 use zweidraehte_ets_files::archive::ProductLoadError;
 use zweidraehte_ets_files::product::ProductError;
 use zweidraehte_project::{NetId, ProjectDeviceId};
@@ -14,7 +14,7 @@ use zweidraehte_project::{NetId, ProjectDeviceId};
 #[non_exhaustive]
 pub enum Error {
     #[error(transparent)]
-    Bus(#[from] crate::bus::BusError),
+    Bus(#[from] zweidraehte_client::bus::BusError),
 
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
@@ -72,7 +72,7 @@ pub enum Error {
     KeyMaterial(#[from] zweidraehte_project::KeyStoreError),
 
     #[error(transparent)]
-    Keyring(#[from] crate::security::KnxKeysError),
+    Keyring(#[from] zweidraehte_client::security::KnxKeysError),
 
     #[error(transparent)]
     ProjectStore(#[from] zweidraehte_project::ProjectStoreError),
@@ -115,7 +115,7 @@ pub enum Error {
     ManagementCleanup { source: Box<Error>, cleanup: Box<Error> },
 
     #[error(transparent)]
-    ProjectSetup(#[from] crate::project::ProjectSetupRequirement),
+    ProjectSetup(#[from] crate::ProjectSetupRequirement),
 
     #[error("project inputs changed; prepare the keyring import again")]
     KeyringImportInputsChanged,
@@ -130,7 +130,7 @@ pub enum Error {
     },
 
     #[error(transparent)]
-    ProjectBatch(Box<crate::project::ProjectBatchFailure>),
+    ProjectBatch(Box<crate::ProjectBatchFailure>),
 
     #[error("cannot load Master Data")]
     MasterDataLoad(#[from] zweidraehte_ets_files::MasterDataError),
@@ -146,9 +146,9 @@ pub type Result<T> = core::result::Result<T, Error>;
 
 // Preserve the established project error classification while lowering remains
 // usable without the project's storage and orchestration dependencies.
-impl From<crate::project::ConfigurationError> for Error {
-    fn from(error: crate::project::ConfigurationError) -> Self {
-        use crate::project::ConfigurationError;
+impl From<crate::ConfigurationError> for Error {
+    fn from(error: crate::ConfigurationError) -> Self {
+        use crate::ConfigurationError;
 
         match error {
             ConfigurationError::ProductData(detail) => Self::ProductData(detail),
@@ -161,7 +161,7 @@ impl From<crate::project::ConfigurationError> for Error {
 #[cfg(feature = "cli")]
 mod cli {
     use super::Error;
-    use crate::cli::SecurityArgsError;
+    use zweidraehte_client::cli::SecurityArgsError;
     use zweidraehte_project::KeyStoreError;
 
     impl From<SecurityArgsError> for Error {
@@ -169,6 +169,8 @@ mod cli {
             match error {
                 SecurityArgsError::MissingPassword => Self::KeyMaterial(KeyStoreError::Unavailable(error.to_string())),
                 SecurityArgsError::Keyring(error) => Self::Keyring(error),
+                // Any other credential the arguments could not supply.
+                error => Self::KeyMaterial(KeyStoreError::Unavailable(error.to_string())),
             }
         }
     }

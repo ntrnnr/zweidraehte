@@ -7,12 +7,12 @@
 use super::inputs::{CatalogAcquisition, ProductInputs, ProjectResourceCache};
 use super::revision::FileRevision;
 use super::{BatchSelection, ProgrammingView, ProjectMasterData, ProjectPlanner, ProjectProduct};
-use crate::project::ErrorDetail;
-use crate::project::error::{Error, Result};
-use crate::security::Keyring;
+use crate::ErrorDetail;
+use crate::error::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use zweidraehte_client::security::Keyring;
 use zweidraehte_project::{AuthoredProject, ProjectDeviceId, ProjectStore};
 
 /// Identifies the actual immutable inputs, including credentials and evidence.
@@ -23,7 +23,7 @@ pub struct StatusRevision([u8; 32]);
 /// A computed scope belongs to exactly one revision. Missing rows are unknown.
 /// Callers cannot edit the view independently of its input revision:
 /// ```compile_fail,E0596
-/// use zweidraehte_client::project::ProgrammingSnapshot;
+/// use zweidraehte_commissioning::ProgrammingSnapshot;
 /// fn discard_rows(snapshot: &mut ProgrammingSnapshot) {
 ///     snapshot.view().statuses.clear(); // The snapshot lends only an immutable view.
 /// }
@@ -216,7 +216,7 @@ impl ProjectStatusInputs {
     /// this project starts with. See
     /// [`MaterializedDevice::download_build`].
     ///
-    /// [`MaterializedDevice::download_build`]: crate::project::MaterializedDevice::download_build
+    /// [`MaterializedDevice::download_build`]: crate::MaterializedDevice::download_build
     pub fn download_build(&self, device: &ProjectDeviceId) -> Result<super::DownloadBuild> {
         let plan =
             self.planner().plan(std::slice::from_ref(device), BatchSelection::Selected, super::ProjectTask::Update)?;

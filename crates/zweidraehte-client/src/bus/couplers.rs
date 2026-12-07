@@ -373,7 +373,7 @@ mod tests {
 }
 
 /// Exercise coupler forwarding and cleanup against a scripted bus.
-#[cfg(all(test, feature = "project"))]
+#[cfg(all(test, feature = "download"))]
 mod bus_tests {
     use tokio::sync::mpsc;
     use zweidraehte_download::path::{CouplerFeatures, OpenedCoupler};

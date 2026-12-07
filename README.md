@@ -206,7 +206,7 @@ on it only if you are willing to debug it.
 ## Client and programming engine
 
 The other side of the wire: what a PC runs to reach the bus and to
-commission devices, in three layers.
+commission devices, in four layers.
 
 - `zweidraehte-client` is the management client for Linux: connectors,
   group traffic, connected and connectionless device management, KNX
@@ -216,10 +216,13 @@ commission devices, in three layers.
   product layout from an exact catalogue leaf of a stored `.knxprod`,
   builds what the device is to hold, and runs the load, unload and read
   tasks against the live device.
-- `zweidraehte-project` with `knx-loader` and `knxproj-tui` is the
-  project tooling: a small, human-editable `project.knx` language,
-  separate credential and sequence/SIAT state stores, a content-addressed
-  local product-package store, and the operator's commands.
+- `zweidraehte-project` holds the project: a small, human-editable
+  `project.knx` language, separate credential and sequence/SIAT state
+  stores, and a content-addressed local product-package store.
+- `zweidraehte-commissioning` joins the three: it plans what each project
+  device is to be loaded with, programs, compares and synchronises it
+  over the client's bus, and journals the outcome. `knx-loader` and
+  `knxproj-tui` are the operator's commands over it.
 
 ### Features
 
@@ -363,6 +366,7 @@ crates/
   zweidraehte-client/        Management client (connectors, secure, bus side of a download)
   zweidraehte-download/      Download engine (Master Data profiles, builds, load/unload/read tasks)
   zweidraehte-project/       Host-only project grammar, keys, and mutable state
+  zweidraehte-commissioning/ Project planning, programming, status and sync over the client
 
   ETS files and product tooling
   zweidraehte-ets/           Proc-macros for ETS parameter/com-object definitions
@@ -500,7 +504,7 @@ silently spawning an older DUT binary.
 # Hand-written Rust suites; trailing arguments filter suites or cases.
 cargo xtask conformance handwritten [filter...]
 
-# End-to-end configuration downloads through zweidraehte-client.
+# End-to-end configuration downloads through zweidraehte-commissioning.
 cargo xtask conformance configuration [filter...]
 
 # List and run committed EITT device profiles.

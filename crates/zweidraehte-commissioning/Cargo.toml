@@ -1,0 +1,31 @@
+[package]
+name = "zweidraehte-commissioning"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Plan, program and synchronise the devices of an authored KNX project"
+
+[dependencies]
+log.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time = { version = "0.3.47", features = ["formatting"] }
+tokio = { version = "1", features = ["sync"] }
+zweidraehte-client = { version = "0.1.0", path = "../zweidraehte-client", features = ["download", "keyring"] }
+zweidraehte-download = { version = "0.1.0", path = "../zweidraehte-download", features = ["topology"] }
+zweidraehte-ets-files = { version = "0.1.0", path = "../zweidraehte-ets-files", default-features = false, features = ["archives", "knxkeys"] }
+zweidraehte-project = { version = "0.1.0", path = "../zweidraehte-project", features = ["storage"] }
+zweidraehte-proto = { version = "0.1.0", path = "../zweidraehte-proto", features = ["std"] }
+zweidraehte-util = { version = "0.1.0", path = "../zweidraehte-util", default-features = false, features = ["secrets"] }
+
+[features]
+default = []
+# Converts the shared CLI argument errors into `Error`.
+cli = ["zweidraehte-client/cli"]
+
+[dev-dependencies]
+tempfile = "=3.25.0"
+tokio = { version = "1", features = ["test-util", "macros", "rt"] }
+zweidraehte-ets-files = { path = "../zweidraehte-ets-files", default-features = false, features = ["test-fixtures"] }

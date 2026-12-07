@@ -2,9 +2,9 @@
 
 use super::product_configuration;
 use super::rf_domain::RfDomains;
-use crate::project::ErrorDetail;
-use crate::project::error::{Error, Result};
-use crate::project::{MaterializedDevice, Unkeyed};
+use crate::ErrorDetail;
+use crate::error::{Error, Result};
+use crate::{MaterializedDevice, Unkeyed};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,7 +44,7 @@ pub struct EvaluatedProjectDevice {
 ///
 /// The application cannot be replaced independently of the selected product:
 /// ```compile_fail,E0594
-/// use zweidraehte_client::project::ProjectProduct;
+/// use zweidraehte_commissioning::ProjectProduct;
 /// fn replace_application(product: &mut ProjectProduct) {
 ///     product.program().id = "another-application".into();
 /// }
@@ -666,7 +666,7 @@ fn dpt_payload_bits(main: u16) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project::product::check_dpt;
+    use crate::product::check_dpt;
 
     /// A KNXnet/IP router sits on the line it serves and takes its IP
     /// side from the KNX/IP line above. Its product decides who configures
@@ -786,14 +786,17 @@ mod tests {
 
     #[test]
     fn product_cache_shares_exact_selectors_and_rejects_changed_leaves() {
-        let fixture = crate::project::tests::secure_fixture();
+        let fixture = crate::tests::secure_fixture();
         let directory = tempfile::tempdir().expect("project directory");
         let path = directory.path().join("project.knx");
         std::fs::write(&path, fixture.project.source()).expect("source");
+
         let store = ProjectStore::open(&path).expect("project");
         let project = store.authored();
+
         let id = ProjectDeviceId::new("receiver").expect("literal is an identifier");
         let ProductReference::Package { package, catalog_item } = &project.devices[&id].product;
+
         let selector = PackageCatalogSelector {
             package: PackageDigest::from_bytes(*package.as_bytes()),
             catalog_item_id: catalog_item.clone(),
@@ -804,6 +807,7 @@ mod tests {
         )]));
 
         let first = cache.load(project, project.devices.keys(), |_, _, _| {}).expect("cached selections");
+
         let second = cache.load(project, project.devices.keys(), |_, _, _| {}).expect("next refresh");
         assert!(Arc::ptr_eq(&first[&id].selected, &second["sender"].selected));
 
@@ -812,9 +816,12 @@ mod tests {
         let changed = project
             .reparse(project.source().replace("catalog_item \"switch\"", "catalog_item \"other\""))
             .expect("different leaf");
+
         assert!(cache.load(&changed, [&id], |_, _, _| {}).is_err());
+
         let changed =
             project.reparse(project.source().replace(&"0".repeat(64), &"1".repeat(64))).expect("different digest");
+
         assert!(cache.load(&changed, [&id], |_, _, _| {}).is_err());
     }
 

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
-use zweidraehte_client::project::{
+use zweidraehte_commissioning::{
     BatchSelection, ProgrammingObserver, ProgrammingPolicy, ProjectBatchReport, ProjectInputRequest,
     ProjectOperationInputs, ProjectSetupRequirement, ProjectTask, Result as ProjectResult,
 };
@@ -376,7 +376,7 @@ async fn run_device_task(mut job: DeviceTaskJob, tx: &Sender<DownloadMsg>) -> Re
 
 /// What `task` found on `device`, as the lines the result view shows.
 fn device_task_summary(task: DeviceTask, device: &ProjectDeviceId, report: &ProjectBatchReport) -> String {
-    use zweidraehte_client::project::report::{comparison_lines, info_lines, read_lines};
+    use zweidraehte_commissioning::report::{comparison_lines, info_lines, read_lines};
 
     let found = report.devices.first();
 
@@ -979,7 +979,7 @@ fn options_label(options: DownloadOptions) -> String {
 
 #[cfg(test)]
 mod tests {
-    use zweidraehte_client::project::{BatchSelection, ProjectTask};
+    use zweidraehte_commissioning::{BatchSelection, ProjectTask};
 
     use super::{
         DownloadControl, PROGRAMMING_MODE_TIMEOUT, ProgrammingOperation, UnloadScope, parse_individual_address,
@@ -991,7 +991,7 @@ mod tests {
     #[test]
     fn a_task_that_loads_nothing_is_worded_by_what_it_found() {
         use super::{DeviceTask, device_task_summary};
-        use zweidraehte_client::project::ProjectBatchReport;
+        use zweidraehte_commissioning::ProjectBatchReport;
         use zweidraehte_project::ProjectDeviceId;
 
         assert_eq!(DeviceTask::Compare.task(), ProjectTask::Compare);

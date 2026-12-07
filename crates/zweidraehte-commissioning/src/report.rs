@@ -141,7 +141,7 @@ pub fn read_lines(read: &[ReadParameter]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::IndividualAddress;
+    use zweidraehte_client::IndividualAddress;
 
     #[test]
     fn a_read_is_told_parameter_by_parameter() {
