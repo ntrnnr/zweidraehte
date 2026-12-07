@@ -289,6 +289,49 @@ pub struct SegmentTopology {
     pub ip: Option<IpLineConfiguration>,
 }
 
+// ================================================================================
+// The authored topology as an editor shows it
+// ================================================================================
+
+/// One area as authored, with every line it declares, including lines
+/// without devices. Unlike [`LineTopology`] and [`SegmentTopology`], which
+/// carry what a download needs, this view carries what an editor shows and
+/// edits: the names and the devices each container holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopologyArea {
+    pub number: u8,
+    pub name: String,
+    pub lines: Vec<TopologyLine>,
+}
+
+/// One line as authored: its main segment's medium, domain and KNX/IP
+/// values, the devices on its main segment and its sub-segments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopologyLine {
+    pub area: u8,
+    pub number: u8,
+    pub name: String,
+    pub medium: Medium,
+    pub domain: Option<DomainAddress>,
+    pub ip: Option<IpLineConfiguration>,
+    /// The devices on the main segment, by address.
+    pub devices: Vec<ProjectDeviceId>,
+    pub segments: Vec<TopologySegment>,
+}
+
+/// One sub-segment as authored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopologySegment {
+    pub at: SegmentRef,
+    pub name: String,
+    pub medium: Medium,
+    pub domain: Option<DomainAddress>,
+    /// The segment coupler, declared on the segment.
+    pub coupler: ProjectDeviceId,
+    /// The segment's other devices, by address.
+    pub devices: Vec<ProjectDeviceId>,
+}
+
 /// What a coupler on the way connects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouterRole {

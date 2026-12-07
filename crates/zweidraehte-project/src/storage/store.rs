@@ -548,6 +548,43 @@ impl ProjectWriter {
         Ok(())
     }
 
+    /// Forget `devices`, which the authored project no longer has: their
+    /// keys, their image files, and their programming records, in that
+    /// order.
+    ///
+    /// The caller writes the source without them first. A failure part way
+    /// through leaves keys or records of a device that is gone, never a
+    /// device whose keys are gone; calling this again finishes the work.
+    pub fn forget_devices(&mut self, devices: &[crate::ProjectDeviceId]) -> Result<(), ProjectStoreError> {
+        if let Some(present) = devices.iter().find(|device| self.authored().devices.contains_key(*device)) {
+            return Err(ProjectStoreError::State(format!("`{present}` is still in the project")));
+        }
+
+        if let Some(mut keys) = self.keys_mut() {
+            for device in devices {
+                keys.remove_device(device.as_str())?;
+            }
+        }
+
+        for device in devices {
+            self.store_device_images(device.as_str(), &[])?;
+        }
+
+        if self.store.state.is_none() {
+            return Ok(());
+        }
+
+        if self.journal.is_none() {
+            self.begin_mutation()?;
+        }
+
+        for device in devices {
+            self.append(ProjectEvent::ForgetDevice { device: device.as_str().to_owned() })?;
+        }
+
+        Ok(())
+    }
+
     pub fn compact(&mut self) -> Result<(), ProjectStoreError> {
         let state = self.store.state.as_ref().ok_or(ProjectStoreError::NotInitialized)?;
         atomic_json(&self.store.snapshot_path(), state)?;

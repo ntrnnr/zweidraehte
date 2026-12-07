@@ -68,6 +68,11 @@ impl MutableProjectState {
             ProjectEvent::ObserveRoutingApduLength { device, length } => {
                 self.routing_apdu_lengths.insert(device.clone(), *length);
             }
+            ProjectEvent::ForgetDevice { device } => {
+                self.programming.remove(device);
+                self.inconsistent_devices.retain(|candidate| candidate != device);
+                self.routing_apdu_lengths.remove(device);
+            }
             ProjectEvent::BeginRecovery => self.recovery_required = true,
             ProjectEvent::CompleteRecovery => self.recovery_required = false,
         }

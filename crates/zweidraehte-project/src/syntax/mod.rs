@@ -2,10 +2,12 @@
 
 mod parser;
 mod render;
+mod render_topology;
 mod validate;
 
 pub use parser::ParseError;
 pub use render::{DraftNet, ProjectDeviceDraft, RenderError, render_single_device_project};
+pub use render_topology::{LineDraft, SegmentDraft};
 pub use validate::{Download, ValidatedProject, ValidationError};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +18,7 @@ use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 use crate::model::{
     CouplerRole, CouplerRoutingPolicy, DomainAddress, ExternalSender, IpLineConfiguration, LineTopology, Medium, Net,
     NetId, NetSecurityPolicy, PathHop, ProjectDevice, ProjectDeviceId, RouterRole, SegmentLookup, SegmentRef,
-    SegmentTopology, SourceSpan, TopologyError,
+    SegmentTopology, SourceSpan, TopologyArea, TopologyError, TopologyLine, TopologySegment,
 };
 use parser::parse_project;
 
@@ -40,9 +42,19 @@ pub struct AuthoredProject {
     pub(crate) areas: Vec<AuthoredArea>,
 }
 
+/// The name a topology container carries in the source, with where it
+/// stands, so an editor can rename or renumber it in place.
+#[derive(Debug, Clone)]
+pub(crate) struct AuthoredLabel {
+    pub number_span: SourceSpan,
+    pub name: String,
+    pub name_span: SourceSpan,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct AuthoredArea {
     pub number: u8,
+    pub label: AuthoredLabel,
     pub span: SourceSpan,
     pub lines: Vec<AuthoredLine>,
 }
@@ -50,11 +62,15 @@ pub(crate) struct AuthoredArea {
 #[derive(Debug, Clone)]
 pub(crate) struct AuthoredLine {
     pub number: u8,
+    pub label: AuthoredLabel,
     /// The medium and domain of the line's main segment.
     pub medium: Medium,
     pub domain: Option<DomainAddress>,
     pub domain_span: Option<SourceSpan>,
     pub ip: Option<IpLineConfiguration>,
+    /// From `medium` to the end of the last header value, before the first
+    /// device or segment.
+    pub header_span: SourceSpan,
     pub segments: Vec<AuthoredSegment>,
     pub span: SourceSpan,
 }
@@ -63,9 +79,12 @@ pub(crate) struct AuthoredLine {
 #[derive(Debug, Clone)]
 pub(crate) struct AuthoredSegment {
     pub number: u8,
+    pub label: AuthoredLabel,
     pub medium: Medium,
     pub domain: Option<DomainAddress>,
     pub domain_span: Option<SourceSpan>,
+    /// From `medium` to the end of the domain, where there is one.
+    pub header_span: SourceSpan,
     pub coupler: ProjectDeviceId,
     pub span: SourceSpan,
 }
@@ -306,6 +325,58 @@ impl AuthoredProject {
             .map(|device| device.id.clone())
     }
 
+    /// The authored topology in source order, every area, line and
+    /// sub-segment with its name, including those without devices. Devices
+    /// are listed by address within their segment; a segment's coupler is
+    /// named apart from its other devices.
+    pub fn topology_tree(&self) -> Vec<TopologyArea> {
+        let devices_at = |at: SegmentRef, except: Option<&ProjectDeviceId>| {
+            let mut devices: Vec<&ProjectDevice> = self
+                .devices
+                .values()
+                .filter(|device| device.segment_ref() == at && Some(&device.id) != except)
+                .collect();
+            devices.sort_by(|left, right| (left.address, &left.id).cmp(&(right.address, &right.id)));
+            devices.into_iter().map(|device| device.id.clone()).collect::<Vec<_>>()
+        };
+
+        self.areas
+            .iter()
+            .map(|area| TopologyArea {
+                number: area.number,
+                name: area.label.name.clone(),
+                lines: area
+                    .lines
+                    .iter()
+                    .map(|line| TopologyLine {
+                        area: area.number,
+                        number: line.number,
+                        name: line.label.name.clone(),
+                        medium: line.medium,
+                        domain: line.domain,
+                        ip: line.ip,
+                        devices: devices_at(SegmentRef::main(area.number, line.number), None),
+                        segments: line
+                            .segments
+                            .iter()
+                            .map(|segment| {
+                                let at = SegmentRef { area: area.number, line: line.number, segment: segment.number };
+                                TopologySegment {
+                                    at,
+                                    name: segment.label.name.clone(),
+                                    medium: segment.medium,
+                                    domain: segment.domain,
+                                    coupler: segment.coupler.clone(),
+                                    devices: devices_at(at, Some(&segment.coupler)),
+                                }
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
     pub fn topology_lines(&self) -> impl Iterator<Item = LineTopology> + '_ {
         self.areas.iter().flat_map(|area| {
             area.lines.iter().map(|line| LineTopology {
@@ -529,6 +600,40 @@ mod tests {
 
     fn id(name: &str) -> ProjectDeviceId {
         name.parse().expect("test identifier")
+    }
+
+    #[test]
+    fn the_topology_tree_names_every_container_and_its_devices() {
+        // A line without devices, last in area 1, is part of the tree all
+        // the same.
+        let source = topology().source().to_owned();
+        let closed = source.strip_suffix("}\n").expect("area 1 closes the source");
+        let project = AuthoredProject::parse(format!("{closed}line 3 attic {{ medium tp1 }}\n}}\n"))
+            .expect("an empty line parses");
+        let tree = project.topology_tree();
+
+        let names: Vec<_> = tree.iter().map(|area| (area.number, area.name.as_str())).collect();
+
+        assert_eq!(names, [(0, "backbone"), (1, "house")]);
+
+        let lines: Vec<_> = tree[1].lines.iter().map(|line| (line.number, line.name.as_str(), line.medium)).collect();
+
+        assert_eq!(lines, [
+            (0, "main", Medium::Tp1),
+            (1, "ground", Medium::Tp1),
+            (2, "first", Medium::Tp1),
+            (3, "attic", Medium::Tp1)
+        ]);
+        assert!(tree[1].lines[3].devices.is_empty(), "the empty line is listed");
+        assert_eq!(tree[0].lines[0].domain, Some(DomainAddress::Ip([224, 0, 23, 12])));
+
+        let ground = &tree[1].lines[1];
+        assert_eq!(ground.devices, [id("line_coupler"), id("switch")]);
+
+        let garden = &ground.segments[0];
+        assert_eq!((garden.at.segment, garden.name.as_str(), garden.medium), (1, "garden", Medium::Rf));
+        assert_eq!(garden.coupler, id("media_coupler"));
+        assert_eq!(garden.devices, [id("light")], "the coupler is named apart");
     }
 
     #[test]

@@ -32,10 +32,10 @@ use zweidraehte_ets_files::archive::{
 use zweidraehte_ets_files::keyring::Keyring;
 use zweidraehte_ets_files::product::IpConfigurationMode;
 use zweidraehte_project::{
-    CouplerRoutingPolicy, DataSecureMode, DecodedFdsk, DomainAddress, IpAssignment, IpDeviceConfiguration,
-    IpLineConfiguration, IpSecurityIntent, IpServiceSecurity, IpTunnellingUserBinding, KeyId, KeyKind,
-    KeyMaterialSource, KeyOrigin, KeyScope, Medium, ProductReference, ProjectDeviceDraft, ProjectDeviceId,
-    ProjectInstallationId, ProjectPackageId, ProjectStore, format_serial, parse_fdsk, parse_serial,
+    CouplerRoutingPolicy, DataSecureMode, DecodedFdsk, DomainAddress, IpDeviceConfiguration, IpLineConfiguration,
+    IpServiceSecurity, IpTunnellingUserBinding, KeyId, KeyKind, KeyMaterialSource, KeyOrigin, KeyScope, Medium,
+    ProductReference, ProjectDeviceDraft, ProjectDeviceId, ProjectPackageId, ProjectStore, format_serial, parse_fdsk,
+    parse_serial,
 };
 
 #[derive(Parser)]
@@ -340,10 +340,10 @@ struct AddTopologyArgs {
     ip_device_management: Option<ProjectIpSecurity>,
     #[arg(long, value_enum)]
     ip_tunnelling: Option<ProjectIpSecurity>,
-    #[arg(long, value_parser = parse_nonzero_user)]
+    #[arg(long, value_parser = zweidraehte_project::parse_ip_user)]
     ip_password_user: Vec<NonZeroU8>,
     /// IP Secure tunnelling mapping as `USER:ADDRESS_INDEX`
-    #[arg(long, value_parser = parse_tunnelling_user)]
+    #[arg(long, value_parser = zweidraehte_project::parse_tunnelling_user)]
     ip_tunnelling_user: Vec<IpTunnellingUserBinding>,
 }
 
@@ -392,139 +392,58 @@ struct DraftTopology {
 }
 
 impl AddTopologyArgs {
+    /// The flags as the values a project holds, read by the same rules the
+    /// project file's values are (`zweidraehte_project::parse_domain` and
+    /// its neighbours), so a value `add` takes is one the file takes.
     fn to_draft(&self, address: zweidraehte_client::IndividualAddress) -> Result<DraftTopology> {
         let medium: Medium = self.medium.into();
+        let device_ip = zweidraehte_project::IpDeviceInput {
+            assignment: self.ip_assignment.map(|assignment| match assignment {
+                ProjectIpAssignment::Dhcp => zweidraehte_project::IpAssignmentKind::Dhcp,
+                ProjectIpAssignment::Fixed => zweidraehte_project::IpAssignmentKind::Fixed,
+            }),
+            ip_address: self.ip_address.map(|address| address.octets()),
+            subnet_mask: self.subnet_mask.map(|mask| mask.octets()),
+            default_gateway: self.default_gateway.map(|gateway| gateway.octets()),
+            multicast_ttl: self.multicast_ttl,
+            friendly_name: self.friendly_name.clone(),
+            additional_addresses: self.additional_address.clone(),
+            routing: self.ip_routing.map(Into::into),
+            device_management: self.ip_device_management.map(Into::into),
+            tunnelling: self.ip_tunnelling.map(Into::into),
+            password_users: self.ip_password_user.clone(),
+            tunnelling_users: self.ip_tunnelling_user.clone(),
+        };
         let any_ip_argument = self.project_installation_id.is_some()
             || self.multicast_latency_tolerance.is_some()
             || self.sync_latency_fraction.is_some()
-            || self.ip_assignment.is_some()
-            || self.ip_address.is_some()
-            || self.subnet_mask.is_some()
-            || self.default_gateway.is_some()
-            || self.multicast_ttl.is_some()
-            || self.friendly_name.is_some()
-            || !self.additional_address.is_empty()
-            || self.ip_routing.is_some()
-            || self.ip_device_management.is_some()
-            || self.ip_tunnelling.is_some()
-            || !self.ip_password_user.is_empty()
-            || !self.ip_tunnelling_user.is_empty();
+            || !device_ip.is_empty();
 
         if medium != Medium::Ip && any_ip_argument {
             bail!("KNX/IP topology options require `--medium ip`");
         }
 
-        let domain = match (medium, self.domain.as_deref()) {
-            (Medium::Tp1, None) => None,
-            (Medium::Tp1, Some(_)) => bail!("TP1 does not have a line domain"),
-            (Medium::Pl110, Some(value)) => Some(DomainAddress::Pl(
-                u8::from_str_radix(value, 16).context("while attempting to parse the PL110 domain number")?,
-            )),
-            (Medium::Pl110, None) => bail!("PL110 requires `--domain` with its domain number in hexadecimal"),
-            (Medium::Rf, Some(value)) => Some(DomainAddress::Rf(parse_rf_domain(value)?)),
-            (Medium::Rf, None) => bail!("RF requires `--domain` with six hexadecimal octets"),
-            (Medium::Ip, Some(value)) => Some(DomainAddress::Ip(
-                value
-                    .parse::<Ipv4Addr>()
-                    .context("while attempting to parse the KNX/IP routing multicast domain")?
-                    .octets(),
-            )),
-            (Medium::Ip, None) => bail!("KNX/IP requires `--domain` with its routing multicast address"),
-        };
-
+        let domain = zweidraehte_project::parse_domain(medium, self.domain.as_deref())
+            .context("while attempting to read `--domain`")?;
         let routing = self.routing.map(|policy| match policy {
             ProjectRouting::Filter => CouplerRoutingPolicy::Filter,
             ProjectRouting::RouteAll => CouplerRoutingPolicy::RouteAll,
             ProjectRouting::BlockAll => CouplerRoutingPolicy::BlockAll,
         });
-
-        if address.device() == 0 && routing.is_none() {
-            bail!("an address-zero coupler requires `--routing`");
-        }
-
-        if address.device() != 0 && routing.is_some() {
-            bail!("`--routing` is only valid for an address-zero coupler");
-        }
+        zweidraehte_project::check_routing(address, routing).context("while attempting to read `--routing`")?;
 
         let (ip_line, ip) = if medium == Medium::Ip {
             let project_installation_id = self
                 .project_installation_id
                 .as_deref()
-                .map(parse_project_installation_id)
-                .transpose()?
                 .context("KNX/IP requires `--project-installation-id PROJECT.INSTALLATION`")?;
-            let ip_line = IpLineConfiguration {
+            let ip_line = zweidraehte_project::ip_line(
                 project_installation_id,
-                multicast_latency_tolerance_ms: self.multicast_latency_tolerance,
-                sync_latency_fraction: self.sync_latency_fraction,
-            };
-            let any_device_ip = self.ip_assignment.is_some()
-                || self.ip_address.is_some()
-                || self.subnet_mask.is_some()
-                || self.default_gateway.is_some()
-                || self.multicast_ttl.is_some()
-                || self.friendly_name.is_some()
-                || !self.additional_address.is_empty()
-                || self.ip_routing.is_some()
-                || self.ip_device_management.is_some()
-                || self.ip_tunnelling.is_some()
-                || !self.ip_password_user.is_empty()
-                || !self.ip_tunnelling_user.is_empty();
-            let ip = if any_device_ip {
-                let assignment = match self
-                    .ip_assignment
-                    .context("IP device configuration requires `--ip-assignment`")?
-                {
-                    ProjectIpAssignment::Dhcp => {
-                        if self.ip_address.is_some() || self.subnet_mask.is_some() || self.default_gateway.is_some() {
-                            bail!("DHCP must not specify `--ip-address`, `--subnet-mask`, or `--default-gateway`");
-                        }
-                        IpAssignment::AutomaticDhcp
-                    }
-                    ProjectIpAssignment::Fixed => IpAssignment::Fixed {
-                        address: self.ip_address.context("fixed IP assignment requires `--ip-address`")?.octets(),
-                        subnet_mask: self.subnet_mask.context("fixed IP assignment requires `--subnet-mask`")?.octets(),
-                        default_gateway: self
-                            .default_gateway
-                            .context("fixed IP assignment requires `--default-gateway`")?
-                            .octets(),
-                    },
-                };
-                let security = match (self.ip_routing, self.ip_device_management, self.ip_tunnelling) {
-                    (None, None, None) if self.ip_password_user.is_empty() && self.ip_tunnelling_user.is_empty() => {
-                        None
-                    }
-                    (Some(routing), Some(device_management), Some(tunnelling)) => Some(IpSecurityIntent {
-                        routing: routing.into(),
-                        device_management: device_management.into(),
-                        tunnelling: tunnelling.into(),
-                        multicast_latency_tolerance_ms: self
-                            .multicast_latency_tolerance
-                            .context("IP Secure configuration requires `--multicast-latency-tolerance`")?,
-                        sync_latency_fraction: self
-                            .sync_latency_fraction
-                            .context("IP Secure configuration requires `--sync-latency-fraction`")?,
-                        tunnelling_users: self.ip_tunnelling_user.clone(),
-                    }),
-                    _ => bail!(
-                        "IP Secure configuration requires `--ip-routing`, `--ip-device-management`, and `--ip-tunnelling`"
-                    ),
-                };
-                Some(IpDeviceConfiguration {
-                    assignment,
-                    multicast_ttl: self.multicast_ttl.context("IP device configuration requires `--multicast-ttl`")?,
-                    friendly_name: self
-                        .friendly_name
-                        .clone()
-                        .context("IP device configuration requires `--friendly-name`")?,
-                    additional_individual_addresses: self.additional_address.clone(),
-                    security,
-                    password_users: self.ip_password_user.clone(),
-                })
-            } else {
-                None
-            };
-
+                self.multicast_latency_tolerance,
+                self.sync_latency_fraction,
+            )
+            .context("while attempting to read the KNX/IP line values")?;
+            let ip = device_ip.build(Some(&ip_line)).context("while attempting to read the KNX/IP device values")?;
             (Some(ip_line), ip)
         } else {
             (None, None)
@@ -554,41 +473,6 @@ impl From<ProjectIpSecurity> for IpServiceSecurity {
             ProjectIpSecurity::Secure => Self::Secure,
         }
     }
-}
-
-fn parse_rf_domain(value: &str) -> Result<[u8; 6]> {
-    let compact: String = value.chars().filter(|character| *character != ':').collect();
-    if compact.len() != 12 || !compact.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        bail!("RF domain must contain exactly six hexadecimal octets");
-    }
-    let mut domain = [0; 6];
-    for (index, byte) in domain.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&compact[index * 2..index * 2 + 2], 16)
-            .context("while attempting to parse the RF domain")?;
-    }
-    Ok(domain)
-}
-
-fn parse_project_installation_id(value: &str) -> Result<ProjectInstallationId> {
-    let (project, installation) =
-        value.split_once('.').context("project installation ID must be `PROJECT.INSTALLATION`")?;
-    let project = project.parse::<u16>().context("while attempting to parse the KNX/IP project ID")?;
-    let installation = installation.parse::<u8>().context("while attempting to parse the KNX/IP installation ID")?;
-    ProjectInstallationId::new(project, installation)
-        .context("project ID must be 0..4095 and installation ID must be 0..15")
-}
-
-fn parse_nonzero_user(value: &str) -> core::result::Result<NonZeroU8, String> {
-    let value = value.parse::<u8>().map_err(|_| "IP user ID must be 1..255".to_owned())?;
-    NonZeroU8::new(value).ok_or_else(|| "IP user ID zero is reserved".to_owned())
-}
-
-fn parse_tunnelling_user(value: &str) -> core::result::Result<IpTunnellingUserBinding, String> {
-    let (user, address_index) =
-        value.split_once(':').ok_or_else(|| "tunnelling user must be `USER:ADDRESS_INDEX`".to_owned())?;
-    let user_id = parse_nonzero_user(user)?;
-    let address_index = address_index.parse::<u8>().map_err(|_| "address index must be 0..255".to_owned())?;
-    Ok(IpTunnellingUserBinding { user_id, address_index })
 }
 
 #[tokio::main]
@@ -2445,7 +2329,7 @@ mod tests {
         assert!(validate_ip_configuration_ownership(&topology, &IpConfigurationMode::Custom).is_err());
 
         let ip = topology.ip.expect("IP device values exist");
-        assert!(matches!(ip.assignment, IpAssignment::Fixed { address: [192, 0, 2, 10], .. }));
+        assert!(matches!(ip.assignment, zweidraehte_project::IpAssignment::Fixed { address: [192, 0, 2, 10], .. }));
         assert_eq!(ip.security.expect("IP Secure policy exists").tunnelling_users[0].address_index, 1);
     }
 

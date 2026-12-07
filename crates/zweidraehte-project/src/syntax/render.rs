@@ -92,6 +92,24 @@ pub enum RenderError {
     EmptyCatalogItem,
     #[error("the project language cannot be empty")]
     EmptyLanguage,
+    #[error("the project has no area {0}")]
+    UnknownArea(u8),
+    #[error("the project has no line {area}.{line}")]
+    UnknownLine { area: u8, line: u8 },
+    #[error("line {area}.{line} has no segment {segment}")]
+    UnknownSegment { area: u8, line: u8, segment: u8 },
+    #[error("the project already has {0}")]
+    Duplicate(String),
+    #[error("{0} still holds devices; move or delete them first")]
+    NotEmpty(String),
+    #[error("`{0}` is the coupler of its segment; delete the segment instead")]
+    CouplerOfSegment(ProjectDeviceId),
+    #[error("individual address {0} is already in use")]
+    AddressInUse(IndividualAddress),
+    #[error("`{0}` is not a name: use a letter or `_`, then letters, digits, `_` or `-`")]
+    InvalidName(String),
+    #[error("area and line numbers are 0..15, segment numbers 1..255")]
+    InvalidNumber,
 }
 
 /// Render a complete minimal one-device project.
@@ -330,7 +348,34 @@ impl AuthoredProject {
             return Err(RenderError::AmbiguousTopology { area: current.area, line: current.line });
         }
 
-        ensure_line_matches(line[0], current.area, draft)?;
+        // A device on a sub-segment has the segment's medium and domain,
+        // and no KNX/IP line values: a sub-segment is never KNX/IP.
+        match line[0].segments.iter().find(|segment| segment.number == current.segment) {
+            Some(segment) if current.segment != 0 => {
+                if segment.medium != draft.medium {
+                    return Err(RenderError::MediumConflict {
+                        area: current.area,
+                        line: current.line,
+                        existing: segment.medium,
+                        requested: draft.medium,
+                    });
+                }
+
+                if segment.domain != draft.domain {
+                    return Err(RenderError::DomainConflict {
+                        area: current.area,
+                        line: current.line,
+                        existing: segment.domain,
+                        requested: draft.domain,
+                    });
+                }
+
+                if draft.ip_line.is_some() {
+                    return Err(RenderError::InvalidIpLine { medium: draft.medium });
+                }
+            }
+            _ => ensure_line_matches(line[0], current.area, draft)?,
+        }
 
         // Locate the enclosing top-level declarations before replacing the
         // device. Device spans refer to the authored source, while rendering a
@@ -386,38 +431,52 @@ impl AuthoredProject {
         current: &crate::ProjectDevice,
         draft: &ProjectDeviceDraft,
     ) -> (crate::SourceSpan, String) {
+        // A segment's coupler is declared with `coupler`, inside its segment;
+        // every other device with `device`, inside its line or segment.
+        let contains = |span: crate::SourceSpan| span.start <= current.span.start && current.span.end <= span.end;
+        let enclosing = self.areas.iter().find_map(|area| {
+            contains(area.span).then(|| {
+                let line = area.lines.iter().find(|line| contains(line.span))?;
+                Some((area, line, line.segments.iter().find(|segment| contains(segment.span))))
+            })?
+        });
+
+        let keyword = match enclosing {
+            Some((_, _, Some(segment))) if segment.coupler == current.id => DeviceKeyword::Coupler,
+            _ => DeviceKeyword::Device,
+        };
+
         let Some((device_line_start, _)) = declaration_indent(&self.source, current.span) else {
             // Compact one-line projects have non-whitespace before `device`.
             // Its separator remains outside the span, so the replacement must
             // begin directly with the keyword.
-            return (current.span, render_device_with_prefix(draft, ""));
+            return (current.span, render_declaration(draft, "", keyword));
         };
 
-        let enclosing = self.areas.iter().find_map(|area| {
-            (area.span.start <= current.span.start && current.span.end <= area.span.end).then(|| {
-                area.lines
-                    .iter()
-                    .find(|line| line.span.start <= current.span.start && current.span.end <= line.span.end)
-                    .map(|line| (area, line))
-            })?
-        });
         let prefix = enclosing
-            .and_then(|(area, line)| {
+            .and_then(|(area, line, segment)| {
                 let (_, area_indent) = declaration_indent(&self.source, area.span)?;
                 let (_, line_indent) = declaration_indent(&self.source, line.span)?;
                 let indent_step =
                     line_indent.strip_prefix(area_indent).filter(|step| !step.is_empty()).unwrap_or("    ");
-                Some(format!("{line_indent}{indent_step}"))
+
+                let container_indent = match segment {
+                    Some(segment) => declaration_indent(&self.source, segment.span)?.1,
+                    None => line_indent,
+                };
+
+                Some(format!("{container_indent}{indent_step}"))
             })
             .unwrap_or_else(|| "        ".to_string());
+
         (
             crate::SourceSpan { start: device_line_start, end: current.span.end },
-            render_device_with_prefix(draft, &prefix),
+            render_declaration(draft, &prefix, keyword),
         )
     }
 }
 
-fn validate_draft(project: &AuthoredProject, draft: &ProjectDeviceDraft) -> Result<(), RenderError> {
+pub(super) fn validate_draft(project: &AuthoredProject, draft: &ProjectDeviceDraft) -> Result<(), RenderError> {
     validate_product_reference(&draft.product)?;
     validate_topology_draft(draft)?;
 
@@ -428,6 +487,7 @@ fn validate_draft(project: &AuthoredProject, draft: &ProjectDeviceDraft) -> Resu
             return Err(RenderError::NetConflict(id.clone()));
         }
     }
+
     Ok(())
 }
 
@@ -442,24 +502,7 @@ fn validate_product_reference(product: &ProductReference) -> Result<(), RenderEr
 }
 
 fn validate_topology_draft(draft: &ProjectDeviceDraft) -> Result<(), RenderError> {
-    match (draft.medium, draft.domain) {
-        (Medium::Rf, Some(DomainAddress::Rf(domain))) if domain != [0; 6] && domain != [0xff; 6] => {}
-        (Medium::Rf, Some(DomainAddress::Rf(_))) => return Err(RenderError::InvalidRfDomain),
-        (Medium::Rf, None) => return Err(RenderError::InvalidDomain { medium: draft.medium, expected: "6-byte RF" }),
-        (Medium::Ip, Some(DomainAddress::Ip(address))) if address[0] & 0xf0 == 0xe0 => {}
-        (Medium::Ip, Some(DomainAddress::Ip(_))) => return Err(RenderError::InvalidIpDomain),
-        (Medium::Ip, None) => {
-            return Err(RenderError::InvalidDomain { medium: draft.medium, expected: "IPv4 multicast" });
-        }
-        (Medium::Pl110, Some(DomainAddress::Pl(_))) => {}
-        (Medium::Pl110, None) => {
-            return Err(RenderError::InvalidDomain { medium: draft.medium, expected: "PL110 domain number" });
-        }
-        (Medium::Tp1, None) => {}
-        (Medium::Tp1 | Medium::Pl110 | Medium::Rf | Medium::Ip, Some(_)) => {
-            return Err(RenderError::UnexpectedDomain { medium: draft.medium });
-        }
-    }
+    validate_domain(draft.medium, draft.domain)?;
 
     match (draft.medium, draft.ip_line.as_ref(), draft.ip.as_ref()) {
         (Medium::Ip, Some(line), Some(device)) => {
@@ -491,6 +534,26 @@ fn validate_topology_draft(draft: &ProjectDeviceDraft) -> Result<(), RenderError
     Ok(())
 }
 
+/// Whether `domain` is the kind of domain address `medium` requires: none
+/// on TP1, a commissioned six-octet one on RF, a multicast address on
+/// KNX/IP, a domain number on PL110.
+pub(super) fn validate_domain(medium: Medium, domain: Option<DomainAddress>) -> Result<(), RenderError> {
+    match (medium, domain) {
+        (Medium::Rf, Some(DomainAddress::Rf(domain))) if domain != [0; 6] && domain != [0xff; 6] => Ok(()),
+        (Medium::Rf, Some(DomainAddress::Rf(_))) => Err(RenderError::InvalidRfDomain),
+        (Medium::Rf, None) => Err(RenderError::InvalidDomain { medium, expected: "6-byte RF" }),
+        (Medium::Ip, Some(DomainAddress::Ip(address))) if address[0] & 0xf0 == 0xe0 => Ok(()),
+        (Medium::Ip, Some(DomainAddress::Ip(_))) => Err(RenderError::InvalidIpDomain),
+        (Medium::Ip, None) => Err(RenderError::InvalidDomain { medium, expected: "IPv4 multicast" }),
+        (Medium::Pl110, Some(DomainAddress::Pl(_))) => Ok(()),
+        (Medium::Pl110, None) => Err(RenderError::InvalidDomain { medium, expected: "PL110 domain number" }),
+        (Medium::Tp1, None) => Ok(()),
+        (Medium::Tp1 | Medium::Pl110 | Medium::Rf | Medium::Ip, Some(_)) => {
+            Err(RenderError::UnexpectedDomain { medium })
+        }
+    }
+}
+
 fn ensure_line_matches(line: &AuthoredLine, area: u8, draft: &ProjectDeviceDraft) -> Result<(), RenderError> {
     if line.medium != draft.medium {
         return Err(RenderError::MediumConflict {
@@ -517,7 +580,7 @@ fn ensure_line_matches(line: &AuthoredLine, area: u8, draft: &ProjectDeviceDraft
     Ok(())
 }
 
-fn insert_new_nets(project: &AuthoredProject, draft: &ProjectDeviceDraft, source: &mut String) {
+pub(super) fn insert_new_nets(project: &AuthoredProject, draft: &ProjectDeviceDraft, source: &mut String) {
     let new_ids: BTreeSet<_> = draft.nets.keys().filter(|id| !project.nets.contains_key(*id)).cloned().collect();
 
     if new_ids.is_empty() {
@@ -531,14 +594,14 @@ fn insert_new_nets(project: &AuthoredProject, draft: &ProjectDeviceDraft, source
     source.insert_str(at, &added);
 }
 
-fn closing_line_start(source: &str, span: crate::SourceSpan) -> usize {
+pub(super) fn closing_line_start(source: &str, span: crate::SourceSpan) -> usize {
     let closing_brace = span.end.saturating_sub(1);
     source[..closing_brace].rfind('\n').map_or(closing_brace, |newline| newline + 1)
 }
 
 /// Return the declaration's line start and indentation when no syntax
 /// precedes the declaration on that line.
-fn declaration_indent(source: &str, span: crate::SourceSpan) -> Option<(usize, &str)> {
+pub(super) fn declaration_indent(source: &str, span: crate::SourceSpan) -> Option<(usize, &str)> {
     let start = span.start.min(source.len());
     let line_start = source[..start].rfind('\n').map_or(0, |newline| newline + 1);
     let prefix = &source[line_start..start];
@@ -561,7 +624,7 @@ fn insert_declaration_after(source: &mut String, anchor: crate::SourceSpan, decl
     }
 }
 
-fn remove_declaration(source: &mut String, declaration: crate::SourceSpan) {
+pub(super) fn remove_declaration(source: &mut String, declaration: crate::SourceSpan) {
     let line_start = source[..declaration.start].rfind('\n').map_or(0, |newline| newline + 1);
     let line_end = source[declaration.end..].find('\n').map_or(source.len(), |offset| declaration.end + offset);
     let prefix = &source[line_start..declaration.start];
@@ -569,19 +632,22 @@ fn remove_declaration(source: &mut String, declaration: crate::SourceSpan) {
 
     if prefix.chars().all(|character| matches!(character, ' ' | '\t')) && suffix.trim().is_empty() {
         let end = if line_end < source.len() { line_end + 1 } else { line_end };
+
         source.replace_range(line_start..end, "");
     } else {
         source.replace_range(declaration.start..declaration.end, "");
     }
 }
 
-fn append_block(source: &mut String, block: &str) {
+pub(super) fn append_block(source: &mut String, block: &str) {
     if !source.is_empty() && !source.ends_with('\n') {
         source.push('\n');
     }
+
     if !source.is_empty() && !source.ends_with("\n\n") {
         source.push('\n');
     }
+
     source.push_str(block);
 }
 
@@ -603,21 +669,39 @@ fn render_line(draft: &ProjectDeviceDraft) -> String {
 }
 
 fn render_line_configuration(output: &mut String, prefix: &str, draft: &ProjectDeviceDraft) {
-    writeln!(output, "{prefix}medium {}", medium_name(draft.medium)).expect("String writes cannot fail");
-    if let Some(domain) = draft.domain {
-        writeln!(output, "{prefix}domain \"{domain}\"").expect("String writes cannot fail");
+    for declaration in header_declarations(draft.medium, draft.domain, draft.ip_line) {
+        writeln!(output, "{prefix}{declaration}").expect("String writes cannot fail");
     }
-    if let Some(ip) = draft.ip_line {
-        writeln!(output, "{prefix}project_installation_id {}", ip.project_installation_id)
-            .expect("String writes cannot fail");
-        if let Some(value) = ip.multicast_latency_tolerance_ms {
-            writeln!(output, "{prefix}multicast_latency_tolerance {value}").expect("String writes cannot fail");
-        }
-        if let Some(value) = ip.sync_latency_fraction {
-            writeln!(output, "{prefix}sync_latency_fraction {value}").expect("String writes cannot fail");
-        }
-    }
+
     output.push('\n');
+}
+
+/// The declarations of a line's or segment's header, in grammar order:
+/// medium, domain, then the KNX/IP line values.
+pub(super) fn header_declarations(
+    medium: Medium,
+    domain: Option<DomainAddress>,
+    ip: Option<IpLineConfiguration>,
+) -> Vec<String> {
+    let mut declarations = vec![format!("medium {}", medium_name(medium))];
+
+    if let Some(domain) = domain {
+        declarations.push(format!("domain \"{domain}\""));
+    }
+
+    if let Some(ip) = ip {
+        declarations.push(format!("project_installation_id {}", ip.project_installation_id));
+
+        if let Some(value) = ip.multicast_latency_tolerance_ms {
+            declarations.push(format!("multicast_latency_tolerance {value}"));
+        }
+
+        if let Some(value) = ip.sync_latency_fraction {
+            declarations.push(format!("sync_latency_fraction {value}"));
+        }
+    }
+
+    declarations
 }
 
 fn render_nets<'a>(output: &mut String, nets: impl IntoIterator<Item = &'a DraftNet>) {
@@ -642,9 +726,27 @@ fn render_device(draft: &ProjectDeviceDraft, indent: usize) -> String {
 }
 
 fn render_device_with_prefix(draft: &ProjectDeviceDraft, prefix: &str) -> String {
+    render_declaration(draft, prefix, DeviceKeyword::Device)
+}
+
+/// How a device is declared: as a device, or as the coupler of the
+/// sub-segment it is declared on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeviceKeyword {
+    Device,
+    Coupler,
+}
+
+pub(super) fn render_declaration(draft: &ProjectDeviceDraft, prefix: &str, keyword: DeviceKeyword) -> String {
     let nested = format!("{prefix}    ");
     let mut output = String::new();
-    writeln!(output, "{prefix}device {} {{", draft.id).expect("String writes cannot fail");
+
+    let keyword = match keyword {
+        DeviceKeyword::Device => "device",
+        DeviceKeyword::Coupler => "coupler",
+    };
+
+    writeln!(output, "{prefix}{keyword} {} {{", draft.id).expect("String writes cannot fail");
 
     if !draft.active {
         writeln!(output, "{nested}active false").expect("String writes cannot fail");
@@ -777,7 +879,7 @@ fn render_flags(output: &mut String, prefix: &str, flags: ObjectFlagOverrides) {
     }
 }
 
-fn quote(value: &str) -> String {
+pub(super) fn quote(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
@@ -798,7 +900,7 @@ fn policy_name(policy: NetSecurityPolicy) -> &'static str {
     }
 }
 
-fn medium_name(medium: Medium) -> &'static str {
+pub(super) fn medium_name(medium: Medium) -> &'static str {
     match medium {
         Medium::Tp1 => "tp1",
         Medium::Pl110 => "pl110",
@@ -836,11 +938,12 @@ fn priority_name(priority: ObjectPriority) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::SourceSpan;
 
-    fn draft() -> ProjectDeviceDraft {
+    /// A plain TP1 push button at 1.1.10 on net `switch`.
+    pub(crate) fn draft() -> ProjectDeviceDraft {
         let net = DraftNet {
             id: NetId("switch".into()),
             address: GroupAddress::from_three_level(1, 0, 1),

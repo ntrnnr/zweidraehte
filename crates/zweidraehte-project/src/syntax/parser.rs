@@ -15,7 +15,7 @@ use pest_derive::Parser;
 use thiserror::Error;
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
-use super::{AuthoredArea, AuthoredLine, AuthoredProject, AuthoredSegment};
+use super::{AuthoredArea, AuthoredLabel, AuthoredLine, AuthoredProject, AuthoredSegment};
 use crate::model::{
     CouplerRoutingPolicy, DataSecureMode, DomainAddress, ExternalSender, IpAssignment, IpDeviceConfiguration,
     IpLineConfiguration, IpSecurityIntent, IpServiceSecurity, IpTunnellingUserBinding, Medium, MembershipRole, Net,
@@ -222,7 +222,7 @@ fn parse_area(pair: Pair<'_, Rule>, ip_lines: &IpLines, source: &str) -> Result<
     let mut fields = meaningful(pair);
     let area_pair = fields.next().expect("grammar supplies area number");
     let area = bounded_u8(&area_pair, 15, "area must be 0..15", source)?;
-    let _area_name = fields.next().expect("grammar supplies area name");
+    let label = label(&area_pair, fields.next().expect("grammar supplies area name"));
 
     let mut devices = Vec::new();
     let mut lines = Vec::new();
@@ -233,7 +233,12 @@ fn parse_area(pair: Pair<'_, Rule>, ip_lines: &IpLines, source: &str) -> Result<
         lines.push(parsed.line);
     }
 
-    Ok(ParsedArea { area: AuthoredArea { number: area, span: area_span, lines }, devices })
+    Ok(ParsedArea { area: AuthoredArea { number: area, label, span: area_span, lines }, devices })
+}
+
+/// The number and name of an area, line or segment declaration.
+fn label(number: &Pair<'_, Rule>, name: Pair<'_, Rule>) -> AuthoredLabel {
+    AuthoredLabel { number_span: span(number), name: name.as_str().to_owned(), name_span: span(&name) }
 }
 
 // ================================================================================
@@ -243,6 +248,8 @@ fn parse_area(pair: Pair<'_, Rule>, ip_lines: &IpLines, source: &str) -> Result<
 /// What a line says about itself before its devices: its medium, its
 /// domain, and the values every device on a KNX/IP line shares.
 struct LineHeader {
+    /// From `medium` to the end of the last header value.
+    span: SourceSpan,
     medium: Medium,
     domain: Option<DomainAddress>,
     domain_span: Option<SourceSpan>,
@@ -271,8 +278,11 @@ fn parse_line_header<'a>(
     line_span: SourceSpan,
     source: &str,
 ) -> Result<LineHeader, ParseError> {
-    let medium = parse_medium(fields.next().expect("grammar supplies medium"), source)?;
+    let medium_pair = fields.next().expect("grammar supplies medium");
+    let medium_span = span(&medium_pair);
+    let medium = parse_medium(medium_pair, source)?;
     let mut header = LineHeader {
+        span: medium_span,
         medium,
         domain: None,
         domain_span: None,
@@ -290,13 +300,15 @@ fn parse_line_header<'a>(
                 | Rule::sync_latency_fraction_decl
         )
     }) {
+        header.span.end = span(&field).end;
+
         match field.as_rule() {
             Rule::domain_decl => {
                 let value = meaningful(field).next().expect("grammar supplies domain address");
                 let value_span = span(&value);
                 let value = unquote(value, source)?;
                 header.domain = Some(
-                    parse_domain_address(&value, medium).map_err(|message| error_at(source, value_span, message))?,
+                    DomainAddress::parse(medium, &value).map_err(|message| error_at(source, value_span, message))?,
                 );
                 header.domain_span = Some(value_span);
             }
@@ -400,7 +412,7 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, ip_lines: &IpLines, source: &str) 
     let mut fields = meaningful(pair).peekable();
     let line_pair = fields.next().expect("grammar supplies line number");
     let line = bounded_u8(&line_pair, 15, "line must be 0..15", source)?;
-    let _line_name = fields.next().expect("grammar supplies line name");
+    let line_label = label(&line_pair, fields.next().expect("grammar supplies line name"));
 
     let header = parse_line_header(&mut fields, line_span, source)?;
     let medium = header.medium;
@@ -445,10 +457,12 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, ip_lines: &IpLines, source: &str) 
     Ok(ParsedLine {
         line: AuthoredLine {
             number: line,
+            label: line_label,
             medium,
             domain: header.domain,
             domain_span: header.domain_span,
             ip,
+            header_span: header.span,
             segments,
             span: line_span,
         },
@@ -484,8 +498,10 @@ fn parse_segment(
         return Err(error_at(source, span(&number_pair), "segment 0 is the line itself; sub-segments count from 1"));
     }
 
-    let _segment_name = fields.next().expect("grammar supplies segment name");
-    let medium = parse_medium(fields.next().expect("grammar supplies medium"), source)?;
+    let segment_label = label(&number_pair, fields.next().expect("grammar supplies segment name"));
+    let medium_pair = fields.next().expect("grammar supplies medium");
+    let mut header_span = span(&medium_pair);
+    let medium = parse_medium(medium_pair, source)?;
     let mut domain = None;
     let mut domain_span = None;
     let mut coupler = None;
@@ -494,11 +510,13 @@ fn parse_segment(
     for field in fields {
         match field.as_rule() {
             Rule::domain_decl => {
+                header_span.end = span(&field).end;
+
                 let value = meaningful(field).next().expect("grammar supplies domain address");
                 let value_span = span(&value);
                 let value = unquote(value, source)?;
                 domain = Some(
-                    parse_domain_address(&value, medium).map_err(|message| error_at(source, value_span, message))?,
+                    DomainAddress::parse(medium, &value).map_err(|message| error_at(source, value_span, message))?,
                 );
                 domain_span = Some(value_span);
             }
@@ -514,7 +532,19 @@ fn parse_segment(
 
     let coupler = coupler.expect("grammar requires the segment's coupler");
 
-    Ok((AuthoredSegment { number, medium, domain, domain_span, coupler, span: segment_span }, devices))
+    Ok((
+        AuthoredSegment {
+            number,
+            label: segment_label,
+            medium,
+            domain,
+            domain_span,
+            header_span,
+            coupler,
+            span: segment_span,
+        },
+        devices,
+    ))
 }
 
 fn parse_device(
@@ -661,8 +691,8 @@ fn parse_device(
             Rule::ip_address_decl => {
                 let value = meaningful(item).next().expect("grammar supplies IP address");
 
-                let parsed =
-                    parse_ipv4(&unquote(value, source)?).map_err(|message| error_at(source, device_span, message))?;
+                let parsed = crate::parse_ipv4(&unquote(value, source)?)
+                    .map_err(|message| error_at(source, device_span, message))?;
                 if ip_address.replace(parsed).is_some() {
                     return Err(error_at(source, device_span, "a device may declare ip_address only once"));
                 }
@@ -670,8 +700,8 @@ fn parse_device(
             Rule::subnet_mask_decl => {
                 let value = meaningful(item).next().expect("grammar supplies subnet mask");
 
-                let parsed =
-                    parse_ipv4(&unquote(value, source)?).map_err(|message| error_at(source, device_span, message))?;
+                let parsed = crate::parse_ipv4(&unquote(value, source)?)
+                    .map_err(|message| error_at(source, device_span, message))?;
                 if subnet_mask.replace(parsed).is_some() {
                     return Err(error_at(source, device_span, "a device may declare subnet_mask only once"));
                 }
@@ -679,8 +709,8 @@ fn parse_device(
             Rule::default_gateway_decl => {
                 let value = meaningful(item).next().expect("grammar supplies default gateway");
 
-                let parsed =
-                    parse_ipv4(&unquote(value, source)?).map_err(|message| error_at(source, device_span, message))?;
+                let parsed = crate::parse_ipv4(&unquote(value, source)?)
+                    .map_err(|message| error_at(source, device_span, message))?;
                 if default_gateway.replace(parsed).is_some() {
                     return Err(error_at(source, device_span, "a device may declare default_gateway only once"));
                 }
@@ -1255,43 +1285,6 @@ fn parse_serial(input: &str) -> Result<[u8; 6], &'static str> {
     }
 
     Ok(serial)
-}
-
-fn parse_domain_address(input: &str, medium: Medium) -> Result<DomainAddress, &'static str> {
-    match medium {
-        Medium::Pl110 => {
-            if input.len() != 2 || !input.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err("PL110 domain address must be two hexadecimal digits");
-            }
-
-            Ok(DomainAddress::Pl(u8::from_str_radix(input, 16).map_err(|_| "invalid PL110 domain address")?))
-        }
-        Medium::Rf => {
-            if !input.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b':') {
-                return Err("RF domain address may contain only hexadecimal digits and colons");
-            }
-
-            let compact = input.replace(':', "");
-            if compact.len() != 12 {
-                return Err("RF domain address must contain twelve hexadecimal digits");
-            }
-
-            let mut domain = [0; 6];
-
-            for (index, byte) in domain.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&compact[index * 2..index * 2 + 2], 16)
-                    .map_err(|_| "invalid RF domain address")?;
-            }
-
-            Ok(DomainAddress::Rf(domain))
-        }
-        Medium::Ip => Ok(DomainAddress::Ip(parse_ipv4(input)?)),
-        Medium::Tp1 => Err("TP1 lines cannot declare a domain address"),
-    }
-}
-
-fn parse_ipv4(input: &str) -> Result<[u8; 4], &'static str> {
-    input.parse::<std::net::Ipv4Addr>().map(|address| address.octets()).map_err(|_| "invalid IPv4 address")
 }
 
 fn parse_unique_ip_service(

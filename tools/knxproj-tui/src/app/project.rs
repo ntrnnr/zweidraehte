@@ -386,20 +386,10 @@ impl ProjectEditor {
             product: existing.product.clone(),
             address: existing.address,
             medium: existing.medium,
-            domain: {
-                context
-                    .authored
-                    .as_ref()
-                    .and_then(|project| project.line_topology(existing.area, existing.line))
-                    .and_then(|line| line.domain)
-            },
-            ip_line: {
-                context
-                    .authored
-                    .as_ref()
-                    .and_then(|project| project.line_topology(existing.area, existing.line))
-                    .and_then(|line| line.ip)
-            },
+            // The domain and KNX/IP values of the segment the device is on:
+            // its line's main segment, or the sub-segment below it.
+            domain: project.segment(existing.segment_ref()).and_then(|segment| segment.domain),
+            ip_line: project.segment(existing.segment_ref()).and_then(|segment| segment.ip),
             ip: existing.ip.clone(),
             routing: existing.routing,
             serial: existing.serial,

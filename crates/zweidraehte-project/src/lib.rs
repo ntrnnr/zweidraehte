@@ -25,6 +25,7 @@ pub use zweidraehte_util::secret::{SecretBytes, SecretLengthError};
 mod keys;
 mod model;
 mod state;
+mod topology_input;
 
 #[cfg(feature = "storage")]
 mod storage;
@@ -40,7 +41,8 @@ pub use model::{
     IpTunnellingUserBinding, LineTopology, Medium, MembershipRole, Net, NetId, NetSecurityPolicy, ObjectFlagOverrides,
     ObjectMembership, ObjectPriority, ParamValue, ParameterAssignment, PathHop, ProductReference, ProjectDevice,
     ProjectDeviceId, ProjectDeviceRf, ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId,
-    ProjectPackageIdError, RouterRole, SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, TopologyError,
+    ProjectPackageIdError, RouterRole, SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, TopologyArea,
+    TopologyError, TopologyLine, TopologySegment,
 };
 pub use state::{
     CredentialCommitment, DeviceProgrammingRecord, DeviceProgrammingStatus, DeviceSequenceObservation,
@@ -55,6 +57,10 @@ pub use storage::{
 };
 #[cfg(feature = "syntax")]
 pub use syntax::{
-    AuthoredProject, Download, DraftNet, ParseError, ProjectDeviceDraft, RenderError, ValidatedProject,
-    ValidationError, render_single_device_project,
+    AuthoredProject, Download, DraftNet, LineDraft, ParseError, ProjectDeviceDraft, RenderError, SegmentDraft,
+    ValidatedProject, ValidationError, render_single_device_project,
+};
+pub use topology_input::{
+    IpAssignmentKind, IpDeviceInput, TopologyInputError, check_routing, ip_line, parse_domain, parse_ip_user,
+    parse_ipv4, parse_project_installation_id, parse_tunnelling_user,
 };

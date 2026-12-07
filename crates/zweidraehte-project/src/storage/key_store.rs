@@ -269,6 +269,31 @@ impl<'a> ProjectKeys<'a> {
         self.committed
     }
 
+    /// Delete every key the project holds for `device`: its FDSK, tool key
+    /// and access key, and as a KNX/IP interface its authentication code
+    /// and user passwords. Returns whether there was any.
+    ///
+    /// This is for a device the project no longer has. A Data Secure device
+    /// keeps the tool key it was loaded with, so a device deleted this way
+    /// is reached again only by its FDSK, after a factory reset.
+    pub fn remove_device(&mut self, device: &str) -> Result<bool, KeyStoreError> {
+        let mut staged = self.store.document.clone();
+        let mut removed = false;
+
+        for table in ["device", "ip_interface"] {
+            if let Some(entries) = staged.get_mut(table).and_then(toml_edit::Item::as_table_mut) {
+                removed |= entries.remove(device).is_some();
+            }
+        }
+
+        if removed {
+            self.store.persist_document(staged)?;
+            self.committed = true;
+        }
+
+        Ok(removed)
+    }
+
     /// Another device replaces `device`: give it a new random tool key and
     /// forget the FDSK the project held, which is its predecessor's. The
     /// old tool key is the one the device that left holds, so the

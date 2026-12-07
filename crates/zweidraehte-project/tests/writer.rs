@@ -34,9 +34,12 @@ fn child(path: &Path, action: &str, locked: bool) {
 #[test]
 fn writer_child() {
     let Some(path) = std::env::var_os("ZWEIDRAEHTE_WRITER_TEST_PROJECT") else { return };
+
     // Inspection succeeds even while the other process owns the writer.
     let store = ProjectStore::open(std::path::PathBuf::from(path)).expect("read-only snapshot");
+
     let action = std::env::var("ZWEIDRAEHTE_WRITER_TEST_ACTION").expect("child action");
+
     let result = match action.as_str() {
         "initialize" => store.initialize().map(|_| ()),
         "keys" => store.into_writer().and_then(|mut writer| {
@@ -46,6 +49,7 @@ fn writer_child() {
         "source" => ProjectStore::write_authored(store.project_path(), Some(SOURCE), "# edited\n"),
         _ => panic!("unknown child action"),
     };
+
     if std::env::var("ZWEIDRAEHTE_WRITER_TEST_LOCKED").expect("child expectation") == "yes" {
         assert!(matches!(result, Err(ProjectStoreError::Locked)), "{result:?}");
     } else {
@@ -167,4 +171,56 @@ fn multi_file_edits_publish_credentials_first_and_report_later_failure() {
             assert_eq!(reopened.authored().source(), "# proposed edit\n");
         }
     }
+}
+
+/// A one-line project holding `relay`, and the same project without it.
+fn relay_project() -> (String, String) {
+    let relay = format!(
+        "    device relay {{ product package:\"sha256:{}\" catalog_item \"M-00FA_H-1_P-1_CI-1\" address 1.1.1 }}\n",
+        "0".repeat(64)
+    );
+    let with = format!("area 1 a {{\n  line 1 l {{\n    medium tp1\n{relay}  }}\n}}\n");
+    let without = "area 1 a {\n  line 1 l {\n    medium tp1\n  }\n}\n".to_owned();
+    (with, without)
+}
+
+#[test]
+fn a_deleted_device_takes_its_keys_and_record_with_it() {
+    use zweidraehte_project::{DeviceProgrammingRecord, KeyId, KeyKind, KeyScope, ProjectEvent};
+
+    let (with, without) = relay_project();
+    let (_directory, path) = project();
+
+    fs::write(&path, &with).expect("project with the relay");
+
+    let mut writer =
+        ProjectStore::open(&path).expect("reader").initialize().expect("initialize").into_writer().expect("writer");
+    writer.keys_mut().expect("keys").put_device_tool_key("relay", KEY, KeyOrigin::Manual).expect("tool key");
+    writer.keys_mut().expect("keys").put_device_tool_key("button", KEY, KeyOrigin::Manual).expect("other key");
+    writer.begin_mutation().expect("journal");
+    writer
+        .record(ProjectEvent::RecordProgrammingState {
+            device: "relay".into(),
+            record: DeviceProgrammingRecord::default(),
+        })
+        .expect("a record");
+    writer.record(ProjectEvent::MarkInconsistent { devices: vec!["relay".into()] }).expect("a mark");
+
+    let relay = "relay".parse().expect("an identifier");
+    let refused = writer.forget_devices(std::slice::from_ref(&relay));
+    assert!(matches!(refused, Err(ProjectStoreError::State(_))), "a device still in the project keeps its keys");
+
+    writer.update_authored(without).expect("the source without the relay");
+    writer.forget_devices(&[relay]).expect("the relay is forgotten");
+    drop(writer);
+
+    let reopened = ProjectStore::open(&path).expect("reader");
+    let keys = reopened.keys().expect("keys");
+    let tool_key = |device: &str| KeyId { scope: KeyScope::Device(device.into()), kind: KeyKind::ToolKey };
+    assert!(keys.read(&tool_key("relay"), None).expect("readable").is_none());
+    assert!(keys.read(&tool_key("button"), None).expect("readable").is_some(), "other devices keep theirs");
+
+    let state = reopened.state().expect("state");
+    assert!(!state.programming.contains_key("relay"));
+    assert!(state.inconsistent_devices.is_empty());
 }

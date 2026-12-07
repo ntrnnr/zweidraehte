@@ -310,6 +310,13 @@ pub enum ProjectEvent {
         device: String,
         length: u16,
     },
+    /// The project deleted `device`: what was recorded under its name goes.
+    /// A device given the name later starts with nothing recorded. The
+    /// sequence counters observed by serial number stay; they belong to the
+    /// hardware, wherever it is next used.
+    ForgetDevice {
+        device: String,
+    },
     BeginRecovery,
     CompleteRecovery,
 }
