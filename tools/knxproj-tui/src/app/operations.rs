@@ -519,6 +519,34 @@ impl OperationUi {
         }
     }
 
+    /// `s` at the question about a device gone from its address: load the
+    /// address by the serial number, where that answers.
+    pub fn answer_question_by_serial(&mut self) {
+        let Some(download) = &mut self.download else { return };
+        let Some((device, crate::download::LoadQuestion::AbsentDevice { address, answers_at: Some(_) })) =
+            &download.question_prompt
+        else {
+            return;
+        };
+
+        let progress = format!("{device}: loading its address {address} by its serial number");
+
+        if download.control.send(crate::download::DownloadControl::UseSerialNumber).is_ok() {
+            download.question_prompt = None;
+            download.current = Some(progress);
+        }
+    }
+
+    /// Whether the pending question takes `s` for the serial number.
+    pub fn question_takes_serial(&self) -> bool {
+        self.download.as_ref().is_some_and(|download| {
+            matches!(
+                download.question_prompt,
+                Some((_, crate::download::LoadQuestion::AbsentDevice { answers_at: Some(_), .. }))
+            )
+        })
+    }
+
     /// Close the popup once the worker finished.
     pub fn dismiss_download(&mut self) {
         if self.download.as_ref().is_some_and(|d| d.result.is_some()) {

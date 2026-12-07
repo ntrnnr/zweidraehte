@@ -222,6 +222,35 @@ pub trait LoadCallbacks {
     /// Whether the device already answering at `address` may be unloaded
     /// to free it; `false` stops the load.
     async fn unload_conflicting_device(&mut self, address: IndividualAddress) -> bool;
+
+    /// Ask whether to program the address when the target fails to respond at
+    /// `address`. If its recorded serial number answered elsewhere, `answers_at`
+    /// identifies that address.
+    ///
+    /// Approval allows selection by programming button or recorded serial number.
+    /// The default declines and the load returns [`LoadError::NotAtAddress`].
+    async fn load_address(
+        &mut self,
+        _address: IndividualAddress,
+        _answers_at: Option<IndividualAddress>,
+    ) -> AddressLoad {
+        AddressLoad::Declined
+    }
+}
+
+/// The caller's answer to a device that is gone from its address
+/// ([`LoadCallbacks::load_address`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressLoad {
+    /// The load fails with [`LoadError::NotAtAddress`].
+    Declined,
+    /// The address is loaded to the device whose programming button is
+    /// pressed; the operator may still switch to the serial number while
+    /// the load waits for it.
+    ProgrammingButton,
+    /// The address is loaded to the device with the recorded serial
+    /// number, without the button.
+    SerialNumber,
 }
 
 /// The caller's answer to a device that replaces the one the project
@@ -502,6 +531,14 @@ pub enum LoadError {
     /// No device answered with the stored serial number.
     #[error("no device answers with serial number {serial:02X?}")]
     DeviceNotFound { serial: [u8; 6] },
+    /// The device did not answer at its configured address, and address programming
+    /// was not requested. `answers_at` is the address discovered from its recorded
+    /// serial number, if available.
+    #[error(
+        "no device answers at {address}{}; load its individual address",
+        answers_at.map_or_else(String::new, |at| format!(" (its serial number answers at {at})"))
+    )]
+    NotAtAddress { address: IndividualAddress, answers_at: Option<IndividualAddress> },
     /// The load needs something not implemented.
     #[error("unsupported: {0}")]
     Unsupported(String),
@@ -674,7 +711,41 @@ pub async fn load_device<D: DeviceManagement, N: NetworkConfiguration, C: LoadCa
 
     let mut bounded =
         path_apdu::Bounded::new(device, &request.path.couplers, request.master_data, request.device, tool);
-    let result = load(&mut bounded, network, request, &mut record, callbacks).await;
+    let mut result = load(&mut bounded, network, request, &mut record, callbacks).await;
+
+    // A load that meets the device at its address finds nothing there
+    // after a factory reset (the device is back at 15.15.255) or a move.
+    // The device is then looked for by its serial number, so that the
+    // operator learns where it is; whether its address is loaded after all
+    // is theirs to say. Loading it takes the
+    // programming button, or the serial number where the operator chooses
+    // it at that prompt.
+    let absent = |result: &Result<(), LoadError>| matches!(result, Err(LoadError::Access(error)) if error.kind == AccessErrorKind::DeviceNotFound);
+
+    if absent(&result) && !request.options.intersects(DownloadOptions::ADDRESSES) {
+        bounded.close_after(true).await;
+
+        let address = request.device.individual_address;
+
+        let answers_at = match record.state.serial_number.filter(|serial| *serial != [0; 6]) {
+            Some(serial) => network.address_of_serial(serial).await.ok().flatten(),
+            None => None,
+        };
+
+        let how = callbacks.load_address(address, answers_at).await;
+        result = if how == AddressLoad::Declined {
+            Err(LoadError::NotAtAddress { address, answers_at })
+        } else {
+            let mut readdressed = request;
+            readdressed.options |= DownloadOptions::INDIVIDUAL_ADDRESS;
+
+            if how == AddressLoad::SerialNumber {
+                readdressed.options |= DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID;
+            }
+
+            load(&mut bounded, network, readdressed, &mut record, callbacks).await
+        };
+    }
 
     // A failed load leaves the device's connection closed, as a completed
     // one does.

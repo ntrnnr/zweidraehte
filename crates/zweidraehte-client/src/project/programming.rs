@@ -91,6 +91,19 @@ pub trait ProgrammingObserver {
         None
     }
 
+    /// Decide whether to program the address of a missing device. `answers_at` is
+    /// the current address discovered using its recorded serial number, if
+    /// available. Approval starts device selection by programming button or serial
+    /// number. The default declines.
+    async fn load_address(
+        &mut self,
+        _device: &ProjectDeviceId,
+        _address: IndividualAddress,
+        _answers_at: Option<IndividualAddress>,
+    ) -> zweidraehte_download::AddressLoad {
+        zweidraehte_download::AddressLoad::Declined
+    }
+
     /// Ask permission to unload the device currently occupying `address` so that
     /// `device` can use it.
     async fn unload_conflicting_device(&mut self, _device: &ProjectDeviceId, _address: IndividualAddress) -> bool {

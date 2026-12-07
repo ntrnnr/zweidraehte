@@ -809,6 +809,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
             // explicit `y` accepts; Enter does not.
             match code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => app.operations_mut().answer_question(true),
+                KeyCode::Char('s') | KeyCode::Char('S') => app.operations_mut().answer_question_by_serial(),
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.operations_mut().answer_question(false),
                 _ => {}
             }

@@ -1562,6 +1562,24 @@ impl ProgrammingObserver for ProgressPrinter {
         self.unload_conflicting_device
     }
 
+    async fn load_address(
+        &mut self,
+        device: &ProjectDeviceId,
+        address: IndividualAddress,
+        answers_at: Option<IndividualAddress>,
+    ) -> zweidraehte_download::AddressLoad {
+        // An unattended batch cannot wait for a button; the operator loads
+        // the address with the command that does.
+        let found = answers_at.map_or_else(String::new, |at| format!(" (its serial number answers at {at})"));
+        eprintln!(
+            "{device}: nothing answers at {address}{found}; load its address with \
+             `knx-loader address {device}` (by its serial number) or \
+             `knx-loader program --program-ia {device}` (by its programming button)"
+        );
+
+        zweidraehte_download::AddressLoad::Declined
+    }
+
     async fn confirm_unexpected_key(&mut self, device: &ProjectDeviceId) -> bool {
         // Nobody is asked at the terminal: a batch may run unattended, and
         // going on overwrites the key the device holds. The operator decides

@@ -2628,13 +2628,69 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
         // current task and the optional programming-button prompt.
         let task_rows = chunks[0].height as usize;
         let mut lines: Vec<Line> = Vec::new();
-        let prompt_rows = download
-            .assignment_prompt
-            .map_or(0, |prompt| 1 + usize::from(prompt.serial_number.is_some()) + usize::from(prompt.interface))
-            + download.access_key_prompt.as_ref().map_or(0, |prompt| 2 + usize::from(prompt.error.is_some()))
-            + download.certificate_prompt.as_ref().map_or(0, |prompt| 2 + usize::from(prompt.error.is_some()))
-            + download.question_prompt.as_ref().map_or(0, |_| 2);
-        let history = task_rows.saturating_sub(1 + prompt_rows);
+
+        // The prompt, wrapped to the dialog: a finding names a device and
+        // addresses, and would run past the border on one line.
+        let width = usize::from(chunks[0].width);
+
+        let mut prompt: Vec<Line> = Vec::new();
+        let say = |prompt: &mut Vec<Line>, text: &str, style: Style| {
+            prompt.extend(
+                wrap_indented(text, "    ", width).into_iter().map(|line| Line::from(Span::styled(line, style))),
+            );
+        };
+        let yellow = Style::default().fg(Color::Yellow);
+        let cyan = Style::default().fg(Color::Cyan);
+        let red = Style::default().fg(Color::Red);
+        let bold = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
+
+        if let Some(assignment) = download.assignment_prompt {
+            say(&mut prompt, "Press the programming button on exactly one device.", yellow);
+
+            if let Some(serial) = assignment.serial_number {
+                prompt.push(Line::from(vec![
+                    Span::styled("    Known serial: ", Style::default().fg(Color::Gray)),
+                    Span::styled(zweidraehte_project::format_serial(&serial), bold),
+                    Span::styled("  — press s to use it instead", cyan),
+                ]));
+            }
+
+            if assignment.interface {
+                say(&mut prompt, "No button on the USB interface? Press i to put it into programming mode.", cyan);
+            }
+        }
+
+        if let Some(key) = &download.access_key_prompt {
+            let text =
+                format!("{} grants only access level {}; enter its access key (8 hex digits):", key.device, key.level);
+            say(&mut prompt, &text, yellow);
+            prompt.push(Line::from(Span::styled(format!("    Key: {}_", "*".repeat(key.input.len())), bold)));
+
+            if let Some(error) = &key.error {
+                say(&mut prompt, error, red);
+            }
+        }
+
+        if let Some(certificate) = &download.certificate_prompt {
+            let text = format!(
+                "{} ({}) answers none of the project's keys; enter its certificate or FDSK:",
+                certificate.device,
+                zweidraehte_project::format_serial(&certificate.serial)
+            );
+            say(&mut prompt, &text, yellow);
+            say(&mut prompt, &format!("Certificate: {}_", certificate.input), bold);
+
+            if let Some(error) = &certificate.error {
+                say(&mut prompt, error, red);
+            }
+        }
+
+        if let Some((device, question)) = &download.question_prompt {
+            say(&mut prompt, &question.finding(device), yellow);
+            say(&mut prompt, question.text(), bold);
+        }
+
+        let history = task_rows.saturating_sub(1 + prompt.len());
 
         for label in download.past.iter().rev().take(history).rev() {
             lines.push(Line::from(vec![
@@ -2659,79 +2715,7 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
             lines.push(Line::from(spans));
         }
 
-        if let Some(prompt) = download.assignment_prompt {
-            lines.push(Line::from(Span::styled(
-                "    Press the programming button on exactly one device.",
-                Style::default().fg(Color::Yellow),
-            )));
-
-            if let Some(serial) = prompt.serial_number {
-                lines.push(Line::from(vec![
-                    Span::styled("    Known serial: ", Style::default().fg(Color::Gray)),
-                    Span::styled(
-                        zweidraehte_project::format_serial(&serial),
-                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("  — press s to use it instead", Style::default().fg(Color::Cyan)),
-                ]));
-            }
-
-            if prompt.interface {
-                lines.push(Line::from(Span::styled(
-                    "    No button on the USB interface? Press i to put it into programming mode.",
-                    Style::default().fg(Color::Cyan),
-                )));
-            }
-        }
-
-        if let Some(prompt) = &download.access_key_prompt {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "    {} grants only access level {}; enter its access key (8 hex digits):",
-                    prompt.device, prompt.level
-                ),
-                Style::default().fg(Color::Yellow),
-            )));
-            lines.push(Line::from(Span::styled(
-                format!("    Key: {}_", "*".repeat(prompt.input.len())),
-                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-            )));
-
-            if let Some(error) = &prompt.error {
-                lines.push(Line::from(Span::styled(format!("    {error}"), Style::default().fg(Color::Red))));
-            }
-        }
-
-        if let Some(prompt) = &download.certificate_prompt {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "    {} ({}) answers none of the project's keys; enter its certificate or FDSK:",
-                    prompt.device,
-                    zweidraehte_project::format_serial(&prompt.serial)
-                ),
-                Style::default().fg(Color::Yellow),
-            )));
-            lines.push(Line::from(Span::styled(
-                format!("    Certificate: {}_", prompt.input),
-                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-            )));
-
-            if let Some(error) = &prompt.error {
-                lines.push(Line::from(Span::styled(format!("    {error}"), Style::default().fg(Color::Red))));
-            }
-        }
-
-        if let Some((device, question)) = &download.question_prompt {
-            lines.push(Line::from(Span::styled(
-                format!("    {}", question.finding(device)),
-                Style::default().fg(Color::Yellow),
-            )));
-            lines.push(Line::from(Span::styled(
-                format!("    {}", question.text()),
-                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-            )));
-        }
-
+        lines.extend(prompt);
         frame.render_widget(Paragraph::new(lines), chunks[0]);
         (0, 0)
     };
@@ -2765,6 +2749,9 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
         (None, _) if download.access_key_prompt.is_some() => "Enter: use key (stored for the device) | Esc: decline",
         (None, _) if download.certificate_prompt.is_some() => {
             "Enter: use certificate (stored for the device) | Esc: decline"
+        }
+        (None, _) if app.operations().question_takes_serial() => {
+            "y: programming button | s: serial number | n/Esc: decline"
         }
         (None, _) if download.question_prompt.is_some() => "y: yes, go on | n/Esc: decline",
         (None, DeviceOperation::Programming)

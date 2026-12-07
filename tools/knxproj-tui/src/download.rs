@@ -210,6 +210,11 @@ pub enum LoadQuestion {
     /// Going on gives that other device the address of a device without
     /// one, by its serial number; it keeps everything else it holds.
     ConflictingDevice { address: IndividualAddress },
+    /// Nothing answers at `address`, the device's address, where the load
+    /// was not to load it: the device was reset to its factory state, or
+    /// moved. `answers_at` is where its serial number answers. Going on
+    /// loads the address: by its programming button, or its serial number.
+    AbsentDevice { address: IndividualAddress, answers_at: Option<IndividualAddress> },
 }
 
 impl LoadQuestion {
@@ -228,6 +233,12 @@ impl LoadQuestion {
             Self::ConflictingDevice { address } => {
                 format!("Another device answers at {address}, the address of {device}.")
             }
+            Self::AbsentDevice { address, answers_at: Some(at) } => {
+                format!("Nothing answers at {address}, the address of {device}; its serial number answers at {at}.")
+            }
+            Self::AbsentDevice { address, answers_at: None } => {
+                format!("Nothing answers at {address}, the address of {device} (factory reset?).")
+            }
         }
     }
 
@@ -238,6 +249,10 @@ impl LoadQuestion {
             Self::Replacement { .. } => "Program the answering device as its replacement?",
             Self::UnexpectedKey => "Write the project's tool key and load it completely?",
             Self::ConflictingDevice { .. } => "Take the address from the other device?",
+            Self::AbsentDevice { answers_at: Some(_), .. } => {
+                "Load its address? y: by its programming button, s: by its serial number."
+            }
+            Self::AbsentDevice { answers_at: None, .. } => "Load its address by its programming button?",
         }
     }
 
@@ -248,6 +263,7 @@ impl LoadQuestion {
             Self::Replacement { .. } => format!("{device}: programming the replacement"),
             Self::UnexpectedKey => format!("{device}: writing the project's tool key"),
             Self::ConflictingDevice { address } => format!("{device}: freeing {address}"),
+            Self::AbsentDevice { address, .. } => format!("{device}: loading its address {address}"),
         }
     }
 }
@@ -869,6 +885,31 @@ impl ProgrammingObserver for WorkerProgress<'_> {
 
     async fn unload_conflicting_device(&mut self, device: &ProjectDeviceId, address: IndividualAddress) -> bool {
         self.ask(device, LoadQuestion::ConflictingDevice { address }).await
+    }
+
+    async fn load_address(
+        &mut self,
+        device: &ProjectDeviceId,
+        address: IndividualAddress,
+        answers_at: Option<IndividualAddress>,
+    ) -> zweidraehte_download::AddressLoad {
+        use zweidraehte_download::AddressLoad;
+
+        let Some(control) = self.control.as_deref_mut() else { return AddressLoad::Declined };
+
+        let question = LoadQuestion::AbsentDevice { address, answers_at };
+        let _ = self.tx.send(DownloadMsg::Question { device: device.clone(), question });
+
+        // `y` waits for the programming button; `s` takes the serial number,
+        // which is offered only where it answers.
+        loop {
+            match control.recv().await {
+                Some(DownloadControl::Answer(true)) => return AddressLoad::ProgrammingButton,
+                Some(DownloadControl::UseSerialNumber) if answers_at.is_some() => return AddressLoad::SerialNumber,
+                Some(DownloadControl::Answer(false) | DownloadControl::Cancel) | None => return AddressLoad::Declined,
+                Some(_) => {}
+            }
+        }
     }
 
     async fn awaiting_programming_mode(

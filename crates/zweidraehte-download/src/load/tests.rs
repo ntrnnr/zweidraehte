@@ -7053,3 +7053,100 @@ fn a_product_marked_as_not_loadable_is_sent_nothing_and_recorded_as_loaded() {
 
     assert_eq!(unnamed.to_string(), "the product is not loaded over the bus");
 }
+
+/// Answers the question about an absent device with `load`, and then has
+/// its serial number used rather than waiting for the button.
+struct AbsentDevice {
+    load: AddressLoad,
+    asked: Vec<(IndividualAddress, Option<IndividualAddress>)>,
+    /// Number of times the load consulted the programming-button wait callback.
+    button_waits: usize,
+}
+
+impl LoadCallbacks for AbsentDevice {
+    async fn access_key(&mut self, _level: u8) -> Option<u32> {
+        None
+    }
+
+    async fn confirm_full_download(&mut self) -> bool {
+        false
+    }
+
+    async fn confirm_replacement(&mut self, _previous: [u8; 6], _current: [u8; 6]) -> Replacement {
+        Replacement::Declined
+    }
+
+    async fn confirm_unexpected_key(&mut self) -> bool {
+        false
+    }
+
+    async fn awaiting_programming_mode(
+        &mut self,
+        _address: IndividualAddress,
+        _waited: Duration,
+    ) -> ProgrammingModeWait {
+        self.button_waits += 1;
+        ProgrammingModeWait::UseSerialNumber
+    }
+
+    async fn unload_conflicting_device(&mut self, _address: IndividualAddress) -> bool {
+        false
+    }
+
+    async fn load_address(&mut self, address: IndividualAddress, answers_at: Option<IndividualAddress>) -> AddressLoad {
+        self.asked.push((address, answers_at));
+        self.load
+    }
+}
+
+/// A device reset to its factory state is no longer at its address. A load
+/// that meets it there finds nothing, looks for its serial number, and
+/// asks whether to load the address; going on loads it, here by the
+/// serial number, and then the application.
+#[test]
+fn a_device_gone_from_its_address_is_offered_its_address() {
+    let address = IndividualAddress::new(1, 1, 23);
+    let state = DeviceProgrammingState { serial_number: Some(SERIAL), ..Default::default() };
+
+    let mut network = Network { serials: HashMap::from([(SERIAL, FACTORY)]), ..Default::default() };
+    let mut target = Fake::new(0x0012);
+    target.unanswered_connections = 1;
+
+    let mut declined = AbsentDevice { load: AddressLoad::Declined, asked: Vec::new(), button_waits: 0 };
+    let outcome =
+        load_network_with(&mut network, &mut target, DownloadOptions::APPLICATION, state.clone(), &mut declined);
+
+    assert_eq!(declined.asked, [(address, Some(FACTORY))]);
+    assert!(
+        matches!(outcome.result, Err(LoadError::NotAtAddress { address: at, answers_at: Some(FACTORY) }) if at == address),
+        "{:?}",
+        outcome.result
+    );
+
+    let mut network = Network { serials: HashMap::from([(SERIAL, FACTORY)]), ..Default::default() };
+    let mut target = Fake::new(0x0012);
+    target.unanswered_connections = 1;
+
+    let mut accepted = AbsentDevice { load: AddressLoad::ProgrammingButton, asked: Vec::new(), button_waits: 0 };
+    let outcome =
+        load_network_with(&mut network, &mut target, DownloadOptions::APPLICATION, state.clone(), &mut accepted);
+    outcome.result.expect("the address and then the application load");
+
+    assert_eq!(accepted.asked, [(address, Some(FACTORY))]);
+
+    // The button was waited for, and the caller switched to the serial.
+    assert!(accepted.button_waits > 0);
+    assert!(network.calls.contains(&format!("write {address} by serial")), "{:?}", network.calls);
+
+    // Chosen at the question, the serial number is used without the button.
+    let mut network = Network { serials: HashMap::from([(SERIAL, FACTORY)]), ..Default::default() };
+    let mut target = Fake::new(0x0012);
+    target.unanswered_connections = 1;
+
+    let mut by_serial = AbsentDevice { load: AddressLoad::SerialNumber, asked: Vec::new(), button_waits: 0 };
+    let outcome = load_network_with(&mut network, &mut target, DownloadOptions::APPLICATION, state, &mut by_serial);
+    outcome.result.expect("the address by serial number and then the application load");
+
+    assert_eq!(by_serial.button_waits, 0, "nobody is asked to press the button");
+    assert!(network.calls.contains(&format!("write {address} by serial")), "{:?}", network.calls);
+}

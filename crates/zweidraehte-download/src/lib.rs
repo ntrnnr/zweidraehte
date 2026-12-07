@@ -42,7 +42,7 @@ pub use build::{Build, BuildError, BuildInput, OnlineFacts, build};
 pub use error::ImageError;
 pub use image::{Image, Segment};
 pub use load::{
-    AdjustedParameter, ApduRestriction, CompareRequest, Comparison, CouplerKind, DeviceInfo, Difference,
+    AddressLoad, AdjustedParameter, ApduRestriction, CompareRequest, Comparison, CouplerKind, DeviceInfo, Difference,
     DifferentialRecord, DownloadStamp, InfoItem, InfoRequest, InfoSection, InfoValue, LoadCallbacks, LoadError,
     LoadOutcome, LoadRequest, LoadStage, LoadWarning, NoCallbacks, ObjectFlags, ObjectStamp, PROGRAMMING_MODE_WAIT,
     ProgrammingModeWait, ReadRequest, Replacement, ResetRequest, SecuredServiceFamily, SegmentStamp, TaskOutcome,

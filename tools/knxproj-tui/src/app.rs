@@ -4002,6 +4002,59 @@ mod project_editor_tests {
         assert_eq!(answers.try_recv(), Ok(crate::download::DownloadControl::Certificate(None)));
     }
 
+    /// The question about a device gone from its address takes `s` for its
+    /// serial number where that answers, and its long finding wraps inside
+    /// the dialog rather than running past its border.
+    #[test]
+    fn a_gone_device_is_given_its_address_by_serial_number_from_the_question() {
+        use crate::download::{DownloadControl, DownloadMsg, LoadQuestion};
+        use zweidraehte_client::IndividualAddress;
+
+        let (_directory, mut app, button) = app_with_project();
+        let (tx, receiver) = std::sync::mpsc::channel();
+        let (control, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        app.operations.start(DeviceOperation::Programming, receiver, control);
+
+        let question = LoadQuestion::AbsentDevice {
+            address: IndividualAddress::new(1, 0, 10),
+            answers_at: Some(IndividualAddress::new(15, 15, 255)),
+        };
+        tx.send(DownloadMsg::Question { device: button.clone(), question }).expect("send request");
+        app.poll_download();
+
+        assert!(app.operations.question_takes_serial());
+
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(72, 30)).expect("terminal");
+        terminal.draw(|frame| crate::ui::render(frame, &mut app)).expect("the dialog renders");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(72)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>() + "\n")
+            .collect();
+
+        assert!(text.contains("15.15.255."), "the finding wraps to its end:\n{text}");
+        assert!(text.contains("s: serial number"), "{text}");
+
+        app.operations.answer_question_by_serial();
+
+        assert!(!app.operations.question_prompt_active());
+        assert_eq!(answers.try_recv(), Ok(DownloadControl::UseSerialNumber));
+
+        // Where the serial number answers nowhere, `s` does nothing.
+        let question = LoadQuestion::AbsentDevice { address: IndividualAddress::new(1, 0, 10), answers_at: None };
+        tx.send(DownloadMsg::Question { device: button.clone(), question }).expect("send request");
+        app.poll_download();
+
+        assert!(!app.operations.question_takes_serial());
+
+        app.operations.answer_question_by_serial();
+
+        assert!(app.operations.question_prompt_active());
+        assert!(answers.try_recv().is_err());
+    }
+
     #[test]
     fn a_load_question_is_answered_once() {
         let (_directory, mut app, button) = app_with_project();

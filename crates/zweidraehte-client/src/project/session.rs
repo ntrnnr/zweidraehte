@@ -1012,6 +1012,14 @@ impl<Observer: ProgrammingObserver> LoadCallbacks for DeviceCallbacks<'_, Observ
         self.observer.confirm_unexpected_key(self.device).await
     }
 
+    async fn load_address(
+        &mut self,
+        address: IndividualAddress,
+        answers_at: Option<IndividualAddress>,
+    ) -> zweidraehte_download::AddressLoad {
+        self.observer.load_address(self.device, address, answers_at).await
+    }
+
     async fn device_certificate(&mut self, serial: [u8; 6]) -> Option<[u8; 16]> {
         self.observer.device_certificate(self.device, serial).await
     }
