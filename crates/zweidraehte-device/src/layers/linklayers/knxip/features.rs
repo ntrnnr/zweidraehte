@@ -562,6 +562,7 @@ impl<const N: usize> TunnelingFeature for WithTunneling<N> {
     {
         let dev_mgmt = super::connections::DeviceMgmtConnectionHandler::new(
             context.property_handler(),
+            context,
             context.buffer_manager(),
             cemi_sender,
         );
@@ -570,6 +571,7 @@ impl<const N: usize> TunnelingFeature for WithTunneling<N> {
         // context whenever they need it, so address edits apply at once.
         let ext_info = context.extended_device_information();
         let tunnel = super::connections::TunnelConnectionHandler::<&'a CTX, N>::new(
+            context,
             context,
             ext_info.device_descriptor_type0,
             context.manufacturer_code(),
@@ -607,6 +609,7 @@ impl TunnelingFeature for NoTunneling {
     {
         let dev_mgmt = super::connections::DeviceMgmtConnectionHandler::new(
             context.property_handler(),
+            context,
             context.buffer_manager(),
             cemi_sender,
         );

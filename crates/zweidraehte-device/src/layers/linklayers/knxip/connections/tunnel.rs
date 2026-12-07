@@ -53,7 +53,7 @@ use zweidraehte_proto::messages::knxip::{
 };
 use zweidraehte_proto::util::packets::{ParseBuffer, SerializeBuffer};
 
-use super::super::context::IpAdditionalIndividualAddressContext;
+use super::super::context::{IpAdditionalIndividualAddressContext, RemoteRestartContext, request_cemi_reset};
 use super::super::types::{PendingResponse, ResponseTarget, ServerError};
 use super::{
     AcceptedConnection, ConnectAccess, ConnectionContext, ConnectionTransport, ConnectionTypeHandler, DataFrameAction,
@@ -109,6 +109,9 @@ pub struct TunnelConnectionHandler<'a, A: IpAdditionalIndividualAddressContext +
     /// with `active_channels`. Read by the composite IP-Interface
     /// address checker to decide whether to over-ACK group frames.
     tunnel_occupancy: &'a super::TunnelOccupancy,
+
+    /// Where an `M_Reset.req` restarts the device.
+    restart: &'a dyn RemoteRestartContext,
 }
 
 impl<'a, A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelConnectionHandler<'a, A, N> {
@@ -117,6 +120,7 @@ impl<'a, A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelC
     /// connection per assigned address, at most `N`.
     pub fn new(
         addresses: A,
+        restart: &'a dyn RemoteRestartContext,
         device_descriptor_type_0: u16,
         manufacturer_code: u16,
         max_apdu_length: u16,
@@ -124,6 +128,7 @@ impl<'a, A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelC
     ) -> Self {
         Self {
             addresses,
+            restart,
             active_channels: [None; N],
             device_descriptor_type_0,
             manufacturer_code,
@@ -624,10 +629,16 @@ impl<A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelConne
 
         let cemi_payload = if data.len() > cemi_offset { &data[cemi_offset..] } else { &[] };
 
-        // Data Link Layer tunnelling carries L_Data.req from the client
-        // (§2.2.1). M_Reset.req and anything else is acknowledged, not sent.
-        // TODO: M_Reset.req should reset the tunnelling connection's cEMI
-        // server; the connection holds no such state yet.
+        // Data Link Layer tunnelling carries L_Data.req and M_Reset.req from
+        // the client, both mandatory (§2.2.1, §7.2). M_Reset.req restarts
+        // the device once the acknowledgement is out; anything else is
+        // acknowledged, not sent.
+        if cemi_payload.first().copied() == Some(u8::from(CemiMessageCode::MResetReq)) {
+            request_cemi_reset(self.restart);
+
+            return Ok(DataFrameAction::ack_only(ack));
+        }
+
         if cemi_payload.first().copied() != Some(u8::from(CemiMessageCode::LDataReq)) {
             debug!("Tunnel: ignoring cEMI message code {:?} (channel {})", cemi_payload.first(), conn.channel_id);
 
@@ -794,6 +805,31 @@ mod tests {
     use zweidraehte_proto::encoding::cemi::{CemiLDataBuilder, CemiMessageCode};
     use zweidraehte_proto::messages::knxip::substructs::TunnelingCRI;
 
+    /// Counts the restarts the handler asks for.
+    #[derive(Default)]
+    struct Restarts(core::cell::Cell<u32>);
+
+    impl RemoteRestartContext for Restarts {
+        fn request_restart(&self, request: crate::restart::RestartRequest) -> bool {
+            assert!(matches!(request.restart, crate::restart::RestartType::Basic));
+            assert!(!request.needs_response);
+
+            self.0.set(self.0.get() + 1);
+            true
+        }
+    }
+
+    /// A restart sink for tests that send no M_Reset.req.
+    struct NoRestart;
+
+    impl RemoteRestartContext for NoRestart {
+        fn request_restart(&self, _request: crate::restart::RestartRequest) -> bool {
+            panic!("no restart is expected");
+        }
+    }
+
+    static NO_RESTART: NoRestart = NoRestart;
+
     /// PID_ADDITIONAL_INDIVIDUAL_ADDRESSES as the stack state holds it: a
     /// list that a property write can change between any two frames.
     struct Addresses(RefCell<Vec<IndividualAddress>>);
@@ -827,13 +863,14 @@ mod tests {
         let second = IndividualAddress::new(1, 2, 5);
         let occupancy = TunnelOccupancy::new();
         let source = Addresses::new(&[first, first, second]);
-        let mut handler = TunnelConnectionHandler::<_, 3>::new(&source, 0x57b0, 0x0083, 254, &occupancy);
+        let mut handler = TunnelConnectionHandler::<_, 3>::new(&source, &NO_RESTART, 0x57b0, 0x0083, 254, &occupancy);
         let cri = CRI::Tunnel(TunnelingCRI::new(TunnelingLayer::LinkLayer));
 
         for (channel, address) in [(7, first), (9, second)] {
             let accepted = handler.accept_connection(channel, &cri, &ConnectAccess::OPEN).expect("unique IA available");
             assert!(matches!(accepted.crd, CRD::Tunnel(crd) if crd.individual_address() == address));
         }
+
         assert_eq!(
             handler.accept_connection(11, &cri, &ConnectAccess::OPEN).err(),
             Some(ConnectionStatus::NoMoreUniqueConnections)
@@ -842,10 +879,15 @@ mod tests {
 
         handler.close_connection(7);
         let accepted = handler.accept_connection(11, &cri, &ConnectAccess::OPEN).expect("released IA available");
+
         assert!(matches!(accepted.crd, CRD::Tunnel(crd) if crd.individual_address() == first));
+
         handler.close_connection(9);
+
         assert!(occupancy.any_open());
+
         handler.close_connection(11);
+
         assert!(!occupancy.any_open());
     }
 
@@ -853,15 +895,18 @@ mod tests {
     fn basic_connections_report_capacity_exhaustion_without_duplicates() {
         let occupancy = TunnelOccupancy::new();
         let source = Addresses::new(&[IndividualAddress::new(1, 2, 4)]);
-        let mut handler = TunnelConnectionHandler::<_, 1>::new(&source, 0x57b0, 0x0083, 254, &occupancy);
+        let mut handler = TunnelConnectionHandler::<_, 1>::new(&source, &NO_RESTART, 0x57b0, 0x0083, 254, &occupancy);
         let cri = CRI::Tunnel(TunnelingCRI::new(TunnelingLayer::LinkLayer));
 
         handler.accept_connection(7, &cri, &ConnectAccess::OPEN).expect("slot available");
+
         assert_eq!(
             handler.accept_connection(9, &cri, &ConnectAccess::OPEN).err(),
             Some(ConnectionStatus::NoMoreConnections)
         );
+
         handler.close_connection(7);
+
         assert!(!occupancy.any_open());
     }
 
@@ -873,8 +918,9 @@ mod tests {
     fn a_user_linked_to_no_tunnelling_address_may_not_tunnel() {
         let occupancy = TunnelOccupancy::new();
         let source = Addresses::new(&[IndividualAddress::new(15, 15, 1), IndividualAddress::new(15, 15, 2)]);
-        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, 0x57b0, 0x0083, 254, &occupancy);
+        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, &NO_RESTART, 0x57b0, 0x0083, 254, &occupancy);
         let cri = CRI::Tunnel(TunnelingCRI::new(TunnelingLayer::LinkLayer));
+
         let unlinked = ConnectAccess { tunnel_slots: 0, ..SLOT_0_ONLY };
 
         assert_eq!(
@@ -889,13 +935,17 @@ mod tests {
         let linked = IndividualAddress::new(15, 15, 1);
         let occupancy = TunnelOccupancy::new();
         let source = Addresses::new(&[linked, IndividualAddress::new(15, 15, 2)]);
-        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, 0x57b0, 0x0083, 254, &occupancy);
+        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, &NO_RESTART, 0x57b0, 0x0083, 254, &occupancy);
+
         let cri = CRI::Tunnel(TunnelingCRI::new(TunnelingLayer::LinkLayer));
 
         let accepted = handler.accept_connection(7, &cri, &SLOT_0_ONLY).expect("the linked address is free");
+
         assert_eq!(accepted.crd, CRD::Tunnel(TunnelingCRD::new(linked)));
+
         // Slot 1 is free, but not this user's.
         assert_eq!(handler.accept_connection(9, &cri, &SLOT_0_ONLY).err(), Some(ConnectionStatus::NoMoreConnections));
+
         // Anyone unrestricted still gets it.
         handler.accept_connection(9, &cri, &ConnectAccess::OPEN).expect("slot 1 is free");
     }
@@ -905,7 +955,7 @@ mod tests {
         let unlinked = IndividualAddress::new(15, 15, 2);
         let occupancy = TunnelOccupancy::new();
         let source = Addresses::new(&[IndividualAddress::new(15, 15, 1), unlinked]);
-        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, 0x57b0, 0x0083, 254, &occupancy);
+        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, &NO_RESTART, 0x57b0, 0x0083, 254, &occupancy);
 
         let requested = CRI::Tunnel(TunnelingCRI::new_extended(TunnelingLayer::LinkLayer, unlinked));
         assert_eq!(
@@ -917,6 +967,7 @@ mod tests {
         // which is checked before authorisation.
         let unknown =
             CRI::Tunnel(TunnelingCRI::new_extended(TunnelingLayer::LinkLayer, IndividualAddress::new(15, 15, 9)));
+
         assert_eq!(
             handler.accept_connection(7, &unknown, &SLOT_0_ONLY).err(),
             Some(ConnectionStatus::NoTunnellingAddress)
@@ -929,9 +980,10 @@ mod tests {
         let address = IndividualAddress::new(1, 2, 4);
         let occupancy = TunnelOccupancy::new();
         let source = Addresses::new(&[address, address]);
-        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, 0x57b0, 0x0083, 254, &occupancy);
+        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, &NO_RESTART, 0x57b0, 0x0083, 254, &occupancy);
         let cri = CRI::Tunnel(TunnelingCRI::new_extended(TunnelingLayer::LinkLayer, address));
         handler.accept_connection(7, &cri, &ConnectAccess::OPEN).expect("requested IA available");
+
         // Lookup must depend on the active connection, not duplicate pool order.
         handler.active_channels.swap(0, 1);
 
@@ -939,8 +991,10 @@ mod tests {
             handler.accept_connection(9, &cri, &ConnectAccess::OPEN).err(),
             Some(ConnectionStatus::ConnectionInUse)
         );
+
         let unknown =
             CRI::Tunnel(TunnelingCRI::new_extended(TunnelingLayer::LinkLayer, IndividualAddress::new(1, 2, 6)));
+
         assert_eq!(
             handler.accept_connection(9, &unknown, &ConnectAccess::OPEN).err(),
             Some(ConnectionStatus::NoTunnellingAddress)
@@ -948,15 +1002,20 @@ mod tests {
 
         let data = [0x3c, 0x60, 0x11, 0x01, address.0[0], address.0[1], 0x01, 0x00, 0x80];
         let builder = CemiLDataBuilder::with_additional_info(CemiMessageCode::LDataInd, &[], &data);
+
         let mut buffer = [0u8; 32];
         let mut cursor = buffer.as_mut_slice();
         let (cemi, _) = cursor.serialize(&builder);
+
         assert_eq!(handler.channels_for_bus_indication(cemi).as_slice(), &[7]);
 
         handler.close_connection(7);
+
         assert!(!occupancy.any_open());
+
         handler.accept_connection(9, &cri, &ConnectAccess::OPEN).expect("released requested IA available");
         handler.close_connection(9);
+
         assert!(!occupancy.any_open());
     }
 
@@ -981,7 +1040,8 @@ mod tests {
         let address = IndividualAddress::new(1, 2, 4);
         let occupancy = TunnelOccupancy::new();
         let source = Addresses::new(&[]);
-        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, 0x57b0, 0x0083, 254, &occupancy);
+        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, &NO_RESTART, 0x57b0, 0x0083, 254, &occupancy);
+
         let cri = CRI::Tunnel(TunnelingCRI::new(TunnelingLayer::LinkLayer));
 
         assert_eq!(
@@ -991,9 +1051,11 @@ mod tests {
         assert!(handler.slot_info().1.is_empty());
 
         source.set(&[address]);
+
         let accepted = handler.accept_connection(7, &cri, &ConnectAccess::OPEN).expect("assigned address available");
         assert!(matches!(accepted.crd, CRD::Tunnel(crd) if crd.individual_address() == address));
         assert_eq!(handler.slot_info().1.len(), 1);
+
         handler.close_connection(7);
     }
 
@@ -1005,13 +1067,14 @@ mod tests {
         let new = IndividualAddress::new(1, 2, 9);
         let occupancy = TunnelOccupancy::new();
         let source = Addresses::new(&[old]);
-        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, 0x57b0, 0x0083, 254, &occupancy);
+        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, &NO_RESTART, 0x57b0, 0x0083, 254, &occupancy);
         let cri = CRI::Tunnel(TunnelingCRI::new(TunnelingLayer::LinkLayer));
         handler.accept_connection(7, &cri, &ConnectAccess::OPEN).expect("slot available");
 
         source.set(&[new]);
 
         let (_, slots) = handler.slot_info();
+
         assert_eq!(slots.len(), 1);
         assert_eq!(slots[0].individual_address, new);
         assert_eq!(u16::from(slots[0].status), 0x0001, "the connection stays open");
@@ -1025,11 +1088,13 @@ mod tests {
             handler.accept_connection(9, &requested_old, &ConnectAccess::OPEN).err(),
             Some(ConnectionStatus::NoTunnellingAddress)
         );
+
         let requested_new = CRI::Tunnel(TunnelingCRI::new_extended(TunnelingLayer::LinkLayer, new));
         assert_eq!(
             handler.accept_connection(9, &requested_new, &ConnectAccess::OPEN).err(),
             Some(ConnectionStatus::ConnectionInUse)
         );
+
         handler.close_connection(7);
     }
 
@@ -1039,7 +1104,7 @@ mod tests {
         let removed = IndividualAddress::new(1, 2, 5);
         let occupancy = TunnelOccupancy::new();
         let source = Addresses::new(&[kept, removed]);
-        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, 0x57b0, 0x0083, 254, &occupancy);
+        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, &NO_RESTART, 0x57b0, 0x0083, 254, &occupancy);
         let requested = CRI::Tunnel(TunnelingCRI::new_extended(TunnelingLayer::LinkLayer, removed));
         handler.accept_connection(9, &requested, &ConnectAccess::OPEN).expect("requested address available");
 
@@ -1054,6 +1119,7 @@ mod tests {
         );
 
         handler.close_connection(9);
+
         assert!(!occupancy.any_open());
     }
 
@@ -1083,7 +1149,8 @@ mod tests {
     fn requests_are_acknowledged_on_udp_in_sequence_only_and_never_on_tcp() {
         let occupancy = TunnelOccupancy::new();
         let source = Addresses::new(&[IndividualAddress::new(15, 15, 1)]);
-        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, 0x57b0, 0x0083, 254, &occupancy);
+        let restarts = Restarts::default();
+        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, &restarts, 0x57b0, 0x0083, 254, &occupancy);
         let cri = CRI::Tunnel(TunnelingCRI::new(TunnelingLayer::LinkLayer));
         handler.accept_connection(7, &cri, &ConnectAccess::OPEN).expect("slot available");
 
@@ -1131,14 +1198,17 @@ mod tests {
                 DataFrameAction::Inject { ack, .. } => assert!(!udp && ack.is_none()),
             }
 
-            // Not an L_Data.req: acknowledged where ACKs exist, not sent.
+            // M_Reset.req: acknowledged where ACKs exist, not sent on the
+            // bus, and the device restarts (03/06/03 §4.1.7.5.1).
             let next = conn.recv_sequence_counter;
+            let restarted = restarts.0.get();
 
             let DataFrameAction::Responses(responses) = on_request(&mut handler, &mut conn, next, &reset) else {
                 panic!("M_Reset.req is not sent on the bus");
             };
 
             assert_eq!(responses.len(), usize::from(udp));
+            assert_eq!(restarts.0.get(), restarted + 1, "M_Reset.req restarts the device");
         }
 
         handler.close_connection(7);
@@ -1149,7 +1219,7 @@ mod tests {
         let addresses = [IndividualAddress::new(1, 2, 4), IndividualAddress::new(1, 2, 5)];
         let occupancy = TunnelOccupancy::new();
         let source = Addresses::new(&addresses);
-        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, 0x57b0, 0x0083, 254, &occupancy);
+        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, &NO_RESTART, 0x57b0, 0x0083, 254, &occupancy);
         handler.active_channels = [Some(7), Some(9)];
 
         // LTE and reserved formats remain opaque to the external interface.
@@ -1165,12 +1235,15 @@ mod tests {
             ] {
                 for additional_info in [&[][..], &[0x03, 0x01, 0x02][..]] {
                     let ctrl2 = if group { 0xe0 | eff } else { 0x60 | eff };
+
                     let data = [0x3c, ctrl2, 0x11, 0x01, dst[0], dst[1], 0x01, 0x00, 0x80];
                     let builder =
                         CemiLDataBuilder::with_additional_info(CemiMessageCode::LDataInd, additional_info, &data);
+
                     let mut buffer = [0u8; 32];
                     let mut cursor = buffer.as_mut_slice();
                     let (cemi, _) = cursor.serialize(&builder);
+
                     assert_eq!(handler.channels_for_bus_indication(cemi).as_slice(), expected);
                 }
             }

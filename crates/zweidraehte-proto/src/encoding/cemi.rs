@@ -72,6 +72,11 @@ create_protocol_enum!(
         MPropReadReq, 0xFC, "M_PropRead.req";
         MPropWriteCon, 0xF5, "M_PropWrite.con";
         MPropWriteReq, 0xF6, "M_PropWrite.req";
+        MResetInd, 0xF0, "M_Reset.ind";
+        MResetReq, 0xF1, "M_Reset.req";
+        MFuncPropCommandReq, 0xF8, "M_FuncPropCommand.req";
+        MFuncPropStateReadReq, 0xF9, "M_FuncPropStateRead.req";
+        MFuncPropCommandCon, 0xFA, "M_FuncPropCommand.con";
         TDataConnectedReq, 0x41, "T_Data_Connected.req";
         TDataIndividualReq, 0x4A, "T_Data_Individual.req";
         TDataConnectedInd, 0x89, "T_Data_Connected.ind";
@@ -110,6 +115,11 @@ impl CemiMessageCode {
         match self {
             CemiMessageCode::MPropReadReq => Some(CemiMessageCode::MPropReadCon),
             CemiMessageCode::MPropWriteReq => Some(CemiMessageCode::MPropWriteCon),
+            // Both function property requests are confirmed by the one
+            // code 03/06/03 §4.1.7.4 gives them.
+            CemiMessageCode::MFuncPropCommandReq | CemiMessageCode::MFuncPropStateReadReq => {
+                Some(CemiMessageCode::MFuncPropCommandCon)
+            }
             _ => None,
         }
     }
@@ -273,6 +283,18 @@ mod raw {
         /// Upper 4 bits = element count, lower 12 bits = start index.
         pub count_start_index: U16,
     }
+
+    /// cEMI function property header (5 bytes): M_FuncPropCommand and
+    /// M_FuncPropStateRead requests and their confirmation. Unlike
+    /// M_PropRead/Write there is no count or start index.
+    #[derive(Copy, Clone, Debug, FromBytes, IntoBytes, Unaligned, KnownLayout, Immutable)]
+    #[repr(C)]
+    pub struct CemiFuncPropHeader {
+        pub message_code: u8,
+        pub object_type: U16,
+        pub object_instance: u8,
+        pub property_id: u8,
+    }
 }
 
 // ============================================================================
@@ -378,6 +400,91 @@ impl SerializablePacket for CemiLocalMgmtBuilder<'_> {
 
         if !self.data.is_empty() {
             let mut data_buf = bv.take_front(self.data.len()).expect("too few bytes for cEMI Local Management data");
+            data_buf.deref_mut().copy_from_slice(self.data);
+        }
+    }
+}
+
+// ============================================================================
+// CEMI LOCAL FUNCTION PROPERTIES
+// ============================================================================
+
+/// Parsed cEMI function property frame (03/06/03 §4.1.7.4).
+///
+/// `M_FuncPropCommand.req` and `M_FuncPropStateRead.req` carry the
+/// function's input in `data`. Their confirmation, `M_FuncPropCommand.con`,
+/// carries the return code followed by the function's output; a server
+/// whose property is no function answers with neither, so an empty `data`
+/// on a confirmation means "not a function property".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CemiFuncProp<B: SplitByteSlice = &'static [u8]> {
+    pub message_code: CemiMessageCode,
+    pub object_type: u16,
+    pub object_instance: u8,
+    pub property_id: u8,
+    /// Input data of a request, or return code and output of a confirmation.
+    pub data: B,
+}
+
+impl<B: SplitByteSlice> CemiFuncProp<B> {
+    /// The return code of a confirmation, `None` when the server found no
+    /// function property (or for a request).
+    pub fn return_code(&self) -> Option<u8> {
+        (self.message_code == CemiMessageCode::MFuncPropCommandCon).then(|| self.data.first().copied()).flatten()
+    }
+
+    /// The function's output after the return code of a confirmation.
+    pub fn output(&self) -> &[u8] {
+        match self.return_code() {
+            Some(_) => &self.data[1..],
+            None => &[],
+        }
+    }
+}
+
+impl<B: SplitByteSlice> ParsablePacket<B, ()> for CemiFuncProp<B> {
+    type Error = ParseError;
+
+    fn parse<BV: BufferView<B>>(buffer: &mut BV, _args: ()) -> Result<Self, Self::Error> {
+        let header = buffer.take_obj_front::<raw::CemiFuncPropHeader>().ok_or(ParseError::Format)?;
+        let data = buffer.take_rest_front();
+
+        Ok(CemiFuncProp {
+            message_code: CemiMessageCode::from(header.message_code),
+            object_type: header.object_type.get(),
+            object_instance: header.object_instance,
+            property_id: header.property_id,
+            data,
+        })
+    }
+}
+
+/// Builder for cEMI function property frames: a 5-octet header followed
+/// by the input data (request) or the return code and output (confirmation).
+pub struct CemiFuncPropBuilder<'a> {
+    pub message_code: CemiMessageCode,
+    pub object_type: u16,
+    pub object_instance: u8,
+    pub property_id: u8,
+    pub data: &'a [u8],
+}
+
+impl SerializablePacket for CemiFuncPropBuilder<'_> {
+    fn bytes_len(&self) -> usize {
+        mem::size_of::<raw::CemiFuncPropHeader>() + self.data.len()
+    }
+
+    fn serialize<B: SplitByteSliceMut, BV: BufferViewMut<B>>(&self, bv: &mut BV) {
+        let header = raw::CemiFuncPropHeader {
+            message_code: self.message_code.into(),
+            object_type: U16::from(self.object_type),
+            object_instance: self.object_instance,
+            property_id: self.property_id,
+        };
+        bv.write_obj_front(&header).expect("too few bytes for cEMI function property header");
+
+        if !self.data.is_empty() {
+            let mut data_buf = bv.take_front(self.data.len()).expect("too few bytes for cEMI function property data");
             data_buf.deref_mut().copy_from_slice(self.data);
         }
     }
@@ -558,6 +665,7 @@ impl<B: MessageBuffer> CemiBuffer<B> {
     pub fn frame_data(&self) -> &[u8] {
         let add_len = self.additional_info_len();
         let start = 2 + add_len;
+
         if self.inner.len() > start { &self.inner[start..] } else { &[] }
     }
 
@@ -565,6 +673,7 @@ impl<B: MessageBuffer> CemiBuffer<B> {
     pub fn frame_data_mut(&mut self) -> &mut [u8] {
         let add_len = self.additional_info_len();
         let start = 2 + add_len;
+
         if self.inner.len() > start { &mut self.inner[start..] } else { &mut [] }
     }
 
@@ -623,7 +732,8 @@ impl<B: MessageBuffer> CemiBuffer<B> {
         self.message_code().is_transport_layer()
     }
 
-    /// Check if this is a local device management message (M_PropRead/Write)
+    /// Check if this is a local device management message (M_PropRead/Write,
+    /// M_FuncPropCommand/StateRead, M_Reset)
     pub fn is_device_management(&self) -> bool {
         matches!(
             self.message_code(),
@@ -631,6 +741,11 @@ impl<B: MessageBuffer> CemiBuffer<B> {
                 | CemiMessageCode::MPropReadCon
                 | CemiMessageCode::MPropWriteReq
                 | CemiMessageCode::MPropWriteCon
+                | CemiMessageCode::MFuncPropCommandReq
+                | CemiMessageCode::MFuncPropStateReadReq
+                | CemiMessageCode::MFuncPropCommandCon
+                | CemiMessageCode::MResetReq
+                | CemiMessageCode::MResetInd
         )
     }
 }
@@ -682,23 +797,30 @@ fn cemi_data_start(msg: &[u8]) -> Result<usize, ParseError> {
     if msg.len() < 2 || !matches!(msg[0], 0x11 | 0x29 | 0x2e) {
         return Err(ParseError::Format);
     }
+
     let data_start = 2 + usize::from(msg[1]);
     if msg.len() < data_start + 8 {
         return Err(ParseError::Format);
     }
+
     let mut offset = 2;
+
     while offset < data_start {
         if offset + 2 > data_start {
             return Err(ParseError::Format);
         }
+
         offset += 2 + usize::from(msg[offset + 1]);
+
         if offset > data_start {
             return Err(ParseError::Format);
         }
     }
+
     if msg.len() != data_start + 8 + usize::from(msg[data_start + 6]) {
         return Err(ParseError::Format);
     }
+
     Ok(data_start)
 }
 
@@ -1288,6 +1410,58 @@ mod tests {
             0x42, 0x43, // Data
         ];
         assert_eq!(written, &expected);
+    }
+
+    #[test]
+    fn function_property_frames_round_trip_and_name_their_confirmation() {
+        // M_FuncPropCommand.req on the device object, PID 0x99, input 01 02.
+        let request = [0xF8, 0x00, 0x00, 0x01, 0x99, 0x01, 0x02];
+        let mut bytes = &request[..];
+        let parsed = bytes.parse::<CemiFuncProp<_>>().unwrap();
+        assert_eq!(parsed.message_code, CemiMessageCode::MFuncPropCommandReq);
+        assert_eq!((parsed.object_type, parsed.object_instance, parsed.property_id), (0, 1, 0x99));
+        assert_eq!(parsed.data, &[0x01, 0x02]);
+        assert_eq!(parsed.return_code(), None, "a request has no return code");
+        assert_eq!(parsed.message_code.to_confirmation(), Some(CemiMessageCode::MFuncPropCommandCon));
+        assert_eq!(
+            CemiMessageCode::MFuncPropStateReadReq.to_confirmation(),
+            Some(CemiMessageCode::MFuncPropCommandCon),
+            "both requests share one confirmation code"
+        );
+
+        let builder = CemiFuncPropBuilder {
+            message_code: parsed.message_code,
+            object_type: parsed.object_type,
+            object_instance: parsed.object_instance,
+            property_id: parsed.property_id,
+            data: parsed.data,
+        };
+        let mut buffer = [0u8; 16];
+        let mut cursor = &mut buffer[..];
+        let (written, _) = cursor.serialize(&builder);
+
+        assert_eq!(written, &request);
+
+        // A confirmation: return code 0, output AB.
+        let confirmation = [0xFA, 0x00, 0x00, 0x01, 0x99, 0x00, 0xAB];
+        let mut bytes = &confirmation[..];
+        let parsed = bytes.parse::<CemiFuncProp<_>>().unwrap();
+        assert_eq!(parsed.return_code(), Some(0));
+        assert_eq!(parsed.output(), &[0xAB]);
+
+        // A confirmation without return code: the property is no function.
+        let not_a_function = [0xFA, 0x00, 0x00, 0x01, 0x99];
+        let mut bytes = &not_a_function[..];
+        let parsed = bytes.parse::<CemiFuncProp<_>>().unwrap();
+        assert_eq!(parsed.return_code(), None);
+        assert!(parsed.output().is_empty());
+    }
+
+    #[test]
+    fn reset_frames_are_a_bare_message_code() {
+        assert_eq!(CemiMessageCode::from(0xF1), CemiMessageCode::MResetReq);
+        assert_eq!(CemiMessageCode::from(0xF0), CemiMessageCode::MResetInd);
+        assert_eq!(u8::from(CemiMessageCode::MResetReq), 0xF1);
     }
 
     #[test]

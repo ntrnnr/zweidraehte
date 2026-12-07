@@ -101,6 +101,30 @@ pub trait RemoteRestartContext {
     fn request_restart(&self, request: RestartRequest) -> bool;
 }
 
+/// Restart the device for a cEMI `M_Reset.req` from a client of its
+/// KNXnet/IP server.
+///
+/// The request re-initialises the cEMI server: communication on the bus
+/// and the cEMI side is aborted and both stacks are reset (03/06/03
+/// §4.1.7.5.1). On a KNXnet/IP device that is its basic restart, which
+/// ends every KNXnet/IP connection; 03/06/03 therefore excuses a KNXnet/IP
+/// server from the `M_Reset.ind` that would follow. It is raised on the
+/// channel `A_Restart` uses, so user code restarts the device through one
+/// path. cEMI local management cannot be secured, so the request is
+/// anonymous (03/08/09 §2.2.1.4.3), and nothing is answered.
+pub(crate) fn request_cemi_reset(restart: &dyn RemoteRestartContext) {
+    let request = RestartRequest {
+        restart: crate::restart::RestartType::Basic,
+        channel: 0,
+        access_ctx: zweidraehte_proto::AccessContext::MAX_ACCESS,
+        needs_response: false,
+    };
+
+    if !restart.request_restart(request) {
+        warn!("M_Reset.req: restart channel full, a restart is already pending");
+    }
+}
+
 /// Exposes the routing-multicast-rebind channel that the write-handler
 /// side of the stack (`IpExtensionState::set_*`) uses to ask the KNX/IP
 /// link-layer task to rejoin the multicast group

@@ -1,16 +1,24 @@
 //! Device Management connection handler (ConnectionType 0x03).
 //!
-//! Processes cEMI Local Management frames (M_PropRead/M_PropWrite) by
-//! delegating to the device's concrete [`PropertyServiceHandler`]. The provider
-//! type must survive connection dispatch so local management is monomorphized.
+//! Processes the cEMI local management services a KNXnet/IP server offers
+//! on this connection, all mandatory from device management version 1 on
+//! (03/08/03 §4.2.5): M_PropRead/M_PropWrite and
+//! M_FuncPropCommand/M_FuncPropStateRead, delegated to the device's concrete
+//! [`PropertyServiceHandler`], and M_Reset, which restarts the device. The
+//! provider type must survive connection dispatch so local management is
+//! monomorphized.
 
 use embassy_time::Instant;
 
 use embassy_sync::channel::DynamicSender;
 
+use super::super::context::{RemoteRestartContext, request_cemi_reset};
 use crate::layers::transport::cemi::CemiEvent;
-use crate::objects::interface::{FullPropertyReadRequest, FullPropertyWriteRequest, PropertyServiceHandler};
+use crate::objects::interface::{
+    FullPropertyReadRequest, FullPropertyWriteRequest, FunctionPropertyRequest, PropertyServiceHandler,
+};
 use zweidraehte_proto::AccessContext;
+use zweidraehte_proto::dpt::{PDT_Function, PropertyDataDefinition};
 
 /// The access context of a cEMI M_Prop request. These services cannot be
 /// protected with KNX Data Security, so the access is "anonymous (without
@@ -19,7 +27,7 @@ use zweidraehte_proto::AccessContext;
 /// the full local-management grant; there is no A_Authorize on this path.
 const CEMI_M_PROP_ACCESS: AccessContext = AccessContext::MAX_ACCESS;
 use crate::buffers::{Buffer, DynBufferManager};
-use zweidraehte_proto::encoding::cemi::{CemiLocalMgmt, CemiMessageCode};
+use zweidraehte_proto::encoding::cemi::{CemiFuncProp, CemiFuncPropBuilder, CemiLocalMgmt, CemiMessageCode};
 use zweidraehte_proto::messages::buffers::MessageBuffer;
 use zweidraehte_proto::messages::knxip::substructs::{CRD, CRI, DeviceManagementCRD};
 use zweidraehte_proto::messages::knxip::{
@@ -39,8 +47,9 @@ use super::{
 
 /// Handler for Device Management connections (ConnectionType 0x03).
 ///
-/// Processes cEMI Local Management frames (M_PropRead/M_PropWrite) by
-/// delegating to a [`PropertyServiceHandler`].
+/// Processes cEMI Local Management frames (M_PropRead/M_PropWrite,
+/// M_FuncPropCommand/M_FuncPropStateRead) by delegating to a
+/// [`PropertyServiceHandler`], and restarts the device for M_Reset.
 ///
 /// cEMI Transport Layer frames (T_Data_Connected/T_Data_Individual) are
 /// forwarded to the [`CemiTransportLayer`](crate::layers::transport::cemi::CemiTransportLayer)
@@ -50,6 +59,8 @@ use super::{
 /// picked up by the KNX/IP runtime.
 pub struct DeviceMgmtConnectionHandler<'a, P: PropertyServiceHandler> {
     property_handler: &'a P,
+    /// Where an M_Reset.req restarts the device.
+    restart: &'a dyn RemoteRestartContext,
     /// Buffer manager for allocating internal message buffers.
     buffer_manager: &'a DynBufferManager<'static>,
     /// Channel ID of the active Device Management connection, if any.
@@ -63,10 +74,11 @@ impl<'a, P: PropertyServiceHandler> DeviceMgmtConnectionHandler<'a, P> {
     /// Create a new Device Management connection handler.
     pub fn new(
         property_handler: &'a P,
+        restart: &'a dyn RemoteRestartContext,
         buffer_manager: &'a DynBufferManager<'static>,
         cemi_event_sender: DynamicSender<'a, CemiEvent>,
     ) -> Self {
-        Self { property_handler, buffer_manager, active_channel: None, cemi_event_sender }
+        Self { property_handler, restart, buffer_manager, active_channel: None, cemi_event_sender }
     }
 
     /// Parse and process a cEMI frame from a DeviceConfigurationRequest.
@@ -94,6 +106,19 @@ impl<'a, P: PropertyServiceHandler> DeviceMgmtConnectionHandler<'a, P> {
         }
 
         debug!("cEMI: Local Management frame {:?} ({} bytes)", message_code, payload.len());
+
+        // M_Reset.req has no confirmation (03/06/03 §4.1.7.5.1, NOTE 1); the
+        // request is acknowledged, then the device restarts and the
+        // connection ends with it.
+        if message_code == CemiMessageCode::MResetReq {
+            request_cemi_reset(self.restart);
+
+            return Ok(None);
+        }
+
+        if matches!(message_code, CemiMessageCode::MFuncPropCommandReq | CemiMessageCode::MFuncPropStateReadReq) {
+            return Ok(Some(self.handle_function_property(payload, message_code).await?));
+        }
 
         // Local Management frames (M_PropRead/M_PropWrite)
         let mut buf = payload;
@@ -187,6 +212,77 @@ impl<'a, P: PropertyServiceHandler> DeviceMgmtConnectionHandler<'a, P> {
         buffer.serialize(&builder);
 
         Some(PendingResponse { buffer, target: conn.response_target() })
+    }
+
+    /// Call or read the state of a function property, as the Application
+    /// Layer does for A_FunctionPropertyCommand/A_FunctionPropertyState_Read,
+    /// and confirm with M_FuncPropCommand.con, which serves both
+    /// (03/06/03 §4.1.7.4).
+    ///
+    /// Every request is confirmed (§4.1.7.1). A property that is not there,
+    /// on an object that is not there, or that is not of PDT_Function gets
+    /// the confirmation without return code and data (§4.1.7.4.5); unlike
+    /// M_Prop, an unknown object is no connection error here.
+    async fn handle_function_property(
+        &self,
+        payload: &[u8],
+        message_code: CemiMessageCode,
+    ) -> Result<Buffer<'static>, ConnectionStatus> {
+        let mut bytes = payload;
+        let frame = bytes.parse::<CemiFuncProp<_>>().map_err(|_| {
+            debug!("Failed to parse cEMI function property frame ({} bytes)", payload.len());
+            ConnectionStatus::DataConnectionError
+        })?;
+        let property_id = u16::from(frame.property_id);
+        let function = self
+            .property_handler
+            .resolve_object_index(frame.object_type, frame.object_instance.into())
+            .filter(|&object_idx| {
+                matches!(
+                    self.property_handler.property_description_read(object_idx, property_id, 0),
+                    Ok(description) if description.pdt == PDT_Function::ID
+                )
+            });
+
+        // The confirmation carries the return code, then the function's data.
+        let mut confirmation =
+            heapless::Vec::<u8, { 1 + crate::objects::interface::MAX_FUNCTION_PROPERTY_RESPONSE }>::new();
+
+        if let Some(object_idx) = function {
+            let request = FunctionPropertyRequest {
+                object_idx,
+                prop_id: property_id,
+                service_data: frame.data,
+                ctx: CEMI_M_PROP_ACCESS,
+            };
+
+            let result = if message_code == CemiMessageCode::MFuncPropCommandReq {
+                self.property_handler.function_property_command(&request)
+            } else {
+                self.property_handler.function_property_state_read(&request)
+            };
+
+            confirmation.push(result.return_code).expect("the return code fits first");
+            confirmation
+                .extend_from_slice(result.data.as_slice())
+                .expect("a function's data fits behind its return code");
+        } else {
+            debug!(
+                "cEMI function property: object 0x{:04x}/{} property {} is no function property",
+                frame.object_type, frame.object_instance, frame.property_id
+            );
+        }
+
+        let mut out = self.buffer_manager.alloc_no_headroom().await;
+        out.serialize(&CemiFuncPropBuilder {
+            message_code: CemiMessageCode::MFuncPropCommandCon,
+            object_type: frame.object_type,
+            object_instance: frame.object_instance,
+            property_id: frame.property_id,
+            data: &confirmation,
+        });
+
+        Ok(out)
     }
 
     fn handle_prop_read(
@@ -446,7 +542,52 @@ mod tests {
 
     use super::super::super::test_support::leaked_buffer_manager;
     use super::*;
-    use crate::objects::interface::{PropertyDescriptionResponse, PropertyError, WriteResponse};
+    use crate::objects::interface::{
+        FunctionPropertyResult, PropertyDescriptionResponse, PropertyError, WriteResponse,
+    };
+    use zweidraehte_proto::messages::apdu::property_ext::PropertyReturnCode;
+
+    /// The Device Object's one function property in [`RecordingObjects`].
+    const FUNCTION_PROPERTY: u16 = 200;
+
+    /// Counts the restarts the handler asks for.
+    #[derive(Default)]
+    struct Restarts(Cell<u32>);
+
+    impl RemoteRestartContext for Restarts {
+        fn request_restart(&self, request: crate::restart::RestartRequest) -> bool {
+            assert!(matches!(request.restart, crate::restart::RestartType::Basic));
+            assert!(!request.needs_response, "M_Reset has no confirmation");
+
+            self.0.set(self.0.get() + 1);
+            true
+        }
+    }
+
+    /// A handler over `objects` whose restarts `restarts` counts.
+    fn handler<'a>(
+        objects: &'a RecordingObjects,
+        restarts: &'a Restarts,
+    ) -> DeviceMgmtConnectionHandler<'a, RecordingObjects> {
+        let events: &'static Channel<NoopRawMutex, CemiEvent, 1> = Box::leak(Box::new(Channel::new()));
+        DeviceMgmtConnectionHandler::new(objects, restarts, leaked_buffer_manager::<2, 128>(), events.dyn_sender())
+    }
+
+    /// Run one function property request and return its confirmation.
+    fn function_property(
+        handler: &DeviceMgmtConnectionHandler<'_, RecordingObjects>,
+        message_code: CemiMessageCode,
+        object_type: u16,
+        property_id: u8,
+        input: &[u8],
+    ) -> Vec<u8> {
+        let request = CemiFuncPropBuilder { message_code, object_type, object_instance: 1, property_id, data: input };
+        let mut frame = [0u8; 32];
+        let mut cursor = &mut frame[..];
+        let (written, _) = cursor.serialize(&request);
+        let response = block_on(handler.process_cemi_frame(written)).expect("the frame is handled");
+        response.expect("every function property request is confirmed").to_vec()
+    }
 
     /// One Device Object that records the caller of each value service
     /// and admits it; what the caller may do is the dispatcher's business,
@@ -465,13 +606,44 @@ mod tests {
             (object_idx == 0).then_some(InterfaceObjectType::Device)
         }
 
+        /// Property 200 of the Device Object is a function property; no
+        /// other property has a description.
         fn property_description_read(
             &self,
-            _object_idx: u16,
-            _prop_id: u16,
-            _prop_idx: u16,
+            object_idx: u16,
+            prop_id: u16,
+            prop_idx: u16,
         ) -> Result<PropertyDescriptionResponse, PropertyError> {
-            Err(PropertyError::InvalidPropertyId)
+            if (object_idx, prop_id) != (0, FUNCTION_PROPERTY) {
+                return Err(PropertyError::InvalidPropertyId);
+            }
+
+            Ok(PropertyDescriptionResponse {
+                object_idx,
+                prop_id,
+                prop_idx,
+                writeable: true,
+                pdt: PDT_Function::ID,
+                max_elements: 1,
+                read_level: 3,
+                write_level: 3,
+            })
+        }
+
+        /// The function answers return code 0 and its input reversed, and
+        /// its state 0x01 followed by the input.
+        fn function_property_command(&self, req: &FunctionPropertyRequest<'_>) -> FunctionPropertyResult {
+            self.caller.set(Some(req.ctx));
+
+            let reversed: Vec<u8> = req.service_data.iter().rev().copied().collect();
+            FunctionPropertyResult::with_code(PropertyReturnCode::Success, &reversed)
+        }
+
+        fn function_property_state_read(&self, req: &FunctionPropertyRequest<'_>) -> FunctionPropertyResult {
+            self.caller.set(Some(req.ctx));
+
+            let state: Vec<u8> = [0x01].iter().chain(req.service_data).copied().collect();
+            FunctionPropertyResult::with_code(PropertyReturnCode::Success, &state)
         }
 
         fn property_value_read(&self, req: &FullPropertyReadRequest, buf: &mut [u8]) -> Result<usize, PropertyError> {
@@ -490,8 +662,8 @@ mod tests {
     /// property service saw.
     fn caller_of(message_code: CemiMessageCode, data: &[u8]) -> AccessContext {
         let objects = RecordingObjects::default();
-        let events: &'static Channel<NoopRawMutex, CemiEvent, 1> = Box::leak(Box::new(Channel::new()));
-        let handler = DeviceMgmtConnectionHandler::new(&objects, leaked_buffer_manager::<2, 64>(), events.dyn_sender());
+        let restarts = Restarts::default();
+        let handler = handler(&objects, &restarts);
 
         let request = CemiLocalMgmtBuilder {
             message_code,
@@ -507,7 +679,9 @@ mod tests {
         let (written, _) = cursor.serialize(&request);
 
         let response = block_on(handler.process_cemi_frame(written)).expect("the frame is handled");
+
         assert!(response.is_some(), "an M_Prop request is answered");
+
         objects.caller.get().expect("the property service ran")
     }
 
@@ -516,10 +690,10 @@ mod tests {
     #[test]
     fn a_restricted_user_may_not_open_device_management() {
         let objects = RecordingObjects::default();
-        let events: &'static Channel<NoopRawMutex, CemiEvent, 1> = Box::leak(Box::new(Channel::new()));
-        let mut handler =
-            DeviceMgmtConnectionHandler::new(&objects, leaked_buffer_manager::<2, 64>(), events.dyn_sender());
+        let restarts = Restarts::default();
+        let mut handler = handler(&objects, &restarts);
         let cri = CRI::DeviceManagement(DeviceManagementCRI);
+
         let restricted = ConnectAccess { device_management: false, tunnel_restricted: false, tunnel_slots: u32::MAX };
 
         assert_eq!(
@@ -542,5 +716,56 @@ mod tests {
             assert_eq!(caller.security, SecurityMode::Plain, "{message_code:?}");
             assert_eq!(caller.role, ClientRole::Unlisted, "{message_code:?}");
         }
+    }
+
+    /// M_FuncPropCommand and M_FuncPropStateRead reach the function
+    /// property as the Application Layer's services do, anonymously, and
+    /// are confirmed with M_FuncPropCommand.con: return code, then data
+    /// (03/06/03 §4.1.7.4, mandatory per 03/08/03 §4.2.5).
+    #[test]
+    fn function_properties_are_called_and_confirmed() {
+        let objects = RecordingObjects::default();
+        let restarts = Restarts::default();
+        let handler = handler(&objects, &restarts);
+
+        let command = function_property(&handler, CemiMessageCode::MFuncPropCommandReq, 0, 200, &[0x01, 0x02]);
+        assert_eq!(command, [0xFA, 0x00, 0x00, 0x01, 200, 0x00, 0x02, 0x01]);
+
+        let caller = objects.caller.take().expect("the function ran");
+        assert_eq!((caller.security, caller.role), (SecurityMode::Plain, ClientRole::Unlisted));
+
+        let state = function_property(&handler, CemiMessageCode::MFuncPropStateReadReq, 0, 200, &[0x07]);
+        assert_eq!(state, [0xFA, 0x00, 0x00, 0x01, 200, 0x00, 0x01, 0x07]);
+    }
+
+    /// A property that is not a function property, or an object that is
+    /// not there, is confirmed without return code and data
+    /// (03/06/03 §4.1.7.4.5), and nothing runs.
+    #[test]
+    fn a_request_for_no_function_property_is_confirmed_empty() {
+        let objects = RecordingObjects::default();
+        let restarts = Restarts::default();
+        let handler = handler(&objects, &restarts);
+
+        let plain = function_property(&handler, CemiMessageCode::MFuncPropCommandReq, 0, 11, &[0x01]);
+        assert_eq!(plain, [0xFA, 0x00, 0x00, 0x01, 11]);
+
+        let absent = function_property(&handler, CemiMessageCode::MFuncPropStateReadReq, 0x000B, 200, &[]);
+        assert_eq!(absent, [0xFA, 0x00, 0x0B, 0x01, 200]);
+        assert!(objects.caller.get().is_none(), "no function ran");
+    }
+
+    /// M_Reset.req restarts the device and is not confirmed
+    /// (03/06/03 §4.1.7.5.1).
+    #[test]
+    fn m_reset_restarts_the_device_unconfirmed() {
+        let objects = RecordingObjects::default();
+        let restarts = Restarts::default();
+        let handler = handler(&objects, &restarts);
+
+        let response = block_on(handler.process_cemi_frame(&[0xF1])).expect("the frame is handled");
+
+        assert!(response.is_none(), "M_Reset.req has no confirmation");
+        assert_eq!(restarts.0.get(), 1);
     }
 }
