@@ -312,6 +312,9 @@ pub struct PlannedProjectDevice {
     status: DeviceProgrammingStatus,
     /// The device's programming record when planned.
     record: Option<DeviceProgrammingRecord>,
+    /// The width of the device's association entries when planned, from
+    /// its record or what it said when compared or asked.
+    association_entry_size: Option<u8>,
     warnings: Vec<String>,
 }
 
@@ -364,6 +367,11 @@ impl PlannedProjectDevice {
         self.record.as_ref()
     }
 
+    /// The width of the device's association entries the plan built with.
+    pub fn association_entry_size(&self) -> Option<u8> {
+        self.association_entry_size
+    }
+
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
@@ -402,7 +410,7 @@ impl PlannedProjectDevice {
             return None;
         }
 
-        Some(build::build(&self.device, self.record.as_ref(), options))
+        Some(build::build(&self.device, self.association_entry_size, options))
     }
 
     /// Whether the project knows an access key for the device.
@@ -772,9 +780,10 @@ impl ProjectPlanner<'_> {
             let device = resolved.into_keyed(keys).bind_master_data(document)?;
             let access_key = keys::resolve_access_key(key_source, &id)?;
             let record = state.and_then(|state| state.programming(id.as_str())).cloned();
+            let association_entry_size = state.and_then(|state| state.association_entry_size(id.as_str()));
 
             let (digests, unbuildable) = if includes_application {
-                match build::part_digests(&device, record.as_ref()) {
+                match build::part_digests(&device, association_entry_size) {
                     Ok(digests) => (digests, None),
                     Err(error) => (BTreeMap::new(), Some(error.to_string())),
                 }
@@ -822,6 +831,7 @@ impl ProjectPlanner<'_> {
                 unbuildable,
                 status,
                 record,
+                association_entry_size,
                 warnings: lowered.warnings,
             });
         }
@@ -890,7 +900,11 @@ impl MaterializedDevice {
         id: &ProjectDeviceId,
         state: Option<&MutableProjectState>,
     ) -> std::result::Result<DownloadBuild, DownloadBuildError> {
-        build::build(self, state.and_then(|state| state.programming(id.as_str())), DownloadOptions::APPLICATION)
+        build::build(
+            self,
+            state.and_then(|state| state.association_entry_size(id.as_str())),
+            DownloadOptions::APPLICATION,
+        )
     }
 }
 

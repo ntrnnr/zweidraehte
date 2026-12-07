@@ -826,6 +826,11 @@ async fn run(
             let request = CompareRequest::new(&configured, &master_data, path).with_interface(local);
             let compared = zweidraehte_download::compare_device(&mut device, request, &state).await;
 
+            // What the device said of its association entries is kept for
+            // its offline builds; nothing else of the state changes.
+            let mut state = state;
+            state.association_entry_size = compared.association_entry_size.or(state.association_entry_size);
+
             let result = match compared.result {
                 Ok(found) => {
                     findings.comparison = Some(found);
@@ -847,6 +852,8 @@ async fn run(
         ProjectTask::Info => {
             let request = InfoRequest::new(&configured, &master_data, path).with_interface(local);
             let asked = zweidraehte_download::device_info(&mut device, request, &state).await;
+            let mut state = state;
+            state.association_entry_size = asked.association_entry_size.or(state.association_entry_size);
 
             let result = match asked.result {
                 Ok(found) => {

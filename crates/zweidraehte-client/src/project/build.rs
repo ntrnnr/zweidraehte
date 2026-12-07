@@ -31,12 +31,14 @@ pub(crate) const PARTS: [(LoadedPart, DownloadOptions); 4] = [
 /// The offline build of `device` for `options`.
 ///
 /// The builder reads nothing from the device. The one device fact it may
-/// need, a System B association table row width, comes from `record`: what
-/// the device reported in its last load. Without it such a build fails as
-/// unsupported.
+/// need, a System B association table row width, is
+/// `association_entry_size`: what the device last said, when it was loaded,
+/// addressed, compared or asked
+/// ([`MutableProjectState::association_entry_size`]). Without it such a
+/// build fails as unsupported.
 pub(crate) fn build(
     device: &MaterializedDevice,
-    record: Option<&DeviceProgrammingRecord>,
+    association_entry_size: Option<u8>,
     options: DownloadOptions,
 ) -> Result<DownloadBuild, DownloadBuildError> {
     let product = device.product();
@@ -45,10 +47,7 @@ pub(crate) fn build(
     let provider = device.provider_device()?;
     let profile = zweidraehte_download::build::device_profile(master_data, &mask_id, &provider)?;
 
-    let online = OnlineFacts {
-        association_entry_size: record.and_then(|record| record.association_entry_size),
-        ..Default::default()
-    };
+    let online = OnlineFacts { association_entry_size, ..Default::default() };
     let build = zweidraehte_download::build(&zweidraehte_download::BuildInput {
         device: &provider,
         profile: &profile,
@@ -65,11 +64,11 @@ pub(crate) fn build(
 /// without one) is left out and always current.
 pub(crate) fn part_digests(
     device: &MaterializedDevice,
-    record: Option<&DeviceProgrammingRecord>,
+    association_entry_size: Option<u8>,
 ) -> Result<BTreeMap<LoadedPart, [u8; 32]>, DownloadBuildError> {
     let mut digests = BTreeMap::new();
     for (part, options) in PARTS {
-        let built = build(device, record, options)?.build;
+        let built = build(device, association_entry_size, options)?.build;
         let loads = built.image.as_ref().is_some_and(|image| !image.is_empty())
             || built.procedure.as_ref().is_some_and(|procedure| !procedure.controls().is_empty());
 

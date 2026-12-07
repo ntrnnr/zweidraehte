@@ -115,12 +115,17 @@ impl LoadRequest<'_> {
 pub struct TaskOutcome<T> {
     pub result: Result<T, LoadError>,
     pub coupler_lengths: Vec<(IndividualAddress, u16)>,
+    /// The width of the device's association table entries, where the
+    /// task asked the device and it said (System B). A caller keeps it
+    /// for the device's offline builds, which cannot be made without it,
+    /// whether the task succeeded or not.
+    pub association_entry_size: Option<u8>,
 }
 
 impl<T> TaskOutcome<T> {
     /// A task that ended before it reached the bus.
     pub(crate) fn unsent(result: Result<T, LoadError>) -> Self {
-        Self { result, coupler_lengths: Vec::new() }
+        Self { result, coupler_lengths: Vec::new(), association_entry_size: None }
     }
 }
 
@@ -1359,6 +1364,13 @@ async fn address_session<D: DeviceManagement>(
     let property_types = PropertyTypes::from_master_data(request.master_data);
     let mut target = Target::new(device, &profile, &property_types, session);
     state.serial_number = read_serial_number(&mut target).await?.filter(|serial| !crate::serials::is_shared(serial));
+
+    // The width of the association entries is asked on this first contact
+    // as well, not only by the application stage: a device given just its
+    // address then has what an offline build of its application needs.
+    if let Some(size) = association_entry_size(&mut target).await? {
+        state.association_entry_size = Some(size);
+    }
 
     // An IP device, and any other that the tool has an IP configuration
     // for, reports its MAC address (the IP object's PID 64). It is read

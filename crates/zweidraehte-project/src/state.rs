@@ -250,6 +250,12 @@ pub struct MutableProjectState {
     /// would say something about it that nobody found out.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub routing_apdu_lengths: BTreeMap<String, u16>,
+    /// The width of each device's association table entries as the device
+    /// last said it when asked without being loaded: by a comparison or
+    /// when asked what it holds. A load records it in its record instead,
+    /// which takes precedence.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub association_entry_sizes: BTreeMap<String, u8>,
 }
 
 impl MutableProjectState {
@@ -264,11 +270,21 @@ impl MutableProjectState {
             programming: BTreeMap::new(),
             inconsistent_devices: Vec::new(),
             routing_apdu_lengths: BTreeMap::new(),
+            association_entry_sizes: BTreeMap::new(),
         }
     }
 
     pub fn programming(&self, device: &str) -> Option<&DeviceProgrammingRecord> {
         self.programming.get(device)
+    }
+
+    /// The width of `device`'s association table entries, which an offline
+    /// build of a System B device needs: from its last load's record, else
+    /// from what the device said when it was last compared or asked.
+    pub fn association_entry_size(&self, device: &str) -> Option<u8> {
+        self.programming(device)
+            .and_then(|record| record.association_entry_size)
+            .or_else(|| self.association_entry_sizes.get(device).copied())
     }
 }
 
@@ -309,6 +325,12 @@ pub enum ProjectEvent {
     ObserveRoutingApduLength {
         device: String,
         length: u16,
+    },
+    /// `device` said how wide its association table entries are, when it
+    /// was compared or asked what it holds.
+    ObserveAssociationEntrySize {
+        device: String,
+        size: u8,
     },
     /// The project deleted `device`: what was recorded under its name goes.
     /// A device given the name later starts with nothing recorded. The

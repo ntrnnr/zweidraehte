@@ -121,7 +121,7 @@ pub async fn read_device<D: DeviceManagement>(
     bounded.close_after(result.is_err()).await;
     let coupler_lengths = bounded.take_reported();
 
-    super::TaskOutcome { result, coupler_lengths }
+    super::TaskOutcome { result, coupler_lengths, association_entry_size: None }
 }
 
 /// Select adjustable parameters from the first application in storage order when the

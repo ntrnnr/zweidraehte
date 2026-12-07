@@ -259,20 +259,24 @@ pub async fn compare_device<D: DeviceManagement>(
         crate::access::Tool::of(request.local, &request.path.couplers),
     )
     .telling_per_connection_only();
-    let result = compare(&mut bounded, request, state).await;
+    let mut association_entry_size = None;
+    let result = compare(&mut bounded, request, state, &mut association_entry_size).await;
 
     // A failed comparison leaves the device's connection closed, as a
     // completed one does.
     bounded.close_after(result.is_err()).await;
     let coupler_lengths = bounded.take_reported();
 
-    super::TaskOutcome { result, coupler_lengths }
+    super::TaskOutcome { result, coupler_lengths, association_entry_size }
 }
 
+/// `learned` takes the device's association entry width once it said it,
+/// for the caller to keep even where the comparison fails later.
 async fn compare<D: DeviceManagement>(
     device: &mut D,
     request: CompareRequest<'_>,
     state: &DeviceProgrammingState,
+    learned: &mut Option<u8>,
 ) -> Result<Comparison, LoadError> {
     // A device left with a tool key is read securely under it.
     let credential =
@@ -307,6 +311,7 @@ async fn compare<D: DeviceManagement>(
     // anything else, as a load asks it: what is built for the device
     // depends on it.
     let association_entry_size = association_entry_size(&mut target).await?;
+    *learned = association_entry_size;
 
     // The device answered where the project has it.
     let mut comparison =

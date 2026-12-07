@@ -351,20 +351,24 @@ pub async fn device_info<D: DeviceManagement>(
         request.device,
         crate::access::Tool::of(request.local, &request.path.couplers),
     );
-    let result = info(&mut bounded, request, state).await;
+    let mut association_entry_size = None;
+    let result = info(&mut bounded, request, state, &mut association_entry_size).await;
 
     // A failed task leaves the device's connection closed, as a completed
     // one does.
     bounded.close_after(result.is_err()).await;
     let coupler_lengths = bounded.take_reported();
 
-    super::TaskOutcome { result, coupler_lengths }
+    super::TaskOutcome { result, coupler_lengths, association_entry_size }
 }
 
+/// `learned` takes the device's association entry width, as a load asks
+/// it, for the caller to keep.
 async fn info<D: DeviceManagement>(
     device: &mut D,
     request: InfoRequest<'_>,
     state: &DeviceProgrammingState,
+    learned: &mut Option<u8>,
 ) -> Result<DeviceInfo, LoadError> {
     // A device left with a tool key is read securely under it.
     let credential =
@@ -394,6 +398,10 @@ async fn info<D: DeviceManagement>(
         objects: HashMap::new(),
         items: Vec::new(),
     };
+
+    // Asked as a load asks it; a device that does not say is described
+    // all the same, as the width is not part of what it is asked for.
+    *learned = super::association_entry_size(&mut asking.target).await.unwrap_or(None);
 
     // Which of the sections that belong to an object the device has is
     // settled before anything is read, so that the list of sections is

@@ -68,7 +68,11 @@ impl MutableProjectState {
             ProjectEvent::ObserveRoutingApduLength { device, length } => {
                 self.routing_apdu_lengths.insert(device.clone(), *length);
             }
+            ProjectEvent::ObserveAssociationEntrySize { device, size } => {
+                self.association_entry_sizes.insert(device.clone(), *size);
+            }
             ProjectEvent::ForgetDevice { device } => {
+                self.association_entry_sizes.remove(device);
                 self.programming.remove(device);
                 self.inconsistent_devices.retain(|candidate| candidate != device);
                 self.routing_apdu_lengths.remove(device);
@@ -98,6 +102,27 @@ mod tests {
             device: "relay".into(),
             record: DeviceProgrammingRecord { loaded_credentials: credentials, ..Default::default() },
         }
+    }
+
+    #[test]
+    fn an_observed_entry_width_serves_until_a_load_records_one() {
+        let mut state = MutableProjectState::new("state".into());
+
+        assert_eq!(state.association_entry_size("relay"), None);
+
+        state.apply(&ProjectEvent::ObserveAssociationEntrySize { device: "relay".into(), size: 4 });
+
+        assert_eq!(state.association_entry_size("relay"), Some(4), "a comparison's answer serves");
+
+        let loaded = DeviceProgrammingRecord { association_entry_size: Some(2), ..Default::default() };
+        state.apply(&ProjectEvent::RecordProgrammingState { device: "relay".into(), record: loaded });
+
+        assert_eq!(state.association_entry_size("relay"), Some(2), "a load's record takes precedence");
+
+        state.apply(&ProjectEvent::ForgetDevice { device: "relay".into() });
+
+        assert_eq!(state.association_entry_size("relay"), None);
+        assert!(state.association_entry_sizes.is_empty());
     }
 
     #[test]

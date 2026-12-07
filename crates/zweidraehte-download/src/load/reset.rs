@@ -79,7 +79,7 @@ pub async fn reset_device<D: DeviceManagement>(
     bounded.close_after(result.is_err()).await;
     let coupler_lengths = bounded.take_reported();
 
-    super::TaskOutcome { result, coupler_lengths }
+    super::TaskOutcome { result, coupler_lengths, association_entry_size: None }
 }
 
 async fn reset<D: DeviceManagement>(

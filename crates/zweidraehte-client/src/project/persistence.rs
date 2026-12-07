@@ -209,6 +209,17 @@ pub(super) fn record_outcome(
     // load: a device that differs today was still loaded as recorded. The
     // same holds for what a device says when asked what it holds.
     if matches!(planned.task(), ProjectTask::Reset | ProjectTask::Compare | ProjectTask::Info | ProjectTask::Read) {
+        // What such a task learned about the device is kept all the same:
+        // the width of its association entries, which its offline builds
+        // need, is no record of a load.
+        if let Some(size) = outcome.state.association_entry_size
+            && Some(size) != planned.association_entry_size()
+        {
+            let mut store = shared.lock().map_err(|_| Error::ProjectStorePoisoned)?;
+            let device = planned.id().to_string();
+            store.record(ProjectEvent::ObserveAssociationEntrySize { device, size })?;
+        }
+
         return Ok(());
     }
 
@@ -221,8 +232,8 @@ pub(super) fn record_outcome(
     // the device reported, as the next status computation will.
     let learned;
 
-    let digests = if record.association_entry_size != planned.record().and_then(|old| old.association_entry_size) {
-        learned = build::part_digests(planned.device(), Some(&record)).unwrap_or_default();
+    let digests = if record.association_entry_size != planned.association_entry_size() {
+        learned = build::part_digests(planned.device(), record.association_entry_size).unwrap_or_default();
         &learned
     } else {
         planned.digests()
