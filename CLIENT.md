@@ -231,7 +231,8 @@ documentation says "Exhaustive by design" stay matchable.
 Raw management accepts a borrowed `ManagementKeys` view, assembled from serial,
 Tool Key and FDSK references. `zweidraehte-commissioning` owns key lookup,
 generation and provenance. Secret accessors borrow redacted, zeroizing storage.
-`zweidraehte_commissioning::resolve_project_key_material` is the resolver.
+`zweidraehte_commissioning::KeyResolver` is the resolver: the project's key
+store, with an ETS keyring beside it where one is handed in.
 
 ## Project programming
 

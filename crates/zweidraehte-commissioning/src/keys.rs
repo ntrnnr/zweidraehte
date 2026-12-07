@@ -42,265 +42,369 @@ pub(super) fn validate_application_security(
     }
 }
 
-/// Resolve credentials from the authoritative project key store. Logical
-/// net identifiers select group-key records; group addresses remain the
-/// protocol-facing keys in the compiled configuration.
-pub fn resolve_project_key_material(
-    device: &MaterializedDevice<Unkeyed>,
-    device_id: &ProjectDeviceId,
-    net_ids: &BTreeMap<GroupAddress, String>,
-    project_siat: &[(IndividualAddress, u64)],
-    source: &dyn KeyMaterialSource,
-    keyring: Option<&Keyring>,
-    data_secure_enabled: bool,
-) -> Result<ResolvedKeyMaterial> {
-    let intent = device.security_intent();
+// ================================================================================
+// The resolver
+// ================================================================================
 
-    let (material, keyring_device) =
-        resolve_management_keys(intent.serial_number, device.individual_address(), device_id, source, keyring)?;
-    if data_secure_enabled && material.serial_number().is_none() {
-        return Err(ProjectSetupRequirement::DeviceSerial { device: device_id.clone() }.into());
+/// Sources of device credentials for this project. The project key store is
+/// authoritative. An optional ETS keyring supplies missing values. If both specify a
+/// value, they must agree.
+#[derive(Clone, Copy)]
+pub struct KeyResolver<'a> {
+    source: &'a dyn KeyMaterialSource,
+    keyring: Option<&'a Keyring>,
+}
+
+impl<'a> KeyResolver<'a> {
+    /// A resolver over the project's key store alone.
+    pub fn new(source: &'a dyn KeyMaterialSource) -> Self {
+        Self { source, keyring: None }
     }
 
-    let mut provenance = material.provenance().to_vec();
+    /// The same resolver with `keyring` beside the key store, where there
+    /// is one.
+    #[must_use]
+    pub fn with_keyring(mut self, keyring: Option<&'a Keyring>) -> Self {
+        self.keyring = keyring;
+        self
+    }
 
-    let mut resolved_groups = BTreeMap::new();
-    let mut group_keys = Vec::new();
+    /// Resolve the credentials `device` is loaded with. Logical net
+    /// identifiers select group-key records; group addresses remain the
+    /// protocol-facing keys in the compiled configuration.
+    pub fn material(
+        &self,
+        device: &MaterializedDevice<Unkeyed>,
+        device_id: &ProjectDeviceId,
+        net_ids: &BTreeMap<GroupAddress, String>,
+        project_siat: &[(IndividualAddress, u64)],
+        data_secure_enabled: bool,
+    ) -> Result<ResolvedKeyMaterial> {
+        let Self { source, keyring } = *self;
+        let intent = device.security_intent();
 
-    for (&address, &policy) in &intent.net_security {
-        let net_id = net_ids.get(&address).ok_or_else(|| {
-            Error::InvalidProject(ErrorDetail::new(format!(
-                "group address {address} has no logical project net identifier"
-            )))
-        })?;
-        let id = KeyId { scope: KeyScope::Group(net_id.clone()), kind: KeyKind::GroupKey };
+        let (material, keyring_device) =
+            self.management_keys(intent.serial_number, device.individual_address(), device_id)?;
+        if data_secure_enabled && material.serial_number().is_none() {
+            return Err(ProjectSetupRequirement::DeviceSerial { device: device_id.clone() }.into());
+        }
 
-        if !data_secure_enabled
-            && matches!(policy, NetSecurityPolicy::Authentication | NetSecurityPolicy::AuthenticationConfidentiality)
-        {
+        let mut provenance = material.provenance().to_vec();
+
+        let mut resolved_groups = BTreeMap::new();
+        let mut group_keys = Vec::new();
+
+        for (&address, &policy) in &intent.net_security {
+            let net_id = net_ids.get(&address).ok_or_else(|| {
+                Error::InvalidProject(ErrorDetail::new(format!(
+                    "group address {address} has no logical project net identifier"
+                )))
+            })?;
+            let id = KeyId { scope: KeyScope::Group(net_id.clone()), kind: KeyKind::GroupKey };
+
+            if !data_secure_enabled
+                && matches!(
+                    policy,
+                    NetSecurityPolicy::Authentication | NetSecurityPolicy::AuthenticationConfidentiality
+                )
+            {
+                return Err(Error::InvalidProject(ErrorDetail::new(format!(
+                    "device `{device_id}` has Data Secure disabled but is linked to secured net `{net_id}`"
+                ))));
+            }
+
+            // A key retained from an earlier topology must be inert when the
+            // effective policy is plain. Reading it here would also turn an
+            // unused secret into a desired programming artifact.
+            let mut key = None;
+
+            if policy != NetSecurityPolicy::Plain {
+                key = take_project_secret(source.read(&id, None)?, &mut provenance)?;
+
+                let imported = keyring
+                    .and_then(|keys| keys.group_key(u16::from_be_bytes(address.0)))
+                    .map(|key| SecretBytes::new(key.as_slice()));
+                merge_imported_secret(
+                    &mut key,
+                    imported,
+                    id,
+                    &mut provenance,
+                    &format!("group key for net `{net_id}`"),
+                )?;
+            }
+
+            let protection = match policy {
+                NetSecurityPolicy::Plain => GroupObjectProtection::Plain,
+                NetSecurityPolicy::Automatic => key
+                    .as_ref()
+                    .map_or(GroupObjectProtection::Plain, |_| GroupObjectProtection::AuthenticationConfidentiality),
+                NetSecurityPolicy::Authentication if key.is_some() => GroupObjectProtection::Authentication,
+                NetSecurityPolicy::AuthenticationConfidentiality if key.is_some() => {
+                    GroupObjectProtection::AuthenticationConfidentiality
+                }
+                NetSecurityPolicy::Authentication | NetSecurityPolicy::AuthenticationConfidentiality => {
+                    return Err(ProjectSetupRequirement::GroupKey { net: NetId(net_id.clone()) }.into());
+                }
+            };
+
+            if protection != GroupObjectProtection::Plain {
+                group_keys.push((
+                    address,
+                    *key.as_ref().expect("secure protection checked the key").key16_ref().expect("resolved key width"),
+                ));
+            }
+
+            resolved_groups.insert(address, protection);
+        }
+
+        let group_objects = resolve_group_objects(device, &resolved_groups)?;
+        if !data_secure_enabled && group_objects.iter().any(|entry| entry.protection != GroupObjectProtection::Plain) {
+            let net_id = resolved_groups
+                .iter()
+                .find(|(_, protection)| **protection != GroupObjectProtection::Plain)
+                .and_then(|(address, _)| net_ids.get(address))
+                .map_or("unknown", String::as_str);
+
             return Err(Error::InvalidProject(ErrorDetail::new(format!(
-                "device `{device_id}` has Data Secure disabled but is linked to secured net `{net_id}`"
+                "device `{device_id}` has Data Secure disabled but automatic policy secures net `{net_id}`"
             ))));
         }
 
-        // A key retained from an earlier topology must be inert when the
-        // effective policy is plain. Reading it here would also turn an
-        // unused secret into a desired programming artifact.
-        let mut key = None;
+        let siat = self.siat(device, project_siat, keyring_device, &resolved_groups);
+        let application_security = data_secure_enabled.then_some(SecurityConfig::new(group_keys, siat, group_objects));
+        let ip_secure = self.ip_secure(device, device_id, keyring_device, &mut provenance)?;
 
-        if policy != NetSecurityPolicy::Plain {
-            key = take_project_secret(source.read(&id, None)?, &mut provenance)?;
-
-            let imported = keyring
-                .and_then(|keys| keys.group_key(u16::from_be_bytes(address.0)))
-                .map(|key| SecretBytes::new(key.as_slice()));
-            merge_imported_secret(&mut key, imported, id, &mut provenance, &format!("group key for net `{net_id}`"))?;
+        let ip_secure_management =
+            device.topology().ip.as_ref().is_some_and(|configuration| configuration.security.is_some());
+        if (data_secure_enabled || ip_secure_management) && material.tool_key().is_none() && material.fdsk().is_none() {
+            return Err(ProjectSetupRequirement::ManagementCredential { device: device_id.clone() }.into());
         }
 
-        let protection = match policy {
-            NetSecurityPolicy::Plain => GroupObjectProtection::Plain,
-            NetSecurityPolicy::Automatic => key
-                .as_ref()
-                .map_or(GroupObjectProtection::Plain, |_| GroupObjectProtection::AuthenticationConfidentiality),
-            NetSecurityPolicy::Authentication if key.is_some() => GroupObjectProtection::Authentication,
-            NetSecurityPolicy::AuthenticationConfidentiality if key.is_some() => {
-                GroupObjectProtection::AuthenticationConfidentiality
+        let mut material = material.with_secured_groups(resolved_groups).with_provenance(provenance);
+
+        if let Some(security) = application_security {
+            material = material.with_application_security(security);
+        }
+
+        // TODO: a coupler that can work as a security proxy is given no groups to
+        // proxy and no firewall choice here (`with_security_proxy`). Both follow
+        // from the whole installation: an address is proxied where the devices
+        // behind exactly one side of the coupler secure it, and the project may
+        // set the firewall on, off or leave it to that. Until then such a coupler
+        // is loaded with an empty list and an open firewall.
+        if let Some(security) = ip_secure {
+            material = material.with_ip_secure(security);
+        }
+
+        Ok(material)
+    }
+
+    /// Resolve only management identity and credentials. Desired tables and IP
+    /// security configuration cannot gate access needed to inspect or recover them.
+    pub(super) fn management_keys(
+        &self,
+        serial: Option<[u8; 6]>,
+        address: IndividualAddress,
+        device_id: &ProjectDeviceId,
+    ) -> Result<(ResolvedKeyMaterial, Option<&'a KeyringDevice>)> {
+        let Self { source, keyring } = *self;
+        let mut serial = serial;
+        let project_device_scope = KeyScope::Device(device_id.to_string());
+        let fdsk_id = KeyId { scope: project_device_scope.clone(), kind: KeyKind::Fdsk };
+        let tool_id = KeyId { scope: project_device_scope, kind: KeyKind::ToolKey };
+
+        let fdsk_record = source.read(&fdsk_id, None)?;
+        let tool_record = source.read(&tool_id, None)?;
+
+        let mut provenance = Vec::new();
+
+        if let Some(record) = &fdsk_record {
+            merge_serial(&mut serial, record.embedded_serial, "FDSK label")?;
+        }
+
+        let keyring_device =
+            select_keyring_device(keyring, serial, address, DeviceMatchPolicy::Resolve)?.map(|(_, device)| device);
+
+        if let Some(device) = keyring_device {
+            merge_serial(&mut serial, device.serial, "ETS keyring")?;
+        }
+
+        let mut fdsk = take_project_secret(fdsk_record, &mut provenance)?;
+        let mut tool_key = take_project_secret(tool_record, &mut provenance)?;
+        let imported_scope = imported_device_scope(serial, address);
+        merge_imported_secret(
+            &mut fdsk,
+            keyring_device.and_then(KeyringDevice::fdsk).map(|key| SecretBytes::new(key.as_slice())),
+            KeyId { scope: imported_scope.clone(), kind: KeyKind::Fdsk },
+            &mut provenance,
+            "FDSK",
+        )?;
+        merge_imported_secret(
+            &mut tool_key,
+            keyring_device.and_then(KeyringDevice::tool_key).map(|key| SecretBytes::new(key.as_slice())),
+            KeyId { scope: imported_scope, kind: KeyKind::ToolKey },
+            &mut provenance,
+            "tool key",
+        )?;
+
+        let generate = tool_key.is_none() && fdsk.is_some();
+        let mut material =
+            ResolvedKeyMaterial::default().with_management_secrets(fdsk, tool_key).with_provenance(provenance);
+
+        if let Some(serial) = serial {
+            material = material.with_serial_number(serial);
+        }
+
+        Ok((if generate { material.requiring_tool_key_generation() } else { material }, keyring_device))
+    }
+
+    /// The access key the load task tries for `device`: its own, else the
+    /// project's. ETS keyrings carry no access keys.
+    pub(super) fn access_key(&self, device: &ProjectDeviceId) -> Result<Option<u32>> {
+        for scope in [KeyScope::Device(device.to_string()), KeyScope::Project] {
+            if let Some(record) = self.source.read(&KeyId { scope, kind: KeyKind::AccessKey }, None)? {
+                let bytes = <[u8; 4]>::try_from(record.value.as_slice())
+                    .map_err(|_| KeyStoreError::InvalidLength { expected: 4, actual: record.value.as_slice().len() })?;
+
+                return Ok(Some(u32::from_be_bytes(bytes)));
             }
-            NetSecurityPolicy::Authentication | NetSecurityPolicy::AuthenticationConfidentiality => {
-                return Err(ProjectSetupRequirement::GroupKey { net: NetId(net_id.clone()) }.into());
-            }
+        }
+
+        Ok(None)
+    }
+
+    /// The IP Secure secrets `device` is loaded with, where the project
+    /// secures its IP side: the backbone key, the device authentication code
+    /// and the password hash of each user.
+    fn ip_secure(
+        &self,
+        device: &MaterializedDevice<Unkeyed>,
+        device_id: &ProjectDeviceId,
+        keyring_device: Option<&KeyringDevice>,
+        provenance: &mut Vec<KeyMetadata>,
+    ) -> Result<Option<ResolvedIpSecureConfiguration>> {
+        let Self { source, keyring } = *self;
+
+        let Some(ip) = device.topology().ip.as_ref() else { return Ok(None) };
+        let Some(intent) = ip.security.as_ref() else { return Ok(None) };
+
+        validate_imported_backbone(keyring, ip.routing_multicast_address, intent.multicast_latency_tolerance_ms)?;
+
+        let routing_secure = intent.routing == IpServiceSecurity::Secure;
+        let user_security =
+            intent.device_management == IpServiceSecurity::Secure || intent.tunnelling == IpServiceSecurity::Secure;
+
+        let backbone_id = KeyId { scope: KeyScope::IpBackbone, kind: KeyKind::BackboneKey };
+
+        let mut backbone_key =
+            if routing_secure { take_project_secret(source.read(&backbone_id, None)?, provenance)? } else { None };
+
+        let imported_backbone = routing_secure
+            .then(|| {
+                keyring
+                    .and_then(|keys| keys.backbone.as_ref())
+                    .and_then(|backbone| backbone.key())
+                    .map(|key| SecretBytes::new(key.as_slice()))
+            })
+            .flatten();
+        merge_imported_secret(&mut backbone_key, imported_backbone, backbone_id, provenance, "IP Secure backbone key")?;
+
+        if routing_secure && backbone_key.is_none() {
+            return Err(ProjectSetupRequirement::BackboneKey { device: device_id.clone() }.into());
+        }
+
+        let dac_id =
+            KeyId { scope: KeyScope::IpInterface(device_id.to_string()), kind: KeyKind::DeviceAuthenticationCode };
+
+        let mut device_authentication_code =
+            if user_security { take_project_secret(source.read(&dac_id, None)?, provenance)? } else { None };
+
+        let imported_dac = if user_security {
+            imported_authentication_code(keyring, keyring_device, device.individual_address())?
+        } else {
+            None
         };
 
-        if protection != GroupObjectProtection::Plain {
-            group_keys.push((
-                address,
-                *key.as_ref().expect("secure protection checked the key").key16_ref().expect("resolved key width"),
-            ));
+        merge_imported_secret(
+            &mut device_authentication_code,
+            imported_dac,
+            dac_id,
+            provenance,
+            "IP Secure Device Authentication Code",
+        )?;
+
+        if user_security && device_authentication_code.is_none() {
+            return Err(ProjectSetupRequirement::DeviceAuthenticationCode { device: device_id.clone() }.into());
         }
 
-        resolved_groups.insert(address, protection);
+        let mut password_hashes = Vec::new();
+
+        if user_security {
+            for &user_id in &ip.password_users {
+                let id = KeyId {
+                    scope: KeyScope::IpUser { interface: device_id.to_string(), user_id },
+                    kind: KeyKind::IpPasswordHash,
+                };
+                let mut value = take_project_secret(source.read(&id, None)?, provenance)?;
+                let description = format!("IP Secure password hash for user {user_id}");
+                let imported = imported_password_hash(keyring, keyring_device, device.individual_address(), user_id)?;
+                merge_imported_secret(&mut value, imported, id, provenance, &description)?;
+
+                let value = value.ok_or_else(|| {
+                    Error::from(ProjectSetupRequirement::IpPasswordHash { device: device_id.clone(), user: user_id })
+                })?;
+                password_hashes.push((user_id, value));
+            }
+        }
+
+        Ok(Some(ResolvedIpSecureConfiguration { backbone_key, device_authentication_code, password_hashes }))
     }
 
-    let group_objects = resolve_group_objects(device, &resolved_groups)?;
-    if !data_secure_enabled && group_objects.iter().any(|entry| entry.protection != GroupObjectProtection::Plain) {
-        let net_id = resolved_groups
+    /// The device's SIAT: the project's rows, with the senders a keyring
+    /// names for the device's secured groups, each at the greatest sequence
+    /// number either knows. The device itself is no sender to itself.
+    fn siat(
+        &self,
+        device: &MaterializedDevice<Unkeyed>,
+        project_siat: &[(IndividualAddress, u64)],
+        keyring_device: Option<&KeyringDevice>,
+        groups: &BTreeMap<GroupAddress, GroupObjectProtection>,
+    ) -> Vec<(IndividualAddress, u64)> {
+        let keyring = self.keyring;
+        let mut rows: BTreeMap<IndividualAddress, u64> = project_siat.iter().copied().collect();
+        let secured_raw: BTreeSet<u16> = groups
             .iter()
-            .find(|(_, protection)| **protection != GroupObjectProtection::Plain)
-            .and_then(|(address, _)| net_ids.get(address))
-            .map_or("unknown", String::as_str);
+            .filter(|(_, protection)| **protection != GroupObjectProtection::Plain)
+            .map(|(address, _)| u16::from_be_bytes(address.0))
+            .collect();
 
-        return Err(Error::InvalidProject(ErrorDetail::new(format!(
-            "device `{device_id}` has Data Secure disabled but automatic policy secures net `{net_id}`"
-        ))));
-    }
+        if let Some(keyring) = keyring {
+            for interface in &keyring.interfaces {
+                for (group, senders) in &interface.group_addresses {
+                    if !secured_raw.contains(group) {
+                        continue;
+                    }
 
-    let siat = merge_project_siat(device, project_siat, keyring, keyring_device, &resolved_groups);
-    let application_security = data_secure_enabled.then_some(SecurityConfig::new(group_keys, siat, group_objects));
-    let ip_secure =
-        resolve_ip_secure_configuration(device, device_id, source, keyring, keyring_device, &mut provenance)?;
-
-    let ip_secure_management =
-        device.topology().ip.as_ref().is_some_and(|configuration| configuration.security.is_some());
-    if (data_secure_enabled || ip_secure_management) && material.tool_key().is_none() && material.fdsk().is_none() {
-        return Err(ProjectSetupRequirement::ManagementCredential { device: device_id.clone() }.into());
-    }
-
-    let mut material = material.with_secured_groups(resolved_groups).with_provenance(provenance);
-
-    if let Some(security) = application_security {
-        material = material.with_application_security(security);
-    }
-
-    // TODO: a coupler that can work as a security proxy is given no groups to
-    // proxy and no firewall choice here (`with_security_proxy`). Both follow
-    // from the whole installation: an address is proxied where the devices
-    // behind exactly one side of the coupler secure it, and the project may
-    // set the firewall on, off or leave it to that. Until then such a coupler
-    // is loaded with an empty list and an open firewall.
-    if let Some(security) = ip_secure {
-        material = material.with_ip_secure(security);
-    }
-
-    Ok(material)
-}
-
-/// Resolve only management identity and credentials. Desired tables and IP
-/// security configuration cannot gate access needed to inspect or recover them.
-pub(super) fn resolve_management_keys<'a>(
-    serial: Option<[u8; 6]>,
-    address: IndividualAddress,
-    device_id: &ProjectDeviceId,
-    source: &dyn KeyMaterialSource,
-    keyring: Option<&'a Keyring>,
-) -> Result<(ResolvedKeyMaterial, Option<&'a KeyringDevice>)> {
-    let mut serial = serial;
-    let project_device_scope = KeyScope::Device(device_id.to_string());
-    let fdsk_id = KeyId { scope: project_device_scope.clone(), kind: KeyKind::Fdsk };
-    let tool_id = KeyId { scope: project_device_scope, kind: KeyKind::ToolKey };
-    let fdsk_record = source.read(&fdsk_id, None)?;
-    let tool_record = source.read(&tool_id, None)?;
-    let mut provenance = Vec::new();
-    if let Some(record) = &fdsk_record {
-        merge_serial(&mut serial, record.embedded_serial, "FDSK label")?;
-    }
-    let keyring_device =
-        select_keyring_device(keyring, serial, address, DeviceMatchPolicy::Resolve)?.map(|(_, device)| device);
-    if let Some(device) = keyring_device {
-        merge_serial(&mut serial, device.serial, "ETS keyring")?;
-    }
-    let mut fdsk = take_project_secret(fdsk_record, &mut provenance)?;
-    let mut tool_key = take_project_secret(tool_record, &mut provenance)?;
-    let imported_scope = imported_device_scope(serial, address);
-    merge_imported_secret(
-        &mut fdsk,
-        keyring_device.and_then(KeyringDevice::fdsk).map(|key| SecretBytes::new(key.as_slice())),
-        KeyId { scope: imported_scope.clone(), kind: KeyKind::Fdsk },
-        &mut provenance,
-        "FDSK",
-    )?;
-    merge_imported_secret(
-        &mut tool_key,
-        keyring_device.and_then(KeyringDevice::tool_key).map(|key| SecretBytes::new(key.as_slice())),
-        KeyId { scope: imported_scope, kind: KeyKind::ToolKey },
-        &mut provenance,
-        "tool key",
-    )?;
-
-    let generate = tool_key.is_none() && fdsk.is_some();
-    let mut material =
-        ResolvedKeyMaterial::default().with_management_secrets(fdsk, tool_key).with_provenance(provenance);
-    if let Some(serial) = serial {
-        material = material.with_serial_number(serial);
-    }
-    Ok((if generate { material.requiring_tool_key_generation() } else { material }, keyring_device))
-}
-
-/// The access key the load task tries for `device`: its own, else the
-/// project's. ETS keyrings carry no access keys.
-pub(super) fn resolve_access_key(keys: &dyn KeyMaterialSource, device: &ProjectDeviceId) -> Result<Option<u32>> {
-    for scope in [KeyScope::Device(device.to_string()), KeyScope::Project] {
-        if let Some(record) = keys.read(&KeyId { scope, kind: KeyKind::AccessKey }, None)? {
-            let bytes = <[u8; 4]>::try_from(record.value.as_slice())
-                .map_err(|_| KeyStoreError::InvalidLength { expected: 4, actual: record.value.as_slice().len() })?;
-
-            return Ok(Some(u32::from_be_bytes(bytes)));
+                    for &sender in senders {
+                        let sequence = keyring
+                            .devices
+                            .iter()
+                            .find(|device| device.individual_address == sender)
+                            .map_or(0, |device| device.sequence_number);
+                        rows.entry(sender).and_modify(|old| *old = (*old).max(sequence)).or_insert(sequence);
+                    }
+                }
+            }
         }
-    }
 
-    Ok(None)
-}
+        rows.remove(&device.individual_address());
 
-fn resolve_ip_secure_configuration(
-    device: &MaterializedDevice<Unkeyed>,
-    device_id: &ProjectDeviceId,
-    source: &dyn KeyMaterialSource,
-    keyring: Option<&Keyring>,
-    keyring_device: Option<&KeyringDevice>,
-    provenance: &mut Vec<KeyMetadata>,
-) -> Result<Option<ResolvedIpSecureConfiguration>> {
-    let Some(ip) = device.topology().ip.as_ref() else { return Ok(None) };
-    let Some(intent) = ip.security.as_ref() else { return Ok(None) };
-
-    validate_imported_backbone(keyring, ip.routing_multicast_address, intent.multicast_latency_tolerance_ms)?;
-
-    let routing_secure = intent.routing == IpServiceSecurity::Secure;
-    let user_security =
-        intent.device_management == IpServiceSecurity::Secure || intent.tunnelling == IpServiceSecurity::Secure;
-
-    let backbone_id = KeyId { scope: KeyScope::IpBackbone, kind: KeyKind::BackboneKey };
-    let mut backbone_key =
-        if routing_secure { take_project_secret(source.read(&backbone_id, None)?, provenance)? } else { None };
-    let imported_backbone = routing_secure
-        .then(|| {
-            keyring
-                .and_then(|keys| keys.backbone.as_ref())
-                .and_then(|backbone| backbone.key())
-                .map(|key| SecretBytes::new(key.as_slice()))
-        })
-        .flatten();
-    merge_imported_secret(&mut backbone_key, imported_backbone, backbone_id, provenance, "IP Secure backbone key")?;
-    if routing_secure && backbone_key.is_none() {
-        return Err(ProjectSetupRequirement::BackboneKey { device: device_id.clone() }.into());
-    }
-
-    let dac_id = KeyId { scope: KeyScope::IpInterface(device_id.to_string()), kind: KeyKind::DeviceAuthenticationCode };
-    let mut device_authentication_code =
-        if user_security { take_project_secret(source.read(&dac_id, None)?, provenance)? } else { None };
-    let imported_dac = if user_security {
-        imported_authentication_code(keyring, keyring_device, device.individual_address())?
-    } else {
-        None
-    };
-    merge_imported_secret(
-        &mut device_authentication_code,
-        imported_dac,
-        dac_id,
-        provenance,
-        "IP Secure Device Authentication Code",
-    )?;
-    if user_security && device_authentication_code.is_none() {
-        return Err(ProjectSetupRequirement::DeviceAuthenticationCode { device: device_id.clone() }.into());
-    }
-
-    let mut password_hashes = Vec::new();
-    if user_security {
-        for &user_id in &ip.password_users {
-            let id = KeyId {
-                scope: KeyScope::IpUser { interface: device_id.to_string(), user_id },
-                kind: KeyKind::IpPasswordHash,
-            };
-            let mut value = take_project_secret(source.read(&id, None)?, provenance)?;
-            let description = format!("IP Secure password hash for user {user_id}");
-            let imported = imported_password_hash(keyring, keyring_device, device.individual_address(), user_id)?;
-            merge_imported_secret(&mut value, imported, id, provenance, &description)?;
-            let value = value.ok_or_else(|| {
-                Error::from(ProjectSetupRequirement::IpPasswordHash { device: device_id.clone(), user: user_id })
-            })?;
-            password_hashes.push((user_id, value));
+        if let Some(device) = keyring_device {
+            rows.remove(&device.individual_address);
         }
-    }
 
-    Ok(Some(ResolvedIpSecureConfiguration { backbone_key, device_authentication_code, password_hashes }))
+        rows.into_iter().collect()
+    }
 }
 
 fn take_project_secret(record: Option<KeyRecord>, provenance: &mut Vec<KeyMetadata>) -> Result<Option<SecretBytes>> {
@@ -323,43 +427,6 @@ fn merge_imported_secret(
     // Equality corroborates the original value and retains both origins.
     provenance.push(metadata);
     Ok(())
-}
-
-fn merge_project_siat(
-    device: &MaterializedDevice<Unkeyed>,
-    project_siat: &[(IndividualAddress, u64)],
-    keyring: Option<&Keyring>,
-    keyring_device: Option<&KeyringDevice>,
-    groups: &BTreeMap<GroupAddress, GroupObjectProtection>,
-) -> Vec<(IndividualAddress, u64)> {
-    let mut rows: BTreeMap<IndividualAddress, u64> = project_siat.iter().copied().collect();
-    let secured_raw: BTreeSet<u16> = groups
-        .iter()
-        .filter(|(_, protection)| **protection != GroupObjectProtection::Plain)
-        .map(|(address, _)| u16::from_be_bytes(address.0))
-        .collect();
-    if let Some(keyring) = keyring {
-        for interface in &keyring.interfaces {
-            for (group, senders) in &interface.group_addresses {
-                if !secured_raw.contains(group) {
-                    continue;
-                }
-                for &sender in senders {
-                    let sequence = keyring
-                        .devices
-                        .iter()
-                        .find(|device| device.individual_address == sender)
-                        .map_or(0, |device| device.sequence_number);
-                    rows.entry(sender).and_modify(|old| *old = (*old).max(sequence)).or_insert(sequence);
-                }
-            }
-        }
-    }
-    rows.remove(&device.individual_address());
-    if let Some(device) = keyring_device {
-        rows.remove(&device.individual_address);
-    }
-    rows.into_iter().collect()
 }
 
 fn imported_device_scope(serial: Option<[u8; 6]>, address: IndividualAddress) -> KeyScope {
@@ -495,18 +562,20 @@ mod tests {
 
     #[test]
     fn project_security_resolves_to_typed_tables() {
-        let resolved = resolve_project_key_material(
-            &device(&configuration()),
-            &ProjectDeviceId::new("button").expect("literal is an identifier"),
-            &net_ids(),
-            &[(IndividualAddress::new(1, 1, 10), 44)],
-            &project_source(),
-            None,
-            true,
-        )
-        .expect("security resolves");
+        let resolved = KeyResolver::new(&project_source())
+            .with_keyring(None)
+            .material(
+                &device(&configuration()),
+                &ProjectDeviceId::new("button").expect("literal is an identifier"),
+                &net_ids(),
+                &[(IndividualAddress::new(1, 1, 10), 44)],
+                true,
+            )
+            .expect("security resolves");
+
         assert!(resolved.needs_tool_key_generation());
         assert!(!format!("{resolved:?}").contains("11111111111111111111111111111111"));
+
         let security = resolved.application_security().expect("secure product has tables");
         assert_eq!(security.group_keys().len(), 1);
         assert_eq!(security.siat(), [(IndividualAddress::new(1, 1, 10), 44)]);
@@ -518,16 +587,16 @@ mod tests {
         let mut configuration = configuration();
         configuration.security.net_security.values_mut().for_each(|policy| *policy = NetSecurityPolicy::Plain);
 
-        let resolved = resolve_project_key_material(
-            &device(&configuration),
-            &ProjectDeviceId::new("button").expect("literal is an identifier"),
-            &net_ids(),
-            &[],
-            &project_source(),
-            None,
-            true,
-        )
-        .expect("plain policy resolves without using the group key");
+        let resolved = KeyResolver::new(&project_source())
+            .with_keyring(None)
+            .material(
+                &device(&configuration),
+                &ProjectDeviceId::new("button").expect("literal is an identifier"),
+                &net_ids(),
+                &[],
+                true,
+            )
+            .expect("plain policy resolves without using the group key");
 
         assert_eq!(resolved.secured_groups()[&GroupAddress::from_three_level(1, 2, 3)], GroupObjectProtection::Plain,);
         assert_eq!(resolved.application_security().expect("Data Secure remains enabled").group_keys().len(), 0);
@@ -571,16 +640,16 @@ mod tests {
             KeyOrigin::Manual,
         );
 
-        let resolved = resolve_project_key_material(
-            &device(&configuration),
-            &ProjectDeviceId::new("button").expect("literal is an identifier"),
-            &net_ids(),
-            &[],
-            &source,
-            None,
-            true,
-        )
-        .expect("IP Secure material resolves");
+        let resolved = KeyResolver::new(&source)
+            .with_keyring(None)
+            .material(
+                &device(&configuration),
+                &ProjectDeviceId::new("button").expect("literal is an identifier"),
+                &net_ids(),
+                &[],
+                true,
+            )
+            .expect("IP Secure material resolves");
         let ip = resolved.ip_secure().expect("private IP Secure material exists");
 
         assert_eq!(ip.backbone_key.as_ref().expect("backbone key").key16().expect("key width"), [0x31; 16]);
@@ -644,13 +713,11 @@ mod tests {
                 zweidraehte_ets_files::keyring::KeyringBackbone::new(None, None).with_key(Some([0x31; 16])),
             ))
             .with_interfaces(vec![candidate, foreign]);
-            let merged = resolve_project_key_material(
+            let merged = KeyResolver::new(&source).with_keyring(Some(&keys)).material(
                 &device(&configuration),
                 &ProjectDeviceId::new("button").expect("literal is an identifier"),
                 &net_ids(),
                 &[],
-                &source,
-                Some(&keys),
                 true,
             );
 
@@ -694,16 +761,17 @@ mod tests {
             password_users: Vec::new(),
         });
 
-        let error = resolve_project_key_material(
-            &device(&configuration),
-            &ProjectDeviceId::new("router").expect("literal is an identifier"),
-            &net_ids(),
-            &[],
-            &TestSource::default(),
-            None,
-            false,
-        )
-        .expect_err("IP Secure service configuration cannot use plaintext management");
+        let error = KeyResolver::new(&TestSource::default())
+            .with_keyring(None)
+            .material(
+                &device(&configuration),
+                &ProjectDeviceId::new("router").expect("literal is an identifier"),
+                &net_ids(),
+                &[],
+                false,
+            )
+            .expect_err("IP Secure service configuration cannot use plaintext management");
+
         assert!(error.to_string().contains("tool key or FDSK"));
     }
 
@@ -719,18 +787,19 @@ mod tests {
         configuration.security.net_security.insert(second, NetSecurityPolicy::Plain);
 
         assert!(
-            resolve_project_key_material(
-                &device(&configuration),
-                &ProjectDeviceId::new("button").expect("literal is an identifier"),
-                &BTreeMap::from(
-                    [(GroupAddress::from_three_level(1, 2, 3), "switch".into()), (second, "plain".into()),]
-                ),
-                &[],
-                &project_source(),
-                None,
-                true,
-            )
-            .is_err()
+            KeyResolver::new(&project_source())
+                .with_keyring(None)
+                .material(
+                    &device(&configuration),
+                    &ProjectDeviceId::new("button").expect("literal is an identifier"),
+                    &BTreeMap::from([
+                        (GroupAddress::from_three_level(1, 2, 3), "switch".into()),
+                        (second, "plain".into()),
+                    ]),
+                    &[],
+                    true
+                )
+                .is_err()
         );
 
         configuration
@@ -738,16 +807,16 @@ mod tests {
             .net_security
             .insert(GroupAddress::from_three_level(1, 2, 3), NetSecurityPolicy::Automatic);
 
-        let error = resolve_project_key_material(
-            &device(&configuration),
-            &ProjectDeviceId::new("button").expect("literal is an identifier"),
-            &BTreeMap::from([(GroupAddress::from_three_level(1, 2, 3), "switch".into()), (second, "plain".into())]),
-            &[],
-            &project_source(),
-            None,
-            true,
-        )
-        .expect_err("automatic policy resolves before per-object comparison");
+        let error = KeyResolver::new(&project_source())
+            .with_keyring(None)
+            .material(
+                &device(&configuration),
+                &ProjectDeviceId::new("button").expect("literal is an identifier"),
+                &BTreeMap::from([(GroupAddress::from_three_level(1, 2, 3), "switch".into()), (second, "plain".into())]),
+                &[],
+                true,
+            )
+            .expect_err("automatic policy resolves before per-object comparison");
 
         assert!(error.to_string().contains("incompatible security policies"));
     }
@@ -785,16 +854,17 @@ mod tests {
         let mut keys = keyring(keyring_device(), GROUP_KEY, vec![sender, configuration().individual_address]);
         keys.devices.push(sender_device);
 
-        let resolved = resolve_project_key_material(
-            &device(&configuration()),
-            &ProjectDeviceId::new("button").expect("literal is an identifier"),
-            &net_ids(),
-            &[],
-            &TestSource::default(),
-            Some(&keys),
-            true,
-        )
-        .expect("keyring resolves");
+        let resolved = KeyResolver::new(&TestSource::default())
+            .with_keyring(Some(&keys))
+            .material(
+                &device(&configuration()),
+                &ProjectDeviceId::new("button").expect("literal is an identifier"),
+                &net_ids(),
+                &[],
+                true,
+            )
+            .expect("keyring resolves");
+
         assert_eq!(resolved.tool_key(), Some(&TOOL_KEY));
         assert_eq!(resolved.fdsk(), Some(&FDSK));
         assert_eq!(resolved.application_security().expect("secure tables").siat(), [(sender, 1234)]);
@@ -804,30 +874,25 @@ mod tests {
     fn equal_mixed_sources_merge_but_conflicting_values_fail() {
         let mut source = project_source();
         source.add(KeyScope::Device("button".into()), KeyKind::ToolKey, TOOL_KEY, KeyOrigin::Manual);
+
         let matching = keyring(keyring_device(), GROUP_KEY, Vec::new());
-        let resolved = resolve_project_key_material(
-            &device(&configuration()),
-            &ProjectDeviceId::new("button").expect("literal is an identifier"),
-            &net_ids(),
-            &[],
-            &source,
-            Some(&matching),
-            true,
-        )
-        .expect("equal sources merge");
+        let resolved = KeyResolver::new(&source)
+            .with_keyring(Some(&matching))
+            .material(
+                &device(&configuration()),
+                &ProjectDeviceId::new("button").expect("literal is an identifier"),
+                &net_ids(),
+                &[],
+                true,
+            )
+            .expect("equal sources merge");
         let origins: BTreeSet<_> = resolved.provenance().iter().map(|metadata| metadata.origin).collect();
+
         assert_eq!(origins, BTreeSet::from([KeyOrigin::Manual, KeyOrigin::Imported, KeyOrigin::DeviceLabel]));
 
         let conflicting = keyring(keyring_device(), [0xCC; 16], Vec::new());
         assert!(matches!(
-            resolve_project_key_material(&device(&configuration()),
-                &ProjectDeviceId::new("button").expect("literal is an identifier"),
-                &net_ids(),
-                &[],
-                &source,
-                Some(&conflicting),
-                true,
-            ),
+            KeyResolver::new(&source).with_keyring(Some(&conflicting)).material(&device(&configuration()), &ProjectDeviceId::new("button").expect("literal is an identifier"), &net_ids(), &[], true),
             Err(Error::KeyringImport(detail)) if detail.to_string().contains("conflicting values for group key")
         ));
     }
@@ -839,22 +904,25 @@ mod tests {
         sender_device.individual_address = sender;
         sender_device.serial = Some([0, 0xFA, 0, 0, 0, 2]);
         sender_device.sequence_number = 900;
+
         let mut keys = keyring(keyring_device(), GROUP_KEY, vec![sender]);
         keys.devices.push(sender_device);
 
         let mut source = project_source();
         source.add(KeyScope::Device("button".into()), KeyKind::ToolKey, TOOL_KEY, KeyOrigin::Manual);
-        let resolved = resolve_project_key_material(
-            &device(&configuration()),
-            &ProjectDeviceId::new("button").expect("literal is an identifier"),
-            &net_ids(),
-            &[(sender, 1234)],
-            &source,
-            Some(&keys),
-            true,
-        )
-        .expect("sources merge");
+
+        let resolved = KeyResolver::new(&source)
+            .with_keyring(Some(&keys))
+            .material(
+                &device(&configuration()),
+                &ProjectDeviceId::new("button").expect("literal is an identifier"),
+                &net_ids(),
+                &[(sender, 1234)],
+                true,
+            )
+            .expect("sources merge");
         let security = resolved.application_security().expect("secure tables");
+
         assert_eq!(security.siat(), [(sender, 1234)]);
     }
 
@@ -862,15 +930,9 @@ mod tests {
     fn explicit_secure_policy_requires_a_group_key() {
         let mut source = TestSource::default();
         source.add(KeyScope::Device("button".into()), KeyKind::ToolKey, TOOL_KEY, KeyOrigin::Manual);
+
         assert!(matches!(
-            resolve_project_key_material(&device(&configuration()),
-                &ProjectDeviceId::new("button").expect("literal is an identifier"),
-                &net_ids(),
-                &[],
-                &source,
-                None,
-                true,
-            ),
+            KeyResolver::new(&source).with_keyring(None).material(&device(&configuration()), &ProjectDeviceId::new("button").expect("literal is an identifier"), &net_ids(), &[], true),
             Err(Error::ProjectSetup(ProjectSetupRequirement::GroupKey { net })) if net == NetId("switch".into())
         ));
     }
@@ -879,16 +941,18 @@ mod tests {
     fn disabled_device_rejects_an_explicit_secure_net() {
         let mut configuration = configuration();
         configuration.security.data_secure_enabled = false;
-        let error = resolve_project_key_material(
-            &device(&configuration),
-            &ProjectDeviceId::new("button").expect("literal is an identifier"),
-            &net_ids(),
-            &[],
-            &project_source(),
-            None,
-            false,
-        )
-        .expect_err("disabled application rejects secure membership");
+
+        let error = KeyResolver::new(&project_source())
+            .with_keyring(None)
+            .material(
+                &device(&configuration),
+                &ProjectDeviceId::new("button").expect("literal is an identifier"),
+                &net_ids(),
+                &[],
+                false,
+            )
+            .expect_err("disabled application rejects secure membership");
+
         assert!(error.to_string().contains("Data Secure disabled"));
         assert!(error.to_string().contains("net `switch`"));
     }
@@ -901,16 +965,18 @@ mod tests {
             .security
             .net_security
             .insert(GroupAddress::from_three_level(1, 2, 3), NetSecurityPolicy::Automatic);
-        let error = resolve_project_key_material(
-            &device(&configuration),
-            &ProjectDeviceId::new("button").expect("literal is an identifier"),
-            &net_ids(),
-            &[],
-            &project_source(),
-            None,
-            false,
-        )
-        .expect_err("automatic key protection rejects disabled application");
+
+        let error = KeyResolver::new(&project_source())
+            .with_keyring(None)
+            .material(
+                &device(&configuration),
+                &ProjectDeviceId::new("button").expect("literal is an identifier"),
+                &net_ids(),
+                &[],
+                false,
+            )
+            .expect_err("automatic key protection rejects disabled application");
+
         assert!(error.to_string().contains("automatic policy secures net `switch`"));
     }
 
@@ -922,16 +988,18 @@ mod tests {
             .security
             .net_security
             .insert(GroupAddress::from_three_level(1, 2, 3), NetSecurityPolicy::Automatic);
-        let resolved = resolve_project_key_material(
-            &device(&configuration),
-            &ProjectDeviceId::new("button").expect("literal is an identifier"),
-            &net_ids(),
-            &[],
-            &TestSource::default(),
-            None,
-            false,
-        )
-        .expect("keyless automatic net remains plain");
+
+        let resolved = KeyResolver::new(&TestSource::default())
+            .with_keyring(None)
+            .material(
+                &device(&configuration),
+                &ProjectDeviceId::new("button").expect("literal is an identifier"),
+                &net_ids(),
+                &[],
+                false,
+            )
+            .expect("keyless automatic net remains plain");
+
         assert!(resolved.application_security().is_none());
         assert_eq!(resolved.secured_groups()[&GroupAddress::from_three_level(1, 2, 3)], GroupObjectProtection::Plain);
     }

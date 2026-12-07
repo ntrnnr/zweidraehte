@@ -106,22 +106,31 @@ struct Below {
     registration: Option<SegmentRegistration>,
 }
 
-/// How a device is reached from the tool's interface.
-#[derive(Clone, Copy)]
-struct Way<'a> {
-    /// The couplers between the two.
-    path: &'a CommunicationPath,
+/// Result payload from a read-only task.
+#[derive(Debug)]
+enum Finding {
+    Comparison(Comparison),
+    Info(DeviceInfo),
+    Adjusted(Vec<ReadParameter>),
+}
+
+/// Project inputs captured for a queued device before bus access, including its
+/// current plan, route, and recorded starting state.
+struct DeviceJob<'a> {
+    planned: PlannedProjectDevice,
+    /// The couplers between the tool's interface and the device.
+    path: CommunicationPath,
     /// The tool's registration at the segment coupler above it, which
     /// the task keeps alive while it runs.
     registration: Option<&'a SegmentRegistration>,
-}
-
-/// What a task that writes nothing found out about a device.
-#[derive(Debug, Default)]
-struct Findings {
-    comparison: Option<Comparison>,
-    info: Option<DeviceInfo>,
-    adjusted: Option<Vec<ReadParameter>>,
+    inputs: &'a ProjectProgrammingInputs<'a>,
+    /// The image files the device's record names, by name.
+    images: BTreeMap<String, String>,
+    /// The device's serial number as the journal spells it.
+    serial: Option<String>,
+    /// The last secure sequence number the project knows the device to
+    /// have sent.
+    last_valid_sequence: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -399,7 +408,7 @@ impl ProjectCommissioningSession {
                 .plan(std::slice::from_ref(&router), BatchSelection::Selected, ProjectTask::Update)?;
             let planned = plan.device(&router).expect("the router was planned");
 
-            Ok(starting_state(planned, &BTreeMap::new()).loaded_key.key().copied())
+            Ok(planned.starting_state(&BTreeMap::new()).loaded_key.key().copied())
         })?
     }
 
@@ -413,14 +422,13 @@ impl ProjectCommissioningSession {
         observer: &mut impl ProgrammingObserver,
         below: Option<&Below>,
     ) -> Result<ProjectBatchReport> {
-        let registration = below.and_then(|below| below.registration.as_ref());
         let mut reports = Vec::new();
         for original in initial.devices {
             let id = original.id.clone();
 
             // Everything up to the task's own outcome can still stop the
             // batch before this device is touched.
-            let prepared = async {
+            let ran = async {
                 if observer.cancelled() {
                     return Err(Error::Cancelled);
                 }
@@ -437,34 +445,28 @@ impl ProjectCommissioningSession {
 
                 observer.started(&id, planned.options);
 
-                let serial = planned.serial_number().map(|serial| format_serial(&serial));
-                let last_valid = serial.as_deref().and_then(|serial| self.last_valid_sequence(serial));
-                let path = self.queued_path(&planned, &inputs, bus, below.map(|below| below.coupler))?;
-                let images = self.recorded_images(&planned)?;
-
-                let way = Way { path: &path, registration };
+                let job = self.job(planned, &inputs, bus, below)?;
                 let replace = |device: &ProjectDeviceId| self.replace_device_keys(device);
-                let (outcome, findings) =
-                    run(bus, &planned, way, &inputs, &images, last_valid, observer, &replace).await?;
+                let (outcome, finding) = job.run(bus, observer, &replace).await?;
 
                 // The coupler the tool is registered at was itself the
                 // device: a restart has dropped the tool's address, and
                 // what the coupler was left with secures its management
                 // from here on. A task that only reads changes neither.
-                if let Some(registration) = registration
-                    && registration.coupler() == planned.device.individual_address()
-                    && !matches!(planned.task, ProjectTask::Compare | ProjectTask::Info | ProjectTask::Read)
+                if let Some(registration) = job.registration
+                    && registration.coupler() == job.planned.device.individual_address()
+                    && !matches!(job.planned.task, ProjectTask::Compare | ProjectTask::Info | ProjectTask::Read)
                     && let Err(error) = registration.rekey(bus, outcome.state.loaded_key.key().copied()).await
                 {
                     log::warn!("could not register again at segment coupler {}: {error}", registration.coupler());
                 }
 
-                Ok(Some((planned, serial, last_valid, outcome, findings)))
+                Ok(Some((job, outcome, finding)))
             }
             .await;
 
-            let (planned, serial, last_valid, outcome, findings) = match prepared {
-                Ok(Some(prepared)) => prepared,
+            let (job, outcome, finding) = match ran {
+                Ok(Some(ran)) => ran,
                 Ok(None) => continue,
                 Err(source) => {
                     return Err(project_batch_error(
@@ -477,39 +479,9 @@ impl ProjectCommissioningSession {
                 }
             };
 
-            let persisted = record_outcome(&self.store, &planned, &outcome)
-                .and_then(|()| match outcome.supplied_access_key {
-                    Some(key) => self.persist_supplied_access_key(&id, key),
-                    None => Ok(()),
-                })
-                .and_then(|()| match outcome.supplied_fdsk.as_ref().and_then(|fdsk| fdsk.key16_ref().ok()) {
-                    Some(fdsk) => self.persist_supplied_fdsk(&id, fdsk),
-                    None => Ok(()),
-                })
-                .and_then(|()| self.persist_coupler_lengths(&outcome.coupler_lengths))
-                .and_then(|()| {
-                    // Commissioning security may have raised the device's sending
-                    // sequence number; its receivers' floors follow it.
-                    let serial = outcome.state.serial_number.map(|serial| format_serial(&serial)).or(serial);
-
-                    match (serial, outcome.state.last_valid_sequence) {
-                        (Some(serial), Some(raised)) if Some(raised) > last_valid => {
-                            self.observe_device_outgoing(serial, raised + 1)
-                        }
-                        _ => Ok(()),
-                    }
-                });
+            let persisted = self.persist(&job, &outcome);
             let failed = outcome.result.clone().err();
-            reports.push(ProjectDeviceReport {
-                id: id.clone(),
-                task: planned.task,
-                options: planned.options,
-                state: outcome.state,
-                warnings: outcome.warnings,
-                comparison: findings.comparison,
-                info: findings.info,
-                adjusted: findings.adjusted,
-            });
+            reports.push(job.report(outcome, finding));
 
             match (failed, persisted) {
                 (Some(error), persisted) => {
@@ -537,6 +509,53 @@ impl ProjectCommissioningSession {
         }
 
         Ok(ProjectBatchReport { devices: reports, ..Default::default() })
+    }
+
+    /// Gather the current plan, device record and coupler path for one queued task.
+    fn job<'a>(
+        &self,
+        planned: PlannedProjectDevice,
+        inputs: &'a ProjectProgrammingInputs<'a>,
+        bus: &KnxBus,
+        below: Option<&'a Below>,
+    ) -> Result<DeviceJob<'a>> {
+        let serial = planned.serial_number().map(|serial| format_serial(&serial));
+        let last_valid_sequence = serial.as_deref().and_then(|serial| self.last_valid_sequence(serial));
+        let path = self.queued_path(&planned, inputs, bus, below.map(|below| below.coupler))?;
+        let images = self.recorded_images(&planned)?;
+        let registration = below.and_then(|below| below.registration.as_ref());
+
+        Ok(DeviceJob { planned, path, registration, inputs, images, serial, last_valid_sequence })
+    }
+
+    /// Persist the device record, operator-supplied credentials, reported coupler
+    /// limits, and sending sequence number. Stop at the first error. Earlier
+    /// successful writes remain in the journal.
+    fn persist(&self, job: &DeviceJob<'_>, outcome: &LoadOutcome) -> Result<()> {
+        let id = &job.planned.id;
+
+        record_outcome(&self.store, &job.planned, outcome)?;
+
+        if let Some(key) = outcome.supplied_access_key {
+            self.persist_supplied_access_key(id, key)?;
+        }
+
+        if let Some(fdsk) = outcome.supplied_fdsk.as_ref().and_then(|fdsk| fdsk.key16_ref().ok()) {
+            self.persist_supplied_fdsk(id, fdsk)?;
+        }
+
+        self.persist_coupler_lengths(&outcome.coupler_lengths)?;
+
+        // Commissioning security may have raised the device's sending
+        // sequence number; its receivers' floors follow it.
+        let serial = outcome.state.serial_number.map(|serial| format_serial(&serial)).or_else(|| job.serial.clone());
+
+        match (serial, outcome.state.last_valid_sequence) {
+            (Some(serial), Some(raised)) if Some(raised) > job.last_valid_sequence => {
+                self.observe_device_outgoing(serial, raised + 1)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Store the operator-supplied access key that the device accepted. It replaces
@@ -690,167 +709,183 @@ impl ProjectCommissioningSession {
     }
 }
 
-/// What the project's record says `planned`'s device holds, which is where
-/// its next task starts from. `images` are the record's image files by
-/// name ([`ProjectCommissioningSession::recorded_images`]); a differential
-/// record comes back only with exactly the files it names.
-pub(super) fn starting_state(
-    planned: &PlannedProjectDevice,
-    images: &BTreeMap<String, String>,
-) -> DeviceProgrammingState {
-    let keys = planned.device.key_material();
+impl PlannedProjectDevice {
+    /// Restore the starting state from the programming record. Reconstruct the
+    /// differential image only if the supplied files match the record
+    /// ([`ProjectCommissioningSession::recorded_images`]).
+    pub(super) fn starting_state(&self, images: &BTreeMap<String, String>) -> DeviceProgrammingState {
+        let keys = self.device.key_material();
 
-    // The record names the loaded key by fingerprint; the project's keys
-    // for the device are the candidates.
-    let candidates: Vec<SecretBytes> =
-        [keys.tool_key(), keys.fdsk()].into_iter().flatten().map(|key| SecretBytes::from(*key)).collect();
+        // The record names the loaded key by fingerprint; the project's keys
+        // for the device are the candidates.
+        let candidates: Vec<SecretBytes> =
+            [keys.tool_key(), keys.fdsk()].into_iter().flatten().map(|key| SecretBytes::from(*key)).collect();
 
-    planned.record.as_ref().map_or_else(DeviceProgrammingState::default, |record| {
-        DeviceProgrammingState::from_record(
-            record,
-            |fingerprint| candidates.iter().find(|key| key.fingerprint() == *fingerprint).cloned(),
-            |name| images.get(name).cloned(),
-        )
-    })
+        self.record.as_ref().map_or_else(DeviceProgrammingState::default, |record| {
+            DeviceProgrammingState::from_record(
+                record,
+                |fingerprint| candidates.iter().find(|key| key.fingerprint() == *fingerprint).cloned(),
+                |name| images.get(name).cloned(),
+            )
+        })
+    }
 }
 
-/// Run `planned`'s load or unload over `bus`, starting from its record.
-/// What fails before the task starts (the device's records, its Master
-/// Data) is an error; what fails inside it is the outcome's.
-#[allow(clippy::too_many_arguments)]
-async fn run(
-    bus: &KnxBus,
-    planned: &PlannedProjectDevice,
-    way: Way<'_>,
-    inputs: &ProjectProgrammingInputs<'_>,
-    images: &BTreeMap<String, String>,
-    last_valid_sequence: Option<u64>,
-    observer: &mut impl ProgrammingObserver,
-    replace: &(dyn Fn(&ProjectDeviceId) -> Result<[u8; 16]> + Sync),
-) -> Result<(LoadOutcome, Findings)> {
-    let Way { path, registration } = way;
-    let configured = planned
-        .device
-        .provider_device()
-        .map_err(|error| Error::ProductData(crate::ErrorDetail::new(error.to_string())))?;
-    let product = planned.device.product();
+impl DeviceJob<'_> {
+    /// Run the task using the recorded device state. Input and Master Data failures
+    /// are returned directly. Failures during execution are recorded in the task
+    /// outcome.
+    async fn run(
+        &self,
+        bus: &KnxBus,
+        observer: &mut impl ProgrammingObserver,
+        replace: &(dyn Fn(&ProjectDeviceId) -> Result<[u8; 16]> + Sync),
+    ) -> Result<(LoadOutcome, Option<Finding>)> {
+        let Self { planned, path, registration, inputs, .. } = self;
+        let registration = *registration;
+        let configured = planned
+            .device
+            .provider_device()
+            .map_err(|error| Error::ProductData(crate::ErrorDetail::new(error.to_string())))?;
+        let product = planned.device.product();
 
-    let master_data = match product.master_data() {
-        Some(master_data) => master_data.clone(),
-        None => inputs.master_data.for_product(product)?,
-    };
+        let master_data = match product.master_data() {
+            Some(master_data) => master_data.clone(),
+            None => inputs.master_data.for_product(product)?,
+        };
 
-    let mut state = starting_state(planned, images);
-    state.last_valid_sequence = last_valid_sequence;
+        let mut state = planned.starting_state(&self.images);
+        state.last_valid_sequence = self.last_valid_sequence;
 
-    // A device answering at another address than configured is found by the
-    // serial number it reports there.
-    let mut found_by_serial = planned.serial_target().is_some();
+        // A device answering at another address than configured is found by the
+        // serial number it reports there.
+        let mut found_by_serial = planned.serial_target().is_some();
 
-    if let Some(current) = planned.current_address {
-        let serial = bus
-            .network_management()
-            .property_read(current, serial_number_property(), 1, 1)
-            .await
-            .ok()
-            .and_then(|value| <[u8; 6]>::try_from(value).ok())
-            .filter(|serial| *serial != [0; 6])
-            .ok_or_else(|| {
-                Error::Unsupported(crate::ErrorDetail::new(format!(
-                    "the device at {current} reports no serial number to readdress it by"
-                )))
-            })?;
-        state.serial_number = Some(serial);
-        found_by_serial = true;
-    }
-
-    let address = planned.device.individual_address();
-
-    // Below a segment coupler both keep the tool's registration there
-    // alive between their services, for as long as the task takes.
-    let mut device = BusDeviceManagement::new(bus, address).below(registration);
-
-    // A load goes on over a device management connection to a KNXnet/IP
-    // device once its network configuration stands, where the tool can
-    // open one: the device is found by its serial number on the tool's
-    // network, and connected to securely where the keyring holds its device
-    // management password. A bus that is such a connection already has
-    // nothing to switch to.
-    if matches!(planned.task, ProjectTask::Update | ProjectTask::Load(_))
-        && bus.local_interface().is_none_or(|local| local.direct.is_none())
-    {
-        let keyring = inputs.keyring;
-        let switch = zweidraehte_client::bus::DirectSwitch::new(zweidraehte_client::connector::IpSearch::new())
-            .secured_by(move |server| {
-                zweidraehte_client::connector::SecureTunnelTarget::device_management_from_keyring(
-                    server, keyring?, address,
-                )
+        if let Some(current) = planned.current_address {
+            let serial = bus
+                .network_management()
+                .property_read(current, serial_number_property(), 1, 1)
+                .await
                 .ok()
-            });
-        device = device.switching_to_direct(switch);
+                .and_then(|value| <[u8; 6]>::try_from(value).ok())
+                .filter(|serial| *serial != [0; 6])
+                .ok_or_else(|| {
+                    Error::Unsupported(crate::ErrorDetail::new(format!(
+                        "the device at {current} reports no serial number to readdress it by"
+                    )))
+                })?;
+            state.serial_number = Some(serial);
+            found_by_serial = true;
+        }
+
+        let address = planned.device.individual_address();
+
+        // Below a segment coupler both keep the tool's registration there
+        // alive between their services, for as long as the task takes.
+        let mut device = BusDeviceManagement::new(bus, address).below(registration);
+
+        // A load goes on over a device management connection to a KNXnet/IP
+        // device once its network configuration stands, where the tool can
+        // open one: the device is found by its serial number on the tool's
+        // network, and connected to securely where the keyring holds its device
+        // management password. A bus that is such a connection already has
+        // nothing to switch to.
+        if matches!(planned.task, ProjectTask::Update | ProjectTask::Load(_))
+            && bus.local_interface().is_none_or(|local| local.direct.is_none())
+        {
+            let keyring = inputs.keyring;
+            let switch = zweidraehte_client::bus::DirectSwitch::new(zweidraehte_client::connector::IpSearch::new())
+                .secured_by(move |server| {
+                    zweidraehte_client::connector::SecureTunnelTarget::device_management_from_keyring(
+                        server, keyring?, address,
+                    )
+                    .ok()
+                });
+            device = device.switching_to_direct(switch);
+        }
+
+        let mut network = BusNetworkConfiguration::new(bus).below(registration);
+
+        let mut callbacks = DeviceCallbacks { device: &planned.id, observer, replace };
+
+        // The tool's interface: its medium, and no domain yet (see `Interface`
+        // above).
+        let local = Domain::new(bus.medium().and_then(project_medium).unwrap_or(Medium::Tp1), None);
+        let request = TaskRequest::new(&configured, &master_data, path)
+            .with_interface(local)
+            .with_access_key(planned.access_key());
+        let link = DeviceLink::new(&mut device, request);
+
+        // Every task leaves the same kind of outcome. A task that leaves the
+        // device as it found it gives the state back as it was, with what the
+        // device said of its association entries, which is kept for its
+        // offline builds; what it found is reported and changes nothing of
+        // the project.
+        let (outcome, finding) = match planned.task {
+            ProjectTask::Unload(options) => {
+                (link.perform(Unload::new(options, &mut network, &mut callbacks), state).await, None)
+            }
+            ProjectTask::Reset => (link.perform(Reset, state).await, None),
+            ProjectTask::Compare => {
+                let (outcome, found) = link.perform(Compare, state).await.split();
+                (outcome, found.map(Finding::Comparison))
+            }
+            ProjectTask::Info => {
+                let (outcome, found) = link.perform(Info, state).await.split();
+                (outcome, found.map(Finding::Info))
+            }
+            ProjectTask::Read => {
+                let (outcome, read) = link.perform(Read, state).await.split();
+
+                // What was read is the caller's to take over or to leave.
+                (outcome, read.map(|read| Finding::Adjusted(read_parameters(product, &configured, read))))
+            }
+            ProjectTask::Update | ProjectTask::Load(_) => {
+                // A known serial number finds the device unless its programming
+                // button is to be used.
+                let options = if found_by_serial {
+                    planned.options | DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID
+                } else {
+                    planned.options
+                };
+
+                let load = Load::new(options, &mut network, &mut callbacks)
+                    .over_routing(bus.is_routing())
+                    .from_address(Some(bus.assigned_address()));
+                (link.perform(load, state).await, None)
+            }
+        };
+
+        if let Err(error) = device.close().await {
+            log::warn!("could not close the connection to {address}: {error}");
+        }
+
+        Ok((outcome, finding))
     }
 
-    let mut network = BusNetworkConfiguration::new(bus).below(registration);
+    /// Build the device report from the requested task, its final state, and any
+    /// readback results.
+    fn report(self, outcome: LoadOutcome, finding: Option<Finding>) -> ProjectDeviceReport {
+        let mut report = ProjectDeviceReport {
+            id: self.planned.id,
+            task: self.planned.task,
+            options: self.planned.options,
+            state: outcome.state,
+            warnings: outcome.warnings,
+            comparison: None,
+            info: None,
+            adjusted: None,
+        };
 
-    let mut callbacks = DeviceCallbacks { device: &planned.id, observer, replace };
-    let mut findings = Findings::default();
-
-    // The tool's interface: its medium, and no domain yet (see `Interface`
-    // above).
-    let local = Domain::new(bus.medium().and_then(project_medium).unwrap_or(Medium::Tp1), None);
-    let request =
-        TaskRequest::new(&configured, &master_data, path).with_interface(local).with_access_key(planned.access_key());
-    let link = DeviceLink::new(&mut device, request);
-
-    // Every task leaves the same kind of outcome. A task that leaves the
-    // device as it found it gives the state back as it was, with what the
-    // device said of its association entries, which is kept for its
-    // offline builds; what it found is reported and changes nothing of
-    // the project.
-    let outcome = match planned.task {
-        ProjectTask::Unload(options) => link.perform(Unload::new(options, &mut network, &mut callbacks), state).await,
-        ProjectTask::Reset => link.perform(Reset, state).await,
-        ProjectTask::Compare => {
-            let (outcome, found) = link.perform(Compare, state).await.split();
-            findings.comparison = found;
-
-            outcome
+        match finding {
+            Some(Finding::Comparison(found)) => report.comparison = Some(found),
+            Some(Finding::Info(found)) => report.info = Some(found),
+            Some(Finding::Adjusted(found)) => report.adjusted = Some(found),
+            None => {}
         }
-        ProjectTask::Info => {
-            let (outcome, found) = link.perform(Info, state).await.split();
-            findings.info = found;
 
-            outcome
-        }
-        ProjectTask::Read => {
-            let (outcome, read) = link.perform(Read, state).await.split();
-
-            // What was read is the caller's to take over or to leave.
-            findings.adjusted = read.map(|read| read_parameters(product, &configured, read));
-
-            outcome
-        }
-        ProjectTask::Update | ProjectTask::Load(_) => {
-            // A known serial number finds the device unless its programming
-            // button is to be used.
-            let options = if found_by_serial {
-                planned.options | DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID
-            } else {
-                planned.options
-            };
-
-            let load = Load::new(options, &mut network, &mut callbacks)
-                .over_routing(bus.is_routing())
-                .from_address(Some(bus.assigned_address()));
-            link.perform(load, state).await
-        }
-    };
-
-    if let Err(error) = device.close().await {
-        log::warn!("could not close the connection to {address}: {error}");
+        report
     }
-
-    Ok((outcome, findings))
 }
 
 /// Decode the returned parameter values and compare them with the configured values.

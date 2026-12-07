@@ -612,7 +612,7 @@ fn a_recorded_differential_image_is_what_the_next_task_starts_from() {
         let plan = plan();
         let planned = &plan.devices()[0];
         let images = session.recorded_images(planned).expect("the image files are read");
-        super::session::starting_state(planned, &images)
+        planned.starting_state(&images)
     };
 
     // A table the device protects in object 3, with a byte the download

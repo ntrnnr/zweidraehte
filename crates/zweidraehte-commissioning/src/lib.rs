@@ -70,7 +70,7 @@ pub use configuration::{product_configuration, product_object_flags};
 pub use detail::{ConfigurationError, ConfigurationResult, ErrorDetail};
 pub use inputs::{ProjectInputRequest, ProjectInputSources, ProjectOperationInputs, ProjectSetupRequirement};
 pub use keyring::{KeyringImportPlan, KeyringImportSummary};
-pub use keys::resolve_project_key_material;
+pub use keys::KeyResolver;
 pub use management::{
     ManagementSources, MemoryReadOptions, ProjectDeviceSynchronization, ProjectManagementFailure,
     ProjectManagementResult, ProjectManagementTarget, ProjectMemoryReadReport, ProjectMemoryReadout,
@@ -724,7 +724,7 @@ impl ProjectPlanner<'_> {
         }
 
         let keys = keys.unwrap_or(&empty);
-        let key_source = keys;
+        let resolver = KeyResolver::new(keys).with_keyring(keyring);
 
         // Evaluation is pure with respect to Master Data acquisition. Packaged
         // documents remain usable without an installation document.
@@ -744,13 +744,11 @@ impl ProjectPlanner<'_> {
             // Management-only operations need credentials, not unrelated group keys.
             let resolved = lowered.resolved;
             let management = (!includes_application).then(|| resolved.without_group_communication());
-            let mut keys = resolve_project_key_material(
+            let mut keys = resolver.material(
                 management.as_ref().unwrap_or(&resolved),
                 &id,
                 &lowered.net_ids,
                 &[],
-                keys,
-                keyring,
                 authored.data_secure.is_enabled(),
             )?;
             let secured_addresses = keys
@@ -782,13 +780,13 @@ impl ProjectPlanner<'_> {
                 keys::validate_application_security(&resolved, keys.application_security())?;
 
                 if let Some(security) = keys.application_security() {
-                    let peers = secure_peers(project, security.siat(), key_source, keyring)?;
+                    let peers = secure_peers(project, security.siat(), resolver)?;
                     keys = keys.with_secure_peers(peers);
                 }
             }
 
             let device = resolved.into_keyed(keys).bind_master_data(document)?;
-            let access_key = keys::resolve_access_key(key_source, &id)?;
+            let access_key = resolver.access_key(&id)?;
             let record = state.and_then(|state| state.programming(id.as_str())).cloned();
             let association_entry_size = state.and_then(|state| state.association_entry_size(id.as_str()));
 
@@ -936,8 +934,7 @@ fn credential_commitments(material: &ResolvedKeyMaterial) -> Vec<CredentialCommi
 fn secure_peers(
     project: &AuthoredProject,
     siat: &[(zweidraehte_proto::address::IndividualAddress, u64)],
-    keys: &dyn KeyMaterialSource,
-    keyring: Option<&Keyring>,
+    resolver: KeyResolver<'_>,
 ) -> Result<Vec<SecurePeer>> {
     let mut peers = Vec::new();
     for (address, _) in siat.iter().filter(|(_, last_valid)| *last_valid == 0) {
@@ -945,7 +942,7 @@ fn secure_peers(
             continue;
         };
 
-        let (material, _) = keys::resolve_management_keys(sender.serial, sender.address, &sender.id, keys, keyring)?;
+        let (material, _) = resolver.management_keys(sender.serial, sender.address, &sender.id)?;
 
         let Some(tool_key) = material.tool_key() else { continue };
 

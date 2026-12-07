@@ -1,7 +1,7 @@
 //! Management access depends on identity and credentials, not desired images.
 
 use super::inputs::{CatalogAcquisition, ProductInputs, ProjectResourceCache};
-use super::keys::resolve_management_keys;
+use super::keys::KeyResolver;
 use super::revision::FileRevision;
 use super::{
     ProjectCommissioningSession, ProjectFinalizationFailure, ProjectOperation, ProjectSetupRequirement,
@@ -39,7 +39,9 @@ impl ProjectManagementTarget {
         keyring: Option<&Keyring>,
         serial_addressing: SerialAddressingSupport,
     ) -> Result<Self> {
-        let (keys, _) = resolve_management_keys(device.serial, device.address, &device.id, keys, keyring)?;
+        let (keys, _) =
+            KeyResolver::new(keys).with_keyring(keyring).management_keys(device.serial, device.address, &device.id)?;
+
         Ok(Self { id: device.id.clone(), address: device.address, serial_addressing, keys })
     }
 
