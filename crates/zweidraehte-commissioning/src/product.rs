@@ -179,13 +179,10 @@ impl ProjectProduct {
 /// Apply project parameter/object overrides over product and visible-ref
 /// values, then produce the existing format-neutral download model.
 impl ProjectProduct {
-    ///
-    /// `pl_repeater_in_domain` says whether a PL110 repeater is among the
-    /// devices in the device's domain; [`pl_repeater_in_domain`] finds it
-    /// from the project's products.
-    ///
-    /// `rf_domains` holds the devices of the project's RF domains, whose
-    /// slots and links an RF Multi device is told.
+    /// Evaluate the device with the PL110 repeater and RF Multi peers from its
+    /// project topology. [`PlacedDevice::pl_repeater_in_domain`] determines whether
+    /// the PL110 domain contains a repeater. `rf_domains` supplies the peer links
+    /// and acknowledgement slots used for RF Multi tables.
     pub(crate) fn evaluate(
         &self,
         project: &AuthoredProject,
@@ -196,7 +193,8 @@ impl ProjectProduct {
         let product = self.product();
         validate_data_secure_capability(project_device, product)?;
 
-        let mut topology = topology_configuration(project, project_device, product, pl_repeater_in_domain)?;
+        let placed = PlacedDevice::new(project, project_device);
+        let mut topology = placed.topology_configuration(product, pl_repeater_in_domain)?;
         topology.rf_multi = rf_domains.tables(project, project_device, self)?;
 
         let mut object_memberships = Vec::new();
@@ -256,9 +254,7 @@ impl ProjectProduct {
 
         let mut warnings = Vec::new();
 
-        if ip_side_left(
-            project,
-            project_device,
+        if placed.ip_side_left(
             product.mask_version_id() == super::path::IP_ROUTER_MASK,
             product.hardware_ip_enabled().unwrap_or(true),
             &product.programming_options().ip_configuration().value,
@@ -340,260 +336,274 @@ impl ProjectProduct {
     }
 }
 
-/// Whether a PL110 repeater is in `device`'s domain: a project device on a
-/// PL110 segment with the same domain address whose hardware repeats,
-/// `device` itself included. Devices without a loaded product count as no
-/// repeater.
-pub fn pl_repeater_in_domain(
-    project: &AuthoredProject,
-    products: &BTreeMap<ProjectDeviceId, ProjectProduct>,
-    device: &ProjectDevice,
-) -> bool {
-    let pl_domain = |candidate: &ProjectDevice| {
-        project
-            .segment(candidate.segment_ref())
-            .filter(|segment| segment.medium == zweidraehte_project::Medium::Pl110)
-            .map(|segment| segment.domain)
-    };
+// ================================================================================
+// A device in its project
+// ================================================================================
 
-    let Some(domain) = pl_domain(device) else { return false };
-
-    project.devices.values().filter(|candidate| pl_domain(candidate) == Some(domain)).any(|candidate| {
-        products.get(&candidate.id).and_then(|product| product.product().hardware_power_line_repeater()) == Some(true)
-    })
+/// A project device together with its placement and surrounding topology.
+///
+/// A device's own entry does not say which domain it is in, whether its
+/// line has a KNX/IP line above it, or which devices sit behind it. Those
+/// are the project's to say about it, and every question here needs both.
+#[derive(Clone, Copy)]
+pub struct PlacedDevice<'a> {
+    pub(super) project: &'a AuthoredProject,
+    pub(super) device: &'a ProjectDevice,
 }
 
-fn topology_configuration(
-    project: &AuthoredProject,
-    project_device: &ProjectDevice,
-    product: &ProductData,
-    pl_repeater_in_domain: bool,
-) -> Result<TopologyConfiguration> {
-    let group_filter = match (project_device.coupler_role(), project_device.routing) {
-        (None, None) => None,
-        (None, Some(_)) => {
-            return Err(Error::InvalidProject(ErrorDetail::new(format!(
-                "device `{}` declares group routing but is not an address-zero topology coupler",
-                project_device.id
-            ))));
-        }
-        (Some(_), None) => {
-            return Err(Error::InvalidProject(ErrorDetail::new(format!(
-                "topology coupler `{}` has no group-routing policy",
-                project_device.id
-            ))));
-        }
-        (Some(_), Some(policy)) => {
-            let addresses = match policy {
-                CouplerRoutingPolicy::Filter => project
-                    .coupler_filter_addresses(&project_device.id)
-                    .map_err(|error| {
-                        Error::InvalidProject(ErrorDetail::new(format!(
-                            "could not derive group filter for `{}`: {error}",
-                            project_device.id
-                        )))
-                    })?
-                    .ok_or_else(|| {
-                        Error::InvalidProject(ErrorDetail::new(format!(
-                            "filtering coupler `{}` produced no group-filter configuration",
-                            project_device.id
-                        )))
-                    })?,
-                CouplerRoutingPolicy::RouteAll | CouplerRoutingPolicy::BlockAll => BTreeSet::new(),
-            };
+impl<'a> PlacedDevice<'a> {
+    pub fn new(project: &'a AuthoredProject, device: &'a ProjectDevice) -> Self {
+        Self { project, device }
+    }
 
-            Some(GroupFilterConfiguration { policy, addresses })
-        }
-    };
+    /// Whether a PL110 repeater is in `device`'s domain: a project device on a
+    /// PL110 segment with the same domain address whose hardware repeats,
+    /// `device` itself included. Devices without a loaded product count as no
+    /// repeater.
+    pub fn pl_repeater_in_domain(&self, products: &BTreeMap<ProjectDeviceId, ProjectProduct>) -> bool {
+        let Self { project, device } = *self;
+        let pl_domain = |candidate: &ProjectDevice| {
+            project
+                .segment(candidate.segment_ref())
+                .filter(|segment| segment.medium == zweidraehte_project::Medium::Pl110)
+                .map(|segment| segment.domain)
+        };
 
-    // PL110 and RF use an open-medium network-management phase. KNX/IP's
-    // routing multicast address instead belongs to the standard Parameter
-    // Object overlay and must never be sent through the open-medium
-    // domain-address services.
-    // The domain is the device's segment's: a sub-segment has its own.
-    let segment = project.segment(project_device.segment_ref()).ok_or_else(|| {
-        Error::InvalidProject(ErrorDetail::new(format!(
-            "device `{}` is on no unique authored segment {}",
-            project_device.id,
-            project_device.segment_ref()
-        )))
-    })?;
-    let segment_coupler =
-        segment_coupler_configuration(project, project_device, &segment, product.coupler_capabilities())?;
+        let Some(domain) = pl_domain(device) else { return false };
 
-    let domain_address = match segment.domain {
-        Some(domain @ (zweidraehte_project::DomainAddress::Pl(_) | zweidraehte_project::DomainAddress::Rf(_))) => {
-            Some(domain)
-        }
-        Some(zweidraehte_project::DomainAddress::Ip(_)) | None => None,
-    };
+        project.devices.values().filter(|candidate| pl_domain(candidate) == Some(domain)).any(|candidate| {
+            products.get(&candidate.id).and_then(|product| product.product().hardware_power_line_repeater())
+                == Some(true)
+        })
+    }
 
-    let ip = ip_configuration(
-        project,
-        project_device,
-        product.mask_version_id() == super::path::IP_ROUTER_MASK,
-        // Loose application XML binds no hardware; it is taken to have the
-        // IP side its mask promises.
-        product.hardware_ip_enabled().unwrap_or(true),
-        product.programming_options().ip_configuration().value,
-    )?;
+    pub(super) fn topology_configuration(
+        &self,
+        product: &ProductData,
+        pl_repeater_in_domain: bool,
+    ) -> Result<TopologyConfiguration> {
+        let Self { project, device: project_device } = *self;
 
-    Ok(TopologyConfiguration {
-        domain_address,
-        group_filter,
-        ip,
-        pl_repeater_in_domain,
-        pl_repeater: product.hardware_power_line_repeater().unwrap_or(false),
-        // Hardware that can retransmit is told the project's switch; other
-        // hardware is told nothing.
-        rf_retransmitter: product
-            .hardware_rf_retransmitter()
-            .unwrap_or(false)
-            .then_some(project_device.rf.retransmitter),
-        segment_coupler,
-        // Read off the other devices of its RF domain ([`RfDomains`]).
-        rf_multi: RfMultiTables::default(),
-    })
-}
-
-/// Whether `project_device` is a KNXnet/IP router (`router`) whose IP side
-/// the tool would configure but cannot.
-///
-/// The router takes that side from the KNX/IP line above it. Placed below
-/// a line that is not one, it is loaded without it and keeps whatever IP
-/// configuration it has. That is a warning, not a refusal: a project
-/// drafted around this one device has no line above it to say more.
-fn ip_side_left(
-    project: &AuthoredProject,
-    project_device: &ProjectDevice,
-    router: bool,
-    hardware_ip_enabled: bool,
-    mode: &IpConfigurationMode,
-) -> bool {
-    router
-        && hardware_ip_enabled
-        && *mode == IpConfigurationMode::Tool
-        && project_device.medium != zweidraehte_project::Medium::Ip
-        && project.ip_line_of(project_device).is_none()
-}
-
-/// The standard IP configuration the tool gives `project_device`, if any.
-///
-/// A device on a KNX/IP line has a KNX/IP side, and so has the KNXnet/IP
-/// router (`router`) that couples a line to the KNX/IP line above it: it
-/// sits on the twisted-pair line it serves. The line of that side has the
-/// routing multicast address and the project's identifier, the device
-/// declares the rest. Whether the tool or the product's own parameters
-/// configure it is the product's to say (`mode`).
-///
-/// Hardware that does not say it is IP-enabled (`hardware_ip_enabled`) has
-/// no IP side to configure, whatever its program's mask: a tool manages no
-/// configuration for it, and the engine is handed none. Such a product
-/// declares no IP fields.
-fn ip_configuration(
-    project: &AuthoredProject,
-    project_device: &ProjectDevice,
-    router: bool,
-    hardware_ip_enabled: bool,
-    mode: IpConfigurationMode,
-) -> Result<Option<ToolManagedIpConfiguration>> {
-    let invalid = |message: String| Error::InvalidProject(ErrorDetail::new(message));
-    let id = &project_device.id;
-
-    let ip_line = project.ip_line_of(project_device);
-
-    let authored = match (ip_line, project_device.ip.as_ref()) {
-        (
-            Some(zweidraehte_project::LineTopology {
-                domain: Some(zweidraehte_project::DomainAddress::Ip(routing_multicast_address)),
-                ip: Some(line),
-                ..
-            }),
-            device,
-        ) => device.map(|device| ToolManagedIpConfiguration {
-            project_installation_id: line.project_installation_id,
-            assignment: device.assignment,
-            routing_multicast_address,
-            multicast_ttl: device.multicast_ttl,
-            friendly_name: device.friendly_name.clone(),
-            additional_individual_addresses: device.additional_individual_addresses.clone(),
-            security: device.security.clone(),
-            password_users: device.password_users.clone(),
-        }),
-        (None, None) => None,
-        _ => return Err(invalid(format!("device `{id}` has inconsistent KNX/IP line and device configuration"))),
-    };
-
-    // Any other coupler below a KNX/IP line has no KNX/IP side: its
-    // product has no object to take a configuration.
-    let has_ip_side = project_device.medium == zweidraehte_project::Medium::Ip || (ip_line.is_some() && router);
-    if !has_ip_side {
-        return match authored {
-            Some(_) => {
-                Err(invalid(format!("device `{id}` declares IP configuration, but its product is no KNXnet/IP router")))
+        let group_filter = match (project_device.coupler_role(), project_device.routing) {
+            (None, None) => None,
+            (None, Some(_)) => {
+                return Err(Error::InvalidProject(ErrorDetail::new(format!(
+                    "device `{}` declares group routing but is not an address-zero topology coupler",
+                    project_device.id
+                ))));
             }
-            None => Ok(None),
+            (Some(_), None) => {
+                return Err(Error::InvalidProject(ErrorDetail::new(format!(
+                    "topology coupler `{}` has no group-routing policy",
+                    project_device.id
+                ))));
+            }
+            (Some(_), Some(policy)) => {
+                let addresses = match policy {
+                    CouplerRoutingPolicy::Filter => project
+                        .coupler_filter_addresses(&project_device.id)
+                        .map_err(|error| {
+                            Error::InvalidProject(ErrorDetail::new(format!(
+                                "could not derive group filter for `{}`: {error}",
+                                project_device.id
+                            )))
+                        })?
+                        .ok_or_else(|| {
+                            Error::InvalidProject(ErrorDetail::new(format!(
+                                "filtering coupler `{}` produced no group-filter configuration",
+                                project_device.id
+                            )))
+                        })?,
+                    CouplerRoutingPolicy::RouteAll | CouplerRoutingPolicy::BlockAll => BTreeSet::new(),
+                };
+
+                Some(GroupFilterConfiguration { policy, addresses })
+            }
         };
+
+        // PL110 and RF use an open-medium network-management phase. KNX/IP's
+        // routing multicast address instead belongs to the standard Parameter
+        // Object overlay and must never be sent through the open-medium
+        // domain-address services.
+        // The domain is the device's segment's: a sub-segment has its own.
+        let segment = project.segment(project_device.segment_ref()).ok_or_else(|| {
+            Error::InvalidProject(ErrorDetail::new(format!(
+                "device `{}` is on no unique authored segment {}",
+                project_device.id,
+                project_device.segment_ref()
+            )))
+        })?;
+        let segment_coupler = self.segment_coupler_configuration(&segment, product.coupler_capabilities())?;
+
+        let domain_address = match segment.domain {
+            Some(domain @ (zweidraehte_project::DomainAddress::Pl(_) | zweidraehte_project::DomainAddress::Rf(_))) => {
+                Some(domain)
+            }
+            Some(zweidraehte_project::DomainAddress::Ip(_)) | None => None,
+        };
+
+        let ip = self.ip_configuration(
+            product.mask_version_id() == super::path::IP_ROUTER_MASK,
+            // Loose application XML binds no hardware; it is taken to have the
+            // IP side its mask promises.
+            product.hardware_ip_enabled().unwrap_or(true),
+            product.programming_options().ip_configuration().value,
+        )?;
+
+        Ok(TopologyConfiguration {
+            domain_address,
+            group_filter,
+            ip,
+            pl_repeater_in_domain,
+            pl_repeater: product.hardware_power_line_repeater().unwrap_or(false),
+            // Hardware that can retransmit is told the project's switch; other
+            // hardware is told nothing.
+            rf_retransmitter: product
+                .hardware_rf_retransmitter()
+                .unwrap_or(false)
+                .then_some(project_device.rf.retransmitter),
+            segment_coupler,
+            // Read off the other devices of its RF domain ([`RfDomains`]).
+            rf_multi: RfMultiTables::default(),
+        })
     }
 
-    if !hardware_ip_enabled {
-        return match authored {
-            Some(_) => Err(invalid(format!(
-                "device `{id}` declares IP configuration, but its product's hardware is not IP-enabled"
+    /// Whether `project_device` is a KNXnet/IP router (`router`) whose IP side
+    /// the tool would configure but cannot.
+    ///
+    /// The router takes that side from the KNX/IP line above it. Placed below
+    /// a line that is not one, it is loaded without it and keeps whatever IP
+    /// configuration it has. That is a warning, not a refusal: a project
+    /// drafted around this one device has no line above it to say more.
+    pub(super) fn ip_side_left(&self, router: bool, hardware_ip_enabled: bool, mode: &IpConfigurationMode) -> bool {
+        let Self { project, device: project_device } = *self;
+
+        router
+            && hardware_ip_enabled
+            && *mode == IpConfigurationMode::Tool
+            && project_device.medium != zweidraehte_project::Medium::Ip
+            && project.ip_line_of(project_device).is_none()
+    }
+
+    /// The standard IP configuration the tool gives `project_device`, if any.
+    ///
+    /// A device on a KNX/IP line has a KNX/IP side, and so has the KNXnet/IP
+    /// router (`router`) that couples a line to the KNX/IP line above it: it
+    /// sits on the twisted-pair line it serves. The line of that side has the
+    /// routing multicast address and the project's identifier, the device
+    /// declares the rest. Whether the tool or the product's own parameters
+    /// configure it is the product's to say (`mode`).
+    ///
+    /// Hardware that does not say it is IP-enabled (`hardware_ip_enabled`) has
+    /// no IP side to configure, whatever its program's mask: a tool manages no
+    /// configuration for it, and the engine is handed none. Such a product
+    /// declares no IP fields.
+    fn ip_configuration(
+        &self,
+        router: bool,
+        hardware_ip_enabled: bool,
+        mode: IpConfigurationMode,
+    ) -> Result<Option<ToolManagedIpConfiguration>> {
+        let Self { project, device: project_device } = *self;
+        let invalid = |message: String| Error::InvalidProject(ErrorDetail::new(message));
+        let id = &project_device.id;
+
+        let ip_line = project.ip_line_of(project_device);
+
+        let authored = match (ip_line, project_device.ip.as_ref()) {
+            (
+                Some(zweidraehte_project::LineTopology {
+                    domain: Some(zweidraehte_project::DomainAddress::Ip(routing_multicast_address)),
+                    ip: Some(line),
+                    ..
+                }),
+                device,
+            ) => device.map(|device| ToolManagedIpConfiguration {
+                project_installation_id: line.project_installation_id,
+                assignment: device.assignment,
+                routing_multicast_address,
+                multicast_ttl: device.multicast_ttl,
+                friendly_name: device.friendly_name.clone(),
+                additional_individual_addresses: device.additional_individual_addresses.clone(),
+                security: device.security.clone(),
+                password_users: device.password_users.clone(),
+            }),
+            (None, None) => None,
+            _ => return Err(invalid(format!("device `{id}` has inconsistent KNX/IP line and device configuration"))),
+        };
+
+        // Any other coupler below a KNX/IP line has no KNX/IP side: its
+        // product has no object to take a configuration.
+        let has_ip_side = project_device.medium == zweidraehte_project::Medium::Ip || (ip_line.is_some() && router);
+        if !has_ip_side {
+            return match authored {
+                Some(_) => Err(invalid(format!(
+                    "device `{id}` declares IP configuration, but its product is no KNXnet/IP router"
+                ))),
+                None => Ok(None),
+            };
+        }
+
+        if !hardware_ip_enabled {
+            return match authored {
+                Some(_) => Err(invalid(format!(
+                    "device `{id}` declares IP configuration, but its product's hardware is not IP-enabled"
+                ))),
+                None => Ok(None),
+            };
+        }
+
+        match (mode, authored) {
+            (IpConfigurationMode::Tool, Some(authored)) => Ok(Some(authored)),
+            (IpConfigurationMode::Tool, None) => {
+                Err(invalid(format!("tool-managed KNX/IP product `{id}` needs complete authored IP configuration")))
+            }
+            (IpConfigurationMode::Custom, None) => Ok(None),
+            (IpConfigurationMode::Custom, Some(_)) => Err(invalid(format!(
+                "KNX/IP product `{id}` declares IPConfig=Custom; configure its manufacturer parameters instead of the standard IP fields"
             ))),
-            None => Ok(None),
-        };
-    }
-
-    match (mode, authored) {
-        (IpConfigurationMode::Tool, Some(authored)) => Ok(Some(authored)),
-        (IpConfigurationMode::Tool, None) => {
-            Err(invalid(format!("tool-managed KNX/IP product `{id}` needs complete authored IP configuration")))
-        }
-        (IpConfigurationMode::Custom, None) => Ok(None),
-        (IpConfigurationMode::Custom, Some(_)) => Err(invalid(format!(
-            "KNX/IP product `{id}` declares IPConfig=Custom; configure its manufacturer parameters instead of the standard IP fields"
-        ))),
-        (IpConfigurationMode::Unknown(value), _) => {
-            Err(invalid(format!("KNX/IP product `{id}` declares unknown IPConfig value `{value}`")))
+            (IpConfigurationMode::Unknown(value), _) => {
+                Err(invalid(format!("KNX/IP product `{id}` declares unknown IPConfig value `{value}`")))
+            }
         }
     }
-}
 
-/// Collect the individual addresses that a subsegment coupler must forward,
-/// including its own address. Return `None` if `project_device` is not the
-/// declared coupler.
-///
-/// Require the product's `SegmentCoupler` capability before configuring a
-/// subsegment. Without it, the secondary router object can be absent, causing
-/// programming to fail after the coupler has already been unloaded.
-// TODO: the devices' additional addresses too, once the project model
-// has them.
-fn segment_coupler_configuration(
-    project: &AuthoredProject,
-    project_device: &ProjectDevice,
-    segment: &SegmentTopology,
-    capabilities: &[CouplerCapability],
-) -> Result<Option<SegmentCouplerConfiguration>> {
-    if segment.at.is_main() || segment.router.as_ref() != Some(&project_device.id) {
-        return Ok(None);
+    /// Collect the individual addresses that a subsegment coupler must forward,
+    /// including its own address. Return `None` if `project_device` is not the
+    /// declared coupler.
+    ///
+    /// Require the product's `SegmentCoupler` capability before configuring a
+    /// subsegment. Without it, the secondary router object can be absent, causing
+    /// programming to fail after the coupler has already been unloaded.
+    // TODO: the devices' additional addresses too, once the project model
+    // has them.
+    fn segment_coupler_configuration(
+        &self,
+        segment: &SegmentTopology,
+        capabilities: &[CouplerCapability],
+    ) -> Result<Option<SegmentCouplerConfiguration>> {
+        let Self { project, device: project_device } = *self;
+
+        if segment.at.is_main() || segment.router.as_ref() != Some(&project_device.id) {
+            return Ok(None);
+        }
+
+        if !capabilities.contains(&CouplerCapability::SegmentCoupler) {
+            return Err(Error::InvalidProject(ErrorDetail::new(format!(
+                "device `{}` is the coupler of sub-segment {}, but its product cannot be a segment coupler",
+                project_device.id, segment.at
+            ))));
+        }
+
+        let addresses = project
+            .devices
+            .values()
+            .filter(|device| device.segment_ref() == segment.at)
+            .map(|device| device.address.device())
+            .collect();
+
+        Ok(Some(SegmentCouplerConfiguration { addresses }))
     }
-
-    if !capabilities.contains(&CouplerCapability::SegmentCoupler) {
-        return Err(Error::InvalidProject(ErrorDetail::new(format!(
-            "device `{}` is the coupler of sub-segment {}, but its product cannot be a segment coupler",
-            project_device.id, segment.at
-        ))));
-    }
-
-    let addresses = project
-        .devices
-        .values()
-        .filter(|device| device.segment_ref() == segment.at)
-        .map(|device| device.address.device())
-        .collect();
-
-    Ok(Some(SegmentCouplerConfiguration { addresses }))
 }
 
 fn validate_data_secure_capability(project_device: &ProjectDevice, product: &ProductData) -> Result<()> {
@@ -709,12 +719,14 @@ mod tests {
         ))
         .expect("the project parses");
         let refusal = |device: &str, router, mode| {
-            ip_configuration(&project, &project.devices[device], router, true, mode)
+            PlacedDevice::new(&project, &project.devices[device])
+                .ip_configuration(router, true, mode)
                 .expect_err("the configuration is refused")
                 .to_string()
         };
 
-        let configured = ip_configuration(&project, &project.devices["router"], true, true, IpConfigurationMode::Tool)
+        let configured = PlacedDevice::new(&project, &project.devices["router"])
+            .ip_configuration(true, true, IpConfigurationMode::Tool)
             .expect("the router's configuration is consistent")
             .expect("the tool configures the router");
 
@@ -732,13 +744,23 @@ mod tests {
         // coupler below the KNX/IP line is simply none of its devices.
         assert!(refusal("coupler", true, IpConfigurationMode::Tool).contains("needs complete authored IP"));
 
-        let plain = ip_configuration(&project, &project.devices["coupler"], false, true, IpConfigurationMode::Tool);
+        let plain = PlacedDevice::new(&project, &project.devices["coupler"]).ip_configuration(
+            false,
+            true,
+            IpConfigurationMode::Tool,
+        );
+
         assert!(matches!(plain, Ok(None)));
 
         // Hardware that is not IP-enabled has no IP side under a router's
         // mask either: it needs no fields and must not have them.
-        let bare =
-            |device: &str| ip_configuration(&project, &project.devices[device], true, false, IpConfigurationMode::Tool);
+        let bare = |device: &str| {
+            PlacedDevice::new(&project, &project.devices[device]).ip_configuration(
+                true,
+                false,
+                IpConfigurationMode::Tool,
+            )
+        };
 
         assert!(matches!(bare("coupler"), Ok(None)));
         assert!(bare("router").expect_err("fields without an IP side").to_string().contains("not IP-enabled"));
@@ -774,7 +796,7 @@ mod tests {
         project_installation_id 42.3"#,
         );
         let left = |project: &AuthoredProject, router, hardware, mode| {
-            ip_side_left(project, &project.devices["router"], router, hardware, &mode)
+            PlacedDevice::new(project, &project.devices["router"]).ip_side_left(router, hardware, &mode)
         };
 
         assert!(left(&below_tp, true, true, IpConfigurationMode::Tool));
@@ -863,7 +885,7 @@ mod tests {
             let device = device(id);
             let segment = project.segment(device.segment_ref()).expect("the device's segment is declared");
 
-            segment_coupler_configuration(&project, device, &segment, capabilities)
+            PlacedDevice::new(&project, device).segment_coupler_configuration(&segment, capabilities)
         };
 
         let capable = [CouplerCapability::SecurityProxy, CouplerCapability::SegmentCoupler];

@@ -342,125 +342,121 @@ pub struct RouterFacts {
     pub routing_apdu: Option<u16>,
 }
 
-/// Whether the project leaves open which segment of its line a tool at
-/// `address` is on: the line has more than one segment, and no project
-/// device has the address. Only the bus can tell then
-/// ([`Interface::below`]).
+/// The tool's place in a project: where its interface is, among the
+/// segments the project declares.
+///
+/// Nothing about the way is discovered here. Which segment the tool is on
+/// and which couplers lie between it and a device are the project's to
+/// say; what only the bus can say (the segment coupler the tool is below)
+/// the caller asked for and put into the [`Interface`].
 #[cfg(feature = "topology")]
-pub fn segment_is_open(project: &AuthoredProject, address: IndividualAddress) -> bool {
-    let lookup = project.segments_at(address);
-    !lookup.found && lookup.candidates.len() > 1
-}
-
-/// The segment the interface is on: the backbone's main segment for a tool
-/// on KNXnet/IP routing, the sub-segment of the segment coupler the tool
-/// was found below, otherwise the segment at the interface's address
-/// whose medium and domain address are the interface's.
-// TODO: read the domain of interfaces that report one.
-#[cfg(feature = "topology")]
-pub fn local_segment(project: &AuthoredProject, interface: Interface) -> Option<SegmentRef> {
-    if interface.routing {
-        return project.segment(SegmentRef::BACKBONE).map(|segment| segment.at);
-    }
-
-    let candidates = project.segments_at(interface.address).candidates;
-
-    // A coupler that hears the tool on its secondary side settles it,
-    // whatever the media say: two segments of a line may share a medium.
-    // A coupler the project does not place leaves the question to them.
-    if let Some(coupler) = interface.below {
-        let served = candidates.iter().copied().find(|at| {
-            project
-                .segment(*at)
-                .and_then(|segment| segment.router)
-                .and_then(|router| project.devices.get(&router))
-                .is_some_and(|router| router.address == coupler)
-        });
-        if served.is_some() {
-            return served;
-        }
-    }
-
-    candidates.into_iter().find(|at| {
-        project.segment(*at).is_some_and(|segment| {
-            interface.medium.is_none_or(|medium| segment.medium == medium) && segment.domain == interface.domain
-        })
-    })
-}
-
-/// The segment the way to `target` ends in: its own, unless it is the
-/// router connecting its segment to the rest, seen from outside that
-/// segment, where it is reached in the parent segment.
-#[cfg(feature = "topology")]
-fn target_segment(project: &AuthoredProject, target: &ProjectDeviceId, local: SegmentRef) -> Option<SegmentRef> {
-    let at = project.segment_of_device(target)?;
-
-    let routes_its_segment = project.segment(at).and_then(|segment| segment.router).as_ref() == Some(target);
-    if routes_its_segment && !within(project, local, at) {
-        return project.parent_segment(at).or(Some(at));
-    }
-
-    Some(at)
-}
-
-/// Whether `inner` is `outer` or below it.
-#[cfg(feature = "topology")]
-fn within(project: &AuthoredProject, inner: SegmentRef, outer: SegmentRef) -> bool {
-    let mut at = Some(inner);
-
-    while let Some(segment) = at {
-        if segment == outer {
-            return true;
-        }
-
-        at = project.parent_segment(segment);
-    }
-
-    false
-}
-
-/// The couplers between `interface` and the project device `target`, tool
-/// side first, with `router` describing each coupler's project device. A
-/// tool whose segment the project does not name is taken to be on the
-/// target's segment: the direct path, which opens nothing.
-#[cfg(feature = "topology")]
-pub fn communication_path_with<E>(
-    project: &AuthoredProject,
+#[derive(Debug, Clone, Copy)]
+pub struct ToolPosition<'a> {
+    project: &'a AuthoredProject,
     interface: Interface,
-    target: &ProjectDeviceId,
-    mut router: impl FnMut(&ProjectDeviceId) -> Result<RouterFacts, E>,
-) -> Result<CommunicationPath, E> {
-    let Some(local) = local_segment(project, interface) else {
-        return Ok(CommunicationPath::direct());
-    };
-    let Some(to) = target_segment(project, target, local) else {
-        return Ok(CommunicationPath::direct());
-    };
+}
 
-    let mut couplers = Vec::new();
-    for hop in project.route(local, to) {
-        let segment = project.segment(hop.segment).expect("a route passes only declared segments");
-
-        // The coupler's upper side is its parent segment's medium unless
-        // its own device says otherwise. A parent the project leaves out
-        // ends the route above the coupler; it counts as TP1, the medium of
-        // a main line.
-        let parent = project.parent_segment(hop.segment).and_then(|parent| project.segment(parent));
-        let facts = router(&hop.router)?;
-        couplers.push(PathCoupler {
-            address: project.devices[&hop.router].address,
-            primary: facts.primary.or(parent.map(|parent| parent.medium)).unwrap_or(Medium::Tp1),
-            secondary: segment.medium,
-            downwards: hop.downwards,
-            features: facts.features,
-            segment_coupler: hop.role == RouterRole::Segment,
-            tool_key: facts.tool_key,
-            access_key: facts.access_key,
-            routing_apdu: facts.routing_apdu,
-        });
+#[cfg(feature = "topology")]
+impl<'a> ToolPosition<'a> {
+    pub fn new(project: &'a AuthoredProject, interface: Interface) -> Self {
+        Self { project, interface }
     }
 
-    Ok(CommunicationPath { couplers })
+    /// The segment the interface is on: the backbone's main segment for a tool
+    /// on KNXnet/IP routing, the sub-segment of the segment coupler the tool
+    /// was found below, otherwise the segment at the interface's address
+    /// whose medium and domain address are the interface's.
+    // TODO: read the domain of interfaces that report one.
+    pub fn segment(&self) -> Option<SegmentRef> {
+        let Self { project, interface } = *self;
+
+        if interface.routing {
+            return project.segment(SegmentRef::BACKBONE).map(|segment| segment.at);
+        }
+
+        let candidates = project.segments_at(interface.address).candidates;
+
+        // A coupler that hears the tool on its secondary side settles it,
+        // whatever the media say: two segments of a line may share a medium.
+        // A coupler the project does not place leaves the question to them.
+        if let Some(coupler) = interface.below {
+            let served = candidates.iter().copied().find(|at| {
+                project
+                    .segment(*at)
+                    .and_then(|segment| segment.router)
+                    .and_then(|router| project.devices.get(&router))
+                    .is_some_and(|router| router.address == coupler)
+            });
+            if served.is_some() {
+                return served;
+            }
+        }
+
+        candidates.into_iter().find(|at| {
+            project.segment(*at).is_some_and(|segment| {
+                interface.medium.is_none_or(|medium| segment.medium == medium) && segment.domain == interface.domain
+            })
+        })
+    }
+
+    /// Select the segment from which the tool reaches `target`. Normally this is the
+    /// target's own segment. When approaching a segment's router from outside that
+    /// segment, use its parent.
+    fn target_segment(&self, target: &ProjectDeviceId, local: SegmentRef) -> Option<SegmentRef> {
+        let project = self.project;
+        let at = project.segment_of_device(target)?;
+
+        let routes_its_segment = project.segment(at).and_then(|segment| segment.router).as_ref() == Some(target);
+        if routes_its_segment && !project.is_within(local, at) {
+            return project.parent_segment(at).or(Some(at));
+        }
+
+        Some(at)
+    }
+
+    /// The couplers between the tool and the project device `target`, tool
+    /// side first, with `router` describing each coupler's project device. A
+    /// tool whose segment the project does not name is taken to be on the
+    /// target's segment: the direct path, which opens nothing.
+    pub fn path_to<E>(
+        &self,
+        target: &ProjectDeviceId,
+        mut router: impl FnMut(&ProjectDeviceId) -> Result<RouterFacts, E>,
+    ) -> Result<CommunicationPath, E> {
+        let project = self.project;
+
+        let Some(local) = self.segment() else {
+            return Ok(CommunicationPath::direct());
+        };
+        let Some(to) = self.target_segment(target, local) else {
+            return Ok(CommunicationPath::direct());
+        };
+
+        let mut couplers = Vec::new();
+        for hop in project.route(local, to) {
+            let segment = project.segment(hop.segment).expect("a route passes only declared segments");
+
+            // The coupler's upper side is its parent segment's medium unless
+            // its own device says otherwise. A parent the project leaves out
+            // ends the route above the coupler; it counts as TP1, the medium of
+            // a main line.
+            let parent = project.parent_segment(hop.segment).and_then(|parent| project.segment(parent));
+            let facts = router(&hop.router)?;
+            couplers.push(PathCoupler {
+                address: project.devices[&hop.router].address,
+                primary: facts.primary.or(parent.map(|parent| parent.medium)).unwrap_or(Medium::Tp1),
+                secondary: segment.medium,
+                downwards: hop.downwards,
+                features: facts.features,
+                segment_coupler: hop.role == RouterRole::Segment,
+                tool_key: facts.tool_key,
+                access_key: facts.access_key,
+                routing_apdu: facts.routing_apdu,
+            });
+        }
+
+        Ok(CommunicationPath { couplers })
+    }
 }
 
 #[cfg(test)]
@@ -672,7 +668,7 @@ mod topology_tests {
             below: None,
         };
 
-        assert_eq!(local_segment(&project, routing), Some(SegmentRef::BACKBONE));
+        assert_eq!(ToolPosition::new(&project, routing).segment(), Some(SegmentRef::BACKBONE));
 
         // An address no device has may be in any segment of its line; the
         // interface's medium picks one.
@@ -684,15 +680,15 @@ mod topology_tests {
             below: None,
         };
 
-        assert_eq!(local_segment(&project, tp1), Some(SegmentRef::main(1, 1)));
+        assert_eq!(ToolPosition::new(&project, tp1).segment(), Some(SegmentRef::main(1, 1)));
 
         // On an open medium the domain must be the segment's too.
         let rf = Interface { medium: Some(Medium::Rf), domain: Some(DomainAddress::Rf(GARDEN_DOMAIN)), ..tp1 };
-        assert_eq!(local_segment(&project, rf), Some(GARDEN));
-        assert_eq!(local_segment(&project, Interface { domain: None, ..rf }), None);
+        assert_eq!(ToolPosition::new(&project, rf).segment(), Some(GARDEN));
+        assert_eq!(ToolPosition::new(&project, Interface { domain: None, ..rf }).segment(), None);
 
         let pl = Interface { medium: Some(Medium::Pl110), ..tp1 };
-        assert_eq!(local_segment(&project, pl), None);
+        assert_eq!(ToolPosition::new(&project, pl).segment(), None);
     }
 
     #[test]
@@ -702,9 +698,9 @@ mod topology_tests {
         // The line has two segments and nobody has the tool's address: the
         // project leaves open where the tool is. A device's own address
         // does not, and neither does a line of one segment.
-        assert!(segment_is_open(&project, IndividualAddress::new(1, 1, 250)));
-        assert!(!segment_is_open(&project, IndividualAddress::new(1, 1, 10)));
-        assert!(!segment_is_open(&project, IndividualAddress::new(1, 0, 250)));
+        assert!(project.segment_is_open(IndividualAddress::new(1, 1, 250)));
+        assert!(!project.segment_is_open(IndividualAddress::new(1, 1, 10)));
+        assert!(!project.segment_is_open(IndividualAddress::new(1, 0, 250)));
 
         // A tool that reports no medium would be taken to be on the main
         // segment, the first of the line. The coupler that hears it on
@@ -717,13 +713,14 @@ mod topology_tests {
             below: None,
         };
 
-        assert_eq!(local_segment(&project, unknown), Some(SegmentRef::main(1, 1)));
+        assert_eq!(ToolPosition::new(&project, unknown).segment(), Some(SegmentRef::main(1, 1)));
 
         let below = Interface { below: Some(IndividualAddress::new(1, 1, 200)), ..unknown };
-        assert_eq!(local_segment(&project, below), Some(GARDEN));
+        assert_eq!(ToolPosition::new(&project, below).segment(), Some(GARDEN));
 
         // The way out of the garden passes that coupler, upwards.
-        let path = communication_path_with(&project, below, &id("switch"), |_| Ok::<_, ()>(RouterFacts::default()))
+        let path = ToolPosition::new(&project, below)
+            .path_to(&id("switch"), |_| Ok::<_, ()>(RouterFacts::default()))
             .expect("the path is planned");
 
         assert_eq!(path.couplers.len(), 1);
@@ -733,25 +730,33 @@ mod topology_tests {
 
         // A coupler the project does not place settles nothing.
         let stranger = Interface { below: Some(IndividualAddress::new(1, 1, 77)), ..unknown };
-        assert_eq!(local_segment(&project, stranger), Some(SegmentRef::main(1, 1)));
+        assert_eq!(ToolPosition::new(&project, stranger).segment(), Some(SegmentRef::main(1, 1)));
     }
 
     #[test]
     fn a_router_seen_from_outside_its_segment_is_reached_in_the_parent_segment() {
         let project = topology();
 
-        assert_eq!(target_segment(&project, &id("light"), SegmentRef::main(1, 1)), Some(GARDEN));
+        // Where the way ends depends on the tool's segment alone, which
+        // each question names; the interface itself does not matter.
+        let tool = ToolPosition::new(&project, Interface {
+            address: IndividualAddress::new(1, 1, 250),
+            medium: None,
+            domain: None,
+            routing: false,
+            below: None,
+        });
+        let target_segment = |target: &ProjectDeviceId, local| tool.target_segment(target, local);
+
+        assert_eq!(target_segment(&id("light"), SegmentRef::main(1, 1)), Some(GARDEN));
 
         // The media coupler routes the garden: from the line it is on the
         // line, from inside the garden in the garden.
-        assert_eq!(
-            target_segment(&project, &id("media_coupler"), SegmentRef::main(1, 1)),
-            Some(SegmentRef::main(1, 1))
-        );
-        assert_eq!(target_segment(&project, &id("media_coupler"), GARDEN), Some(GARDEN));
+        assert_eq!(target_segment(&id("media_coupler"), SegmentRef::main(1, 1)), Some(SegmentRef::main(1, 1)));
+        assert_eq!(target_segment(&id("media_coupler"), GARDEN), Some(GARDEN));
 
         // The line coupler, from the backbone, on the area's main line.
-        assert_eq!(target_segment(&project, &id("line_coupler"), SegmentRef::BACKBONE), Some(SegmentRef::main(1, 0)));
+        assert_eq!(target_segment(&id("line_coupler"), SegmentRef::BACKBONE), Some(SegmentRef::main(1, 0)));
     }
 
     #[test]
@@ -779,7 +784,7 @@ mod topology_tests {
             below: None,
         };
         let facts = |_: &ProjectDeviceId| Ok::<_, ()>(RouterFacts::default());
-        let path = communication_path_with(&project, interface, &id("ip_device"), facts).expect("the path is found");
+        let path = ToolPosition::new(&project, interface).path_to(&id("ip_device"), facts).expect("the path is found");
         assert_eq!(path.couplers.len(), 1);
 
         let coupler = &path.couplers[0];

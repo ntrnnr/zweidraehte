@@ -35,7 +35,7 @@ use super::{
     BatchSelection, PlannedProjectDevice, ProgrammingBatchPlan, ProgrammingObserver, ProjectBatchFailureStage,
     ProjectPlanner, ProjectTask,
 };
-use zweidraehte_download::path::{Interface, segment_is_open};
+use zweidraehte_download::path::Interface;
 
 /// Result of running one task on one device.
 #[derive(Debug)]
@@ -351,7 +351,7 @@ impl ProjectCommissioningSession {
         }
 
         let address = bus.assigned_address();
-        if !self.inspect(|store| segment_is_open(store.authored(), address)).unwrap_or(false) {
+        if !self.inspect(|store| store.authored().segment_is_open(address)).unwrap_or(false) {
             return None;
         }
 
@@ -399,7 +399,7 @@ impl ProjectCommissioningSession {
         coupler: IndividualAddress,
     ) -> Result<Option<[u8; 16]>> {
         self.inspect(|store| {
-            let Some(router) = super::path::segment_router(store.authored(), interface, coupler) else {
+            let Some(router) = store.authored().segment_router_at(interface, coupler) else {
                 return Ok(None);
             };
 
@@ -655,7 +655,7 @@ impl ProjectCommissioningSession {
             // for again.
             let none = BTreeMap::new();
             let reported = store.state().map_or(&none, |state| &state.routing_apdu_lengths);
-            super::path::communication_path(store.authored(), &planner, interface, &planned.id, reported)
+            planner.communication_path(interface, &planned.id, reported)
         })?
     }
 

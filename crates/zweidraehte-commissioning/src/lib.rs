@@ -42,7 +42,7 @@ use zweidraehte_project::{
     AuthoredProject, CredentialCommitment, DeviceProgrammingRecord, DeviceProgrammingStatus, KeyEpoch, KeyId, KeyKind,
     KeyMaterialSource, KeyMetadata, KeyRecord, KeyScope, KeyStoreError, LoadedPart,
     MembershipRole as ProjectMembershipRole, MutableProjectState, NetId, NetSecurityPolicy as ProjectSecurityPolicy,
-    ProjectDevice, ProjectDeviceId, format_serial,
+    ProjectDeviceId, format_serial,
 };
 use zweidraehte_proto::address::GroupAddress;
 use zweidraehte_util::secret::SecretBytes;
@@ -638,36 +638,6 @@ impl ProjectPlanner<'_> {
     }
 }
 
-/// A previous live read may know a higher replay floor than topology or an
-/// imported keyring. Only rows which are still required may inherit that
-/// value: Security IO downloads replace the complete SIAT, so carrying an
-/// obsolete observation forward would silently keep a removed trust edge.
-fn merge_retained_target_siat(
-    rows: &mut BTreeMap<zweidraehte_proto::address::IndividualAddress, u64>,
-    project: &AuthoredProject,
-    target: &ProjectDevice,
-    state: Option<&MutableProjectState>,
-) {
-    let Some(serial) = target.serial else { return };
-    let serial = format_serial(&serial);
-    let Some(observed) = state.and_then(|state| state.devices.get(&serial)) else { return };
-    for (identity, &last_valid) in &observed.siat_last_valid {
-        let address = match identity {
-            zweidraehte_project::SenderIdentity::ManagedSerial(serial) => project
-                .devices
-                .values()
-                .find(|device| device.serial.as_ref().is_some_and(|candidate| format_serial(candidate) == *serial))
-                .map(|device| device.address),
-            zweidraehte_project::SenderIdentity::UnmanagedAddress(address) => address.parse().ok(),
-        };
-        if let Some(address) = address
-            && let Some(current) = rows.get_mut(&address)
-        {
-            *current = (*current).max(last_valid);
-        }
-    }
-}
-
 struct EmptyKeyMaterialSource;
 
 impl KeyMaterialSource for EmptyKeyMaterialSource {
@@ -711,7 +681,7 @@ impl ProjectPlanner<'_> {
         for id in included {
             let product = products.get(id).ok_or_else(|| Error::MissingProduct(id.clone()))?;
             let device = &project.devices[id];
-            let repeater = product::pl_repeater_in_domain(project, products, device);
+            let repeater = PlacedDevice::new(project, device).pl_repeater_in_domain(products);
             let mut evaluated = product.evaluate(project, device, repeater, &rf_domains)?;
             evaluated.warnings.extend(rf_domains.slot_findings(id));
             resolved.insert(id.clone(), evaluated);
@@ -737,6 +707,8 @@ impl ProjectPlanner<'_> {
         let mut evaluated = BTreeMap::new();
         for (id, lowered) in resolved {
             let authored = &project.devices[&id];
+            let placed = PlacedDevice::new(project, authored);
+
             let document = master_data.for_product(lowered.resolved.product())?;
             let serial_addressing = SerialAddressingSupport::for_product(lowered.resolved.product(), &document);
             let supports_data_secure = lowered.resolved.product().supports_data_secure();
@@ -757,9 +729,9 @@ impl ProjectPlanner<'_> {
                 .filter(|(_, protection)| **protection != GroupObjectProtection::Plain)
                 .map(|(address, _)| *address)
                 .collect();
-            let siat = senders.as_ref().map_or_else(Vec::new, |senders| {
-                derive_target_siat(project, authored, senders, state, &secured_addresses)
-            });
+            let siat = senders
+                .as_ref()
+                .map_or_else(Vec::new, |senders| placed.derive_siat(senders, state, &secured_addresses));
 
             if let Some(security) = keys.application_security_mut() {
                 let mut rows: BTreeMap<_, _> = security.siat().iter().copied().collect();
@@ -772,7 +744,7 @@ impl ProjectPlanner<'_> {
                     rows.entry(address).and_modify(|old| *old = (*old).max(last_valid)).or_insert(last_valid);
                 }
 
-                merge_retained_target_siat(&mut rows, project, authored, state);
+                placed.merge_retained_siat(&mut rows, state);
                 security.replace_siat(rows.into_iter().collect());
             }
 
@@ -1028,29 +1000,69 @@ fn application_may_send(id: &ProjectDeviceId, state: Option<&MutableProjectState
     state.and_then(|state| state.programming(id.as_str())).is_none_or(|record| record.application_program_loaded)
 }
 
-fn derive_target_siat(
-    project: &AuthoredProject,
-    target: &ProjectDevice,
-    senders: &BTreeMap<NetId, BTreeMap<zweidraehte_proto::address::IndividualAddress, u64>>,
-    _state: Option<&MutableProjectState>,
-    secured_addresses: &BTreeSet<GroupAddress>,
-) -> Vec<(zweidraehte_proto::address::IndividualAddress, u64)> {
-    let target_nets: BTreeSet<_> = target
-        .objects
-        .values()
-        .flat_map(|object| object.memberships.iter().map(|membership| membership.net.clone()))
-        .filter(|id| project.nets.get(id).is_some_and(|net| secured_addresses.contains(&net.address)))
-        .collect();
-    let mut rows: BTreeMap<zweidraehte_proto::address::IndividualAddress, u64> = BTreeMap::new();
-    for net in target_nets {
-        if let Some(net_senders) = senders.get(&net) {
-            for (&address, &last_valid) in net_senders {
-                rows.entry(address).and_modify(|old| *old = (*old).max(last_valid)).or_insert(last_valid);
+impl PlacedDevice<'_> {
+    fn derive_siat(
+        &self,
+        senders: &BTreeMap<NetId, BTreeMap<zweidraehte_proto::address::IndividualAddress, u64>>,
+        _state: Option<&MutableProjectState>,
+        secured_addresses: &BTreeSet<GroupAddress>,
+    ) -> Vec<(zweidraehte_proto::address::IndividualAddress, u64)> {
+        let Self { project, device: target } = *self;
+        let target_nets: BTreeSet<_> = target
+            .objects
+            .values()
+            .flat_map(|object| object.memberships.iter().map(|membership| membership.net.clone()))
+            .filter(|id| project.nets.get(id).is_some_and(|net| secured_addresses.contains(&net.address)))
+            .collect();
+
+        let mut rows: BTreeMap<zweidraehte_proto::address::IndividualAddress, u64> = BTreeMap::new();
+
+        for net in target_nets {
+            if let Some(net_senders) = senders.get(&net) {
+                for (&address, &last_valid) in net_senders {
+                    rows.entry(address).and_modify(|old| *old = (*old).max(last_valid)).or_insert(last_valid);
+                }
+            }
+        }
+
+        rows.remove(&target.address);
+        rows.into_iter().collect()
+    }
+
+    /// A previous live read may know a higher replay floor than topology or an
+    /// imported keyring. Only rows which are still required may inherit that
+    /// value: Security IO downloads replace the complete SIAT, so carrying an
+    /// obsolete observation forward would silently keep a removed trust edge.
+    fn merge_retained_siat(
+        &self,
+        rows: &mut BTreeMap<zweidraehte_proto::address::IndividualAddress, u64>,
+        state: Option<&MutableProjectState>,
+    ) {
+        let Self { project, device: target } = *self;
+
+        let Some(serial) = target.serial else { return };
+
+        let serial = format_serial(&serial);
+
+        let Some(observed) = state.and_then(|state| state.devices.get(&serial)) else { return };
+
+        for (identity, &last_valid) in &observed.siat_last_valid {
+            let address = match identity {
+                zweidraehte_project::SenderIdentity::ManagedSerial(serial) => project
+                    .devices
+                    .values()
+                    .find(|device| device.serial.as_ref().is_some_and(|candidate| format_serial(candidate) == *serial))
+                    .map(|device| device.address),
+                zweidraehte_project::SenderIdentity::UnmanagedAddress(address) => address.parse().ok(),
+            };
+
+            if let Some(address) = address
+                && let Some(current) = rows.get_mut(&address)
+            {
+                *current = (*current).max(last_valid);
             }
         }
     }
-    rows.remove(&target.address);
-    rows.into_iter().collect()
 }
 
 /// Refuse to load a group key that differs from the one a device holds for
@@ -1088,7 +1100,7 @@ mod sequence;
 mod session;
 
 pub use persistence::{KeyringExport, build_project_keyring};
-pub use product::{EvaluatedProjectDevice, ProjectProduct};
+pub use product::{EvaluatedProjectDevice, PlacedDevice, ProjectProduct};
 pub use sequence::ProjectSeqStore;
 pub(crate) use session::ProjectProgrammingInputs;
 pub use session::{

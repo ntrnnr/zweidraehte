@@ -260,6 +260,76 @@ impl AuthoredProject {
         self.segment(parent).map(|_| parent)
     }
 
+    /// Whether `inner` is `outer` or below it.
+    pub fn is_within(&self, inner: SegmentRef, outer: SegmentRef) -> bool {
+        let mut at = Some(inner);
+
+        while let Some(segment) = at {
+            if segment == outer {
+                return true;
+            }
+
+            at = self.parent_segment(segment);
+        }
+
+        false
+    }
+
+    /// Whether the project leaves open which segment of its line something
+    /// at `address` is on: the line has more than one segment, and no
+    /// project device has the address. Only the bus can tell then.
+    pub fn segment_is_open(&self, address: IndividualAddress) -> bool {
+        let lookup = self.segments_at(address);
+
+        !lookup.found && lookup.candidates.len() > 1
+    }
+
+    /// The project device of the segment coupler at `coupler`: the router
+    /// of a sub-segment of the line `interface` is in. `None` for an
+    /// address the project places no such coupler at.
+    pub fn segment_router_at(
+        &self,
+        interface: IndividualAddress,
+        coupler: IndividualAddress,
+    ) -> Option<ProjectDeviceId> {
+        self.segments_at(interface).candidates.into_iter().find_map(|at| {
+            let router = self.segment(at)?.router?;
+
+            (self.devices.get(&router)?.address == coupler).then_some(router)
+        })
+    }
+
+    /// The RF domain of the segment `at`; `None` for a segment that is not
+    /// on RF or has no domain address.
+    pub fn rf_domain_at(&self, at: SegmentRef) -> Option<[u8; 6]> {
+        let segment = self.segment(at)?;
+
+        match (segment.medium, segment.domain) {
+            (Medium::Rf, Some(DomainAddress::Rf(domain))) => Some(domain),
+            _ => None,
+        }
+    }
+
+    /// The media coupler above the segment `from`: the coupler of the first
+    /// segment upwards that has one, as long as the way stays on RF.
+    pub fn media_coupler_above(&self, from: SegmentRef) -> Option<ProjectDeviceId> {
+        let mut at = Some(from);
+
+        while let Some(segment) = at.and_then(|at| self.segment(at)) {
+            if segment.medium != Medium::Rf {
+                return None;
+            }
+
+            if let Some(router) = segment.router {
+                return Some(router);
+            }
+
+            at = self.parent_segment(segment.at);
+        }
+
+        None
+    }
+
     /// The couplers a frame from `from` to `to` passes, in order: upwards
     /// out of `from`'s branch, then downwards into `to`'s. A segment the
     /// project does not declare ends its branch, and a coupler the project

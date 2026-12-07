@@ -13,14 +13,12 @@
 
 use crate::ErrorDetail;
 use crate::error::{Error, Result};
-use crate::product::ProjectProduct;
+use crate::product::{PlacedDevice, ProjectProduct};
 use std::collections::{BTreeMap, BTreeSet};
 use zweidraehte_download::provider::{RfMultiAcknowledgers, RfMultiCoupling, RfMultiTables};
 use zweidraehte_ets_files::runtime::configuration::EffectiveComObject;
 use zweidraehte_ets_files::schema::{CouplerCapability, RfCapabilities, RfReception, RfTransmission};
-use zweidraehte_project::{
-    AuthoredProject, DomainAddress, Medium, MembershipRole, NetId, ProjectDevice, ProjectDeviceId, SegmentRef,
-};
+use zweidraehte_project::{AuthoredProject, MembershipRole, NetId, ProjectDevice, ProjectDeviceId};
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 // ================================================================================
@@ -76,12 +74,12 @@ impl RfDomains {
 
         let mut members = Vec::new();
         for device in devices {
-            let Some(domain) = rf_domain(project, device.segment_ref()) else { continue };
+            let Some(domain) = project.rf_domain_at(device.segment_ref()) else { continue };
             let Some(product) = products.get(&device.id) else { continue };
 
             let rf = product.product().hardware_rf().unwrap_or_default();
             let objects = product.active_objects(project, device)?;
-            members.push((device.id.clone(), member(project, device, domain, rf, &objects)?));
+            members.push((device.id.clone(), PlacedDevice::new(project, device).rf_member(domain, rf, &objects)?));
         }
 
         Ok(Self { members })
@@ -95,79 +93,6 @@ impl RfDomains {
     fn domain(&self, domain: [u8; 6]) -> impl Iterator<Item = (&ProjectDeviceId, &RfMember)> {
         self.members.iter().filter(move |(_, member)| member.domain == domain).map(|(id, member)| (id, member))
     }
-}
-
-/// The RF domain address of the segment `at`, if it is an RF segment.
-fn rf_domain(project: &AuthoredProject, at: SegmentRef) -> Option<[u8; 6]> {
-    let segment = project.segment(at)?;
-
-    match (segment.medium, segment.domain) {
-        (Medium::Rf, Some(DomainAddress::Rf(domain))) => Some(domain),
-        _ => None,
-    }
-}
-
-fn member(
-    project: &AuthoredProject,
-    device: &ProjectDevice,
-    domain: [u8; 6],
-    rf: RfCapabilities,
-    objects: &[EffectiveComObject],
-) -> Result<RfMember> {
-    let address_of = |net| project.nets.get(net).map(|net| net.address).ok_or_else(|| Error::UnknownNet(net.clone()));
-
-    let mut slots = BTreeMap::new();
-    for (net, slot) in &device.rf.ack_slots {
-        slots.insert(address_of(net)?, *slot);
-    }
-
-    let (mut linked, mut sending, mut receiving) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-
-    let mut owes_slots = BTreeSet::new();
-    for object in objects {
-        // An object the product has active but the project never linked
-        // sends and receives on no address.
-        let Some(authored) = device.objects.get(&object.number) else { continue };
-
-        let sends = may_send(object, rf);
-        let receives = may_receive(object);
-
-        if multi(rf) && receives_in_a_slot(object, rf) {
-            owes_slots.extend(authored.memberships.iter().map(|membership| membership.net.clone()));
-        }
-
-        for membership in &authored.memberships {
-            let address = address_of(&membership.net)?;
-            linked.insert(address);
-
-            // An object sends on its sending address only, the primary one.
-            if sends && membership.role == MembershipRole::Primary {
-                sending.insert(address);
-            }
-
-            if receives {
-                receiving.insert(address);
-            }
-        }
-    }
-
-    let couples_its_segment =
-        project.segment(device.segment_ref()).is_some_and(|segment| segment.router.as_ref() == Some(&device.id));
-
-    Ok(RfMember {
-        address: device.address,
-        domain,
-        rf,
-        slots,
-        linked,
-        sending,
-        receiving,
-        slow_resender: device.rf.slow_resender,
-        couples_its_segment,
-        slot_class: SlotClass::of(rf),
-        owes_slots,
-        held_slots: device.rf.ack_slots.clone(),
-    })
 }
 
 impl RfDomains {
@@ -266,7 +191,7 @@ impl RfDomains {
             }
         }
 
-        let Some(domain) = rf_domain(project, device.segment_ref()) else { return Ok(tables) };
+        let Some(domain) = project.rf_domain_at(device.segment_ref()) else { return Ok(tables) };
 
         // An inactive device is no member of its domain; loaded on its own,
         // it is told only its own slots.
@@ -337,7 +262,8 @@ impl RfDomains {
             }
         }
 
-        if let Some(coupler) = media_coupler(project, device.segment_ref()).filter(|coupler| *coupler != device.id) {
+        if let Some(coupler) = project.media_coupler_above(device.segment_ref()).filter(|coupler| *coupler != device.id)
+        {
             let receives_ready_only =
                 self.get(&coupler).is_some_and(|coupler| coupler.rf.receives == Some(RfReception::Ready));
             let passed = coupled_addresses(project, &coupler)?;
@@ -482,7 +408,7 @@ impl RfDomains {
         // domain; the products of devices beyond it are not loaded here, so
         // any device linked to the address counts.
         let beyond = |address: &GroupAddress| {
-            let in_domain = |device: &ProjectDevice| rf_domain(project, device.segment_ref()) == Some(domain);
+            let in_domain = |device: &ProjectDevice| project.rf_domain_at(device.segment_ref()) == Some(domain);
             let linked = |device: &ProjectDevice| {
                 device
                     .objects
@@ -521,6 +447,68 @@ impl RfDomains {
         }
 
         rows
+    }
+}
+
+impl PlacedDevice<'_> {
+    fn rf_member(&self, domain: [u8; 6], rf: RfCapabilities, objects: &[EffectiveComObject]) -> Result<RfMember> {
+        let Self { project, device } = *self;
+
+        let address_of =
+            |net| project.nets.get(net).map(|net| net.address).ok_or_else(|| Error::UnknownNet(net.clone()));
+
+        let mut slots = BTreeMap::new();
+        for (net, slot) in &device.rf.ack_slots {
+            slots.insert(address_of(net)?, *slot);
+        }
+
+        let (mut linked, mut sending, mut receiving) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+
+        let mut owes_slots = BTreeSet::new();
+        for object in objects {
+            // An object the product has active but the project never linked
+            // sends and receives on no address.
+            let Some(authored) = device.objects.get(&object.number) else { continue };
+
+            let sends = may_send(object, rf);
+            let receives = may_receive(object);
+
+            if multi(rf) && receives_in_a_slot(object, rf) {
+                owes_slots.extend(authored.memberships.iter().map(|membership| membership.net.clone()));
+            }
+
+            for membership in &authored.memberships {
+                let address = address_of(&membership.net)?;
+                linked.insert(address);
+
+                // An object sends on its sending address only, the primary one.
+                if sends && membership.role == MembershipRole::Primary {
+                    sending.insert(address);
+                }
+
+                if receives {
+                    receiving.insert(address);
+                }
+            }
+        }
+
+        let couples_its_segment =
+            project.segment(device.segment_ref()).is_some_and(|segment| segment.router.as_ref() == Some(&device.id));
+
+        Ok(RfMember {
+            address: device.address,
+            domain,
+            rf,
+            slots,
+            linked,
+            sending,
+            receiving,
+            slow_resender: device.rf.slow_resender,
+            couples_its_segment,
+            slot_class: SlotClass::of(rf),
+            owes_slots,
+            held_slots: device.rf.ack_slots.clone(),
+        })
     }
 }
 
@@ -594,7 +582,7 @@ pub fn allocate_rf_ack_slots(
 ) -> Result<BTreeMap<ProjectDeviceId, BTreeMap<NetId, u8>>> {
     // Every device of a domain counts, so every one needs its product.
     for device in project.devices.values().filter(|device| device.active) {
-        if rf_domain(project, device.segment_ref()).is_some() && !products.contains_key(&device.id) {
+        if project.rf_domain_at(device.segment_ref()).is_some() && !products.contains_key(&device.id) {
             return Err(Error::MissingProduct(device.id.clone()));
         }
     }
@@ -694,7 +682,7 @@ pub fn allocate_rf_ack_slots_in_source(project: &AuthoredProject) -> Result<Opti
     let ids: Vec<_> = project
         .devices
         .values()
-        .filter(|device| device.active && rf_domain(project, device.segment_ref()).is_some())
+        .filter(|device| device.active && project.rf_domain_at(device.segment_ref()).is_some())
         .map(|device| device.id.clone())
         .collect();
 
@@ -727,26 +715,6 @@ fn receives_in_a_slot(object: &EffectiveComObject, rf: RfCapabilities) -> bool {
         } else {
             object.read_on_init || object.read || object.write || object.update || may_read
         }
-}
-
-/// The media coupler above the segment `from`: the coupler of the first
-/// segment upwards that has one, as long as the way stays on RF.
-fn media_coupler(project: &AuthoredProject, from: SegmentRef) -> Option<ProjectDeviceId> {
-    let mut at = Some(from);
-
-    while let Some(segment) = at.and_then(|at| project.segment(at)) {
-        if segment.medium != Medium::Rf {
-            return None;
-        }
-
-        if let Some(router) = segment.router {
-            return Some(router);
-        }
-
-        at = project.parent_segment(segment.at);
-    }
-
-    None
 }
 
 #[cfg(test)]
