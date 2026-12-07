@@ -379,7 +379,7 @@ fn every_connection_a_procedure_opens_is_authorized_anew() {
 
     let property_types = PropertyTypes::default();
     let mut target = Target::new(&mut device, &profile, &property_types, session);
-    futures_lite_block_on(target.execute(&procedure, &mut Image::default(), &mut |_, _| {})).unwrap();
+    futures_lite_block_on(target.execute(&procedure, &mut Image::default(), &mut |_, _, _| {})).unwrap();
 
     assert_eq!(device.calls, ["connect", "authorize 11223344", "disconnect", "connect", "authorize 11223344"]);
 }

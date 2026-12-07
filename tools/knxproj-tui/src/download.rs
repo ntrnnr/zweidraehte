@@ -823,7 +823,7 @@ impl ProgrammingObserver for WorkerProgress<'_> {
         // The worker reports the number of fully completed preceding steps,
         // so the TUI can blend the current step's progress into the gauge.
         let message = match stage {
-            LoadStage::Executing { control, of } => DownloadMsg::Task(format!("{device}: executing"), control, of),
+            LoadStage::Executing { control, of, step } => DownloadMsg::Task(format!("{device}: {step}"), control, of),
             stage => DownloadMsg::Task(format!("{device}: {}", stage_label(stage)), 0, 0),
         };
 

@@ -1006,18 +1006,18 @@ pub async fn execute<D: DeviceManagement>(
     }
 
     let mut target = Target::new(device, profile, property_types, session);
-    target.execute(procedure, image, &mut |_, _| {}).await
+    target.execute(procedure, image, &mut |_, _, _| {}).await
 }
 
 impl<D: DeviceManagement> Target<'_, D> {
     /// Run `procedure`, keeping what it learns about the device for
     /// whatever follows. `progress` hears of each control before it runs:
-    /// its index and the procedure's length.
+    /// its index, the procedure's length and what it does.
     pub async fn execute(
         &mut self,
         procedure: &Procedure,
         image: &mut Image,
-        progress: &mut dyn FnMut(usize, usize),
+        progress: &mut dyn FnMut(usize, usize, crate::ProcedureStep),
     ) -> Result<Executed, ExecutionError> {
         let mut context = Context {
             target: self,
@@ -1035,7 +1035,7 @@ impl<D: DeviceManagement> Target<'_, D> {
                 continue;
             }
 
-            progress(index, length);
+            progress(index, length, crate::ProcedureStep::of(control));
 
             let Err(failure) = run(&mut context, control).await else { continue };
 

@@ -9,8 +9,10 @@
 
 mod anomalies;
 mod select;
+mod step;
 
 pub use select::{select_mask_procedure, subtype_options};
+pub use step::{ProcedureStep, StepObject};
 
 use crate::options::{AppliesTo, UnknownAppliesTo};
 use zweidraehte_ets_files::schema::LoadControl;

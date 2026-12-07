@@ -1464,7 +1464,7 @@ impl ProgrammingObserver for ProgressPrinter {
 
     fn progress(&mut self, device: &ProjectDeviceId, stage: LoadStage) {
         match stage {
-            LoadStage::Executing { control, of } => println!("    {device}: step {}/{of}", control + 1),
+            LoadStage::Executing { control, of, step } => println!("    {device}: step {}/{of}: {step}", control + 1),
             stage => println!("  {device}: {}", load_stage_name(stage)),
         }
     }

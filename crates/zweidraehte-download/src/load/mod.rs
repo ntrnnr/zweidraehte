@@ -142,10 +142,12 @@ pub enum LoadStage {
     /// Authorizing and checking that the device can take the download.
     Checking,
     Building,
-    /// Running control `control` (from 0) of the procedure's `of`.
+    /// Running control `control` (from 0) of the procedure's `of`, which
+    /// does `step`.
     Executing {
         control: usize,
         of: usize,
+        step: crate::ProcedureStep,
     },
     /// Returning an unloaded device to its unloaded individual address.
     ResettingAddress,
@@ -1152,7 +1154,9 @@ async fn load<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
 
     if let Some(procedure) = reduced.as_ref().or(built.procedure.as_ref()) {
         target
-            .execute(procedure, &mut image, &mut |control, of| callbacks.progress(LoadStage::Executing { control, of }))
+            .execute(procedure, &mut image, &mut |control, of, step| {
+                callbacks.progress(LoadStage::Executing { control, of, step })
+            })
             .await?;
     }
 
@@ -1493,7 +1497,7 @@ async fn address_session<D: DeviceManagement>(
             });
 
             let mut image = built.image.unwrap_or_default();
-            target.execute(&procedure, &mut image, &mut |_, _| {}).await?;
+            target.execute(&procedure, &mut image, &mut |_, _, _| {}).await?;
         }
     }
 

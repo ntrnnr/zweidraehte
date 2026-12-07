@@ -50,7 +50,7 @@ pub use load::{
 };
 pub use location::{AddressSpace, ImageRange, PROPERTY_COUNT_START, ResourceLocation};
 pub use options::{AppliesTo, DownloadOptions, UnknownAppliesTo};
-pub use procedure::{Control, Cursor, Procedure, ProcedureError};
+pub use procedure::{Control, Cursor, Procedure, ProcedureError, ProcedureStep, StepObject};
 pub use profile::{DeviceProfile, ProfileError};
 pub use programmability::{Programmability, Unprogrammable};
 pub use provider::ProviderError;

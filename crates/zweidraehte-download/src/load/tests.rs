@@ -4596,9 +4596,9 @@ fn a_load_reports_each_stage_and_each_control_of_its_procedure() {
         LoadStage::Connecting,
         LoadStage::Checking,
         LoadStage::Building,
-        LoadStage::Executing { control: 0, of: 3 },
-        LoadStage::Executing { control: 1, of: 3 },
-        LoadStage::Executing { control: 2, of: 3 },
+        LoadStage::Executing { control: 0, of: 3, step: crate::ProcedureStep::Connect },
+        LoadStage::Executing { control: 1, of: 3, step: crate::ProcedureStep::WriteMemory { address: 0x100, size: 4 } },
+        LoadStage::Executing { control: 2, of: 3, step: crate::ProcedureStep::Disconnect },
     ]);
 }
 

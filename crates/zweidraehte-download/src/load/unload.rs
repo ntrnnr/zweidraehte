@@ -208,8 +208,8 @@ async fn unload<D: DeviceManagement, N: NetworkConfiguration, C: LoadCallbacks>(
 
     if let Some(procedure) = &procedure {
         target
-            .execute(procedure, &mut Image::new(), &mut |control, of| {
-                callbacks.progress(LoadStage::Executing { control, of })
+            .execute(procedure, &mut Image::new(), &mut |control, of, step| {
+                callbacks.progress(LoadStage::Executing { control, of, step })
             })
             .await?;
     }
