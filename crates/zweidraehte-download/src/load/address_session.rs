@@ -152,13 +152,12 @@ impl<D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Loading<'_, '_, D
         let serial = target.serial_number().await?.filter(|serial| !crate::serials::is_shared(serial));
         self.record.serial_on_record(serial);
 
-        // The width of the association entries is asked on this first contact
-        // as well, not only by the application stage: a device given just its
-        // address then has what an offline build of its application needs.
-        if let Some(size) = target.association_entry_size().await? {
-            self.record.association_entries(size);
-        }
-
+        // The width of the association entries is intentionally not asked
+        // here. A tool asks it where it reads or writes the table (a load,
+        // a comparison); a device that cannot describe `PID_TABLE` would
+        // otherwise fail its addressing. An offline build of a device only
+        // given its address assumes the width its mask suggests, or the one
+        // the user chose, until a load or a comparison has asked.
         // An IP device, and any other that the tool has an IP configuration
         // for, reports its MAC address (the IP object's PID 64). It is read
         // for the record, like the routing length behind it, and nothing of

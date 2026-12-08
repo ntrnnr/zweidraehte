@@ -49,12 +49,23 @@ impl Builder<'_> {
         self.resize_controls(1, addresses.len() as u32);
         self.write_acknowledgements(tables)?;
 
-        // Associations, in the width the device reports.
-        let wide = match self.input.online.association_entry_size {
+        // Associations, in the width the device reports (03/05/01 §4.3.23:
+        // the type of `PID_TABLE`; no mask fixes it). A device that was asked
+        // and did not say gets no table: rows of the wrong width would link
+        // every object to the wrong address. A build no device was asked for
+        // (an offline build of a device no load or comparison has reached
+        // yet) takes the narrow rows, as the read-back does; the project
+        // shows that width as assumed and lets the user choose the other.
+        let online = self.input.online;
+
+        let wide = match online.association_entry_size {
             Some(4) => true,
             Some(2) => false,
             Some(other) => return Err(BuildError::Unsupported(format!("{other}-byte association entries"))),
-            None => return Err(BuildError::Unsupported("the device's association entry size is unknown".into())),
+            None if online.association_entry_size_asked => {
+                return Err(BuildError::Unsupported("the device's association entry size is unknown".into()));
+            }
+            None => false,
         };
 
         let mut associations = (tables.associations.len() as u16).to_be_bytes().to_vec();

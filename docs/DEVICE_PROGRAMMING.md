@@ -1066,10 +1066,17 @@ retain their existing exact status. If regeneration fails, only that closure
 becomes unknown and the full error is reported.
 
 Some builds need a device fact which the product archive does not declare,
-such as the System B association-row width. Until a load has recorded it, the
-TUI displays the reason and `Prg? Par? Grp? Cfg?`; separately evidenced `Adr`
-status remains known. A missing record never counts as a synchronized empty
-image.
+such as the System B association-row width (the type of the device's
+`PID_TABLE`, 03/05/01 §4.3.23). The tool asks it only where it reads or
+writes the table: in a load and in a comparison, never while
+addressing or in a device info. Until the device has said it, offline builds
+assume 2-octet rows, and the TUI shows the width as assumed under the device;
+`w` switches the assumption between 2 and 4 octets
+(`ProjectEvent::ChooseAssociationEntrySize`). What the device says replaces
+the choice. A build that asked the device and got no answer still fails, and
+the TUI displays the reason and `Prg? Par? Grp? Cfg?`; separately evidenced
+`Adr` status remains known. A missing record never counts as a synchronized
+empty image.
 The memory preview preserves native allocation boundaries, reserved holes,
 per-bit ownership masks, and complete property object selectors, including
 their occurrences.

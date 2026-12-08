@@ -4797,6 +4797,51 @@ fn a_property_based_device_that_does_not_say_how_wide_its_association_rows_are_g
     build(OnlineFacts::default()).expect("the tables are built");
 }
 
+#[test]
+fn a_system_b_device_nobody_asked_is_built_with_the_narrow_rows() {
+    // A System B mask: its association rows may have two octets or four,
+    // and only the device says which (03/05/01 §4.3.23).
+    const ASSOCIATIONS: &str = r#"<Resource Name="GroupAssociationTable" Access="remote">
+      <Location AddressSpace="RelativeMemory" InterfaceObjectRef="2" PropertyID="7" StartAddress="0"/>
+      <ResourceType Length="2" Flavour="AssociationTable_SystemB"/>
+      <AccessRights Read="Runtime" Write="Configuration"/></Resource>"#;
+
+    let xml = MASTER_DATA
+        .replace("{features}", "")
+        .replace("{resources}", ASSOCIATIONS)
+        .replace(r#"ManagementModel="Bcu1""#, r#"ManagementModel="SystemB""#);
+    let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+
+    let device = device(&catalog);
+    let profile = crate::build::device_profile(&catalog, "MV-0012", &device).expect("the fixture mask resolves");
+    assert!(profile.may_have_4_byte_association_entries());
+
+    let build = |online: OnlineFacts| {
+        crate::build(&BuildInput {
+            device: &device,
+            profile: &profile,
+            options: DownloadOptions::APPLICATION,
+            access: DeviceAccess::Remote,
+            online: &online,
+        })
+    };
+
+    // An offline build, which no device was asked for, assumes the narrow
+    // rows; the project shows that width as assumed.
+    let assumed = build(OnlineFacts::default()).expect("the tables are built");
+
+    let narrow = build(OnlineFacts { association_entry_size: Some(2), ..Default::default() }).expect("built");
+    assert_eq!(assumed.digest(), narrow.digest(), "the assumed rows are the narrow ones");
+
+    // The fixture program links nothing, so the two widths build alike;
+    // what each writes is tested where tables are formatted.
+    build(OnlineFacts { association_entry_size: Some(4), ..Default::default() }).expect("a chosen width builds");
+
+    // A device that was asked and did not say gets no table.
+    let unknown = build(OnlineFacts { association_entry_size_asked: true, ..Default::default() });
+    assert!(matches!(unknown, Err(crate::BuildError::Unsupported(_))), "{unknown:?}");
+}
+
 /// The full procedure built for the fixture program on a new-style `0x0912`
 /// coupler at 1.1.23 whose procedure loads its secondary router object,
 /// with `topology`.

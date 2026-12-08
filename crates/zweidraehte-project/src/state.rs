@@ -251,11 +251,16 @@ pub struct MutableProjectState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub routing_apdu_lengths: BTreeMap<String, u16>,
     /// The width of each device's association table entries as the device
-    /// last said it when asked without being loaded: by a comparison or
-    /// when asked what it holds. A load records it in its record instead,
-    /// which takes precedence.
+    /// last said it when asked without being loaded: by a comparison. A
+    /// load records it in its record instead, which takes precedence.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub association_entry_sizes: BTreeMap<String, u8>,
+    /// The width the user chose for a device's offline builds, which serves
+    /// only until the device itself said one. Only the device can say it
+    /// (03/05/01 §4.3.23: the type of its `PID_TABLE`), and a tool asks
+    /// only where it reads or writes the table.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chosen_association_entry_sizes: BTreeMap<String, u8>,
 }
 
 impl MutableProjectState {
@@ -271,6 +276,7 @@ impl MutableProjectState {
             inconsistent_devices: Vec::new(),
             routing_apdu_lengths: BTreeMap::new(),
             association_entry_sizes: BTreeMap::new(),
+            chosen_association_entry_sizes: BTreeMap::new(),
         }
     }
 
@@ -278,10 +284,17 @@ impl MutableProjectState {
         self.programming.get(device)
     }
 
-    /// The width of `device`'s association table entries, which an offline
-    /// build of a System B device needs: from its last load's record, else
-    /// from what the device said when it was last compared or asked.
+    /// The width of `device`'s association table entries for its offline
+    /// builds: what the device said ([`Self::said_association_entry_size`]),
+    /// else what the user chose. `None` leaves a build the narrow rows,
+    /// which the project shows as assumed.
     pub fn association_entry_size(&self, device: &str) -> Option<u8> {
+        self.said_association_entry_size(device).or_else(|| self.chosen_association_entry_sizes.get(device).copied())
+    }
+
+    /// The width `device` itself said: in its last load's record, else
+    /// when it was last compared.
+    pub fn said_association_entry_size(&self, device: &str) -> Option<u8> {
         self.programming(device)
             .and_then(|record| record.association_entry_size)
             .or_else(|| self.association_entry_sizes.get(device).copied())
@@ -327,8 +340,14 @@ pub enum ProjectEvent {
         length: u16,
     },
     /// `device` said how wide its association table entries are, when it
-    /// was compared or asked what it holds.
+    /// was compared.
     ObserveAssociationEntrySize {
+        device: String,
+        size: u8,
+    },
+    /// The user chose how wide `device`'s association table entries are,
+    /// 2 or 4 octets, for its offline builds until the device says it.
+    ChooseAssociationEntrySize {
         device: String,
         size: u8,
     },

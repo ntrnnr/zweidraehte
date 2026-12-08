@@ -1125,6 +1125,9 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         KeyCode::Char('T') if !in_edit_mode && app.project_pane_focused() => {
             app.open_device_settings_form();
         }
+        KeyCode::Char('w') if !in_edit_mode && app.project_pane_focused() => {
+            app.toggle_assumed_entry_width();
+        }
         KeyCode::Char('x') | KeyCode::Delete if !in_edit_mode && app.project_pane_focused() => {
             app.request_topology_deletion();
         }

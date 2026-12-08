@@ -69,13 +69,13 @@ pub struct OnlineFacts {
     pub application_id: Option<Vec<u8>>,
     /// `HardwareConfig1` to `HardwareConfig4`, where readable.
     pub hardware_config: [Option<Vec<u8>>; 4],
-    /// The width of one association table entry, 2 or 4 bytes, as the
-    /// device descriptor says. System B tables need it.
+    /// The width of one association table entry, 2 or 4 bytes, as the type
+    /// of the device's `PID_TABLE` says, or as the user chose for an
+    /// offline build. System B and System 300 tables depend on it.
     pub association_entry_size: Option<u8>,
-    /// Whether a device was asked for that width. A device that was asked
-    /// and did not say has rows of an unknown width, and no table is built
-    /// for it; a build nobody asked a device for takes the narrow rows
-    /// where the mask's family has had no others.
+    /// Whether an online read was attempted. If the device did not report a width,
+    /// omit its association table. An offline build with no observation uses narrow
+    /// rows.
     pub association_entry_size_asked: bool,
     /// The medium of the interface the tool reaches the bus through. A
     /// device configured across another medium takes its open-medium domain

@@ -42,6 +42,7 @@ pub const KEY_GROUPS: &[KeyGroup] = &[
             ("n", "new line (on an area) or segment (on a line)"),
             ("m", "move the selected device"),
             ("T", "routing and KNX/IP settings of the selected device"),
+            ("w", "association table width assumed until the device says (2 / 4 octets)"),
             ("x / Delete", "delete the selected row, after y"),
             ("r", "rename the selected group address"),
         ],

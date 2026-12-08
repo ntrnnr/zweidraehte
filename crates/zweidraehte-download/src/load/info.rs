@@ -316,24 +316,17 @@ impl DeviceTask for Info {
         record: &mut Record,
     ) -> Result<DeviceInfo, LoadError> {
         let request = link.request();
-        let mut learned = None;
-        let asked = info(link, request, record.state(), &mut learned).await;
-
-        if let Some(size) = learned {
-            record.association_entries(size);
-        }
-
-        asked
+        info(link, request, record.state()).await
     }
 }
 
-/// `learned` takes the device's association entry width, as a load asks
-/// it, for the caller to keep.
+// The width of the association entries is intentionally not asked: what
+// an info reads does not depend on it, and the info asks a device nothing
+// it does not show.
 async fn info<D: ToolAccess>(
     device: &mut link::DeviceLink<'_, D>,
     request: TaskRequest<'_>,
     state: &DeviceProgrammingState,
-    learned: &mut Option<u8>,
 ) -> Result<DeviceInfo, LoadError> {
     // A device left with a tool key is read securely under it.
     let session = Session::of(request.device, state.credential()).at(request.device.individual_address);
@@ -343,10 +336,6 @@ async fn info<D: ToolAccess>(
         objects: HashMap::new(),
         items: Vec::new(),
     };
-
-    // Asked as a load asks it; a device that does not say is described
-    // all the same, as the width is not part of what it is asked for.
-    *learned = asking.target.association_entry_size().await.unwrap_or(None);
 
     // Which of the sections that belong to an object the device has is
     // settled before anything is read, so that the list of sections is

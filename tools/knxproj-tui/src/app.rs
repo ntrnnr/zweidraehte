@@ -648,6 +648,12 @@ impl App {
         self.project.snapshot()?.view().unbuildable.get(device).map(String::as_str)
     }
 
+    /// The association row width the device's offline builds assumed, where
+    /// its rows may be two or four octets wide and it has not said which.
+    pub fn project_assumed_entry_width(&self, device: &ProjectDeviceId) -> Option<u8> {
+        self.project.snapshot()?.view().assumed_association_entry_sizes.get(device).copied()
+    }
+
     pub fn project_overview(&self) -> Option<&ProjectOverview> {
         self.navigation.project_overview.as_ref()
     }
@@ -2125,6 +2131,47 @@ impl App {
             Ok(overview) => self.navigation.project_overview = Some(overview),
             Err(error) => self.navigation.status_message = Some(format!("Project overview: {error}")),
         }
+    }
+
+    /// Switch the association row width the selected device's offline
+    /// builds assume between two and four octets. Only for a device whose
+    /// rows may be either and which has not said which: what a device said
+    /// in a load or a comparison is not the user's to change. The choice is
+    /// project state, not authored intent, so it is recorded at once and
+    /// needs no save.
+    pub fn toggle_assumed_entry_width(&mut self) {
+        let Some(ProjectNavigationTarget::Device(device)) =
+            self.project.navigation().and_then(ProjectNavigation::selected_target).cloned()
+        else {
+            self.navigation.status_message = Some("Select a device to choose its association table width".into());
+
+            return;
+        };
+        let Some(current) = self.project_assumed_entry_width(&device) else {
+            self.navigation.status_message =
+                Some(format!("{device}: the association table width is fixed or the device has said it"));
+
+            return;
+        };
+
+        let size = if current == 4 { 2 } else { 4 };
+
+        let Some(context) = self.project.context() else { return };
+
+        let chosen = zweidraehte_project::ProjectStore::open(&context.path)
+            .and_then(zweidraehte_project::ProjectStore::into_writer)
+            .and_then(|mut writer| writer.choose_association_entry_size(&device, size));
+        if let Err(error) = chosen {
+            self.navigation.status_message = Some(format!("Cannot choose the association table width: {error}"));
+
+            return;
+        }
+
+        // The preview and every status built with the old width are stale.
+        self.product.invalidate_memory();
+        self.start_programming_status_refresh(BTreeSet::from([device.clone()]));
+        self.navigation.status_message =
+            Some(format!("{device}: assuming {size}-octet association rows until the device says"));
     }
 
     pub fn toggle_key_editor(&mut self) {

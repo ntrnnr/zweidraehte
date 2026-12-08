@@ -211,9 +211,11 @@ pub(super) fn record_outcome(
     if matches!(planned.task(), ProjectTask::Reset | ProjectTask::Compare | ProjectTask::Info | ProjectTask::Read) {
         // What such a task learned about the device is kept all the same:
         // the width of its association entries, which its offline builds
-        // need, is no record of a load.
+        // need, is no record of a load. A width the plan only assumed is
+        // replaced by the device's even where they agree, so that it no
+        // longer shows as assumed.
         if let Some(size) = outcome.state.association_entry_size
-            && Some(size) != planned.association_entry_size()
+            && (planned.assumed_association_entry_size().is_some() || Some(size) != planned.association_entry_size())
         {
             let mut store = shared.lock().map_err(|_| Error::ProjectStorePoisoned)?;
             let device = planned.id().to_string();

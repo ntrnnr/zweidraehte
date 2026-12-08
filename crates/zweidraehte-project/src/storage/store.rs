@@ -585,6 +585,30 @@ impl ProjectWriter {
         Ok(())
     }
 
+    /// Record that `device`'s association table entries are `size` octets
+    /// wide (2 or 4), as the user chose, for its offline builds until the
+    /// device itself says. A project without state yet is initialized, as
+    /// its first commissioning would.
+    pub fn choose_association_entry_size(
+        &mut self,
+        device: &crate::ProjectDeviceId,
+        size: u8,
+    ) -> Result<(), ProjectStoreError> {
+        if !self.authored().devices.contains_key(device) {
+            return Err(ProjectStoreError::State(format!("`{device}` is not in the project")));
+        }
+
+        if self.store.state.is_none() {
+            self.initialize()?;
+        }
+
+        if self.journal.is_none() {
+            self.begin_mutation()?;
+        }
+
+        self.append(ProjectEvent::ChooseAssociationEntrySize { device: device.as_str().to_owned(), size })
+    }
+
     pub fn compact(&mut self) -> Result<(), ProjectStoreError> {
         let state = self.store.state.as_ref().ok_or(ProjectStoreError::NotInitialized)?;
         atomic_json(&self.store.snapshot_path(), state)?;

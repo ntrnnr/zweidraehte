@@ -282,6 +282,10 @@ pub struct ProgrammingView {
     /// width before its first load. Nothing of theirs counts as current
     /// but their address.
     pub unbuildable: BTreeMap<ProjectDeviceId, String>,
+    /// Devices with an unconfirmed association-table row width. Each entry records
+    /// the width used for its offline build, either the user's choice or the narrow
+    /// default. Loads and comparisons can confirm the width on the device.
+    pub assumed_association_entry_sizes: BTreeMap<ProjectDeviceId, u8>,
     pub impact: ProgrammingImpact,
 }
 
@@ -322,9 +326,12 @@ pub struct PlannedProjectDevice {
     status: DeviceProgrammingStatus,
     /// The device's programming record when planned.
     record: Option<DeviceProgrammingRecord>,
-    /// The width of the device's association entries when planned, from
-    /// its record or what it said when compared or asked.
+    /// Association-entry width used for planning. Prefer the last observed width,
+    /// then the user's selection.
     association_entry_size: Option<u8>,
+    /// The width the offline builds assumed, where the rows may be two or
+    /// four octets wide and the device has not said which.
+    assumed_association_entry_size: Option<u8>,
     warnings: Vec<String>,
 }
 
@@ -380,6 +387,12 @@ impl PlannedProjectDevice {
     /// The width of the device's association entries the plan built with.
     pub fn association_entry_size(&self) -> Option<u8> {
         self.association_entry_size
+    }
+
+    /// The width the plan's builds assumed, where only the device can say
+    /// it and has not; see [`ProgrammingView::assumed_association_entry_sizes`].
+    pub fn assumed_association_entry_size(&self) -> Option<u8> {
+        self.assumed_association_entry_size
     }
 
     pub fn warnings(&self) -> &[String] {
@@ -762,6 +775,13 @@ impl ProjectPlanner<'_> {
             let record = state.and_then(|state| state.programming(id.as_str())).cloned();
             let association_entry_size = state.and_then(|state| state.association_entry_size(id.as_str()));
 
+            // A width the device did not say is assumed: the user's choice,
+            // else the narrow rows the builder takes without one.
+            let said = state.and_then(|state| state.said_association_entry_size(id.as_str()));
+            let assumed_association_entry_size =
+                (includes_application && said.is_none() && build::entry_width_varies(&device))
+                    .then(|| association_entry_size.unwrap_or(build::ASSUMED_ASSOCIATION_ENTRY_SIZE));
+
             let (digests, unbuildable) = if includes_application {
                 match build::part_digests(&device, association_entry_size) {
                     Ok(digests) => (digests, None),
@@ -812,6 +832,7 @@ impl ProjectPlanner<'_> {
                 status,
                 record,
                 association_entry_size,
+                assumed_association_entry_size,
                 warnings: lowered.warnings,
             });
         }
@@ -831,6 +852,10 @@ impl ProgrammingView {
             .iter()
             .filter_map(|(id, device)| device.unbuildable.clone().map(|reason| (id.clone(), reason)))
             .collect();
+        let assumed_association_entry_sizes = devices
+            .iter()
+            .filter_map(|(id, device)| device.assumed_association_entry_size.map(|size| (id.clone(), size)))
+            .collect();
         let selected = selected.iter().cloned().collect::<BTreeSet<_>>();
         let affected = devices
             .iter()
@@ -840,7 +865,12 @@ impl ProgrammingView {
             .map(|(id, device)| (id.clone(), device.status))
             .collect();
 
-        Self { statuses, unbuildable, impact: ProgrammingImpact { selected, affected } }
+        Self {
+            statuses,
+            unbuildable,
+            assumed_association_entry_sizes,
+            impact: ProgrammingImpact { selected, affected },
+        }
     }
 }
 

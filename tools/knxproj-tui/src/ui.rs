@@ -191,6 +191,15 @@ fn render_project_navigation(frame: &mut Frame, area: Rect, app: &App) {
                 programming_status_line_with_requirements(row.depth + 2, status, unbuildable.is_some()),
             ];
 
+            // A width only the device can say, assumed until a load or a
+            // comparison asks it; `w` chooses the other one.
+            if let Some(size) = app.project_assumed_entry_width(device) {
+                lines.push(Line::from(Span::styled(
+                    format!("{}Association rows: {size} octets, assumed (w)", "  ".repeat(row.depth + 2)),
+                    Style::default().fg(Color::Gray).add_modifier(Modifier::DIM),
+                )));
+            }
+
             if let Some(reason) = unbuildable {
                 // A list item does not wrap, and the reason is usually
                 // longer than the pane is wide: wrap it here, each line

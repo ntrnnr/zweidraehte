@@ -7,8 +7,15 @@ use crate::state::{CredentialCommitment, MutableProjectState, ProjectEvent};
 impl MutableProjectState {
     /// Refuse a programming record whose credential commitments are
     /// malformed, or whose group key differs from one any device was loaded
-    /// with: key rotation is not supported.
+    /// with: key rotation is not supported. Refuse a chosen entry width
+    /// other than the two a device can have.
     pub(super) fn validate_event(&self, event: &ProjectEvent) -> Result<(), String> {
+        if let ProjectEvent::ChooseAssociationEntrySize { size, .. } = event
+            && !matches!(size, 2 | 4)
+        {
+            return Err(format!("association table entries are 2 or 4 octets wide, not {size}"));
+        }
+
         let ProjectEvent::RecordProgrammingState { record, .. } = event else { return Ok(()) };
 
         let proofs = &record.loaded_credentials;
@@ -71,8 +78,12 @@ impl MutableProjectState {
             ProjectEvent::ObserveAssociationEntrySize { device, size } => {
                 self.association_entry_sizes.insert(device.clone(), *size);
             }
+            ProjectEvent::ChooseAssociationEntrySize { device, size } => {
+                self.chosen_association_entry_sizes.insert(device.clone(), *size);
+            }
             ProjectEvent::ForgetDevice { device } => {
                 self.association_entry_sizes.remove(device);
+                self.chosen_association_entry_sizes.remove(device);
                 self.programming.remove(device);
                 self.inconsistent_devices.retain(|candidate| candidate != device);
                 self.routing_apdu_lengths.remove(device);
@@ -123,6 +134,29 @@ mod tests {
 
         assert_eq!(state.association_entry_size("relay"), None);
         assert!(state.association_entry_sizes.is_empty());
+    }
+
+    #[test]
+    fn a_chosen_entry_width_serves_until_the_device_says_one() {
+        let mut state = MutableProjectState::new("state".into());
+        let chosen = ProjectEvent::ChooseAssociationEntrySize { device: "relay".into(), size: 4 };
+        assert!(state.validate_event(&chosen).is_ok());
+
+        state.apply(&chosen);
+
+        assert_eq!(state.association_entry_size("relay"), Some(4), "the choice serves offline builds");
+        assert_eq!(state.said_association_entry_size("relay"), None, "a choice is not what the device said");
+
+        state.apply(&ProjectEvent::ObserveAssociationEntrySize { device: "relay".into(), size: 2 });
+
+        assert_eq!(state.association_entry_size("relay"), Some(2), "what the device said takes precedence");
+
+        state.apply(&ProjectEvent::ForgetDevice { device: "relay".into() });
+
+        assert!(state.chosen_association_entry_sizes.is_empty());
+
+        let odd = ProjectEvent::ChooseAssociationEntrySize { device: "relay".into(), size: 3 };
+        assert!(state.validate_event(&odd).is_err(), "no device has 3-octet entries");
     }
 
     #[test]

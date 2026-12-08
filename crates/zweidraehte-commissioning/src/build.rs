@@ -28,14 +28,30 @@ pub(crate) const PARTS: [(LoadedPart, DownloadOptions); 4] = [
     (LoadedPart::MediumConfiguration, DownloadOptions::MEDIUM_CONFIGURATION),
 ];
 
-/// The offline build of `device` for `options`.
+/// Default association-table row width for an offline build when neither a device
+/// observation nor a user selection is available. The builder and readback use the
+/// same narrow format.
+pub(crate) const ASSUMED_ASSOCIATION_ENTRY_SIZE: u8 = 2;
+
+/// Whether `device`'s association table rows may be two or four octets
+/// wide, which only the device says (the type of its `PID_TABLE`). A device
+/// whose profile cannot be made has nothing to assume.
+pub(crate) fn entry_width_varies(device: &MaterializedDevice) -> bool {
+    let product = device.product();
+
+    let Some(master_data) = product.master_data() else { return false };
+    let Ok(provider) = device.provider_device() else { return false };
+
+    zweidraehte_download::build::device_profile(master_data, product.mask_version_id(), &provider)
+        .is_ok_and(|profile| profile.may_have_4_byte_association_entries())
+}
+
+/// Build the parts of `device` selected by `options` without accessing the bus.
 ///
-/// The builder reads nothing from the device. The one device fact it may
-/// need, a System B association table row width, is
-/// `association_entry_size`: what the device last said, when it was loaded,
-/// addressed, compared or asked
-/// ([`MutableProjectState::association_entry_size`]). Without it such a
-/// build fails as unsupported.
+/// For System B association rows, prefer the width observed during the last load or
+/// comparison, then the user selection
+/// ([`MutableProjectState::association_entry_size`]). If neither is available, use
+/// [`ASSUMED_ASSOCIATION_ENTRY_SIZE`].
 pub(crate) fn build(
     device: &MaterializedDevice,
     association_entry_size: Option<u8>,
