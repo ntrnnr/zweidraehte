@@ -42,7 +42,7 @@ pub use target::BusTarget;
 #[cfg(feature = "usb")]
 pub use usb::{UsbConnector, UsbSelector};
 
-/// What the driver learns from a connector once it is open.
+/// Interface capabilities available after the connector opens.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct ConnectorInfo {

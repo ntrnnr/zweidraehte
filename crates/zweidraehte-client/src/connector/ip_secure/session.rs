@@ -76,7 +76,7 @@ impl std::fmt::Debug for SecureCredentials {
     }
 }
 
-/// What the session wants its embedder to do.
+/// Actions the I/O driver must perform for the secure session.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
     /// Write this KNXnet/IP frame to the TCP stream.

@@ -1,4 +1,4 @@
-//! The single frontend path from loaded project inputs to a programmed batch.
+//! Plan and execute a batch of device operations from a frontend.
 //!
 //! [`ProjectProgramming`] owns the inputs it was planned from, so a plan can
 //! never execute against products, Master Data or keys loaded for another

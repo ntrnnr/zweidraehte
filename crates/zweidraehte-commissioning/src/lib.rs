@@ -664,8 +664,9 @@ impl KeyMaterialSource for EmptyKeyMaterialSource {
 }
 
 impl ProjectPlanner<'_> {
-    /// Resolve one snapshot once. Views borrow the result; a batch takes its
-    /// selected devices, retaining exactly the keys and geometry it previewed.
+    /// Evaluate a single project snapshot. Status views borrow the result. A
+    /// programming batch takes its selected devices, including the credentials and
+    /// topology used for its preview.
     fn evaluate(
         &self,
         included: &BTreeSet<ProjectDeviceId>,

@@ -158,12 +158,12 @@ impl ProductCache {
     }
 }
 
-/// Load every active project product.
-///
-/// Bulk status, validation, synchronization, and affected-device selection
-/// need this complete view. Named operations should use
-/// [`ProjectProduct::load_for`] with [`super::ProjectPlanner::product_scope`] instead.
 impl ProjectProduct {
+    /// Load products for every active device in the project.
+    ///
+    /// For an operation with a known device scope, use [`ProjectProduct::load_for`] with
+    /// the selected device IDs. [`crate::ProjectOperationInputs::load`] acquires the
+    /// inputs for a scoped programming operation.
     pub fn load_active(store: &ProjectStore) -> Result<BTreeMap<ProjectDeviceId, ProjectProduct>> {
         let ids = store
             .authored()

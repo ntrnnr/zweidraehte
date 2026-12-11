@@ -46,11 +46,11 @@ pub enum Error {
     #[error("cannot export the keyring: {0}")]
     KeyringExport(ErrorDetail),
 
-    /// Durable project state does not prove what the operation needs.
+    /// Recorded project state is insufficient for the requested operation.
     #[error("project state: {0}")]
     StateEvidence(ErrorDetail),
 
-    /// The project asks for behaviour this library does not implement.
+    /// The project requires an unsupported operation.
     #[error("unsupported: {0}")]
     Unsupported(ErrorDetail),
 

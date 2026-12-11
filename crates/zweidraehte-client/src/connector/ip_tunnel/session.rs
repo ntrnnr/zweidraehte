@@ -65,7 +65,7 @@ const CEMI_OFFSET: usize = 10;
 // Effects
 // ============================================================================
 
-/// What the session wants its embedder to do.
+/// Actions the I/O driver must perform for the tunnel session.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
     /// Send this UDP packet to the tunnel server.

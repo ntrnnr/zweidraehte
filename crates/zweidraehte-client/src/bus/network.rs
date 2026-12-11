@@ -996,8 +996,8 @@ impl<'bus> NetworkManagement<'bus> {
     }
 }
 
-/// The one response a singular read requires, with the cardinality error
-/// that fits how the target selected devices.
+/// Require exactly one response and report a selection-specific error for zero or
+/// multiple responses.
 fn exactly_one<T: Copy>(target: AddressTarget, found: Vec<T>) -> Result<T> {
     match (found.as_slice(), target) {
         ([device], _) => Ok(*device),

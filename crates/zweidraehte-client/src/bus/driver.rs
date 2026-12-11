@@ -38,7 +38,7 @@ use crate::bus::{BusError as Error, BusResult as Result};
 use crate::security::channel::{SecureChannel, broadcast_wrap, group_unwrap, group_wrap, seq_from_bytes, seq_to_bytes};
 use crate::security::{SecureError, SecurityEntry, SecurityStore};
 
-/// What completes one connected request after transport acknowledgement.
+/// Completion condition for a connected request after transport acknowledgement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Completion {
     Acknowledgement,
@@ -60,10 +60,9 @@ impl Completion {
     }
 }
 
-/// How long one S-A_Sync attempt waits for the response. The device
-/// rate-limits sync responses to one per second, so this leaves headroom
-/// beyond that window; one retry gives ~3 s total, inside the 6 s TL
-/// connection timeout.
+/// Wait 1.5 seconds per S-A_Sync attempt because the device rate-limits replies to
+/// one per second. One retry keeps the total near three seconds, within the
+/// six-second transport connection timeout.
 const SYNC_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// How long the interface has to confirm a local device management
@@ -179,9 +178,9 @@ pub(crate) enum BusCommand {
     /// sequence number. Completion selects transport acknowledgement or a
     /// matching service response from the connected peer.
     TlRequest { connection: ConnectionId, frame: Vec<u8>, completion: Completion, tx: oneshot::Sender<Result<Vec<u8>>> },
-    /// The one connected request whose response changes encryption keys.
-    /// The request is wrapped with the current key; immediately after it is
-    /// sent, the live channel switches to `new_key` for the response.
+    /// Send a connected tool-key write using the current key. Switch the live
+    /// channel to `new_key` immediately after transmission so it can authenticate
+    /// the response.
     TlToolKeyWrite {
         connection: ConnectionId,
         frame: Vec<u8>,

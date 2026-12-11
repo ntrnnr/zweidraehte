@@ -1,4 +1,5 @@
-//! Project-wide lifetime and finalization around the existing commissioning queue.
+//! Manage the project lock, programming queue, and final journal updates for a
+//! batch.
 //!
 //! Cancellation is cooperative: callers must await the operation to receive its
 //! physical and persistence outcomes. Dropping the future only provides the bus

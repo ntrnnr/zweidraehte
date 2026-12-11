@@ -37,7 +37,7 @@ pub struct FunctionPropertyResult {
     pub data: Vec<u8>,
 }
 
-/// An interface-object property, addressed the way the services reach it.
+/// Property address used by KNX management services.
 ///
 /// `Indexed` uses the standard property services (03/03/07): an object index
 /// and a one-octet property ID. `Extended` uses AN163 extended addressing by
