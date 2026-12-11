@@ -12,13 +12,14 @@ flowchart LR
     Generator --> Content["ManufacturerContent"]
     Imported["Existing ETS files"] --> Files["zweidraehte-ets-files<br/>schema + parser + archives"]
     Content --> Files
-    Files --> Product["immutable ProductData"]
-    Files --> Package[".knxprod / .knxproj / .knxkeys"]
-    Package --> Store["project-local indexed package store"]
-    Store --> Virtual["derived catalogue + exact package leaf"]
-    Product --> Client["zweidraehte-client<br/>mask interpretation + compilation + bus programming"]
-    Virtual --> Client
-    Project["custom project.knx"] --> Client
+    Files --> Store["Project package store (.knxprod)"]
+    Store --> Selected["Selected product and catalogue item"]
+    Selected --> Plan["zweidraehte-commissioning"]
+    Project["project.knx, credentials and programming records"] --> Plan
+    Files --> Master["KNX Master Data"]
+    Master --> Plan
+    Plan --> Engine["zweidraehte-download: build image and execute procedure"]
+    Engine --> Bus["Management services implemented by zweidraehte-client"]
 ```
 
 - `zweidraehte-knxprod` turns Rust definitions into manufacturer XML. Its
@@ -26,12 +27,11 @@ flowchart LR
   delegates XML/package mechanics to this crate.
 - `zweidraehte-ets-files` reads, writes, normalizes, preserves, and signs ETS
   files. It is usable without the generator.
-- `zweidraehte-client` interprets mask data and compiles installation-specific
-  configuration for the wire. Protocol identifiers remain in
-  `zweidraehte-proto`.
-- `zweidraehte-project` remains the separate, human-authored commissioning
-  syntax and durable deployment-state store. It is not an ETS `.knxproj`
-  representation.
+- `zweidraehte-project` owns the authored installation and its durable state.
+  `zweidraehte-commissioning` resolves products, project settings and credentials.
+- `zweidraehte-download` interprets the mask data, builds the image and runs
+  the procedure. `zweidraehte-client` supplies the bus connection and device
+  management services.
 
 ## Modules
 
@@ -55,10 +55,10 @@ the active module roster used to compute it. The resolved `ProductData` owns
 that roster (`ProductData::modules()`, in instance-ID order), so geometry and
 module procedures cannot come from two lists; `into_product()` transfers it
 without cloning. Final allocator arguments come from the same evaluation
-throughout client lowering.
+when commissioning prepares the download inputs.
 The borrow prevents edits from invalidating an evaluation still in use. Raw
 `Device::new` remains useful for schema inspection but cannot publish an evaluation.
-The client lowers that evaluation with installation choices; callers cannot pair
+Commissioning combines that evaluation with installation choices; callers cannot pair
 an editor with independently supplied product facts through that checked route.
 Its `project::MaterializedDevice::from_parts` also accepts expert-supplied
 encoded values without running this evaluator; builder validation cannot
@@ -92,8 +92,9 @@ matching storage entry so property lowering receives the derived value.
 Each reference overlay carries a `ReferenceWriteOrder`. When several visible
 references share one stored parameter, the download writes each in turn:
 untagged references by their `_R-<n>` number, then numerically tagged ones by
-tag. The last write is stored. Commissioning refuses only disagreeing
-references whose order is undefined (equal tags, or no reference number).
+tag. The last write supplies the stored value. The download encoder reports
+an error if competing references encode different values and neither takes
+precedence.
 
 Root objects, base tables without references, and instantiated module objects
 share one effective-value resolver. It returns flags and provenance together,
@@ -101,6 +102,8 @@ preserves the first visible reference, and applies project overrides by the
 resolved object number. Module text interpolation remains instance-specific.
 Base and evaluated object flags use the protocol's named `ComObjectFlagFields`
 conversion; bit 5 remains uninterpreted until the table realization is known.
+
+### Choosing Master Data
 
 `master_data::MasterDataLoadRequest` loads a parsed document for inspection or
 commissioning. Explicit files and XML never fall back.
@@ -119,12 +122,13 @@ the set of offered documents, not their order.
 Product requests (`Product`, or `InstalledProduct` with an explicit
 installation file; `MasterDataLoadRequest::for_product` chooses between them)
 reuse a catalog already bound to the product, and otherwise select it from an
-installation offered that product's package document. The client's
-`ProjectMasterData` offers every product in a project to one installation.
+installation offered that product's package document. The commissioning crate’s
+`ProjectMasterData` offers the packages in the operation's product scope to
+one installation.
 The shared loader checks namespace identity, and every parsed `MasterData`
 carries the SHA-256 fingerprint of its exact bytes; documents compare equal by
-that fingerprint. The client separately limits profile resolution and live
-commissioning to its supported schemas. Its project errors retain this crate's
+that fingerprint. Commissioning checks its supported schemas during catalogue acquisition.
+Its project errors retain this crate's
 `MasterDataError` and source chain. Consumers format those causes when
 presenting an error instead of replacing them with strings during acquisition.
 
@@ -199,14 +203,14 @@ policies stay separate from the shared relationship rules.
 Both `PackageArchive::load_product` and `StoredPackage::load_product` return
 `product::SelectedProduct`: the parsed application document, normalized `ProductData`,
 and selected catalogue/hardware relationship. AP2 absent/present metadata is bound and
-bundled Master Data recorded by ETS-files, before client evaluation. Stored
+bundled Master Data recorded by ETS-files, before product evaluation. Stored
 project loading also enforces the leaf's instantiation status; standalone
 inspection can read products whose registration blocks project instantiation.
 Generated fixtures use `SelectedProduct::from_document` with an explicit
 relationship, without duplicating the binding logic.
 The checked selection and its relation metadata live in the product module and
 are available without `archives`. Archive re-exports retain the loader-facing
-API; the neutral owner does not depend on ZIP. Client project handles share the
+API; the neutral owner does not depend on ZIP. Commissioning project handles share the
 selection. It lazily retains one immutable runtime definition (program, lookup
 tables and default-value templates) shared by untranslated `Device` instances.
 Each instance owns its mutable values, derived visibility, module expansion and
@@ -222,7 +226,7 @@ lifetimes and are not cached across instances.
 `ProductError` retains typed diagnostics and their source chains. Its rare
 `ApplicationProgram2BindingConflict` stores boxed `current` and `selected`
 bindings, keeping ordinary product/archive results compact. Runtime
-`ConfigurationError::Product` and the client's `ProductFormat`/`ProductLoad`
+`ConfigurationError::Product` and the commissioning crate’s `ProductFormat`/`ProductLoad`
 variants carry their errors directly, with derived `From` conversions.
 
 All archive readers select one root or nested `knx_master.xml` and reject
@@ -299,12 +303,16 @@ separate, but every leaf retains its package digest, CatalogItem ID, Product,
 Hardware, H2P, and ordered AP identities. This index is never serialized as a
 combined `Catalog.xml`.
 
-Package-store import checks present directory and registration signing chains.
-A mismatch is returned as a non-fatal import notice; absence is silent. The
-derived catalogue retains only registration status and descriptive metadata
-from `Hardware.xml`, not signer or verification results. Lossless archive
-editing and signed package generation remain separate APIs and still require
-their normal signing rules.
+Each explicit `.knxprod` import, including a repeat import, checks any
+directory signatures against the files they cover. In `Hardware.xml` it
+checks declared product and hardware-to-program hashes and their registration
+signatures. The hardware-to-program check uses each referenced application's
+declared hash. An independent hash of the application body is outside that check.
+
+An otherwise valid unsigned package imports silently. A signature mismatch
+produces a notice and the import continues. The catalogue keeps the declared
+registration status, even on a mismatch. Reopening the project reads the
+stored index without repeating the signature checks.
 
 The store is immutable required project input, unlike the mutable deployment
 snapshot, journal, and lock. Back it up with `project.knx`. It may be committed
@@ -324,16 +332,62 @@ refreshes that directory's signature. The low-level `RawArchive` and typed
 archive views do not automatically turn a read into a trust decision;
 an explicit `PackageStore` import checks the envelope and registration chain
 only to produce mismatch notices. Those checks neither gate catalogue leaves
-nor become stored trust metadata. Re-signing modified certified content with
-the converter key creates a new converted package envelope; it does not
-preserve or manufacture the vendor's certification provenance.
+nor become stored trust metadata. Re-signing edited content with the converter
+key produces a new directory signature covering the edited files.
 
 ## Signing and secrets
 
-Private converter-key material is never embedded or discovered implicitly.
-The caller must construct `ConverterKey` from explicitly selected XML or a
-file and pass it to the package builder/writer. `converter_key.xml` is
-git-ignored and must never be committed.
+### ETS converter signing key
+
+Legacy product conversion is one use of the **converter key**. In
+zweidraehte, the `.knxprod` writer uses it for the registration signatures
+in `Hardware.xml` and for the manufacturer directory signature. The
+`.knxproj` writer uses the same key for each manufacturer directory and
+signs the project directory separately. Editing `0.xml`, for example,
+makes the existing project directory signature fail verification.
+See the [archive writers](../crates/zweidraehte-ets-files/src/signing/packaging/packager.rs).
+
+Our working interpretation is that the converter key’s main role is tamper
+detection. A directory signature lets a reader check whether the signed
+files have changed. KNX uses a separate **certification key** for certified
+products. For ETS project exports, KNX documents both an integrity
+signature and a source signature tied to the exporting ETS license.
+The export guide leaves the key used for the integrity signature unnamed.
+See [KNX project export](https://support.knx.org/hc/en-us/articles/360020990259-Project-export).
+
+The converter key is a fixed RSA key used by the ETS signing library
+`Knx.Ets.XmlSigning.dll`, function
+`Knx.Ets.XmlSigning.XmlSigning.GetConverterRsaKey()`. How you extract it
+from there is left to you.
+
+Its public modulus and exponent are recorded in
+[keys.rs](../crates/zweidraehte-ets-files/src/signing/packaging/keys.rs).
+The private components you supply must match that public key.
+
+The example generators explicitly read `converter_key.xml` relative to the
+working directory. Place your copy in the repository root when running them
+from there. Git ignores this file. Supply the key in .NET `RSAKeyValue`
+format, with each component encoded in Base64.
+
+```xml
+<RSAKeyValue>
+  <Modulus>…</Modulus><Exponent>AQAB</Exponent>
+  <P>…</P><Q>…</Q><D>…</D>
+  <DP>…</DP><DQ>…</DQ><InverseQ>…</InverseQ>
+</RSAKeyValue>
+```
+
+The parser reads only `P`, `Q` and `D`. It supplies the public components
+from the source and recomputes `DP`, `DQ` and `InverseQ`. If the file is
+missing, signing reports `could not read the converter key file at …`.
+Plain MTXML generation works without it.
+
+Importing an existing package needs only the public keys. The project
+store keeps the original archive byte-for-byte, checks available directory
+and registration signatures, and reports mismatches as warnings. See
+[Project package store](#project-package-store).
+
+### Project keyrings
 
 The `.knxkeys` API keeps decrypted passwords, authentication strings, FDSKs,
 tool keys, backbone keys, and group keys private. Construct them through the
@@ -351,6 +405,6 @@ cargo clippy -p zweidraehte-ets-files --all-features --all-targets --no-deps -- 
 ```
 
 Archive/signing changes also require generator and project-tool tests.
-Changes that can affect normalized product bytes or client lowering require a
+Changes that can affect normalized product bytes or commissioning inputs require a
 fresh `conformance-configuration` run after rebuilding DUTs. Never run another
 Cargo command concurrently with a conformance runner.

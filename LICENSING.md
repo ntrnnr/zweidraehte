@@ -8,19 +8,14 @@ The license for this project is [AGPL-3.0-only](LICENSE).
 
 zweidraehte is dual-licensed:
 
-1. **AGPL-3.0-only** — the terms in [LICENSE](LICENSE) apply to anyone.
-   Note that the AGPL's copyleft extends to software that interacts
-   with zweidraehte over a network, and that firmware shipping this
-   stack must make the corresponding source available to its users.
+1. **AGPL-3.0-only**. Section 6 covers distribution of object code,
+   including firmware. Section 13 covers offering the source of a modified
+   version to users who interact with it over a network. See [LICENSE](LICENSE).
 
 2. **Commercial license** — for building proprietary devices or
    products on top of zweidraehte without the obligations of the AGPL,
    a commercial license is available from Netrunner UG. Contact
    <info@netrunner.info>.
-
-This is the same model used by projects such as Grafana: the community
-receives a strong copyleft license, while commercial users who cannot
-comply with it can obtain different terms.
 
 ## Contributions
 

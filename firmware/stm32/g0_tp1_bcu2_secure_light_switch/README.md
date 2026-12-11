@@ -2,8 +2,9 @@
 
 Mask 0021h Data Secure reference firmware for the
 `zweidraehte-microdevice` stack. It uses no executor or async HAL. The
-release ELF is about 70 KiB of flash and 1 KiB of static RAM on the
-STM32G0B0RE; the flash-persistent plain 0020h sibling is about 27 KiB.
+default release build uses about 64 KiB of flash and 1.1 KiB of static RAM
+on the STM32G0B0RE (pinned toolchain, including the vector table and
+initialized data in flash).
 
 Low-write ETS configuration lives in the penultimate internal-flash page.
 The secure counters and SIAT live in an external FM25L16B FRAM, because a
@@ -16,7 +17,7 @@ counter must be durable before its secure telegram is sent:
 | ADC entropy input (physically unconnected) | PA0 |
 
 The last flash page is a per-device `KNXP` serial/FDSK record; provision it
-before running the production build:
+from the repository root before running the production build.
 
     cargo run -p knx-provision -- \
         --target stm32g0b0re \

@@ -9,8 +9,8 @@ augments, persistence, and the full startup sequence.
 A device definition brings together:
 
 1. **Device descriptor** — hardware identity, table capacities, mask version
-2. **Application parameters** — ETS-configurable values (`#[derive(EtsParams)]`)
-3. **Communication objects** — group object definitions (`#[derive(EtsComObjects)]`)
+2. **Application parameters** — ETS-configurable values (`#[ets_params]`)
+3. **Communication objects** — group object definitions (`#[ets_com_objects]`)
 4. **Extension** — medium-specific state + augmentation (IP config, retry count, etc.)
 5. **Link layer** — physical transport (TPUART, KNX/IP, USB)
 
@@ -26,42 +26,11 @@ device.
 
 ### SystemBDeviceState
 
-All runtime device state lives in a single struct:
-
-```rust
-pub struct SystemBDeviceState<
-    const ADT_SIZE: usize,      // Address table byte size
-    const AST_SIZE: usize,      // Association table byte size
-    const COT_SIZE: usize,      // Comm object table byte size
-    D: StackDefinition,         // Stack definition (provides P, CO, Mutex)
-    ES: ExtensionState = (),    // Extension state (IP config, augment state)
-    const MAX_CONN: usize = 1,  // Max concurrent transport connections
-> {
-    // Runtime (volatile)
-    individual_address: Cell<IndividualAddress>,
-    programming_mode: Cell<bool>,
-
-    // Factory-programmed identity (serial number; FDSK for Data Secure).
-    // Serial number is read through `DeviceIdentity::serial_number()`.
-    identity: D::Identity,
-
-    // ETS-loaded tables (persisted)
-    adt: RefCell<Table<AddrTab7Impl<ADT_SIZE>>>,
-    ast: RefCell<Table<AssoTab6Impl<AST_SIZE>>>,
-    cot: RefCell<Table<CoTab7Impl<COT_SIZE>>>,
-    app: RefCell<Application<D::P>>,
-
-    // Communication objects (runtime-only, not persisted)
-    comm_objs: RefCell<D::CO>,
-
-    // Extension state (persisted)
-    extension_state: ES,
-
-    // Dirty tracking
-    dirty: Cell<bool>,
-    // ...
-}
-```
+The [System B device state](../crates/zweidraehte-device/src/bcus/system_b/device_state/mod.rs)
+owns the device identity, ETS-loaded tables, application parameters, group
+objects and medium-specific extension state. Table sizes and the extension
+type are compile-time parameters. The state’s persistence implementation
+determines which values survive a restart.
 
 The `D: StackDefinition` parameter provides `D::P` (parameters) and
 `D::CO` (communication objects) as associated types, eliminating the
@@ -78,7 +47,7 @@ const DEVICE_DESCRIPTOR: DeviceDescriptor = DeviceDescriptor {
     application_version: 0x01,
     max_address_table_entries: 16,
     max_association_table_entries: 16,
-    max_comm_objects: 8,
+    max_com_objects: 8,
     pei_type: 0,
 };
 
@@ -650,23 +619,29 @@ definitions from 0 and a shared one works on both families.
 
 ```rust
 pub const DEVICE_DESCRIPTOR: DeviceDescriptor = DeviceDescriptor {
-    mask_version: MaskVersion::SystemBKnxIp,  // or SystemBTp1
+    mask_version: MaskVersion::SystemBTp1,
     manufacturer_id: 0x00FA,
     hardware_type: [0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
     application_id: 0x0100,
     application_version: 0x01,
     max_address_table_entries: 16,
     max_association_table_entries: 16,
-    max_comm_objects: 8,
+    max_com_objects: 8,
     pei_type: 0,
 };
 ```
 
 ### Step 2: Parameters and Communication Objects
 
+The example device crate enables `#![feature(adt_const_params)]` at its root.
+The product macros come from `zweidraehte_ets_model`.
+
 ```rust
+use zweidraehte_ets_model::{ets_com_objects, ets_params};
+use zweidraehte_proto::dpt::DPT_Switch;
+
 #[ets_params]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct MyParams {
     #[ets(display = "Brightness")]
     pub brightness: u8,
@@ -679,10 +654,10 @@ pub struct MyComObjects {
 }
 ```
 
-`#[ets_com_objects]` emits stack-neutral metadata and, for full-stack builds,
-the runtime container and typed `Index` enum. A micro product can derive its
-raw table rows from the same declaration instead of maintaining a second
-communication-object inventory.
+`#[ets_com_objects]` emits object metadata, a runtime container and a typed
+`Index` enum. A product shared by both stacks can use
+`#[ets_com_objects(runtime_cfg = "full")]` to compile the runtime container
+only with `full`. The micro stack uses the metadata to build its raw table rows.
 
 ### Step 3: `DeviceDefinition` and Preset
 
@@ -715,8 +690,8 @@ const sizes during state construction.
 
 Message storage is also configured here. `type Buffers = BufferManager<N>;`
 selects the pool capacity (default: eight), and `const BUFFER_SIZE: usize`
-selects the bytes per buffer. The size defaults to
-`buffer_size_for_apdu(Self::MAX_APDU_LENGTH)`, including framing and headroom.
+selects the bytes per buffer. The default comes from `buffer_size_for_link`,
+which includes the APDU limit, headroom and the chosen link layer's framing.
 Override it only when more storage is needed; it does not change the advertised
 APDU limit. Presets forward both settings, so startup only names
 `StackResources<MyDevice>`.
@@ -791,74 +766,31 @@ from production devices.
 
 ### Step 5: Startup
 
-The runner takes ownership of the stack resources, link-layer
-builder, the `D::StateInit` envelope, the platform, and the memory
-map, plus the storage-capability bundle — six arguments to
-`zweidraehte_device::new()`. The runtime
-state is **not** built by the binary; the runner constructs it
-internally via `D::create_state(state_init)` so it can hand the
-freshly built state a reference to the `LayerContext` from birth (no
-two-phase init).
+Open the configuration store and read the factory identity before starting the
+stack. A System B TP1 device passes those inputs to the runner like this:
 
 ```rust
-use zweidraehte_device::{
-    StackResources, StackDefinition,
-    bcus::system_b::SystemBStateInit,
-    storage::{ConfigStorage, open_config_log},
-};
+let state_init = SystemBStateInit::new(identity);
+let link = TpUartLinkLayerBuilder::new(uart_tx, uart_rx);
 
-#[embassy_executor::main]
-async fn main(spawner: Spawner) {
-    // 1. Load factory identity and open the declared stores.
-    let identity = load_identity();
-    let storage = STORAGE.init(ConfigStorage::new(open_config_log::<ConfigArea>(flash_io)));
-
-    // 3. Build the StateInit envelope. The runner consumes it inside
-    //    D::create_state. For System B, SystemBStateInit::new() handles
-    //    the no-resources case (resources defaulted to ()); the state
-    //    starts factory-fresh.
-    let state_init = SystemBStateInit::new(identity);
-
-    // 4. Create link layer builder.
-    //    Features, transport type, and sizing knobs all flow from MyDevice's
-    //    KnxNetIpDefinition impl — no explicit const generics at the call site.
-    let link_layer_builder = KnxNetIpBuilder::<MyDevice>::new(
-        "eth0", local_addr, control_endpoint, (),
-    );
-
-    // 5. Allocate static stack resources for the resolved preset type.
-    static RESOURCES: StaticCell<StackResources<MyDevice>> = StaticCell::new();
-
-    // 6. Create the stack, which applies the stored configuration before
-    //    it returns. The final argument is a `&'static MyDefinition::Storage`;
-    //    only a stack with no storage passes `&()`.
-    let (stack, runner) = zweidraehte_device::new(
-        RESOURCES.init(StackResources::new()),
-        link_layer_builder,
-        state_init,
-        platform,
-        MyDevice::memory_map(),
-        storage,
-    )
-    .expect("the config store is usable");
-
-    // 7. Report what the config log replay saw on the flash.
-    stm32_common::log_config_flash_diagnostics();
-
-    // 8. Spawn the stack runner.
-    spawner.spawn(run_stack(runner)).expect("stack runner spawns once");
-
-    // 9. Let the shared storage task handle restarts, flush retries and
-    //    log compaction.
-    spawner.spawn(storage_task(stack)).expect("storage task spawns once");
-}
+static RESOURCES: StaticCell<StackResources<MyDevice>> = StaticCell::new();
+let (stack, runner) = zweidraehte_device::new(
+    RESOURCES.init(StackResources::new()),
+    link,
+    state_init,
+    (),
+    MyDevice::memory_map(),
+    storage,
+)
+.expect("the config store is usable");
 ```
 
-Note what is **not** an argument: there is no `MyComObjects::new()`
-parameter and no separate "hook context". The CO container is part
-of `D::State` (built inside `create_state`), and any per-device
-context the layers need is reached through `D::Augments<'a>` and
-`D::AlExtensions`.
+The constructor creates the device state and restores saved configuration.
+Spawn the runner, then use the stack handle from application tasks. The
+[STM32 TP1 light switch](../firmware/stm32/g0_tp1_light_switch/src/main.rs)
+shows the complete setup, including the UART, flash store and executor.
+The [Linux IP light switch](../firmware/linux/eth_light_switch/src/main.rs)
+shows the corresponding IP platform and link builder.
 
 ## Architecture Diagram
 

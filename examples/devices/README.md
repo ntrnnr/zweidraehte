@@ -8,8 +8,8 @@ The library is named `devices`, so consumers write `use devices::…`.
 
 Two tiers of definition:
 
-- **`no_std` firmware definitions** (`light_switch`, `ip_interface`) — consumed
-  by the embedded and Linux host firmware targets. Always compiled.
+- **Firmware definitions.** `light_switch` is available across feature sets.
+  The `full` feature also exposes `ip_interface` and `object_size_probe`.
 - **Host-side demo/replication definitions** (`system_b_demo`,
   `mdt_push_button_lite`, `module_test_device`) — gated behind the **`demos`**
   feature (a *default* feature, so `cargo test -p zweidraehte-devices` covers
@@ -39,19 +39,19 @@ One application logic, one parameter/CO set, one page layout — replicated
 across every medium and secure/insecure combination. Manufacturer `00FA`,
 app version `02`, tables ADT 10 / AST 12 / CO 6.
 
-| Variant | Mask | App ID | HW type | HW serial | Firmware target |
-|---|---|---|---|---|---|
-| KNX/IP | SystemBKnxIp `57B0` | `0300` | `…00 03` | `00FA 0000 0003` | `firmware/linux/eth_light_switch`, `firmware/rp2040/eth_light_switch` |
-| KNX/IP Secure (IP-Secure + Data-Secure) | SystemBKnxIp `57B0` | `0305` | `…00 03` | `00FA 0000 0009` | `firmware/linux/eth_secure_light_switch`, `firmware/rp2040/eth_secure_light_switch` |
-| TP1 | SystemBTp1 `07B0` | `0301` | `…00 03` | `00FA 0000 0004` | `firmware/stm32/g0_tp1_light_switch`, `firmware/rp2040/tp1_light_switch` |
-| TP1 Data Secure | SystemBTp1 `07B0` | `0302` | `…00 03` | `00FA 0000 0005` | `firmware/stm32/g0_tp1_secure_light_switch` |
-| KNX-RF | SystemBRf `27B0` | `0303` | `…00 03` | `00FA 0000 0006` | `firmware/stm32/g0_knxrf_device` |
-| KNX-RF Data Secure | SystemBRf `27B0` | `0304` | `…00 03` | `00FA 0000 0007` | `firmware/stm32/g0_knxrf_secure_light_switch` |
-| KNX-RF Data Secure (retransmitter) | SystemBRf `27B0` | `0304` | `…00 03` | `00FA 0000 0008` | `firmware/stm32/g0_knxrf_secure_retransmitter` |
-| System 7 TP1 | System7Tp1 `0705` | `0306` | `…00 0A` | `00FA 0000 000A` | `firmware/stm32/g0_tp1_system7_light_switch`, `firmware/stm32/g0_tp1_micro_system7_light_switch` |
-| System 7 TP1 Data Secure | System7Tp1 `0705` | `0307` | `…00 0B` | `00FA 0000 000B` | `firmware/stm32/g0_tp1_system7_secure_light_switch` |
-| BCU2 TP1 | BCU2 `0020` | `0308` | `…00 0C` | `00FA 0000 000C` | `firmware/stm32/g0_tp1_bcu2_light_switch` |
-| BCU2 TP1 Data Secure | BCU2 `0021` | `0309` | `…00 0D` | `00FA 0000 000D` | `firmware/stm32/g0_tp1_bcu2_secure_light_switch` |
+| Variant | Mask | App ID | Catalogue hardware serial / PID 78 | Firmware target |
+|---|---|---|---|---|
+| KNX/IP | SystemBKnxIp `57B0` | `0300` | `00FA 0000 0003` | `firmware/linux/eth_light_switch`, `firmware/rp2040/eth_light_switch`, `firmware/rp2040/wifi_light_switch` |
+| KNX/IP Secure (IP-Secure + Data-Secure) | SystemBKnxIp `57B0` | `0305` | `00FA 0000 0009` | `firmware/linux/eth_secure_light_switch`, `firmware/rp2040/eth_secure_light_switch` |
+| TP1 | SystemBTp1 `07B0` | `0301` | `00FA 0000 0004` | `firmware/stm32/g0_tp1_light_switch`, `firmware/rp2040/tp1_light_switch` |
+| TP1 Data Secure | SystemBTp1 `07B0` | `0302` | `00FA 0000 0005` | `firmware/stm32/g0_tp1_secure_light_switch` |
+| KNX-RF | SystemBRf `27B0` | `0303` | `00FA 0000 0006` | `firmware/stm32/g0_knxrf_device` |
+| KNX-RF Data Secure | SystemBRf `27B0` | `0304` | `00FA 0000 0007` | `firmware/stm32/g0_knxrf_secure_light_switch` |
+| KNX-RF Data Secure (retransmitter) | SystemBRf `27B0` | `0304` | `00FA 0000 0008` | `firmware/stm32/g0_knxrf_secure_retransmitter` |
+| System 7 TP1 | System7Tp1 `0705` | `0306` | `00FA 0000 000A` | `firmware/stm32/g0_tp1_system7_light_switch`, `firmware/stm32/g0_tp1_micro_system7_light_switch` |
+| System 7 TP1 Data Secure | System7Tp1 `0705` | `0307` | `00FA 0000 000B` | `firmware/stm32/g0_tp1_system7_secure_light_switch`, `firmware/stm32/g0_tp1_micro_system7_secure_light_switch` |
+| BCU2 TP1 | BCU2 `0020` | `0308` | `00FA 0000 000C` | `firmware/stm32/g0_tp1_bcu2_light_switch` |
+| BCU2 TP1 Data Secure | BCU2 `0021` | `0309` | `00FA 0000 000D` | `firmware/stm32/g0_tp1_bcu2_secure_light_switch` |
 
 No mask value encodes Data Secure. The BCU2 rows use 0020h for the plain
 fixture and 0021h for the secure fixture because those are the two concrete
@@ -67,30 +67,27 @@ System 7 row) are experimental targets on `zweidraehte-microdevice` —
 they exist to compare the two stacks on identical hardware, not as
 finished products.
 
-### `ip_interface` — KNX/IP tunnelling interface (`no_std`, always built)
+### `ip_interface` — KNX/IP tunnelling interface (`full` feature)
 
 | Field | Value |
 |---|---|
 | Mask | SystemBTp1 `07B0` |
 | Manufacturer | `00FA` |
 | App ID / version | `1000` / `01` |
-| HW type | `00 00 00 00 00 10` |
-| HW serial | `00FA 0000 0010` |
+| HW type / catalogue hardware serial | `00FA 0000 0010` |
 | Tables | ADT 5 / AST 1 / CO 0 (pure tunnelling bridge) |
 | Firmware | `firmware/rp2040/eth_ip_interface` |
 
 ### `system_b_demo` — System B KNX/IP demo (`demos` feature)
 
-Kept only as a page-layout reference; **no firmware target runs it** (the Linux
-host targets run `light_switch`). Rendered by `gen_mtxml`.
+`gen_mtxml` renders this page-layout example.
 
 | Field | Value |
 |---|---|
 | Mask | SystemBKnxIp `57B0` |
 | Manufacturer | `00FA` |
 | App ID / version | `0200` / `01` |
-| HW type | `00 00 00 00 00 02` |
-| HW serial | `00FA DEAD BEEF` |
+| HW type / catalogue hardware serial | `00FA DEAD BEEF` |
 | Tables | ADT 16 / CO 8 |
 
 ### `module_test_device` — 4-channel dimmer, KNX modules demo (`demos` feature)
@@ -105,15 +102,21 @@ host targets run `light_switch`). Rendered by `gen_mtxml`.
 | Tables | ADT 32 / CO 16 |
 | Generator | `gen_module_mtxml` |
 
-> Note: shares manufacturer / HW type / app ID (`00FA` / `…10` / `1000`) with
-> `ip_interface`. They are never built into the same catalogue, so the overlap
-> is harmless — but keep it in mind before combining them.
+The module test device and IP interface both use application number `1000`
+under manufacturer `00FA`. Their generators produce separate catalogues.
+
+### `object_size_probe` — wide group objects (`full` feature)
+
+The [Linux probe](../../firmware/linux/eth_object_size_probe) uses application
+`2000`, version `01`, on mask `57B0`. The [product definition](src/object_size_probe.rs)
+declares the object widths. Generate its MTXML with `gen_object_size_probe_mtxml`.
 
 ### `mdt_push_button_lite` — MDT Push Button Lite 55 replication (`demos` feature)
 
-Replicates a real MDT product to prove DSL feature parity (see the "Product
-definition generator & MDT replication" section in the workspace `AGENTS.md`).
-Uses MDT's real manufacturer ID.
+This fixture uses MDT’s manufacturer ID to compare generated parameters,
+communication objects and dynamic pages with the original Push Button Lite
+application. The module test device above exercises reusable channel layouts
+separately.
 
 | Field | Value |
 |---|---|
@@ -125,13 +128,30 @@ Uses MDT's real manufacturer ID.
 | Tables | ADT 255 / CO 88 |
 | Generator | `gen_mdt_mtxml` |
 
+To compare the generated program with a local copy of MDT’s application XML,
+run these commands from the workspace root.
+
+```sh
+cargo run --bin gen_mdt_mtxml
+cargo run --bin compare_programs -- \
+  --reference manuf_tool_data/MDT_KP_BE_01_Push_Button_Lite_55_63_V14/M-0083/M-0083_A-009B-14-E59D.xml \
+  --generated out/MdtPushButtonLite/M-0083/MdtApplicationProgram1.mtxml
+```
+
+The generator works without manufacturer reference files. For the optional
+comparison, supply the application XML from your licensed product archive
+under the ignored `manuf_tool_data/` directory. The corresponding module
+reference is `VC-EASY-03_MDT_KP_V35/M-0083/M-0083_A-0070-35-1740.xml`
+under that directory.
+
 ## Regenerating
 
 ```bash
 cargo run --bin gen_light_switch_mtxml            # light switch, all variants (IP … RF-secure)
-cargo run --bin gen_light_switch_mtxml -- --knxprod  # signed .knxprod (needs converter_key.xml)
+cargo run --bin gen_light_switch_mtxml -- --knxprod  # signed .knxprod (needs Master Data and a converter key)
 cargo run --bin gen_ip_interface_mtxml            # IP interface
 cargo run --bin gen_mtxml                         # system_b_demo
 cargo run --bin gen_module_mtxml                  # module test device
 cargo run --bin gen_mdt_mtxml                     # MDT replication
+cargo run --bin gen_object_size_probe_mtxml       # wide group objects
 ```

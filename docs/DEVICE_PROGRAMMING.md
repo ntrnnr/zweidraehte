@@ -5,9 +5,9 @@ and unload tasks) lives in `zweidraehte-download`; [`CLIENT.md`](../CLIENT.md)
 describes how the client drives it. This page focuses on project authoring,
 credentials, persistence, and operator-facing workflows.
 
-The host tools compile and commission supported BCU1, BCU2, System 7, and
-System B profiles on authored TP, RF, and IP topology from a human-editable
-project. Exact profile, extension, and connector capability checks still
+The host tools use the project’s TP1, PL110, RF and KNX/IP topology when
+commissioning a device. Table builders cover BCU1, BCU2, System 7, System B
+and property-based System 300 devices. Exact profile, extension, and connector capability checks still
 apply. Product structure comes from an immutable project-local copy of the
 selected `.knxprod`, while mask procedures come independently from
 `knx_master.xml`; the project supplies the installation-specific
@@ -52,15 +52,13 @@ stack.
 ETS `.knxproj` archive. Generic ETS XML, `.knxprod`, `.knxproj`, `.knxkeys`,
 master-data, and signing support live in `zweidraehte-ets-files`; see
 [`ETS_FILES.md`](ETS_FILES.md). The download crate owns mask
-interpretation, builds and the tasks; the client owns configuration lowering,
-project planning and bus access.
+interpretation, builds and device tasks. The commissioning crate resolves
+project inputs and plans each job. The client supplies bus access.
 
-> Hardware coverage includes BCU1, plain and secure BCU2, and plain and secure
-> micro System 7 targets. The micro System 7 secure light switch has also been
-> exercised on hardware. System B and the full System 7 paths have software-DUT
-> coverage; qualify each connector/product combination before deploying it.
-> Loading the tool's own USB interface and the KNXnet/IP device management
-> connection have not met real hardware yet.
+Hardware runs include a mask-0012h BCU1 device, a mask-0020h BCU2 device
+running a converted BCU1 application, and an MDT System 7 push button.
+The [conformance profiles](../conformance/profiles/README.md) describe the
+separate test suites for the full and micro device stacks.
 
 ## Connections
 
@@ -169,9 +167,9 @@ group sending until explicit recovery.
 
 ## Project language
 
-The following focuses on topology and configuration. Product clauses are
-shown as comments so this conceptual description does not promise the final
-package-selector spelling before the model and CLI land together:
+These examples use illustrative package digests and catalogue item IDs. For
+an installed product, `knx-loader add` writes both values from the leaf you
+select in the imported `.knxprod`.
 
 ```knx
 language "de-DE"
@@ -194,7 +192,8 @@ area 1 bench {
         medium tp1
 
         device button {
-            # exact imported-package digest + CatalogItem/@Id selector
+            product package:"sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            catalog_item "example-button"
             address 1.1.10
             serial "00FA:00000001"
             data_secure enabled
@@ -211,7 +210,8 @@ area 1 bench {
         }
 
         device relay {
-            # exact imported-package digest + CatalogItem/@Id selector
+            product package:"sha256:2222222222222222222222222222222222222222222222222222222222222222"
+            catalog_item "example-relay"
             address 1.1.20
             data_secure enabled
 
@@ -273,18 +273,21 @@ area 1 ground_floor {
         domain "00:FA:12:34:56:78"
 
         device radio_coupler {
-            # exact imported-package digest + CatalogItem/@Id selector
+            product package:"sha256:3333333333333333333333333333333333333333333333333333333333333333"
+            catalog_item "example-radio-coupler"
             address 1.2.0
             routing filter
         }
 
         device window_contact {
-            # exact imported-package digest + CatalogItem/@Id selector
+            product package:"sha256:4444444444444444444444444444444444444444444444444444444444444444"
+            catalog_item "example-window-contact"
             address 1.2.10
         }
 
         device wall_button {
-            # exact imported-package digest + CatalogItem/@Id selector
+            product package:"sha256:5555555555555555555555555555555555555555555555555555555555555555"
+            catalog_item "example-wall-button"
             address 1.2.11
         }
     }
@@ -304,7 +307,8 @@ area 1 ground_floor {
         sync_latency_fraction 2
 
         device ip_router {
-            # exact imported-package digest + CatalogItem/@Id selector
+            product package:"sha256:6666666666666666666666666666666666666666666666666666666666666666"
+            catalog_item "example-ip-router"
             address 1.1.10
 
             ip_assignment fixed
@@ -346,6 +350,8 @@ area 1 ground_floor {
         medium tp1
 
         device line_router {
+            product package:"sha256:7777777777777777777777777777777777777777777777777777777777777777"
+            catalog_item "example-line-router"
             address 1.1.0
             routing filter
 
@@ -402,17 +408,12 @@ once. Secure tunnelling needs at least one row, secure routing needs a product
 `Routing` BusInterface, and the product's user, tunnelling-user, and
 additional-address capacities are enforced before bus access.
 
-This policy configures the target's stored KNX/IP Secure state through secure
-device management. It does not provide an IP Secure client tunnel. The current
-KNXnet/IP connector still lacks the secure session handshake and
-`SecureWrapper`; that independent link-layer work is not implied by a secure
-OT11 download.
+The three service policies configure the target device. Select the tool’s own
+connection separately, for example with `--secure-tunnel` or `--secure-routing`.
 
-The accepted line media are exactly `tp1`, `rf`, and `ip`. RF lines require a
-six-octet `domain`; all-zero and all-FF are rejected because they are invalid
-and ex-factory/void values. IP lines require an IPv4 multicast `domain` and a
-`project_installation_id`; TP1 rejects every domain. There is no `medium pl`
-or PL domain syntax.
+Use `medium tp1`, `pl110`, `rf` or `ip`. TP1 has no domain. PL110 uses one
+byte written as two hexadecimal digits, RF uses six octets, and KNX/IP uses a
+multicast IPv4 address and a `project_installation_id`.
 
 A project does not say whether an RF device is an RF Ready or an RF Multi
 device: its product does. The hardware relation of a product names how the
@@ -423,11 +424,12 @@ An `rf_mode` declaration, which earlier project files carried, is rejected.
 
 For an RF Multi program a full download announces the device type (RF medium
 object, PID 51 = 1), empties the device's RF Multi tables and tells an end
-device to go on receiving RF Ready frames (PID 88 = 0). Before the device is
-configured it is told its type on a connection of its own, in plain and
-without a transport connection; a download that finds the type changed writes
-it the same way. An RF media coupler that is an RF Multi device is told to
-couple in RF Multi (PID 78).
+device to keep receiving RF Ready frames (PID 88 = 0). If the device has yet
+to answer in RF Multi, the address stage first tries to set these properties
+using plain, connectionless management requests. When the application
+procedure finds that PID 51 needs changing, it writes it in a separate
+management session. An RF Multi media coupler also receives its coupling mode
+(PID 78).
 
 The download builder writes the domain address with the medium configuration.
 It writes the RF Multi tables from what it is given
@@ -546,12 +548,8 @@ secondary side is its area. Inactive devices are ignored. The derived table is
 part of the coupler's medium-configuration fingerprint, so changing topology,
 membership, or activity makes that configuration stale.
 
-Legacy `Lc_10`/`Lc_11` and modern `Lc_12` selector/table layouts are compiled
-from the exact Master Data resource flavours. `MV-2920` is different: its
-standard PID 67 only enables use of the filter table and does not encode
-Filter/Route All/Block All. Programming it therefore requires a typed
-`knx.coupler-model-2-routing` product extension; without one it cannot be
-programmed, rather than guessing a product parameter.
+The router configuration and filter-table layout depend on the mask’s
+resources and the coupler’s role. See the [router image builder](../crates/zweidraehte-download/src/build/router.rs).
 
 A device on an RF or PL110 line gets its line's domain address with its
 individual address: in programming mode before the address, where it
@@ -572,13 +570,13 @@ invalid property selects the standard-frame value 15. Secure management also
 reserves the S-A_Data envelope inside that detected wire limit. Specify, for
 example, `max_apdu 32` only to force smaller chunks for a problematic target.
 
-`language` is an optional project-wide product-editor preference. It changes
-only translated labels; it does not change compiled device
-configuration or make devices stale. A product which does not provide the
-preferred translation remains in its declared default language. Selecting a
-language with `l`/`L` updates the in-memory project draft, and the normal `e`
-save command persists it. Selecting the product's default language removes
-the declaration.
+`language` selects the product language for the project. Besides labels,
+a product can translate the initial value of a parameter, such as a weekday
+name stored on the device. Changing the language can therefore change the
+next download for an existing device. Explicit parameter values are preserved.
+Products without the selected translation use their default language.
+In the TUI, choose the language with `l`/`L` and save with `e`. Selecting
+the default removes the language declaration.
 
 `active false` parks a device without deleting its authored configuration.
 Omission means active. Project-wide and stale-device operations skip inactive
@@ -715,7 +713,6 @@ debug output. A direct library caller supplies the same pre-derived values
 through `ResolvedIpSecureConfiguration::with_device_authentication_code`,
 `with_password_hash` and `with_backbone_key`. Bind that configuration with
 `ResolvedKeyMaterial::with_ip_secure` on the `MaterializedDevice`.
-`ManagementAccessOptions` controls management access; it carries no IP credentials.
 
 An ETS keyring carries plaintext Device Authentication Code and password
 fields. Resolution and `import-keyring` derive their stored values with
@@ -818,18 +815,12 @@ blocked until recovery completes.
 
 ## Commands
 
-Project commands select Master Data from each participating product's
-application-document schema. Products sharing a generation share its catalog;
-mixed-generation batches retain separate catalogs. `--master-data` explicitly
-overrides that selection for the operation.
-
-Missing generations are fetched through the shared resolver from
-`https://update.knx.org/data/XML/project-{version}/knx_master.xml` and cached
-under the usual platform cache directory (`~/.cache/knxprod/` on Linux) as
-`knx_master_v{version}.xml`. Subsequent loads reuse that file. A failed fetch
-does not fall back to a different generation. Supplied and downloaded catalogs
-must have a supported canonical namespace and pass the complete catalog audit
-before live commissioning.
+Project commands use one installation Master Data catalogue for unbound
+products in the operation. `--master-data` supplies the installation file.
+Otherwise the resolver uses the newest supported generation from its cache or
+download source. It considers the Master Data bundled with each selected
+product and retains a catalogue already bound to a product. See the
+[selection rules](ETS_FILES.md#choosing-master-data).
 
 Creating a device imports the complete `.knxprod` into the project's immutable
 package store and instantiates one leaf from the derived catalogue. `add`
@@ -877,8 +868,7 @@ cargo run --bin knx-loader -- --project project.knx --usb address button
 # Explicit programming-button assignment (required for BCU1).
 cargo run --bin knx-loader -- --project project.knx --usb address button --program-ia
 
-# Download only the application and Security IO tables. This never changes
-# the IA and refuses an FDSK-only factory device.
+# Load the application and medium configuration at the current individual address.
 cargo run --bin knx-loader -- --project project.knx --usb load button
 
 # Commission when necessary and then load, as one automatic operation.
@@ -918,8 +908,8 @@ cargo run --bin knx-loader -- --usb interface-address 1.1.250
 ```
 
 `add` accepts exactly the authored topology values; it does not infer them
-from a mask family. `--domain` is six hexadecimal octets for RF and an IPv4
-multicast address for IP. `--rf-mode` accepts `ready|multi`, and `--routing`
+from a mask family. `--domain` takes two hexadecimal digits for PL110, six octets for RF or an IPv4
+multicast address for KNX/IP. The product’s hardware determines its RF mode. `--routing`
 accepts `filter|route-all|block-all` for an address-zero coupler. KNX/IP adds
 the line flags `--project-installation-id`,
 `--multicast-latency-tolerance`, and `--sync-latency-fraction`, plus the
@@ -933,27 +923,16 @@ complete device flag set, Custom rejects it. This means a Custom product still
 needs `--medium ip`, its multicast `--domain`, and
 `--project-installation-id`, but no `--ip-assignment`/TTL/friendly-name block.
 
-A bare `unload button` remains a complete unload for compatibility with the
-older CLI; use the explicit scope flags in scripts so the destructive intent
-is visible.
+Choose `unload button --application` to retain the network configuration or
+`unload button --all` to unload it as well. A complete unload uses the mask’s
+unloaded individual address. The task uses a usable serial number when the
+device supplies one and otherwise readdresses it in programming mode.
 
-`address` corresponds to ETS `LoadNetworkConfiguration`: it assigns the IA
-and, for a factory-secure device, enables Security Mode, installs the Tool Key,
-sets PID 59, and performs a confirmed restart. `load` corresponds to ETS
-`LoadApplicationProgram`; it assumes network configuration is complete and
-never falls back to changing the IA or installing a Tool Key. `program` runs
-the two phases in that order, but treats an already matching IA with working
-Tool-Key access as a no-op network phase.
-
-BCU2, System 7, and System B use serial assignment automatically when a serial
-is available. The operation locates exactly one serial, refuses an occupied
-destination, writes the IA, and verifies it by serial. BCU1 uses the explicit
-programming-button path. `load`, `read`, and application-only unload never
-change the address. Complete unload resets it to `15.15.255`, disables
-Security Mode, removes the active Tool Key from the device, and clears the
-recorded serial so the next commissioning uses physical programming mode. It
-also marks every active SIAT consumer `Grp`-stale because recommissioning the
-sender establishes a new security sequence base.
+`address` requests the network configuration, including individual addressing.
+`load` requests the application and medium configuration at the existing
+address. `program` selects the parts that are stale according to the
+programming record. `program --full` requests the complete application.
+For address assignment, `--program-ia` selects the programming-button path.
 
 A batch programs one device at a time. Each device is replanned from the
 latest persisted state right before it runs, so a failure leaves the devices
@@ -989,7 +968,7 @@ A partial download (parameters or group communication) reuses the
 application the device already holds. The load task checks the device's
 application identity first; when the device does not hold the configured
 program, it asks the caller whether a full download may replace the partial
-one. The CLI and TUI allow it.
+one. The CLI accepts that fallback. The TUI asks the operator to confirm it.
 
 Construct each planner from a short-lived snapshot; queued devices are
 replanned after preceding results are persisted. A
@@ -1162,7 +1141,7 @@ programming mode.
 
 ## What the download does
 
-The load task (`zweidraehte_download::load_device`) runs in this order:
+The load task (`zweidraehte_download::Load` run by `DeviceLink::perform`) runs in this order:
 
 1. With a network option, it gives the device its individual address: by the
    serial number the project knows, or by the programming button, after
@@ -1209,7 +1188,7 @@ there, and does not touch a load state machine with nothing left to write.
 Where the device placed a segment elsewhere than before, the mask's own
 procedure ends the partial download; a full download is then needed.
 
-The unload task (`unload_device`) reaches the device under the credential it
+The unload task (`zweidraehte_download::Unload`) reaches the device under the credential it
 was last left with, runs the builder's unload procedure and, when the network
 configuration is unloaded too, returns the device to its mask's unloaded
 address: by serial number where the device reports a usable one, otherwise in
@@ -1221,26 +1200,31 @@ task asks such a device to receive fast before each connection it opens, for
 30 s that every frame to the device starts anew, and tells it to go on for
 5 s once the connection is closed (the bidirectional mode time-out, PID 60 of
 the RF Medium object, as a function property command without a connection).
-The command reaches a device only while that still receives fast: in
-programming mode, 10 s after a restart, and for the time it was last given.
-Nothing sends slow frames yet, so a device that is asleep is not reached
-without its programming button.
+On a configurable RF route, the tool first asks for fast reception using Fast
+frames. If that request goes unanswered, it selects Slow frames and retries,
+then restores Fast frames. Reaching a sleeping receiver depends on the RF
+interface or media coupler being able to select that format. See the
+[reception sequence](../crates/zweidraehte-download/src/access/reception.rs).
 
 BCU2, System 7 and System B use their mask and product load-state procedures
 and table layouts; System B uses property-addressed, device-allocated tables.
 Primary memberships lower first, preserving the sending-address convention in
-every association-table coding. Products the builder cannot program (no
-management model, manufacturer or system plug-ins, external software, and
-known product defects) are refused before any device write.
+every association-table coding. The builder can refuse an application download
+when the mask has no management model, the product requires a plug-in or
+external software, or the product's application data cannot be built. These
+restrictions depend on the parts being downloaded. Address programming is a
+separate stage. See the [refusal conditions](../crates/zweidraehte-download/src/programmability.rs).
 
 ## Troubleshooting
 
-- `device identity mismatch` means the product application/version does not
-  match the hardware.
+- If the build reports that the program does not run on the device's mask,
+  check the application's mask version against the device and the compatible
+  masks declared in Master Data.
 - `project state: identity mismatch` or `recovery required` means secure group
   sending is deliberately disabled; run `recover-state`.
-- A selected-device operation touches only that physical device. When its
-  network/security configuration changes, SIAT consumers become `Grp` stale.
+- Programming one device can also require management requests to couplers on
+  its path. If its network or security configuration changes, other devices
+  that use its SIAT entry can show `Grp` as stale.
   `program --affected` compares every part's build digest with the device's
   programming record and explicitly repairs the global stale set.
   `status` reports the changed components, including SIAT-only changes.

@@ -11,29 +11,24 @@ Full-stack embedded targets and the secure micro targets read their
 identity — KNX serial number, and for secure devices the FDSK, and for
 Ethernet devices the MAC — from the
 `KNXP` flash record written by [`tools/knx-provision`](../tools/knx-provision)
-over SWD. The `linux/` shells read the same identity from a JSON file
-(`support::storage::FileIdentity`) instead, self-provisioned with the
-defaults below on first run. The two plain micro-stack targets are
-experimental demonstrations on `zweidraehte-microdevice`; they bake fixed
-test identities into their firmware. The secure micro targets use `KNXP`
-because a shared compiled-in FDSK would make Data Secure meaningless.
-Each full-stack project's `README.md` carries the exact provisioning
-command; this table tracks the assignments so bench devices don't collide.
+over SWD. Run provisioning commands from the **repository root**, where Cargo
+can find `knx-provision`. Build each embedded firmware from its own target
+directory so Cargo picks up its cross-compilation settings.
 
-The serial here is the **device serial** (`PID_SERIAL_NUMBER`, what ETS
-sees and RF frames carry). The per-variant knxprod *hardware* serials
-(`PID_HARDWARE_TYPE`, `LightSwitchDevice::HARDWARE_TYPE_*`) are a
-separate identifier space that happens to occupy `..03`–`..0B` of the
-same `00FA 0000 00xx` range — ETS never compares the two, but when a
-`00FA000000xx` value turns up in a trace, check which space it belongs
-to. The two linux shells deliberately reuse their variant's hardware
-serial as device serial, which is why `..03` and `..09` appear as
-devices below.
+The Linux examples create a JSON identity file on first use through
+`FileIdentity` or `FileSecureIdentity`. The two plain micro-stack light
+switches have fixed test identities in firmware. The secure micro targets
+read a provisioned identity.
+
+The serial numbers below identify individual devices (`PID_SERIAL_NUMBER`).
+The product catalogue’s hardware identifier identifies a hardware variant
+(`PID_HARDWARE_TYPE`). Some examples use the same bytes for both.
 
 | Project | Package | Serial | FDSK | MAC |
 |---|---|---|---|---|
 | `rp2040/eth_light_switch` | `pico_eth_light_switch` | `00FA00000001` | — | `0002FA000001` |
 | `stm32/g0_tp1_secure_light_switch` | `stm32g0_tp1_secure_light_switch` | `00FA00000002` | dev | — |
+| `linux/eth_object_size_probe` | `linux_eth_object_size_probe` | `00FA00000020` | — | host NIC |
 | `linux/eth_light_switch` | `linux_eth_light_switch` | `00FA00000003` | — | host NIC |
 | `stm32/g0_knxrf_secure_light_switch` | `stm32g0_knxrf_secure_light_switch` | `00FA00000004` | dev | — |
 | `stm32/g0_knxrf_secure_retransmitter` | `stm32g0_knxrf_secure_retransmitter` | `00FA00000004` ⚠ | dev | — |

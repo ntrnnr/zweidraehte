@@ -129,9 +129,9 @@ The device pool is selected once through `DeviceDefinition::Buffers` (or
 `StackDefinition::Buffers` for custom stacks). `BufferManager<N>` supplies
 both queue capacity and backing storage through `BufferPool`. This keeps
 capacity on the definition without a second setting on `StackResources`.
-`BUFFER_SIZE` on the definition defaults to
-`buffer_size_for_apdu(Self::MAX_APDU_LENGTH)` and can be increased independently
-of the advertised APDU limit. Resource declarations need only `StackResources<D>`.
+`buffer_size_for_link` sets the default `BUFFER_SIZE` from the advertised APDU
+limit and the link layer's framing overhead. A definition can request larger
+buffers. Resource declarations need only `StackResources<D>`.
 
 Pool allocation, buffer return and Embassy message endpoints deliberately
 erase capacity. Construction hands a `DynBufferManager` to the runtime;
@@ -191,7 +191,7 @@ If a single context type stored both, it would be self-referential.
 So `StackCore` owns state; `StackContext` is assembled as a pair of
 `&'a` references when needed; a prior attempt to fold the two back
 together hit exactly this wall and is warned against in
-[`context/stack.rs:8`](../crates/zweidraehte-device/src/context/stack.rs#L8).
+[the `StackContext` module](../crates/zweidraehte-device/src/context/stack.rs).
 
 ```mermaid
 graph TB
@@ -386,7 +386,7 @@ compile-time bill of materials consumed by the runtime:
 |---|---|---|---|
 | `DEVICE` | `&'static DeviceDescriptor` | — | Mask version, manufacturer ID, hardware type, app ID/version, table capacities, PEI type. |
 | `MAX_APDU_LENGTH` | `u16` | `MAX_APDU_LENGTH_EXTENDED` (254) | Compile-time wire-APDU allocation ceiling. Runtime value may be lower. |
-| `BUFFER_SIZE` | `usize` | `buffer_size_for_apdu(Self::MAX_APDU_LENGTH)` | Bytes per message buffer, including framing and headroom. May be increased independently of the APDU limit. |
+| `BUFFER_SIZE` | `usize` | `buffer_size_for_link` | Bytes per message buffer, including headroom and link-layer framing. |
 | `Buffers` | `BufferPool` | `BufferManager<8>` | Pool capacity and corresponding backing storage, selected at construction. |
 | `DEVICE_DESCRIPTOR_TYPE2` | `Option<&'static [u8;14]>` | `None` | Extended device descriptor. |
 | `USER_MANUFACTURER_INFO` | `Option<&'static [u8;3]>` | `None` | Optional. |
@@ -715,9 +715,7 @@ footprint of the stack:
 `layer_context: &'static LayerContext<D>` (reference, because the
 context lives in its own slot in `StackResources`).
 
-`BUF_SZ` defaults to `D::BUFFER_SIZE`, which in turn defaults to
-`config::buffer_size_for_apdu(Self::MAX_APDU_LENGTH)`, including framing and
-headroom. The defaulted const parameter lets generic construction code infer
+`BUF_SZ` defaults to `D::BUFFER_SIZE`. The defaulted const parameter lets generic construction code infer
 the size without spreading const-expression bounds; ordinary callers omit it.
 Configure a larger size on the definition. Construction rejects definitions
 below the required minimum and explicit resource sizes that differ from the
@@ -979,7 +977,7 @@ Property-service infrastructure. Key types:
 #### `objects/comm`
 
 Communication objects (`ComObjects` trait, `ComObjectEvent`,
-`LifecycleEvent`). The user's `#[derive(EtsComObjects)]` struct
+`LifecycleEvent`). The user's `#[ets_com_objects]` struct
 implements `ComObjects`; its `Index` enum types the
 `LayerContext::publish_event(index, ComObjectEvent)` inherent helper.
 
@@ -1134,10 +1132,9 @@ Between the two sits `system_b_standard_stack!` (and its
 `StackDefinition` impl — `Mem`, the table-size constants, `memory_layout()`,
 `TransportStyle`, `FIRST_ASAP`, the `StateInit` projection, and the factory
 methods — from the device-specific bill of materials, with optional
-`resources:` and `augments:` slots. The presets are built on it, and it is
-still the right tool for a low-level stack that only needs *one* thing off
-the standard shape. It is not the normal firmware authoring surface: a
-device that fits a preset should use the preset.
+`resources:` and `augments:` slots. The standard presets implement `StackDefinition` directly. Use a preset
+for firmware that fits it. The macros are available to custom stack definitions
+that share the standard table and memory layout.
 
 #### `system_7` — the second family
 
@@ -1751,7 +1748,7 @@ one constant (`DeviceRecord::FACTORY`, `ProgramVersions::ERASED` /
 | `ExtensionSections` (`sections.rs`) | The extension's share of the section list under its fixed ids from `sections::ids`; `owns(id)` says which, and a composing extension forwards each id to whichever of it and its inner extension owns it. Leaf extensions have one Record, written through `ConfigRecord` and `SectionBytes`. |
 | `SectionBytes`, `RecordWriter` / `RecordReader` (`sections.rs`) | A field's fixed big-endian encoding, and cursors that encode and decode a Record as its fields in order, so no record spells out byte ranges. |
 
-### 5.7 Security-specific (`bcus/system_b/extensions/security/mod.rs`)
+### 5.7 Security-specific ([state traits](../crates/zweidraehte-device/src/state.rs))
 
 | Trait | Role |
 |---|---|
@@ -1764,8 +1761,8 @@ one constant (`DeviceRecord::FACTORY`, `ProgramVersions::ERASED` /
 | `Augment<D>` | `service/traits.rs` | Property-service hook + IO-list contributor + lifecycle. Default everything to `None` / no-op. See §3.2. |
 | `PropertyServiceHandler` | `objects/interface/` | Object-safe container-level dispatch trait. |
 | `HasDeviceObject` | `objects/interface/` | Typed accessors for Device Object properties. |
-| `HasExtensionState` | `bcus/system_b/device_state/mod.rs` | `type ES; extension_state() -> &ES`. Required for IP context impls and security layer wiring. |
-| `HasDiagnosticsContext` | `bcus/system_b/extensions/operation_mode.rs` | `type Diagnostics; diagnostics() -> &Diagnostics`. |
+| `HasExtensionState` | `state.rs` | `type ES; extension_state() -> &ES`. Required for IP context impls and security layer wiring. |
+| `HasDiagnosticsContext` | `state.rs` | `type Diagnostics; diagnostics() -> &Diagnostics`. |
 
 ### 5.9 Table accessors (`objects/tables/`)
 

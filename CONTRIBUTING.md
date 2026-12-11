@@ -12,9 +12,9 @@ the Apache Software Foundation CLA and grants Netrunner UG the rights
 needed to distribute your contribution under both the AGPL and the
 commercial license; you keep the copyright to your work.
 
-Accept it by including the acceptance sentence from
-[CLA.md](CLA.md#accepting-this-agreement) in the description of your
-first merge request. Contributions cannot be merged without it.
+You can accept in the description of your first merge request or send a
+signed copy to Netrunner UG. The agreement gives the exact wording and
+contact address. See [Accepting this Agreement](CLA.md#accepting-this-agreement).
 
 ## Before you start
 

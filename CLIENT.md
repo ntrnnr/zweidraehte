@@ -119,8 +119,9 @@ writes take a `WriteCheck` (`Acknowledged`, `DeviceVerify` for Verify Mode
 echoes, `ReadBack`). Property services take a `PropertyAddress`; its
 `Indexed` or `Extended` addressing selects the standard or AN163 service.
 `NetworkManagement` selects devices with an `AddressTarget`
-(`ProgrammingMode`, `OpenMediumProgrammingMode`, `Serial`), and its
-state-changing serial writes take a `Protection` (`Plain` or `Secure`).
+(`ProgrammingMode` or `Serial`). Domain-address services also take a
+`BroadcastForm` where their protocol distinguishes ordinary and system broadcasts.
+Serial-addressed writes that change device state take a `Protection` (`Plain` or `Secure`).
 Combinations no service provides return `BusError::Unsupported`.
 
 `cli::TargetArgs` and `OptionalTargetArgs` only translate arguments into this
@@ -157,12 +158,12 @@ security and topology values) belong to `zweidraehte_download::provider`.
 `EvaluatedProduct::parameter_overlays()` owns programming selection, effective
 values and storage/type resolution. It yields memory defaults first, visible
 references and legacy/property values next, then derived replacements. Sorting
-or collapsing overlays would change union writes. The encoder checks competing
-refs for byte equality, since distinct semantic values can round to the same
-stored bytes. `procedure_selector(id)` supplies the exact requested root/module
+or collapsing overlays would change union writes. The encoder applies reference overlays in their defined write order. When
+references share storage, the final write supplies the stored value.
+`procedure_selector(id)` supplies the exact requested root/module
 value and its dynamic activity, including hidden active controls.
 
-Product fingerprints use the explicit [version 3 format](docs/PRODUCT_FINGERPRINT.md).
+Programming status includes the [product programming identity](docs/PRODUCT_FINGERPRINT.md).
 Master Data keeps its separate exact-document identity.
 
 Everything a download writes and runs comes from the download crate:
@@ -504,7 +505,7 @@ JavaScript, USB or clap dependencies.
 Feature gates select modules and their re-exports. USB bus constructors live
 with the connector; ETS keyring import lives in a separate security adapter.
 Project-only mutation helpers stay in child modules beside the private values
-they update. No fields or enum variants change with features.
+they update. The `Usb` variant of `BusTarget` is available with the `usb` feature.
 
 Project planning, status, execution and persistence are not a client feature:
 they live in `zweidraehte-commissioning`, which depends on the client with
@@ -520,8 +521,8 @@ The CLI and TUI select the client's `cli`, `javascript` and
 `master-data-download` features and depend on `zweidraehte-commissioning` with
 `cli`; configuration conformance selects the latter two client features and the
 commissioning crate.
-Examples require `--features cli`. A caller that builds provider devices with
-`zweidraehte-download` directly needs only `javascript`.
+Examples require `--features cli`. The download crate accepts prepared provider inputs directly. Enable
+JavaScript in ETS-files when product edits require script evaluation.
 Package signing and RSA remain outside the client's dependency requirements.
 
 `zweidraehte-util::secret` owns `SecretBytes`, shared by secure bus access,

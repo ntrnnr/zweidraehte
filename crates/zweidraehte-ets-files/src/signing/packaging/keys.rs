@@ -1,16 +1,13 @@
 //! RSA key management for KNX signing.
 //!
-//! Two keys are involved in KNX product signing:
+//! The certification public key verifies signatures on officially certified
+//! products. The converter public key verifies signatures on product and
+//! project data, including converted legacy products.
 //!
-//! - **KNX Certification Key** — the public key used to *verify* officially
-//!   certified products. Only the public modulus/exponent are needed.
-//! - **Converter Key** — the RSA key pair used to *sign* converted legacy
-//!   products. Its public modulus/exponent are embedded here (they are not
-//!   sensitive), but the **private** components (`P`, `Q`, `D`) are loaded at
-//!   runtime from a caller-selected `converter_key.xml` through
-//!   [`ConverterKey::from_file`]. That file is not part of the repository —
-//!   provide your own copy in the `.NET RSAKeyValue` XML format (`<P>`, `<Q>`,
-//!   `<D>`, …). No working-directory lookup is performed.
+//! The archive writers use the converter private key to sign registration
+//! data and archive directories. Callers supply the private components in
+//! .NET `RSAKeyValue` format through [`ConverterKey::from_file`] or
+//! [`ConverterKey::from_xml`].
 
 use std::path::Path;
 
@@ -27,8 +24,7 @@ use crate::signing::SigningError;
 const KNX_CERT_MODULUS: &str = "iv+3sqx5QJie+bm8nWvUt/WHfiVu9ZDggfq887TETgj9SO6MMBFr18bZvVOg7U9NlcW2aLOFxhpk5CJbX+gR5GwjNeOydTxm3gFjGj1lZ0nxxPb4KyfkmcDVhVFUo3HpIIl7cybfrxhmWXyR2s3gYiSIsfnfF3M6Ga7o1Ryq0Es=";
 const KNX_CERT_EXPONENT: &str = "AQAB";
 
-/// Converter public key used for verifying converted legacy product
-/// definitions.
+/// Public modulus used to verify converter-key signatures.
 const CONVERTER_MODULUS: &str = "zSjrmVmM+ULXdrFHiSZZo7PEHo/sXBIkjxHkqQbxEI2YE1SBq0dbEfqW3eDSdjLlpMy5Yx9hcMSnrmVUWh3PgBBQmzMBZpr/yJRny8UzB1pqTPyisWyfg7+NiAd1Ize4r/bQxKE4BaJ2wqEDwH8ggg2faxJ2/WReGVrrzJL2u00=";
 const CONVERTER_EXPONENT: &str = "AQAB";
 
@@ -143,9 +139,7 @@ pub fn get_knx_cert_public_key() -> Result<RsaPublicKey, SigningError> {
     Ok(RsaPublicKey::new(n, e)?)
 }
 
-/// Get the Converter public key.
-///
-/// This key signs converted legacy product definitions.
+/// Get the public key for verifying converter signatures in product and project archives.
 pub fn get_converter_public_key() -> Result<RsaPublicKey, SigningError> {
     let n = b64_to_biguint(CONVERTER_MODULUS)?;
     let e = b64_to_biguint(CONVERTER_EXPONENT)?;
@@ -157,7 +151,7 @@ pub fn get_converter_public_key() -> Result<RsaPublicKey, SigningError> {
 pub enum KeyType {
     /// KNX Certification key (official products)
     KnxCert,
-    /// Converter key (converted legacy product definitions)
+    /// Converter key used for product and project data.
     Converter,
 }
 

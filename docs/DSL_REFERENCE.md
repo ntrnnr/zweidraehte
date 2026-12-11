@@ -9,8 +9,8 @@ This document provides a comprehensive reference for the DSL (Domain Specific La
 3. [ets_params - Parameter Definitions](#ets_params---parameter-definitions)
 4. [ets_range_enum! - Numeric Range Enums](#ets_range_enum---numeric-range-enums)
 5. [EtsEnum - Simple Enumerations](#etsenum---simple-enumerations)
-6. [EtsUnion - Tagged Unions](#etsunion---tagged-unions)
-7. [EtsComObjects - Communication Objects](#etscomobjects---communication-objects)
+6. [ets_union - Tagged Unions](#ets_union---tagged-unions)
+7. [ets_com_objects - Communication Objects](#ets_com_objects---communication-objects)
 8. [ets_pages! - Page Layout Macro](#ets_pages---page-layout-macro)
 9. [KnxModule - Reusable Module Definitions](#knxmodule---reusable-module-definitions)
 10. [Complete Example](#complete-example)
@@ -30,7 +30,7 @@ The KNX Product Definition DSL generates ETS MTXML files from Rust code. This al
 - Build dynamic parameter pages with conditional visibility
 - Generate XML files that work with the ETS software
 
-The DSL consists of derive macros and a declarative macro:
+These macros define the product and its ETS user interface.
 
 | Component | Purpose |
 |-----------|---------|
@@ -51,47 +51,14 @@ runtime comm-object containers. `ets_pages!` comes from
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                     Rust Source Code                            │
-├─────────────────────────────────────────────────────────────────┤
-│  EtsParams Struct    │  EtsEnum/EtsUnion  │  EtsComObjects     │
-│  (device parameters) │  (enum types)       │  (group objects)   │
-└──────────┬───────────┴─────────┬───────────┴─────────┬──────────┘
-           │                     │                     │
-           ▼                     ▼                     ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    Derive Macros (ets-macros)                   │
-│  Generates: ETS_PARAMS, ETS_PARAMS_EXT, NUM_PARAMS,            │
-│             ETS_UNIONS (params) / ETS_UNION_INFO +              │
-│             ETS_SELECTOR_VARIANTS (unions), ETS_VARIANTS,       │
-│             ETS_COMM_OBJECTS, ETS_COMM_OBJECT_REFS,             │
-│             NUM_COMM_OBJECTS, Index enum                        │
-└──────────┬───────────────────────────────────────────────────────┘
-           │
-           ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    ets_pages! Macro                             │
-│  Defines: Page structure, blocks, conditionals                  │
-└──────────┬───────────────────────────────────────────────────────┘
-           │
-           ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    MtxmlGenerator (knxprod)                     │
-│  Produces: ApplicationProgram, Hardware, Catalogue content      │
-└──────────┬───────────────────────────────────────────────────────┘
-           │
-           ▼
-┌─────────────────────────────────────────────────────────────────┐
-│             zweidraehte-ets-files foundation                   │
-│  Canonical XML, ManufacturerContent, archive layout + signing   │
-└─────────────────────────────────────────────────────────────────┘
-```
+The declarations in `zweidraehte_ets_model` describe parameters, communication
+objects and the alternatives each object supports. A generator combines this
+metadata with an ETS page layout to produce application, hardware and catalogue
+XML. The [light-switch generator](../examples/generators/src/bin/gen_light_switch_mtxml.rs)
+shows how the same declarations supply several catalogue entries.
 
-The generator owns the Rust authoring DSL and content generation only.
-Schemas, parsing, normalized product data, `.knxprod`/`.knxproj` containers,
-master data, and signing live in `zweidraehte-ets-files`; see
-[`ETS_FILES.md`](ETS_FILES.md).
+Archive handling, XML parsing, Master Data and signing live in
+`zweidraehte-ets-files`. See the [ETS file guide](ETS_FILES.md).
 
 ---
 
@@ -118,7 +85,7 @@ Use `#[ets_params]` on a struct to define device parameters.
 
 ```rust
 #[ets_params]
-#[derive(Debug, Clone, Copy)]  // Required for predictable memory layout
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct MyDeviceParams {
     /// Simple numeric parameter
     #[ets(display = "Startup Timeout", suffix = "s", default = 2)]
@@ -144,6 +111,7 @@ pub struct MyDeviceParams {
 
 ```rust
 #[ets_params]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct MyParams {
     #[ets(display = "Timeout", default = 100)]
     pub timeout: u16,
@@ -266,13 +234,15 @@ When your field type is an `EtsEnum`, use the `ets_enum` attribute:
 
 ```rust
 #[ets_params]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Params {
     // Use the enum's ETS_VARIANTS for the dropdown
     #[ets(display = "Enable Feature", ets_enum)]
     pub feature_enable: EnableDisable,
 }
 
-#[derive(EtsEnum, Default)]
+#[derive(Debug, Clone, Copy, Default, EtsEnum, serde::Serialize, serde::Deserialize)]
+#[derive(zerocopy::IntoBytes, zerocopy::KnownLayout, zerocopy::Immutable)]
 #[repr(u8)]
 pub enum EnableDisable {
     #[default]
@@ -283,7 +253,8 @@ pub enum EnableDisable {
 }
 ```
 
-**Important**: Only use `ets_enum` with enums that have a variant with value 0, as `MdtParams` uses `zeroed()` initialization.
+The parameter takes its initial value from the enum's `ConstDefault`. In this
+example, `#[default]` selects `NotActive`.
 
 ---
 
@@ -395,7 +366,7 @@ impl ConstDefault for SendMode {
 
 ---
 
-## EtsUnion - Tagged Unions
+## ets_union - Tagged Unions
 
 Use `#[ets_union]` for parameters that have different fields depending on a mode selector.
 
@@ -530,7 +501,7 @@ ModeB {
 
 ---
 
-## EtsComObjects - Communication Objects
+## ets_com_objects - Communication Objects
 
 Use the `#[ets_com_objects]` **attribute macro** to define communication
 objects (group objects). The declaration is stack-agnostic: each field's
@@ -628,7 +599,7 @@ Default (if omitted): `C | R | W | T | U | LOW` (0xDF)
 | `transmit = bool` | Override Transmit Enable flag | `transmit = true` |
 | `update = bool` | Override Update Enable flag | `update = false` |
 | `communication = bool` | Override Communication Enable flag | `communication = true` |
-| `read_on_init = bool` | Emit `ReadOnInit` flag on the ComObjectRef so ETS issues an initial read after download | `read_on_init = true` |
+| `read_on_init = bool` | Set the read-on-initialization flag for the device’s group object | `read_on_init = true` |
 | `ref_name = "..."` | Override the auto-generated ComObjectRef internal name | `ref_name = "ChannelA_OnOff"` |
 
 ### Text Interpolation
@@ -1146,6 +1117,7 @@ Use `#[ets(module = ModuleType)]` on array fields to automatically generate `Has
 
 ```rust
 #[ets_params]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct DeviceParams {
     pub enable_ch1: u8,
     pub enable_ch2: u8,
@@ -1369,91 +1341,14 @@ those files for the full entry grammar.
 
 ## Complete Example
 
-```rust
-use zweidraehte_knxprod::definition::page_layout::{EtsPageLayout, PageStructure};
-use zweidraehte_ets_model::{EtsComObjects, EtsEnum, ets_params, ets_union};
+The light switch uses one declaration for each part of its product definition:
 
-// Simple enum for dropdowns
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default)]
-#[repr(u8)]
-pub enum EnableDisable {
-    #[default]
-    #[ets(display = "not active")]
-    NotActive = 0,
-    #[ets(display = "active")]
-    Active = 1,
-}
+- [Parameters and unions](../examples/devices/src/light_switch/params.rs) describe the settings stored on the device.
+- [Communication objects](../examples/devices/src/light_switch/comm_objs.rs) describe the object indices, flags and DPT references.
+- [Page layout](../examples/devices/src/light_switch/layout.rs) uses those declarations to build the ETS parameter pages.
+- The [light switch generator](../examples/generators/src/bin/gen_light_switch_mtxml.rs) selects the hardware, mask and load layout for each variant and writes the product files.
 
-// Union for variant parameters
-#[ets_union]
-#[derive(Debug, Clone, Copy)]
-pub enum OutputModeUnion {
-    #[ets(display = "Switch")]
-    Switch {
-        #[ets(display = "Value", ets_enum)]
-        value: EnableDisable,
-        #[ets(skip)]
-        _pad: [u8; 3],
-    } = 0,
-
-    #[ets(display = "Dimmer")]
-    Dimmer {
-        #[ets(display = "Level", suffix = "%")]
-        level: u8,
-        #[ets(skip)]
-        _pad: [u8; 3],
-    } = 1,
-}
-
-// Device parameters
-#[ets_params]
-#[derive(Debug, Clone, Copy)]
-pub struct DeviceParams {
-    #[ets(display = "Startup Delay", suffix = "s", default = 2)]
-    pub startup_delay: u8,
-
-    #[ets(display = "Output Mode", union)]
-    pub output_mode: OutputModeUnion,
-
-    #[ets(display = "Blocking", ets_enum)]
-    pub blocking_enable: EnableDisable,
-}
-
-// Communication objects
-#[derive(Debug, EtsComObjects)]
-pub struct DeviceObjects {
-    #[ets_ref(dpt = DPT_Switch, text = "Main Output", function = "Switching")]
-    pub main_output: DPT_Switch,
-}
-
-// Page layout
-impl EtsPageLayout for DeviceParams {
-    fn page_layout() -> PageStructure {
-        ets_pages! {
-            device {
-                block "general" => "General Settings" {
-                    param startup_delay
-                    param blocking_enable
-                }
-
-                block "output" => "Output Configuration" {
-                    selector output_mode
-                    when output_mode {
-                        [Switch] => {
-                            param output_mode::Switch.value
-                        }
-                        [Dimmer] => {
-                            param output_mode::Dimmer.level
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-```
-
----
+From the repository root, `cargo run --bin gen_light_switch_mtxml` generates the MTXML under `out/LightSwitch2/`.
 
 ## Common Patterns
 
@@ -1704,11 +1599,11 @@ pub field: EnumName,
 
 This happens when `#[derive(EtsEnum)]` auto-generates `ConstDefault` but you also have a manual impl. Remove the manual impl.
 
-### Error: "attempted to zero-initialize type"
+### Error about a missing `serde` attribute in a parameter struct
 
-Enums without a 0 value can't be used as field types in structs that use `zeroed()` initialization. Either:
-1. Add a variant with value 0, or
-2. Keep the field as `u8` with `enum_variants(...)`
+`#[ets_params]` marks generated padding fields with `#[serde(skip)]`. Derive
+`serde::Serialize` and `serde::Deserialize` on the parameter struct so the
+compiler recognizes that attribute.
 
 ### Parameter not showing in ETS
 
@@ -1720,7 +1615,7 @@ Check:
 ### Object references not working
 
 Ensure:
-1. The object name matches the field name in `EtsComObjects`
+1. The object name matches the field name in the `#[ets_com_objects]` declaration
 2. For multi-DPT objects, the `when` conditions match the selector values
 3. The `selector_enum` matches the actual enum used
 
@@ -1837,188 +1732,21 @@ fn log_mode(params: &DeviceParams) {
 }
 ```
 
-### Accessing Communication Objects - Basic
+### Accessing communication objects
 
-For simple communication objects with a single DPT:
+Declare objects with `#[ets_com_objects]`. In a full-stack application, use the
+generated object index with the [stack handle](../crates/zweidraehte-device/src/stack_handle.rs).
+`update_object(index, value)` sets the value and requests transmission.
+`write_object(index)` requests transmission of the current value.
+`read_object(index)` issues a group read. The [light switch application](../examples/devices/src/light_switch/full/app.rs)
+shows how to convert application values to the DPT selected for the object.
 
-```rust
-#[derive(Debug, EtsComObjects)]
-pub struct DeviceObjects {
-    #[ets(index = 0)]
-    #[ets_ref(dpt = DPT_Switch, text = "Switch Output", function = "Switching")]
-    pub switch_output: DPT_Switch,
-
-    #[ets(index = 1)]
-    #[ets_ref(dpt = DPT_Scaling, text = "Dimmer Output", function = "Value")]
-    pub dimmer_output: DPT_Scaling,
-}
-
-// Reading and writing
-fn handle_objects(objs: &mut DeviceObjects) {
-    // Read current value
-    let is_on: bool = objs.switch_output.value();
-
-    // Write a new value
-    objs.switch_output.set_value(true);
-
-    // Mark object for transmission
-    objs.switch_output.set_transmit_request();
-
-    // Check if object was updated externally
-    if objs.dimmer_output.was_updated() {
-        let level: u8 = objs.dimmer_output.value();
-        apply_dimmer_level(level);
-    }
-}
-```
-
-**Generated Index enum:** The macro generates an `Index` enum for object iteration:
-
-```rust
-// Auto-generated
-pub enum Index {
-    SwitchOutput = 0,
-    DimmerOutput = 1,
-}
-
-// Iterate over all objects
-fn reset_all(objs: &mut DeviceObjects) {
-    for idx in [Index::SwitchOutput, Index::DimmerOutput] {
-        objs.get_mut(idx).clear_transmit_request();
-    }
-}
-```
-
-### Accessing Communication Objects - Multi-DPT (Without selector_enum)
-
-For objects that support multiple DPTs based on a parameter, without `selector_enum`:
-
-```rust
-#[derive(Debug, EtsComObjects)]
-pub struct DeviceObjects {
-    /// Multi-DPT output - type determined by object_type parameter
-    #[ets(index = 0)]
-    #[ets_ref(dpt = DPT_Switch, when = ObjectType::Switch, text = "Output", function = "Switch")]
-    #[ets_ref(dpt = DPT_Scaling, when = ObjectType::Percent, text = "Output", function = "Value")]
-    #[ets_ref(dpt = DPT_SceneNumber, when = ObjectType::Scene, text = "Output", function = "Scene")]
-    pub main_output: DPT_Switch,  // factory-default DPT; storage auto-sized from the refs
-}
-
-// Manual type handling based on parameter
-fn handle_output(params: &DeviceParams, objs: &mut DeviceObjects) {
-    match params.object_type {
-        ObjectType::Switch => {
-            // Cast the storage to the appropriate DPT
-            let value: bool = objs.main_output.value_as::<DPT_Switch>();
-            set_switch(value);
-        }
-        ObjectType::Percent => {
-            let value: u8 = objs.main_output.value_as::<DPT_Scaling>();
-            set_level(value);
-        }
-        ObjectType::Scene => {
-            let scene: u8 = objs.main_output.value_as::<DPT_SceneNumber>();
-            recall_scene(scene);
-        }
-        _ => {}
-    }
-}
-
-// Writing values
-fn send_output(params: &DeviceParams, objs: &mut DeviceObjects, value: OutputValue) {
-    match value {
-        OutputValue::Switch(on) => {
-            objs.main_output.set_value_as::<DPT_Switch>(on);
-        }
-        OutputValue::Percent(level) => {
-            objs.main_output.set_value_as::<DPT_Scaling>(level);
-        }
-        OutputValue::Scene(num) => {
-            objs.main_output.set_value_as::<DPT_SceneNumber>(num);
-        }
-    }
-    objs.main_output.set_transmit_request();
-}
-```
-
-### Accessing Communication Objects - Multi-DPT (With selector_enum)
-
-The `selector_enum` attribute generates a typed accessor pattern for cleaner code:
-
-```rust
-#[derive(Debug, EtsComObjects)]
-#[ets(selector_enum = ObjectType)]  // Generate typed accessors
-pub struct DeviceObjects {
-    #[ets(index = 0)]
-    #[ets_ref(dpt = DPT_Switch, when = ObjectType::Switch, text = "Output", function = "Switch")]
-    #[ets_ref(dpt = DPT_Scaling, when = ObjectType::Percent, text = "Output", function = "Value")]
-    #[ets_ref(dpt = DPT_SceneNumber, when = ObjectType::Scene, text = "Output", function = "Scene")]
-    pub main_output: DPT_Switch,
-
-    #[ets(index = 1)]
-    #[ets_ref(dpt = DPT_Switch, when = ObjectType::Switch, text = "Status", function = "Switch")]
-    #[ets_ref(dpt = DPT_Scaling, when = ObjectType::Percent, text = "Status", function = "Value")]
-    pub status_output: DPT_Switch,
-}
-
-// Generated by the macro:
-pub enum ObjectTypeObjs<'a> {
-    Switch {
-        main_output: TypedComObj<'a, DPT_Switch, 0>,
-        status_output: TypedComObj<'a, DPT_Switch, 1>,
-    },
-    Percent {
-        main_output: TypedComObj<'a, DPT_Scaling, 0>,
-        status_output: TypedComObj<'a, DPT_Scaling, 1>,
-    },
-    Scene {
-        main_output: TypedComObj<'a, DPT_SceneNumber, 0>,
-        // status_output not included - no Scene ref for it
-    },
-}
-```
-
-**Using the typed accessor:**
-
-```rust
-fn handle_output_typed(params: &DeviceParams, objs: &mut DeviceObjects) {
-    // Get typed object references based on current mode
-    match params.object_type.comm_objects(objs) {
-        ObjectTypeObjs::Switch { main_output, status_output } => {
-            // main_output is TypedComObj<DPT_Switch> - fully typed!
-            let value: bool = main_output.value();
-            set_switch(value);
-
-            // Update status
-            status_output.set_value(value);
-            status_output.set_transmit_request();
-        }
-        ObjectTypeObjs::Percent { main_output, status_output } => {
-            let level: u8 = main_output.value();
-            set_level(level);
-
-            status_output.set_value(level);
-            status_output.set_transmit_request();
-        }
-        ObjectTypeObjs::Scene { main_output } => {
-            let scene: u8 = main_output.value();
-            recall_scene(scene);
-            // No status_output available in Scene mode
-        }
-    }
-}
-```
-
-**Benefits of `selector_enum`:**
-- Type-safe: Can't accidentally read a Switch value as a Percent
-- IDE support: Autocomplete shows only objects available for current mode
-- Compile-time errors: If you try to access an object not available for a variant
-- Self-documenting: The enum variant clearly shows what's available
-
-**When NOT to use `selector_enum`:**
-- Objects with many refs per selector value (causes generated code bloat)
-- Simple devices with single-DPT objects (no benefit)
-- When you need to access objects by index dynamically
+For an object with multiple DPT references, declare the factory-default DPT
+as its field type and the alternatives with `#[ets_ref]`. The macro sizes the
+storage for the widest reference. With a struct-level `selector_enum`, the
+selector’s `comm_objects` method gives the application a typed view of the
+objects for that variant. A [typed object](../crates/zweidraehte-device/src/objects/comm.rs)
+exposes `get`, `get_mut` and `set` for the selected DPT.
 
 ### Accessing Union Values from Communication Objects
 
@@ -2062,107 +1790,17 @@ fn get_button_value(params: &ButtonParams) -> OutputValue {
 }
 ```
 
-### Converting Between Params and Bytes
+### Reading parameter bytes
 
-For storage or transmission:
+`#[ets_params]` supplies the layout and derives `zerocopy::IntoBytes`.
+Read the initialized representation through `as_bytes()`. A typed value may
+contain enums with invalid bit patterns, so decoding incoming bytes requires
+checking their values as well as their length. See the [application parameter
+table](../crates/zweidraehte-device/src/objects/tables/app.rs) for the stack’s
+representation and its validity requirements.
 
-```rust
-// Convert params to bytes (for saving to EEPROM)
-fn save_params(params: &DeviceParams) -> &[u8] {
-    // Safe because of #[repr(C)]
-    unsafe {
-        core::slice::from_raw_parts(
-            params as *const _ as *const u8,
-            core::mem::size_of::<DeviceParams>()
-        )
-    }
-}
-
-// Convert bytes back to params (when loading)
-fn load_params(bytes: &[u8]) -> Option<&DeviceParams> {
-    if bytes.len() >= core::mem::size_of::<DeviceParams>() {
-        // Safe because of #[repr(C)] and size check
-        Some(unsafe { &*(bytes.as_ptr() as *const DeviceParams) })
-    } else {
-        None
-    }
-}
-
-// Using the generated defaults
-fn reset_to_defaults() -> DeviceParams {
-    DeviceParams::default()  // Uses EtsParams-generated Default impl
-}
-
-// Or in const context
-const DEFAULT_PARAMS: DeviceParams = DeviceParams::DEFAULT;  // Uses ConstDefault
-```
-
-### Complete Device Firmware Example
-
-```rust
-use crate::params::{DeviceParams, OutputModeUnion, ObjectType};
-use crate::objects::DeviceObjects;
-
-pub struct Device {
-    params: DeviceParams,
-    objects: DeviceObjects,
-}
-
-impl Device {
-    pub fn new() -> Self {
-        Self {
-            params: DeviceParams::DEFAULT,
-            objects: DeviceObjects::new(),
-        }
-    }
-
-    pub fn process_input(&mut self, input: InputEvent) {
-        match &self.params.output_mode {
-            OutputModeUnion::Switch { value, .. } => {
-                // Toggle on button press
-                if input == InputEvent::ButtonPress {
-                    let new_value = !self.objects.switch_output.value();
-                    self.objects.switch_output.set_value(new_value);
-                    self.objects.switch_output.set_transmit_request();
-                }
-            }
-            OutputModeUnion::Dimmer { level, speed, .. } => {
-                // Dim on button hold
-                if input == InputEvent::ButtonHold {
-                    self.start_dimming(*level, *speed);
-                }
-            }
-            OutputModeUnion::Scene { scene_number, .. } => {
-                // Send scene on button press
-                if input == InputEvent::ButtonPress {
-                    self.objects.scene_output.set_value(*scene_number);
-                    self.objects.scene_output.set_transmit_request();
-                }
-            }
-        }
-    }
-
-    pub fn handle_group_telegram(&mut self, obj_index: u16) {
-        // Use the generated Index enum via the ComObjectIndex trait
-        // (zweidraehte_device::objects::comm): from_index(u16) -> Option<Self>
-        let index = Index::from_index(obj_index);
-
-        match index {
-            Some(Index::SwitchInput) => {
-                let value = self.objects.switch_input.value();
-                self.apply_switch(value);
-            }
-            Some(Index::DimmerInput) => {
-                let level = self.objects.dimmer_input.value();
-                self.apply_level(level);
-            }
-            _ => {}
-        }
-    }
-}
-```
-
----
+For a complete firmware example, follow the [light switch application](../examples/devices/src/light_switch/full/app.rs)
+and its [TP1 firmware entry point](../firmware/stm32/g0_tp1_light_switch/src/main.rs).
 
 ## Migration Guide
 
@@ -2180,7 +1818,8 @@ After:
 pub enable: EnableDisable,  // Must have #[derive(EtsEnum)]
 ```
 
-**Note**: Only works if the enum has a 0 value variant for zeroed initialization.
+Give each variant the discriminant used by the original parameter, and choose
+the variant that matches its existing default.
 
 ### From manual ConstDefault to auto-generation
 
