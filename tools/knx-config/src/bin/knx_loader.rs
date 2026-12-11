@@ -989,12 +989,27 @@ fn run_add(
     let expected = store.authored().source().to_string();
     let mut writer = store.into_writer().context("while attempting to acquire the project writer")?;
 
-    if let (Some(encoded), Some(decoded)) = (fdsk, decoded_fdsk) {
-        let origin = if decoded.serial.is_some() { KeyOrigin::DeviceLabel } else { KeyOrigin::Manual };
+    // A device whose IP device management or tunnelling is secured gets
+    // its IP Secure passwords with it.
+    let ip_passwords: Vec<_> = checked
+        .ip_secure_password_users()
+        .into_iter()
+        .filter(|(id, _)| id.as_str() == device)
+        .map(|(id, users)| (id.to_string(), users))
+        .collect();
+    let mut generated = 0;
 
-        writer
-            .update_authored_with_keys(&expected, source, |keys| keys.put_device_fdsk(device, encoded, origin))
-            .context("while attempting to persist the device FDSK and updated project")?;
+    if fdsk.is_some() || !ip_passwords.is_empty() {
+        generated = writer
+            .update_authored_with_keys(&expected, source, |keys| {
+                if let (Some(encoded), Some(decoded)) = (fdsk, decoded_fdsk) {
+                    let origin = if decoded.serial.is_some() { KeyOrigin::DeviceLabel } else { KeyOrigin::Manual };
+                    keys.put_device_fdsk(device, encoded, origin)?;
+                }
+
+                keys.materialize_ip_secure_passwords(ip_passwords)
+            })
+            .context("while attempting to persist the device keys and updated project")?;
     } else {
         writer.update_authored(source).context("while attempting to persist the updated project")?;
     }
@@ -1007,6 +1022,10 @@ fn run_add(
         serial.as_ref().map_or_else(String::new, |serial| format!(", serial {}", format_serial(serial))),
         fdsk.map_or("", |_| ", FDSK stored")
     );
+
+    if generated > 0 {
+        println!("generated {generated} IP Secure passwords into keys.toml");
+    }
 
     Ok(())
 }

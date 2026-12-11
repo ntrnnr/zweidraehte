@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use zweidraehte_client::security::{Keyring, KeyringDevice};
 use zweidraehte_download::LoadOutcome;
-use zweidraehte_ets_files::keyring::KeyringBackbone;
+use zweidraehte_ets_files::keyring::{KeyringBackbone, KeyringInterface, KeyringInterfaceType};
 use zweidraehte_project::{
     AuthoredProject, DomainAddress, KeyId, KeyKind, KeyMaterialSource, KeyScope, KeyStoreError, MutableProjectState,
     ProjectEvent, SenderIdentity, format_serial,
@@ -117,6 +117,7 @@ pub fn build_project_keyring(
         .transpose()?;
 
     let mut devices = Vec::new();
+    let mut interfaces = Vec::new();
     let mut occupied_addresses = BTreeSet::new();
     for device in project.devices.values().filter(|device| device.active) {
         let scope = KeyScope::Device(device.id.to_string());
@@ -141,10 +142,60 @@ pub fn build_project_keyring(
 
         let tool_key = tool_key.map(|record| record.value.key16()).transpose().map_err(KeyStoreError::from)?;
 
+        // A keyring holds the texts of IP Secure credentials, not their
+        // keys: those kept only as keys stay out of it.
+        let ip_password = |scope: KeyScope, kind: KeyKind| -> Result<Option<String>> {
+            let Some(record) = keys.read(&KeyId { scope, kind }, None)? else { return Ok(None) };
+            let Some(text) = record.password else { return Ok(None) };
+
+            String::from_utf8(text.as_slice().to_vec()).map(Some).map_err(|_| {
+                Error::KeyringExport(ErrorDetail::new(format!(
+                    "device `{}` has a password that is not UTF-8",
+                    device.id
+                )))
+            })
+        };
+        let user_password = |user_id| {
+            ip_password(KeyScope::IpUser { interface: device.id.to_string(), user_id }, KeyKind::IpPasswordHash)
+        };
+        let ip = device.ip.as_ref();
+        let authentication = match ip {
+            Some(_) => ip_password(KeyScope::IpInterface(device.id.to_string()), KeyKind::DeviceAuthenticationCode)?,
+            None => None,
+        };
+        let management_password = match ip {
+            Some(_) => user_password(std::num::NonZeroU8::MIN)?,
+            None => None,
+        };
+
+        // Each tunnelling address a user is bound to is an interface of the
+        // device, which that user's password opens.
+        for binding in ip.and_then(|ip| ip.security.as_ref()).map_or(&[][..], |security| &security.tunnelling_users) {
+            let address = match binding.address_index {
+                0 => Some(device.address),
+                index => ip.and_then(|ip| ip.additional_individual_addresses.get(usize::from(index) - 1)).copied(),
+            };
+            let Some(address) = address else { continue };
+
+            interfaces.push(
+                KeyringInterface::new(KeyringInterfaceType::Tunneling, address)
+                    .with_host(Some(device.address))
+                    .with_user_id(Some(binding.user_id.get()))
+                    .with_password(user_password(binding.user_id)?)
+                    .with_authentication(authentication.clone()),
+            );
+        }
+
         // Plain, unobserved devices with no credentials add no information to
         // a security keyring. Data-Secure devices stay visible even while
         // incompletely provisioned so the export exposes that condition.
-        if fdsk.is_none() && tool_key.is_none() && sequence_number == 0 && !device.data_secure.is_enabled() {
+        if fdsk.is_none()
+            && tool_key.is_none()
+            && sequence_number == 0
+            && !device.data_secure.is_enabled()
+            && authentication.is_none()
+            && management_password.is_none()
+        {
             continue;
         }
 
@@ -155,16 +206,14 @@ pub fn build_project_keyring(
             ))));
         }
 
-        // The IP records in keys.toml are already one-way DAC/password
-        // derivations. `.knxkeys` stores the originating plaintext strings,
-        // so they cannot be reconstructed and are intentionally not exported
-        // as device or tunnelling-interface password fields.
         devices.push(
             KeyringDevice::new(device.address)
                 .with_tool_key(tool_key)
                 .with_fdsk(fdsk)
                 .with_serial(serial)
-                .with_sequence_number(sequence_number),
+                .with_sequence_number(sequence_number)
+                .with_management_password(management_password)
+                .with_authentication(authentication),
         );
     }
 
@@ -191,6 +240,7 @@ pub fn build_project_keyring(
 
     Ok(Keyring::new(project_name, created_by, created)
         .with_backbone(backbone)
+        .with_interfaces(interfaces)
         .with_group_keys(group_keys)
         .with_devices(devices))
 }

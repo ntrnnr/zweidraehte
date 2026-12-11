@@ -516,3 +516,76 @@ fn a_device_taken_over_without_its_certificate_is_named() {
     let plan = session.plan_keyring_import(&certified).expect("keyring reconciles");
     assert!(plan.summary().uncertified_devices.is_empty());
 }
+
+/// Generated IP Secure passwords travel in an exported keyring: the
+/// management password and the authentication code with the device, each
+/// tunnelling user's password with the tunnelling address it is bound to.
+#[test]
+fn keyring_export_carries_generated_ip_secure_passwords() {
+    const INTERFACE: &str = r#"
+area 1 bench {
+    line 1 main {
+        medium tp1
+        device interface {
+            product package:"sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            catalog_item "interface"
+            address 1.1.20
+            ip_assignment dhcp
+            multicast_ttl 16
+            friendly_name "Bench interface"
+            additional_address 1.1.21
+            ip_routing plain
+            ip_device_management secure
+            ip_tunnelling secure
+            ip_password_user 1
+            ip_password_user 2
+            ip_tunnelling_user 2 1
+        }
+    }
+}
+"#;
+    let (_directory, store) = project(INTERFACE);
+    let project_path = store.project_path().to_path_buf();
+    let users = store.authored().ip_secure_password_users();
+    let users: Vec<_> = users.into_iter().map(|(id, users)| (id.to_string(), users)).collect();
+    assert_eq!(users, [("interface".to_string(), vec![NonZeroU8::MIN, NonZeroU8::new(2).expect("nonzero")])]);
+
+    let mut writer = store.into_writer().expect("writer acquired");
+    let generated = writer
+        .update_authored_with_keys(INTERFACE, INTERFACE.to_string(), |keys| keys.materialize_ip_secure_passwords(users))
+        .expect("passwords generate");
+    assert_eq!(generated, 3);
+    drop(writer);
+
+    let store = ProjectStore::open(&project_path).expect("project reopens");
+    let keys = store.keys().expect("keys exist");
+    let text = |scope, kind| {
+        let record = keys.read(&KeyId { scope, kind }, None).expect("key reads").expect("key exists");
+        String::from_utf8(record.password.expect("a password").as_slice().to_vec()).expect("UTF-8")
+    };
+    let authentication = text(KeyScope::IpInterface("interface".into()), KeyKind::DeviceAuthenticationCode);
+    let user = |user_id| text(KeyScope::IpUser { interface: "interface".into(), user_id }, KeyKind::IpPasswordHash);
+
+    let export = super::super::KeyringExport {
+        project_name: "test".into(),
+        created_by: "test".into(),
+        created: time::OffsetDateTime::UNIX_EPOCH,
+    };
+    let exported = super::super::build_project_keyring(store.authored(), store.state().expect("state"), keys, export)
+        .expect("project keyring exports");
+
+    let device = exported
+        .devices
+        .iter()
+        .find(|device| device.individual_address == IndividualAddress::new(1, 1, 20))
+        .expect("the interface exports");
+    assert_eq!(device.management_password(), Some(user(NonZeroU8::MIN).as_str()));
+    assert_eq!(device.authentication(), Some(authentication.as_str()));
+
+    let [tunnel] = &exported.interfaces[..] else { panic!("one tunnelling interface: {}", exported.interfaces.len()) };
+    assert_eq!(tunnel.interface_type, KeyringInterfaceType::Tunneling);
+    assert_eq!(tunnel.individual_address, IndividualAddress::new(1, 1, 21));
+    assert_eq!(tunnel.host, Some(IndividualAddress::new(1, 1, 20)));
+    assert_eq!(tunnel.user_id, Some(2));
+    assert_eq!(tunnel.password(), Some(user(NonZeroU8::new(2).expect("nonzero")).as_str()));
+}

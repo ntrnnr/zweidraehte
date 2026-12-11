@@ -16,9 +16,9 @@ use std::path::PathBuf;
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::model::{
-    CouplerRole, CouplerRoutingPolicy, DomainAddress, ExternalSender, IpLineConfiguration, LineTopology, Medium, Net,
-    NetId, NetSecurityPolicy, PathHop, ProjectDevice, ProjectDeviceId, RouterRole, SegmentLookup, SegmentRef,
-    SegmentTopology, SourceSpan, TopologyArea, TopologyError, TopologyLine, TopologySegment,
+    CouplerRole, CouplerRoutingPolicy, DomainAddress, ExternalSender, IpLineConfiguration, IpServiceSecurity,
+    LineTopology, Medium, Net, NetId, NetSecurityPolicy, PathHop, ProjectDevice, ProjectDeviceId, RouterRole,
+    SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, TopologyArea, TopologyError, TopologyLine, TopologySegment,
 };
 use parser::parse_project;
 
@@ -164,6 +164,25 @@ impl AuthoredProject {
 
         let above = self.parent_segment(device.segment_ref())?;
         self.line_topology(above.area, above.line).filter(|line| line.medium == Medium::Ip)
+    }
+
+    /// The IP Secure credentials each active device needs: its device
+    /// authentication code and the password of each of its users, where
+    /// its device management or tunnelling is secured. Secure routing
+    /// alone needs the backbone key instead.
+    pub fn ip_secure_password_users(&self) -> Vec<(ProjectDeviceId, Vec<std::num::NonZeroU8>)> {
+        self.devices
+            .values()
+            .filter(|device| device.active)
+            .filter_map(|device| {
+                let ip = device.ip.as_ref()?;
+                let security = ip.security.as_ref()?;
+                let secured = security.device_management == IpServiceSecurity::Secure
+                    || security.tunnelling == IpServiceSecurity::Secure;
+
+                secured.then(|| (device.id.clone(), ip.password_users.clone()))
+            })
+            .collect()
     }
 
     // ========================================================================

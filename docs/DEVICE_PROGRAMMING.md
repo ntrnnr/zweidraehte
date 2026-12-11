@@ -740,6 +740,26 @@ keyring never copies its secrets into `keys.toml`; `import-keyring` is the
 explicit operation for making matching device and group credentials part of
 the authoritative project store.
 
+An IP Secure device authentication code and a user's password hash take
+either 32 hexadecimal digits, the key itself, or `encoding = "password"`
+with the text a person types, from which the key is derived. Only a
+password can be handed to another tool: `export-keyring` writes the
+passwords it knows, the management password (user 1) and the code with the
+device, and each tunnelling user's password with the tunnelling address
+it is bound to. A device whose IP device management or tunnelling is
+secured gets the code and passwords it lacks generated as random
+24-character passwords when `knx-loader add` adds it or the TUI saves the
+project, unless an imported keyring has IP Secure credentials for it.
+
+```toml
+[ip_interface.interface.password_hash.2]
+kind = "ip_password_hash"
+encoding = "password"
+value = "q8T3nWm0yZ4cVd7LrB2xKs9h"
+origin = "generated"
+state = "active"
+```
+
 A keyring need not carry a device's FDSK; one taken over from another tool
 often has only the tool key. `import-keyring` names every matched device that
 then has a tool key and no certificate. Such a device loads under its tool key,
