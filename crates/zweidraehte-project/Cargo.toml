@@ -23,7 +23,7 @@ sha2.workspace = true
 thiserror.workspace = true
 toml_edit = { version = "=0.25.11", features = ["serde"], optional = true }
 zweidraehte-fdsk-label = { version = "0.1.0", path = "../zweidraehte-fdsk-label", default-features = false, optional = true }
-zweidraehte-proto = { path = "../zweidraehte-proto", features = ["std"] }
+zweidraehte-proto = { path = "../zweidraehte-proto", features = ["std", "ip-secure-passwords"] }
 zweidraehte-util = { version = "0.1.0", path = "../zweidraehte-util", default-features = false, features = ["secrets"] }
 
 [dev-dependencies]

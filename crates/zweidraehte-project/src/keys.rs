@@ -60,6 +60,10 @@ pub enum KeyEncoding {
     Hex,
     KnxFdsk,
     Binary,
+    /// The text a person types, from which the key is derived: an IP
+    /// Secure device authentication code or user password. The record
+    /// keeps the text ([`KeyRecord::password`]) so it can be handed on.
+    Password,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -86,6 +90,9 @@ pub struct KeyRecord {
     pub value: SecretBytes,
     /// Serial embedded in a KNX FDSK label, when that spelling was used.
     pub embedded_serial: Option<[u8; 6]>,
+    /// The text `value` was derived from, when the key is spelled as a
+    /// password ([`KeyEncoding::Password`]).
+    pub password: Option<SecretBytes>,
 }
 
 pub fn format_serial(serial: &[u8; 6]) -> String {

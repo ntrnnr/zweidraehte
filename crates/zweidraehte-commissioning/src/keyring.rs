@@ -337,6 +337,9 @@ fn imported_key_record(
         },
         value,
         embedded_serial,
+        // TODO: keep the texts of the keyring's IP Secure passwords, so a
+        // keyring exported again carries them.
+        password: None,
     }
 }
 

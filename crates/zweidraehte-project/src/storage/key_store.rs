@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use fdsk_label::{fdsk_crc4, fdsk_string};
 use serde::Deserialize;
 use toml_edit::{DocumentMut, Item, Table, value};
+use zweidraehte_proto::crypto::ip_secure_password::{
+    derive_ip_device_authentication_code, derive_ip_user_password_hash,
+};
 use zweidraehte_util::secret::{SecretBytes, SecretLengthError};
 
 use crate::keys::{KeyEncoding, KeyEpoch, KeyId, KeyKind, KeyMetadata, KeyOrigin, KeyRecord, KeyScope, KeyState};
@@ -404,6 +407,7 @@ impl<'a> ProjectKeys<'a> {
             },
             value,
             embedded_serial: decoded.serial,
+            password: None,
         };
         self.transaction(|transaction| transaction.put(record))
     }
@@ -534,6 +538,93 @@ impl<'a> ProjectKeys<'a> {
             ))
         })
     }
+
+    /// Generate the IP Secure passwords each interface lacks: its device
+    /// authentication code and the password of each of its `users`. They
+    /// are kept as the texts a person types, so they can be handed to
+    /// another tool; the keys are derived from them. Existing credentials
+    /// are kept, whatever their spelling. Returns how many were generated.
+    pub fn materialize_ip_secure_passwords<I, S>(&mut self, interfaces: I) -> Result<usize, KeyStoreError>
+    where
+        I: IntoIterator<Item = (S, Vec<NonZeroU8>)>,
+        S: Into<String>,
+    {
+        let mut generated = Vec::new();
+
+        for (interface, users) in interfaces {
+            let interface = interface.into();
+            let ids = std::iter::once(KeyId {
+                scope: KeyScope::IpInterface(interface.clone()),
+                kind: KeyKind::DeviceAuthenticationCode,
+            })
+            .chain(users.into_iter().map(|user_id| KeyId {
+                scope: KeyScope::IpUser { interface: interface.clone(), user_id },
+                kind: KeyKind::IpPasswordHash,
+            }));
+
+            for id in ids {
+                if self.read(&id, None)?.is_some()
+                    || generated.iter().any(|record: &KeyRecord| record.metadata.id == id)
+                {
+                    continue;
+                }
+
+                let password = generate_password()?;
+                let value = SecretBytes::new(derive_from_password(id.kind, &password)?);
+                generated.push(KeyRecord {
+                    metadata: KeyMetadata {
+                        id,
+                        epoch: None,
+                        origin: KeyOrigin::Generated,
+                        encoding: KeyEncoding::Password,
+                        state: KeyState::Active,
+                        fingerprint: value.fingerprint(),
+                    },
+                    value,
+                    embedded_serial: None,
+                    password: Some(SecretBytes::new(password.into_bytes())),
+                });
+            }
+        }
+
+        let count = generated.len();
+
+        if count > 0 {
+            self.transaction(|transaction| generated.into_iter().try_for_each(|record| transaction.put(record)))?;
+        }
+
+        Ok(count)
+    }
+}
+
+/// The characters of a generated password: letters and digits, so it can
+/// be typed into any tool and survives every file it is written to.
+const PASSWORD_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+/// The length of a generated password: 24 of 62 characters, some 143 bits.
+const PASSWORD_LENGTH: usize = 24;
+
+/// A random password, each character drawn evenly from the alphabet.
+fn generate_password() -> Result<String, KeyStoreError> {
+    let mut password = String::with_capacity(PASSWORD_LENGTH);
+
+    while password.len() < PASSWORD_LENGTH {
+        let mut random = [0u8; 32];
+        getrandom::fill(&mut random)
+            .map_err(|error| KeyStoreError::Unavailable(format!("OS random source: {error}")))?;
+
+        // Bytes beyond the largest multiple of the alphabet's size are
+        // dropped, so that no character is likelier than another.
+        let limit = (256 / PASSWORD_ALPHABET.len() * PASSWORD_ALPHABET.len()) as u8;
+        password.extend(
+            random
+                .iter()
+                .filter(|byte| **byte < limit)
+                .map(|byte| char::from(PASSWORD_ALPHABET[usize::from(*byte) % PASSWORD_ALPHABET.len()]))
+                .take(PASSWORD_LENGTH - password.len()),
+        );
+    }
+
+    Ok(password)
 }
 
 impl ProjectKeyStore {
@@ -958,6 +1049,7 @@ fn access_key_record(device: Option<&str>, key: u32, origin: KeyOrigin) -> KeyRe
         },
         value,
         embedded_serial: None,
+        password: None,
     }
 }
 
@@ -966,6 +1058,7 @@ fn decode_record(id: KeyId, epoch: Option<KeyEpoch>, stored: StoredKey) -> Resul
         return Err(KeyStoreError::Malformed(format!("key {:?} declares kind `{}`", id, stored.kind)));
     }
 
+    let mut password = None;
     let (bytes, embedded_serial) = match stored.encoding {
         KeyEncoding::Hex => (decode_hex(&stored.value)?, None),
         KeyEncoding::KnxFdsk => {
@@ -974,6 +1067,11 @@ fn decode_record(id: KeyId, epoch: Option<KeyEpoch>, stored: StoredKey) -> Resul
         }
         KeyEncoding::Binary => {
             return Err(KeyStoreError::Malformed("binary key encoding is not valid in plaintext TOML".into()));
+        }
+        KeyEncoding::Password => {
+            let derived = derive_from_password(id.kind, &stored.value)?;
+            password = Some(SecretBytes::new(stored.value.as_bytes().to_vec()));
+            (derived.to_vec(), None)
         }
     };
 
@@ -997,7 +1095,23 @@ fn decode_record(id: KeyId, epoch: Option<KeyEpoch>, stored: StoredKey) -> Resul
         },
         value,
         embedded_serial,
+        password,
     })
+}
+
+/// The key a password stands for. Only the IP Secure device authentication
+/// code and user passwords are spelled as passwords; each has its own
+/// derivation.
+fn derive_from_password(kind: KeyKind, password: &str) -> Result<[u8; 16], KeyStoreError> {
+    if password.is_empty() {
+        return Err(KeyStoreError::Malformed("a password key is empty".into()));
+    }
+
+    match kind {
+        KeyKind::DeviceAuthenticationCode => Ok(derive_ip_device_authentication_code(password)),
+        KeyKind::IpPasswordHash => Ok(derive_ip_user_password_hash(password)),
+        other => Err(KeyStoreError::Malformed(format!("a {} cannot be spelled as a password", kind_name(other)))),
+    }
 }
 
 fn parse_ip_user_id(interface: &str, value: &str) -> Result<NonZeroU8, KeyStoreError> {
@@ -1020,6 +1134,7 @@ fn record(
         metadata: KeyMetadata { id, epoch, origin, encoding, state, fingerprint: value.fingerprint() },
         value,
         embedded_serial: None,
+        password: None,
     }
 }
 
@@ -1041,6 +1156,7 @@ fn encoding_name(encoding: KeyEncoding) -> &'static str {
         KeyEncoding::Hex => "hex",
         KeyEncoding::KnxFdsk => "knx_fdsk",
         KeyEncoding::Binary => "binary",
+        KeyEncoding::Password => "password",
     }
 }
 
@@ -1072,6 +1188,15 @@ fn encode_record(record: &KeyRecord) -> Result<(KeyEncoding, String), KeyStoreEr
         (KeyEncoding::Binary | KeyEncoding::KnxFdsk, None) => Ok((KeyEncoding::Hex, hex())),
         (KeyEncoding::Hex, _) => Ok((KeyEncoding::Hex, hex())),
         (KeyEncoding::Binary, Some(_)) => Ok((KeyEncoding::Hex, hex())),
+        // A key whose text is not known is kept as its bytes.
+        (KeyEncoding::Password, _) => match &record.password {
+            Some(password) => {
+                let text = std::str::from_utf8(password.as_slice())
+                    .map_err(|_| KeyStoreError::Malformed("a password key is not UTF-8".into()))?;
+                Ok((KeyEncoding::Password, text.to_owned()))
+            }
+            None => Ok((KeyEncoding::Hex, hex())),
+        },
     }
 }
 
@@ -1248,6 +1373,7 @@ mod tests {
             },
             value,
             embedded_serial: Some([0; 6]),
+            password: None,
         };
 
         let error = encode_record(&record).expect_err("FDSK labels require sixteen-byte keys");
@@ -1564,6 +1690,71 @@ mod tests {
             .expect("active key reads")
             .expect("active key exists");
         assert_eq!(active.metadata.epoch, Some(KeyEpoch(5)));
+    }
+
+    /// Generated IP Secure credentials are kept as passwords, from which
+    /// their keys are derived on every read. One that exists, in whatever
+    /// spelling, is kept.
+    #[test]
+    fn generated_ip_secure_passwords_are_kept_as_texts_and_derive_their_keys() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("keys.toml");
+        fs::write(&path, "version = 1\nstate_id = \"state\"\n").expect("fixture writes");
+        let mut document = ProjectKeyStore::open(&path).expect("key store opens");
+        let mut store = ProjectKeys::new(&mut document);
+        let user = |id| NonZeroU8::new(id).expect("nonzero");
+
+        store
+            .put_ip_password_hash("interface", user(2), "33333333333333333333333333333333", KeyOrigin::Manual)
+            .expect("password hash persists");
+        let generated =
+            store.materialize_ip_secure_passwords([("interface", vec![user(1), user(2)])]).expect("passwords generate");
+
+        // The code and user 1; user 2 had a hash already.
+        assert_eq!(generated, 2);
+        assert_eq!(
+            store.materialize_ip_secure_passwords([("interface", vec![user(1), user(2)])]).expect("nothing to do"),
+            0
+        );
+
+        let reopened = ProjectKeyStore::open(&path).expect("written store reopens");
+        let read = |id: KeyId| reopened.read(&id, None).expect("key reads").expect("key exists");
+
+        let code =
+            read(KeyId { scope: KeyScope::IpInterface("interface".into()), kind: KeyKind::DeviceAuthenticationCode });
+        let code_text = String::from_utf8(code.password.as_ref().expect("a password").as_slice().to_vec())
+            .expect("a password is UTF-8");
+        assert_eq!(code.metadata.encoding, KeyEncoding::Password);
+        assert_eq!(code_text.len(), PASSWORD_LENGTH);
+        assert!(code_text.bytes().all(|byte| PASSWORD_ALPHABET.contains(&byte)));
+        assert_eq!(code.value.as_slice(), derive_ip_device_authentication_code(&code_text));
+
+        let first = read(KeyId {
+            scope: KeyScope::IpUser { interface: "interface".into(), user_id: user(1) },
+            kind: KeyKind::IpPasswordHash,
+        });
+        let first_text = String::from_utf8(first.password.as_ref().expect("a password").as_slice().to_vec())
+            .expect("a password is UTF-8");
+        assert_eq!(first.value.as_slice(), derive_ip_user_password_hash(&first_text));
+
+        let second = read(KeyId {
+            scope: KeyScope::IpUser { interface: "interface".into(), user_id: user(2) },
+            kind: KeyKind::IpPasswordHash,
+        });
+        assert_eq!(second.metadata.encoding, KeyEncoding::Hex);
+        assert!(second.password.is_none());
+
+        let rendered = fs::read_to_string(&path).expect("key file reads");
+        assert!(rendered.contains("encoding = \"password\""));
+        assert!(rendered.contains(&format!("value = \"{first_text}\"")));
+    }
+
+    /// Only the IP Secure credentials a person types can be spelled as a
+    /// password.
+    #[test]
+    fn a_tool_key_is_no_password() {
+        assert!(derive_from_password(KeyKind::ToolKey, "secret").is_err());
+        assert!(derive_from_password(KeyKind::IpPasswordHash, "").is_err());
     }
 
     #[test]

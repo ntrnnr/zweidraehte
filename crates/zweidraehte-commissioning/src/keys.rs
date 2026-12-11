@@ -516,6 +516,7 @@ mod tests {
                 },
                 value,
                 embedded_serial: None,
+                password: None,
             });
         }
     }

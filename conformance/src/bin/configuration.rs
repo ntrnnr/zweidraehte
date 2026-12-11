@@ -1153,6 +1153,7 @@ fn fixture_key_record(id: KeyId, value: [u8; 16]) -> KeyRecord {
         },
         value,
         embedded_serial: None,
+        password: None,
     }
 }
 
