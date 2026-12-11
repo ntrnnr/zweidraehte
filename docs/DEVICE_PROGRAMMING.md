@@ -331,7 +331,10 @@ area 1 ground_floor {
 
 The supported standard overlay is exact: `MV-5705` and `MV-57B0`, on a
 profile which resolves medium `MT-5`, use this Object Type 11 configuration,
-and so does the KNXnet/IP router `MV-091A`.
+and so does the KNXnet/IP router `MV-091A`. So does any program loaded on
+hardware that says it is IP-enabled, whatever its mask; where the mask does
+not place the object, the download finds it by its type (PID 1) and asks
+the device to describe the properties it writes.
 
 A KNXnet/IP router is the coupler of the line it serves: it is declared on
 that twisted-pair line at address zero and has its KNX/IP side on the line

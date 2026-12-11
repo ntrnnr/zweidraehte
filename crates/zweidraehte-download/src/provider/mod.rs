@@ -97,6 +97,13 @@ pub struct Device {
     /// task requests fast reception
     /// ([`crate::access::DeviceManagement::keep_fast_reception`]).
     pub rf: zweidraehte_ets_files::schema::RfCapabilities,
+    /// Whether the product's hardware says it is IP-enabled
+    /// (`Hardware/@IsIPEnabled`). Such hardware has a KNXnet/IP side under
+    /// any mask, as a KNXnet/IP interface on twisted pair has under its
+    /// twisted-pair mask.
+    // TODO: every hardware the program is loaded on, not only the selected
+    // one; a program shared by IP-enabled and other hardware is not.
+    pub hardware_ip_enabled: bool,
     /// The rules that say which quirks this device has. Every device gets
     /// the shipped ones; a caller that knows better replaces or empties
     /// them before a task.
@@ -265,6 +272,7 @@ impl Device {
             keys,
             programmability: crate::Programmability::of(product, mask),
             rf: product.hardware_rf().unwrap_or_default(),
+            hardware_ip_enabled: product.hardware_ip_enabled().unwrap_or(false),
             quirks: crate::QuirkCatalog::shipped(),
         })
     }
@@ -277,12 +285,16 @@ impl Device {
         u16::from_str_radix(digits, 16).ok()
     }
 
-    /// Whether the device has a KNXnet/IP side, by its mask: one of the
-    /// KNX/IP masks (`5xxxh`), or the KNXnet/IP router's, which is a
-    /// twisted-pair mask with KNX/IP on its other side. Such a device has
-    /// the KNXnet/IP parameter object whatever else it is configured to.
+    /// Whether the device has a KNXnet/IP side: by its mask, one of the
+    /// KNX/IP masks (`5xxxh`) or the KNXnet/IP router's, which is a
+    /// twisted-pair mask with KNX/IP on its other side; or by its hardware
+    /// ([`Self::hardware_ip_enabled`]) under any other mask. Such a device
+    /// has the KNXnet/IP parameter object whatever else it is configured
+    /// to; where its mask does not place the object, it is found by its
+    /// type.
     pub fn is_ip_enabled(&self) -> bool {
-        self.mask_number().is_some_and(|mask| mask >> 12 == IP_MASK_FAMILY || mask == IP_ROUTER_MASK)
+        self.hardware_ip_enabled
+            || self.mask_number().is_some_and(|mask| mask >> 12 == IP_MASK_FAMILY || mask == IP_ROUTER_MASK)
     }
 
     /// Whether the device is a KNXnet/IP router, by its mask.

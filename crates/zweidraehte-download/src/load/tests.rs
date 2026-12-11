@@ -556,6 +556,16 @@ impl DeviceManagement for Fake {
             return Ok(());
         }
 
+        // The KNXnet/IP parameter object where its mask does not place it,
+        // at the index it was found at.
+        if let ObjectSelector::Index(index) = object
+            && self.properties.get(&(index, 1)).is_some_and(|kind| kind[..] == [0, 11])
+        {
+            self.calls.push(format!("ip pid {pid}[{start}] {:02x}", data[0]));
+
+            return Ok(());
+        }
+
         Err(unavailable(format!("pid {pid}")))
     }
 
@@ -3579,9 +3589,10 @@ fn an_ip_device_without_a_configuration_gets_the_system_setup_multicast_address(
     assert_eq!(domain(None), "domain [e0, 00, 17, 0c] by serial");
 }
 
-/// The KNXnet/IP parameter object is a matter of the mask. A device on a
-/// twisted-pair mask that a project gives an IP configuration, as one with
-/// a network port of its own may get, is addressed like any other.
+/// The KNXnet/IP parameter object is a matter of the mask or the hardware.
+/// A device on a twisted-pair mask whose hardware does not say it is
+/// IP-enabled, given an IP configuration all the same, is addressed like
+/// any other.
 #[test]
 fn a_device_without_a_knxnet_ip_side_gets_no_routing_domain() {
     let mut network = Network { serials: HashMap::from([(SERIAL, FACTORY)]), ..Default::default() };
@@ -3590,6 +3601,95 @@ fn a_device_without_a_knxnet_ip_side_gets_no_routing_domain() {
         .expect("the address loads");
 
     assert_eq!(network.calls, ["present 1.1.23", "serial?", "write 1.1.23 by serial"]);
+}
+
+/// A KNXnet/IP interface on twisted pair runs a twisted-pair mask; its
+/// hardware says it is IP-enabled. Its application download writes the IP
+/// configuration the tool manages, which the same program on other
+/// hardware does not get.
+#[test]
+fn ip_enabled_hardware_under_a_twisted_pair_mask_gets_its_ip_configuration() {
+    let catalog: Arc<MasterData> = Arc::new(
+        MASTER_DATA
+            .replace("{features}", "")
+            .replace("{resources}", PROGRAMMING_MODE_RESOURCE)
+            .parse()
+            .expect("fixture Master Data parses"),
+    );
+    let ip_writes = |hardware_ip_enabled: bool| {
+        let product =
+            ProductData::from_mtxml_str(&PRODUCT.replace("{options}", "").replace("{secure}", r#" IPConfig="Tool""#))
+                .expect("fixture product parses")
+                .bind_hardware_ip_enabled(hardware_ip_enabled)
+                .bind_master_data(Arc::clone(&catalog))
+                .expect("fixture document binds");
+        let mut installation = InstallationConfiguration::new(IndividualAddress::new(1, 1, 23));
+        installation.topology.ip = Some(crate::provider::ToolManagedIpConfiguration::new(
+            zweidraehte_project::ProjectInstallationId::new(0, 0).expect("in range"),
+            zweidraehte_project::IpAssignment::Fixed {
+                address: [192, 0, 2, 5],
+                subnet_mask: [255, 255, 255, 0],
+                default_gateway: [192, 0, 2, 1],
+            },
+            [224, 0, 23, 12],
+            16,
+        ));
+        let configured =
+            Device::new(&product, installation, &EncodedConfiguration::default(), ResolvedKeyMaterial::default())
+                .expect("fixture device normalizes");
+        assert_eq!(configured.is_ip_enabled(), hardware_ip_enabled);
+
+        let request = LoadRequest {
+            device: &configured,
+            master_data: &catalog,
+            options: DownloadOptions::APPLICATION,
+            access_key: None,
+            local: Domain::new(Medium::Tp1, None),
+            path: &DIRECT,
+            ip_routing: false,
+            local_address: None,
+        };
+        // The device object, then the KNXnet/IP parameter object, which the
+        // mask does not place.
+        let mut target = Fake::new(0x0012);
+        target.properties.insert((0, 1), vec![0, 0]);
+        target.properties.insert((1, 1), vec![0, 11]);
+        target.properties.insert((1, 64), vec![0xCC, 0x1B, 0xE0, 0x80, 0x90, 0x6C]);
+        // Its mask gives the object's properties no types: the device
+        // describes each by the length of its element.
+        for (pid, length) in [(51, 2), (55, 1), (60, 4), (61, 4), (62, 4), (66, 4), (67, 1), (76, 1)] {
+            target.properties.insert((1, pid), vec![0; length]);
+        }
+        let outcome = block_on(load_device(
+            &mut target,
+            &mut NoNetwork,
+            request,
+            DeviceProgrammingState::default(),
+            &mut NoCallbacks,
+        ));
+
+        // The rest of the fixture download may fail; the IP writes are what
+        // is checked.
+        let _ = outcome.result;
+        target
+            .calls
+            .into_iter()
+            .filter(|call| call.starts_with("ip pid") || call.starts_with("write Index(1)"))
+            .collect::<Vec<_>>()
+    };
+
+    // PIDs 51, 66, 67, 76, 55 and the fixed address 60 to 62.
+    assert_eq!(ip_writes(true), [
+        "write Index(1) pid 51[1] 0000",
+        "ip pid 66[1] e0",
+        "ip pid 67[1] 10",
+        "ip pid 76[1] 00",
+        "ip pid 55[1] 01",
+        "ip pid 60[1] c0",
+        "ip pid 61[1] ff",
+        "ip pid 62[1] c0",
+    ]);
+    assert!(ip_writes(false).is_empty());
 }
 
 #[test]
