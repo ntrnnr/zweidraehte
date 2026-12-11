@@ -363,9 +363,48 @@ area 1 ground_floor {
 }
 ```
 
-No other device of a twisted-pair line may declare these fields, and a
-coupler whose product is no KNXnet/IP router is refused with them. A router
-below a line that is not declared `medium ip` is loaded without its IP side.
+A device has a KNX/IP side when its hardware says it is IP-enabled
+(`Hardware/@IsIPEnabled`), whatever its mask. A KNXnet/IP interface on a
+twisted-pair line runs a twisted-pair mask, and declares the same device
+fields on that line:
+
+```knx
+area 1 bench {
+    line 0 main {
+        medium tp1
+
+        device interface {
+            product package:"sha256:8888888888888888888888888888888888888888888888888888888888888888"
+            catalog_item "example-ip-interface"
+            address 1.0.1
+            data_secure enabled
+
+            ip_assignment fixed
+            ip_address "192.0.2.5"
+            subnet_mask "255.255.255.0"
+            default_gateway "192.0.2.1"
+            multicast_ttl 16
+            friendly_name "Bench interface"
+            additional_address 1.0.2
+
+            ip_routing plain
+            ip_device_management secure
+            ip_tunnelling secure
+            ip_password_user 1
+            ip_password_user 2
+            ip_tunnelling_user 2 1
+        }
+    }
+}
+```
+
+Loose application XML binds no hardware and has the side its mask promises.
+A device with a KNX/IP side but no KNX/IP line (an interface like this one,
+or a router below a line that is not declared `medium ip`) takes the
+standard routing multicast address `224.0.23.12` and project and
+installation `0.0`. Where it declares no IP fields, it is loaded without its
+IP side, with a warning. A device whose product has no KNX/IP side is
+refused with them.
 
 The product's `ApplicationProgram/@IPConfig` decides ownership. `Tool` (the
 schema default) requires the complete device block shown above. `Custom`
@@ -378,8 +417,10 @@ An unknown `IPConfig` value fails product-aware lowering.
 installation `0..15`; PID 51 stores `(project << 4) | installation` in
 big-endian order. `domain` is the routing multicast address written to PID 66.
 `multicast_latency_tolerance` is milliseconds (`0..65535`) and
-`sync_latency_fraction` is one octet; both line values are required when an IP
-Secure policy is present and must agree with the keyring backbone metadata.
+`sync_latency_fraction` is one octet (DPT 5.001); they must agree with the
+keyring backbone metadata. A line that declares neither, and a device
+without a KNX/IP line, take the KNX IP Secure defaults: 2000 ms and `26`
+(10.2 %). Only secure routing writes them (PIDs 95 and 96).
 
 `ip_assignment dhcp` writes PID 55 value `04h` and forbids `ip_address`,
 `subnet_mask`, and `default_gateway`. `ip_assignment fixed` writes value

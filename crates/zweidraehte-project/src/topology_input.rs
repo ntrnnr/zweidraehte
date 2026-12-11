@@ -262,7 +262,9 @@ impl IpDeviceInput {
     /// A fixed address needs its address, mask and gateway, which DHCP
     /// refuses; the multicast TTL and the friendly name are required. The
     /// three service securities come together or not at all, and with them
-    /// the secure timing of the line the device's KNX/IP side is on.
+    /// the secure timing of the line the device's KNX/IP side is on
+    /// (`line`), or the default where it declares none or the device has no
+    /// KNX/IP line (`None`).
     pub fn build(
         &self,
         line: Option<&IpLineConfiguration>,
@@ -291,10 +293,8 @@ impl IpDeviceInput {
         let security = match (self.routing, self.device_management, self.tunnelling) {
             (None, None, None) if self.password_users.is_empty() && self.tunnelling_users.is_empty() => None,
             (Some(routing), Some(device_management), Some(tunnelling)) => {
-                let timing = line.and_then(|line| line.multicast_latency_tolerance_ms.zip(line.sync_latency_fraction));
-                let (multicast_latency_tolerance_ms, sync_latency_fraction) = timing.ok_or_else(|| {
-                    invalid("IP Secure needs the line's multicast latency tolerance and sync latency fraction")
-                })?;
+                let multicast_latency_tolerance_ms = IpLineConfiguration::multicast_latency_tolerance_ms_of(line);
+                let sync_latency_fraction = IpLineConfiguration::sync_latency_fraction_of(line);
 
                 Some(IpSecurityIntent {
                     routing,
@@ -388,14 +388,20 @@ mod tests {
             ..partly_secure
         };
 
-        assert!(secure.build(None).is_err(), "secure services need the line's timing");
+        // Without a KNX/IP line, or where it declares none, the secure
+        // timing is the default.
+        let built = secure.build(None).expect("complete").expect("some values");
+        let timing = |built: IpDeviceConfiguration| {
+            built.security.map(|security| (security.multicast_latency_tolerance_ms, security.sync_latency_fraction))
+        };
+        assert_eq!(timing(built), Some((2000, 26)));
 
         let line = IpLineConfiguration {
             project_installation_id: ProjectInstallationId::new(1, 0).expect("in range"),
-            multicast_latency_tolerance_ms: Some(2000),
+            multicast_latency_tolerance_ms: Some(1500),
             sync_latency_fraction: Some(10),
         };
         let built = secure.build(Some(&line)).expect("complete").expect("some values");
-        assert_eq!(built.security.map(|security| security.multicast_latency_tolerance_ms), Some(2000));
+        assert_eq!(timing(built), Some((1500, 10)));
     }
 }

@@ -11,8 +11,8 @@ use thiserror::Error;
 
 use super::AuthoredProject;
 use crate::model::{
-    Diagnostic, DiagnosticLevel, DomainAddress, IpServiceSecurity, Medium, MembershipRole, NetSecurityPolicy,
-    ProductReference, ProjectDeviceId, SourceSpan,
+    Diagnostic, DiagnosticLevel, DomainAddress, IpLineConfiguration, IpServiceSecurity, Medium, MembershipRole,
+    NetSecurityPolicy, ProductReference, ProjectDeviceId, SourceSpan,
 };
 
 #[derive(Debug)]
@@ -168,136 +168,124 @@ impl AuthoredProject {
             }
 
             // A device has a KNX/IP side on a KNX/IP line, and the
-            // coupler of a line below one has it there.
+            // coupler of a line below one has it there. Any other device
+            // has one where its hardware says so (a KNXnet/IP interface on
+            // twisted pair), which product-aware lowering checks: its IP
+            // configuration is validated here all the same.
             let ip_line = self.ip_line_of(device);
 
-            match (ip_line.is_some(), &device.ip) {
-                (true, Some(ip)) => {
-                    if ip.multicast_ttl == 0 {
-                        error(&mut diagnostics, device.span, format!("IP device `{}` uses multicast_ttl 0", device.id));
+            if let Some(ip) = &device.ip {
+                if ip.multicast_ttl == 0 {
+                    error(&mut diagnostics, device.span, format!("IP device `{}` uses multicast_ttl 0", device.id));
+                }
+
+                let mut additional = BTreeSet::new();
+                for address in &ip.additional_individual_addresses {
+                    if address.area() != device.address.area() || address.line() != device.address.line() {
+                        error(
+                            &mut diagnostics,
+                            device.span,
+                            format!("IP device `{}` additional address {address} is outside its area/line", device.id),
+                        );
                     }
 
-                    let mut additional = BTreeSet::new();
-                    for address in &ip.additional_individual_addresses {
-                        if address.area() != device.address.area() || address.line() != device.address.line() {
-                            error(
-                                &mut diagnostics,
-                                device.span,
-                                format!(
-                                    "IP device `{}` additional address {address} is outside its area/line",
-                                    device.id
-                                ),
-                            );
-                        }
-
-                        if *address == device.address || !additional.insert(*address) {
-                            error(
-                                &mut diagnostics,
-                                device.span,
-                                format!("IP device `{}` repeats individual address {address}", device.id),
-                            );
-                        }
-
-                        if let Some(previous) = addresses.insert(*address, &device.id) {
-                            error(
-                                &mut diagnostics,
-                                device.span,
-                                format!(
-                                    "devices `{previous}` and `{}` both use additional individual address {address}",
-                                    device.id
-                                ),
-                            );
-                        }
+                    if *address == device.address || !additional.insert(*address) {
+                        error(
+                            &mut diagnostics,
+                            device.span,
+                            format!("IP device `{}` repeats individual address {address}", device.id),
+                        );
                     }
 
-                    if let Some(security) = &ip.security {
-                        if let Some(line) = ip_line.and_then(|line| line.ip)
-                            && (line.multicast_latency_tolerance_ms != Some(security.multicast_latency_tolerance_ms)
-                                || line.sync_latency_fraction != Some(security.sync_latency_fraction))
-                        {
+                    if let Some(previous) = addresses.insert(*address, &device.id) {
+                        error(
+                            &mut diagnostics,
+                            device.span,
+                            format!(
+                                "devices `{previous}` and `{}` both use additional individual address {address}",
+                                device.id
+                            ),
+                        );
+                    }
+                }
+
+                if let Some(security) = &ip.security {
+                    let line = ip_line.and_then(|line| line.ip);
+                    if line.is_some()
+                        && (IpLineConfiguration::multicast_latency_tolerance_ms_of(line.as_ref())
+                            != security.multicast_latency_tolerance_ms
+                            || IpLineConfiguration::sync_latency_fraction_of(line.as_ref())
+                                != security.sync_latency_fraction)
+                    {
+                        error(
+                            &mut diagnostics,
+                            device.span,
+                            format!("IP Secure device `{}` timing values disagree with its authored line", device.id),
+                        );
+                    }
+
+                    let needs_password = security.device_management == IpServiceSecurity::Secure
+                        || security.tunnelling == IpServiceSecurity::Secure;
+
+                    if needs_password && !ip.password_users.iter().any(|user| user.get() == 1) {
+                        error(
+                            &mut diagnostics,
+                            device.span,
+                            format!("IP Secure device `{}` is missing management password user 1", device.id),
+                        );
+                    }
+                    for (index, user_id) in ip.password_users.iter().enumerate() {
+                        let expected = u8::try_from(index + 1).ok();
+                        if expected != Some(user_id.get()) {
+                            error(
+                                &mut diagnostics,
+                                device.span,
+                                format!("IP Secure device `{}` password users must be dense from user 1", device.id),
+                            );
+                            break;
+                        }
+                    }
+                    let mut bindings = BTreeMap::new();
+                    let mut address_indices = BTreeSet::new();
+                    for binding in &security.tunnelling_users {
+                        if let Some(previous) = bindings.insert(binding.user_id, binding.address_index) {
                             error(
                                 &mut diagnostics,
                                 device.span,
                                 format!(
-                                    "IP Secure device `{}` timing values disagree with its authored line",
-                                    device.id
+                                    "IP Secure device `{}` maps tunnelling user {} to both address indices {previous} and {}",
+                                    device.id, binding.user_id, binding.address_index,
+                                ),
+                            );
+                        }
+                        if !address_indices.insert(binding.address_index) {
+                            error(
+                                &mut diagnostics,
+                                device.span,
+                                format!(
+                                    "IP Secure device `{}` reuses tunnelling address index {}",
+                                    device.id, binding.address_index
                                 ),
                             );
                         }
 
-                        let needs_password = security.device_management == IpServiceSecurity::Secure
-                            || security.tunnelling == IpServiceSecurity::Secure;
-
-                        if needs_password && !ip.password_users.iter().any(|user| user.get() == 1) {
+                        if !ip.password_users.contains(&binding.user_id) {
                             error(
                                 &mut diagnostics,
                                 device.span,
-                                format!("IP Secure device `{}` is missing management password user 1", device.id),
+                                format!(
+                                    "IP Secure device `{}` binds user {} without declaring its password hash",
+                                    device.id, binding.user_id
+                                ),
                             );
-                        }
-                        for (index, user_id) in ip.password_users.iter().enumerate() {
-                            let expected = u8::try_from(index + 1).ok();
-                            if expected != Some(user_id.get()) {
-                                error(
-                                    &mut diagnostics,
-                                    device.span,
-                                    format!(
-                                        "IP Secure device `{}` password users must be dense from user 1",
-                                        device.id
-                                    ),
-                                );
-                                break;
-                            }
-                        }
-                        let mut bindings = BTreeMap::new();
-                        let mut address_indices = BTreeSet::new();
-                        for binding in &security.tunnelling_users {
-                            if let Some(previous) = bindings.insert(binding.user_id, binding.address_index) {
-                                error(
-                                    &mut diagnostics,
-                                    device.span,
-                                    format!(
-                                        "IP Secure device `{}` maps tunnelling user {} to both address indices {previous} and {}",
-                                        device.id, binding.user_id, binding.address_index,
-                                    ),
-                                );
-                            }
-                            if !address_indices.insert(binding.address_index) {
-                                error(
-                                    &mut diagnostics,
-                                    device.span,
-                                    format!(
-                                        "IP Secure device `{}` reuses tunnelling address index {}",
-                                        device.id, binding.address_index
-                                    ),
-                                );
-                            }
-
-                            if !ip.password_users.contains(&binding.user_id) {
-                                error(
-                                    &mut diagnostics,
-                                    device.span,
-                                    format!(
-                                        "IP Secure device `{}` binds user {} without declaring its password hash",
-                                        device.id, binding.user_id
-                                    ),
-                                );
-                            }
                         }
                     }
                 }
-                // Whether IP state is tool-managed or product-owned comes
-                // from ApplicationProgram/@IPConfig, which is unavailable at
-                // syntax validation. Product-aware lowering requires this
-                // block for Tool and forbids it for Custom.
-                (true, None) => {}
-                (false, Some(_)) => error(
-                    &mut diagnostics,
-                    device.span,
-                    format!("device `{}` declares IP configuration without a KNX/IP side", device.id),
-                ),
-                (false, None) => {}
             }
+            // Whether IP state is tool-managed or product-owned comes from
+            // ApplicationProgram/@IPConfig, which is unavailable at syntax
+            // validation. Product-aware lowering requires this block for
+            // Tool and forbids it for Custom.
 
             match (device.coupler_role(), device.routing) {
                 (Some(_), None) => error(

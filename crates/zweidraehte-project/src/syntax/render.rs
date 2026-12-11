@@ -507,8 +507,9 @@ fn validate_topology_draft(draft: &ProjectDeviceDraft) -> Result<(), RenderError
     match (draft.medium, draft.ip_line.as_ref(), draft.ip.as_ref()) {
         (Medium::Ip, Some(line), Some(device)) => {
             if let Some(security) = &device.security
-                && (line.multicast_latency_tolerance_ms != Some(security.multicast_latency_tolerance_ms)
-                    || line.sync_latency_fraction != Some(security.sync_latency_fraction))
+                && (IpLineConfiguration::multicast_latency_tolerance_ms_of(Some(line))
+                    != security.multicast_latency_tolerance_ms
+                    || IpLineConfiguration::sync_latency_fraction_of(Some(line)) != security.sync_latency_fraction)
             {
                 return Err(RenderError::InvalidIpLine { medium: draft.medium });
             }
@@ -517,9 +518,11 @@ fn validate_topology_draft(draft: &ProjectDeviceDraft) -> Result<(), RenderError
         // The coupler of a line has its KNX/IP side on the line above,
         // which the draft of one device does not hold. Whether there is
         // such a line, and whether its timing agrees, the project says
-        // once the device is rendered into it.
-        (Medium::Tp1 | Medium::Pl110 | Medium::Rf, None, Some(_)) if draft.address.device() == 0 => {}
-        (Medium::Ip, _, _) | (_, Some(_), _) | (_, _, Some(_)) => {
+        // once the device is rendered into it. Any other device on another
+        // medium has a KNX/IP side where its hardware is IP-enabled, which
+        // its product says.
+        (Medium::Tp1 | Medium::Pl110 | Medium::Rf, None, Some(_)) => {}
+        (Medium::Ip, _, _) | (_, Some(_), _) => {
             return Err(RenderError::InvalidIpLine { medium: draft.medium });
         }
         _ => {}

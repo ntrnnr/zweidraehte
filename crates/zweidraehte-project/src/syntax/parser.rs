@@ -901,17 +901,16 @@ fn parse_device(
     let ip = if any_ip_device_field {
         // The line whose KNX/IP values are this device's: its own, or for
         // the coupler of a line (the device at address zero of its main
-        // segment) the line above.
+        // segment) the line above. Any other device, such as a KNXnet/IP
+        // interface on a twisted-pair line, has no KNX/IP line; whether its
+        // product has a KNX/IP side at all is for product-aware lowering to
+        // say, since the hardware decides it.
         let ip_line = if medium == Medium::Ip {
-            ip_sides.own
+            Some(ip_sides.own)
         } else if let (0, 0, Some(above)) = (address.device(), segment, ip_sides.above) {
-            above
+            Some(above)
         } else {
-            return Err(error_at(
-                source,
-                device_span,
-                "only a device on an IP line, or the coupler of a line below one, may declare IP configuration",
-            ));
+            None
         };
 
         let assignment = match ip_assignment {
@@ -938,19 +937,25 @@ fn parse_device(
         let security = match (ip_routing, ip_device_management, ip_tunnelling) {
             (None, None, None) if ip_password_users.is_empty() && ip_tunnelling_users.is_empty() => None,
             (Some(routing), Some(device_management), Some(tunnelling)) => {
-                let line = ip_line.ok_or_else(|| {
-                    error_at(source, device_span, "IP Secure configuration needs line project_installation_id")
-                })?;
+                // A KNX/IP line must declare its values. Its secure timing
+                // is the line's where it says, the default where it does not
+                // or where the device has no KNX/IP line.
+                let line = match ip_line {
+                    Some(line) => Some(line.ok_or_else(|| {
+                        error_at(source, device_span, "IP Secure configuration needs line project_installation_id")
+                    })?),
+                    None => None,
+                };
+                let multicast_latency_tolerance_ms =
+                    IpLineConfiguration::multicast_latency_tolerance_ms_of(line.as_ref());
+                let sync_latency_fraction = IpLineConfiguration::sync_latency_fraction_of(line.as_ref());
+
                 Some(IpSecurityIntent {
                     routing,
                     device_management,
                     tunnelling,
-                    multicast_latency_tolerance_ms: line.multicast_latency_tolerance_ms.ok_or_else(|| {
-                        error_at(source, device_span, "IP Secure configuration needs multicast_latency_tolerance")
-                    })?,
-                    sync_latency_fraction: line.sync_latency_fraction.ok_or_else(|| {
-                        error_at(source, device_span, "IP Secure configuration needs sync_latency_fraction")
-                    })?,
+                    multicast_latency_tolerance_ms,
+                    sync_latency_fraction,
                     tunnelling_users: ip_tunnelling_users,
                 })
             }
@@ -1619,7 +1624,10 @@ external_sender visualisation {
 
     /// A KNXnet/IP router is the coupler of the line it serves and has its
     /// KNX/IP side on the line above, whichever of the two is declared
-    /// first. No other device of that line has one.
+    /// first. Any other device of that line has no KNX/IP line: it may
+    /// declare IP values, whose side its hardware decides. A device takes
+    /// the secure timing of its KNX/IP line, or the default where it has
+    /// none.
     #[test]
     fn a_line_coupler_below_an_ip_line_takes_its_ip_side_from_that_line() {
         let product = concat!(
@@ -1647,16 +1655,19 @@ external_sender visualisation {
         }
 
         let beside = format!("device beside {{ {product} address 1.1.5 {ip_fields} }}");
-        let error = AuthoredProject::parse(format!("area 1 installation {{ {main_line} {} }}", served(&beside)))
-            .expect_err("a device at another address has no KNX/IP side");
+        let project = AuthoredProject::parse(format!("area 1 installation {{ {main_line} {} }}", served(&beside)))
+            .expect("a device at another address may declare IP values");
 
-        assert!(error.message.contains("the coupler of a line below one"));
+        assert!(project.ip_line_of(&project.devices["beside"]).is_none());
 
         let twisted_pair = "line 0 main { medium tp1 }";
-        let error = AuthoredProject::parse(format!("area 1 installation {{ {twisted_pair} {} }}", served(&router)))
-            .expect_err("a coupler below a twisted-pair line has no KNX/IP side");
+        let project = AuthoredProject::parse(format!("area 1 installation {{ {twisted_pair} {} }}", served(&router)))
+            .expect("a coupler below a twisted-pair line may declare IP values");
+        let ip = project.devices["router"].ip.as_ref().expect("router IP values");
+        let security = ip.security.as_ref().expect("IP Secure intent");
 
-        assert!(error.message.contains("the coupler of a line below one"));
+        assert_eq!(security.multicast_latency_tolerance_ms, 2000);
+        assert_eq!(security.sync_latency_fraction, 26);
     }
 
     #[test]

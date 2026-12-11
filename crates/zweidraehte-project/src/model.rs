@@ -174,6 +174,29 @@ pub struct IpLineConfiguration {
     pub sync_latency_fraction: Option<u8>,
 }
 
+impl IpLineConfiguration {
+    /// The multicast latency tolerance (PID 95) of a KNX IP Secure network
+    /// that configures none: 2000 ms, the default of the KNX IP Secure
+    /// specification.
+    pub const DEFAULT_MULTICAST_LATENCY_TOLERANCE_MS: u16 = 2000;
+    /// The sync latency fraction (PID 96, DPT 5.001) of a network that
+    /// configures none: 26/255, the 10.2 % a device has ex factory.
+    pub const DEFAULT_SYNC_LATENCY_FRACTION: u8 = 26;
+
+    /// The multicast latency tolerance of `line`'s secure network: its own,
+    /// or the default. A device without a KNX/IP line passes `None`.
+    pub fn multicast_latency_tolerance_ms_of(line: Option<&Self>) -> u16 {
+        line.and_then(|line| line.multicast_latency_tolerance_ms)
+            .unwrap_or(Self::DEFAULT_MULTICAST_LATENCY_TOLERANCE_MS)
+    }
+
+    /// The sync latency fraction of `line`'s secure network: its own, or the
+    /// default. A device without a KNX/IP line passes `None`.
+    pub fn sync_latency_fraction_of(line: Option<&Self>) -> u8 {
+        line.and_then(|line| line.sync_latency_fraction).unwrap_or(Self::DEFAULT_SYNC_LATENCY_FRACTION)
+    }
+}
+
 /// Desired configured IP assignment method (PID 55).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpAssignment {

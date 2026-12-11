@@ -256,11 +256,11 @@ impl ProjectProduct {
 
         if placed.ip_side_left(
             product.mask_version_id() == super::path::IP_ROUTER_MASK,
-            product.hardware_ip_enabled().unwrap_or(true),
+            product.hardware_ip_enabled(),
             &product.programming_options().ip_configuration().value,
         ) {
             warnings.push(format!(
-                "device `{}` is a KNXnet/IP router below no KNX/IP line: its IP side is not loaded",
+                "device `{}` has a KNX/IP side, but neither a KNX/IP line nor IP configuration: its IP side is not loaded",
                 project_device.id
             ));
         }
@@ -444,9 +444,7 @@ impl<'a> PlacedDevice<'a> {
 
         let ip = self.ip_configuration(
             product.mask_version_id() == super::path::IP_ROUTER_MASK,
-            // Loose application XML binds no hardware; it is taken to have the
-            // IP side its mask promises.
-            product.hardware_ip_enabled().unwrap_or(true),
+            product.hardware_ip_enabled(),
             product.programming_options().ip_configuration().value,
         )?;
 
@@ -468,40 +466,69 @@ impl<'a> PlacedDevice<'a> {
         })
     }
 
-    /// Whether `project_device` is a KNXnet/IP router (`router`) whose IP side
-    /// the tool would configure but cannot.
+    /// Whether `project_device` has a KNX/IP side the tool would configure,
+    /// but the project says nothing of it.
     ///
-    /// The router takes that side from the KNX/IP line above it. Placed below
-    /// a line that is not one, it is loaded without it and keeps whatever IP
-    /// configuration it has. That is a warning, not a refusal: a project
-    /// drafted around this one device has no line above it to say more.
-    pub(super) fn ip_side_left(&self, router: bool, hardware_ip_enabled: bool, mode: &IpConfigurationMode) -> bool {
+    /// A device without a KNX/IP line (a KNXnet/IP router below a line that
+    /// is not one, an interface on twisted pair) may declare its IP
+    /// configuration. Where it declares none, it is loaded without it and
+    /// keeps whatever IP configuration it has. That is a warning, not a
+    /// refusal: a project drafted around this one device has no line above
+    /// it to say more.
+    pub(super) fn ip_side_left(
+        &self,
+        router: bool,
+        hardware_ip_enabled: Option<bool>,
+        mode: &IpConfigurationMode,
+    ) -> bool {
         let Self { project, device: project_device } = *self;
 
-        router
-            && hardware_ip_enabled
+        self.has_ip_side(router, hardware_ip_enabled)
             && *mode == IpConfigurationMode::Tool
-            && project_device.medium != zweidraehte_project::Medium::Ip
+            && project_device.ip.is_none()
             && project.ip_line_of(project_device).is_none()
+    }
+
+    /// Whether `project_device` has a KNX/IP side.
+    ///
+    /// Its mask can promise one: a device on a KNX/IP line has one, and so
+    /// has the KNXnet/IP router (`router`), whose mask is a twisted-pair mask
+    /// with KNX/IP on its other side. Its hardware can say so too
+    /// (`hardware_ip_enabled`), whatever the mask: a KNXnet/IP interface on
+    /// twisted pair runs a plain twisted-pair mask. Hardware that says it is
+    /// not IP-enabled has no IP side, whatever its mask; loose application
+    /// XML binds no hardware and has the side its mask promises.
+    fn has_ip_side(&self, router: bool, hardware_ip_enabled: Option<bool>) -> bool {
+        let mask = self.device.medium == zweidraehte_project::Medium::Ip || router;
+
+        match hardware_ip_enabled {
+            Some(hardware) => hardware,
+            None => mask,
+        }
     }
 
     /// The standard IP configuration the tool gives `project_device`, if any.
     ///
-    /// A device on a KNX/IP line has a KNX/IP side, and so has the KNXnet/IP
-    /// router (`router`) that couples a line to the KNX/IP line above it: it
-    /// sits on the twisted-pair line it serves. The line of that side has the
-    /// routing multicast address and the project's identifier, the device
-    /// declares the rest. Whether the tool or the product's own parameters
-    /// configure it is the product's to say (`mode`).
+    /// Whether the device has a KNX/IP side at all is [`Self::has_ip_side`].
+    /// The KNX/IP line of that side, where it has one (its own line, or for
+    /// the KNXnet/IP router that couples a line the line above), has the
+    /// routing multicast address and the project's identifier; the device
+    /// declares the rest. A device without such a line, such as a KNXnet/IP
+    /// interface on twisted pair, takes the standard routing multicast
+    /// address and project and installation 0. Whether the tool or the
+    /// product's own parameters configure the side is the product's to say
+    /// (`mode`).
     ///
     /// Hardware that does not say it is IP-enabled (`hardware_ip_enabled`) has
     /// no IP side to configure, whatever its program's mask: a tool manages no
     /// configuration for it, and the engine is handed none. Such a product
     /// declares no IP fields.
+    // TODO: a project-wide routing multicast address, for a device without
+    // a KNX/IP line in a project that has one with another address.
     fn ip_configuration(
         &self,
         router: bool,
-        hardware_ip_enabled: bool,
+        hardware_ip_enabled: Option<bool>,
         mode: IpConfigurationMode,
     ) -> Result<Option<ToolManagedIpConfiguration>> {
         let Self { project, device: project_device } = *self;
@@ -510,16 +537,9 @@ impl<'a> PlacedDevice<'a> {
 
         let ip_line = project.ip_line_of(project_device);
 
-        let authored = match (ip_line, project_device.ip.as_ref()) {
-            (
-                Some(zweidraehte_project::LineTopology {
-                    domain: Some(zweidraehte_project::DomainAddress::Ip(routing_multicast_address)),
-                    ip: Some(line),
-                    ..
-                }),
-                device,
-            ) => device.map(|device| ToolManagedIpConfiguration {
-                project_installation_id: line.project_installation_id,
+        let authored = |project_installation_id, routing_multicast_address| {
+            project_device.ip.as_ref().map(|device| ToolManagedIpConfiguration {
+                project_installation_id,
                 assignment: device.assignment,
                 routing_multicast_address,
                 multicast_ttl: device.multicast_ttl,
@@ -527,30 +547,47 @@ impl<'a> PlacedDevice<'a> {
                 additional_individual_addresses: device.additional_individual_addresses.clone(),
                 security: device.security.clone(),
                 password_users: device.password_users.clone(),
-            }),
-            (None, None) => None,
-            _ => return Err(invalid(format!("device `{id}` has inconsistent KNX/IP line and device configuration"))),
+            })
+        };
+
+        let authored = match ip_line {
+            Some(zweidraehte_project::LineTopology {
+                domain: Some(zweidraehte_project::DomainAddress::Ip(routing_multicast_address)),
+                ip: Some(line),
+                ..
+            }) => authored(line.project_installation_id, routing_multicast_address),
+            Some(_) => {
+                return Err(invalid(format!("device `{id}` has inconsistent KNX/IP line and device configuration")));
+            }
+            None => {
+                let zweidraehte_project::DomainAddress::Ip(standard) = zweidraehte_project::STANDARD_ROUTING_MULTICAST
+                else {
+                    unreachable!("the standard routing multicast address is a KNX/IP domain");
+                };
+                let unnumbered = zweidraehte_project::ProjectInstallationId::new(0, 0).expect("0.0 is in range");
+
+                authored(unnumbered, standard)
+            }
         };
 
         // Any other coupler below a KNX/IP line has no KNX/IP side: its
         // product has no object to take a configuration.
-        let has_ip_side = project_device.medium == zweidraehte_project::Medium::Ip || (ip_line.is_some() && router);
-        if !has_ip_side {
-            return match authored {
-                Some(_) => Err(invalid(format!(
-                    "device `{id}` declares IP configuration, but its product is no KNXnet/IP router"
+        if !self.has_ip_side(router, hardware_ip_enabled) {
+            return match (authored, hardware_ip_enabled) {
+                (Some(_), Some(false)) => Err(invalid(format!(
+                    "device `{id}` declares IP configuration, but its product's hardware is not IP-enabled"
                 ))),
-                None => Ok(None),
+                (Some(_), _) => {
+                    Err(invalid(format!("device `{id}` declares IP configuration, but its product has no KNX/IP side")))
+                }
+                (None, _) => Ok(None),
             };
         }
 
-        if !hardware_ip_enabled {
-            return match authored {
-                Some(_) => Err(invalid(format!(
-                    "device `{id}` declares IP configuration, but its product's hardware is not IP-enabled"
-                ))),
-                None => Ok(None),
-            };
+        // Without a KNX/IP line the project may leave the IP side as it
+        // is ([`Self::ip_side_left`]).
+        if authored.is_none() && ip_line.is_none() {
+            return Ok(None);
         }
 
         match (mode, authored) {
@@ -720,13 +757,13 @@ mod tests {
         .expect("the project parses");
         let refusal = |device: &str, router, mode| {
             PlacedDevice::new(&project, &project.devices[device])
-                .ip_configuration(router, true, mode)
+                .ip_configuration(router, None, mode)
                 .expect_err("the configuration is refused")
                 .to_string()
         };
 
         let configured = PlacedDevice::new(&project, &project.devices["router"])
-            .ip_configuration(true, true, IpConfigurationMode::Tool)
+            .ip_configuration(true, None, IpConfigurationMode::Tool)
             .expect("the router's configuration is consistent")
             .expect("the tool configures the router");
 
@@ -735,10 +772,10 @@ mod tests {
         assert_eq!(configured.friendly_name, "Line router");
 
         // A product that configures its IP side by its own parameters
-        // takes no standard fields, and a product that is no router has
-        // no IP side at all.
+        // takes no standard fields, and a product whose mask is no router's
+        // and whose hardware does not say otherwise has no IP side at all.
         assert!(refusal("router", true, IpConfigurationMode::Custom).contains("IPConfig=Custom"));
-        assert!(refusal("router", false, IpConfigurationMode::Tool).contains("no KNXnet/IP router"));
+        assert!(refusal("router", false, IpConfigurationMode::Tool).contains("has no KNX/IP side"));
 
         // Without the fields a router is incomplete, where any other
         // coupler below the KNX/IP line is simply none of its devices.
@@ -746,7 +783,7 @@ mod tests {
 
         let plain = PlacedDevice::new(&project, &project.devices["coupler"]).ip_configuration(
             false,
-            true,
+            None,
             IpConfigurationMode::Tool,
         );
 
@@ -757,7 +794,7 @@ mod tests {
         let bare = |device: &str| {
             PlacedDevice::new(&project, &project.devices[device]).ip_configuration(
                 true,
-                false,
+                Some(false),
                 IpConfigurationMode::Tool,
             )
         };
@@ -799,11 +836,73 @@ mod tests {
             PlacedDevice::new(project, &project.devices["router"]).ip_side_left(router, hardware, &mode)
         };
 
-        assert!(left(&below_tp, true, true, IpConfigurationMode::Tool));
-        assert!(!left(&below_ip, true, true, IpConfigurationMode::Tool));
-        assert!(!left(&below_tp, true, true, IpConfigurationMode::Custom));
-        assert!(!left(&below_tp, true, false, IpConfigurationMode::Tool));
-        assert!(!left(&below_tp, false, true, IpConfigurationMode::Tool));
+        assert!(left(&below_tp, true, Some(true), IpConfigurationMode::Tool));
+        assert!(!left(&below_ip, true, Some(true), IpConfigurationMode::Tool));
+        assert!(!left(&below_tp, true, Some(true), IpConfigurationMode::Custom));
+        assert!(!left(&below_tp, true, Some(false), IpConfigurationMode::Tool));
+        assert!(!left(&below_tp, false, None, IpConfigurationMode::Tool));
+    }
+
+    /// A KNXnet/IP interface on a twisted-pair line runs a plain
+    /// twisted-pair mask; its hardware says it has a KNX/IP side. Without
+    /// a KNX/IP line it takes the standard routing multicast address and
+    /// project and installation 0, and may leave its IP side as it is.
+    #[test]
+    fn an_ip_enabled_interface_on_twisted_pair_has_an_ip_side_without_a_line() {
+        let project = AuthoredProject::parse(
+            r#"area 1 floor {
+    line 0 main {
+        medium tp1
+        device interface {
+            product package:"sha256:0000000000000000000000000000000000000000000000000000000000000000" catalog_item "interface"
+            address 1.0.1
+            ip_assignment fixed
+            ip_address "192.0.2.5"
+            subnet_mask "255.255.255.0"
+            default_gateway "192.0.2.1"
+            multicast_ttl 16
+            friendly_name "Bench interface"
+            additional_address 1.0.2
+            ip_routing plain
+            ip_device_management secure
+            ip_tunnelling secure
+            ip_password_user 1
+            ip_password_user 2
+            ip_tunnelling_user 2 1
+        }
+        device bare {
+            product package:"sha256:0000000000000000000000000000000000000000000000000000000000000000" catalog_item "interface"
+            address 1.0.3
+        }
+    }
+}"#,
+        )
+        .expect("the project parses");
+        let placed = |device: &str| PlacedDevice::new(&project, &project.devices[device]);
+
+        let configured = placed("interface")
+            .ip_configuration(false, Some(true), IpConfigurationMode::Tool)
+            .expect("the interface's configuration is consistent")
+            .expect("the tool configures the interface");
+
+        assert_eq!(configured.routing_multicast_address, [224, 0, 23, 12]);
+        assert_eq!(configured.project_installation_id.encode(), 0);
+        assert_eq!(configured.additional_individual_addresses.len(), 1);
+        let security = configured.security.expect("the interface is secured");
+        assert_eq!(security.multicast_latency_tolerance_ms, 2000);
+        assert_eq!(security.sync_latency_fraction, 26);
+
+        // Its hardware decides: the same mask on hardware that is not
+        // IP-enabled, or loose XML of a twisted-pair mask, has no IP side.
+        let refused = placed("interface")
+            .ip_configuration(false, None, IpConfigurationMode::Tool)
+            .expect_err("a twisted-pair mask alone has no IP side");
+        assert!(refused.to_string().contains("has no KNX/IP side"));
+
+        // An interface the project says nothing of keeps its IP side.
+        assert!(matches!(placed("bare").ip_configuration(false, Some(true), IpConfigurationMode::Tool), Ok(None)));
+        assert!(placed("bare").ip_side_left(false, Some(true), &IpConfigurationMode::Tool));
+        assert!(!placed("interface").ip_side_left(false, Some(true), &IpConfigurationMode::Tool));
     }
 
     #[test]
