@@ -22,6 +22,7 @@ aes = { version = "0.8", default-features = false }
 subtle = { version = "2.6.1", default-features = false }
 x25519-dalek = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
 
 [dev-dependencies]
 quickcheck = "1"
@@ -44,3 +45,7 @@ usb-hid = []
 # message codecs are always compiled (they only need `aes` and get
 # dead-stripped when unused); only the ECDH/session-key module is gated.
 ip-secure = ["dep:x25519-dalek", "dep:sha2"]
+# KNX IP Secure password derivation (PBKDF2-HMAC-SHA256, 03_08_09):
+# the device authentication code (PID 92) and the user password hashes
+# (PID 93) from their texts. Hosts only; no device stores the texts.
+ip-secure-passwords = ["dep:pbkdf2", "dep:sha2"]

@@ -54,6 +54,7 @@ signing = [
     "dep:num-bigint-dig",
 ]
 knxkeys = [
+    "zweidraehte-proto/ip-secure-passwords",
     "dep:zweidraehte-util",
     "dep:aes",
     "dep:cbc",

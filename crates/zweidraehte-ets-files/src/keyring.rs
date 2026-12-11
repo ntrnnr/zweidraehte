@@ -519,26 +519,10 @@ fn hash_keyring_password(password: &str) -> [u8; 16] {
     out
 }
 
-/// Derive the 16-byte value stored in IP Parameter Object PID 92 from a
-/// project's Device Authentication Code text.
-pub fn derive_ip_device_authentication_code(value: &str) -> [u8; 16] {
-    let mut output = [0; 16];
-    pbkdf2::pbkdf2_hmac::<Sha256>(
-        value.as_bytes(),
-        b"device-authentication-code.1.secure.ip.knx.org",
-        65_536,
-        &mut output,
-    );
-    output
-}
-
-/// Derive one 16-byte IP Secure password-table element (PID 93) from
-/// the human password retained by an ETS keyring.
-pub fn derive_ip_user_password_hash(value: &str) -> [u8; 16] {
-    let mut output = [0; 16];
-    pbkdf2::pbkdf2_hmac::<Sha256>(value.as_bytes(), b"user-password.1.secure.ip.knx.org", 65_536, &mut output);
-    output
-}
+/// The IP Secure values a keyring's texts stand for.
+pub use zweidraehte_proto::crypto::ip_secure_password::{
+    derive_ip_device_authentication_code, derive_ip_user_password_hash,
+};
 
 fn created_iv(created: &str) -> [u8; 16] {
     let digest = Sha256::digest(created.as_bytes());

@@ -9,6 +9,9 @@
 //!
 //! [`session_key`] (feature `ip-secure`) adds the Curve25519 + SHA-256
 //! session-key agreement for the IP Secure handshake.
+//! [`ip_secure_password`] (feature `ip-secure-passwords`) derives the IP
+//! Secure device authentication code and user password hashes from their
+//! texts.
 //!
 //! # Algorithm Overview
 //!
@@ -27,6 +30,8 @@
 mod aes_util;
 pub mod ccm;
 pub mod ip_secure_ccm;
+#[cfg(feature = "ip-secure-passwords")]
+pub mod ip_secure_password;
 pub mod scf;
 #[cfg(feature = "ip-secure")]
 pub mod session_key;
