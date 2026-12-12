@@ -127,14 +127,15 @@ impl<D: DeviceManagement> Target<'_, D> {
 
     /// The routing APDU length the coupler behind `self` reports.
     ///
-    /// The TP1 line-coupler masks 0900, 0910, 0911 and 1900 pass standard
-    /// frames and are not asked. Any other coupler is asked for its mask's
-    /// routing-length resource (the router object's PID 58). One that does not
-    /// have it, or whose mask names none and which is asked `in_any_case`, is
-    /// asked for the device object's own APDU length instead; one that has
-    /// neither passes standard frames. A length outside 15..=254 is none.
+    /// A coupler without interface objects has no property to say a length
+    /// in. It passes standard frames and is not asked. Any other coupler is
+    /// asked for its mask's routing-length resource (the router object's
+    /// PID 58). One that does not have it, or whose mask names none and
+    /// which is asked `in_any_case`, is asked for the device object's own
+    /// APDU length instead; one that has neither passes standard frames. A
+    /// length outside 15..=254 is none.
     pub(super) async fn routing_apdu_length(&mut self, descriptor: u16, in_any_case: bool) -> AccessResult<u16> {
-        if matches!(descriptor, 0x0900 | 0x0910 | 0x0911 | 0x1900) {
+        if self.profile.is_coupler() && !self.profile.supports_interface_objects() {
             return Ok(STANDARD_APDU);
         }
 

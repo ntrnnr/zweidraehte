@@ -986,6 +986,51 @@ fn a_coupler_is_asked_once_and_for_all_not_once_a_task() {
 }
 
 #[test]
+fn a_coupler_without_interface_objects_is_not_asked_what_it_passes() {
+    // A coupler of firmware 1.1 on the way. Its Master Data here even names
+    // a routing length, and the device would answer 100.
+    let coupler_mask = format!(
+        r#"<MaskVersion Id="MV-0911" MaskVersion="2321" Name="Coupler 1.1" ManagementModel="Bcu1" MediumTypeRefId="MT-0">
+          <HawkConfigurationData><Resources>{ROUTING_LENGTH_RESOURCE}</Resources></HawkConfigurationData>
+        </MaskVersion></MaskVersions>"#
+    );
+    let xml = MASTER_DATA
+        .replace("{features}", "")
+        .replace("{resources}", ROUTING_LENGTH_RESOURCE)
+        .replace("</MaskVersions>", &coupler_mask);
+    let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+    let configured = device(&catalog);
+
+    let mut target = Fake::new(0x0012);
+    target.couplers.insert(LINE_COUPLER, (0x0911, HashMap::from([((0, 58), vec![0, 100])])));
+    target.max_apdu = 200;
+
+    let path = CommunicationPath { couplers: vec![path_coupler(LINE_COUPLER, Medium::Tp1, Medium::Tp1, true)] };
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::APPLICATION,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &path,
+        ip_routing: false,
+        local_address: None,
+    };
+    let outcome = block_on(load_device(
+        &mut target,
+        &mut NoNetwork,
+        request,
+        DeviceProgrammingState::default(),
+        &mut NoCallbacks,
+    ));
+    outcome.result.expect("the download completes");
+
+    // It passes standard frames, and no property was read to learn that.
+    assert_eq!(target.path_calls(), ["coupler 1.2.0 connect", "coupler 1.2.0 disconnect", "limit 15"]);
+    assert_eq!(outcome.coupler_lengths, [(LINE_COUPLER, 15)]);
+}
+
+#[test]
 fn a_loaded_coupler_reports_what_it_passes_on_to_the_devices_behind_it() {
     // The fixture as a coupler whose device object holds its routing
     // length, loaded at its own address.
