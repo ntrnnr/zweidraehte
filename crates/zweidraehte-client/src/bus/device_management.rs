@@ -51,6 +51,36 @@ enum Link {
     Connectionless,
 }
 
+/// The APDU lengths of one connection: what its frames may carry after the
+/// interface, the device and the couplers on the way, and how much of that
+/// the security envelope takes. What is left for a service is derived from
+/// both, so it cannot go stale when either changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConnectionApdu {
+    /// The longest APDU a frame of the connection carries, envelope included.
+    frame: u16,
+    /// The octets the security envelope adds to an APDU; zero when plain.
+    envelope: u16,
+}
+
+impl ConnectionApdu {
+    /// A plain connection of standard frames.
+    const SHORT: Self = Self { frame: SHORT_FRAME_APDU, envelope: 0 };
+
+    /// The longest APDU left for a service inside the envelope. At least the
+    /// standard length, which a device that accepts secured frames must
+    /// accept.
+    fn carried(self) -> u16 {
+        self.frame.saturating_sub(self.envelope).max(SHORT_FRAME_APDU)
+    }
+
+    /// Frames along a route carry at most `max_apdu`. Never below the
+    /// standard length.
+    fn narrow(&mut self, max_apdu: u16) {
+        self.frame = self.frame.min(max_apdu).max(SHORT_FRAME_APDU);
+    }
+}
+
 /// One device's management services on a bus.
 ///
 /// Holds at most one transport connection or connectionless session, opened
@@ -63,13 +93,9 @@ pub struct BusDeviceManagement<'a> {
     /// Credential pending synchronization. Requests use plaintext until
     /// `synchronize` installs the credential.
     securing: Option<LinkCredential>,
-    /// Maximum wrapped APDU size allowed by the interface, target and any known
-    /// coupler limits.
-    frame_apdu: u16,
-    /// Number of bytes the security envelope adds to an APDU.
-    envelope: u16,
-    /// Maximum service APDU size used when splitting transfers into frames.
-    max_apdu: u16,
+    /// What the connection's frames carry, and what of that is left for a
+    /// service.
+    apdu: ConnectionApdu,
     /// Address of the coupler currently being queried.
     coupler: Option<IndividualAddress>,
     /// Whether the device echoes written bytes, according to the last verify-mode
@@ -202,9 +228,7 @@ impl<'a> BusDeviceManagement<'a> {
             address,
             link: Link::Closed,
             securing: None,
-            frame_apdu: SHORT_FRAME_APDU,
-            envelope: 0,
-            max_apdu: SHORT_FRAME_APDU,
+            apdu: ConnectionApdu::SHORT,
             coupler: None,
             verify_mode: false,
             registration: None,
@@ -215,15 +239,8 @@ impl<'a> BusDeviceManagement<'a> {
     /// Maximum bytes per memory transfer in `space`, after applying frame and task
     /// limits.
     fn memory_chunk(&self, space: MemorySpace) -> usize {
-        let fitting = DeviceConnection::memory_payload(space, self.max_apdu).max(1);
+        let fitting = DeviceConnection::memory_payload(space, self.apdu.carried()).max(1);
         self.memory_service_limit.map_or(fitting, |limit| fitting.min(limit.max(1)))
-    }
-
-    /// Compute the service APDU limit after accounting for the security envelope.
-    /// Keep at least the standard APDU size, which a device supporting secured
-    /// frames must accept.
-    fn carried(&self) -> u16 {
-        self.frame_apdu.saturating_sub(self.envelope).max(SHORT_FRAME_APDU)
     }
 
     /// Negotiate the smaller of the interface and device APDU limits. The caller
@@ -455,9 +472,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
 
             self.link = Link::Connectionless;
             self.securing = credential.is_secure().then_some(under);
-            self.frame_apdu = SHORT_FRAME_APDU;
-            self.envelope = 0;
-            self.max_apdu = SHORT_FRAME_APDU;
+            self.apdu = ConnectionApdu::SHORT;
 
             if descriptor == DENIED_DESCRIPTOR && self.securing.is_some() {
                 self.synchronize().await?;
@@ -467,7 +482,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
                 descriptor = short(&network.device_descriptor_read(self.address, 0).await.map_err(link_error)?)?;
             }
 
-            return Ok(ConnectionFacts { descriptor, max_apdu: self.max_apdu });
+            return Ok(ConnectionFacts { descriptor, max_apdu: self.apdu.carried() });
         }
 
         let mut connection =
@@ -505,15 +520,15 @@ impl DeviceManagement for BusDeviceManagement<'_> {
             unreachable!("the link was connected above")
         };
 
-        self.frame_apdu = self.negotiate_apdu(&mut connection, descriptor, credential.is_secure()).await;
+        let frame = self.negotiate_apdu(&mut connection, descriptor, credential.is_secure()).await;
         self.link = Link::Connected(connection);
 
         // What the connection carries is reported as it will be once it
         // is secured, so that the facts hold for the whole connection.
-        self.envelope = if credential.is_secure() { secure::OVERHEAD as u16 } else { 0 };
-        self.max_apdu = self.carried();
+        let envelope = if credential.is_secure() { secure::OVERHEAD as u16 } else { 0 };
+        self.apdu = ConnectionApdu { frame, envelope };
 
-        Ok(ConnectionFacts { descriptor, max_apdu: self.max_apdu })
+        Ok(ConnectionFacts { descriptor, max_apdu: self.apdu.carried() })
     }
 
     async fn disconnect(&mut self) -> AccessResult<()> {
@@ -564,13 +579,12 @@ impl DeviceManagement for BusDeviceManagement<'_> {
     }
 
     fn envelope(&self) -> u16 {
-        self.envelope
+        self.apdu.envelope
     }
 
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
-        self.frame_apdu = self.frame_apdu.min(max_apdu).max(SHORT_FRAME_APDU);
-        self.max_apdu = self.carried();
-        self.max_apdu
+        self.apdu.narrow(max_apdu);
+        self.apdu.carried()
     }
 
     // TODO: read a coupler's property descriptions. Without them a
@@ -697,7 +711,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
                 .map_err(access_error);
         }
 
-        let per_frame = elements_per_frame(property, element_size, count, self.max_apdu).max(1);
+        let per_frame = elements_per_frame(property, element_size, count, self.apdu.carried()).max(1);
         let connection = self.connection()?;
 
         let mut data = Vec::new();
@@ -746,8 +760,11 @@ impl DeviceManagement for BusDeviceManagement<'_> {
             return Ok(());
         }
 
-        let per_frame =
-            if start == 0 { count } else { elements_per_frame(property, element_size, count, self.max_apdu).max(1) };
+        let per_frame = if start == 0 {
+            count
+        } else {
+            elements_per_frame(property, element_size, count, self.apdu.carried()).max(1)
+        };
 
         let connection = self.connection()?;
         let width = usize::from(element_size.max(1));
@@ -1104,6 +1121,31 @@ mod tests {
     }
 
     #[test]
+    fn a_service_gets_what_the_frames_carry_less_the_envelope() {
+        let envelope = secure::OVERHEAD as u16;
+
+        // A plain connection of long frames leaves them whole to a service.
+        let plain = ConnectionApdu { frame: 55, envelope: 0 };
+        assert_eq!(plain.carried(), 55);
+
+        // A secured one leaves what the envelope does not take.
+        let mut secured = ConnectionApdu { frame: 55, envelope };
+        assert_eq!(secured.carried(), 55 - envelope);
+
+        // A route that carries less narrows the frames; the envelope stays.
+        secured.narrow(40);
+        assert_eq!(secured, ConnectionApdu { frame: 40, envelope });
+        assert_eq!(secured.carried(), (40 - envelope).max(SHORT_FRAME_APDU));
+
+        // Neither the frames nor what a service gets fall below the
+        // standard length.
+        secured.narrow(10);
+        assert_eq!(secured.frame, SHORT_FRAME_APDU);
+        assert_eq!(secured.carried(), SHORT_FRAME_APDU);
+        assert_eq!(ConnectionApdu::SHORT.carried(), SHORT_FRAME_APDU);
+    }
+
+    #[test]
     fn frames_carry_what_a_short_apdu_holds() {
         assert_eq!(DeviceConnection::memory_payload(MemorySpace::Standard, 15), 12);
         assert_eq!(DeviceConnection::memory_payload(MemorySpace::Extended, 15), 10);
@@ -1186,25 +1228,29 @@ mod tests {
         let mut device = BusDeviceManagement::new(&bus, IndividualAddress::new(1, 1, 23));
 
         // A connection of long frames carries what fits them.
-        device.max_apdu = 55;
+        device.apdu = ConnectionApdu { frame: 55, envelope: 0 };
         let fitting = device.memory_chunk(MemorySpace::Standard);
 
         assert!(fitting > 12, "{fitting}");
 
         // Bounded, a service carries 12 octets by whichever memory
-        // service, and a connection whose frames take less is not widened.
+        // service.
         device.limit_memory_services(Some(12));
 
         assert_eq!(device.memory_chunk(MemorySpace::Standard), 12);
         assert_eq!(device.memory_chunk(MemorySpace::Extended), 12);
         assert_eq!(device.memory_chunk(MemorySpace::User), 12);
 
-        device.max_apdu = 10;
+        // A connection whose frames take less than the bound is not widened.
+        let short = DeviceConnection::memory_payload(MemorySpace::Standard, SHORT_FRAME_APDU);
+        device.limit_memory_services(Some(20));
+        device.apdu = ConnectionApdu::SHORT;
 
-        assert!(device.memory_chunk(MemorySpace::Standard) < 12);
+        assert!(short < 20, "{short}");
+        assert_eq!(device.memory_chunk(MemorySpace::Standard), short);
 
         // The bound is the task's to lift again.
-        device.max_apdu = 55;
+        device.apdu = ConnectionApdu { frame: 55, envelope: 0 };
         device.limit_memory_services(None);
 
         assert_eq!(device.memory_chunk(MemorySpace::Standard), fitting);
