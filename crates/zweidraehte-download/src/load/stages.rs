@@ -475,7 +475,6 @@ impl<'l, D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Loading<'_, '
 
         Ok(ApplicationStage {
             target,
-            descriptor: facts.descriptor,
             network: &mut *self.network,
             callbacks: &mut *self.callbacks,
             record: &mut *self.record,
@@ -493,8 +492,6 @@ impl<'l, D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Loading<'_, '
 /// now, and every stage and the procedure share its session.
 struct ApplicationStage<'s, 'l, D, N, C> {
     target: Target<'s, DeviceLink<'l, D>>,
-    /// The device descriptor the connection reported.
-    descriptor: u16,
     network: &'s mut N,
     callbacks: &'s mut C,
     record: &'s mut Record,
@@ -522,7 +519,7 @@ impl<D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> ApplicationStage<
             self.record.serial_reported(serial);
         }
 
-        if let Some(passes) = self.target.coupler_routing_apdu(self.descriptor).await {
+        if let Some(passes) = self.target.coupler_routing_apdu(&configured.quirks).await {
             self.target.device.report(configured.individual_address, passes);
         }
 

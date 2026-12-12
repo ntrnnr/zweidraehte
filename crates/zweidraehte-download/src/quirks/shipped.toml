@@ -223,3 +223,9 @@ id = "unacknowledged-frames-accepted"
 reason = "Devices running these programs act on frames the bus reports as not acknowledged."
 match = { programs = ["M-0009_A-2077-", "M-0009_A-2078-"] }
 quirks = [{ kind = "unacknowledged_frames_accepted" }]
+
+[[rule]]
+id = "routing-length-of-coupler-1-2"
+reason = "A Coupler 1.2 of manufacturer 0002h reports a routing length of 255 octets and passes 56."
+match = { mask = "MV-0912", reported_manufacturer = 0x0002 }
+quirks = [{ kind = "routing_length_overstated", reported = 255, passes = 56 }]

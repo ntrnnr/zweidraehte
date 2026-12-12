@@ -166,7 +166,7 @@ impl<D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Loading<'_, '_, D
         let identified = !reports_mac
             || target.read_resource(&crate::ResourceLocation::property(IP_OBJECT, 0, MAC_ADDRESS, 0), 6).await.is_ok();
 
-        if identified && let Some(passes) = target.coupler_routing_apdu(facts.descriptor).await {
+        if identified && let Some(passes) = target.coupler_routing_apdu(&request.device.quirks).await {
             target.device.report(request.device.individual_address, passes);
         }
 

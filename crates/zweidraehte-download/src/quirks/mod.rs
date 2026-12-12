@@ -95,6 +95,9 @@ pub enum Quirk {
     /// no acknowledgement for it: the device acts on frames it does not
     /// acknowledge.
     UnacknowledgedFramesAccepted,
+    /// A coupler that reports a routing APDU length of `reported` octets
+    /// passes `passes`.
+    RoutingLengthOverstated { reported: u16, passes: u16 },
 }
 
 // ================================================================================
@@ -184,6 +187,24 @@ impl Match {
             && holds(self.mask.as_deref(), subject.mask)
             && holds(self.reported_manufacturer, subject.reported_manufacturer)
     }
+
+    /// Whether the rule may still turn out to be about `subject`: nothing
+    /// known of it speaks against a criterion. What is not known yet
+    /// leaves the question open.
+    fn may_match(&self, subject: &Subject<'_>) -> bool {
+        /// A criterion holds unless the fact is known and differs.
+        fn open<T: PartialEq>(wanted: Option<T>, known: Option<T>) -> bool {
+            wanted.is_none() || known.is_none() || wanted == known
+        }
+        open(self.manufacturer, subject.manufacturer)
+            && open(self.application_number, subject.application_number)
+            && open(self.application_version, subject.application_version)
+            && self.programs.as_ref().is_none_or(|programs| {
+                subject.program.is_none_or(|program| programs.iter().any(|begin| program.starts_with(begin.as_str())))
+            })
+            && open(self.mask.as_deref(), subject.mask)
+            && open(self.reported_manufacturer, subject.reported_manufacturer)
+    }
 }
 
 // ================================================================================
@@ -272,6 +293,25 @@ impl QuirkCatalog {
         set
     }
 
+    /// The quirks the device `subject` describes may turn out to have
+    /// once more is known of it: those of every rule that nothing known
+    /// so far speaks against.
+    ///
+    /// A task asks this before it asks a device for a fact that only a
+    /// rule needs, so that a device no rule could be about is not asked.
+    pub fn candidates(&self, subject: &Subject<'_>) -> QuirkSet {
+        let mut set = QuirkSet::default();
+        for rule in self.rules.iter().filter(|rule| rule.devices.may_match(subject)) {
+            for quirk in &rule.quirks {
+                if !set.quirks.contains(quirk) {
+                    set.quirks.push(*quirk);
+                }
+            }
+        }
+
+        set
+    }
+
     /// Return the affected-device description from the first catalog rule that names
     /// `quirk`.
     pub fn reason(&self, quirk: Quirk) -> Option<&str> {
@@ -349,6 +389,22 @@ impl QuirkSet {
         })
     }
 
+    /// The length a coupler passes where it reports `reported` octets and
+    /// is known to overstate that length; asking is acting on it.
+    pub fn routing_length_passed(&self, reported: u16) -> Option<u16> {
+        let found = self.quirks.iter().find_map(|quirk| match quirk {
+            Quirk::RoutingLengthOverstated { reported: stated, passes } if *stated == reported => {
+                Some((*quirk, *passes))
+            }
+            _ => None,
+        });
+
+        found.map(|(quirk, passes)| {
+            self.note(quirk);
+            passes
+        })
+    }
+
     /// Take over the quirks of `more`, selected once more was known of the
     /// device. The log stays this set's.
     pub fn adopt(&mut self, more: &QuirkSet) {
@@ -405,6 +461,19 @@ mod tests {
         let unknown = Subject::of_product("something else", "MV-07B0");
         assert_eq!((unknown.manufacturer, unknown.application_number, unknown.application_version), (None, None, None));
         assert!(!catalog.select(&unknown).has(Quirk::StandardMemoryAfterFailedExtended));
+
+        // A rule about what a device reports is a candidate until the
+        // device has answered, and only for the devices it may be about.
+        let coupler = Subject { mask: Some("MV-0912"), ..Subject::default() };
+        assert_eq!(catalog.select(&coupler).routing_length_passed(255), None);
+        assert_eq!(catalog.candidates(&coupler).routing_length_passed(255), Some(56));
+        assert_eq!(catalog.candidates(&coupler).routing_length_passed(100), None);
+        assert_eq!(catalog.select(&coupler.reporting_manufacturer(0x0002)).routing_length_passed(255), Some(56));
+        assert_eq!(catalog.select(&coupler.reporting_manufacturer(0x0001)).routing_length_passed(255), None);
+        assert_eq!(catalog.candidates(&coupler.reporting_manufacturer(0x0001)).routing_length_passed(255), None);
+
+        let router = Subject { mask: Some("MV-091A"), ..Subject::default() };
+        assert_eq!(catalog.candidates(&router).routing_length_passed(255), None);
 
         // The two quirks of how a device is talked to on the bus.
         let has = |id: &str, quirk| catalog.select(&Subject::of_product(id, "MV-07B0")).has(quirk);

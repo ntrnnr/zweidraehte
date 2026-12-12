@@ -985,12 +985,14 @@ fn a_coupler_is_asked_once_and_for_all_not_once_a_task() {
     assert_eq!(outcome.coupler_lengths, [(SEGMENT_COUPLER, 60)]);
 }
 
-#[test]
-fn a_coupler_without_interface_objects_is_not_asked_what_it_passes() {
-    // A coupler of firmware 1.1 on the way. Its Master Data here even names
-    // a routing length, and the device would answer 100.
+/// Load the fixture device behind one coupler of another mask, whose
+/// Master Data names the routing length as a property of the device
+/// object and whose device object holds `properties`. Returns what the
+/// task asked of the coupler and bounded itself by, and the length it
+/// reports for the coupler.
+fn load_behind_coupler_of_mask(mask_id: &str, mask_number: u16, properties: &[(u16, &[u8])]) -> (Vec<String>, u16) {
     let coupler_mask = format!(
-        r#"<MaskVersion Id="MV-0911" MaskVersion="2321" Name="Coupler 1.1" ManagementModel="Bcu1" MediumTypeRefId="MT-0">
+        r#"<MaskVersion Id="{mask_id}" MaskVersion="{mask_number}" Name="Coupler" ManagementModel="Bcu1" MediumTypeRefId="MT-0">
           <HawkConfigurationData><Resources>{ROUTING_LENGTH_RESOURCE}</Resources></HawkConfigurationData>
         </MaskVersion></MaskVersions>"#
     );
@@ -1002,7 +1004,8 @@ fn a_coupler_without_interface_objects_is_not_asked_what_it_passes() {
     let configured = device(&catalog);
 
     let mut target = Fake::new(0x0012);
-    target.couplers.insert(LINE_COUPLER, (0x0911, HashMap::from([((0, 58), vec![0, 100])])));
+    let properties = properties.iter().map(|(pid, value)| ((0, *pid), value.to_vec())).collect();
+    target.couplers.insert(LINE_COUPLER, (mask_number, properties));
     target.max_apdu = 200;
 
     let path = CommunicationPath { couplers: vec![path_coupler(LINE_COUPLER, Medium::Tp1, Medium::Tp1, true)] };
@@ -1025,9 +1028,47 @@ fn a_coupler_without_interface_objects_is_not_asked_what_it_passes() {
     ));
     outcome.result.expect("the download completes");
 
-    // It passes standard frames, and no property was read to learn that.
-    assert_eq!(target.path_calls(), ["coupler 1.2.0 connect", "coupler 1.2.0 disconnect", "limit 15"]);
-    assert_eq!(outcome.coupler_lengths, [(LINE_COUPLER, 15)]);
+    let calls = target.path_calls().iter().map(|call| call.trim_start_matches("coupler 1.2.0 ").to_owned()).collect();
+    let [(coupler, length)] = outcome.coupler_lengths[..] else { panic!("one coupler is reported") };
+    assert_eq!(coupler, LINE_COUPLER);
+
+    (calls, length)
+}
+
+#[test]
+fn a_coupler_without_interface_objects_is_not_asked_what_it_passes() {
+    // A coupler of firmware 1.1 on the way. Its Master Data here even names
+    // a routing length, and the device would answer 100. It passes
+    // standard frames, and no property is read to learn that.
+    let (calls, length) = load_behind_coupler_of_mask("MV-0911", 0x0911, &[(58, &[0, 100])]);
+
+    assert_eq!(calls, ["connect", "disconnect", "limit 15"]);
+    assert_eq!(length, 15);
+}
+
+#[test]
+fn a_coupler_known_to_overstate_what_it_passes_is_taken_at_what_it_passes() {
+    // Coupler 1.2 of manufacturer 0002h reports 255 octets and passes 56.
+    // A coupler that reports 255 is asked who made it for that reason.
+    let (calls, length) = load_behind_coupler_of_mask("MV-0912", 0x0912, &[(58, &[0, 255]), (12, &[0, 2])]);
+    assert_eq!(calls, ["connect", "read 58", "read 12", "disconnect", "limit 56"]);
+    assert_eq!(length, 56);
+
+    // One of another manufacturer is taken at its word, and 255 octets is
+    // a length no frame has.
+    let (calls, length) = load_behind_coupler_of_mask("MV-0912", 0x0912, &[(58, &[0, 255]), (12, &[0, 1])]);
+    assert_eq!(calls, ["connect", "read 58", "read 12", "disconnect", "limit 15"]);
+    assert_eq!(length, 15);
+
+    // Any other length is the coupler's own, and nobody asks who made it.
+    let (calls, length) = load_behind_coupler_of_mask("MV-0912", 0x0912, &[(58, &[0, 100]), (12, &[0, 2])]);
+    assert_eq!(calls, ["connect", "read 58", "disconnect", "limit 100"]);
+    assert_eq!(length, 100);
+
+    // Nor is a coupler of another mask asked.
+    let (calls, length) = load_behind_coupler_of_mask("MV-091A", 0x091A, &[(58, &[0, 255]), (12, &[0, 2])]);
+    assert_eq!(calls, ["connect", "read 58", "disconnect", "limit 15"]);
+    assert_eq!(length, 15);
 }
 
 /// Build the fixture under another mask and management model. `product`

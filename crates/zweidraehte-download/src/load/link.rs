@@ -524,9 +524,12 @@ impl<'a, D: ToolAccess> DeviceLink<'a, D> {
         let mut session = Session::new(Credential::Plain);
         session.connected(facts);
 
+        // The rules about couplers are the ones the task's device came with.
+        let quirks = &self.request.device.quirks;
+
         let mut access = Coupler(&mut *self.inner);
         let mut target = Target::new(&mut access, profile, property_types, session);
-        target.routing_apdu_length(facts.descriptor, true).await
+        target.routing_apdu_length(quirks, true).await
     }
 }
 

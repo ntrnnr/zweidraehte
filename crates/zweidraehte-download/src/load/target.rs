@@ -16,6 +16,7 @@ use crate::interp::Target;
 use crate::location::AddressSpace;
 use crate::profile::{DeviceAccess, ResourceFlavour, ResourceName};
 use crate::provider::Device;
+use crate::quirks::{QuirkCatalog, Subject};
 
 /// The device object's manufacturer identifier and maximum APDU length.
 const MANUFACTURER_ID: u16 = 12;
@@ -134,7 +135,10 @@ impl<D: DeviceManagement> Target<'_, D> {
     /// which is asked `in_any_case`, is asked for the device object's own
     /// APDU length instead; one that has neither passes standard frames. A
     /// length outside 15..=254 is none.
-    pub(super) async fn routing_apdu_length(&mut self, descriptor: u16, in_any_case: bool) -> AccessResult<u16> {
+    ///
+    /// A coupler that `quirks` knows to pass another length than it
+    /// reports is taken at what it passes.
+    pub(super) async fn routing_apdu_length(&mut self, quirks: &QuirkCatalog, in_any_case: bool) -> AccessResult<u16> {
         if self.profile.is_coupler() && !self.profile.supports_interface_objects() {
             return Ok(STANDARD_APDU);
         }
@@ -173,13 +177,22 @@ impl<D: DeviceManagement> Target<'_, D> {
             [] => STANDARD_APDU,
         };
 
-        // Line couplers of mask 0912 from manufacturer 0002 report 255 and
-        // pass 56 octets.
-        if length == 255 && descriptor == 0x0912 {
+        // Some couplers are known to report another length than they pass.
+        // Which ones is told by their mask and by who made them, so a coupler
+        // that such a rule may be about is asked for its manufacturer.
+        // TODO: report the quirk as applied. The quirks asked here are the
+        // coupler's, which may not be the device the task reports on.
+        let coupler = Subject { mask: Some(self.profile.mask_id()), ..Subject::default() };
+
+        if quirks.candidates(&coupler).routing_length_passed(length).is_some() {
             let manufacturer = self.device.read_property(ObjectSelector::Index(0), MANUFACTURER_ID, 1, 1, 2).await;
 
-            if matches!(manufacturer.as_deref(), Ok([0, 2])) {
-                length = 56;
+            if let Ok([high, low]) = manufacturer.as_deref() {
+                let coupler = coupler.reporting_manufacturer(u16::from_be_bytes([*high, *low]));
+
+                if let Some(passes) = quirks.select(&coupler).routing_length_passed(length) {
+                    length = passes;
+                }
             }
         }
 
@@ -194,12 +207,12 @@ impl<D: DeviceManagement> Target<'_, D> {
     /// The answer is kept for the tasks that pass this coupler on their way to
     /// another device. Nothing of this load depends on it, so a failed read is
     /// not the load's: it leaves what was known before.
-    pub(super) async fn coupler_routing_apdu(&mut self, descriptor: u16) -> Option<u16> {
+    pub(super) async fn coupler_routing_apdu(&mut self, quirks: &QuirkCatalog) -> Option<u16> {
         if !self.profile.is_coupler() {
             return None;
         }
 
-        self.routing_apdu_length(descriptor, true).await.ok()
+        self.routing_apdu_length(quirks, true).await.ok()
     }
 
     /// The pre-download checks' reads, in order: the manufacturer, the current
