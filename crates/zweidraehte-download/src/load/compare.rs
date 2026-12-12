@@ -26,7 +26,6 @@ use crate::build::{BuildInput, OnlineFacts};
 use crate::interp::{OctetDifference, Session, differing_octets};
 use crate::profile::{DeviceAccess, ResourceName};
 use crate::provider::{Application, Device};
-use crate::state::DeviceProgrammingState;
 use crate::{DownloadOptions, Image, ImageRange, ResourceLocation};
 use core::fmt;
 use zweidraehte_ets_files::MasterData;
@@ -233,29 +232,17 @@ impl DeviceTask for Compare {
         record: &mut Record,
     ) -> Result<Comparison, LoadError> {
         let request = link.request();
-        let mut learned = None;
-        let compared = compare(link, request, record.state(), &mut learned).await;
-
-        // The width is the caller's to keep even where the comparison
-        // failed after the device said it.
-        if let Some(size) = learned {
-            record.association_entries(size);
-        }
-
-        compared
+        compare(link, request, record).await
     }
 }
 
-/// `learned` takes the device's association entry width once it said it,
-/// for the caller to keep even where the comparison fails later.
 async fn compare<D: ToolAccess>(
     device: &mut link::DeviceLink<'_, D>,
     request: TaskRequest<'_>,
-    state: &DeviceProgrammingState,
-    learned: &mut Option<u8>,
+    record: &mut Record,
 ) -> Result<Comparison, LoadError> {
     // A device left with a tool key is read securely under it.
-    let session = Session::of(request.device, state.credential()).at(request.device.individual_address);
+    let session = Session::of(request.device, record.state().credential()).at(request.device.individual_address);
 
     let mut target = match device.open(session).await {
         Ok(target) => target,
@@ -273,8 +260,12 @@ async fn compare<D: ToolAccess>(
     // The width of the device's association entries is asked before
     // anything else, as a load asks it: what is built for the device
     // depends on it.
+    // The record keeps the width as soon as the device says it, even where
+    // the comparison fails later.
     let association_entry_size = target.association_entry_size().await?;
-    *learned = association_entry_size;
+    if let Some(size) = association_entry_size {
+        record.association_entries(size);
+    }
 
     // The device answered where the project has it.
     let mut comparison =

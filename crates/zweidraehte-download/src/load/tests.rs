@@ -293,6 +293,10 @@ struct Fake {
     unanswered_connections: usize,
     /// Number of upcoming fast-reception commands that should receive no response.
     asleep: usize,
+    /// How many more property and memory reads the device answers before
+    /// failing them as a lost connection would; `None` answers every read.
+    /// Describing a property is no read.
+    reads_left: Option<usize>,
     /// Whether the simulated media couplers support RF Multi frame-selection
     /// commands.
     rf_multi_couplers: bool,
@@ -338,6 +342,7 @@ impl Fake {
             absent: false,
             unanswered_connections: 0,
             asleep: 0,
+            reads_left: None,
             rf_multi_couplers: false,
             open: false,
             max_apdu: 15,
@@ -459,6 +464,13 @@ impl DeviceManagement for Fake {
         self.extended.push(extended);
         self.calls.push(format!("read {address:#x} {count}"));
 
+        if let Some(left) = self.reads_left.as_mut() {
+            if *left == 0 {
+                return Err(AccessError::new(AccessErrorKind::Failed, "connection lost"));
+            }
+            *left -= 1;
+        }
+
         if extended && self.no_extended_memory {
             return Err(AccessError::new(AccessErrorKind::Failed, "no extended memory service"));
         }
@@ -507,6 +519,13 @@ impl DeviceManagement for Fake {
         element_size: u16,
     ) -> AccessResult<Vec<u8>> {
         self.calls.push(format!("read {object:?} pid {pid}"));
+
+        if let Some(left) = self.reads_left.as_mut() {
+            if *left == 0 {
+                return Err(AccessError::new(AccessErrorKind::Failed, "connection lost"));
+            }
+            *left -= 1;
+        }
 
         let ObjectSelector::Index(index) = object else { return Err(unavailable(format!("{object:?}"))) };
 
@@ -4940,6 +4959,40 @@ fn a_system_b_device_nobody_asked_is_built_with_the_narrow_rows() {
     // A device that was asked and did not say gets no table.
     let unknown = build(OnlineFacts { association_entry_size_asked: true, ..Default::default() });
     assert!(matches!(unknown, Err(crate::BuildError::Unsupported(_))), "{unknown:?}");
+}
+
+/// A comparison asks the width of the association rows before anything
+/// else. What the device said is the project's to keep even where the
+/// comparison fails afterwards.
+#[test]
+fn a_comparison_that_fails_keeps_the_association_width_the_device_said() {
+    const ASSOCIATIONS: &str = r#"<Resource Name="GroupAssociationTable" Access="remote">
+      <Location AddressSpace="RelativeMemory" InterfaceObjectRef="2" PropertyID="7" StartAddress="0"/>
+      <ResourceType Length="2" Flavour="AssociationTable_SystemB"/>
+      <AccessRights Read="Runtime" Write="Configuration"/></Resource>"#;
+
+    let xml = MASTER_DATA
+        .replace("{features}", "")
+        .replace("{resources}", &format!("{ASSOCIATIONS}{PARTIAL_RESOURCES}"))
+        .replace(r#"ManagementModel="Bcu1""#, r#"ManagementModel="SystemB""#);
+    let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+    let configured = parameterized(&catalog, "");
+
+    // The device holds the configured program, and the table property of
+    // its association object is four octets wide. It answers the reads
+    // that find the program, then no more.
+    let mut target = loaded_with(1, PROGRAM);
+    target.properties.insert((2, 23), vec![0; 4]);
+    target.reads_left = Some(2);
+
+    let outcome = block_on(compare_device(
+        &mut target,
+        CompareRequest::new(&configured, &catalog, &DIRECT),
+        &DeviceProgrammingState::default(),
+    ));
+
+    assert!(outcome.result.is_err(), "{:?}", outcome.result);
+    assert_eq!(outcome.state.association_entry_size, Some(4));
 }
 
 /// The full procedure built for the fixture program on a new-style `0x0912`
