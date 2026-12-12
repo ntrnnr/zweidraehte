@@ -16,7 +16,7 @@ use super::expand::{expand, hex};
 use super::{BuildError, Builder, control};
 use crate::access::AccessErrorKind;
 use crate::procedure::{Control, InternalAction, Procedure, ToleranceScope, select_mask_procedure};
-use crate::profile::{ManagementModel, ProcedureKind, ResourceName};
+use crate::profile::{ProcedureKind, ResourceName};
 use crate::provider::Application;
 use crate::{AppliesTo, DownloadOptions};
 
@@ -399,20 +399,21 @@ impl Builder<'_> {
             });
         }
 
-        // System 7: the first application owns state machines 1 to 3, the second
-        // state machine 4. Without a second application the first keeps its
-        // `Unload` of state machine 4.
-        if self.profile().management_model() == ManagementModel::BimM112
+        // Where a second application has a load state machine of its own, each
+        // program's procedure keeps the machines of its program: the first
+        // all but that one, the second that one and those behind it. Without
+        // a second application the first keeps its `Unload` of the machine.
+        if let Some(second_machine) = self.profile().second_program_machine()
             && !self.input.device.quirks_of(application).has(crate::Quirk::KeepControlsOfEveryLoadStateMachine)
         {
             let has_second = self.second().is_some();
             controls.retain(|record| {
-                let Some(machine) = system7_state_machine(record) else { return true };
+                let Some(machine) = state_machine(record) else { return true };
 
                 if second {
-                    machine >= 4
+                    machine >= second_machine
                 } else {
-                    machine != 4 || (!has_second && matches!(record, LoadControl::LdCtrlUnload(_)))
+                    machine != second_machine || (!has_second && matches!(record, LoadControl::LdCtrlUnload(_)))
                 }
             });
         }
@@ -420,7 +421,7 @@ impl Builder<'_> {
 }
 
 /// The load state machine an indexed load-state control addresses.
-fn system7_state_machine(record: &LoadControl) -> Option<u8> {
+fn state_machine(record: &LoadControl) -> Option<u8> {
     match record {
         LoadControl::LdCtrlLoad(value) => value.lsm_idx,
         LoadControl::LdCtrlUnload(value) => value.lsm_idx,

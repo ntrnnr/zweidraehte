@@ -105,6 +105,26 @@ pub(super) struct Family {
     /// means where it names object 3. Programs made for an earlier system
     /// name the application object by the index it had there.
     pub legacy_application_object: Option<u8>,
+
+    /// The load state machine of a second application program, where each
+    /// program's own procedure may only drive its program's machines. The
+    /// first program's keeps every other machine, the second's this one
+    /// and those behind it. Without a second program the first still
+    /// unloads this machine.
+    pub second_program_machine: Option<u8>,
+
+    /// The lowest load state machine at which a task segment announces
+    /// the first application program. It does so up to machine 3; machine
+    /// 4 announces a second program.
+    pub lowest_program_machine: u8,
+
+    /// Where the PEI type lies when Master Data names no place for it.
+    pub pei_type: Option<ResourceLocation>,
+
+    /// Whether an image is built for simple management where Master Data
+    /// leaves the management style to the device and the product loads by
+    /// the mask's default procedure.
+    pub simple_management_by_default: bool,
 }
 
 /// A page of EEPROM that the device guards by a checksum, up to a limit
@@ -153,6 +173,10 @@ impl Family {
         fixed_memory: &[],
         second_program_object: None,
         legacy_application_object: None,
+        second_program_machine: None,
+        lowest_program_machine: 1,
+        pei_type: None,
+        simple_management_by_default: false,
     };
 
     /// BCU 1, System 1: masks 0010h to 0013h and their power-line
@@ -179,12 +203,35 @@ impl Family {
 
     /// BCU 2, System 2: masks 0020h, 0021h and 0025h. It keeps the address
     /// table where a BCU 1 has it.
-    pub(super) const BCU_2: Self = Self { name: "BCU 2", individual_address: Some(0x117), ..Self::COMMON };
+    ///
+    /// A BCU 2 can be managed like a BCU 1 or by load state machines, and
+    /// is loaded the first way by its mask's default procedure. A task
+    /// segment may announce its program at machine 0 as well.
+    pub(super) const BCU_2: Self = Self {
+        name: "BCU 2",
+        individual_address: Some(0x117),
+        lowest_program_machine: 0,
+        simple_management_by_default: true,
+        ..Self::COMMON
+    };
+
+    /// Where a BIM M112 keeps its PEI type: property 16 of the application
+    /// object.
+    const BIM_M112_PEI_TYPE: ResourceLocation = ResourceLocation::system_property(3, 16, 0);
 
     /// BIM M112, System 7: masks 0701h and 0705h, and 2705h and 5705h on RF
     /// and KNX IP. Its address table starts at 4000h, the individual
     /// address behind its length.
-    pub(super) const SYSTEM_7: Self = Self { name: "System 7", individual_address: Some(0x4001), ..Self::COMMON };
+    ///
+    /// Its application program has load state machines 1 to 3, a second
+    /// one machine 4.
+    pub(super) const SYSTEM_7: Self = Self {
+        name: "System 7",
+        individual_address: Some(0x4001),
+        second_program_machine: Some(4),
+        pei_type: Some(Self::BIM_M112_PEI_TYPE),
+        ..Self::COMMON
+    };
 
     /// The first BIM M112 mask, 0700h. It has no property services yet,
     /// and still numbers its load state machines like the object types
@@ -242,8 +289,15 @@ impl Family {
     pub(super) const COUPLER_LATER: Self = Self { name: "Coupler", ..Self::COMMON };
 
     /// The media coupler between twisted pair and power line: mask 1900h.
-    pub(super) const MEDIA_COUPLER_PL: Self =
-        Self { name: "Media Coupler PL-TP", interface_objects: false, ..Self::COMMON };
+    /// It is managed like a BIM M112 and its programs are laid out like
+    /// one's.
+    pub(super) const MEDIA_COUPLER_PL: Self = Self {
+        name: "Media Coupler PL-TP",
+        interface_objects: false,
+        second_program_machine: Some(4),
+        pei_type: Some(Self::BIM_M112_PEI_TYPE),
+        ..Self::COMMON
+    };
 
     /// The media coupler between twisted pair and RF: mask 2920h. It is
     /// managed like a System B device and has a router object for each

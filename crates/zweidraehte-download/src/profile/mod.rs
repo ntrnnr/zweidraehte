@@ -584,6 +584,24 @@ impl DeviceProfile {
         self.family.legacy_application_object
     }
 
+    /// The load state machine of a second application program, where each
+    /// program's own procedure may only drive its program's machines.
+    pub(crate) fn second_program_machine(&self) -> Option<u8> {
+        self.family.second_program_machine
+    }
+
+    /// The lowest load state machine at which a task segment announces the
+    /// first application program.
+    pub(crate) fn lowest_program_machine(&self) -> u8 {
+        self.family.lowest_program_machine
+    }
+
+    /// Where the family keeps the PEI type, for a mask whose Master Data
+    /// names no place for it.
+    pub(crate) fn pei_type_location(&self) -> Option<ResourceLocation> {
+        self.family.pei_type
+    }
+
     // ====================================================================
     // Interface objects and memory
     // ====================================================================
@@ -652,10 +670,11 @@ impl DeviceProfile {
     /// The management style an image is built for.
     ///
     /// A constant `ManagementStyle` resource decides (1 means simple, any
-    /// other value load state machines). Without one, a BCU2 product using
-    /// the mask's default procedure is built for simple management; every
-    /// other device for load state machines. Executing on a live device can
-    /// still observe a different style; this is the build-time rule.
+    /// other value load state machines). Without one, a product using the
+    /// mask's default procedure is built for simple management where its
+    /// family is loaded that way by default (a BCU 2); every other device
+    /// for load state machines. Executing on a live device can still
+    /// observe a different style; this is the build-time rule.
     pub fn build_management_style(&self, access: DeviceAccess, style: LoadProcedureStyle) -> ManagementStyle {
         if let Some(resource) = self.resource(ResourceName::ManagementStyle, access, None)
             && let Some(location) = resource.location
@@ -664,7 +683,7 @@ impl DeviceProfile {
             return if location.start() != 1 { ManagementStyle::LoadStateMachine } else { ManagementStyle::Simple };
         }
 
-        if self.management_model == ManagementModel::Bcu2 && style == LoadProcedureStyle::Default {
+        if self.family.simple_management_by_default && style == LoadProcedureStyle::Default {
             ManagementStyle::Simple
         } else {
             ManagementStyle::LoadStateMachine

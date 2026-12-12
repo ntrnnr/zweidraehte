@@ -1200,6 +1200,108 @@ fn a_legacy_comparison_of_the_application_identifier_names_its_property_and_obje
 }
 
 #[test]
+fn a_program_keeps_the_load_state_machines_that_are_its_own() {
+    // A first program's procedure that also drives machine 4, which on a
+    // System 7 device belongs to a second program. The fixture has none.
+    let controls = r#"<LdCtrlConnect />
+        <LdCtrlUnload LsmIdx="3" />
+        <LdCtrlUnload LsmIdx="4" />
+        <LdCtrlLoadCompleted LsmIdx="3" />
+        <LdCtrlLoadCompleted LsmIdx="4" />
+        <LdCtrlDisconnect />"#;
+    let whole = ["LdCtrlConnect", "unload 3", "unload 4", "completed 3", "completed 4", "LdCtrlDisconnect"];
+
+    // Without a second program the first still unloads its machine, and
+    // does nothing else with it.
+    let own = ["LdCtrlConnect", "unload 3", "unload 4", "completed 3", "LdCtrlDisconnect"];
+
+    for (mask_id, number, model, split) in [
+        ("MV-0705", 0x0705, "BimM112", true),
+        ("MV-1900", 0x1900, "BimM112", true),
+        ("MV-07B0", 0x07B0, "SystemB", false),
+        ("MV-0020", 0x0020, "Bcu2", false),
+        ("MV-0012", 0x0012, "Bcu1", false),
+    ] {
+        let procedure = procedure_under_mask(mask_id, number, model, DownloadOptions::PARAMETERS, controls);
+
+        assert_eq!(procedure, if split { &own[..] } else { &whole[..] }, "{mask_id}");
+    }
+}
+
+/// A full download of the fixture under another mask, as a program of PEI
+/// type 7 that brings a procedure with a write of system property 3/16
+/// and task segments at machines 0, 3 and 4.
+fn build_with_task_segments(mask_id: &str, mask_number: u16, model: &str) -> crate::Build {
+    let procedure = r#"<LoadProcedures><LoadProcedure><LdCtrlConnect />
+        <LdCtrlDeclarePropDesc ObjIdx="3" PropId="16" PropType="PDT_UNSIGNED_CHAR" MaxElements="1"
+            ReadAccess="0" WriteAccess="0" Writable="true" />
+        <LdCtrlWriteProp ObjIdx="3" PropId="16" StartElement="1" Count="1" Verify="false" />
+        <LdCtrlTaskSegment LsmIdx="0" Address="256" />
+        <LdCtrlTaskSegment LsmIdx="3" Address="256" />
+        <LdCtrlTaskSegment LsmIdx="4" Address="256" />
+        <LdCtrlDisconnect /></LoadProcedure></LoadProcedures>
+        <AssociationTable CodeSegment="M-00FA_A-0001-01-0000_AS-100" Offset="0" MaxEntries="1" />"#;
+
+    build_under_mask(mask_id, mask_number, model, DownloadOptions::APPLICATION, |product| {
+        product
+            .replace("DefaultProcedure", "ProductProcedure")
+            .replace(r#"PeiType="0""#, r#"PeiType="7""#)
+            .replace("{options}", procedure)
+    })
+}
+
+#[test]
+fn a_task_segment_announces_the_program_whose_machine_it_names() {
+    // The PEI type each task segment announces, by its machine: 7 where
+    // the segment is the first program's, 0 where it is nobody's.
+    for (mask_id, number, model, announced) in [
+        // Machines 1 to 3 are the first program's.
+        ("MV-0012", 0x0012, "Bcu1", vec![(0, 0), (3, 7), (4, 0)]),
+        ("MV-07B0", 0x07B0, "SystemB", vec![(0, 0), (3, 7), (4, 0)]),
+        // A BCU 2 also announces it at machine 0.
+        ("MV-0020", 0x0020, "Bcu2", vec![(0, 7), (3, 7), (4, 0)]),
+        // On System 7 the segment at machine 4 is not the first program's
+        // to bring.
+        ("MV-0705", 0x0705, "BimM112", vec![(0, 0), (3, 7)]),
+    ] {
+        let procedure = build_with_task_segments(mask_id, number, model).procedure.expect("the product brings one");
+        let found: Vec<(u8, u8)> = procedure
+            .controls()
+            .iter()
+            .filter_map(|control| match control.as_record() {
+                Some(LoadControl::LdCtrlTaskSegment(task)) => {
+                    Some((task.lsm_idx?, control.task_identity().expect("a task segment has an identity").pei_type))
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(found, announced, "{mask_id}");
+    }
+}
+
+#[test]
+fn the_pei_type_goes_where_the_family_keeps_it_when_the_mask_names_no_place() {
+    // The fixture mask names no place for the PEI type. A System 7 device
+    // keeps it in property 16 of object 3, which the image holds as the
+    // application's.
+    let location = crate::ResourceLocation::app_property(2, 16, 0);
+
+    for (mask_id, number, model, held) in [
+        ("MV-0705", 0x0705, "BimM112", 7),
+        ("MV-1900", 0x1900, "BimM112", 7),
+        ("MV-07B0", 0x07B0, "SystemB", 0),
+        ("MV-0020", 0x0020, "Bcu2", 0),
+        ("MV-0012", 0x0012, "Bcu1", 0),
+    ] {
+        let image = build_with_task_segments(mask_id, number, model).image.expect("a full download builds an image");
+        let segment = image.get(image.find(&location).expect("the written property has a segment")).expect("found");
+
+        assert_eq!(segment.data(), [held], "{mask_id}");
+    }
+}
+
+#[test]
 fn an_application_download_leaves_the_individual_address_in_the_image_alone() {
     // The address is programmed on its own. Where a family keeps it in
     // the memory a program's segment covers, its two octets are not sent.

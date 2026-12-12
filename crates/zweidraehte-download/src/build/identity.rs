@@ -5,7 +5,7 @@ use zweidraehte_ets_files::schema::LoadControl;
 use super::{BuildError, Builder};
 use crate::location::{AddressSpace, ResourceLocation};
 use crate::procedure::Cursor;
-use crate::profile::{DeviceProfile, ManagementModel, ManagementStyle, ResourceName};
+use crate::profile::{DeviceProfile, ManagementStyle, ResourceName};
 use crate::provider::Application;
 
 impl Builder<'_> {
@@ -47,11 +47,11 @@ enum Slot {
 }
 
 impl Slot {
-    /// Whether a task segment at `machine` announces this slot's program.
-    fn owns(self, machine: Option<u8>, bcu2: bool) -> bool {
+    /// Whether a task segment at `machine` announces this slot's program:
+    /// the first from machine `lowest` to 3, the second at machine 4.
+    fn owns(self, machine: Option<u8>, lowest: u8) -> bool {
         match (self, machine) {
-            (Slot::First, Some(1..=3)) => true,
-            (Slot::First, Some(machine)) => bcu2 && machine <= 3,
+            (Slot::First, Some(machine)) => (lowest..=3).contains(&machine),
             (Slot::Second, Some(4)) => true,
             _ => false,
         }
@@ -66,7 +66,7 @@ impl Builder<'_> {
             return Ok(());
         }
 
-        let bcu2 = self.profile().management_model() == ManagementModel::Bcu2;
+        let lowest_machine = self.profile().lowest_program_machine();
         let lsm_style = self.style == ManagementStyle::LoadStateMachine;
         let full = self.full();
 
@@ -176,7 +176,7 @@ impl Builder<'_> {
             while index < procedure.len() {
                 let cursor = Cursor::at(index);
                 let control = procedure.get_mut(cursor).expect("index is in range");
-                let owned = matches!(control.as_record(), Some(LoadControl::LdCtrlTaskSegment(task)) if slot.owns(task.lsm_idx, bcu2));
+                let owned = matches!(control.as_record(), Some(LoadControl::LdCtrlTaskSegment(task)) if slot.owns(task.lsm_idx, lowest_machine));
 
                 if owned {
                     if application.is_some() {
@@ -231,10 +231,8 @@ impl Builder<'_> {
                 .then(|| profile.resource(ResourceName::ApplicationPeiType, access, Some(ManagementStyle::Simple)))
                 .flatten()
         });
-        let location = resource.and_then(|resource| resource.image_or_access_location()).or_else(|| {
-            (profile.management_model() == ManagementModel::BimM112)
-                .then(|| ResourceLocation::system_property(3, 16, 0))
-        });
+        let location =
+            resource.and_then(|resource| resource.image_or_access_location()).or_else(|| profile.pei_type_location());
 
         if self.full()
             && let Some(location) = location
@@ -248,7 +246,7 @@ impl Builder<'_> {
         }
 
         let lsm_style = self.style == ManagementStyle::LoadStateMachine;
-        let bcu2 = profile.management_model() == ManagementModel::Bcu2;
+        let lowest_machine = profile.lowest_program_machine();
 
         let peis = [
             (Slot::First, Some(self.first().identity.pei_type)),
@@ -264,7 +262,7 @@ impl Builder<'_> {
 
             for (slot, pei) in peis {
                 if let Some(pei) = pei
-                    && slot.owns(machine, bcu2)
+                    && slot.owns(machine, lowest_machine)
                     && let Some(identity) = control.task_identity_mut()
                 {
                     identity.pei_type = if lsm_style { pei } else { 1 };
