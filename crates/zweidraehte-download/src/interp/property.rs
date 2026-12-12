@@ -702,21 +702,13 @@ impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
 // Filter table clear by memory
 // ================================================================================
 
-/// The cell of a coupler's filter memory that asks for a cleared table and
-/// reports one: a coupler that restarts with [`CLEAR_REQUESTED`] there
-/// clears its filter table and leaves [`CLEARED`].
-const FILTER_TABLE_STATE: u32 = 0x0424;
+/// What the cell of a coupler's filter memory holds that asks for a
+/// cleared table and reports one: a coupler that restarts with
+/// [`CLEAR_REQUESTED`] there clears its filter table and leaves
+/// [`CLEARED`].
 const CLEAR_REQUESTED: u8 = 0xFF;
 const CLEARED: u8 = 0x02;
 const IDLE: u8 = 0x00;
-/// The cells of a coupler's standard memory that hold its mode, its error
-/// flags and its configuration. Every coupler that clears its table this
-/// way keeps them there, also one whose mask names no resource for them;
-/// the masks that do (`LcMode`, `LcError`, `LcConfig` of 0911h) name
-/// these addresses.
-const COUPLER_MODE: u32 = 0x0119;
-const COUPLER_ERROR: u32 = 0x011A;
-const COUPLER_CONFIGURATION: u32 = 0x011B;
 /// The bit of the coupler's mode that says its filter table is valid.
 const FILTER_TABLE_VALID: u8 = 0x01;
 /// The shortest wait for a coupler that restarts to clear its table.
@@ -742,6 +734,12 @@ impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
             return Ok(());
         }
 
+        // Where the coupler keeps its mode, its settings and the request is
+        // its family's to say.
+        let Some(cells) = self.target.profile.coupler_memory() else {
+            return Err(Failure::unsupported("a filter table clear by memory on a device without coupler memory"));
+        };
+
         // TODO: an IP router loaded through itself (its own tunnel, a direct
         // connection, routing) needs longer to come back, and connects that
         // are tried again for a minute.
@@ -749,24 +747,25 @@ impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
 
         // First, the configuration to keep, the table declared invalid, and
         // the request itself.
-        let saved = self.target.read_memory(MemorySpace::Standard, COUPLER_CONFIGURATION, 1).await?[0];
+        let saved = self.target.read_memory(MemorySpace::Standard, cells.configuration, 1).await?[0];
 
         self.write_memory(
             MemorySpace::Standard,
-            COUPLER_MODE,
+            cells.mode,
             &[!FILTER_TABLE_VALID],
             Some(&[FILTER_TABLE_VALID]),
             Policy::Verify,
         )
         .await?;
-        self.write_memory(MemorySpace::LcFilter, FILTER_TABLE_STATE, &[CLEAR_REQUESTED], None, Policy::Verify).await?;
+        self.write_memory(MemorySpace::LcFilter, cells.filter_table_state, &[CLEAR_REQUESTED], None, Policy::Verify)
+            .await?;
 
         // The coupler clears its table while it restarts.
         self.target.device.restart().await?;
         self.target.restarting(restart_seconds).await?;
         self.target.connect().await?;
 
-        let state = self.target.read_memory(MemorySpace::LcFilter, FILTER_TABLE_STATE, 1).await?[0];
+        let state = self.target.read_memory(MemorySpace::LcFilter, cells.filter_table_state, 1).await?[0];
         if state != CLEARED {
             // TODO: a coupler that does not clear its table by itself is first
             // given a configuration program that does, which differs by mask.
@@ -775,13 +774,13 @@ impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
             )));
         }
 
-        self.write_memory(MemorySpace::LcFilter, FILTER_TABLE_STATE, &[IDLE], None, Policy::Verify).await?;
+        self.write_memory(MemorySpace::LcFilter, cells.filter_table_state, &[IDLE], None, Policy::Verify).await?;
 
         // Then, the configuration it had, where the restart changed it.
-        let current = self.target.read_memory(MemorySpace::Standard, COUPLER_CONFIGURATION, 1).await?[0];
+        let current = self.target.read_memory(MemorySpace::Standard, cells.configuration, 1).await?[0];
 
         if current != saved {
-            for (address, value) in [(COUPLER_CONFIGURATION, saved), (COUPLER_ERROR, 0xFF)] {
+            for (address, value) in [(cells.configuration, saved), (cells.error, 0xFF)] {
                 self.write_memory(MemorySpace::Standard, address, &[value], None, Policy::Verify).await?;
                 self.write_memory(MemorySpace::LcSlave, address, &[value], None, Policy::Verify).await?;
             }

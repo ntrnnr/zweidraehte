@@ -216,6 +216,28 @@ pub(super) struct Family {
     /// place, so a download that writes group communication is refused
     /// for it.
     pub association_segment_required: bool,
+
+    /// Where a coupler keeps its settings in memory. A coupler with them
+    /// clears its filter table as it restarts, when asked to there.
+    pub coupler_memory: Option<CouplerMemory>,
+}
+
+/// The cells of a coupler's memory that hold its settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CouplerMemory {
+    /// The coupler's mode, in standard memory. Bit 0 says that its filter
+    /// table is valid.
+    pub mode: u32,
+    /// Its error flags, in standard memory.
+    pub error: u32,
+    /// How it routes frames by their destination address, in standard
+    /// memory.
+    pub configuration: u32,
+    /// How it routes group telegrams, in standard memory.
+    pub group_configuration: u32,
+    /// The cell of its filter memory that asks for a cleared filter table
+    /// and reports one.
+    pub filter_table_state: u32,
 }
 
 /// A page of EEPROM that the device guards by a checksum, up to a limit
@@ -271,6 +293,7 @@ impl Family {
         legacy_configuration: None,
         couples_twisted_pair: false,
         association_segment_required: false,
+        coupler_memory: None,
     };
 
     /// BCU 1, System 1: masks 0010h to 0013h and their power-line
@@ -346,6 +369,19 @@ impl Family {
     /// System 300: mask 0300h and its variants by management descriptor.
     pub(super) const SYSTEM_300: Self = Self { name: "System 300", ..Self::COMMON };
 
+    /// Where a coupler before firmware 2.0 keeps its settings.
+    // TODO: Master Data names the four cells of standard memory as the
+    // resources `LcMode`, `LcError`, `LcConfig` and `LcGrpConfig` for
+    // masks 0900h to 0911h and the legacy configuration of 0912h, though
+    // not for the KNXnet/IP router's. Read them from there where named.
+    const COUPLER_MEMORY: CouplerMemory = CouplerMemory {
+        mode: 0x119,
+        error: 0x11A,
+        configuration: 0x11B,
+        group_configuration: 0x11C,
+        filter_table_state: 0x424,
+    };
+
     /// The registers a coupler before firmware 2.0 keeps in its EEPROM,
     /// with the values a build gives them: the run error flags at 010Dh,
     /// an address table that holds the individual address alone at 0116h,
@@ -364,8 +400,13 @@ impl Family {
 
     /// The couplers before firmware 1.2: masks 0900h, 0910h and 0911h.
     /// They are managed like a BCU 1, through memory.
-    pub(super) const COUPLER: Self =
-        Self { name: "Coupler", interface_objects: false, fixed_memory: Self::COUPLER_REGISTERS, ..Self::COMMON };
+    pub(super) const COUPLER: Self = Self {
+        name: "Coupler",
+        interface_objects: false,
+        fixed_memory: Self::COUPLER_REGISTERS,
+        coupler_memory: Some(Self::COUPLER_MEMORY),
+        ..Self::COMMON
+    };
 
     /// Coupler 1.2: mask 0912h. It has interface objects, and answers a
     /// long memory service wrongly although its connection carries long
@@ -381,6 +422,7 @@ impl Family {
         fixed_memory: Self::COUPLER_REGISTERS,
         legacy_configuration: Some(1),
         couples_twisted_pair: true,
+        coupler_memory: Some(Self::COUPLER_MEMORY),
         ..Self::COMMON
     };
 

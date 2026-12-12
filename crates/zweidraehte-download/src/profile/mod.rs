@@ -17,6 +17,7 @@ mod family;
 mod schema;
 
 pub use builtin::{BuiltinProfile, ProgramProfileFacts};
+pub(crate) use family::CouplerMemory;
 use family::Family;
 pub use schema::{
     AccessRight, DeviceAccess, FeatureName, ManagementModel, ManagementStyle, MemoryType, ResourceFlavour,
@@ -687,6 +688,12 @@ impl DeviceProfile {
     /// in the current programming style only.
     pub(crate) fn couples_twisted_pair(&self) -> bool {
         self.family.couples_twisted_pair && self.legacy_version == 0
+    }
+
+    /// Where the coupler keeps its settings in memory, for a family that
+    /// keeps them there.
+    pub(crate) fn coupler_memory(&self) -> Option<CouplerMemory> {
+        self.family.coupler_memory
     }
 
     // ====================================================================
