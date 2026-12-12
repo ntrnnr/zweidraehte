@@ -1553,6 +1553,46 @@ fn switching_an_ip_secure_device_off_returns_its_ip_security_to_the_factory_stat
     ]);
 }
 
+/// A project that runs an IP Secure device plainly, but knows neither its
+/// FDSK nor a tool key, still returns its IP security to the factory state
+/// while loading its address. The device authentication code cannot become
+/// the FDSK again, which the load reports.
+#[test]
+fn switching_ip_security_off_without_the_fdsk_reports_the_kept_device_authentication_code() {
+    let catalog = ip_catalog("");
+    let configured = ip_secure_device(&catalog, ResolvedKeyMaterial::default().with_serial_number(SERIAL));
+    let request = LoadRequest {
+        device: &configured,
+        master_data: &catalog,
+        options: DownloadOptions::APPLICATION
+            | DownloadOptions::INDIVIDUAL_ADDRESS
+            | DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID,
+        access_key: None,
+        local: Domain::new(Medium::Tp1, None),
+        path: &DIRECT,
+        ip_routing: false,
+        local_address: None,
+    };
+
+    // The device is secured under the key the project recorded last.
+    let mut target = secure_target(true, Some(TOOL_KEY));
+    target.descriptor = 0x5012; // The fixture's KNX/IP mask, see `as_ip`.
+    let mut network =
+        Network { serials: HashMap::from([(SERIAL, TARGET)]), sync_keys: vec![TOOL_KEY], ..Default::default() };
+    let state = DeviceProgrammingState { loaded_key: LoadedKey::Key(TOOL_KEY.into()), ..Default::default() };
+    let outcome = block_on(load_device(&mut target, &mut network, request, state, &mut NoCallbacks));
+
+    // The rest of the fixture download may fail; the reconciliation is what
+    // is checked.
+    let calls: Vec<&str> = target.calls.iter().map(String::as_str).collect();
+    let off = calls.iter().position(|call| *call == "mode off").expect("the mode goes off");
+    let families = calls.iter().position(|call| *call == "ip family 3 off").expect("the families go plain");
+
+    assert!(families < off, "{calls:?}");
+    assert!(!calls[families..off].contains(&"ip pid 92[1] f0"), "no code is written: {calls:?}");
+    assert!(outcome.warnings.contains(&LoadWarning::DeviceAuthenticationCodeKept), "{:?}", outcome.warnings);
+}
+
 #[test]
 fn over_ip_routing_an_ip_configuration_change_runs_as_a_network_download_of_the_device_where_it_is() {
     let catalog = ip_catalog("");

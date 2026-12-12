@@ -34,7 +34,7 @@
 use super::link::DeviceLink;
 use super::record::Record;
 use super::task::TaskRequest;
-use super::{LoadCallbacks, LoadError, Replacement};
+use super::{LoadCallbacks, LoadError, LoadWarning, Replacement};
 use crate::access::{AccessError, AccessErrorKind, Credential, DeviceManagement, ObjectSelector, ToolAccess};
 use crate::provider::Device;
 use crate::state::DeviceProgrammingState;
@@ -568,9 +568,13 @@ impl<D: ToolAccess, C: LoadCallbacks> Security<'_, '_, D, C> {
             let _ = self.link.function_property(IP_OBJECT, SECURED_SERVICE_FAMILIES, &[0, 0, family, 0], false).await;
         }
 
-        // TODO: tell the caller when the FDSK is missing.
-        if let Some(fdsk) = fdsk {
-            let _ = self.link.write_property(IP_OBJECT, DEVICE_AUTHENTICATION_CODE, 1, 1, &fdsk, true).await;
+        // Without the FDSK the code cannot return to it; the caller learns
+        // that the device keeps the code it had.
+        match fdsk {
+            Some(fdsk) => {
+                let _ = self.link.write_property(IP_OBJECT, DEVICE_AUTHENTICATION_CODE, 1, 1, &fdsk, true).await;
+            }
+            None => self.record.warn(LoadWarning::DeviceAuthenticationCodeKept),
         }
 
         let _ = self.link.write_property(IP_OBJECT, TUNNELLING_USERS, 0, 1, &[0, 0], true).await;

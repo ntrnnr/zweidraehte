@@ -375,6 +375,11 @@ pub enum LoadWarning {
     /// interface refused the address or RF domain it was to take locally.
     /// The load went on; the address is not recorded as loaded.
     LocalNetworkConfigurationRefused,
+    /// IP Secure was returned to its factory state without the device's
+    /// FDSK, so its device authentication code was left as it was instead of
+    /// becoming the FDSK again. Write it with the FDSK once the project has
+    /// that.
+    DeviceAuthenticationCodeKept,
 }
 
 /// Why a load stopped.
