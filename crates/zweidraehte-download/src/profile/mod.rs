@@ -29,6 +29,7 @@ use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::product::LoadProcedureStyle;
 use zweidraehte_ets_files::schema::LoadControl;
 use zweidraehte_ets_files::schema::master_data::{HawkConfigurationData, Location, MaskVersion, ResourceAccess};
+use zweidraehte_proto::device::MaskVersion as Descriptor;
 use zweidraehte_proto::pdt::PropertyDataType;
 
 /// Mask version of the placeholder used while a secure device cannot yet
@@ -247,7 +248,7 @@ impl DeviceProfile {
             mask_version,
             legacy_version,
             management_model,
-            family: Family::of(management_model, mask_version),
+            family: Family::of(management_model, Descriptor::from(mask_version)),
             medium_type,
             other_medium_type,
             management_descriptor_01,
@@ -274,7 +275,7 @@ impl DeviceProfile {
     /// Whether the mask is a coupler's, whatever its medium, firmware
     /// version and management model.
     pub fn is_coupler(&self) -> bool {
-        family::is_coupler(self.mask_version)
+        family::is_coupler(Descriptor::from(self.mask_version))
     }
 
     pub fn legacy_version(&self) -> u32 {
@@ -498,7 +499,7 @@ impl DeviceProfile {
             return true;
         }
 
-        if !family::medium_carries_long_frames(self.mask_version) {
+        if !family::medium_carries_long_frames(Descriptor::from(self.mask_version)) {
             return false;
         }
 

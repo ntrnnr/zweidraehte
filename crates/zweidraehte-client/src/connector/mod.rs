@@ -13,6 +13,7 @@
 //! inside a secure session — same trait, same driver.
 
 use zweidraehte_proto::address::IndividualAddress;
+use zweidraehte_proto::device::MaskVersion;
 
 use crate::bus::BusResult as Result;
 
@@ -131,11 +132,11 @@ pub enum BusMedium {
 }
 
 impl BusMedium {
-    /// The medium type in the top nibble of a device descriptor type 0
-    /// (the mask version), as USB and tunnelling interfaces report it for
-    /// their bus side. Obsolete and unknown media are `None`.
+    /// The medium type of a device descriptor type 0 (the mask version),
+    /// as USB and tunnelling interfaces report it for their bus side.
+    /// Obsolete and unknown media are `None`.
     pub fn from_mask_version(mask_version: u16) -> Option<Self> {
-        match mask_version >> 12 {
+        match MaskVersion::from(mask_version).medium_type() {
             0 => Some(Self::Tp1),
             1 => Some(Self::Pl110),
             2 => Some(Self::Rf),

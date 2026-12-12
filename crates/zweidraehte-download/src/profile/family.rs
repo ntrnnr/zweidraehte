@@ -7,9 +7,9 @@
 //! service may carry, which objects it numbers without declaring them.
 //!
 //! This module states each such rule once, as a fact of a [`Family`]. It is
-//! the only place that looks into the digits of a mask version. The tasks
-//! ask the profile for a fact; none asks which family a device belongs to,
-//! so none can grow a branch per family.
+//! the only place in the engine that asks a mask version for its parts. The
+//! tasks ask the profile for a fact; none asks which family a device
+//! belongs to, so none can grow a branch per family.
 //!
 //! A new rule becomes a field of [`Family`]. Its doc comment says what the
 //! engine does with the fact, the families that deviate from
@@ -20,46 +20,33 @@
 //! Add the section to each as it is found.
 
 use super::schema::ManagementModel;
+use zweidraehte_proto::device::MaskVersion;
 
 // ================================================================================
-// The parts of a mask version
+// What the mask version itself says
 // ================================================================================
 
-// A mask version is a device descriptor type 0: medium type, firmware
-// type, version and subcode, four bits each from the top (03/05/01
-// §4.1.2.1). Master Data names the medium and the management model, so the
-// engine reads only two things from the number itself: whether the firmware
-// is a coupler's, and how far a coupler's firmware has come.
+// Master Data names a mask's medium and its management model, so the
+// engine reads only two things from the parts of the mask version (03/05/01
+// §4.1.2.1): whether the firmware is a coupler's, and how far a firmware
+// has come where a family changed with it.
 
 /// The firmware type of line, backbone and media couplers (03/05/01
 /// §4.1.2.2, Table 7).
-const COUPLER: u16 = 0x9;
+const COUPLER: u8 = 0x9;
 /// The medium type of KNX PL110 (03/05/01 §4.1.2.2, Table 7).
-const PL110: u16 = 0x1;
-
-const fn medium_type(mask_version: u16) -> u16 {
-    mask_version >> 12
-}
-
-const fn firmware_type(mask_version: u16) -> u16 {
-    (mask_version >> 8) & 0xF
-}
-
-/// Version and subcode: `0x12` is firmware 1.2.
-const fn firmware_version(mask_version: u16) -> u16 {
-    mask_version & 0xFF
-}
+const PL110: u8 = 0x1;
 
 /// Whether the mask is a coupler's, on any medium and under any management
 /// model. The project model has no separate device class.
-pub(super) const fn is_coupler(mask_version: u16) -> bool {
-    firmware_type(mask_version) == COUPLER
+pub(super) const fn is_coupler(mask_version: MaskVersion) -> bool {
+    mask_version.firmware_type() == COUPLER
 }
 
 /// Whether the mask's medium carries frames longer than a standard one.
 /// Power line has none.
-pub(super) const fn medium_carries_long_frames(mask_version: u16) -> bool {
-    medium_type(mask_version) != PL110
+pub(super) const fn medium_carries_long_frames(mask_version: MaskVersion) -> bool {
+    mask_version.medium_type() != PL110
 }
 
 // ================================================================================
@@ -174,9 +161,9 @@ impl Family {
     /// model of the devices their firmware descends from), nor one firmware
     /// from the next where a family changed with it; the mask version
     /// tells those apart.
-    pub(super) const fn of(model: ManagementModel, mask_version: u16) -> Self {
+    pub(super) const fn of(model: ManagementModel, mask_version: MaskVersion) -> Self {
         let coupler = is_coupler(mask_version);
-        let firmware = firmware_version(mask_version);
+        let firmware = mask_version.firmware_version();
 
         match model {
             ManagementModel::None => Self::UNMANAGED,
@@ -243,7 +230,7 @@ mod tests {
             (0x6900, NoModel, Family::UNMANAGED),
             (0xFFFF, NoModel, Family::UNMANAGED),
         ] {
-            assert_eq!(Family::of(model, mask_version), family, "mask {mask_version:04X}");
+            assert_eq!(Family::of(model, MaskVersion::from(mask_version)), family, "mask {mask_version:04X}");
         }
     }
 
@@ -252,8 +239,8 @@ mod tests {
     /// inherits none of it.
     #[test]
     fn a_later_coupler_firmware_inherits_nothing_from_firmware_1() {
-        assert_eq!(Family::of(Bcu1, 0x0920), Family::COUPLER_LATER);
-        assert_eq!(Family::of(Bcu1, 0x091F), Family::COUPLER_1_2);
+        assert_eq!(Family::of(Bcu1, MaskVersion::from(0x0920)), Family::COUPLER_LATER);
+        assert_eq!(Family::of(Bcu1, MaskVersion::from(0x091F)), Family::COUPLER_1_2);
 
         assert!(Family::COUPLER_LATER.interface_objects);
         assert!(Family::COUPLER_LATER.long_memory_services);
@@ -262,22 +249,22 @@ mod tests {
     #[test]
     fn a_coupler_is_told_by_its_firmware_type_on_any_medium() {
         for mask_version in [0x0900, 0x0910, 0x0911, 0x0912, 0x091A, 0x1900, 0x2920, 0x6900] {
-            assert!(is_coupler(mask_version), "mask {mask_version:04X}");
+            assert!(is_coupler(MaskVersion::from(mask_version)), "mask {mask_version:04X}");
         }
 
         for mask_version in [0x0012, 0x0020, 0x0300, 0x0705, 0x07B0, 0x57B0, 0xFFFF] {
-            assert!(!is_coupler(mask_version), "mask {mask_version:04X}");
+            assert!(!is_coupler(MaskVersion::from(mask_version)), "mask {mask_version:04X}");
         }
     }
 
     #[test]
     fn only_power_line_lacks_long_frames() {
         for mask_version in [0x1012, 0x1310, 0x17B0, 0x1900] {
-            assert!(!medium_carries_long_frames(mask_version), "mask {mask_version:04X}");
+            assert!(!medium_carries_long_frames(MaskVersion::from(mask_version)), "mask {mask_version:04X}");
         }
 
         for mask_version in [0x0012, 0x07B0, 0x27B0, 0x2920, 0x57B0, 0xFFFF] {
-            assert!(medium_carries_long_frames(mask_version), "mask {mask_version:04X}");
+            assert!(medium_carries_long_frames(MaskVersion::from(mask_version)), "mask {mask_version:04X}");
         }
     }
 }

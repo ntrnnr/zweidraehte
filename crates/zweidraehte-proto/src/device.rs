@@ -135,6 +135,29 @@ impl MaskVersion {
         [(v >> 8) as u8, v as u8]
     }
 
+    // A mask version is a device descriptor type 0. Its mask type holds
+    // the medium type and the firmware type, its firmware version the
+    // version and a subcode, four bits each from the most significant
+    // (03/05/01 §4.1.2.1).
+
+    /// The medium type: 0 is TP1, 1 PL110, 2 RF and 5 KNX IP (03/05/01
+    /// §4.1.2.2, Table 7).
+    pub const fn medium_type(&self) -> u8 {
+        (self.as_u16() >> 12) as u8
+    }
+
+    /// The firmware type, which tells the kinds of system apart: 9 is a
+    /// coupler's (03/05/01 §4.1.2.2, Table 7).
+    pub const fn firmware_type(&self) -> u8 {
+        ((self.as_u16() >> 8) & 0x0F) as u8
+    }
+
+    /// The firmware's version and subcode in one octet: `0x12` is
+    /// firmware 1.2.
+    pub const fn firmware_version(&self) -> u8 {
+        (self.as_u16() & 0xFF) as u8
+    }
+
     /// Derive the mask family from this mask version; `None` if unknown.
     pub fn family(&self) -> Option<MaskFamily> {
         MaskFamily::from_mask_version(self.as_u16())
@@ -380,5 +403,26 @@ mod tests {
         assert_eq!(MaskVersion::Bcu2Tp1.as_u16(), 0x0021);
         assert_eq!(MaskVersion::Bcu1Tp1.family(), Some(MaskFamily::Bcu1));
         assert_eq!(MaskVersion::Bcu2Tp1.family(), Some(MaskFamily::Bcu2));
+    }
+
+    #[test]
+    fn a_mask_version_has_the_parts_of_its_descriptor() {
+        // Medium type, firmware type, firmware version and subcode, as
+        // 03/05/01 §4.1.2.2 (Table 7) lists them for these masks.
+        for (mask, medium, firmware_type, firmware_version) in [
+            (0x0012, 0x0, 0x0, 0x12),
+            (0x0705, 0x0, 0x7, 0x05),
+            (0x07B0, 0x0, 0x7, 0xB0),
+            (0x091A, 0x0, 0x9, 0x1A),
+            (0x1900, 0x1, 0x9, 0x00),
+            (0x27B0, 0x2, 0x7, 0xB0),
+            (0x57B0, 0x5, 0x7, 0xB0),
+        ] {
+            let mask_version = MaskVersion::from(mask);
+
+            assert_eq!(mask_version.medium_type(), medium, "{mask:04X} medium type");
+            assert_eq!(mask_version.firmware_type(), firmware_type, "{mask:04X} firmware type");
+            assert_eq!(mask_version.firmware_version(), firmware_version, "{mask:04X} firmware version");
+        }
     }
 }
