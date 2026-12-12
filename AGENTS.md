@@ -41,6 +41,10 @@ commit conventions, see [CONTRIBUTING.md](CONTRIBUTING.md).
 - Use `zweidraehte_proto::messages` to parse and generate packets. Cite the
   KNX document and section in code that implements a protocol rule, for
   example `03/03/04 §5.4`.
+- Justify behavior by the KNX specification, Master Data or the product
+  that shows it. Code, documentation and commit messages never name another
+  tool or implementation as the model for ours, as in “as the reference
+  does”. Describe the behavior itself.
 
 ## Rust style and public APIs
 
