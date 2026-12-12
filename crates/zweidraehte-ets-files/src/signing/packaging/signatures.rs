@@ -552,12 +552,18 @@ pub fn verify_hardware_xml(
     Ok(result)
 }
 
-/// Extract attributes from an XML element as a HashMap.
-fn extract_attrs(e: &BytesStart) -> HashMap<String, String> {
+/// Extract attributes from an XML element as a HashMap, unescaped.
+///
+/// Registration hashes cover the unescaped value, so entity references are
+/// resolved first: a product text `L&amp;J` is hashed as `L&J`, which is what
+/// the product hashes of vendor packages with such texts match. An attribute
+/// that is not UTF-8 or carries an unknown entity is left out, which makes the
+/// hash check fail instead of passing on a guessed value.
+pub(super) fn extract_attrs(e: &BytesStart) -> HashMap<String, String> {
     let mut attrs = HashMap::new();
     for attr in e.attributes().flatten() {
-        if let (Ok(key), Ok(value)) = (std::str::from_utf8(attr.key.as_ref()), std::str::from_utf8(&attr.value)) {
-            attrs.insert(key.to_string(), value.to_string());
+        if let (Ok(key), Ok(value)) = (std::str::from_utf8(attr.key.as_ref()), attr.unescape_value()) {
+            attrs.insert(key.to_string(), value.into_owned());
         }
     }
     attrs

@@ -108,9 +108,12 @@ pub struct Hardware {
     /// (`Ready` / `ReadyFast` / `ReadyFastSlow`). Registration-relevant.
     #[serde(rename = "@RFTxCapabilities", skip_serializing_if = "Option::is_none")]
     pub rf_tx_capabilities: Option<String>,
-    #[serde(rename = "Products")]
+    /// Both containers are optional in the schema, but neither may be empty:
+    /// a product export leaves out the relations its project does not use,
+    /// and hardware without a program has none to begin with.
+    #[serde(rename = "Products", default, skip_serializing_if = "Products::is_empty")]
     pub products: Products,
-    #[serde(rename = "Hardware2Programs")]
+    #[serde(rename = "Hardware2Programs", default, skip_serializing_if = "Hardware2Programs::is_empty")]
     pub hardware2programs: Hardware2Programs,
 }
 
@@ -142,6 +145,12 @@ impl Default for Hardware {
 pub struct Products {
     #[serde(rename = "Product", default)]
     pub products: Vec<Product>,
+}
+
+impl Products {
+    pub fn is_empty(&self) -> bool {
+        self.products.is_empty()
+    }
 }
 
 /// Product definition within Hardware.
@@ -179,8 +188,14 @@ impl Default for Product {
 /// Container for Hardware2Program elements.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Hardware2Programs {
-    #[serde(rename = "Hardware2Program")]
+    #[serde(rename = "Hardware2Program", default)]
     pub hardware2programs: Vec<Hardware2Program>,
+}
+
+impl Hardware2Programs {
+    pub fn is_empty(&self) -> bool {
+        self.hardware2programs.is_empty()
+    }
 }
 
 /// Links Hardware to ApplicationProgram.

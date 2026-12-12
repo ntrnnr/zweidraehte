@@ -26,20 +26,26 @@ pub fn sign_hardware_xml(
     app_program_hashes: &HashMap<String, String>,
     key: &ConverterKey,
 ) -> Result<String, SigningError> {
-    use super::hashes::{compute_hardware2program_hash_bytes, compute_product_hash, compute_product_hash_bytes};
+    use super::hashes::{compute_hardware2program_hash_bytes_for_schema, compute_product_hash_bytes_for_schema};
     use super::signatures::create_registration_signature;
     use quick_xml::events::BytesEnd;
 
+    // Packages may start with a UTF-8 byte order mark, which the reader
+    // would reject in front of the declaration. Keep it on the output.
+    let byte_order_mark = hardware_xml.starts_with('\u{feff}');
+    let hardware_xml = hardware_xml.trim_start_matches('\u{feff}');
     let mut reader = Reader::from_str(hardware_xml);
     reader.config_mut().trim_text(false); // Preserve whitespace
 
     let mut writer = Writer::new(Cursor::new(Vec::new()));
 
     // Track current context
+    let mut schema_version = None;
     let mut current_hardware_attrs: Option<HashMap<String, String>> = None;
     let mut in_products = false;
     let mut in_hardware2programs = false;
     let mut current_h2p_attrs: Option<HashMap<String, String>> = None;
+    let mut current_h2p_start: Option<BytesStart<'static>> = None;
     let mut current_app_refs: Vec<String> = Vec::new();
     let mut pending_product_registration: Option<(String, String)> = None; // (hash, signature)
     let mut in_h2p_element = false;
@@ -51,6 +57,15 @@ pub fn sign_hardware_xml(
                 let name = std::str::from_utf8(local_name_bytes.as_ref()).unwrap_or("");
 
                 match name {
+                    // Which attributes are registration-relevant depends on the
+                    // project schema, as in `verify_hardware_xml`, so a hash
+                    // written here is the one an importer recomputes.
+                    "KNX" => {
+                        schema_version = extract_attrs_from_event(&e)
+                            .get("xmlns")
+                            .and_then(|namespace| crate::schema::schema_version_from_namespace(namespace));
+                        writer.write_event(Event::Start(e))?;
+                    }
                     "Hardware" => {
                         let attrs = extract_attrs_from_event(&e);
                         let id = attrs.get("Id").cloned().unwrap_or_default();
@@ -73,18 +88,14 @@ pub fn sign_hardware_xml(
 
                         // Compute hash if we have hardware context
                         if let Some(ref hw_attrs) = current_hardware_attrs {
-                            let hash = compute_product_hash(hw_attrs, &attrs);
-                            let hash_bytes = compute_product_hash_bytes(hw_attrs, &attrs);
+                            let hash_bytes = compute_product_hash_bytes_for_schema(hw_attrs, &attrs, schema_version);
+                            let hash = BASE64.encode(&hash_bytes);
                             let signature = create_registration_signature(&hash_bytes, "Registered", None, key)?;
 
-                            // Add Hash attribute to the element
+                            // Replace any declared Hash so re-signing an already
+                            // signed document cannot emit a duplicate attribute.
                             let mut new_elem = BytesStart::new("Product");
-                            for attr in e.attributes().flatten() {
-                                new_elem.push_attribute((
-                                    std::str::from_utf8(attr.key.as_ref()).unwrap_or(""),
-                                    std::str::from_utf8(&attr.value).unwrap_or(""),
-                                ));
-                            }
+                            push_attributes_except_hash(&mut new_elem, &e);
                             new_elem.push_attribute(("Hash", hash.as_str()));
 
                             writer.write_event(Event::Start(new_elem))?;
@@ -95,7 +106,10 @@ pub fn sign_hardware_xml(
                     }
                     "Hardware2Program" if in_hardware2programs => {
                         let attrs = extract_attrs_from_event(&e);
-                        current_h2p_attrs = Some(attrs.clone());
+                        current_h2p_attrs = Some(attrs);
+                        // Keep the element itself so the rewritten start tag keeps
+                        // the source attribute order; a map would shuffle it.
+                        current_h2p_start = Some(e.to_owned());
                         current_app_refs.clear();
                         in_h2p_element = true;
                         // Don't write the element yet - we'll write it at the end with Hash added
@@ -118,18 +132,14 @@ pub fn sign_hardware_xml(
 
                         // Compute hash if we have hardware context
                         if let Some(ref hw_attrs) = current_hardware_attrs {
-                            let hash = compute_product_hash(hw_attrs, &attrs);
-                            let hash_bytes = compute_product_hash_bytes(hw_attrs, &attrs);
+                            let hash_bytes = compute_product_hash_bytes_for_schema(hw_attrs, &attrs, schema_version);
+                            let hash = BASE64.encode(&hash_bytes);
                             let signature = create_registration_signature(&hash_bytes, "Registered", None, key)?;
 
-                            // Convert empty element to start+content+end so we can add RegistrationInfo
+                            // Convert empty element to start+content+end so we can add
+                            // RegistrationInfo. A declared Hash is replaced, as above.
                             let mut new_elem = BytesStart::new("Product");
-                            for attr in e.attributes().flatten() {
-                                new_elem.push_attribute((
-                                    std::str::from_utf8(attr.key.as_ref()).unwrap_or(""),
-                                    std::str::from_utf8(&attr.value).unwrap_or(""),
-                                ));
-                            }
+                            push_attributes_except_hash(&mut new_elem, &e);
                             new_elem.push_attribute(("Hash", hash.as_str()));
 
                             writer.write_event(Event::Start(new_elem))?;
@@ -200,20 +210,22 @@ pub fn sign_hardware_xml(
                             let h2p_app_hashes: Vec<String> =
                                 current_app_refs.iter().filter_map(|r| app_program_hashes.get(r).cloned()).collect();
 
-                            let hash_bytes = compute_hardware2program_hash_bytes(
+                            let hash_bytes = compute_hardware2program_hash_bytes_for_schema(
                                 hw_attrs,
                                 h2p_attrs,
                                 &current_app_refs,
                                 if h2p_app_hashes.is_empty() { None } else { Some(&h2p_app_hashes) },
+                                schema_version,
                             );
                             let hash = BASE64.encode(&hash_bytes);
 
                             let signature = create_registration_signature(&hash_bytes, "Registered", None, key)?;
 
-                            // Write the Hardware2Program start tag with all original attrs plus Hash
+                            // Write the Hardware2Program start tag with its original
+                            // attributes, in source order, and a fresh Hash.
                             let mut new_elem = BytesStart::new("Hardware2Program");
-                            for (key, value) in h2p_attrs.iter() {
-                                new_elem.push_attribute((key.as_str(), value.as_str()));
+                            if let Some(start) = &current_h2p_start {
+                                push_attributes_except_hash(&mut new_elem, start);
                             }
                             new_elem.push_attribute(("Hash", hash.as_str()));
                             writer.write_event(Event::Start(new_elem))?;
@@ -234,6 +246,7 @@ pub fn sign_hardware_xml(
 
                         in_h2p_element = false;
                         current_h2p_attrs = None;
+                        current_h2p_start = None;
                         current_app_refs.clear();
                         writer.write_event(Event::End(e))?;
                     }
@@ -275,19 +288,30 @@ pub fn sign_hardware_xml(
         }
     }
 
-    let result = writer.into_inner().into_inner();
-    String::from_utf8(result).map_err(SigningError::Utf8)
+    let result = String::from_utf8(writer.into_inner().into_inner()).map_err(SigningError::Utf8)?;
+    Ok(if byte_order_mark { format!("\u{feff}{result}") } else { result })
 }
 
-/// Extract attributes from an XML event.
-fn extract_attrs_from_event(e: &BytesStart) -> HashMap<String, String> {
-    let mut attrs = HashMap::new();
-    for attr in e.attributes().flatten() {
-        if let (Ok(key), Ok(value)) = (std::str::from_utf8(attr.key.as_ref()), std::str::from_utf8(&attr.value)) {
-            attrs.insert(key.to_string(), value.to_string());
+/// Copy every attribute of `source` except `Hash` onto `target`.
+///
+/// Signing derives `Hash` itself; keeping a declared one would produce a
+/// duplicate attribute, which no XML parser (ETS included) accepts. The
+/// attribute is moved over still escaped: pushing its raw text as a `&str`
+/// would escape it a second time (`&amp;` becoming `&amp;amp;`).
+fn push_attributes_except_hash(target: &mut BytesStart<'_>, source: &BytesStart<'_>) {
+    for attr in source.attributes().flatten() {
+        if attr.key.as_ref() != b"Hash" {
+            target.push_attribute(attr);
         }
     }
-    attrs
+}
+
+/// Extract attributes from an XML event, unescaped.
+///
+/// Registration hashes cover the unescaped value, so `L&amp;J` is hashed
+/// as `L&J`.
+fn extract_attrs_from_event(e: &BytesStart) -> HashMap<String, String> {
+    super::signatures::extract_attrs(e)
 }
 
 /// Sign ApplicationProgram XML by adding Hash attribute.
@@ -315,13 +339,7 @@ pub fn sign_application_program_xml(app_xml: &str) -> Result<String, SigningErro
 
                     // Write element with Hash attribute added
                     let mut new_elem = BytesStart::new("ApplicationProgram");
-                    for attr in e.attributes().flatten() {
-                        let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("");
-                        // Skip existing Hash attribute
-                        if key != "Hash" {
-                            new_elem.push_attribute((key, std::str::from_utf8(&attr.value).unwrap_or("")));
-                        }
-                    }
+                    push_attributes_except_hash(&mut new_elem, &e);
                     new_elem.push_attribute(("Hash", hash.as_str()));
                     writer.write_event(Event::Start(new_elem))?;
                 } else {
@@ -340,12 +358,7 @@ pub fn sign_application_program_xml(app_xml: &str) -> Result<String, SigningErro
 
                     // Write element with Hash attribute added
                     let mut new_elem = BytesStart::new("ApplicationProgram");
-                    for attr in e.attributes().flatten() {
-                        let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("");
-                        if key != "Hash" {
-                            new_elem.push_attribute((key, std::str::from_utf8(&attr.value).unwrap_or("")));
-                        }
-                    }
+                    push_attributes_except_hash(&mut new_elem, &e);
                     new_elem.push_attribute(("Hash", hash.as_str()));
                     writer.write_event(Event::Empty(new_elem))?;
                 } else {
@@ -591,6 +604,115 @@ fn extract_app_program_hashes(xml: &str) -> Result<HashMap<String, String>, Sign
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::HardwareKnx;
+    use crate::signing::verify_hardware_xml;
+
+    const ROOT: &str = r#"<KNX xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" CreatedBy="MT" ToolVersion="6.4.8850.0" xmlns="http://knx.org/xml/project/20">"#;
+    const PROGRAM_ID: &str = "M-0083_A-0457-10-06BC";
+    /// A vendor-style 16-octet program hash, which this crate would never
+    /// derive itself.
+    const PROGRAM_HASH: &str = "BuvzeOyM3i7kwuo+JEYNvA==";
+
+    fn converter_key() -> ConverterKey {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join("converter_key.xml");
+        ConverterKey::from_file(path).expect("converter key loads")
+    }
+
+    fn program_hashes() -> HashMap<String, String> {
+        HashMap::from([(PROGRAM_ID.to_owned(), PROGRAM_HASH.to_owned())])
+    }
+
+    /// Hardware as a project export leaves it: one hardware with its program
+    /// relation, one whose relation the export dropped, no registration.
+    /// The product text needs escaping, which signing must not double.
+    fn exported_hardware() -> String {
+        let unsigned = format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\n{ROOT}<ManufacturerData><Manufacturer RefId=\"M-0083\"><Hardware>\
+             <Hardware Id=\"M-0083_H-488-1\" Name=\"Supply\" SerialNumber=\"488\" VersionNumber=\"1\" BusCurrent=\"1280\" HasIndividualAddress=\"true\" HasApplicationProgram=\"true\" IsPowerSupply=\"true\">\
+             <Products><Product Id=\"M-0083_H-488-1_P-STC.2D1280.2E01\" Text=\"L&amp;J supply\" OrderNumber=\"STC-1280.01\" IsRailMounted=\"true\" DefaultLanguage=\"en-US\" /></Products>\
+             <Hardware2Programs><Hardware2Program Id=\"M-0083_H-488-1_HP-0457-10-06BC\" MediumTypes=\"MT-0\"><ApplicationProgramRef RefId=\"{PROGRAM_ID}\" /></Hardware2Program></Hardware2Programs>\
+             </Hardware>\
+             <Hardware Id=\"M-0083_H-486-1\" Name=\"Unused\" SerialNumber=\"486\" VersionNumber=\"1\" HasIndividualAddress=\"true\" HasApplicationProgram=\"true\">\
+             <Products><Product Id=\"M-0083_H-486-1_P-STC.2D0640.2E02S\" Text=\"Unused supply\" OrderNumber=\"STC-0640.02S\" IsRailMounted=\"true\" DefaultLanguage=\"en-US\" /></Products>\
+             </Hardware>\
+             </Hardware></Manufacturer></ManufacturerData></KNX>"
+        );
+        let signed = sign_hardware_xml(&unsigned, &program_hashes(), &converter_key()).expect("hardware signs");
+
+        // The export keeps the hashes but strips every registration.
+        let mut exported = signed.clone();
+        while let Some(start) = exported.find("<RegistrationInfo ") {
+            let end = start + exported[start..].find("/>").expect("registration is an empty element") + 2;
+            exported.replace_range(start..end, "");
+        }
+        exported
+    }
+
+    #[test]
+    fn hardware_without_program_relations_parses() {
+        let hardware = exported_hardware();
+        let hardware: HardwareKnx =
+            crate::xml::from_str(hardware.trim_start_matches('\u{feff}')).expect("hardware parses");
+        assert!(hardware.manufacturer_data.manufacturer.hardware.hardware[1].hardware2programs.is_empty());
+    }
+
+    #[test]
+    fn re_signing_replaces_hashes_and_keeps_escapes() {
+        let exported = exported_hardware();
+        let once = sign_hardware_xml(&exported, &program_hashes(), &converter_key()).expect("hardware signs");
+        let twice = sign_hardware_xml(&once, &program_hashes(), &converter_key()).expect("signed hardware signs again");
+
+        assert!(once.starts_with('\u{feff}'), "the byte order mark survives");
+        assert_eq!(once.matches(" Hash=").count(), 3, "one Hash per Product and Hardware2Program");
+        assert_eq!(twice.matches(" Hash=").count(), 3);
+        assert_eq!(twice.matches("<RegistrationInfo ").count(), 3, "registration is replaced, not added");
+        assert!(once.contains("L&amp;J supply") && !once.contains("&amp;amp;"), "escaping is not doubled");
+
+        let verification =
+            verify_hardware_xml(twice.trim_start_matches('\u{feff}'), &program_hashes()).expect("verifies");
+        assert!(verification.all_valid(), "{verification:?}");
+    }
+
+    /// Signer and verifier share their attribute reader, so a round trip
+    /// cannot tell whether hashes cover escaped or unescaped values. Compare
+    /// with a hash of the attributes typed out by hand instead. `Text` is not
+    /// hashed, so the escaped `&` goes into the hashed `OrderNumber`.
+    #[test]
+    fn product_hash_covers_the_unescaped_value() {
+        let hardware = exported_hardware().replace("OrderNumber=\"STC-1280.01\"", "OrderNumber=\"L&amp;J-1280\"");
+        let signed = sign_hardware_xml(&hardware, &program_hashes(), &converter_key()).expect("signs");
+        let product = &signed[signed.find("<Product Id=\"M-0083_H-488-1_P").expect("product is signed")..];
+        let declared = product["<Product ".len()..product.find('>').expect("start tag ends")]
+            .split(" Hash=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("product declares a hash");
+
+        let attributes = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs.iter().map(|&(key, value)| (key.to_owned(), value.to_owned())).collect()
+        };
+        let hardware = attributes(&[
+            ("Id", "M-0083_H-488-1"),
+            ("Name", "Supply"),
+            ("SerialNumber", "488"),
+            ("VersionNumber", "1"),
+            ("BusCurrent", "1280"),
+            ("HasIndividualAddress", "true"),
+            ("HasApplicationProgram", "true"),
+            ("IsPowerSupply", "true"),
+        ]);
+        let product = attributes(&[
+            ("Id", "M-0083_H-488-1_P-STC.2D1280.2E01"),
+            ("Text", "L&J supply"),
+            ("OrderNumber", "L&J-1280"),
+            ("IsRailMounted", "true"),
+            ("DefaultLanguage", "en-US"),
+        ]);
+        let schema = crate::schema::schema_version_from_namespace("http://knx.org/xml/project/20");
+        let expected =
+            BASE64.encode(super::super::hashes::compute_product_hash_bytes_for_schema(&hardware, &product, schema));
+        assert_eq!(declared, expected);
+    }
 
     #[test]
     fn test_extract_app_program_hashes() {
