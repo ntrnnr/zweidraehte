@@ -288,11 +288,18 @@ impl<'a> KeyResolver<'a> {
         let Some(ip) = device.topology().ip.as_ref() else { return Ok(None) };
         let Some(intent) = ip.security.as_ref() else { return Ok(None) };
 
-        validate_imported_backbone(keyring, ip.routing_multicast_address, intent.multicast_latency_tolerance_ms)?;
-
         let routing_secure = intent.routing == IpServiceSecurity::Secure;
         let user_security =
             intent.device_management == IpServiceSecurity::Secure || intent.tunnelling == IpServiceSecurity::Secure;
+
+        // A policy that secures no service family has no secrets, and
+        // asks for no secured device: the load leaves the device plain and
+        // its families as they are.
+        if !routing_secure && !user_security {
+            return Ok(None);
+        }
+
+        validate_imported_backbone(keyring, ip.routing_multicast_address, intent.multicast_latency_tolerance_ms)?;
 
         let backbone_id = KeyId { scope: KeyScope::IpBackbone, kind: KeyKind::BackboneKey };
 
@@ -602,6 +609,44 @@ mod tests {
         assert_eq!(resolved.secured_groups()[&GroupAddress::from_three_level(1, 2, 3)], GroupObjectProtection::Plain,);
         assert_eq!(resolved.application_security().expect("Data Secure remains enabled").group_keys().len(), 0);
         assert!(resolved.provenance().iter().all(|metadata| metadata.id.kind != KeyKind::GroupKey));
+    }
+
+    /// A policy that secures no KNXnet/IP service family asks for no
+    /// secrets and no secured device: nothing of IP Secure is resolved, and
+    /// none of its keys is needed.
+    #[test]
+    fn an_all_plain_ip_policy_resolves_no_ip_secure_material() {
+        let mut configuration = configuration();
+        configuration.topology.ip = Some(ToolManagedIpConfiguration {
+            project_installation_id: ProjectInstallationId::new(0, 0).expect("valid project ID"),
+            assignment: IpAssignment::AutomaticDhcp,
+            routing_multicast_address: [224, 0, 23, 12],
+            multicast_ttl: 32,
+            friendly_name: "KNX IP Interface".into(),
+            additional_individual_addresses: Vec::new(),
+            security: Some(IpSecurityIntent {
+                routing: IpServiceSecurity::Plain,
+                device_management: IpServiceSecurity::Plain,
+                tunnelling: IpServiceSecurity::Plain,
+                multicast_latency_tolerance_ms: 2000,
+                sync_latency_fraction: 26,
+                tunnelling_users: Vec::new(),
+            }),
+            password_users: Vec::new(),
+        });
+
+        let resolved = KeyResolver::new(&project_source())
+            .with_keyring(None)
+            .material(
+                &device(&configuration),
+                &ProjectDeviceId::new("button").expect("literal is an identifier"),
+                &net_ids(),
+                &[],
+                true,
+            )
+            .expect("an all-plain policy resolves without IP Secure keys");
+
+        assert!(resolved.ip_secure().is_none());
     }
 
     #[test]

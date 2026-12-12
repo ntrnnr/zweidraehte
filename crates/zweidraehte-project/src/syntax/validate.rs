@@ -210,6 +210,22 @@ impl AuthoredProject {
                 }
 
                 if let Some(security) = &ip.security {
+                    // The IP Secure keys are written to a device only under
+                    // its tool key: a secured service family needs Data
+                    // Secure.
+                    let secured = [security.routing, security.device_management, security.tunnelling]
+                        .contains(&IpServiceSecurity::Secure);
+                    if secured && !device.data_secure.is_enabled() {
+                        error(
+                            &mut diagnostics,
+                            device.span,
+                            format!(
+                                "IP Secure device `{}` secures a KNXnet/IP service family, which needs `data_secure enabled`",
+                                device.id
+                            ),
+                        );
+                    }
+
                     let line = ip_line.and_then(|line| line.ip);
                     if line.is_some()
                         && (IpLineConfiguration::multicast_latency_tolerance_ms_of(line.as_ref())
@@ -674,6 +690,32 @@ mod tests {
             .expect("module-parameter project parses")
             .validate_download()
             .expect("a concrete module parameter is an exact configuration identity");
+    }
+
+    /// The IP Secure keys go to a device only under its tool key: securing
+    /// a KNXnet/IP service family needs Data Secure, an all-plain policy
+    /// does not.
+    #[test]
+    fn a_secured_service_family_needs_data_secure() {
+        let interface = |data_secure: &str, tunnelling: &str| {
+            let source = format!(
+                "area 1 x {{ line 1 x {{ medium tp1 device d {{ PRODUCT address 1.1.1 data_secure {data_secure} \
+                 ip_assignment dhcp multicast_ttl 32 friendly_name \"Interface\" additional_address 1.1.2 \
+                 ip_routing plain ip_device_management {tunnelling} ip_tunnelling {tunnelling} \
+                 ip_password_user 1 ip_password_user 2 ip_tunnelling_user 2 1 }} }} }}"
+            );
+            let project = AuthoredProject::parse(with_product(&source)).expect("project parses");
+
+            project.validate_download().map(|_| ()).map_err(|error| {
+                error.diagnostics().iter().map(|diagnostic| diagnostic.message.clone()).collect::<Vec<_>>()
+            })
+        };
+
+        let error = interface("disabled", "secure").expect_err("IP Secure without Data Secure is refused");
+        assert!(error.iter().any(|message| message.contains("needs `data_secure enabled`")), "{error:?}");
+
+        interface("enabled", "secure").expect("IP Secure under Data Secure validates");
+        interface("disabled", "plain").expect("an all-plain policy needs no Data Secure");
     }
 
     #[test]
