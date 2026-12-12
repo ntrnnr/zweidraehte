@@ -232,13 +232,19 @@ impl<'a> BusDeviceManagement<'a> {
     /// Read `PID_MAX_APDULENGTH` only if the interface supports extended frames and
     /// the device supports property services. Fall back to the standard size if the
     /// read fails or the reported length is outside 15–254 bytes.
-    async fn negotiate_apdu(&self, connection: &mut DeviceConnection, descriptor: u16) -> u16 {
+    ///
+    /// A BCU 1 mask is taken at its word and not asked, unless the
+    /// connection is to be secured (`secure`): Data Secure keys and IP
+    /// Secure credentials need longer APDUs, and a secure device that runs
+    /// a BCU 1 mask, as a KNXnet/IP interface on twisted pair may, can
+    /// still have the property.
+    async fn negotiate_apdu(&self, connection: &mut DeviceConnection, descriptor: u16, secure: bool) -> u16 {
         let interface = self.bus.max_apdu().min(LONGEST_APDU);
         if interface <= SHORT_FRAME_APDU {
             return SHORT_FRAME_APDU;
         }
 
-        if MaskFamily::from_mask_version(descriptor) == Some(MaskFamily::Bcu1) {
+        if !secure && MaskFamily::from_mask_version(descriptor) == Some(MaskFamily::Bcu1) {
             return SHORT_FRAME_APDU;
         }
 
@@ -499,7 +505,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
             unreachable!("the link was connected above")
         };
 
-        self.frame_apdu = self.negotiate_apdu(&mut connection, descriptor).await;
+        self.frame_apdu = self.negotiate_apdu(&mut connection, descriptor, credential.is_secure()).await;
         self.link = Link::Connected(connection);
 
         // What the connection carries is reported as it will be once it
