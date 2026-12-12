@@ -23,8 +23,8 @@ use zweidraehte_proto::address::GroupAddress;
 mod editor;
 mod operations;
 pub use operations::{
-    AssignmentPrompt, DeviceOperation, DownloadContext, DownloadUi, InterfaceMenu, OperationUi, ProgrammingDialog,
-    ProgrammingTarget,
+    AssignmentPrompt, DeviceOperation, DownloadContext, DownloadUi, InterfaceMenu, InterfaceSelection, OperationUi,
+    ProgrammingDialog, ProgrammingTarget,
 };
 mod project;
 mod topology;
@@ -2382,9 +2382,8 @@ impl App {
             return;
         }
 
-        if self.operations.download_context.as_ref().and_then(|context| context.target.as_ref()).is_none() {
-            self.navigation.status_message =
-                Some("Press i to choose an interface to program the device through".into());
+        if self.operations.download_context.is_none() {
+            self.navigation.status_message = Some("No project is open to program".into());
 
             return;
         }
@@ -2600,10 +2599,8 @@ impl App {
             return;
         }
 
-        if self.operations.download_context.as_ref().and_then(|context| context.target.as_ref()).is_none() {
-            self.navigation.status_message = Some(
-                "Choose an interface with i (or start the TUI with --server or --usb) to unload the device".into(),
-            );
+        if self.operations.download_context.is_none() {
+            self.navigation.status_message = Some("No project is open to unload a device of".into());
 
             return;
         }
@@ -2631,19 +2628,35 @@ impl App {
             return;
         }
 
-        // The networks the project chose, or every one that is up.
-        let (networks, notes) = match zweidraehte_client::local_networks() {
+        let (networks, notes) = self.search_networks();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::download::spawn_interface_search(tx, networks, notes);
+        self.operations.set_interface_menu(InterfaceMenu::new(rx));
+    }
+
+    /// The networks a search asks, with notes on those left out: the ones
+    /// the project chose, or every one that is up.
+    fn search_networks(&self) -> (Vec<std::net::Ipv4Addr>, Vec<String>) {
+        match zweidraehte_client::local_networks() {
             Ok(present) => {
                 let plan =
                     crate::search_networks::plan(&present, self.navigation.tui_preferences.search_networks.as_deref());
                 (plan.addresses, plan.notes)
             }
             Err(error) => (Vec::new(), vec![format!("Listing this machine's networks: {error}")]),
-        };
+        }
+    }
 
-        let (tx, rx) = std::sync::mpsc::channel();
-        crate::download::spawn_interface_search(tx, networks, notes);
-        self.operations.set_interface_menu(InterfaceMenu::new(rx));
+    /// What a task reaches the bus through: the chosen interface, or for
+    /// automatic selection the networks its search asks.
+    fn job_target(&self) -> Option<crate::download::JobTarget> {
+        match &self.operations.download_context.as_ref()?.target {
+            InterfaceSelection::Fixed(target) => Some(crate::download::JobTarget::Fixed(target.clone())),
+            InterfaceSelection::Automatic => {
+                Some(crate::download::JobTarget::Automatic { networks: self.search_networks().0 })
+            }
+        }
     }
 
     /// `n` in the chooser: the dialog of the networks to search.
@@ -2702,6 +2715,17 @@ impl App {
     /// the bus through. One that cannot be opened by what the search told
     /// stays in the chooser with the reason.
     pub fn confirm_interface(&mut self) {
+        if self.operations.interface_menu.as_ref().is_some_and(InterfaceMenu::automatic_highlighted) {
+            if let Some(context) = &mut self.operations.download_context {
+                context.target = InterfaceSelection::Automatic;
+            }
+
+            self.operations.interface_menu = None;
+            self.navigation.status_message = Some("Interface: automatic".into());
+
+            return;
+        }
+
         let Some(found) = self.operations.interface_menu.as_ref().and_then(|menu| menu.highlighted()).cloned() else {
             return;
         };
@@ -2715,7 +2739,7 @@ impl App {
         let label = crate::download::target_label(&target);
 
         if let Some(context) = &mut self.operations.download_context {
-            context.target = Some(target);
+            context.target = InterfaceSelection::Fixed(target);
         }
 
         self.operations.interface_menu = None;
@@ -2757,18 +2781,20 @@ impl App {
         let label = crate::download::target_label(&target);
 
         if let Some(context) = &mut self.operations.download_context {
-            context.target = Some(target);
+            context.target = InterfaceSelection::Fixed(target);
         }
 
         self.operations.interface_menu = None;
         self.navigation.status_message = Some(format!("Interface: {label}"));
     }
 
-    /// The interface in use, as the chooser names it. `None` where none is
-    /// chosen.
+    /// The interface in use, as the chooser names it. `None` where no
+    /// project is open.
     pub fn interface_in_use(&self) -> Option<String> {
-        let target = self.operations.download_context.as_ref()?.target.as_ref()?;
-        Some(crate::download::target_label(target))
+        match &self.operations.download_context.as_ref()?.target {
+            InterfaceSelection::Automatic => Some("automatic".into()),
+            InterfaceSelection::Fixed(target) => Some(crate::download::target_label(target)),
+        }
     }
 
     /// Open the menu of what the selected device can be asked or told
@@ -2778,8 +2804,8 @@ impl App {
             return;
         }
 
-        if self.operations.download_context.as_ref().and_then(|context| context.target.as_ref()).is_none() {
-            self.navigation.status_message = Some("Press i to choose an interface to reach the device through".into());
+        if self.operations.download_context.is_none() {
+            self.navigation.status_message = Some("No project is open to reach a device of".into());
 
             return;
         }
@@ -2843,8 +2869,8 @@ impl App {
     }
 
     fn start_device_task(&mut self, task: crate::download::DeviceTask) {
-        let Some(target) = self.operations.download_context.as_ref().and_then(|context| context.target.clone()) else {
-            self.navigation.status_message = Some("Press i to choose an interface to reach the device through".into());
+        let Some(target) = self.job_target() else {
+            self.navigation.status_message = Some("No project is open to reach a device of".into());
 
             return;
         };
@@ -2878,10 +2904,8 @@ impl App {
     }
 
     fn start_unload(&mut self, scope: crate::download::UnloadScope) {
-        let Some(target) = self.operations.download_context.as_ref().and_then(|context| context.target.clone()) else {
-            self.navigation.status_message = Some(
-                "Choose an interface with i (or start the TUI with --server or --usb) to unload the device".into(),
-            );
+        let Some(target) = self.job_target() else {
+            self.navigation.status_message = Some("No project is open to unload a device of".into());
 
             return;
         };
@@ -2927,11 +2951,8 @@ impl App {
             return; // already running
         }
 
-        let Some(target) = self.operations.download_context.as_ref().and_then(|c| c.target.clone()) else {
-            self.navigation.status_message = Some(
-                "Choose an interface with i (or start the TUI with --server or --usb) to program the device"
-                    .to_string(),
-            );
+        let Some(target) = self.job_target() else {
+            self.navigation.status_message = Some("No project is open to program".to_string());
 
             return;
         };
@@ -5199,25 +5220,31 @@ mod project_editor_tests {
 
         let mut app = parameter_ref_default_app();
         app.operations.download_context = Some(DownloadContext {
-            target: None,
+            target: InterfaceSelection::Automatic,
             master_data: None,
             security: NoArguments::parse_from(["tui"]).security,
         });
 
-        assert_eq!(app.interface_in_use(), None);
+        assert_eq!(app.interface_in_use().as_deref(), Some("automatic"));
 
-        // The chooser is open and empty while the search runs; nothing can
-        // be chosen yet.
-        let (tx, rx) = std::sync::mpsc::channel();
+        // The chooser is open with only automatic selection while the
+        // search runs; it can be chosen before the search ends.
+        let (_waiting, rx) = std::sync::mpsc::channel::<InterfaceSearch>();
 
         app.operations.interface_menu = Some(InterfaceMenu::new(rx));
 
         assert!(app.operations.interface_search_active());
         assert!(!app.operations.poll_interface_search());
+        assert!(app.operations.interface_menu().expect("open").automatic_highlighted());
 
         app.confirm_interface();
 
-        assert!(app.operations.interface_menu_active());
+        assert!(!app.operations.interface_menu_active());
+        assert_eq!(app.interface_in_use().as_deref(), Some("automatic"));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        app.operations.interface_menu = Some(InterfaceMenu::new(rx));
 
         // A router that only routes, then a tunnel.
         let control = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
@@ -5247,23 +5274,25 @@ mod project_editor_tests {
 
         // An interface that cannot be opened by what the search told is
         // not taken, and the chooser stays.
+        app.operations.move_interface_selection(1);
         app.confirm_interface();
 
         assert!(app.operations.interface_menu_active());
-        assert_eq!(app.interface_in_use(), None);
+        assert_eq!(app.interface_in_use().as_deref(), Some("automatic"));
 
-        // The selection stops at the ends of the list.
+        // The selection stops at the ends of the list: automatic selection
+        // and the two interfaces.
         app.operations.move_interface_selection(10);
 
-        assert_eq!(app.operations.interface_menu().expect("open").selected(), 1);
+        assert_eq!(app.operations.interface_menu().expect("open").selected(), 2);
 
         app.confirm_interface();
 
         assert!(!app.operations.interface_menu_active());
         assert_eq!(app.interface_in_use().as_deref(), Some("KNX/IP tunnel 192.168.1.20:3671"));
         assert!(matches!(
-            app.operations.download_context.as_ref().and_then(|context| context.target.as_ref()),
-            Some(BusTarget::Ip(target)) if *target == control
+            app.operations.download_context.as_ref().map(|context| &context.target),
+            Some(InterfaceSelection::Fixed(BusTarget::Ip(target))) if *target == control
         ));
 
         // The device itself is taken over device management only where it
@@ -5288,6 +5317,7 @@ mod project_editor_tests {
 
         assert!(app.operations.poll_interface_search());
 
+        app.operations.move_interface_selection(1);
         app.confirm_interface_direct();
 
         assert!(app.operations.interface_menu_active(), "version 1 carries no load");

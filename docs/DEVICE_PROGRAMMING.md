@@ -86,6 +86,22 @@ tunnelling address the interface gives.
 the USB interfaces plugged in; the TUI's interface chooser shows the same
 list, and `d` there connects to a KNX/IP device itself.
 
+The TUI started without a connection flag selects the interface itself,
+as does `automatic`, the first row of its chooser. When a task starts, it
+searches the chosen networks and matches the KNXnet/IP servers that answer
+to the project's devices by serial number. It then takes, in this order:
+
+1. the device to be reached, where it is one of them: a tunnel through it
+   reaches its own management;
+2. the project interface with the fewest couplers between it and the
+   device;
+3. a server the project does not know, plainly, and only where the address
+   it reports puts it on the device's line or a line above.
+
+A project interface whose `ip_tunnelling` is `secure` is opened as its
+management user, with the credentials of the ETS keyring or the project.
+All devices of one task must be reached through the same interface.
+
 The interface the tool sends through is a device too. Through a USB
 interface whose programming mode can be read, the programming-mode search
 also asks the interface; an interface found in programming mode takes its

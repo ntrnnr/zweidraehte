@@ -278,8 +278,60 @@ pub struct DownloadOutcome {
     pub status_scope: std::collections::BTreeSet<ProjectDeviceId>,
 }
 
+/// What a job reaches the bus through.
+#[derive(Debug, Clone)]
+pub enum JobTarget {
+    /// The interface chosen before the job.
+    Fixed(BusTarget),
+    /// The interface the project's topology and a search on `networks`
+    /// choose for the job's devices, once they are planned.
+    Automatic { networks: Vec<std::net::Ipv4Addr> },
+}
+
+impl JobTarget {
+    /// The interface that reaches `devices`, searched for where it is
+    /// automatic. A secured tunnel takes its credentials from the ETS
+    /// keyring of `security`, or else from the project's own keys.
+    async fn resolve(
+        &self,
+        project_path: &std::path::Path,
+        security: &SecurityArgs,
+        devices: &[ProjectDeviceId],
+        stage: impl Fn(&str),
+    ) -> Result<BusTarget, String> {
+        let networks = match self {
+            Self::Fixed(target) => return Ok(target.clone()),
+            Self::Automatic { networks } => networks,
+        };
+
+        stage("Searching for an interface");
+
+        let found = zweidraehte_client::search_ip_on(zweidraehte_client::IpSearch::new(), networks)
+            .await
+            .map_err(|error| format!("searching for interfaces: {error}"))?;
+
+        let store = ProjectStore::open(project_path).map_err(|error| format!("opening project: {error}"))?;
+        let keyring = match security.keyring_path() {
+            Some(_) => security.load_keyring().map_err(|error| format!("loading the ETS keyring: {error}"))?,
+            None => zweidraehte_commissioning::project_keyring(&store).ok(),
+        };
+
+        let choice = zweidraehte_commissioning::interface::choose_batch_interface(
+            store.authored(),
+            devices,
+            &found,
+            keyring.as_ref(),
+        )
+        .map_err(|error| error.to_string())?;
+
+        stage(&format!("Interface: {}", choice.interface));
+
+        Ok(choice.target)
+    }
+}
+
 pub struct DownloadJob {
-    pub target: BusTarget,
+    pub target: JobTarget,
     pub project_path: PathBuf,
     pub device: Option<ProjectDeviceId>,
     /// Select every device whose desired deployment fingerprint changed.
@@ -292,7 +344,7 @@ pub struct DownloadJob {
 }
 
 pub struct UnloadJob {
-    pub target: BusTarget,
+    pub target: JobTarget,
     pub project_path: PathBuf,
     pub device: ProjectDeviceId,
     pub master_data: Option<PathBuf>,
@@ -302,7 +354,7 @@ pub struct UnloadJob {
 }
 
 pub struct DeviceTaskJob {
-    pub target: BusTarget,
+    pub target: JobTarget,
     pub project_path: PathBuf,
     pub device: ProjectDeviceId,
     pub master_data: Option<PathBuf>,
@@ -348,10 +400,13 @@ async fn run_device_task(mut job: DeviceTaskJob, tx: &Sender<DownloadMsg>) -> Re
         return Err("the task did not resolve exactly one device".into());
     }
 
+    let devices: Vec<_> = programming.plan().devices().iter().map(|device| device.id().clone()).collect();
+    let target = job.target.resolve(&job.project_path, &job.security, &devices, stage).await?;
+
     stage("Connecting to the bus");
 
     let execution = programming
-        .execute(|security| KnxBus::builder().with_security(security).connect(&job.target), &mut WorkerProgress {
+        .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut WorkerProgress {
             tx,
             control: Some(&mut job.control),
             serial_number: None,
@@ -649,17 +704,19 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
         programming.initialize().map_err(|error| format!("initializing project state: {error}"))?;
     }
 
+    let devices: Vec<_> = programming.plan().devices().iter().map(|device| device.id().clone()).collect();
+    let target = job.target.resolve(&job.project_path, &job.security, &devices, stage).await?;
+
     stage("Connecting to the bus");
 
     // Only a USB interface is reached through local management while the
     // load runs over the bus behind it; a device management connection
     // loads its device without a wait.
-    let interface = matches!(job.target, BusTarget::Usb(_));
+    let interface = matches!(target, BusTarget::Usb(_));
     let mut progress =
         WorkerProgress { tx, control: Some(&mut job.control), serial_number: assignment_serial, interface };
-    let execution = programming
-        .execute(|security| KnxBus::builder().with_security(security).connect(&job.target), &mut progress)
-        .await;
+    let execution =
+        programming.execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut progress).await;
     let completed = execution
         .as_ref()
         .map(|report| report.devices.iter().map(|device| device.id.to_string()).collect::<Vec<_>>().join(", "))
@@ -771,10 +828,13 @@ async fn run_unload(mut job: UnloadJob, tx: &Sender<DownloadMsg>) -> Result<Down
     }
 
     programming.set_policy(ProgrammingPolicy::default());
+    let devices: Vec<_> = programming.plan().devices().iter().map(|device| device.id().clone()).collect();
+    let target = job.target.resolve(&job.project_path, &job.security, &devices, stage).await?;
+
     stage("Connecting to the bus");
 
     let execution = programming
-        .execute(|security| KnxBus::builder().with_security(security).connect(&job.target), &mut WorkerProgress {
+        .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut WorkerProgress {
             tx,
             control: Some(&mut job.control),
             serial_number: None,

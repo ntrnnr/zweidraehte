@@ -105,15 +105,27 @@ pub struct CertificatePrompt {
 /// with their dashes.
 const CERTIFICATE_INPUT_LIMIT: usize = 48;
 
+/// How the interface a task reaches the bus through is chosen.
+#[derive(Debug, Clone)]
+pub enum InterfaceSelection {
+    /// Searched for when a task starts, for the devices it reaches: the
+    /// device itself where it is a KNXnet/IP interface, else the project
+    /// interface nearest to it.
+    Automatic,
+    /// The one named on the command line or chosen in the chooser.
+    Fixed(BusTarget),
+}
+
 /// What the App needs to start a download; provided from the CLI.
 pub struct DownloadContext {
-    pub target: Option<BusTarget>,
+    pub target: InterfaceSelection,
     pub master_data: Option<std::path::PathBuf>,
     pub security: zweidraehte_client::cli::SecurityArgs,
 }
 
-/// The chooser of the interface the bus is reached through: what a search
-/// found, and which of it is highlighted.
+/// The chooser of the interface the bus is reached through: automatic
+/// selection, then what a search found, and which of it is highlighted.
+/// Row 0 is automatic selection; row `n` is the `n`th interface found.
 pub struct InterfaceMenu {
     /// `None` while the search runs.
     search: Option<crate::download::InterfaceSearch>,
@@ -145,9 +157,14 @@ impl InterfaceMenu {
         self.selected
     }
 
-    /// The highlighted interface.
+    /// Whether automatic selection is highlighted.
+    pub fn automatic_highlighted(&self) -> bool {
+        self.selected == 0
+    }
+
+    /// The highlighted interface, if an interface found is.
     pub fn highlighted(&self) -> Option<&zweidraehte_client::FoundInterface> {
-        self.found().get(self.selected)
+        self.found().get(self.selected.checked_sub(1)?)
     }
 }
 
@@ -677,7 +694,8 @@ impl OperationUi {
     pub fn move_interface_selection(&mut self, delta: isize) {
         let Some(menu) = &mut self.interface_menu else { return };
 
-        let last = menu.found().len().saturating_sub(1);
+        // Automatic selection, then each interface found.
+        let last = menu.found().len();
         menu.selected = menu.selected.saturating_add_signed(delta).min(last);
     }
 

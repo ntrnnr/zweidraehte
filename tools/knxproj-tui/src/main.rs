@@ -234,7 +234,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     app.set_download_context(app::DownloadContext {
-        target: args.target.to_target(tunnel_keyring.as_ref())?,
+        // Without an interface on the command line, each task chooses one.
+        target: match args.target.to_target(tunnel_keyring.as_ref())? {
+            Some(target) => app::InterfaceSelection::Fixed(target),
+            None => app::InterfaceSelection::Automatic,
+        },
         master_data: args.master_data.clone(),
         security: args.security,
     });

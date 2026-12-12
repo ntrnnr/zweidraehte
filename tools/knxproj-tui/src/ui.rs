@@ -2450,7 +2450,7 @@ fn render_device_task_menu(frame: &mut Frame, app: &App) {
 fn render_interface_menu(frame: &mut Frame, menu: &crate::app::InterfaceMenu, in_use: Option<String>) {
     // A line for each interface and each search that failed, at least one
     // for the search's own state, and never more than the screen holds.
-    let rows = (menu.found().len() + menu.errors().len()).clamp(1, 12) as u16;
+    let rows = (1 + menu.found().len() + menu.errors().len()).clamp(2, 12) as u16;
     let area = fixed_centered_rect(84, rows + 6, frame.area());
 
     frame.render_widget(Clear, area);
@@ -2470,23 +2470,27 @@ fn render_interface_menu(frame: &mut Frame, menu: &crate::app::InterfaceMenu, in
     let in_use = in_use.unwrap_or_else(|| "none".to_owned());
     frame.render_widget(Paragraph::new(format!("In use: {in_use}")).style(Style::default().fg(Color::Gray)), chunks[0]);
 
-    let mut items: Vec<ListItem> = menu
-        .found()
-        .iter()
-        .enumerate()
-        .map(|(index, interface)| {
-            let active = index == menu.selected();
+    // Automatic selection first, then each interface found.
+    let row = |index: usize, label: String| {
+        let active = index == menu.selected();
 
-            let marker = if active { "▶ " } else { "  " };
-            let style = if active {
-                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::White)
-            };
+        let marker = if active { "▶ " } else { "  " };
+        let style = if active {
+            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
 
-            ListItem::new(format!("{marker}{}", crate::download::interface_label(interface))).style(style)
-        })
-        .collect();
+        ListItem::new(format!("{marker}{label}")).style(style)
+    };
+    let mut items: Vec<ListItem> =
+        vec![row(0, "automatic — the device itself, or the project interface nearest to it".to_owned())];
+    items.extend(
+        menu.found()
+            .iter()
+            .enumerate()
+            .map(|(index, interface)| row(index + 1, crate::download::interface_label(interface))),
+    );
 
     if menu.searching() {
         items.push(ListItem::new("  Searching the networks and USB…").style(Style::default().fg(Color::Yellow)));
@@ -3128,7 +3132,8 @@ mod layout_tests {
 
         let found = draw(&operations, Some("USB interface".to_owned()));
         assert!(found.contains("In use: USB interface"));
-        assert!(found.contains("▶ Line 1 — KNX/IP tunnel 192.168.1.20:3671"));
+        assert!(found.contains("▶ automatic"));
+        assert!(found.contains("  Line 1 — KNX/IP tunnel 192.168.1.20:3671"));
         assert!(found.contains("Stick — USB 147B:5120"));
         assert!(found.contains("USB: no access"));
         assert!(!found.contains("Searching"));
