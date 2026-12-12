@@ -6,6 +6,7 @@ use zweidraehte_ets_files::schema::LoadControl;
 use super::property::selector;
 use super::{ExecutionErrorKind, Failure, Outcome, ProcedureRun};
 use crate::access::{AccessErrorKind, DeviceManagement, MemorySpace, ObjectSelector};
+use crate::location::AddressSpace;
 use crate::procedure::Control;
 use crate::profile::ResourceName;
 
@@ -15,8 +16,6 @@ const LOAD_STATE_CONTROL: u16 = 5;
 const SECURITY_OBJECT: u16 = 17;
 /// The IP parameter object.
 const IP_OBJECT: u16 = 11;
-/// Where memory-mapped machines take their events.
-const LOAD_CONTROL_BLOCK: u32 = 0x0104;
 /// Temporary states a machine may pass through, and how long they may last.
 const LOAD_COMPLETING: u8 = 5;
 const UNLOADING: u8 = 4;
@@ -249,25 +248,35 @@ impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
     async fn memory_mapped(&mut self, event: &Event) -> Outcome {
         let machine = event.index.ok_or_else(|| Failure::invalid("a memory-mapped machine without an index"))?;
 
-        let status_name = match machine {
-            1 => ResourceName::GroupAddressTableLoadStatus,
-            2 => ResourceName::GroupAssociationTableLoadStatus,
-            3 => ResourceName::ApplicationLoadStatus,
-            4 => ResourceName::PeiprogLoadStatus,
+        // The mask says where each machine takes its events and shows its
+        // state.
+        let (control_name, status_name) = match machine {
+            1 => (ResourceName::GroupAddressTableLoadControl, ResourceName::GroupAddressTableLoadStatus),
+            2 => (ResourceName::GroupAssociationTableLoadControl, ResourceName::GroupAssociationTableLoadStatus),
+            3 => (ResourceName::ApplicationLoadControl, ResourceName::ApplicationLoadStatus),
+            4 => (ResourceName::PeiprogLoadControl, ResourceName::PeiprogLoadStatus),
             other => return Err(Failure::unsupported(format!("memory-mapped load state machine {other}"))),
         };
 
-        let status = self
-            .target
-            .profile
-            .remote_resource(status_name)
-            .and_then(|resource| resource.location)
-            .ok_or_else(|| Failure::invalid(format!("the mask has no {status_name:?} resource")))?;
+        let profile = &self.target.profile;
+        let located = |name: ResourceName| {
+            profile
+                .remote_resource(name)
+                .and_then(|resource| resource.location)
+                .ok_or_else(|| Failure::invalid(format!("the mask has no {name:?} resource")))
+        };
+
+        let control = located(control_name)?;
+        let status = located(status_name)?;
+
+        if control.space() != AddressSpace::StandardMemory {
+            return Err(Failure::unsupported(format!("a memory-mapped load control in {:?}", control.space())));
+        }
 
         // [(lsm << 4) | transition, payload[0], 00, payload[1..9]], unverified.
         let mut block = vec![(machine << 4) | event.transition, event.payload[0], 0];
         block.extend_from_slice(&event.payload[1..]);
-        self.target.device.write_memory(MemorySpace::Standard, LOAD_CONTROL_BLOCK, &block, false, false).await?;
+        self.target.device.write_memory(MemorySpace::Standard, control.start(), &block, false, false).await?;
 
         let wanted = expected(event.transition);
         let mut waited = 0;

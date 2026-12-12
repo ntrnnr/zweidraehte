@@ -1451,6 +1451,54 @@ fn only_a_coupler_between_two_twisted_pair_segments_runs_as_a_repeater() {
 }
 
 #[test]
+fn a_load_state_machine_in_memory_takes_its_event_where_the_mask_places_its_control() {
+    // A mask whose load state machines are driven through memory. Its
+    // application's machine has its control at `control` and its state at
+    // B6ECh, and the mask's procedure loads it.
+    let run = |control: u32, state: u8| {
+        let resources = format!(
+            r#"<Resource Name="ApplicationLoadControl" Access="remote">
+              <Location AddressSpace="StandardMemory" StartAddress="{control}"/>
+              <ResourceType Length="11"/><AccessRights Read="Runtime" Write="Configuration"/></Resource>
+            <Resource Name="ApplicationLoadStatus" Access="remote">
+              <Location AddressSpace="StandardMemory" StartAddress="46828"/>
+              <ResourceType Length="1"/><AccessRights Read="Runtime" Write="None"/></Resource>"#
+        );
+        let xml = MASTER_DATA
+            .replace("{features}", r#"<Feature Name="PropertyMappedLsms" Value="0" />"#)
+            .replace("{resources}", &resources)
+            .replace("<LdCtrlConnect />", r#"<LdCtrlConnect /><LdCtrlLoad LsmIdx="3" />"#);
+        let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+
+        let mut target = Fake::new(0x0012);
+        target.memory.insert(0xB6EC, state);
+        let outcome = load(&catalog, &mut target, &mut NoCallbacks);
+
+        (outcome.result, writes(&target).iter().map(|write| (*write).to_owned()).collect::<Vec<_>>())
+    };
+
+    // The event goes to the control: machine 3 and the load event, then
+    // the event's ten octets. A machine that answers "loading" is loaded.
+    let (result, written) = run(0x104, 2);
+    result.expect("the download completes");
+    assert_eq!(written, ["write 0x104 3100000000000000000000", "write 0x100 01020304"]);
+
+    // One in any other state stops the download.
+    let (result, written) = run(0x104, 1);
+    assert!(
+        matches!(&result, Err(LoadError::Execution(error))
+            if matches!(error.kind, crate::interp::ExecutionErrorKind::UnexpectedLoadState { expected: 2, actual: 1 })),
+        "{result:?}"
+    );
+    assert_eq!(written, ["write 0x104 3100000000000000000000"]);
+
+    // The place is the mask's to name.
+    let (result, written) = run(0x200, 2);
+    result.expect("the download completes");
+    assert_eq!(written, ["write 0x200 3100000000000000000000", "write 0x100 01020304"]);
+}
+
+#[test]
 fn an_application_download_leaves_the_individual_address_in_the_image_alone() {
     // The address is programmed on its own. Where a family keeps it in
     // the memory a program's segment covers, its two octets are not sent.
