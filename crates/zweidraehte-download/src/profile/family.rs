@@ -20,6 +20,8 @@
 //! Add the section to each as it is found.
 
 use super::schema::ManagementModel;
+use crate::image::Image;
+use crate::location::{ImageRange, ResourceLocation};
 use zweidraehte_proto::device::MaskVersion;
 
 // ================================================================================
@@ -75,6 +77,40 @@ pub(super) struct Family {
 
     /// Whether a coupler has a second router object, for its other side.
     pub secondary_router_object: bool,
+
+    /// The memory the application program writes itself while it runs, by
+    /// the checksum limit that leaves it unguarded. A device that has run
+    /// holds other octets there than it was loaded with, so a comparison
+    /// leaves them out.
+    pub checksum_limit: Option<ChecksumLimit>,
+}
+
+/// A page of EEPROM that the device guards by a checksum, up to a limit
+/// its application program sets.
+///
+/// What lies from the limit on is left out of the checksum, because the
+/// application writes there itself: values it keeps over a power failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChecksumLimit {
+    /// The first address of the guarded page.
+    pub page: u32,
+    /// The address of the octet that holds the limit, as an offset into
+    /// the page.
+    pub limit_at: u32,
+    /// The first address behind the unguarded memory.
+    pub end: u32,
+}
+
+impl ChecksumLimit {
+    /// The unguarded memory, by the limit `image` holds. `None` where the
+    /// image does not hold the limit, or the limit leaves nothing out.
+    pub(super) fn unguarded(&self, image: &Image) -> Option<ImageRange> {
+        let segment = image.covering(ResourceLocation::standard_memory(self.limit_at), 1)?;
+        let limit = segment.data()[(self.limit_at - segment.location().start()) as usize];
+
+        let start = self.page + u32::from(limit);
+        (start < self.end).then(|| ImageRange::new(ResourceLocation::standard_memory(start), self.end - start))
+    }
 }
 
 // ================================================================================
@@ -90,11 +126,23 @@ impl Family {
         implicit_object_types: 0,
         long_memory_services: true,
         secondary_router_object: false,
+        checksum_limit: None,
     };
 
     /// BCU 1, System 1: masks 0010h to 0013h and their power-line
     /// counterparts 1011h to 1013h. Everything is managed through memory.
-    pub(super) const BCU_1: Self = Self { name: "BCU 1", interface_objects: false, ..Self::COMMON };
+    ///
+    /// Its EEPROM from 0100h on is guarded by a checksum, up to the limit
+    /// in the octet at 0108h. The unguarded memory is taken to end one
+    /// octet before the page does, so 01FFh stays in a comparison.
+    // TODO: find what 01FFh holds, or a device whose application writes
+    // it, and let the range run to the end of the page.
+    pub(super) const BCU_1: Self = Self {
+        name: "BCU 1",
+        interface_objects: false,
+        checksum_limit: Some(ChecksumLimit { page: 0x100, limit_at: 0x108, end: 0x1FF }),
+        ..Self::COMMON
+    };
 
     /// BCU 2, System 2: masks 0020h, 0021h and 0025h.
     pub(super) const BCU_2: Self = Self { name: "BCU 2", ..Self::COMMON };
@@ -231,6 +279,51 @@ mod tests {
             (0xFFFF, NoModel, Family::UNMANAGED),
         ] {
             assert_eq!(Family::of(model, MaskVersion::from(mask_version)), family, "mask {mask_version:04X}");
+        }
+    }
+
+    #[test]
+    fn the_memory_behind_a_checksum_limit_is_what_the_image_says() {
+        use crate::Segment;
+
+        let limit = Family::BCU_1.checksum_limit.expect("a BCU 1 guards its EEPROM by a checksum");
+        let page = |limit: u8| {
+            let mut octets = vec![0u8; 0x100];
+            octets[8] = limit;
+
+            let mut image = Image::new();
+            image.merge(Segment::unmasked(ResourceLocation::standard_memory(0x100), octets));
+
+            image
+        };
+        let from = |start, size| Some(ImageRange::new(ResourceLocation::standard_memory(start), size));
+
+        // From the limit to the octet before the last of the page.
+        assert_eq!(limit.unguarded(&page(0xE0)), from(0x1E0, 0x1F));
+        assert_eq!(limit.unguarded(&page(0xFE)), from(0x1FE, 1));
+
+        // A limit at the end of the page leaves nothing out, and only an
+        // image that holds the octet tells the limit.
+        assert_eq!(limit.unguarded(&page(0xFF)), None);
+        assert_eq!(limit.unguarded(&Image::new()), None);
+    }
+
+    #[test]
+    fn only_a_bcu_1_has_a_checksum_limit() {
+        for family in [
+            Family::BCU_2,
+            Family::SYSTEM_7,
+            Family::SYSTEM_7_0700,
+            Family::SYSTEM_B,
+            Family::SYSTEM_300,
+            Family::COUPLER,
+            Family::COUPLER_1_2,
+            Family::COUPLER_LATER,
+            Family::MEDIA_COUPLER_PL,
+            Family::MEDIA_COUPLER_RF,
+            Family::UNMANAGED,
+        ] {
+            assert_eq!(family.checksum_limit, None, "{}", family.name);
         }
     }
 

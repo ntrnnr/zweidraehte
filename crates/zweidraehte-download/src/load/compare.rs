@@ -20,13 +20,13 @@
 use super::record::Record;
 use super::task::{DeviceTask, TaskRequest};
 use super::{LoadError, Target, link};
+use crate::DownloadOptions;
 use crate::access::{AccessErrorKind, DeviceManagement, ToolAccess};
 use crate::build::decode::{DecodedTables, Source, filter_table_in_use};
 use crate::build::{BuildInput, OnlineFacts};
 use crate::interp::{OctetDifference, Session, differing_octets};
 use crate::profile::{DeviceAccess, ResourceName};
 use crate::provider::{Application, Device};
-use crate::{DownloadOptions, Image, ImageRange, ResourceLocation};
 use core::fmt;
 use zweidraehte_ets_files::MasterData;
 use zweidraehte_proto::address::GroupAddress;
@@ -377,7 +377,7 @@ async fn contents<D: ToolAccess>(
         .ranges
         .into_iter()
         .chain(read_tables.ranges)
-        .chain(unchecked_memory(image, target.profile.mask_version()))
+        .chain(target.profile.self_written_memory(image))
         .chain(excluded_by_product)
         .collect();
 
@@ -390,35 +390,6 @@ async fn contents<D: ToolAccess>(
     }
 
     Ok(())
-}
-
-/// The memory of a BCU 1 its application may change as it runs.
-///
-/// A BCU 1 guards its EEPROM from 0100h on by a checksum, up to a limit
-/// the application program sets in the octet at 0108h. What lies behind
-/// the limit, up to the last octet of the page, is left out of the checksum because
-/// the application writes there itself: values it keeps over a power
-/// failure. A device that has run holds other octets there than the ones
-/// it was loaded with.
-fn unchecked_memory(image: &Image, mask_version: u16) -> Option<ImageRange> {
-    const PAGE: u32 = 0x100;
-    const CHECK_LIMIT: u32 = 0x108;
-
-    // TODO: why the last octet of the page is compared again is not
-    // known; devices are compared this way by other tools.
-    const LAST: u32 = 0x1FF;
-
-    if mask_version & 0x0FF0 != 0x0010 {
-        return None;
-    }
-
-    let location = ResourceLocation::standard_memory(CHECK_LIMIT);
-    let segment = image.covering(location, 1)?;
-    let limit = segment.data()[(CHECK_LIMIT - segment.location().start()) as usize];
-
-    // A limit at the end of the page leaves nothing out.
-    let start = PAGE + u32::from(limit);
-    (limit < 0xFF).then(|| ImageRange::new(ResourceLocation::standard_memory(start), LAST - start))
 }
 
 /// Differing bits within the overlapping ranges of two filter tables.
@@ -626,32 +597,6 @@ mod tests {
                 .collect(),
             ranges: Vec::new(),
         }
-    }
-
-    #[test]
-    fn a_bcu_1_is_not_compared_behind_its_check_limit() {
-        use crate::Segment;
-
-        let page = |limit: u8| {
-            let mut octets = vec![0u8; 0x100];
-            octets[8] = limit;
-
-            let mut image = Image::new();
-            image.merge(Segment::unmasked(ResourceLocation::standard_memory(0x100), octets));
-
-            image
-        };
-        let from = |start, size| Some(ImageRange::new(ResourceLocation::standard_memory(start), size));
-
-        // From the limit to the octet before the last of the page.
-        assert_eq!(unchecked_memory(&page(0xE0), 0x0012), from(0x1E0, 0x1F));
-        assert_eq!(unchecked_memory(&page(0xFE), 0x0012), from(0x1FE, 1));
-        assert_eq!(unchecked_memory(&page(0xFF), 0x0012), None);
-
-        // Only a BCU 1 has the limit there, and only an image that holds
-        // the octet tells it.
-        assert_eq!(unchecked_memory(&page(0xE0), 0x0020), None);
-        assert_eq!(unchecked_memory(&Image::new(), 0x0012), None);
     }
 
     /// Communication, read, write and transmit, at low priority.

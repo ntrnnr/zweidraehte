@@ -23,8 +23,8 @@ pub use schema::{
     ResourceName, UnknownSchemaValue,
 };
 
-use crate::image::Segment;
-use crate::location::{AddressSpace, ResourceLocation};
+use crate::image::{Image, Segment};
+use crate::location::{AddressSpace, ImageRange, ResourceLocation};
 use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::product::LoadProcedureStyle;
 use zweidraehte_ets_files::schema::LoadControl;
@@ -548,6 +548,14 @@ impl DeviceProfile {
 
     pub fn has_secondary_router_object(&self) -> bool {
         self.family.secondary_router_object
+    }
+
+    /// The memory `image` holds that the device's application program
+    /// writes itself while it runs. A device that has run holds other
+    /// octets there than it was loaded with. `None` for a family without
+    /// such memory, or where the image does not tell where it starts.
+    pub(crate) fn self_written_memory(&self, image: &Image) -> Option<ImageRange> {
+        self.family.checksum_limit.and_then(|limit| limit.unguarded(image))
     }
 
     // ====================================================================
