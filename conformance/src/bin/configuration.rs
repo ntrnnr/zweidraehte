@@ -254,6 +254,17 @@ impl DeviceManagement for Recording<'_> {
         self.inner.is_connected()
     }
 
+    // A task narrows the connection to what the way to the DUT passes; the
+    // bus access that splits the transfers has to hear of it, and says how
+    // much of a frame its security envelope takes.
+    fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
+        self.inner.limit_apdu(max_apdu)
+    }
+
+    fn envelope(&self) -> u16 {
+        self.inner.envelope()
+    }
+
     async fn synchronize(&mut self) -> AccessResult<()> {
         self.inner.synchronize().await
     }

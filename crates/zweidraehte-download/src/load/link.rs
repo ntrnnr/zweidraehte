@@ -564,6 +564,12 @@ impl<D: ToolAccess> DeviceManagement for Coupler<'_, D> {
         not_on_a_coupler()
     }
 
+    /// A coupler on the way is asked in standard frames, which nothing
+    /// narrows.
+    fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
+        max_apdu
+    }
+
     async fn disconnect(&mut self) -> AccessResult<()> {
         self.0.disconnect_coupler().await
     }

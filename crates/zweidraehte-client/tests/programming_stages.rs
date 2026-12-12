@@ -115,6 +115,10 @@ impl DeviceManagement for Recording {
         Ok(ConnectionFacts { descriptor: 0x0012, max_apdu: 15 })
     }
 
+    fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
+        max_apdu
+    }
+
     async fn disconnect(&mut self) -> AccessResult<()> {
         self.calls.push("disconnect".into());
         self.open = false;

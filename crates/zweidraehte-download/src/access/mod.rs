@@ -316,13 +316,17 @@ pub trait DeviceManagement {
         false
     }
 
-    /// Limit outgoing APDUs to the route's `max_apdu` bytes. Return the resulting
-    /// service payload limit, accounting for the security envelope. Implementations
-    /// that split transfers must use the new limit. The default returns the supplied
-    /// limit without changing the transport.
-    fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
-        max_apdu
-    }
+    /// Limit outgoing APDUs to `max_apdu` bytes: what the way to the device
+    /// passes, or what a failed extended service falls back to. Return the
+    /// resulting service payload limit, accounting for the security envelope. An
+    /// implementation that splits transfers into frames sizes them by the new
+    /// limit from then on.
+    ///
+    /// Required of every implementation, a wrapper around another included:
+    /// with a default that changes nothing, a wrapper that does not pass the
+    /// call on sends frames the way to the device does not carry. An
+    /// implementation that splits nothing returns `max_apdu`.
+    fn limit_apdu(&mut self, max_apdu: u16) -> u16;
 
     /// Current maximum service APDU size, if it has changed since
     /// [`ConnectionFacts`] was returned. A live connection can fall back to shorter
