@@ -405,6 +405,15 @@ pub struct ProjectConfig {
     pub topology_xml: String,
 }
 
+/// How the application programs of a package get their `Hash`.
+pub(super) enum SignedApplications<'a> {
+    /// Derive each hash from the program's attributes and write it into the
+    /// program. Used for content this crate generated.
+    Derived,
+    /// Keep every program byte for byte; these are the hashes they declare.
+    Preserved(&'a HashMap<String, String>),
+}
+
 /// Sign all manufacturer files and return the signed directory contents
 /// together with the directory signature.
 ///
@@ -413,21 +422,30 @@ pub struct ProjectConfig {
 /// which embed a project instead.
 fn sign_manufacturer_files(
     config: &SigningConfig,
+    applications: &SignedApplications<'_>,
     include_catalog: bool,
     key: &ConverterKey,
 ) -> Result<SignedDirectory, SigningError> {
     use super::signatures::sign_directory_contents;
 
-    // Sign each ApplicationProgram XML (add Hash attribute) and collect
-    // all app program hashes for Hardware.xml signing.
+    // Collect every application program hash for Hardware.xml signing,
+    // signing the programs first where the hash is ours to derive.
     let mut all_app_hashes: HashMap<String, String> = HashMap::new();
     let mut signed_app_programs: Vec<(String, Vec<u8>)> = Vec::new();
 
     for (program_id, program_xml) in &config.application_programs {
-        let signed_xml = sign_application_program_xml(program_xml)?;
-        let hashes = extract_app_program_hashes(&signed_xml)?;
-        all_app_hashes.extend(hashes);
-        signed_app_programs.push((format!("{}.xml", program_id), signed_xml.into_bytes()));
+        let program_bytes = match applications {
+            SignedApplications::Derived => {
+                let signed_xml = sign_application_program_xml(program_xml)?;
+                all_app_hashes.extend(extract_app_program_hashes(&signed_xml)?);
+                signed_xml.into_bytes()
+            }
+            SignedApplications::Preserved(_) => program_xml.as_bytes().to_vec(),
+        };
+        signed_app_programs.push((format!("{}.xml", program_id), program_bytes));
+    }
+    if let SignedApplications::Preserved(hashes) = applications {
+        all_app_hashes.extend(hashes.iter().map(|(id, hash)| (id.clone(), hash.clone())));
     }
 
     // Sign Hardware.xml using the collected hashes from all app programs.
@@ -483,9 +501,19 @@ pub fn create_knxprod(
     master_data: MasterDataSource,
     key: &ConverterKey,
 ) -> Result<Vec<u8>, SigningError> {
+    write_knxprod(config, SignedApplications::Derived, master_data, key)
+}
+
+/// Sign the manufacturer directory and write it as a `.knxprod` ZIP.
+pub(super) fn write_knxprod(
+    config: &SigningConfig,
+    applications: SignedApplications<'_>,
+    master_data: MasterDataSource,
+    key: &ConverterKey,
+) -> Result<Vec<u8>, SigningError> {
     let manuf_dir = format!("M-{}", config.manufacturer_id);
     let master_xml = get_master_data(&master_data)?;
-    let (dir_files, dir_signature) = sign_manufacturer_files(config, true, key)?;
+    let (dir_files, dir_signature) = sign_manufacturer_files(config, &applications, true, key)?;
 
     let mut zip_buffer = Cursor::new(Vec::new());
     {
@@ -538,7 +566,7 @@ pub fn create_knxproj_multi(
         if !directories.insert(directory.clone()) {
             return Err(SigningError::DuplicateManufacturer(directory));
         }
-        let (files, signature) = sign_manufacturer_files(config, false, key)?;
+        let (files, signature) = sign_manufacturer_files(config, &SignedApplications::Derived, false, key)?;
         manufacturers.push((directory, files, signature));
     }
 
@@ -575,7 +603,7 @@ pub fn create_knxproj_multi(
 }
 
 /// Extract ApplicationProgram Hash attribute from XML.
-fn extract_app_program_hashes(xml: &str) -> Result<HashMap<String, String>, SigningError> {
+pub(super) fn extract_app_program_hashes(xml: &str) -> Result<HashMap<String, String>, SigningError> {
     let mut hashes = HashMap::new();
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -602,30 +630,30 @@ fn extract_app_program_hashes(xml: &str) -> Result<HashMap<String, String>, Sign
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::schema::HardwareKnx;
     use crate::signing::verify_hardware_xml;
 
-    const ROOT: &str = r#"<KNX xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" CreatedBy="MT" ToolVersion="6.4.8850.0" xmlns="http://knx.org/xml/project/20">"#;
-    const PROGRAM_ID: &str = "M-0083_A-0457-10-06BC";
+    pub(in super::super) const ROOT: &str = r#"<KNX xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" CreatedBy="MT" ToolVersion="6.4.8850.0" xmlns="http://knx.org/xml/project/20">"#;
+    pub(in super::super) const PROGRAM_ID: &str = "M-0083_A-0457-10-06BC";
     /// A vendor-style 16-octet program hash, which this crate would never
     /// derive itself.
-    const PROGRAM_HASH: &str = "BuvzeOyM3i7kwuo+JEYNvA==";
+    pub(in super::super) const PROGRAM_HASH: &str = "BuvzeOyM3i7kwuo+JEYNvA==";
 
-    fn converter_key() -> ConverterKey {
+    pub(in super::super) fn converter_key() -> ConverterKey {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join("converter_key.xml");
         ConverterKey::from_file(path).expect("converter key loads")
     }
 
-    fn program_hashes() -> HashMap<String, String> {
+    pub(in super::super) fn program_hashes() -> HashMap<String, String> {
         HashMap::from([(PROGRAM_ID.to_owned(), PROGRAM_HASH.to_owned())])
     }
 
     /// Hardware as a project export leaves it: one hardware with its program
     /// relation, one whose relation the export dropped, no registration.
     /// The product text needs escaping, which signing must not double.
-    fn exported_hardware() -> String {
+    pub(in super::super) fn exported_hardware() -> String {
         let unsigned = format!(
             "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\n{ROOT}<ManufacturerData><Manufacturer RefId=\"M-0083\"><Hardware>\
              <Hardware Id=\"M-0083_H-488-1\" Name=\"Supply\" SerialNumber=\"488\" VersionNumber=\"1\" BusCurrent=\"1280\" HasIndividualAddress=\"true\" HasApplicationProgram=\"true\" IsPowerSupply=\"true\">\

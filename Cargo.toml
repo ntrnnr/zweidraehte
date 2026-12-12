@@ -26,6 +26,7 @@ members = [
     "tools/bus-tools",
     "tools/knx-provision",
     "tools/knx-config",
+    "tools/knxprod-repack",
     "tools/xtask",
 ]
 

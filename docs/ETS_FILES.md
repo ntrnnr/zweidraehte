@@ -387,6 +387,35 @@ store keeps the original archive byte-for-byte, checks available directory
 and registration signatures, and reports mismatches as warnings. See
 [Project package store](#project-package-store).
 
+### Repackaging products from a project
+
+A `.knxproj` carries every product its project uses, but not as an
+importable package. The embedded manufacturer directory has no
+`Catalog.xml` and no `RegistrationInfo`, and its hardware is cut down to
+what the project instantiates. The `knxprod-repack` utility writes one
+converter-signed `.knxprod` per manufacturer directory of a `.knxproj`, a
+`.knxprod` or an extracted package directory:
+
+```bash
+cargo run -p knxprod-repack -- --key converter_key.xml --out repackaged \
+  "Test Project.knxproj"
+```
+
+Application programs and auxiliary files are copied byte for byte, including
+each program’s declared `Hash`. A vendor’s program hash is a 16-octet digest
+that this crate cannot derive, so the declared value feeds the
+`Hardware2Program` hashes instead. The declared hardware hashes are checked
+against the hash model before anything is signed, and a mismatch is an
+error. The `RegistrationInfo` elements become converter-signed `Registered`
+ones. Where the source has no catalogue, a one-section catalogue offers each
+product with its program relations. Hardware whose relations the export
+dropped is left out. Every package is imported into a scratch
+[package store](#project-package-store) before it is written.
+
+The result is a converted product. A vendor certification does not survive.
+See [repackage.rs](../crates/zweidraehte-ets-files/src/signing/packaging/repackage.rs)
+for `repackage_knxprod` and `synthesize_catalogue_xml`.
+
 ### Project keyrings
 
 The `.knxkeys` API keeps decrypted passwords, authentication strings, FDSKs,

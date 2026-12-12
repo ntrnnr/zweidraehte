@@ -23,6 +23,7 @@ mod binary_writer;
 mod hashes;
 mod keys;
 mod packager;
+mod repackage;
 mod signatures;
 
 pub use attributes::normalize_appl_prog_id;
@@ -32,6 +33,7 @@ pub use packager::{
     ProjectConfig, create_knxprod, create_knxproj, create_knxproj_multi, sign_application_program_xml,
     sign_hardware_xml,
 };
+pub use repackage::{repackage_knxprod, synthesize_catalogue_xml};
 pub use signatures::{
     sign_directory_contents, verify_directory_signature, verify_hardware_xml, verify_registration_signature,
 };

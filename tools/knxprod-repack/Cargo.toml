@@ -1,0 +1,16 @@
+[package]
+name = "knxprod-repack"
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Repackage products from a .knxproj, .knxprod or extracted directory as converter-signed .knxprod files"
+
+[[bin]]
+name = "knxprod-repack"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { workspace = true, features = ["derive"] }
+zweidraehte-ets-files = { version = "0.1.0", path = "../../crates/zweidraehte-ets-files", features = ["signing"] }

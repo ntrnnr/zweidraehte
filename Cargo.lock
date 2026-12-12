@@ -2883,6 +2883,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "knxprod-repack"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "zweidraehte-ets-files",
+]
+
+[[package]]
 name = "knxproj-tui"
 version = "0.1.0"
 dependencies = [

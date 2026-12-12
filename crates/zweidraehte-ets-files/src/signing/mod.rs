@@ -96,6 +96,10 @@ pub enum SigningError {
     #[error(transparent)]
     MasterData(#[from] crate::MasterDataError),
 
+    #[cfg(feature = "signing")]
+    #[error("cannot serialize the synthesized catalogue")]
+    CatalogueSerialize(#[source] quick_xml::SeError),
+
     #[error("Missing required element: {0}")]
     MissingElement(String),
 
