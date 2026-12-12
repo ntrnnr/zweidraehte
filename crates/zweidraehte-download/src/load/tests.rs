@@ -1030,6 +1030,122 @@ fn a_coupler_without_interface_objects_is_not_asked_what_it_passes() {
     assert_eq!(outcome.coupler_lengths, [(LINE_COUPLER, 15)]);
 }
 
+/// The program segment a full download builds for the fixture under
+/// another mask: 32 octets of AAh from `address` on, as the image holds
+/// them, and which of them are valid.
+fn segment_under_mask(mask_id: &str, mask_number: u16, model: &str, address: u32) -> (Vec<u8>, Vec<u8>) {
+    let of_mask = |xml: &str| {
+        xml.replace("MV-0012", mask_id)
+            .replace(r#"MaskVersion="18""#, &format!(r#"MaskVersion="{mask_number}""#))
+            .replace(r#"ManagementModel="Bcu1""#, &format!(r#"ManagementModel="{model}""#))
+            .replace(r#"Address="256" Size="4""#, &format!(r#"Address="{address}" Size="32""#))
+            .replace("AQIDBA==", "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=")
+    };
+
+    let xml = of_mask(MASTER_DATA).replace("{features}", "").replace("{resources}", "");
+    let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+
+    // A System 7 program is refused without an association table to
+    // build its group communication in.
+    let tables = match model {
+        "BimM112" => r#"<AssociationTable CodeSegment="M-00FA_A-0001-01-0000_AS-100" Offset="24" MaxEntries="1" />"#,
+        _ => "",
+    };
+
+    let product = ProductData::from_mtxml_str(&of_mask(PRODUCT).replace("{options}", tables).replace("{secure}", ""))
+        .expect("fixture product parses")
+        .bind_master_data(Arc::clone(&catalog))
+        .expect("fixture document binds");
+    let device = Device::new(
+        &product,
+        InstallationConfiguration::new(IndividualAddress::new(1, 1, 23)),
+        &EncodedConfiguration::default(),
+        ResolvedKeyMaterial::default(),
+    )
+    .expect("fixture device normalizes");
+    let profile = crate::build::device_profile(&catalog, mask_id, &device).expect("the fixture mask resolves");
+
+    let built = crate::build(&BuildInput {
+        device: &device,
+        profile: &profile,
+        options: DownloadOptions::APPLICATION,
+        access: DeviceAccess::Remote,
+        online: &OnlineFacts::default(),
+    })
+    .expect("the fixture builds");
+
+    let image = built.image.expect("a full download builds an image");
+    let segment =
+        image.covering(crate::ResourceLocation::standard_memory(address), 32).expect("the image holds the segment");
+
+    (segment.data().to_vec(), segment.mask().expect("a built segment says what is valid").to_vec())
+}
+
+#[test]
+fn an_application_download_leaves_the_individual_address_in_the_image_alone() {
+    // The address is programmed on its own. Where a family keeps it in
+    // the memory a program's segment covers, its two octets are not sent.
+    for (mask_id, number, model, segment, address) in [
+        ("MV-0012", 0x0012, "Bcu1", 0x100, Some(0x117)),
+        ("MV-1012", 0x1012, "Bcu1", 0x100, Some(0x117)),
+        ("MV-0020", 0x0020, "Bcu2", 0x100, Some(0x117)),
+        ("MV-0700", 0x0700, "BimM112", 0x4000, Some(0x4001)),
+        ("MV-0705", 0x0705, "BimM112", 0x4000, Some(0x4001)),
+        ("MV-5705", 0x5705, "BimM112", 0x4000, Some(0x4001)),
+        ("MV-07B0", 0x07B0, "SystemB", 0x100, None),
+        ("MV-0911", 0x0911, "Bcu1", 0x100, None),
+        ("MV-091A", 0x091A, "Bcu1", 0x100, None),
+        ("MV-1900", 0x1900, "BimM112", 0x4000, None),
+    ] {
+        let (_, valid) = segment_under_mask(mask_id, number, model, segment);
+
+        let mut expected = vec![0xFF; 32];
+
+        if let Some(address) = address {
+            let at = (address - segment) as usize;
+            expected[at..at + 2].fill(0);
+        }
+
+        assert_eq!(valid, expected, "{mask_id}");
+    }
+}
+
+#[test]
+fn a_coupler_before_firmware_2_keeps_its_registers_whatever_its_program_holds() {
+    let mut fixed = vec![0xAA; 32];
+
+    for (offset, value) in [
+        (0x0D, 0xFF),
+        (0x12, 0xC3),
+        (0x13, 0xC3),
+        (0x14, 0xC3),
+        (0x15, 0xC3),
+        (0x16, 0x01),
+        (0x1A, 0xFF),
+        (0x1B, 0xCC),
+        (0x1C, 0xFF),
+    ] {
+        fixed[offset] = value;
+    }
+
+    for (mask_id, number, model, registers) in [
+        ("MV-0900", 0x0900, "Bcu1", true),
+        ("MV-0911", 0x0911, "Bcu1", true),
+        ("MV-0912", 0x0912, "Bcu1", true),
+        ("MV-091A", 0x091A, "Bcu1", true),
+        // A later coupler, a media coupler and end devices hold what
+        // their program holds.
+        ("MV-0920", 0x0920, "Bcu1", false),
+        ("MV-1900", 0x1900, "BimM112", false),
+        ("MV-0012", 0x0012, "Bcu1", false),
+        ("MV-07B0", 0x07B0, "SystemB", false),
+    ] {
+        let (data, _) = segment_under_mask(mask_id, number, model, 0x100);
+
+        assert_eq!(data, if registers { fixed.clone() } else { vec![0xAA; 32] }, "{mask_id}");
+    }
+}
+
 #[test]
 fn a_loaded_coupler_reports_what_it_passes_on_to_the_devices_behind_it() {
     // The fixture as a coupler whose device object holds its routing

@@ -11,19 +11,6 @@ use crate::location::{AddressSpace, ImageRange, ResourceLocation};
 use crate::profile::ResourceName;
 use zweidraehte_proto::pdt::PropertyDataType;
 
-/// Couplers on these masks get fixed register values over their program.
-const OLD_COUPLER_REGISTERS: [(u32, u8); 9] = [
-    (0x10D, 0xFF),
-    (0x112, 0xC3),
-    (0x113, 0xC3),
-    (0x114, 0xC3),
-    (0x115, 0xC3),
-    (0x116, 0x01),
-    (0x11A, 0xFF),
-    (0x11B, 0xCC),
-    (0x11C, 0xFF),
-];
-
 /// Pointer resources a partial download reads before writing.
 const TABLE_POINTERS: [ResourceName; 5] = [
     ResourceName::GroupAddressTablePtr,
@@ -60,11 +47,15 @@ impl Builder<'_> {
             }
         }
 
-        if self.mask() & 0xFFE0 == 0x0900 {
-            let range = ImageRange::new(ResourceLocation::standard_memory(0x10D), 0x11D - 0x10D);
+        // The values the device's family fixes go over the programs', where
+        // one segment holds all of them.
+        let fixed = self.profile().fixed_memory();
+
+        if let (Some((first, _)), Some((last, _))) = (fixed.first(), fixed.last()) {
+            let range = ImageRange::new(ResourceLocation::standard_memory(*first), last - first + 1);
 
             if let Some(segment) = self.image.covering_mut(range.location, range.size) {
-                for (address, value) in OLD_COUPLER_REGISTERS {
+                for (address, value) in fixed.iter().copied() {
                     if segment.mask().is_some() {
                         segment.set_byte(address, value)?;
                     } else {
@@ -111,13 +102,7 @@ impl Builder<'_> {
 
         // 6. The individual address stored in the address table is programmed
         // separately; an application download must not overwrite it.
-        let address = match self.mask() & 0x0FF0 {
-            0x0010 | 0x0020 => Some(0x117),
-            0x0700 => Some(0x4001),
-            _ => None,
-        };
-
-        if let Some(address) = address {
+        if let Some(address) = self.profile().individual_address_in_image() {
             let range = ImageRange::new(ResourceLocation::standard_memory(address), 2);
 
             if let Some(segment) = self.image.covering_mut(range.location, range.size) {

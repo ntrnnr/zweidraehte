@@ -83,6 +83,18 @@ pub(super) struct Family {
     /// holds other octets there than it was loaded with, so a comparison
     /// leaves them out.
     pub checksum_limit: Option<ChecksumLimit>,
+
+    /// Where the image holds the device's individual address, as an
+    /// address in standard memory. The address is programmed on its own,
+    /// so an application download leaves its two octets as the device has
+    /// them.
+    pub individual_address: Option<u32>,
+
+    /// Memory whose values a build fixes, whatever a program holds there:
+    /// addresses in standard memory with their values, in ascending
+    /// order. They are written only where one segment of the image holds
+    /// all of them.
+    pub fixed_memory: &'static [(u32, u8)],
 }
 
 /// A page of EEPROM that the device guards by a checksum, up to a limit
@@ -127,6 +139,8 @@ impl Family {
         long_memory_services: true,
         secondary_router_object: false,
         checksum_limit: None,
+        individual_address: None,
+        fixed_memory: &[],
     };
 
     /// BCU 1, System 1: masks 0010h to 0013h and their power-line
@@ -135,21 +149,30 @@ impl Family {
     /// Its EEPROM from 0100h on is guarded by a checksum, up to the limit
     /// in the octet at 0108h. The unguarded memory is taken to end one
     /// octet before the page does, so 01FFh stays in a comparison.
+    ///
+    /// The individual address follows the length of the address table at
+    /// 0116h.
     // TODO: find what 01FFh holds, or a device whose application writes
     // it, and let the range run to the end of the page.
+    // TODO: Master Data names 0117h as the `IndividualAddress` resource of
+    // BCU 1 and BCU 2 masks; read it from there. Mask 091Ah names it too
+    // and is not treated so.
     pub(super) const BCU_1: Self = Self {
         name: "BCU 1",
         interface_objects: false,
         checksum_limit: Some(ChecksumLimit { page: 0x100, limit_at: 0x108, end: 0x1FF }),
+        individual_address: Some(0x117),
         ..Self::COMMON
     };
 
-    /// BCU 2, System 2: masks 0020h, 0021h and 0025h.
-    pub(super) const BCU_2: Self = Self { name: "BCU 2", ..Self::COMMON };
+    /// BCU 2, System 2: masks 0020h, 0021h and 0025h. It keeps the address
+    /// table where a BCU 1 has it.
+    pub(super) const BCU_2: Self = Self { name: "BCU 2", individual_address: Some(0x117), ..Self::COMMON };
 
     /// BIM M112, System 7: masks 0701h and 0705h, and 2705h and 5705h on RF
-    /// and KNX IP.
-    pub(super) const SYSTEM_7: Self = Self { name: "System 7", ..Self::COMMON };
+    /// and KNX IP. Its address table starts at 4000h, the individual
+    /// address behind its length.
+    pub(super) const SYSTEM_7: Self = Self { name: "System 7", individual_address: Some(0x4001), ..Self::COMMON };
 
     /// The first BIM M112 mask, 0700h. It has no property services yet,
     /// and still numbers its load state machines like the object types
@@ -164,14 +187,36 @@ impl Family {
     /// System 300: mask 0300h and its variants by management descriptor.
     pub(super) const SYSTEM_300: Self = Self { name: "System 300", ..Self::COMMON };
 
+    /// The registers a coupler before firmware 2.0 keeps in its EEPROM,
+    /// with the values a build gives them: the run error flags at 010Dh,
+    /// an address table that holds the individual address alone at 0116h,
+    /// and the coupler's error flags and configuration from 011Ah on.
+    const COUPLER_REGISTERS: &'static [(u32, u8)] = &[
+        (0x10D, 0xFF),
+        (0x112, 0xC3),
+        (0x113, 0xC3),
+        (0x114, 0xC3),
+        (0x115, 0xC3),
+        (0x116, 0x01),
+        (0x11A, 0xFF),
+        (0x11B, 0xCC),
+        (0x11C, 0xFF),
+    ];
+
     /// The couplers before firmware 1.2: masks 0900h, 0910h and 0911h.
     /// They are managed like a BCU 1, through memory.
-    pub(super) const COUPLER: Self = Self { name: "Coupler", interface_objects: false, ..Self::COMMON };
+    pub(super) const COUPLER: Self =
+        Self { name: "Coupler", interface_objects: false, fixed_memory: Self::COUPLER_REGISTERS, ..Self::COMMON };
 
     /// Coupler 1.2 and the KNXnet/IP router: masks 0912h and 091Ah. They
     /// have interface objects, and answer a long memory service wrongly
     /// although their connection carries long frames.
-    pub(super) const COUPLER_1_2: Self = Self { name: "Coupler 1.2", long_memory_services: false, ..Self::COMMON };
+    pub(super) const COUPLER_1_2: Self = Self {
+        name: "Coupler 1.2",
+        long_memory_services: false,
+        fixed_memory: Self::COUPLER_REGISTERS,
+        ..Self::COMMON
+    };
 
     /// A coupler managed like a BCU 1 whose firmware is 2.0 or later.
     /// Master Data lists none. One is asked what any device with interface

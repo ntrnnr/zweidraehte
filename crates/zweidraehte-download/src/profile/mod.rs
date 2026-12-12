@@ -558,6 +558,19 @@ impl DeviceProfile {
         self.family.checksum_limit.and_then(|limit| limit.unguarded(image))
     }
 
+    /// Where the image holds the device's individual address, as an
+    /// address in standard memory. An application download leaves its two
+    /// octets alone.
+    pub(crate) fn individual_address_in_image(&self) -> Option<u32> {
+        self.family.individual_address
+    }
+
+    /// Memory whose values a build fixes whatever a program holds there:
+    /// addresses in standard memory with their values, in ascending order.
+    pub(crate) fn fixed_memory(&self) -> &'static [(u32, u8)] {
+        self.family.fixed_memory
+    }
+
     // ====================================================================
     // Interface objects and memory
     // ====================================================================
