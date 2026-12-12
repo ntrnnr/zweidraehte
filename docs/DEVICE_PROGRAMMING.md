@@ -73,11 +73,12 @@ Every command that reaches the bus takes exactly one connection:
 | `--device-management [IA@]HOST[:PORT]` | A KNX/IP device itself over a device management connection; with `IA@`, secure with the device's management password from the keyring |
 | `--usb[=VID:PID]` | A cEMI USB interface |
 
-Without `--keyring`, `knx-loader` takes the credentials of a secure tunnel
-or a secured device management connection from the project: the IP Secure
-passwords it holds for its interfaces, as `export-keyring` would write them.
-The tunnelling address must be one an `ip_tunnelling_user` binds, and the
-passwords must be kept as passwords (see Keys).
+Without `--keyring`, `knx-loader` and `knxproj-tui` take the credentials of
+a secure tunnel or a secured device management connection from the
+project: the IP Secure passwords it holds for its interfaces, as
+`export-keyring` would write them. The passwords must be kept as passwords
+(see Keys), and the tunnelling address must be one an
+`ip_tunnelling_user` binds.
 
 `knx-loader interfaces` lists the KNXnet/IP servers that answer a search and
 the USB interfaces plugged in; the TUI's interface chooser shows the same

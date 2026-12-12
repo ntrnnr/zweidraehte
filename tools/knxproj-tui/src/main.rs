@@ -224,9 +224,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.set_package_catalog(catalog);
     }
 
-    // A secure tunnel takes its credentials from the keyring; other
-    // targets leave loading it to the download, which may not need it.
-    let tunnel_keyring = if args.target.wants_keyring() { args.security.load_keyring()? } else { None };
+    // A secure tunnel takes its credentials from the keyring, or without
+    // one from the project's own keys; other targets leave loading it to
+    // the download, which may not need it.
+    let tunnel_keyring = match (args.target.wants_keyring(), args.security.keyring_path()) {
+        (false, _) => None,
+        (true, Some(_)) => args.security.load_keyring()?,
+        (true, None) => Some(zweidraehte_commissioning::project_keyring(&ProjectStore::open(&args.file)?)?),
+    };
 
     app.set_download_context(app::DownloadContext {
         target: args.target.to_target(tunnel_keyring.as_ref())?,
