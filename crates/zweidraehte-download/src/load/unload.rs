@@ -255,7 +255,7 @@ impl<D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Unloading<'_, '_,
             reset?;
         } else {
             if !restarted {
-                self.target.leave_programming_mode().await?;
+                self.target.set_programming_mode(false).await?;
                 self.target.device.disconnect().await?;
             }
 
@@ -305,7 +305,7 @@ impl<D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Unloading<'_, '_,
             Some(serial) => {
                 // A restart already ended programming mode.
                 if !restarted {
-                    self.target.leave_programming_mode().await?;
+                    self.target.set_programming_mode(false).await?;
                 }
 
                 self.target.device.disconnect().await?;
@@ -319,7 +319,7 @@ impl<D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Unloading<'_, '_,
                 self.network.write_address_by_serial(serial, unloaded, None).await?;
             }
             None => {
-                self.target.enter_programming_mode().await?;
+                self.target.set_programming_mode(true).await?;
                 self.target.device.disconnect().await?;
                 self.device_part_done();
 

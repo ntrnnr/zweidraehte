@@ -562,10 +562,10 @@ impl DeviceManagement for Fake {
             return Ok(());
         }
 
-        // The additional individual addresses, and the two switches of an
-        // RF Multi device, where the device has them.
+        // The additional individual addresses, programming mode, and the
+        // two switches of an RF Multi device, where the device has them.
         if let ObjectSelector::Index(index) = object
-            && matches!(pid, 51 | 53 | 88)
+            && matches!(pid, 51 | 53 | 54 | 88)
             && let Some(value) = self.properties.get_mut(&(index, pid))
         {
             let bytes: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -5253,7 +5253,7 @@ fn an_unloaded_address_goes_back_through_couplers_opened_for_ordinary_broadcasts
 
 #[test]
 fn a_device_without_a_serial_number_is_readdressed_in_programming_mode_and_restarted() {
-    let catalog = unload_catalog("");
+    let catalog = unload_catalog(PROGRAMMING_MODE_RESOURCE);
     let mut target = Fake::new(0x0012);
     let mut network = Network { programming: vec![FACTORY], ..Default::default() };
     let options = DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION;
@@ -5263,6 +5263,36 @@ fn a_device_without_a_serial_number_is_readdressed_in_programming_mode_and_resta
     // Programming mode is bit 0 of the BCU status byte, bit 7 its parity.
     assert_eq!(target.calls, ["credential plain", "connect", "read 0x60 1", "write 0x60 81", "disconnect"]);
     assert_eq!(network.calls, ["write 15.15.255", "restart 15.15.255", "scan"]);
+}
+
+#[test]
+fn programming_mode_is_switched_on_as_the_mask_realises_it_or_not_at_all() {
+    let readdress = |resources: &str| {
+        let catalog = unload_catalog(resources);
+        let mut target = Fake::new(0x0012);
+        target.properties.insert((0, 54), vec![0]);
+        let mut network = Network { programming: vec![FACTORY], ..Default::default() };
+        let options = DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION;
+        let outcome = unload(&catalog, &mut target, &mut network, options);
+
+        (outcome.result, target.calls)
+    };
+
+    // A mask that realises the mode as a property has it written there.
+    let (result, calls) = readdress(
+        r#"<Resource Name="ProgrammingMode" Access="remote">
+          <Location AddressSpace="SystemProperty" InterfaceObjectRef="0" PropertyID="54" StartAddress="0"/>
+          <ResourceType Length="1" Flavour="ProgrammingMode_Prop"/>
+          <AccessRights Read="Runtime" Write="Configuration"/></Resource>"#,
+    );
+    result.expect("the unload succeeds");
+    assert_eq!(calls, ["credential plain", "connect", "write Index(0) pid 54[1] 01", "disconnect"]);
+
+    // A mask that names no realisation leaves nothing to switch, and the
+    // device cannot be readdressed without its serial number.
+    let (result, calls) = readdress("");
+    assert!(matches!(result, Err(LoadError::Unsupported(_))), "{result:?}");
+    assert!(!calls.iter().any(|call| call.starts_with("write")), "{calls:?}");
 }
 
 #[test]
@@ -5351,7 +5381,7 @@ fn a_mask_procedure_that_resets_the_address_leaves_nothing_to_readdress() {
 /// sending from `interface`.
 fn unload_ip_device(additional: Option<&[u8]>, interface: IndividualAddress) -> (Vec<String>, LoadOutcome) {
     let catalog: Arc<MasterData> =
-        Arc::new(as_ip(&unload_master_data("")).parse().expect("fixture Master Data parses"));
+        Arc::new(as_ip(&unload_master_data(PROGRAMMING_MODE_RESOURCE)).parse().expect("fixture Master Data parses"));
     let product = ProductData::from_mtxml_str(
         &as_ip(PRODUCT).replace("{options}", "").replace("{secure}", r#" IPConfig="Tool""#),
     )

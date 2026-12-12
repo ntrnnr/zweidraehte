@@ -21,9 +21,6 @@ use crate::quirks::{QuirkCatalog, Subject};
 /// The device object's manufacturer identifier and maximum APDU length.
 const MANUFACTURER_ID: u16 = 12;
 const MAX_APDU_LENGTH: u16 = 56;
-/// The BCU programming mode byte, where a mask names no `ProgrammingMode`
-/// resource.
-const BCU_PROGRAMMING_MODE: u32 = 0x60;
 
 // ================================================================================
 // What the device says of itself
@@ -405,20 +402,37 @@ impl<D: DeviceManagement> Target<'_, D> {
 // ================================================================================
 
 impl<D: DeviceManagement> Target<'_, D> {
-    /// Switch the device's programming mode off. A memory byte is the BCU
-    /// system status: only its programming-mode bit changes, and bit 7 keeps
-    /// the byte's even parity. A property holds the mode alone.
-    pub(super) async fn leave_programming_mode(&mut self) -> Result<(), LoadError> {
-        let Some(location) =
-            self.profile.remote_resource(ResourceName::ProgrammingMode).and_then(|resource| resource.location)
+    /// Switch the device's programming mode on or off, in the realisation
+    /// its mask names for it (03/05/01 §4.26).
+    ///
+    /// A memory-mapped mode is bit 0 of an octet the device shares with
+    /// other data. Only that bit changes, and bit 7 keeps the octet's even
+    /// parity (§4.26.3). A property holds the mode alone (§4.26.2).
+    ///
+    /// A device whose mask names no realisation has no mode a task could
+    /// have switched on, so switching it off does nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError::Unsupported`] for switching the mode on where the mask
+    /// names no realisation, and for a realisation at a place that cannot
+    /// hold it.
+    pub(super) async fn set_programming_mode(&mut self, on: bool) -> Result<(), LoadError> {
+        let resource = self.profile.remote_resource(ResourceName::ProgrammingMode);
+
+        let Some((location, flavour)) = resource.and_then(|resource| Some((resource.location?, resource.flavour?)))
         else {
-            return Ok(());
+            if !on {
+                return Ok(());
+            }
+
+            return Err(LoadError::Unsupported("the device's mask names no realisation of programming mode".into()));
         };
 
-        match location.space() {
-            AddressSpace::StandardMemory => {
+        match (flavour, location.space()) {
+            (ResourceFlavour::ProgrammingModeBcu1, AddressSpace::StandardMemory) => {
                 let status = self.read_memory(MemorySpace::Standard, location.start(), 1).await?;
-                let mut value = status.first().copied().unwrap_or(0) & !(0x80 | 0x01);
+                let mut value = (status.first().copied().unwrap_or(0) & !(0x80 | 0x01)) | u8::from(on);
 
                 if !value.count_ones().is_multiple_of(2) {
                     value |= 0x80;
@@ -428,41 +442,15 @@ impl<D: DeviceManagement> Target<'_, D> {
                     self.write_memory(MemorySpace::Standard, location.start(), &[value], true).await?;
                 }
             }
-            space => {
-                if let Some(object) = property_selector(space, location.object(), location.occurrence()) {
-                    self.device.write_property(object, location.property_id(), 1, 1, &[0], true).await?;
-                }
+            (ResourceFlavour::ProgrammingModeProp, space) => {
+                let Some(object) = property_selector(space, location.object(), location.occurrence()) else {
+                    return Err(LoadError::Unsupported(format!("a programming mode property in {space:?}")));
+                };
+
+                self.device.write_property(object, location.property_id(), 1, 1, &[u8::from(on)], true).await?;
             }
-        }
-
-        Ok(())
-    }
-
-    /// Switch the device's programming mode on. A memory byte is the BCU system
-    /// status: only its programming-mode bit changes, and bit 7 keeps the byte's
-    /// even parity. A mask without the resource keeps the mode in the BCU byte.
-    pub(super) async fn enter_programming_mode(&mut self) -> Result<(), LoadError> {
-        let location =
-            self.profile.remote_resource(ResourceName::ProgrammingMode).and_then(|resource| resource.location);
-
-        match location {
-            Some(location) if location.space() != AddressSpace::StandardMemory => {
-                if let Some(object) = property_selector(location.space(), location.object(), location.occurrence()) {
-                    self.device.write_property(object, location.property_id(), 1, 1, &[1], true).await?;
-                }
-            }
-            _ => {
-                let address = location.map_or(BCU_PROGRAMMING_MODE, |location| location.start());
-                let status = self.read_memory(MemorySpace::Standard, address, 1).await?;
-                let mut value = (status.first().copied().unwrap_or(0) & !0x80) | 0x01;
-
-                if !value.count_ones().is_multiple_of(2) {
-                    value |= 0x80;
-                }
-
-                if status.first() != Some(&value) {
-                    self.write_memory(MemorySpace::Standard, address, &[value], true).await?;
-                }
+            (flavour, space) => {
+                return Err(LoadError::Unsupported(format!("programming mode as {flavour:?} in {space:?}")));
             }
         }
 
