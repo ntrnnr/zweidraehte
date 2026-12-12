@@ -11,7 +11,8 @@
 
 use std::collections::BTreeMap;
 
-use zweidraehte_download::{DownloadOptions, OnlineFacts};
+use zweidraehte_download::provider::Device;
+use zweidraehte_download::{DeviceProfile, DownloadOptions, OnlineFacts};
 use zweidraehte_project::{
     CredentialCommitment, DeviceProgrammingRecord, DeviceProgrammingStatus, KeyKind, LoadedPart, MutableProjectState,
 };
@@ -57,31 +58,48 @@ pub(crate) fn build(
     association_entry_size: Option<u8>,
     options: DownloadOptions,
 ) -> Result<DownloadBuild, DownloadBuildError> {
-    build_provider(device, device.provider_device()?, association_entry_size, options)
+    let base = BuildBase::new(device, device.provider_device()?)?;
+    let build = base.build(association_entry_size, options)?;
+
+    Ok(DownloadBuild { device: base.provider, mask_id: base.mask_id, build })
 }
 
-/// [`build`] of `provider`, the engine's view of `device`, as given.
-fn build_provider(
-    device: &MaterializedDevice,
-    provider: zweidraehte_download::provider::Device,
-    association_entry_size: Option<u8>,
-    options: DownloadOptions,
-) -> Result<DownloadBuild, DownloadBuildError> {
-    let product = device.product();
-    let master_data = product.master_data().ok_or(DownloadBuildError::MissingMasterData)?;
-    let mask_id = product.mask_version_id().to_owned();
-    let profile = zweidraehte_download::build::device_profile(master_data, &mask_id, &provider)?;
+/// What every build of one device starts from: the engine's view of the
+/// device and the profile of its mask. Only the options differ between the
+/// builds made from it, so it is resolved once.
+struct BuildBase {
+    provider: Device,
+    mask_id: String,
+    profile: DeviceProfile,
+}
 
-    let online = OnlineFacts { association_entry_size, ..Default::default() };
-    let build = zweidraehte_download::build(&zweidraehte_download::BuildInput {
-        device: &provider,
-        profile: &profile,
-        options,
-        access: zweidraehte_download::profile::DeviceAccess::Remote,
-        online: &online,
-    })?;
+impl BuildBase {
+    /// Resolve the profile of `provider`, the engine's view of `device`, as given.
+    fn new(device: &MaterializedDevice, provider: Device) -> Result<Self, DownloadBuildError> {
+        let product = device.product();
+        let master_data = product.master_data().ok_or(DownloadBuildError::MissingMasterData)?;
+        let mask_id = product.mask_version_id().to_owned();
+        let profile = zweidraehte_download::build::device_profile(master_data, &mask_id, &provider)?;
 
-    Ok(DownloadBuild { device: provider, mask_id, build })
+        Ok(Self { provider, mask_id, profile })
+    }
+
+    /// Build the parts `options` select.
+    fn build(
+        &self,
+        association_entry_size: Option<u8>,
+        options: DownloadOptions,
+    ) -> Result<zweidraehte_download::Build, DownloadBuildError> {
+        let online = OnlineFacts { association_entry_size, ..Default::default() };
+
+        Ok(zweidraehte_download::build(&zweidraehte_download::BuildInput {
+            device: &self.provider,
+            profile: &self.profile,
+            options,
+            access: zweidraehte_download::profile::DeviceAccess::Remote,
+            online: &online,
+        })?)
+    }
 }
 
 /// The digest of each part that has anything to load. A part whose build
@@ -103,9 +121,11 @@ pub(crate) fn part_digests(
         security.replace_siat(peers);
     }
 
+    let base = BuildBase::new(device, provider)?;
+
     let mut digests = BTreeMap::new();
     for (part, options) in PARTS {
-        let built = build_provider(device, provider.clone(), association_entry_size, options)?.build;
+        let built = base.build(association_entry_size, options)?;
         let loads = built.image.as_ref().is_some_and(|image| !image.is_empty())
             || built.procedure.as_ref().is_some_and(|procedure| !procedure.controls().is_empty());
 
