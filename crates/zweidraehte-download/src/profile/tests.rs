@@ -224,7 +224,7 @@ fn legacy_version_selects_its_own_configuration() {
 // ------------------------------------------------------------------------
 
 #[test]
-fn capabilities_follow_mask_numbers_and_profiles() {
+fn capabilities_follow_the_family_and_profiles() {
     let bcu2 = profile("MV-0020", Vec::new());
     assert!(bcu2.supports_interface_objects());
     assert!(bcu2.may_support_long_frames());
@@ -232,12 +232,14 @@ fn capabilities_follow_mask_numbers_and_profiles() {
     assert!(bcu2.has_group_communication());
     assert!(!bcu2.has_filter_table());
 
-    // 0912 lies just above the old-coupler range 0900–0911, so it has
-    // interface objects and long frames, but not long memory services.
+    // Coupler 1.2 is the first coupler firmware with interface objects. It
+    // carries long frames, but takes no long memory services.
     let coupler = profile("MV-0912", Vec::new());
+    assert!(coupler.is_coupler());
     assert!(coupler.supports_interface_objects());
     assert!(coupler.may_support_long_frames());
     assert!(!coupler.may_support_long_memory_services());
+    assert!(!bcu2.is_coupler());
 
     let secure_coupler = profile("MV-0912", vec![BuiltinProfile::DataSecurity]);
     assert!(secure_coupler.supports_interface_objects());
@@ -397,10 +399,35 @@ fn installed_master_data_matches_the_mask_matrix() {
         );
     }
 
-    // Interface-object support by mask number.
-    for (mask, supported) in
-        [("MV-0012", false), ("MV-0700", false), ("MV-0911", false), ("MV-1900", false), ("MV-0705", true)]
-    {
-        assert_eq!(get(mask).supports_interface_objects(), supported, "{mask}");
+    // What the families say beyond Master Data: whether the device is a
+    // coupler, has interface objects, takes long memory services and has a
+    // second router object.
+    for (mask, coupler, objects, long_memory, second_router) in [
+        ("MV-0012", false, false, false, false),
+        ("MV-1012", false, false, false, false),
+        ("MV-0021", false, true, true, false),
+        ("MV-0700", false, false, false, false),
+        ("MV-0705", false, true, true, false),
+        ("MV-07B0", false, true, true, false),
+        ("MV-17B0", false, true, false, false),
+        ("MV-0300-01000001000000000000", false, true, true, false),
+        ("MV-0900", true, false, false, false),
+        ("MV-0911", true, false, false, false),
+        ("MV-0912", true, true, false, false),
+        ("MV-091A", true, true, false, false),
+        ("MV-1900", true, false, false, false),
+        ("MV-2920", true, true, true, true),
+    ] {
+        let profile = get(mask);
+
+        assert_eq!(profile.is_coupler(), coupler, "{mask} coupler");
+        assert_eq!(profile.supports_interface_objects(), objects, "{mask} interface objects");
+        assert_eq!(profile.may_support_long_memory_services(), long_memory, "{mask} long memory services");
+        assert_eq!(profile.has_secondary_router_object(), second_router, "{mask} second router object");
     }
+
+    // The first BIM M112 mask numbers its lowest objects by type without
+    // declaring any.
+    assert_eq!(get("MV-0700").object_type_from_index(4), Some(4));
+    assert_eq!(get("MV-0700").object_type_from_index(5), None);
 }

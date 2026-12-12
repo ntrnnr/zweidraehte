@@ -680,7 +680,7 @@ impl<D: ToolAccess> Asking<'_, D> {
     /// The kind of coupler the device is, `None` for a device that is
     /// none or does not let its kind be read.
     async fn coupler_kind(&mut self) -> Result<Option<CouplerKind>, LoadError> {
-        if self.target.profile.mask_version() & 0x0F00 != 0x0900 {
+        if !self.target.profile.is_coupler() {
             return Ok(None);
         }
 

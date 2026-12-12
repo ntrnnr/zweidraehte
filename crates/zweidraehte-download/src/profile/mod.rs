@@ -6,11 +6,18 @@
 //! profiles second, except where noted: some values come from Master Data
 //! only, and a mask without configuration data offers no resources at all,
 //! not even the built-in ones.
+//!
+//! What every device of a family does and Master Data does not say is a
+//! fact of the mask's family, stated in the `family` module. The profile
+//! answers from it, so its callers never look into a mask version
+//! themselves.
 
 mod builtin;
+mod family;
 mod schema;
 
 pub use builtin::{BuiltinProfile, ProgramProfileFacts};
+use family::Family;
 pub use schema::{
     AccessRight, DeviceAccess, FeatureName, ManagementModel, ManagementStyle, MemoryType, ResourceFlavour,
     ResourceName, UnknownSchemaValue,
@@ -122,6 +129,8 @@ pub struct DeviceProfile {
     mask_version: u16,
     legacy_version: u32,
     management_model: ManagementModel,
+    /// What the mask's family does beyond its Master Data.
+    family: Family,
     medium_type: Option<String>,
     other_medium_type: Option<String>,
     management_descriptor_01: Option<[u8; 10]>,
@@ -238,6 +247,7 @@ impl DeviceProfile {
             mask_version,
             legacy_version,
             management_model,
+            family: Family::of(management_model, mask_version),
             medium_type,
             other_medium_type,
             management_descriptor_01,
@@ -261,10 +271,10 @@ impl DeviceProfile {
         self.mask_version
     }
 
-    /// Identify coupler masks by the 09xxh family, independent of medium and
-    /// firmware version. The project model has no separate device class.
+    /// Whether the mask is a coupler's, whatever its medium, firmware
+    /// version and management model.
     pub fn is_coupler(&self) -> bool {
-        self.mask_version & 0x0F00 == 0x0900
+        family::is_coupler(self.mask_version)
     }
 
     pub fn legacy_version(&self) -> u32 {
@@ -461,15 +471,10 @@ impl DeviceProfile {
     // Capabilities
     // ====================================================================
 
+    /// Whether the device has interface objects: its family does, or the
+    /// application program adds some.
     pub fn supports_interface_objects(&self) -> bool {
-        if self.builtins.iter().any(|builtin| builtin.supports_interface_objects()) {
-            return true;
-        }
-
-        let mask = self.mask_version;
-        let bcu1 = mask & 0x0FF0 == 0x0010;
-        let old_coupler = (0x0900..=0x0911).contains(&mask);
-        !(bcu1 || old_coupler || mask == 0x0700 || mask == 0x1900)
+        self.family.interface_objects || self.builtins.iter().any(|builtin| builtin.supports_interface_objects())
     }
 
     pub fn supports_confirmed_restart(&self) -> bool {
@@ -493,8 +498,7 @@ impl DeviceProfile {
             return true;
         }
 
-        // Power line has no long frames.
-        if self.mask_version & 0xF000 == 0x1000 {
+        if !family::medium_carries_long_frames(self.mask_version) {
             return false;
         }
 
@@ -517,7 +521,7 @@ impl DeviceProfile {
             return false;
         }
 
-        self.mask_version == LOCKED_MASK_VERSION || !matches!(self.mask_version, 0x0912 | 0x091A)
+        self.family.long_memory_services
     }
 
     pub fn has_group_communication(&self) -> bool {
@@ -542,7 +546,7 @@ impl DeviceProfile {
     }
 
     pub fn has_secondary_router_object(&self) -> bool {
-        self.mask_version == 0x2920
+        self.family.secondary_router_object
     }
 
     // ====================================================================
@@ -554,15 +558,15 @@ impl DeviceProfile {
         &self.interface_objects
     }
 
-    /// The object type of the interface object at `index`.
-    ///
-    /// Mask 0700 declares no objects but numbers its first five by type.
+    /// The object type of the interface object at `index`: the one declared
+    /// there, else the index itself where the family numbers its lowest
+    /// objects by type.
     pub fn object_type_from_index(&self, index: u8) -> Option<u16> {
         if let Some(object) = self.interface_objects.iter().find(|object| object.index == Some(index)) {
             return Some(object.object_type);
         }
 
-        (self.mask_version == 0x0700 && index <= 4).then_some(u16::from(index))
+        (index < self.family.implicit_object_types).then_some(u16::from(index))
     }
 
     /// The declared write width of the property a property location names,
