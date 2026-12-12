@@ -47,6 +47,16 @@ pub struct FunctionPropertyResult {
 ///
 /// Exhaustive by design: KNX defines exactly these two property addressing
 /// forms, and the procedure IR uses this type as an operand.
+///
+/// The variants stay open so callers and the IR can match on them, which
+/// means a caller can also build an extended address the wire cannot carry
+/// (instance zero, or a field beyond twelve bits). Prefer [`indexed`] and
+/// [`extended`], which refuse such an address where it is made. Every
+/// service, connected or connectionless, checks again before it sends, so a
+/// hand-built invalid address fails with an error before any I/O.
+///
+/// [`indexed`]: Self::indexed
+/// [`extended`]: Self::extended
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PropertyAddress {
     Indexed { object_index: u8, property_id: u8 },

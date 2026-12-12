@@ -4025,7 +4025,7 @@ async fn object_index(connection: &mut DeviceConnection, object_type: InterfaceO
     // A device has far fewer objects; the first index it rejects ends the
     // list.
     for index in 0..u8::MAX {
-        let property = PropertyAddress::Indexed { object_index: index, property_id: pid::OBJECT_TYPE as u8 };
+        let property = PropertyAddress::indexed(index, pid::OBJECT_TYPE).expect("PID fits one octet");
 
         let Ok(found) = connection.property_read(property, 1, 1).await else {
             break;
@@ -4075,7 +4075,7 @@ async fn network_load(
 
     let domain = match object_index(&mut connection, object_type).await {
         Ok(index) => connection
-            .property_read(PropertyAddress::Indexed { object_index: index, property_id: property_id as u8 }, 1, 1)
+            .property_read(PropertyAddress::indexed(index, property_id).expect("PID fits one octet"), 1, 1)
             .await
             .map_err(|error| error.to_string()),
         Err(error) => Err(error),
@@ -4100,7 +4100,7 @@ async fn require_security_mode(bus: &KnxBus, address: IndividualAddress) -> Resu
     let mode = match object_index(&mut connection, InterfaceObjectType::Security).await {
         Ok(index) => connection
             .function_property_state_read(
-                PropertyAddress::Indexed { object_index: index, property_id: pid::security::SECURITY_MODE as u8 },
+                PropertyAddress::indexed(index, pid::security::SECURITY_MODE).expect("PID fits one octet"),
                 &[0, 0],
             )
             .await
