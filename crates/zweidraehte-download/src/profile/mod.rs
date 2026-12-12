@@ -58,6 +58,23 @@ pub(crate) fn master_data_mask_id(mask_id: &str) -> &str {
     family::master_data_id(mask_id)
 }
 
+/// Whether the mask a product names by `mask_id` is a KNXnet/IP router's:
+/// a coupler on a twisted-pair line whose main side is the IP network.
+pub fn names_ip_router(mask_id: &str) -> bool {
+    family::mask_version_of(mask_id).is_some_and(family::is_ip_router)
+}
+
+/// Whether a device of the mask a product names by `mask_id` has a
+/// KNXnet/IP side: its medium is KNX IP, or it is a KNXnet/IP router.
+pub(crate) fn names_knx_ip_side(mask_id: &str) -> bool {
+    family::mask_version_of(mask_id).is_some_and(family::has_knx_ip_side)
+}
+
+/// Whether the medium of a device that reports `descriptor` is KNX IP.
+pub(crate) fn mask_is_on_knx_ip(descriptor: u16) -> bool {
+    family::is_on_knx_ip(Descriptor::from(descriptor))
+}
+
 /// Master Data that cannot form a device profile.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -325,6 +342,12 @@ impl DeviceProfile {
     /// version and management model.
     pub fn is_coupler(&self) -> bool {
         family::is_coupler(Descriptor::from(self.mask_version))
+    }
+
+    /// Whether the mask is a KNXnet/IP router's, whose main side is the IP
+    /// network although Master Data names twisted pair as its only medium.
+    pub fn is_ip_router(&self) -> bool {
+        family::is_ip_router(Descriptor::from(self.mask_version))
     }
 
     pub fn legacy_version(&self) -> u32 {

@@ -3,12 +3,10 @@
 //! and credentials.
 
 use zweidraehte_download::path::{CommunicationPath, CouplerFeatures, Interface, RouterFacts, ToolPosition};
+use zweidraehte_download::profile::names_ip_router;
 use zweidraehte_project::{Medium, ProjectDeviceId};
 
 use super::{BatchSelection, ProjectPlanner, ProjectTask, Result};
-
-/// The mask of a KNXnet/IP router, whose primary side is the IP network.
-pub(super) const IP_ROUTER_MASK: &str = "MV-091A";
 
 /// Resolve the path from `interface` to `target` in tool-to-device order. Use the
 /// project session to resolve each coupler and `reported` for APDU limits learned by
@@ -41,7 +39,8 @@ impl ProjectPlanner<'_> {
             let options = product.programming_options();
 
             Ok(RouterFacts {
-                primary: (product.mask_version_id() == IP_ROUTER_MASK).then_some(Medium::Ip),
+                // A KNXnet/IP router's primary side is the IP network.
+                primary: names_ip_router(product.mask_version_id()).then_some(Medium::Ip),
                 features: CouplerFeatures {
                     ip_system_broadcast: options.supports_ip_system_broadcast().value,
                     extended_property_services: options.supports_extended_property_services().value,

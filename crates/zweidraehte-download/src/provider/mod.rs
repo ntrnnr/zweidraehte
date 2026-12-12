@@ -65,11 +65,6 @@ pub enum ProviderError {
     Unsupported(String),
 }
 
-/// The mask family of KNX/IP devices: the first digit of their mask.
-const IP_MASK_FAMILY: u16 = 5;
-/// The mask of a KNXnet/IP router.
-const IP_ROUTER_MASK: u16 = 0x091A;
-
 /// One configured device: everything building reads.
 #[derive(Debug, Clone)]
 pub struct Device {
@@ -277,29 +272,25 @@ impl Device {
         })
     }
 
-    /// The mask of the first application program, as its number: the four
-    /// hexadecimal digits its identifier starts with.
-    fn mask_number(&self) -> Option<u16> {
-        let digits = self.applications.first()?.mask_version.strip_prefix("MV-")?.get(..4)?;
-
-        u16::from_str_radix(digits, 16).ok()
+    /// The mask identifier of the first application program.
+    fn mask_id(&self) -> Option<&str> {
+        self.applications.first().map(|first| first.mask_version.as_str())
     }
 
-    /// Whether the device has a KNXnet/IP side: by its mask, one of the
-    /// KNX/IP masks (`5xxxh`) or the KNXnet/IP router's, which is a
-    /// twisted-pair mask with KNX/IP on its other side; or by its hardware
+    /// Whether the device has a KNXnet/IP side: by its mask, whose medium
+    /// is KNX IP or which is the KNXnet/IP router's (a twisted-pair mask
+    /// with KNX IP on its other side); or by its hardware
     /// ([`Self::hardware_ip_enabled`]) under any other mask. Such a device
     /// has the KNXnet/IP parameter object whatever else it is configured
     /// to; where its mask does not place the object, it is found by its
     /// type.
     pub fn is_ip_enabled(&self) -> bool {
-        self.hardware_ip_enabled
-            || self.mask_number().is_some_and(|mask| mask >> 12 == IP_MASK_FAMILY || mask == IP_ROUTER_MASK)
+        self.hardware_ip_enabled || self.mask_id().is_some_and(crate::profile::names_knx_ip_side)
     }
 
     /// Whether the device is a KNXnet/IP router, by its mask.
     pub fn is_ip_router(&self) -> bool {
-        self.mask_number() == Some(IP_ROUTER_MASK)
+        self.mask_id().is_some_and(crate::profile::names_ip_router)
     }
 
     /// Whether the device's IP side is the tool's to configure: it has a

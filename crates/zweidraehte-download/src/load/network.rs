@@ -46,9 +46,6 @@ const RECHECK_ADDRESS_AFTER: Duration = Duration::from_secs(60);
 const PL110: &str = "MT-1";
 const RF: &str = "MT-2";
 const IP: &str = "MT-5";
-/// The mask of a KNXnet/IP router: a device on its line whose primary side
-/// is the IP network.
-const IP_ROUTER_MASK: u16 = 0x091A;
 /// The KNXnet/IP system setup multicast address, which routing uses
 /// where no other is configured.
 const SYSTEM_SETUP_MULTICAST: [u8; 4] = [224, 0, 23, 12];
@@ -745,8 +742,7 @@ pub(super) fn device_domains(
         },
     };
 
-    let second =
-        profile.filter(|profile| profile.mask_version() == IP_ROUTER_MASK).map(|_| Domain::new(Medium::Ip, None));
+    let second = profile.filter(|profile| profile.is_ip_router()).map(|_| Domain::new(Medium::Ip, None));
 
     DeviceDomains { domain: Domain::new(medium, device.topology.domain_address), second }
 }

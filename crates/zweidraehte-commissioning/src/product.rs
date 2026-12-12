@@ -255,7 +255,7 @@ impl ProjectProduct {
         let mut warnings = Vec::new();
 
         if placed.ip_side_left(
-            product.mask_version_id() == super::path::IP_ROUTER_MASK,
+            zweidraehte_download::profile::names_ip_router(product.mask_version_id()),
             product.hardware_ip_enabled(),
             &product.programming_options().ip_configuration().value,
         ) {
@@ -443,7 +443,7 @@ impl<'a> PlacedDevice<'a> {
         };
 
         let ip = self.ip_configuration(
-            product.mask_version_id() == super::path::IP_ROUTER_MASK,
+            zweidraehte_download::profile::names_ip_router(product.mask_version_id()),
             product.hardware_ip_enabled(),
             product.programming_options().ip_configuration().value,
         )?;

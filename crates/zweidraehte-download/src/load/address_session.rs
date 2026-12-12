@@ -39,9 +39,6 @@ const RF_MEDIUM: u16 = 19;
 const RF_MULTI_TYPE: u16 = 51;
 const RF_RECEIVE_FAST_ONLY: u16 = 88;
 
-/// The medium nibble of a KNX/IP mask (5xxx).
-const IP_MASK_FAMILY: u16 = 5;
-
 /// The KNXnet/IP parameter object and its MAC address property.
 const IP_OBJECT: u16 = 11;
 const MAC_ADDRESS: u16 = 64;
@@ -164,8 +161,8 @@ impl<D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Loading<'_, '_, D
         // this load depends on either: a device that cannot say its MAC
         // address, as hardware without an IP side under an IP mask cannot, is
         // asked nothing more about itself and is loaded all the same.
-        let reports_mac =
-            facts.descriptor >> 12 == IP_MASK_FAMILY || (tool_managed_ip && request.device.topology.ip.is_some());
+        let reports_mac = crate::profile::mask_is_on_knx_ip(facts.descriptor)
+            || (tool_managed_ip && request.device.topology.ip.is_some());
         let identified = !reports_mac
             || target.read_resource(&crate::ResourceLocation::property(IP_OBJECT, 0, MAC_ADDRESS, 0), 6).await.is_ok();
 

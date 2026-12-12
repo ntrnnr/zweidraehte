@@ -36,8 +36,14 @@ use zweidraehte_proto::device::MaskVersion;
 /// The firmware type of line, backbone and media couplers (03/05/01
 /// §4.1.2.2, Table 7).
 const COUPLER: u8 = 0x9;
-/// The medium type of KNX PL110 (03/05/01 §4.1.2.2, Table 7).
+/// The firmware version of the KNXnet/IP router among the couplers: mask
+/// 091Ah (03/05/01 §4.1.2.2, Table 7).
+const IP_ROUTER_FIRMWARE: u8 = 0x1A;
+/// The medium types of TP1, KNX PL110 and KNX IP (03/05/01 §4.1.2.2,
+/// Table 7).
+const TP1: u8 = 0x0;
 const PL110: u8 = 0x1;
+const KNX_IP: u8 = 0x5;
 
 /// Whether the mask is a coupler's, on any medium and under any management
 /// model. The project model has no separate device class.
@@ -49,6 +55,26 @@ pub(super) const fn is_coupler(mask_version: MaskVersion) -> bool {
 /// Power line has none.
 pub(super) const fn medium_carries_long_frames(mask_version: MaskVersion) -> bool {
     mask_version.medium_type() != PL110
+}
+
+/// Whether the mask's medium is KNX IP.
+pub(super) const fn is_on_knx_ip(mask_version: MaskVersion) -> bool {
+    mask_version.medium_type() == KNX_IP
+}
+
+/// Whether the mask is a KNXnet/IP router's: a coupler on a twisted-pair
+/// line whose main side is the IP network. Master Data names twisted pair
+/// as the only medium of its mask.
+pub(super) const fn is_ip_router(mask_version: MaskVersion) -> bool {
+    is_coupler(mask_version)
+        && mask_version.medium_type() == TP1
+        && mask_version.firmware_version() == IP_ROUTER_FIRMWARE
+}
+
+/// Whether a device of the mask has a KNXnet/IP side: its medium is KNX
+/// IP, or it is a KNXnet/IP router.
+pub(super) const fn has_knx_ip_side(mask_version: MaskVersion) -> bool {
+    is_on_knx_ip(mask_version) || is_ip_router(mask_version)
 }
 
 // ================================================================================
@@ -89,6 +115,14 @@ pub(super) fn mask_id(mask_version: MaskVersion, management_descriptor: Option<&
 /// names the bare System 300 mask means its standard variant.
 pub(super) fn master_data_id(mask_id: &str) -> &str {
     if mask_id == BARE_SYSTEM_300 { STANDARD_SYSTEM_300 } else { mask_id }
+}
+
+/// The mask version an identifier of Master Data names: the four
+/// hexadecimal digits it starts with. `None` for any other spelling.
+pub(super) fn mask_version_of(mask_id: &str) -> Option<MaskVersion> {
+    let digits = mask_id.strip_prefix("MV-")?.get(..4)?;
+
+    u16::from_str_radix(digits, 16).ok().map(MaskVersion::from)
 }
 
 // ================================================================================
@@ -400,7 +434,7 @@ impl Family {
 
             ManagementModel::Bcu1 if !coupler => Self::BCU_1,
             ManagementModel::Bcu1 if firmware < 0x12 => Self::COUPLER,
-            ManagementModel::Bcu1 if firmware == 0x1A => Self::IP_ROUTER,
+            ManagementModel::Bcu1 if firmware == IP_ROUTER_FIRMWARE => Self::IP_ROUTER,
             ManagementModel::Bcu1 if firmware < 0x20 => Self::COUPLER_1_2,
             ManagementModel::Bcu1 => Self::COUPLER_LATER,
 
@@ -563,6 +597,28 @@ mod tests {
         assert_eq!(master_data_id("MV-0300"), "MV-0300-01000001000000000000");
         assert_eq!(master_data_id("MV-0300-01000000000000000000"), "MV-0300-01000000000000000000");
         assert_eq!(master_data_id("MV-07B0"), "MV-07B0");
+    }
+
+    #[test]
+    fn a_knxnet_ip_side_is_told_by_the_medium_or_the_router_mask() {
+        for (mask_id, on_ip, router) in [
+            ("MV-57B0", true, false),
+            ("MV-5705", true, false),
+            ("MV-091A", false, true),
+            ("MV-0912", false, false),
+            ("MV-07B0", false, false),
+            ("MV-2920", false, false),
+            ("MV-0300-01000001000000000000", false, false),
+        ] {
+            let mask_version = mask_version_of(mask_id).expect("a mask identifier starts with its digits");
+
+            assert_eq!(is_on_knx_ip(mask_version), on_ip, "{mask_id} medium");
+            assert_eq!(is_ip_router(mask_version), router, "{mask_id} router");
+            assert_eq!(has_knx_ip_side(mask_version), on_ip || router, "{mask_id} side");
+        }
+
+        assert_eq!(mask_version_of("0705"), None);
+        assert_eq!(mask_version_of("MV-07"), None);
     }
 
     #[test]
