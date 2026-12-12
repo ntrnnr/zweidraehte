@@ -431,6 +431,28 @@ fn installed_master_data_matches_the_mask_matrix() {
     assert_eq!(get("MV-0700").object_type_from_index(4), Some(4));
     assert_eq!(get("MV-0700").object_type_from_index(5), None);
 
+    // The layout of the group tables, which Master Data names as the
+    // flavour of the group object table and the family repeats.
+    for (mask, format) in [
+        ("MV-0010", Some(TableFormat::Bcu1)),
+        ("MV-0012", Some(TableFormat::Bcu1)),
+        ("MV-1012", Some(TableFormat::Bcu1)),
+        ("MV-0020", Some(TableFormat::Bcu2)),
+        ("MV-0025", Some(TableFormat::Bcu2)),
+        ("MV-0700", Some(TableFormat::System7)),
+        ("MV-0705", Some(TableFormat::System7)),
+        ("MV-5705", Some(TableFormat::System7)),
+        ("MV-07B0", Some(TableFormat::SystemB)),
+        ("MV-57B0", Some(TableFormat::SystemB)),
+        ("MV-0300-01000001000000000000", Some(TableFormat::System300)),
+        ("MV-0911", None),
+        ("MV-091A", None),
+        ("MV-1900", None),
+        ("MV-2920", None),
+    ] {
+        assert_eq!(get(mask).table_format(), format, "{mask} table layout");
+    }
+
     // What a build does to the image by family: where the individual
     // address lies in it, and whether registers get fixed values.
     for (mask, individual_address, fixed) in [

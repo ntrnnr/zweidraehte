@@ -21,14 +21,21 @@ use crate::profile::{ResourceFlavour, ResourceName};
 /// The placeholder address index of an unused reserved row.
 const UNUSED: u8 = 0xFE;
 
+/// Where a BCU keeps the pointer to its association table: the low octet
+/// of the table's address in page 0100h.
+pub(super) const ASSOCIATION_POINTER: u32 = 0x111;
+
+/// Which of the two BCU layouts the tables are written in. They differ in
+/// what moves with dynamic table management and in what a missing table
+/// means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Family {
-    System1,
-    System2,
+pub(super) enum Generation {
+    Bcu1,
+    Bcu2,
 }
 
 impl Builder<'_> {
-    pub(super) fn format_bcu_tables(&mut self, tables: &Tables, family: Family) -> Result<(), BuildError> {
+    pub(super) fn format_bcu_tables(&mut self, tables: &Tables, generation: Generation) -> Result<(), BuildError> {
         let first = self.first();
         let dynamic = first.options.dynamic_table_management()
             && !self.input.device.quirks_of(first).has(crate::Quirk::StaticGroupCommunicationTables);
@@ -37,7 +44,7 @@ impl Builder<'_> {
 
         // Easy-controller products leave their tables without reserved rows
         // while no object is in use.
-        let easy = family == Family::System2
+        let easy = generation == Generation::Bcu2
             && !any_active
             && first.options.easy_ctrl_mode_style_empty_group_com_tables().value;
 
@@ -58,7 +65,7 @@ impl Builder<'_> {
             // TODO: report the skipped table as a warning.
             self.write_bcu_addresses(tables, address_base)?;
 
-            return self.format_bcu_objects(tables, object_table.map(|table| table.location), family);
+            return self.format_bcu_objects(tables, object_table.map(|table| table.location), generation);
         };
 
         let nominal_association = association_table.location;
@@ -69,7 +76,7 @@ impl Builder<'_> {
         let nominal_addresses = address_table.and_then(|table| table.max_entries).unwrap_or(0);
         let nominal_associations = association_table.max_entries.unwrap_or(0);
 
-        if family == Family::System2 && (count_a > 254 || count_r > 255) {
+        if generation == Generation::Bcu2 && (count_a > 254 || count_r > 255) {
             return Err(overflow(if count_a > 254 { "group address" } else { "association" }));
         }
 
@@ -78,8 +85,8 @@ impl Builder<'_> {
         let old_end = nominal_association.start() + 1 + 2 * nominal_associations;
 
         let association_base = if dynamic {
-            let gap = match family {
-                Family::System2
+            let gap = match generation {
+                Generation::Bcu2
                     if self.profile().segments_have_inline_crc() && self.first_segment_flags() & 0x80 != 0 =>
                 {
                     1
@@ -89,11 +96,11 @@ impl Builder<'_> {
 
             let relocated = address_base.start() + address_bytes + gap;
 
-            let fits = match family {
-                Family::System1 => {
+            let fits = match generation {
+                Generation::Bcu1 => {
                     address_bytes + association_bytes <= 3 + 2 * nominal_addresses + 1 + 2 * nominal_associations
                 }
-                Family::System2 => relocated <= old_end && association_bytes <= old_end - relocated,
+                Generation::Bcu2 => relocated <= old_end && association_bytes <= old_end - relocated,
             };
             if !fits {
                 return Err(overflow("association"));
@@ -118,7 +125,7 @@ impl Builder<'_> {
         // keeps the bytes between them.
         let addresses_start = address_base.start() + 3;
 
-        if dynamic && family == Family::System1 {
+        if dynamic && generation == Generation::Bcu1 {
             if nominal_association.start() > addresses_start {
                 let length = old_end.saturating_sub(addresses_start);
                 self.invalidate_bcu_table(ResourceLocation::standard_memory(addresses_start), length)?;
@@ -132,7 +139,7 @@ impl Builder<'_> {
             self.invalidate_bcu_table(nominal_association, old_end - nominal_association.start())?;
         }
 
-        if dynamic && family == Family::System2 {
+        if dynamic && generation == Generation::Bcu2 {
             let span = old_end - address_base.start();
 
             if self.image.find_covering(&ImageRange::new(address_base, span)).is_none() {
@@ -146,13 +153,13 @@ impl Builder<'_> {
 
         // The association pointer is the low byte of its address. System 2 moves
         // it only for a table in page 1.
-        let pointer = match family {
-            Family::System1 => true,
-            Family::System2 => (0x100..=0x1FF).contains(&nominal_association.start()),
+        let pointer = match generation {
+            Generation::Bcu1 => true,
+            Generation::Bcu2 => (0x100..=0x1FF).contains(&nominal_association.start()),
         };
 
         if pointer {
-            self.write_table(ResourceLocation::standard_memory(0x111), &[association_base as u8])?;
+            self.write_table(ResourceLocation::standard_memory(ASSOCIATION_POINTER), &[association_base as u8])?;
         }
 
         let mut associations = vec![count_r as u8];
@@ -164,7 +171,7 @@ impl Builder<'_> {
 
         self.write_table(ResourceLocation::standard_memory(association_base), &associations)?;
 
-        self.format_bcu_objects(tables, object_table.map(|table| table.location), family)
+        self.format_bcu_objects(tables, object_table.map(|table| table.location), generation)
     }
 
     /// Write the address table. The power-line table carries each address's
@@ -287,14 +294,14 @@ impl Builder<'_> {
         &mut self,
         tables: &Tables,
         base: Option<ResourceLocation>,
-        family: Family,
+        generation: Generation,
     ) -> Result<(), BuildError> {
         let Some(base) = base.filter(|base| base.start() != 0) else {
             // System 2 skips a missing table; System 1 cannot.
             // TODO: report the skipped table as a warning.
-            return match family {
-                Family::System1 => Err(BuildError::ProductData("the object table has address 0".into())),
-                Family::System2 => Ok(()),
+            return match generation {
+                Generation::Bcu1 => Err(BuildError::ProductData("the object table has address 0".into())),
+                Generation::Bcu2 => Ok(()),
             };
         };
 
@@ -307,8 +314,8 @@ impl Builder<'_> {
         self.write_table(base.offset(1), &[self.image.byte_at(base.offset(1))])?;
 
         // The flag bits the product keeps, and the ones the firmware forces.
-        let (kept, forced) = match (family, self.profile().group_object_table_flavour()) {
-            (Family::System2, _) | (_, 4) => (READ_ON_INIT, 0),
+        let (kept, forced) = match (generation, self.profile().group_object_table_flavour()) {
+            (Generation::Bcu2, _) | (_, 4) => (READ_ON_INIT, 0),
             (_, 1) => (READ_ON_INIT, 0xC0),
             (_, 3) => (0xA0, 0),
             _ => (READ_ON_INIT, 0x80),

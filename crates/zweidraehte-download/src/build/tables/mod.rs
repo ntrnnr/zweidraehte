@@ -21,7 +21,7 @@ use zweidraehte_ets_files::schema::LoadControl;
 use super::{BuildError, Builder};
 use crate::image::Segment;
 use crate::location::ResourceLocation;
-use crate::profile::ManagementModel;
+use crate::profile::TableFormat;
 use crate::provider::GroupObject;
 
 /// The communication-enable flag of a packed object flag byte.
@@ -97,34 +97,25 @@ impl Builder<'_> {
             return Ok(());
         }
 
-        // Only the families whose object table has a type field need its
-        // code, so only they refuse a size the field cannot hold. The
-        // original descriptor keeps bits 6–7 of its type octet reserved
-        // (03/05/01 §4.18.3.1.2.1); System B's descriptor gives the type the
-        // whole octet (§4.18.6.2.4.1).
-        let model = self.profile().management_model();
+        // Only a layout whose object table has a type field needs the
+        // field's code, so only such a layout refuses a size the field
+        // cannot hold.
+        let format = self.profile().table_format();
+        let tables = self.normalize_tables(format.and_then(TableFormat::object_type_field_bits))?;
 
-        let type_field_bits = match model {
-            ManagementModel::Bcu1 | ManagementModel::Bcu2 | ManagementModel::BimM112 => Some(6),
-            ManagementModel::SystemB => Some(8),
-            _ => None,
-        };
-
-        let tables = self.normalize_tables(type_field_bits)?;
-
-        match model {
-            ManagementModel::Bcu1 => self.format_bcu_tables(&tables, bcu::Family::System1)?,
-            ManagementModel::Bcu2 => self.format_bcu_tables(&tables, bcu::Family::System2)?,
-            ManagementModel::BimM112 => self.format_system7_tables(&tables)?,
-            ManagementModel::SystemB => self.format_system_b_tables(&tables)?,
+        match format {
+            Some(TableFormat::Bcu1) => self.format_bcu_tables(&tables, bcu::Generation::Bcu1)?,
+            Some(TableFormat::Bcu2) => self.format_bcu_tables(&tables, bcu::Generation::Bcu2)?,
+            Some(TableFormat::System7) => self.format_system7_tables(&tables)?,
+            Some(TableFormat::SystemB) => self.format_system_b_tables(&tables)?,
             // The memory-based System 300 layout belongs to the mask variant
             // that loads through a system plug-in, which is refused before a
             // build (`programmability`); not planned.
-            ManagementModel::PropertyBased => self.format_system300_tables(&tables)?,
-            _ => {}
+            Some(TableFormat::System300) => self.format_system300_tables(&tables)?,
+            None => {}
         }
 
-        // Security tables follow the family's own, and the RF Multi tables
+        // Security tables follow the layout's own, and the RF Multi tables
         // those.
         self.format_security_tables(&tables, true, &[])?;
         self.apply_rf_multi_tables(false, &tables.addresses);

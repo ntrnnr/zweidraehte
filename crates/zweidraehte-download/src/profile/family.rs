@@ -19,7 +19,7 @@
 //! TODO: most facts below are known from devices and cite no KNX document.
 //! Add the section to each as it is found.
 
-use super::schema::ManagementModel;
+use super::schema::{ManagementModel, ResourceFlavour};
 use crate::image::Image;
 use crate::location::{ImageRange, ResourceLocation};
 use zweidraehte_proto::device::MaskVersion;
@@ -224,6 +224,61 @@ pub(super) struct Family {
     /// Whether a device takes its individual address by its KNX serial
     /// number.
     pub serial_addressing: SerialAddressing,
+
+    /// The layout of the family's group tables, for a mask whose Master
+    /// Data names no flavour of its group object table. `None` for a
+    /// family without group communication.
+    pub table_format: Option<TableFormat>,
+}
+
+/// The layout a device's group address, association and object tables are
+/// built and read in.
+///
+/// Exhaustive by design: these are the layouts the engine writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableFormat {
+    /// Tables in the memory of a BCU 1.
+    Bcu1,
+    /// The same tables as a BCU 2 keeps them.
+    Bcu2,
+    /// Tables in the memory of a BIM M112.
+    System7,
+    /// Tables in the relative memory of a System B device's load state
+    /// machines.
+    SystemB,
+    /// Tables as property arrays.
+    System300,
+}
+
+impl TableFormat {
+    /// The layout that the flavour of a group object table names.
+    pub(super) const fn of_object_table(flavour: ResourceFlavour) -> Option<Self> {
+        match flavour {
+            ResourceFlavour::GroupObjectTableBcu10
+            | ResourceFlavour::GroupObjectTableBcu11
+            | ResourceFlavour::GroupObjectTableBcu1Pl => Some(Self::Bcu1),
+            ResourceFlavour::GroupObjectTableBcu2 => Some(Self::Bcu2),
+            ResourceFlavour::GroupObjectTableM112 => Some(Self::System7),
+            ResourceFlavour::GroupObjectTableSystemB => Some(Self::SystemB),
+            ResourceFlavour::GroupObjectTableSystem300 => Some(Self::System300),
+            _ => None,
+        }
+    }
+
+    /// How many bits the type field of an object's row has, for a layout
+    /// whose rows have one. A build refuses an object whose size the field
+    /// cannot name.
+    ///
+    /// The original descriptor keeps bits 6 and 7 of its type octet
+    /// reserved (03/05/01 §4.18.3.1.2.1); System B's descriptor gives the
+    /// type the whole octet (§4.18.6.2.4.1).
+    pub(crate) const fn object_type_field_bits(self) -> Option<u32> {
+        match self {
+            Self::Bcu1 | Self::Bcu2 | Self::System7 => Some(6),
+            Self::SystemB => Some(8),
+            Self::System300 => None,
+        }
+    }
 }
 
 /// Whether the devices of a profile take their individual address by KNX
@@ -323,6 +378,7 @@ impl Family {
         association_segment_required: false,
         coupler_memory: None,
         serial_addressing: SerialAddressing::Optional,
+        table_format: None,
     };
 
     /// BCU 1, System 1: masks 0010h to 0013h and their power-line
@@ -345,6 +401,7 @@ impl Family {
         checksum_limit: Some(ChecksumLimit { page: 0x100, limit_at: 0x108, end: 0x1FF }),
         individual_address: Some(0x117),
         serial_addressing: SerialAddressing::Unsupported,
+        table_format: Some(TableFormat::Bcu1),
         ..Self::COMMON
     };
 
@@ -360,6 +417,7 @@ impl Family {
         lowest_program_machine: 0,
         simple_management_by_default: true,
         serial_addressing: SerialAddressing::Required,
+        table_format: Some(TableFormat::Bcu2),
         ..Self::COMMON
     };
 
@@ -380,6 +438,7 @@ impl Family {
         pei_type: Some(Self::BIM_M112_PEI_TYPE),
         association_segment_required: true,
         serial_addressing: SerialAddressing::Required,
+        table_format: Some(TableFormat::System7),
         ..Self::COMMON
     };
 
@@ -400,12 +459,17 @@ impl Family {
         second_program_object: Some(5),
         legacy_application_object: Some(4),
         serial_addressing: SerialAddressing::Required,
+        table_format: Some(TableFormat::SystemB),
         ..Self::COMMON
     };
 
     /// System 300: mask 0300h and its variants by management descriptor.
-    pub(super) const SYSTEM_300: Self =
-        Self { name: "System 300", serial_addressing: SerialAddressing::Required, ..Self::COMMON };
+    pub(super) const SYSTEM_300: Self = Self {
+        name: "System 300",
+        serial_addressing: SerialAddressing::Required,
+        table_format: Some(TableFormat::System300),
+        ..Self::COMMON
+    };
 
     /// Where a coupler before firmware 2.0 keeps its settings.
     // TODO: Master Data names the four cells of standard memory as the
@@ -744,6 +808,34 @@ mod tests {
         ] {
             assert_eq!(family.serial_addressing, expected, "{}", family.name);
         }
+    }
+
+    #[test]
+    fn a_family_names_the_layout_of_its_group_tables() {
+        for (family, expected) in [
+            (Family::BCU_1, Some(TableFormat::Bcu1)),
+            (Family::BCU_2, Some(TableFormat::Bcu2)),
+            (Family::SYSTEM_7, Some(TableFormat::System7)),
+            (Family::SYSTEM_7_0700, Some(TableFormat::System7)),
+            (Family::SYSTEM_B, Some(TableFormat::SystemB)),
+            (Family::SYSTEM_300, Some(TableFormat::System300)),
+            // A coupler has a filter table, and an unmanaged mask nothing.
+            (Family::COUPLER, None),
+            (Family::COUPLER_1_2, None),
+            (Family::IP_ROUTER, None),
+            (Family::COUPLER_LATER, None),
+            (Family::MEDIA_COUPLER_PL, None),
+            (Family::MEDIA_COUPLER_RF, None),
+            (Family::UNMANAGED, None),
+        ] {
+            assert_eq!(family.table_format, expected, "{}", family.name);
+        }
+
+        // Only the layouts with a type field say how wide it is.
+        assert_eq!(TableFormat::Bcu1.object_type_field_bits(), Some(6));
+        assert_eq!(TableFormat::System7.object_type_field_bits(), Some(6));
+        assert_eq!(TableFormat::SystemB.object_type_field_bits(), Some(8));
+        assert_eq!(TableFormat::System300.object_type_field_bits(), None);
     }
 
     #[test]

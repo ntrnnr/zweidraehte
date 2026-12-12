@@ -17,9 +17,9 @@ mod family;
 mod schema;
 
 pub use builtin::{BuiltinProfile, ProgramProfileFacts};
-pub(crate) use family::CouplerMemory;
 use family::Family;
 pub use family::SerialAddressing;
+pub(crate) use family::{CouplerMemory, TableFormat};
 pub use schema::{
     AccessRight, DeviceAccess, FeatureName, ManagementModel, ManagementStyle, MemoryType, ResourceFlavour,
     ResourceName, UnknownSchemaValue,
@@ -619,6 +619,15 @@ impl DeviceProfile {
     pub fn has_group_communication(&self) -> bool {
         self.remote_resource(ResourceName::GroupAssociationTable).is_some()
             || self.remote_resource(ResourceName::GroupAssociationTablePtr).is_some()
+    }
+
+    /// The layout of the device's group tables: the one that Master Data
+    /// names as the flavour of its group object table, else its family's.
+    pub(crate) fn table_format(&self) -> Option<TableFormat> {
+        self.remote_resource(ResourceName::GroupObjectTable)
+            .and_then(|resource| resource.flavour)
+            .and_then(TableFormat::of_object_table)
+            .or(self.family.table_format)
     }
 
     pub fn has_filter_table(&self) -> bool {

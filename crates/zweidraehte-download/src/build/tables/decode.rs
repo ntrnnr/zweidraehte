@@ -20,7 +20,7 @@
 use crate::image::Image;
 use crate::location::{AddressSpace, ImageRange, ResourceLocation};
 use crate::procedure::Procedure;
-use crate::profile::{DeviceAccess, DeviceProfile, ManagementModel, ManagementStyle, ResourceFlavour};
+use crate::profile::{DeviceAccess, DeviceProfile, ManagementStyle, ResourceFlavour, TableFormat};
 use crate::profile::{ResourceInfo, ResourceName};
 use crate::provider::Device;
 use zweidraehte_ets_files::schema::LoadControl;
@@ -300,9 +300,10 @@ impl<'a> Source<'a> {
             // A BCU 2 keeps its association pointer at 0111h whatever
             // else names the table (`bcu::format`).
             if pointer == ResourceName::GroupAssociationTablePtr
-                && self.profile.management_model() == ManagementModel::Bcu2
+                && self.profile.table_format() == Some(TableFormat::Bcu2)
             {
-                ranges.push(ImageRange::new(ResourceLocation::standard_memory(0x111), resource.length));
+                let kept = ResourceLocation::standard_memory(super::bcu::ASSOCIATION_POINTER);
+                ranges.push(ImageRange::new(kept, resource.length));
             }
         }
 
