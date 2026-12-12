@@ -54,6 +54,7 @@ mod build;
 mod configuration;
 mod detail;
 mod inputs;
+pub mod interface;
 mod keyring;
 mod keys;
 mod management;
