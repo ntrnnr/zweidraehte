@@ -1130,7 +1130,7 @@ pub use rf_domain::{allocate_rf_ack_slots, allocate_rf_ack_slots_in_source};
 mod sequence;
 mod session;
 
-pub use persistence::{KeyringExport, build_project_keyring};
+pub use persistence::{KeyringExport, build_project_keyring, project_keyring};
 pub use product::{EvaluatedProjectDevice, PlacedDevice, ProjectProduct};
 pub use sequence::ProjectSeqStore;
 pub(crate) use session::ProjectProgrammingInputs;

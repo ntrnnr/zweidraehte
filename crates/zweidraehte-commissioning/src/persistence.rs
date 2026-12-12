@@ -40,6 +40,19 @@ impl KeyringExport {
 /// counter cannot be represented by the `.knxkeys` schema. The active epoch
 /// for every logical net is exported; `client_next` remains authoritative in
 /// the project state.
+/// The project's own credentials as a keyring held in memory, as
+/// [`build_project_keyring`] collects them: what a tool needs to open a
+/// secure tunnel or a secured device management connection to one of the
+/// project's interfaces without an ETS keyring file.
+pub fn project_keyring(store: &zweidraehte_project::ProjectStore) -> Result<Keyring> {
+    let uninitialized = || Error::ProjectSetup(super::ProjectSetupRequirement::InitializeProject);
+    let keys = store.keys().ok_or_else(uninitialized)?;
+    let state = store.state().ok_or_else(uninitialized)?;
+    let export = KeyringExport::new("zweidraehte project", "zweidraehte", time::OffsetDateTime::now_utc());
+
+    build_project_keyring(store.authored(), state, keys, export)
+}
+
 pub fn build_project_keyring(
     project: &AuthoredProject,
     state: &MutableProjectState,

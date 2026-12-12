@@ -71,7 +71,8 @@ pub struct TargetArgs {
     secure_routing: Option<SecureRoutingArg>,
 
     /// KNX IP Secure tunnelling: the tunnelling address and the interface,
-    /// with credentials from the ETS keyring, e.g. 1.1.250@192.168.1.100
+    /// with credentials from the ETS keyring (or, without one, a project's
+    /// keys where the tool has a project), e.g. 1.1.250@192.168.1.100
     #[arg(long, value_name = "IA@HOST[:PORT]", value_parser = parse_secure_tunnel)]
     secure_tunnel: Option<SecureTunnelArg>,
 
@@ -125,7 +126,8 @@ pub struct OptionalTargetArgs {
     secure_routing: Option<SecureRoutingArg>,
 
     /// KNX IP Secure tunnelling: the tunnelling address and the interface,
-    /// with credentials from the ETS keyring, e.g. 1.1.250@192.168.1.100
+    /// with credentials from the ETS keyring (or, without one, a project's
+    /// keys where the tool has a project), e.g. 1.1.250@192.168.1.100
     #[arg(long, value_name = "IA@HOST[:PORT]", value_parser = parse_secure_tunnel)]
     secure_tunnel: Option<SecureTunnelArg>,
 

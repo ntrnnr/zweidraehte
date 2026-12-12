@@ -1220,6 +1220,24 @@ fn run_import_keyring(store: ProjectStore, security: &SecurityArgs) -> Result<()
     Ok(())
 }
 
+/// The project's keys as the keyring a secure tunnel takes its
+/// credentials from ([`require_target`]), where it needs one and no
+/// `--keyring` is given. It is taken before the project store goes to the
+/// operation.
+fn project_tunnel_keyring(
+    target: &OptionalTargetArgs,
+    security: &SecurityArgs,
+    store: &ProjectStore,
+) -> Result<Option<zweidraehte_client::security::Keyring>> {
+    if !target.wants_keyring() || security.keyring_path().is_some() {
+        return Ok(None);
+    }
+
+    zweidraehte_commissioning::project_keyring(store)
+        .context("while attempting to take the secure tunnel's keys from the project")
+        .map(Some)
+}
+
 fn run_export_keyring(
     store: &ProjectStore,
     security: &SecurityArgs,
@@ -1310,6 +1328,8 @@ async fn run_programming(
     security: &SecurityArgs,
     run: ProgrammingRun<'_>,
 ) -> Result<()> {
+    let project_keys = project_tunnel_keyring(target, security, &store)
+        .context("while attempting to select the secure tunnel's credentials")?;
     let ProgrammingRun {
         operation,
         device,
@@ -1400,7 +1420,8 @@ async fn run_programming(
         None => {}
     }
 
-    let target = require_target(target, security).context("while attempting to select the bus interface")?;
+    let target =
+        require_target(target, security, project_keys).context("while attempting to select the bus interface")?;
 
     let execution = programming
         .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut ProgressPrinter {
@@ -1722,8 +1743,11 @@ async fn run_read(
     device_id: &str,
     out: &Path,
 ) -> Result<()> {
+    let project_keys = project_tunnel_keyring(target, security, &store)
+        .context("while attempting to select the secure tunnel's credentials")?;
     let keyring = security.load_keyring().context("while attempting to load the ETS keyring")?;
-    let target = require_target(target, security).context("while attempting to select the bus interface")?;
+    let target =
+        require_target(target, security, project_keys).context("while attempting to select the bus interface")?;
     let session = ProjectCommissioningSession::begin(store).context("while attempting to open the project session")?;
     let operation = ProjectOperation::connect(session, keyring.as_ref(), |security| {
         KnxBus::builder().with_security(security).connect(&target)
@@ -1782,6 +1806,8 @@ async fn run_unload(
     options: DownloadOptions,
     mut observer: ProgressPrinter,
 ) -> Result<()> {
+    let project_keys = project_tunnel_keyring(target, security, &store)
+        .context("while attempting to select the secure tunnel's credentials")?;
     let selected = [ProjectDeviceId::new(device_id).context("while attempting to parse the device identifier")?];
     let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, ProjectTask::Unload(options));
     request.sources.master_data = master_data;
@@ -1790,7 +1816,8 @@ async fn run_unload(
     let inputs = ProjectOperationInputs::load(store, request, || security.load_keyring().map_err(Into::into))
         .context("while attempting to acquire project unload inputs")?;
     let programming = inputs.into_programming().context("while attempting to plan the unload")?;
-    let target = require_target(target, security).context("while attempting to select the bus interface")?;
+    let target =
+        require_target(target, security, project_keys).context("while attempting to select the bus interface")?;
     programming
         .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut observer)
         .await
@@ -1815,6 +1842,8 @@ async fn run_reset(
     device_id: &str,
     mut observer: ProgressPrinter,
 ) -> Result<()> {
+    let project_keys = project_tunnel_keyring(target, security, &store)
+        .context("while attempting to select the secure tunnel's credentials")?;
     let selected = [ProjectDeviceId::new(device_id).context("while attempting to parse the device identifier")?];
     let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, ProjectTask::Reset);
     request.sources.master_data = master_data;
@@ -1823,7 +1852,8 @@ async fn run_reset(
     let inputs = ProjectOperationInputs::load(store, request, || security.load_keyring().map_err(Into::into))
         .context("while attempting to acquire project reset inputs")?;
     let programming = inputs.into_programming().context("while attempting to plan the reset")?;
-    let target = require_target(target, security).context("while attempting to select the bus interface")?;
+    let target =
+        require_target(target, security, project_keys).context("while attempting to select the bus interface")?;
     programming
         .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut observer)
         .await
@@ -1898,7 +1928,7 @@ async fn run_interface_address(
     security: &SecurityArgs,
     address: zweidraehte_client::IndividualAddress,
 ) -> Result<()> {
-    let target = require_target(target, security).context("while attempting to select the interface")?;
+    let target = require_target(target, security, None).context("while attempting to select the interface")?;
 
     if !matches!(target, BusTarget::Usb(_) | BusTarget::IpDeviceManagement(_)) {
         anyhow::bail!(
@@ -1930,6 +1960,8 @@ async fn run_compare(
     device_id: &str,
     mut observer: ProgressPrinter,
 ) -> Result<bool> {
+    let project_keys = project_tunnel_keyring(target, security, &store)
+        .context("while attempting to select the secure tunnel's credentials")?;
     let selected = [ProjectDeviceId::new(device_id).context("while attempting to parse the device identifier")?];
     let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, ProjectTask::Compare);
     request.sources.master_data = master_data;
@@ -1939,7 +1971,8 @@ async fn run_compare(
         .context("while attempting to acquire project comparison inputs")?;
     let programming = inputs.into_programming().context("while attempting to plan the comparison")?;
 
-    let target = require_target(target, security).context("while attempting to select the bus interface")?;
+    let target =
+        require_target(target, security, project_keys).context("while attempting to select the bus interface")?;
     let report = programming
         .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut observer)
         .await
@@ -1973,6 +2006,8 @@ async fn run_info(
     device_id: &str,
     mut observer: ProgressPrinter,
 ) -> Result<()> {
+    let project_keys = project_tunnel_keyring(target, security, &store)
+        .context("while attempting to select the secure tunnel's credentials")?;
     let selected = [ProjectDeviceId::new(device_id).context("while attempting to parse the device identifier")?];
     let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, ProjectTask::Info);
     request.sources.master_data = master_data;
@@ -1982,7 +2017,8 @@ async fn run_info(
         .context("while attempting to acquire project inputs for the device info")?;
     let programming = inputs.into_programming().context("while attempting to plan the device info")?;
 
-    let target = require_target(target, security).context("while attempting to select the bus interface")?;
+    let target =
+        require_target(target, security, project_keys).context("while attempting to select the bus interface")?;
     let report = programming
         .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut observer)
         .await
@@ -2011,6 +2047,8 @@ async fn run_read_parameters(
     device_id: &str,
     mut observer: ProgressPrinter,
 ) -> Result<()> {
+    let project_keys = project_tunnel_keyring(target, security, &store)
+        .context("while attempting to select the secure tunnel's credentials")?;
     let selected = [ProjectDeviceId::new(device_id).context("while attempting to parse the device identifier")?];
     let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, ProjectTask::Read);
     request.sources.master_data = master_data;
@@ -2020,7 +2058,8 @@ async fn run_read_parameters(
         .context("while attempting to acquire project inputs for the read")?;
     let programming = inputs.into_programming().context("while attempting to plan the read")?;
 
-    let target = require_target(target, security).context("while attempting to select the bus interface")?;
+    let target =
+        require_target(target, security, project_keys).context("while attempting to select the bus interface")?;
     let report = programming
         .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut observer)
         .await
@@ -2047,8 +2086,11 @@ async fn run_sync(
     recover: bool,
     client_floor: Option<u64>,
 ) -> Result<()> {
+    let project_keys = project_tunnel_keyring(target, security, &store)
+        .context("while attempting to select the secure tunnel's credentials")?;
     let keyring = security.load_keyring().context("while attempting to load the ETS keyring")?;
-    let target = require_target(target, security).context("while attempting to select the bus interface")?;
+    let target =
+        require_target(target, security, project_keys).context("while attempting to select the bus interface")?;
     let session = if recover {
         ProjectCommissioningSession::begin_recovery(store)
     } else {
@@ -2144,13 +2186,22 @@ fn load_stage_name(stage: LoadStage) -> &'static str {
     }
 }
 
-/// The bus target. A secure tunnel loads the keyring for its credentials;
-/// other targets leave it to the operation, which may not need it.
-fn require_target(target: &OptionalTargetArgs, security: &SecurityArgs) -> Result<BusTarget> {
-    let keyring = if target.wants_keyring() {
-        security.load_keyring().context("while attempting to load the ETS keyring for the secure tunnel")?
-    } else {
-        None
+/// The bus target. A secure tunnel takes its credentials from the ETS
+/// keyring `--keyring` names, or else from the keys of `project`: the IP
+/// Secure passwords it holds for its interfaces, as `export-keyring` would
+/// write them. Other targets leave the keyring to the operation, which may
+/// not need it.
+fn require_target(
+    target: &OptionalTargetArgs,
+    security: &SecurityArgs,
+    project: Option<zweidraehte_client::security::Keyring>,
+) -> Result<BusTarget> {
+    let keyring = match (target.wants_keyring(), security.keyring_path(), project) {
+        (false, ..) => None,
+        (true, None, Some(project)) => Some(project),
+        (true, ..) => {
+            security.load_keyring().context("while attempting to load the ETS keyring for the secure tunnel")?
+        }
     };
 
     target
@@ -2637,5 +2688,65 @@ mod tests {
         let error = run_export_keyring(&store, &args.security, &out, name.as_deref())
             .expect_err("an existing secret file is not replaced");
         assert!(error.to_string().contains("create keyring"));
+    }
+
+    /// Without `--keyring`, a secure tunnel takes its credentials from the
+    /// IP Secure passwords the project holds for the interface.
+    #[test]
+    fn a_secure_tunnel_takes_the_projects_passwords_without_a_keyring() {
+        const PROJECT: &str = r#"
+area 1 bench {
+    line 1 main {
+        medium tp1
+        device interface {
+            product package:"sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            catalog_item "interface"
+            address 1.1.20
+            ip_assignment dhcp
+            multicast_ttl 16
+            friendly_name "Bench interface"
+            additional_address 1.1.21
+            additional_address 1.1.22
+            ip_routing plain
+            ip_device_management secure
+            ip_tunnelling secure
+            ip_password_user 1
+            ip_password_user 2
+            ip_tunnelling_user 2 1
+        }
+    }
+}
+"#;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let project_path = directory.path().join("project.knx");
+        fs::write(&project_path, PROJECT).expect("project writes");
+        let store =
+            ProjectStore::open(&project_path).expect("project opens").initialize().expect("project initializes");
+        let users: Vec<_> = store
+            .authored()
+            .ip_secure_password_users()
+            .into_iter()
+            .map(|(id, users)| (id.to_string(), users))
+            .collect();
+        let mut writer = store.into_writer().expect("writer acquired");
+        writer
+            .update_authored_with_keys(PROJECT, PROJECT.to_string(), |keys| keys.materialize_ip_secure_passwords(users))
+            .expect("passwords generate");
+        let store = writer.into_store();
+
+        let tunnel = |address: &str| {
+            let args = Args::try_parse_from(["knx-loader", "--secure-tunnel", address, "info", "interface"])
+                .expect("info command parses");
+            let keys = project_tunnel_keyring(&args.target, &args.security, &store).expect("project keys are read");
+            assert!(keys.is_some(), "a secure tunnel needs keys");
+
+            require_target(&args.target, &args.security, keys)
+        };
+
+        assert!(matches!(tunnel("1.1.21@192.0.2.5").expect("bound address"), BusTarget::IpSecureTunnel(_)));
+
+        // A tunnelling address no user is bound to has no credentials.
+        let unbound = tunnel("1.1.22@192.0.2.5").expect_err("unbound address");
+        assert!(format!("{unbound:#}").contains("no tunnelling interface 1.1.22"), "{unbound:#}");
     }
 }
