@@ -95,6 +95,16 @@ pub(super) struct Family {
     /// order. They are written only where one segment of the image holds
     /// all of them.
     pub fixed_memory: &'static [(u32, u8)],
+
+    /// The interface object a second application program has. A download
+    /// of the parameters alone leaves out the controls that address it
+    /// while the device has no second program.
+    pub second_program_object: Option<u8>,
+
+    /// The object that a legacy comparison of the application identifier
+    /// means where it names object 3. Programs made for an earlier system
+    /// name the application object by the index it had there.
+    pub legacy_application_object: Option<u8>,
 }
 
 /// A page of EEPROM that the device guards by a checksum, up to a limit
@@ -141,6 +151,8 @@ impl Family {
         checksum_limit: None,
         individual_address: None,
         fixed_memory: &[],
+        second_program_object: None,
+        legacy_application_object: None,
     };
 
     /// BCU 1, System 1: masks 0010h to 0013h and their power-line
@@ -181,8 +193,13 @@ impl Family {
     pub(super) const SYSTEM_7_0700: Self =
         Self { name: "BIM M112 7.0", interface_objects: false, implicit_object_types: 5, ..Self::SYSTEM_7 };
 
-    /// System B: masks 07B0h, 17B0h, 27B0h and 57B0h.
-    pub(super) const SYSTEM_B: Self = Self { name: "System B", ..Self::COMMON };
+    /// System B: masks 07B0h, 17B0h, 27B0h and 57B0h. Its application
+    /// program is object 4 and a second one object 5, where a System 7
+    /// device has them at 3 and 4.
+    // TODO: Master Data names both objects as the locations of the
+    // `ApplicationId` and `PeiprogId` resources; read them from there.
+    pub(super) const SYSTEM_B: Self =
+        Self { name: "System B", second_program_object: Some(5), legacy_application_object: Some(4), ..Self::COMMON };
 
     /// System 300: mask 0300h and its variants by management descriptor.
     pub(super) const SYSTEM_300: Self = Self { name: "System 300", ..Self::COMMON };
@@ -230,7 +247,8 @@ impl Family {
 
     /// The media coupler between twisted pair and RF: mask 2920h. It is
     /// managed like a System B device and has a router object for each
-    /// side.
+    /// side. What the engine knows of a System B device's program objects
+    /// is not assumed of it.
     pub(super) const MEDIA_COUPLER_RF: Self =
         Self { name: "Media Coupler RF-TP", secondary_router_object: true, ..Self::COMMON };
 

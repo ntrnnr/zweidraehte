@@ -571,6 +571,19 @@ impl DeviceProfile {
         self.family.fixed_memory
     }
 
+    /// The interface object a second application program has, where a
+    /// download of the parameters alone leaves its controls out while the
+    /// device has no second program.
+    pub(crate) fn second_program_object(&self) -> Option<u8> {
+        self.family.second_program_object
+    }
+
+    /// The object a legacy comparison of the application identifier means
+    /// where it names object 3.
+    pub(crate) fn legacy_application_object(&self) -> Option<u8> {
+        self.family.legacy_application_object
+    }
+
     // ====================================================================
     // Interface objects and memory
     // ====================================================================

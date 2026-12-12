@@ -1030,29 +1030,27 @@ fn a_coupler_without_interface_objects_is_not_asked_what_it_passes() {
     assert_eq!(outcome.coupler_lengths, [(LINE_COUPLER, 15)]);
 }
 
-/// The program segment a full download builds for the fixture under
-/// another mask: 32 octets of AAh from `address` on, as the image holds
-/// them, and which of them are valid.
-fn segment_under_mask(mask_id: &str, mask_number: u16, model: &str, address: u32) -> (Vec<u8>, Vec<u8>) {
+/// Build the fixture under another mask and management model. `product`
+/// edits the fixture's product document, whose mask is already the given
+/// one, before it is parsed.
+fn build_under_mask(
+    mask_id: &str,
+    mask_number: u16,
+    model: &str,
+    options: DownloadOptions,
+    product: impl Fn(String) -> String,
+) -> crate::Build {
     let of_mask = |xml: &str| {
         xml.replace("MV-0012", mask_id)
             .replace(r#"MaskVersion="18""#, &format!(r#"MaskVersion="{mask_number}""#))
             .replace(r#"ManagementModel="Bcu1""#, &format!(r#"ManagementModel="{model}""#))
-            .replace(r#"Address="256" Size="4""#, &format!(r#"Address="{address}" Size="32""#))
-            .replace("AQIDBA==", "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=")
     };
 
     let xml = of_mask(MASTER_DATA).replace("{features}", "").replace("{resources}", "");
     let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
 
-    // A System 7 program is refused without an association table to
-    // build its group communication in.
-    let tables = match model {
-        "BimM112" => r#"<AssociationTable CodeSegment="M-00FA_A-0001-01-0000_AS-100" Offset="24" MaxEntries="1" />"#,
-        _ => "",
-    };
-
-    let product = ProductData::from_mtxml_str(&of_mask(PRODUCT).replace("{options}", tables).replace("{secure}", ""))
+    let document = product(of_mask(PRODUCT)).replace("{options}", "").replace("{secure}", "");
+    let product = ProductData::from_mtxml_str(&document)
         .expect("fixture product parses")
         .bind_master_data(Arc::clone(&catalog))
         .expect("fixture document binds");
@@ -1065,20 +1063,140 @@ fn segment_under_mask(mask_id: &str, mask_number: u16, model: &str, address: u32
     .expect("fixture device normalizes");
     let profile = crate::build::device_profile(&catalog, mask_id, &device).expect("the fixture mask resolves");
 
-    let built = crate::build(&BuildInput {
+    crate::build(&BuildInput {
         device: &device,
         profile: &profile,
-        options: DownloadOptions::APPLICATION,
+        options,
         access: DeviceAccess::Remote,
         online: &OnlineFacts::default(),
     })
-    .expect("the fixture builds");
+    .expect("the fixture builds")
+}
+
+/// The program segment a full download builds for the fixture under
+/// another mask: 32 octets of AAh from `address` on, as the image holds
+/// them, and which of them are valid.
+fn segment_under_mask(mask_id: &str, mask_number: u16, model: &str, address: u32) -> (Vec<u8>, Vec<u8>) {
+    // A System 7 program is refused without an association table to
+    // build its group communication in.
+    let tables = match model {
+        "BimM112" => r#"<AssociationTable CodeSegment="M-00FA_A-0001-01-0000_AS-100" Offset="24" MaxEntries="1" />"#,
+        _ => "",
+    };
+
+    let built = build_under_mask(mask_id, mask_number, model, DownloadOptions::APPLICATION, |product| {
+        product
+            .replace(r#"Address="256" Size="4""#, &format!(r#"Address="{address}" Size="32""#))
+            .replace("AQIDBA==", "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=")
+            .replace("{options}", tables)
+    });
 
     let image = built.image.expect("a full download builds an image");
     let segment =
         image.covering(crate::ResourceLocation::standard_memory(address), 32).expect("the image holds the segment");
 
     (segment.data().to_vec(), segment.mask().expect("a built segment says what is valid").to_vec())
+}
+
+/// The records of the procedure a download with `options` builds for the
+/// fixture under another mask, where the product brings `controls` as its
+/// own load procedure.
+fn procedure_under_mask(
+    mask_id: &str,
+    mask_number: u16,
+    model: &str,
+    options: DownloadOptions,
+    controls: &str,
+) -> Vec<String> {
+    let procedure = format!("<LoadProcedures><LoadProcedure>{controls}</LoadProcedure></LoadProcedures>");
+
+    let built = build_under_mask(mask_id, mask_number, model, options, |product| {
+        product.replace("DefaultProcedure", "ProductProcedure").replace("{options}", &procedure)
+    });
+
+    // Each record by what it addresses: an object or load state machine,
+    // and a property where it has one.
+    let brief = |record: &LoadControl| match record {
+        LoadControl::LdCtrlWriteProp(write) => format!("write {}/{}", write.obj_idx.unwrap_or(255), write.prop_id),
+        LoadControl::LdCtrlCompareProp(compare) => {
+            format!("compare {}/{}", compare.obj_idx.unwrap_or(255), compare.prop_id)
+        }
+        LoadControl::LdCtrlLoadImageProp(load) => format!("image {}/{}", load.obj_idx.unwrap_or(255), load.prop_id),
+        LoadControl::LdCtrlLoadCompleted(load) => format!("completed {}", load.lsm_idx.unwrap_or(255)),
+        LoadControl::LdCtrlUnload(unload) => format!("unload {}", unload.lsm_idx.unwrap_or(255)),
+        other => format!("{other:?}").split('(').next().unwrap_or_default().to_owned(),
+    };
+
+    built
+        .procedure
+        .expect("the product brings a procedure")
+        .controls()
+        .iter()
+        .filter_map(|control| control.as_record())
+        .map(brief)
+        .collect()
+}
+
+#[test]
+fn a_parameter_download_leaves_out_the_object_of_a_second_program_the_device_lacks() {
+    // A System B device has object 5 for a second application program.
+    // The fixture has none.
+    let controls = r#"<LdCtrlConnect />
+        <LdCtrlUnload LsmIdx="5" />
+        <LdCtrlWriteProp ObjIdx="4" PropId="200" InlineData="01" Verify="false" />
+        <LdCtrlWriteProp ObjIdx="5" PropId="200" InlineData="01" Verify="false" />
+        <LdCtrlCompareProp ObjIdx="5" PropId="201" InlineData="01" />
+        <LdCtrlLoadCompleted LsmIdx="5" />
+        <LdCtrlDisconnect />"#;
+    let whole =
+        ["LdCtrlConnect", "unload 5", "write 4/200", "write 5/200", "compare 5/201", "completed 5", "LdCtrlDisconnect"];
+    let without = ["LdCtrlConnect", "write 4/200", "LdCtrlDisconnect"];
+
+    for (mask_id, number, model, options, left_out) in [
+        ("MV-07B0", 0x07B0, "SystemB", DownloadOptions::PARAMETERS, true),
+        ("MV-57B0", 0x57B0, "SystemB", DownloadOptions::PARAMETERS, true),
+        // Only a download of the parameters alone leaves them out.
+        ("MV-07B0", 0x07B0, "SystemB", DownloadOptions::APPLICATION, false),
+        ("MV-07B0", 0x07B0, "SystemB", DownloadOptions::GROUP_COMMUNICATION, false),
+        // Other families have no such object, nor has a coupler that is
+        // managed like a System B device.
+        ("MV-2920", 0x2920, "SystemB", DownloadOptions::PARAMETERS, false),
+        ("MV-0705", 0x0705, "BimM112", DownloadOptions::PARAMETERS, false),
+        ("MV-0012", 0x0012, "Bcu1", DownloadOptions::PARAMETERS, false),
+    ] {
+        let procedure = procedure_under_mask(mask_id, number, model, options, controls);
+
+        assert_eq!(procedure, if left_out { &without[..] } else { &whole[..] }, "{mask_id} {options:?}");
+    }
+}
+
+#[test]
+fn a_legacy_comparison_of_the_application_identifier_names_its_property_and_object() {
+    // Three comparisons of property 12: of objects 3 and 4 under the mask
+    // that marks the legacy form, and of object 3 under another mask.
+    let controls = r#"<LdCtrlConnect />
+        <LdCtrlCompareProp ObjIdx="3" PropId="12" InlineData="0000000000" Mask="0000FFFF00" />
+        <LdCtrlCompareProp ObjIdx="4" PropId="12" InlineData="0000000000" Mask="0000FFFF00" />
+        <LdCtrlCompareProp ObjIdx="3" PropId="12" InlineData="0000000000" Mask="FFFFFFFFFF" />
+        <LdCtrlDisconnect />"#;
+
+    for (mask_id, number, model, first) in [
+        // The legacy form means property 13 on every family. On System B
+        // its object 3 means the application object, which is object 4.
+        ("MV-07B0", 0x07B0, "SystemB", "compare 4/13"),
+        ("MV-57B0", 0x57B0, "SystemB", "compare 4/13"),
+        ("MV-2920", 0x2920, "SystemB", "compare 3/13"),
+        ("MV-0705", 0x0705, "BimM112", "compare 3/13"),
+        ("MV-0012", 0x0012, "Bcu1", "compare 3/13"),
+    ] {
+        let procedure = procedure_under_mask(mask_id, number, model, DownloadOptions::PARAMETERS, controls);
+
+        assert_eq!(
+            procedure,
+            ["LdCtrlConnect", first, "compare 4/13", "compare 3/12", "LdCtrlDisconnect"],
+            "{mask_id}"
+        );
+    }
 }
 
 #[test]

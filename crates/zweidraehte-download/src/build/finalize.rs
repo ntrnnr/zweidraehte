@@ -18,7 +18,6 @@ impl Builder<'_> {
         let parameters = self.parameters();
         let group = self.group_communication();
         let has_second = self.second().is_some();
-        let mask = self.mask();
         let profile = self.profile();
         let confirmed_restart = profile.supports_confirmed_restart();
 
@@ -73,10 +72,14 @@ impl Builder<'_> {
             procedure.remove(cursor);
         }
 
-        // 3. A System B parameter download without a second application leaves
-        // the controls of object 5 out.
-        if parameters && !full && mask & 0x0FF0 == 0x07B0 && !has_second {
-            procedure.retain(|control| !addresses_object_5(control));
+        // 3. A parameter download to a device without a second application
+        // leaves out the controls of the object a second one would have.
+        if parameters
+            && !full
+            && !has_second
+            && let Some(object) = profile.second_program_object()
+        {
+            procedure.retain(|control| !addresses_object(control, object));
         }
 
         // 4. A master reset to factory data makes the device hold what it
@@ -136,14 +139,18 @@ fn master_reset() -> LoadControl {
     LoadControl::LdCtrlMasterReset(LdCtrlMasterReset { erase_code: 1, channel_number: 0, ..Default::default() })
 }
 
-fn addresses_object_5(control: &Control) -> bool {
+/// Whether `control` addresses the interface object at index `object`, by
+/// its property or by its load state machine.
+fn addresses_object(control: &Control, object: u8) -> bool {
+    let object = Some(object);
+
     match control.as_record() {
-        Some(LoadControl::LdCtrlLoadImageProp(value)) => value.obj_idx == Some(5),
-        Some(LoadControl::LdCtrlCompareProp(value)) => value.obj_idx == Some(5),
-        Some(LoadControl::LdCtrlWriteProp(value)) => value.obj_idx == Some(5),
-        Some(LoadControl::LdCtrlUnload(value)) => value.lsm_idx == Some(5),
-        Some(LoadControl::LdCtrlLoad(value)) => value.lsm_idx == Some(5),
-        Some(LoadControl::LdCtrlLoadCompleted(value)) => value.lsm_idx == Some(5),
+        Some(LoadControl::LdCtrlLoadImageProp(value)) => value.obj_idx == object,
+        Some(LoadControl::LdCtrlCompareProp(value)) => value.obj_idx == object,
+        Some(LoadControl::LdCtrlWriteProp(value)) => value.obj_idx == object,
+        Some(LoadControl::LdCtrlUnload(value)) => value.lsm_idx == object,
+        Some(LoadControl::LdCtrlLoad(value)) => value.lsm_idx == object,
+        Some(LoadControl::LdCtrlLoadCompleted(value)) => value.lsm_idx == object,
         _ => false,
     }
 }

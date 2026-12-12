@@ -366,11 +366,12 @@ impl Builder<'_> {
 
     /// Corrections for older product procedures.
     fn correct_legacy_controls(&self, application: &Application, second: bool, controls: &mut Vec<LoadControl>) {
-        let mask = self.mask();
-
         // An application-ID comparison on the application or group-object
-        // object, written with the mask `00 00 FF FF 00`, means PID 13; System B
-        // programs that named object 3 meant object 4.
+        // object, written with the mask `00 00 FF FF 00`, means PID 13. Where
+        // the family's application object has another index than the 3 such
+        // a program names, it means that object.
+        let application_object = self.profile().legacy_application_object();
+
         for record in controls.iter_mut() {
             if let LoadControl::LdCtrlCompareProp(compare) = record
                 && let Some(index @ (3 | 4)) = compare.obj_idx
@@ -380,8 +381,10 @@ impl Builder<'_> {
                     compare.prop_id = 13;
                 }
 
-                if index == 3 && mask & 0x0FF0 == 0x07B0 {
-                    compare.obj_idx = Some(4);
+                if index == 3
+                    && let Some(object) = application_object
+                {
+                    compare.obj_idx = Some(object);
                 }
             }
         }
