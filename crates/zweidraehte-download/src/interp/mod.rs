@@ -433,19 +433,16 @@ pub(crate) async fn read_device_memory<D: DeviceManagement>(
 
 /// The exact mask ID of the device a fresh connection reached.
 ///
-/// Masks 0300 tell their variant by the device object's management
-/// descriptor (PID 72), which is read for that.
+/// A mask whose devices come in variants tells its variant by the device
+/// object's management descriptor (PID 72), which is read for that.
 pub async fn device_mask_id<D: DeviceManagement>(device: &mut D, facts: ConnectionFacts) -> AccessResult<String> {
-    let mask = format!("MV-{:04X}", facts.descriptor);
-
-    if facts.descriptor & 0x0FFF != 0x0300 {
-        return Ok(mask);
+    if !crate::profile::mask_has_variants(facts.descriptor) {
+        return Ok(crate::profile::mask_id(facts.descriptor, None));
     }
 
     let descriptor = device.read_property(ObjectSelector::Index(0), MANAGEMENT_DESCRIPTOR, 1, 1, 10).await?;
-    let hex: String = descriptor.iter().map(|byte| format!("{byte:02X}")).collect();
 
-    Ok(format!("{mask}-{hex}"))
+    Ok(crate::profile::mask_id(facts.descriptor, Some(&descriptor)))
 }
 
 /// The interpreter's policy switches, which `LdCtrlSetControlVariable`

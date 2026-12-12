@@ -36,6 +36,28 @@ use zweidraehte_proto::pdt::PropertyDataType;
 /// report its descriptor.
 pub const LOCKED_MASK_VERSION: u16 = 0xFFFF;
 
+// ========================================================================
+// Mask identifiers
+// ========================================================================
+
+/// Whether a device that reports `descriptor` has to say its management
+/// descriptor (the device object's PID 72) before its mask is known:
+/// devices of such a mask version come in variants.
+pub(crate) fn mask_has_variants(descriptor: u16) -> bool {
+    family::has_variants(Descriptor::from(descriptor))
+}
+
+/// The identifier Master Data files the mask of a device under that
+/// reports `descriptor` and, for a variant, `management_descriptor`.
+pub(crate) fn mask_id(descriptor: u16, management_descriptor: Option<&[u8]>) -> String {
+    family::mask_id(Descriptor::from(descriptor), management_descriptor)
+}
+
+/// The entry of Master Data a product means by `mask_id`.
+pub(crate) fn master_data_mask_id(mask_id: &str) -> &str {
+    family::master_data_id(mask_id)
+}
+
 /// Master Data that cannot form a device profile.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]

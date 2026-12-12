@@ -292,11 +292,7 @@ impl Application {
         Ok(Self {
             id: product.id().to_owned(),
             identity: product.application_identity(),
-            // A bare property-based mask stands for its standard variant.
-            mask_version: match product.mask_version_id() {
-                crate::build::BARE_SYSTEM_300 => crate::build::STANDARD_SYSTEM_300.to_owned(),
-                other => other.to_owned(),
-            },
+            mask_version: crate::profile::master_data_mask_id(product.mask_version_id()).to_owned(),
             load_style: product.load_procedure_style(),
             fragments,
             segments,

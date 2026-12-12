@@ -554,7 +554,7 @@ impl<'s, 'l, D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Addressin
             Ok(facts) => {
                 // A mask without interface objects has no serial number to
                 // read; such a device is not asked.
-                let mask = format!("MV-{:04X}", facts.descriptor);
+                let mask = crate::profile::mask_id(facts.descriptor, None);
                 let has_properties = DeviceProfile::from_master_data(self.request.master_data, &mask, 0, Vec::new())
                     .is_ok_and(|profile| profile.supports_interface_objects());
 

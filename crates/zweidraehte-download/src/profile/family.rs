@@ -52,6 +52,46 @@ pub(super) const fn medium_carries_long_frames(mask_version: MaskVersion) -> boo
 }
 
 // ================================================================================
+// Which entry of Master Data a mask version means
+// ================================================================================
+
+/// The firmware type of System 300 and of the interfaces that descend from
+/// it (03/05/01 §4.1.2.2, Table 7).
+const SYSTEM_300: u8 = 0x3;
+/// The property-based mask without a management descriptor.
+const BARE_SYSTEM_300: &str = "MV-0300";
+/// The variant a bare property-based mask means.
+const STANDARD_SYSTEM_300: &str = "MV-0300-01000001000000000000";
+
+/// Whether devices of the mask version come in variants that only their
+/// management descriptor tells apart (the device object's PID 72): System
+/// 300, firmware 0.0 of its type. The interfaces of the same firmware type
+/// have none.
+pub(super) const fn has_variants(mask_version: MaskVersion) -> bool {
+    mask_version.firmware_type() == SYSTEM_300 && mask_version.firmware_version() == 0x00
+}
+
+/// The identifier Master Data files a mask version under: its four
+/// hexadecimal digits and, for a variant, the management descriptor the
+/// device reports.
+pub(super) fn mask_id(mask_version: MaskVersion, management_descriptor: Option<&[u8]>) -> String {
+    let mut id = format!("MV-{:04X}", mask_version.as_u16());
+
+    if let Some(descriptor) = management_descriptor {
+        id.push('-');
+        id.extend(descriptor.iter().map(|octet| format!("{octet:02X}")));
+    }
+
+    id
+}
+
+/// The entry of Master Data a product means by `mask_id`. A product that
+/// names the bare System 300 mask means its standard variant.
+pub(super) fn master_data_id(mask_id: &str) -> &str {
+    if mask_id == BARE_SYSTEM_300 { STANDARD_SYSTEM_300 } else { mask_id }
+}
+
+// ================================================================================
 // What a family is asked
 // ================================================================================
 
@@ -495,6 +535,34 @@ mod tests {
         for mask_version in [0x0012, 0x0020, 0x0300, 0x0705, 0x07B0, 0x57B0, 0xFFFF] {
             assert!(!is_coupler(MaskVersion::from(mask_version)), "mask {mask_version:04X}");
         }
+    }
+
+    #[test]
+    fn only_system_300_needs_its_management_descriptor_to_be_told_apart() {
+        // On any medium.
+        for mask_version in [0x0300, 0x1300, 0x2300] {
+            assert!(has_variants(MaskVersion::from(mask_version)), "mask {mask_version:04X}");
+        }
+
+        // Not the interfaces of its firmware type, nor a later firmware.
+        for mask_version in [0x0310, 0x0311, 0x1310, 0x2311, 0x0301, 0x0012, 0x07B0, 0xFFFF] {
+            assert!(!has_variants(MaskVersion::from(mask_version)), "mask {mask_version:04X}");
+        }
+    }
+
+    #[test]
+    fn a_mask_is_filed_under_its_digits_and_a_variant_under_its_descriptor_too() {
+        assert_eq!(mask_id(MaskVersion::from(0x07B0), None), "MV-07B0");
+        assert_eq!(mask_id(MaskVersion::from(0x0012), None), "MV-0012");
+        assert_eq!(
+            mask_id(MaskVersion::from(0x0300), Some(&[0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])),
+            "MV-0300-01000001000000000000"
+        );
+
+        // A product that names the bare mask means the standard variant.
+        assert_eq!(master_data_id("MV-0300"), "MV-0300-01000001000000000000");
+        assert_eq!(master_data_id("MV-0300-01000000000000000000"), "MV-0300-01000000000000000000");
+        assert_eq!(master_data_id("MV-07B0"), "MV-07B0");
     }
 
     #[test]

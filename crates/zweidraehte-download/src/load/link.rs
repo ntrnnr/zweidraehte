@@ -278,11 +278,11 @@ impl<'a, D: ToolAccess> DeviceLink<'a, D> {
     pub(super) async fn ask_management_style(&mut self, facts: ConnectionFacts) -> Option<DeviceProfile> {
         // A mask version that needs more than its descriptor to be told apart
         // names no style of its own.
-        if facts.descriptor & 0x0FFF == 0x0300 {
+        if crate::profile::mask_has_variants(facts.descriptor) {
             return None;
         }
 
-        let mask = format!("MV-{:04X}", facts.descriptor);
+        let mask = crate::profile::mask_id(facts.descriptor, None);
         let profile = crate::build::device_profile(self.request.master_data, &mask, self.request.device).ok()?;
         crate::interp::management_style(self, &profile, facts.max_apdu).await;
 
@@ -516,7 +516,7 @@ impl<'a, D: ToolAccess> DeviceLink<'a, D> {
     /// project knows a coupler on the way by its place alone, so it is read
     /// as its bare mask describes it.
     async fn coupler_length(&mut self, facts: ConnectionFacts) -> AccessResult<u16> {
-        let mask = format!("MV-{:04X}", facts.descriptor);
+        let mask = crate::profile::mask_id(facts.descriptor, None);
         let profile = DeviceProfile::from_master_data(self.request.master_data, &mask, 0, Vec::new())
             .map_err(|error| AccessError::new(AccessErrorKind::Failed, format!("profile of mask {mask}: {error}")))?;
         let property_types = self.property_types();

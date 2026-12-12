@@ -202,11 +202,6 @@ impl From<ProviderError> for BuildError {
     }
 }
 
-/// The property-based mask without a device descriptor.
-pub(crate) const BARE_SYSTEM_300: &str = "MV-0300";
-/// The descriptor-qualified variant a bare property-based mask means.
-pub(crate) const STANDARD_SYSTEM_300: &str = "MV-0300-01000001000000000000";
-
 /// The profile a build for `device` on mask `mask_id` uses.
 ///
 /// The first application program selects the built-in profiles, and says
@@ -217,8 +212,7 @@ pub fn device_profile(
     mask_id: &str,
     device: &Device,
 ) -> Result<DeviceProfile, crate::ProfileError> {
-    // A bare property-based mask stands for its standard variant.
-    let mask_id = if mask_id == BARE_SYSTEM_300 { STANDARD_SYSTEM_300 } else { mask_id };
+    let mask_id = crate::profile::master_data_mask_id(mask_id);
 
     let Some(first) = device.applications.first() else {
         return DeviceProfile::from_master_data(master_data, mask_id, 0, Vec::new());
