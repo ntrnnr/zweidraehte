@@ -58,6 +58,14 @@ pub(crate) fn master_data_mask_id(mask_id: &str) -> &str {
     family::master_data_id(mask_id)
 }
 
+/// Whether a program for `mask` has to bring a segment for its association
+/// table, for its group communication to be built.
+pub(crate) fn mask_requires_association_segment(mask: &MaskVersion) -> bool {
+    mask.management_model
+        .parse()
+        .is_ok_and(|model| Family::of(model, Descriptor::from(mask.mask_version_code)).association_segment_required)
+}
+
 /// Whether the mask a product names by `mask_id` is a KNXnet/IP router's:
 /// a coupler on a twisted-pair line whose main side is the IP network.
 pub fn names_ip_router(mask_id: &str) -> bool {

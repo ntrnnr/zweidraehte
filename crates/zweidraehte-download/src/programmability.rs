@@ -15,6 +15,7 @@
 //! download it applies to.
 
 use crate::DownloadOptions;
+use crate::profile::ManagementModel;
 use zweidraehte_ets_files::product::{ApplicationProgram2Binding, LoadProcedureStyle, ProductData};
 use zweidraehte_ets_files::schema::LoadControl;
 use zweidraehte_ets_files::schema::master_data::MaskVersion;
@@ -115,7 +116,7 @@ impl std::fmt::Display for Unprogrammable {
 /// Callers that plan many products use this to settle whole masks before
 /// loading any application.
 pub fn mask_unprogrammable(mask: &MaskVersion) -> Option<Unprogrammable> {
-    if mask.management_model == "None" {
+    if mask.management_model == ManagementModel::None.as_str() {
         return Some(Unprogrammable::NoDownloadTarget);
     }
 
@@ -158,7 +159,7 @@ impl Refusals {
         // TODO: partial downloads without group communication are inferred
         // from that cause, not observed; confirm once partial downloads are
         // tested.
-        let group_communication = (mask.is_some_and(|mask| mask.management_model == "BimM112")
+        let group_communication = (mask.is_some_and(crate::profile::mask_requires_association_segment)
             && product.association_table_segment().is_none())
         .then_some(Unprogrammable::MissingAssociationTable);
 
@@ -301,6 +302,9 @@ mod tests {
       <HawkConfigurationData Ets3SystemPlugin="{2C37063B-67BC-4CAD-9BCA-3BF516DA7995}" />
     </MaskVersion>
     <MaskVersion Id="MV-0001" MaskVersion="1" Name="Dummy" ManagementModel="None" />
+    <MaskVersion Id="MV-1900" MaskVersion="6400" Name="7.1 PL" ManagementModel="BimM112">
+      <HawkConfigurationData />
+    </MaskVersion>
     <MaskVersion Id="MV-0300-01000000000000000000" MaskVersion="768" Name="System 300" ManagementModel="PropertyBased">
       <HawkConfigurationData Ets3SystemPlugin="{2C37063B-67BC-4CAD-9BCA-3BF516DA7995}" />
     </MaskVersion>
@@ -455,6 +459,13 @@ mod tests {
 
         // Other management models place their tables differently.
         assert_eq!(unprogrammable(&product, master.get_mask_version("MV-0300"), FULL), None);
+
+        // The media coupler that is managed like a System 7 device is
+        // refused like one.
+        assert_eq!(
+            unprogrammable(&product, master.get_mask_version("MV-1900"), FULL),
+            Some(Unprogrammable::MissingAssociationTable)
+        );
     }
 
     #[test]

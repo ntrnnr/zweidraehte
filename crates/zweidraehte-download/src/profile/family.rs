@@ -210,6 +210,12 @@ pub(super) struct Family {
     /// works as a repeater. It is set up so in the current programming
     /// style only.
     pub couples_twisted_pair: bool,
+
+    /// Whether the association table is built into a segment the program
+    /// brings for it. A program without such a segment leaves the table no
+    /// place, so a download that writes group communication is refused
+    /// for it.
+    pub association_segment_required: bool,
 }
 
 /// A page of EEPROM that the device guards by a checksum, up to a limit
@@ -264,6 +270,7 @@ impl Family {
         simple_management_by_default: false,
         legacy_configuration: None,
         couples_twisted_pair: false,
+        association_segment_required: false,
     };
 
     /// BCU 1, System 1: masks 0010h to 0013h and their power-line
@@ -317,6 +324,7 @@ impl Family {
         individual_address: Some(0x4001),
         second_program_machine: Some(4),
         pei_type: Some(Self::BIM_M112_PEI_TYPE),
+        association_segment_required: true,
         ..Self::COMMON
     };
 
@@ -390,11 +398,15 @@ impl Family {
     /// The media coupler between twisted pair and power line: mask 1900h.
     /// It is managed like a BIM M112 and its programs are laid out like
     /// one's.
+    // TODO: a coupler has a filter table and no association table, so a
+    // build never looks for the segment. Requiring one refuses every full
+    // download of such a program; drop it once a product shows that.
     pub(super) const MEDIA_COUPLER_PL: Self = Self {
         name: "Media Coupler PL-TP",
         interface_objects: false,
         second_program_machine: Some(4),
         pei_type: Some(Self::BIM_M112_PEI_TYPE),
+        association_segment_required: true,
         ..Self::COMMON
     };
 
