@@ -107,6 +107,8 @@ impl SecureTunnelTarget {
     /// password, and the Device Authentication Code of the slot or of the
     /// device hosting it, both hashed as the specification derives them
     /// (§2.3.1.3, §2.3.1.4). The tunnel is requested on that address.
+    /// The address of an interface itself opens the tunnel as its
+    /// management user, on an address the interface chooses.
     #[cfg(feature = "keyring")]
     pub fn from_keyring(
         server: SocketAddrV4,
@@ -117,14 +119,31 @@ impl SecureTunnelTarget {
             KeyringInterfaceType, derive_ip_device_authentication_code, derive_ip_user_password_hash,
         };
 
-        let interface = keyring
-            .interfaces
-            .iter()
-            .find(|interface| {
-                interface.interface_type == KeyringInterfaceType::Tunneling
-                    && interface.individual_address == tunnel_address
-            })
-            .ok_or(KeyringTunnelError::NoInterface(tunnel_address))?;
+        let interface = keyring.interfaces.iter().find(|interface| {
+            interface.interface_type == KeyringInterfaceType::Tunneling
+                && interface.individual_address == tunnel_address
+        });
+
+        // The interface's own address names no tunnelling address: the
+        // tunnel is opened as the management user (user 1), under the
+        // device management password, on whichever tunnelling address the
+        // interface gives.
+        let Some(interface) = interface else {
+            let device = keyring
+                .devices
+                .iter()
+                .find(|device| device.individual_address == tunnel_address)
+                .ok_or(KeyringTunnelError::NoInterface(tunnel_address))?;
+            let password =
+                device.management_password().ok_or(KeyringTunnelError::NoManagementPassword(tunnel_address))?;
+            let credentials = SecureCredentials {
+                user_id: 1,
+                password_hash: derive_ip_user_password_hash(password),
+                device_authentication_code: device.authentication().map(derive_ip_device_authentication_code),
+            };
+
+            return Ok(Self::new(server, credentials));
+        };
         let user_id = interface.user_id.ok_or(KeyringTunnelError::NoUser(tunnel_address))?;
         let password = interface.password().ok_or(KeyringTunnelError::NoPassword(tunnel_address))?;
         let authentication = interface.authentication().or_else(|| {
@@ -472,5 +491,29 @@ mod tests {
 
         let missing = SecureTunnelTarget::from_keyring(SERVER, &keyring(), IndividualAddress::new(1, 0, 9));
         assert_eq!(missing.err(), Some(KeyringTunnelError::NoInterface(IndividualAddress::new(1, 0, 9))));
+    }
+
+    /// The interface's own address opens the tunnel as its management user,
+    /// on whichever address the interface gives; without a management
+    /// password it cannot.
+    #[test]
+    fn the_interfaces_own_address_tunnels_as_its_management_user() {
+        let host = IndividualAddress::new(1, 0, 0);
+        let with_password = keyring().with_devices(vec![
+            KeyringDevice::new(host)
+                .with_management_password(Some("admin-secret".into()))
+                .with_authentication(Some("trustme".into())),
+        ]);
+
+        let target = SecureTunnelTarget::from_keyring(SERVER, &with_password, host).expect("the device is complete");
+        assert_eq!(target.tunnel_address, None);
+        assert_eq!(target.credentials, SecureCredentials {
+            user_id: 1,
+            password_hash: derive_ip_user_password_hash("admin-secret"),
+            device_authentication_code: Some(derive_ip_device_authentication_code("trustme")),
+        });
+
+        let without = SecureTunnelTarget::from_keyring(SERVER, &keyring(), host);
+        assert_eq!(without.err(), Some(KeyringTunnelError::NoManagementPassword(host)));
     }
 }
