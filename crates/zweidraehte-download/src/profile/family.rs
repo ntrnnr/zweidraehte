@@ -377,11 +377,14 @@ mod tests {
     /// inherits none of it.
     #[test]
     fn a_later_coupler_firmware_inherits_nothing_from_firmware_1() {
-        assert_eq!(Family::of(Bcu1, MaskVersion::from(0x0920)), Family::COUPLER_LATER);
+        let later = Family::of(Bcu1, MaskVersion::from(0x0920));
+
+        assert_eq!(later, Family::COUPLER_LATER);
         assert_eq!(Family::of(Bcu1, MaskVersion::from(0x091F)), Family::COUPLER_1_2);
 
-        assert!(Family::COUPLER_LATER.interface_objects);
-        assert!(Family::COUPLER_LATER.long_memory_services);
+        assert!(later.interface_objects);
+        assert!(later.long_memory_services);
+        assert!(later.fixed_memory.is_empty());
     }
 
     #[test]
