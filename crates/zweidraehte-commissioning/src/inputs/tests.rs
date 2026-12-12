@@ -336,3 +336,65 @@ fn missing_credentials_and_tool_key_generation_are_typed() {
         device: ProjectDeviceId::new("receiver").expect("literal is an identifier")
     }));
 }
+
+/// An installation that imported a project has seen every device's package.
+/// Whatever scope a request compiles, the rest of the project advances the
+/// installation too, through a reused cache as through a fresh one.
+#[test]
+fn every_scope_selects_the_master_data_of_the_whole_project() {
+    use zweidraehte_ets_files::MasterDataError;
+    use zweidraehte_ets_files::product::SelectedProduct;
+
+    let xml = |schema: u16, version: u64| {
+        format!(r#"<KNX xmlns="http://knx.org/xml/project/{schema}"><MasterData Version="{version}" /></KNX>"#)
+    };
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("knx_master.xml");
+    fs::write(&path, xml(23, 198)).expect("installation catalog writes");
+
+    // Products whose packages carry Master Data of their own: one as old as
+    // the installation, one a table newer, one of a newer project schema.
+    let packaged = |schema: u16, version: u64| {
+        let document = zweidraehte_ets_files::runtime::parser::parse_application_program(
+            zweidraehte_ets_files::product::fixtures::SYSTEM7_MTXML,
+        )
+        .expect("product parses");
+        let package = xml(schema, version);
+        ProjectProduct::new(SelectedProduct::from_document(document, None, Some(&package)).expect("product"))
+    };
+    let id = |name: &str| ProjectDeviceId::new(name).expect("literal is an identifier");
+    let (old, newer, newer_schema) = (packaged(23, 198), packaged(23, 199), packaged(24, 1));
+
+    let select = |cache: &mut ProjectResourceCache, scope: &[&ProjectProduct], others: &[ProjectProduct]| {
+        let products = scope.iter().enumerate().map(|(index, product)| (id(&format!("d{index}")), (*product).clone()));
+        let mut files = FileRevision::capture(std::iter::empty()).expect("empty revision");
+        cache.master_data(&products.collect(), others, Some(&path), CatalogAcquisition::Automatic, &mut files)
+    };
+    let version = |selected: Result<ProjectMasterData>| {
+        selected.expect("selects").for_product(old.product()).expect("installation").document_version().to_owned()
+    };
+
+    // Without the newer package anywhere in the project, the installation stays.
+    assert_eq!(version(select(&mut ProjectResourceCache::default(), &[&old], &[])), "198");
+
+    // With it in the project, every scope compiles against its table, through
+    // one cache in either order and through a fresh cache each time.
+    let scopes: [(&[&ProjectProduct], Vec<ProjectProduct>); 2] =
+        [(&[&old], vec![newer.clone()]), (&[&old, &newer], vec![])];
+    for order in [[0, 1], [1, 0]] {
+        let mut reused = ProjectResourceCache::default();
+        for index in order {
+            let (scope, others) = &scopes[index];
+            assert_eq!(version(select(&mut ProjectResourceCache::default(), scope, others)), "199", "fresh cache");
+            assert_eq!(version(select(&mut reused, scope, others)), "199", "reused cache");
+        }
+    }
+
+    // A package the installation refuses fails only the work that compiles it.
+    let mut reused = ProjectResourceCache::default();
+    assert_eq!(version(select(&mut reused, &[&old], std::slice::from_ref(&newer_schema))), "198");
+    assert!(matches!(
+        select(&mut reused, &[&old, &newer_schema], &[]),
+        Err(Error::MasterDataLoad(MasterDataError::NewerPackageSchema { package: 24, installation: 23 }))
+    ));
+}

@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use zweidraehte_client::security::Keyring;
+use zweidraehte_ets_files::master_data::MasterDataInstallation;
 use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId, ProjectStore};
 
 /// Explicit file sources. A fallback catalog cannot replace a package's own
@@ -78,7 +79,9 @@ pub(super) struct ProductInputs {
 #[derive(Debug, Clone, Default)]
 pub(super) struct ProjectResourceCache {
     products: ProductCache,
-    master_data: Option<([u8; 32], ProjectMasterData)>,
+    /// An explicit installation file as read, by its digest, before any
+    /// product offered its package document to it.
+    installation: Option<([u8; 32], MasterDataInstallation)>,
 }
 
 #[derive(Clone, Copy)]
@@ -99,30 +102,79 @@ impl ProjectResourceCache {
         progress: impl FnMut(&ProjectDeviceId, usize, usize),
     ) -> Result<ProductInputs> {
         let products = self.products.load(project, scope, progress)?;
+
+        // An installation that imported this project has seen every device's
+        // package, so the rest of the project offers its packages too. They
+        // are read only when the scope compiles against the installation.
         let needs_catalog = products.values().any(|product| product.product().master_data().is_none());
+        let others = if needs_catalog { self.other_products(project, &products) } else { Vec::new() };
+        let master_data = self.master_data(&products, &others, master_data, acquisition, files)?;
 
-        // Watch an explicit installation catalog's bytes before reading. Only
-        // products with an explicitly bound catalog leave it unused; automatic
-        // sources retain their resolver.
-        let selected = if let Some(path) = master_data.filter(|_| needs_catalog) {
-            let digest = files.watch(path)?;
+        Ok(ProductInputs { products, master_data })
+    }
 
-            match &self.master_data {
-                Some((previous, selected)) if Some(*previous) == digest => selected.clone(),
-                _ => {
-                    let selected = ProjectMasterData::load_for(&products, Some(path))?;
-                    self.master_data = digest.map(|digest| (digest, selected.clone()));
+    /// The products of every device in `project` outside `products`, as far
+    /// as their packages load. A device whose package does not load can only
+    /// fail the operations that compile it.
+    fn other_products(
+        &mut self,
+        project: &AuthoredProject,
+        products: &BTreeMap<ProjectDeviceId, ProjectProduct>,
+    ) -> Vec<ProjectProduct> {
+        project
+            .devices
+            .keys()
+            .filter(|id| !products.contains_key(*id))
+            .filter_map(|id| self.products.load(project, [id], |_, _, _| {}).ok())
+            .flat_map(BTreeMap::into_values)
+            .collect()
+    }
 
-                    selected
+    /// Select the Master Data that `products` compile against, with the
+    /// packages of `others` from the same project offered as well.
+    ///
+    /// Only the parsed installation file is reused between calls. Which
+    /// document a request compiles against depends on the package documents
+    /// offered to it, so they are offered afresh on every call; a reused
+    /// cache selects what a fresh one would.
+    fn master_data(
+        &mut self,
+        products: &BTreeMap<ProjectDeviceId, ProjectProduct>,
+        others: &[ProjectProduct],
+        path: Option<&Path>,
+        acquisition: CatalogAcquisition,
+        files: &mut FileRevision,
+    ) -> Result<ProjectMasterData> {
+        // Only products with an explicitly bound catalog leave the
+        // installation unused.
+        if products.values().all(|product| product.product().master_data().is_some()) {
+            return Ok(ProjectMasterData::default());
+        }
+
+        let installation = match (path, acquisition) {
+            // Watch an explicit installation catalog's bytes before reading.
+            (Some(path), _) => {
+                let digest = files.watch(path)?;
+
+                match (&self.installation, digest) {
+                    (Some((cached, installation)), Some(digest)) if *cached == digest => installation.clone(),
+                    _ => {
+                        let installation = MasterDataInstallation::load(Some(path))?;
+                        self.installation = digest.map(|digest| (digest, installation.clone()));
+
+                        installation
+                    }
                 }
             }
-        } else if matches!(acquisition, CatalogAcquisition::Automatic) {
-            ProjectMasterData::load_for(&products, None)?
-        } else {
-            ProjectMasterData::default()
+            (None, CatalogAcquisition::Automatic) => MasterDataInstallation::load(None)?,
+            (None, CatalogAcquisition::SuppliedOnly) => return Ok(ProjectMasterData::default()),
         };
 
-        Ok(ProductInputs { products, master_data: selected })
+        ProjectMasterData::offer(
+            installation,
+            products.values().map(|product| product.product()),
+            others.iter().map(|product| product.product()),
+        )
     }
 }
 

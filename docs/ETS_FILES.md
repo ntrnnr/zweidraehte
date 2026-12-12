@@ -122,9 +122,15 @@ the set of offered documents, not their order.
 Product requests (`Product`, or `InstalledProduct` with an explicit
 installation file; `MasterDataLoadRequest::for_product` chooses between them)
 reuse a catalog already bound to the product, and otherwise select it from an
-installation offered that product's package document. The commissioning crate’s
-`ProjectMasterData` offers the packages in the operation's product scope to
-one installation.
+installation offered that product's package document. Commissioning offers
+the packages of every device in the project to one installation, whichever
+devices an operation compiles, so a single device and the whole project
+compile against the same document. A device outside the operation whose
+package does not load, or that the installation refuses, is left out; it
+fails only operations that compile it. An installation that imported other
+products or projects may hold a newer table than the project's packages
+offer. Pass that installation's `knx_master.xml` as the explicit file to
+compile against the same document.
 The shared loader checks namespace identity, and every parsed `MasterData`
 carries the SHA-256 fingerprint of its exact bytes; documents compare equal by
 that fingerprint. Commissioning checks its supported schemas during catalogue acquisition.

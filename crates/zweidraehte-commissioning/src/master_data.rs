@@ -16,10 +16,12 @@ use crate::error::{Error, Result};
 /// Loading starts from the installation's own catalog, an explicit file or the
 /// newest generation from the cache/download, and offers each product's
 /// package document as installing that package would
-/// ([`MasterDataInstallation`]). A product with a bound catalog keeps it;
-/// binding already checked that catalog against the same rule. Selection is
-/// complete before preparation starts: looking up a product never reads files
-/// or downloads Master Data.
+/// ([`MasterDataInstallation`]). Project acquisition offers the package of
+/// every device in the project, not only the devices an operation compiles,
+/// so every scope compiles against one document. A product with a bound
+/// catalog keeps it; binding already checked that catalog against the same
+/// rule. Selection is complete before preparation starts: looking up a product
+/// never reads files or downloads Master Data.
 #[derive(Debug, Clone, Default)]
 pub struct ProjectMasterData {
     installation: Option<Arc<MasterData>>,
@@ -65,17 +67,37 @@ impl ProjectMasterData {
             return Ok(Self::default());
         }
 
-        let mut selected = MasterDataInstallation::load(installation)?;
+        Self::offer(MasterDataInstallation::load(installation)?, products, [])
+    }
 
-        for product in products {
-            selected.offer_product(product)?;
+    /// Offer every unbound product's package document to `installation`, a
+    /// document as read and not yet offered anything.
+    ///
+    /// `products` are the ones the caller compiles, and any of them the
+    /// installation refuses fails the selection. `others` only advance the
+    /// installation: a product of the project that this call does not compile
+    /// still counts, as it would in an installation that imported the whole
+    /// project, but one the installation refuses is left out rather than
+    /// failing work on the rest.
+    pub(crate) fn offer<'a>(
+        mut installation: MasterDataInstallation,
+        products: impl IntoIterator<Item = &'a ProductData>,
+        others: impl IntoIterator<Item = &'a ProductData>,
+    ) -> Result<ProjectMasterData> {
+        for product in products.into_iter().filter(|product| product.master_data().is_none()) {
+            installation.offer_product(product)?;
+        }
+        for product in others.into_iter().filter(|product| product.master_data().is_none()) {
+            // A refused package cannot have been installed, so it changes
+            // nothing; the operation that compiles it reports the refusal.
+            let _ = installation.offer_product(product);
         }
 
         // Adoption never changes the installation's schema, so checking the
         // selected document also covers the installation's own document.
-        validate_schema(selected.document())?;
+        validate_schema(installation.document())?;
 
-        Ok(Self::with_installation(Arc::clone(selected.document())))
+        Ok(Self::with_installation(Arc::clone(installation.document())))
     }
 }
 
