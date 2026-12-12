@@ -430,4 +430,28 @@ fn installed_master_data_matches_the_mask_matrix() {
     // declaring any.
     assert_eq!(get("MV-0700").object_type_from_index(4), Some(4));
     assert_eq!(get("MV-0700").object_type_from_index(5), None);
+
+    // What a build does to the image by family: where the individual
+    // address lies in it, and whether registers get fixed values.
+    for (mask, individual_address, fixed) in [
+        ("MV-0012", Some(0x117), false),
+        ("MV-1011", Some(0x117), false),
+        ("MV-0025", Some(0x117), false),
+        ("MV-0700", Some(0x4001), false),
+        ("MV-2705", Some(0x4001), false),
+        ("MV-5705", Some(0x4001), false),
+        ("MV-07B0", None, false),
+        ("MV-0300-01000001000000000000", None, false),
+        ("MV-0900", None, true),
+        ("MV-0910", None, true),
+        ("MV-0912", None, true),
+        ("MV-091A", None, true),
+        ("MV-1900", None, false),
+        ("MV-2920", None, false),
+    ] {
+        let profile = get(mask);
+
+        assert_eq!(profile.individual_address_in_image(), individual_address, "{mask} individual address");
+        assert_eq!(!profile.fixed_memory().is_empty(), fixed, "{mask} fixed memory");
+    }
 }
