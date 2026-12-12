@@ -49,9 +49,6 @@ const LINE_CONFIGURATION: [u16; 2] = [52, 53];
 const LINE_CONFIGURATION_OF_A_PROXY: &str = "77";
 const GROUP_CONFIGURATION: [u16; 2] = [54, 55];
 const GROUP_CONFIGURATION_OF_A_PROXY: &str = "1F";
-/// Where a coupler without those properties keeps the two line settings in
-/// memory. A proxy's are not written there.
-const LINE_CONFIGURATION_IN_MEMORY: [u32; 2] = [0x011B, 0x011C];
 
 impl Builder<'_> {
     /// Whether the device works as a security proxy: a program that can, on a
@@ -121,7 +118,11 @@ impl Builder<'_> {
 
         self.write_table(ResourceLocation::property(ROUTER, 0, PROXIED_GROUPS, 0), &rows)?;
 
-        leave_line_settings_in_memory(&mut self.image)?;
+        // A coupler that keeps its two routing settings in memory, not in
+        // those properties, keeps what it has there.
+        if let Some(cells) = self.profile().coupler_memory() {
+            leave_out_of_memory(&mut self.image, [cells.configuration, cells.group_configuration])?;
+        }
 
         let Some(procedure) = self.procedure.as_mut() else { return Ok(()) };
 
@@ -145,11 +146,11 @@ impl Builder<'_> {
     }
 }
 
-/// Take the two line settings a memory-mapped coupler keeps out of what
-/// `image` writes, so that they stay as the device has them. Whatever else
-/// their segment holds is written as before.
-fn leave_line_settings_in_memory(image: &mut Image) -> Result<(), ImageError> {
-    for address in LINE_CONFIGURATION_IN_MEMORY {
+/// Take the octets of standard memory at `addresses` out of what `image`
+/// writes, so that they stay as the device has them. Whatever else their
+/// segment holds is written as before.
+fn leave_out_of_memory(image: &mut Image, addresses: [u32; 2]) -> Result<(), ImageError> {
+    for address in addresses {
         let location = ResourceLocation::memory(AddressSpace::StandardMemory, address);
 
         let Some(segment) = image.covering_mut(location, 1) else { continue };
@@ -309,6 +310,9 @@ mod tests {
     use super::*;
     use crate::image::Segment;
 
+    /// Where a coupler before firmware 2.0 keeps its two routing settings.
+    const SETTINGS: [u32; 2] = [0x011B, 0x011C];
+
     /// An image of one segment of standard memory at `start`.
     fn image(start: u32, data: Vec<u8>, mask: Option<Vec<u8>>) -> Image {
         let location = ResourceLocation::memory(AddressSpace::StandardMemory, start);
@@ -323,7 +327,7 @@ mod tests {
         // Memory from 0118h to 011Fh, written whole: the two settings at
         // 011Bh and 011Ch leave what is written, the rest stays.
         let mut written_whole = image(0x0118, vec![0xAA; 8], None);
-        leave_line_settings_in_memory(&mut written_whole).expect("the settings are taken out");
+        leave_out_of_memory(&mut written_whole, SETTINGS).expect("the settings are taken out");
 
         let segment = written_whole.get(0).expect("the segment");
         assert_eq!(segment.mask(), Some(&[0xFF, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0xFF][..]));
@@ -332,7 +336,7 @@ mod tests {
         // What a mask left out before stays out.
         let mask = vec![0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0xFF];
         let mut masked = image(0x0118, vec![0xAA; 8], Some(mask));
-        leave_line_settings_in_memory(&mut masked).expect("the settings are taken out");
+        leave_out_of_memory(&mut masked, SETTINGS).expect("the settings are taken out");
 
         let segment = masked.get(0).expect("the segment");
         assert_eq!(segment.mask(), Some(&[0x0F, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0x00, 0xFF][..]));
@@ -343,12 +347,12 @@ mod tests {
         // A segment that ends before the settings, and one that holds
         // only the first of them.
         let mut before = image(0x0110, vec![0xAA; 8], None);
-        leave_line_settings_in_memory(&mut before).expect("nothing to take out");
+        leave_out_of_memory(&mut before, SETTINGS).expect("nothing to take out");
 
         assert_eq!(before.get(0).expect("the segment").mask(), None);
 
         let mut first_only = image(0x0118, vec![0xAA; 4], None);
-        leave_line_settings_in_memory(&mut first_only).expect("one setting is taken out");
+        leave_out_of_memory(&mut first_only, SETTINGS).expect("one setting is taken out");
 
         assert_eq!(first_only.get(0).expect("the segment").mask(), Some(&[0xFF, 0xFF, 0xFF, 0x00][..]));
     }
