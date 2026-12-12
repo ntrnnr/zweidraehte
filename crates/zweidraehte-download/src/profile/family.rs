@@ -220,6 +220,26 @@ pub(super) struct Family {
     /// Where a coupler keeps its settings in memory. A coupler with them
     /// clears its filter table as it restarts, when asked to there.
     pub coupler_memory: Option<CouplerMemory>,
+
+    /// Whether a device takes its individual address by its KNX serial
+    /// number.
+    pub serial_addressing: SerialAddressing,
+}
+
+/// Whether the devices of a profile take their individual address by KNX
+/// serial number (`NM_IndividualAddress_SerialNumber_Write`), as the
+/// Profiles volume requires it of them.
+///
+/// Exhaustive by design: a profile requires the feature, leaves it to the
+/// device, or does not have it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SerialAddressing {
+    /// Every device of the profile does.
+    Required,
+    /// The profile leaves it to the device, or says nothing of it.
+    Optional,
+    /// No device of the profile does.
+    Unsupported,
 }
 
 /// The cells of a coupler's memory that hold its settings.
@@ -272,9 +292,17 @@ impl ChecksumLimit {
 // The families
 // ================================================================================
 
+// Whether a family takes its address by serial number is the Profiles
+// volume's to say: 06 Profiles §4.4 for end devices (not System 1 and
+// BCU 1; mandatory from System 2 on), §5.5 for couplers (optional for
+// masks 0910h to 0912h, mandatory for the KNXnet/IP router) and 06/02/42
+// §2.4.4 for mask 2920h (mandatory). Mask 1900h is a coupler of the same
+// class as 0910h to 0912h (§1.2) and has no entry of its own.
+
 impl Family {
     /// What holds unless a family says otherwise: a device that is managed
-    /// through interface objects and takes long memory services.
+    /// through interface objects and takes long memory services. Whether
+    /// it takes its address by serial number is left to the device.
     const COMMON: Self = Self {
         name: "",
         interface_objects: true,
@@ -294,6 +322,7 @@ impl Family {
         couples_twisted_pair: false,
         association_segment_required: false,
         coupler_memory: None,
+        serial_addressing: SerialAddressing::Optional,
     };
 
     /// BCU 1, System 1: masks 0010h to 0013h and their power-line
@@ -315,6 +344,7 @@ impl Family {
         interface_objects: false,
         checksum_limit: Some(ChecksumLimit { page: 0x100, limit_at: 0x108, end: 0x1FF }),
         individual_address: Some(0x117),
+        serial_addressing: SerialAddressing::Unsupported,
         ..Self::COMMON
     };
 
@@ -329,6 +359,7 @@ impl Family {
         individual_address: Some(0x117),
         lowest_program_machine: 0,
         simple_management_by_default: true,
+        serial_addressing: SerialAddressing::Required,
         ..Self::COMMON
     };
 
@@ -348,6 +379,7 @@ impl Family {
         second_program_machine: Some(4),
         pei_type: Some(Self::BIM_M112_PEI_TYPE),
         association_segment_required: true,
+        serial_addressing: SerialAddressing::Required,
         ..Self::COMMON
     };
 
@@ -363,11 +395,17 @@ impl Family {
     /// device has them at 3 and 4.
     // TODO: Master Data names both objects as the locations of the
     // `ApplicationId` and `PeiprogId` resources; read them from there.
-    pub(super) const SYSTEM_B: Self =
-        Self { name: "System B", second_program_object: Some(5), legacy_application_object: Some(4), ..Self::COMMON };
+    pub(super) const SYSTEM_B: Self = Self {
+        name: "System B",
+        second_program_object: Some(5),
+        legacy_application_object: Some(4),
+        serial_addressing: SerialAddressing::Required,
+        ..Self::COMMON
+    };
 
     /// System 300: mask 0300h and its variants by management descriptor.
-    pub(super) const SYSTEM_300: Self = Self { name: "System 300", ..Self::COMMON };
+    pub(super) const SYSTEM_300: Self =
+        Self { name: "System 300", serial_addressing: SerialAddressing::Required, ..Self::COMMON };
 
     /// Where a coupler before firmware 2.0 keeps its settings.
     // TODO: Master Data names the four cells of standard memory as the
@@ -427,9 +465,14 @@ impl Family {
     };
 
     /// The KNXnet/IP router: mask 091Ah. It is a Coupler 1.2 whose main
-    /// side is KNX IP.
-    pub(super) const IP_ROUTER: Self =
-        Self { name: "KNXnet/IP Router", couples_twisted_pair: false, ..Self::COUPLER_1_2 };
+    /// side is KNX IP. Unlike the couplers of masks 0910h to 0912h it has
+    /// to take its address by serial number (06 Profiles §5.5).
+    pub(super) const IP_ROUTER: Self = Self {
+        name: "KNXnet/IP Router",
+        couples_twisted_pair: false,
+        serial_addressing: SerialAddressing::Required,
+        ..Self::COUPLER_1_2
+    };
 
     /// A coupler managed like a BCU 1 whose firmware is 2.0 or later.
     /// Master Data lists none. One is asked what any device with interface
@@ -456,14 +499,19 @@ impl Family {
     /// managed like a System B device and has a router object for each
     /// side. What the engine knows of a System B device's program objects
     /// is not assumed of it.
-    pub(super) const MEDIA_COUPLER_RF: Self =
-        Self { name: "Media Coupler RF-TP", secondary_router_object: true, ..Self::COMMON };
+    pub(super) const MEDIA_COUPLER_RF: Self = Self {
+        name: "Media Coupler RF-TP",
+        secondary_router_object: true,
+        serial_addressing: SerialAddressing::Required,
+        ..Self::COMMON
+    };
 
     /// A mask without a management model, which nothing is downloaded to
     /// (the cEMI servers 0310h and 1310h, the placeholder of a device whose
     /// security hides its descriptor). It is asked what a tool may ask any
-    /// device.
-    pub(super) const UNMANAGED: Self = Self { name: "Unmanaged", ..Self::COMMON };
+    /// device, and is not addressed by serial number.
+    pub(super) const UNMANAGED: Self =
+        Self { name: "Unmanaged", serial_addressing: SerialAddressing::Unsupported, ..Self::COMMON };
 }
 
 // ================================================================================
@@ -673,6 +721,29 @@ mod tests {
 
         assert_eq!(mask_version_of("0705"), None);
         assert_eq!(mask_version_of("MV-07"), None);
+    }
+
+    #[test]
+    fn a_family_takes_its_address_by_serial_number_as_its_profile_requires() {
+        use SerialAddressing::{Optional, Required, Unsupported};
+
+        for (family, expected) in [
+            (Family::BCU_1, Unsupported),
+            (Family::BCU_2, Required),
+            (Family::SYSTEM_7, Required),
+            (Family::SYSTEM_7_0700, Required),
+            (Family::SYSTEM_B, Required),
+            (Family::SYSTEM_300, Required),
+            (Family::COUPLER, Optional),
+            (Family::COUPLER_1_2, Optional),
+            (Family::IP_ROUTER, Required),
+            (Family::COUPLER_LATER, Optional),
+            (Family::MEDIA_COUPLER_PL, Optional),
+            (Family::MEDIA_COUPLER_RF, Required),
+            (Family::UNMANAGED, Unsupported),
+        ] {
+            assert_eq!(family.serial_addressing, expected, "{}", family.name);
+        }
     }
 
     #[test]

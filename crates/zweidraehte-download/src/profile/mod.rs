@@ -19,6 +19,7 @@ mod schema;
 pub use builtin::{BuiltinProfile, ProgramProfileFacts};
 pub(crate) use family::CouplerMemory;
 use family::Family;
+pub use family::SerialAddressing;
 pub use schema::{
     AccessRight, DeviceAccess, FeatureName, ManagementModel, ManagementStyle, MemoryType, ResourceFlavour,
     ResourceName, UnknownSchemaValue,
@@ -57,6 +58,15 @@ pub(crate) fn mask_id(descriptor: u16, management_descriptor: Option<&[u8]>) -> 
 /// The entry of Master Data a product means by `mask_id`.
 pub(crate) fn master_data_mask_id(mask_id: &str) -> &str {
     family::master_data_id(mask_id)
+}
+
+/// Whether the devices of `mask` take their individual address by KNX
+/// serial number, as their profile requires it. `None` for a mask whose
+/// management model is not one the engine knows.
+pub fn mask_serial_addressing(mask: &MaskVersion) -> Option<SerialAddressing> {
+    let model = mask.management_model.parse().ok()?;
+
+    Some(Family::of(model, Descriptor::from(mask.mask_version_code)).serial_addressing)
 }
 
 /// Whether a program for `mask` has to bring a segment for its association

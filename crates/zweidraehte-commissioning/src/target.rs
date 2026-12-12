@@ -1,6 +1,6 @@
 //! Static target acquisition policy before any device can be discovered.
 
-use zweidraehte_download::profile::ManagementModel;
+use zweidraehte_download::profile::{SerialAddressing, mask_serial_addressing};
 use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::product::ProductData;
 
@@ -18,23 +18,22 @@ pub enum SerialAddressingSupport {
 }
 
 impl SerialAddressingSupport {
-    /// Inspect the exact product entry without live discovery or family guesses.
+    /// Inspect the exact product entry without live discovery.
+    ///
+    /// A device is addressed by serial number only where the profile of its
+    /// mask requires the feature of every device. A profile that leaves it
+    /// to the device is no evidence either way.
     pub fn for_product(product: &ProductData, master_data: &MasterData) -> Self {
+        // A product's full mask identifier selects the entry, including any
+        // descriptor qualifier.
         let Some(mask) = master_data.get_mask_version(product.mask_version_id()) else {
             return Self::Unknown;
         };
 
-        // A product's full mask identifier selects the entry, including any
-        // descriptor qualifier. Numeric mask families are not capability proof.
-        match mask.management_model.parse::<ManagementModel>() {
-            Ok(ManagementModel::Bcu1 | ManagementModel::None) => Self::Unsupported,
-            Ok(
-                ManagementModel::Bcu2
-                | ManagementModel::BimM112
-                | ManagementModel::SystemB
-                | ManagementModel::PropertyBased,
-            ) => Self::Supported,
-            Err(_) => Self::Unknown,
+        match mask_serial_addressing(mask) {
+            Some(SerialAddressing::Required) => Self::Supported,
+            Some(SerialAddressing::Unsupported) => Self::Unsupported,
+            Some(SerialAddressing::Optional) | None => Self::Unknown,
         }
     }
 
@@ -59,6 +58,11 @@ mod tests {
               <MaskVersion Id="MV-FFFF" MaskVersion="65535" Name="Future" ManagementModel="Future"/>
               <MaskVersion Id="MV-57B0-01" MaskVersion="22448" Name="Exact 1" ManagementModel="SystemB"/>
               <MaskVersion Id="MV-57B0-02" MaskVersion="22448" Name="Exact 2" ManagementModel="None"/>
+              <MaskVersion Id="MV-0911" MaskVersion="2321" Name="Coupler 0911" ManagementModel="Bcu1"/>
+              <MaskVersion Id="MV-0912" MaskVersion="2322" Name="Coupler 0912" ManagementModel="Bcu1"/>
+              <MaskVersion Id="MV-091A" MaskVersion="2330" Name="Coupler 091A" ManagementModel="Bcu1"/>
+              <MaskVersion Id="MV-1900" MaskVersion="6400" Name="7.1 PL" ManagementModel="BimM112"/>
+              <MaskVersion Id="MV-2920" MaskVersion="10528" Name="Coupler 2920" ManagementModel="SystemB"/>
             </MaskVersions></MasterData></KNX>"#)
             .parse()
             .expect("catalog");
@@ -74,6 +78,14 @@ mod tests {
             ("MV-57B0-01", SerialAddressingSupport::Supported),
             ("MV-57B0-02", SerialAddressingSupport::Unsupported),
             ("MV-57B0", SerialAddressingSupport::Unknown),
+            // Couplers share the management model of end devices, and
+            // their profiles differ from those: the feature is optional up
+            // to Coupler 1.2 and mandatory for the routers after it.
+            ("MV-0911", SerialAddressingSupport::Unknown),
+            ("MV-0912", SerialAddressingSupport::Unknown),
+            ("MV-091A", SerialAddressingSupport::Supported),
+            ("MV-1900", SerialAddressingSupport::Unknown),
+            ("MV-2920", SerialAddressingSupport::Supported),
         ] {
             let product = ProductData::default().with_fixture_mask_version_id(id);
             let support = SerialAddressingSupport::for_product(&product, &catalog);
