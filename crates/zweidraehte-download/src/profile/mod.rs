@@ -158,6 +158,33 @@ impl DeviceProfile {
         Self::from_mask(mask, legacy_version, builtins)
     }
 
+    /// The profile a program is loaded by: mask `mask_id` extended by
+    /// `builtins`, in the configuration its family is loaded by.
+    ///
+    /// Master Data may describe a mask in a legacy configuration beside
+    /// its current one. A family that is loaded by a legacy configuration
+    /// takes it unless the program asks for the `current_style`; every
+    /// other family takes the current one.
+    pub fn for_program(
+        master_data: &MasterData,
+        mask_id: &str,
+        current_style: bool,
+        builtins: Vec<BuiltinProfile>,
+    ) -> Result<Self, ProfileError> {
+        let mask = master_data.get_mask_version(mask_id).ok_or_else(|| ProfileError::UnknownMask(mask_id.into()))?;
+        let model = mask
+            .management_model
+            .parse()
+            .map_err(|value| ProfileError::UnknownValue { mask: mask.id.clone(), value })?;
+
+        let legacy_version = match Family::of(model, Descriptor::from(mask.mask_version_code)).legacy_configuration {
+            Some(version) if !current_style => version,
+            _ => 0,
+        };
+
+        Self::from_mask(mask, legacy_version, builtins)
+    }
+
     pub fn from_mask(
         mask: &MaskVersion,
         legacy_version: u32,
@@ -600,6 +627,13 @@ impl DeviceProfile {
     /// names no place for it.
     pub(crate) fn pei_type_location(&self) -> Option<ResourceLocation> {
         self.family.pei_type
+    }
+
+    /// Whether the coupler joins two twisted-pair segments by its family,
+    /// where Master Data names one medium for its mask. It is set up so
+    /// in the current programming style only.
+    pub(crate) fn couples_twisted_pair(&self) -> bool {
+        self.family.couples_twisted_pair && self.legacy_version == 0
     }
 
     // ====================================================================

@@ -125,6 +125,17 @@ pub(super) struct Family {
     /// leaves the management style to the device and the product loads by
     /// the mask's default procedure.
     pub simple_management_by_default: bool,
+
+    /// The legacy version of the Master Data configuration a device is
+    /// loaded by, unless its program asks for the current programming
+    /// style.
+    pub legacy_configuration: Option<u32>,
+
+    /// Whether the coupler joins two twisted-pair segments, where Master
+    /// Data names one medium for its mask. Placed on a device address it
+    /// works as a repeater. It is set up so in the current programming
+    /// style only.
+    pub couples_twisted_pair: bool,
 }
 
 /// A page of EEPROM that the device guards by a checksum, up to a limit
@@ -177,6 +188,8 @@ impl Family {
         lowest_program_machine: 1,
         pei_type: None,
         simple_management_by_default: false,
+        legacy_configuration: None,
+        couples_twisted_pair: false,
     };
 
     /// BCU 1, System 1: masks 0010h to 0013h and their power-line
@@ -272,15 +285,27 @@ impl Family {
     pub(super) const COUPLER: Self =
         Self { name: "Coupler", interface_objects: false, fixed_memory: Self::COUPLER_REGISTERS, ..Self::COMMON };
 
-    /// Coupler 1.2 and the KNXnet/IP router: masks 0912h and 091Ah. They
-    /// have interface objects, and answer a long memory service wrongly
-    /// although their connection carries long frames.
+    /// Coupler 1.2: mask 0912h. It has interface objects, and answers a
+    /// long memory service wrongly although its connection carries long
+    /// frames.
+    ///
+    /// Master Data describes it twice: as it was first programmed, under
+    /// legacy version 1, and as programs made for the current style
+    /// program it. It is a line coupler between two twisted-pair
+    /// segments, though its mask names the medium once.
     pub(super) const COUPLER_1_2: Self = Self {
         name: "Coupler 1.2",
         long_memory_services: false,
         fixed_memory: Self::COUPLER_REGISTERS,
+        legacy_configuration: Some(1),
+        couples_twisted_pair: true,
         ..Self::COMMON
     };
+
+    /// The KNXnet/IP router: mask 091Ah. It is a Coupler 1.2 whose main
+    /// side is KNX IP.
+    pub(super) const IP_ROUTER: Self =
+        Self { name: "KNXnet/IP Router", couples_twisted_pair: false, ..Self::COUPLER_1_2 };
 
     /// A coupler managed like a BCU 1 whose firmware is 2.0 or later.
     /// Master Data lists none. One is asked what any device with interface
@@ -335,6 +360,7 @@ impl Family {
 
             ManagementModel::Bcu1 if !coupler => Self::BCU_1,
             ManagementModel::Bcu1 if firmware < 0x12 => Self::COUPLER,
+            ManagementModel::Bcu1 if firmware == 0x1A => Self::IP_ROUTER,
             ManagementModel::Bcu1 if firmware < 0x20 => Self::COUPLER_1_2,
             ManagementModel::Bcu1 => Self::COUPLER_LATER,
 
@@ -379,7 +405,7 @@ mod tests {
             (0x0910, Bcu1, Family::COUPLER),
             (0x0911, Bcu1, Family::COUPLER),
             (0x0912, Bcu1, Family::COUPLER_1_2),
-            (0x091A, Bcu1, Family::COUPLER_1_2),
+            (0x091A, Bcu1, Family::IP_ROUTER),
             (0x1011, Bcu1, Family::BCU_1),
             (0x1012, Bcu1, Family::BCU_1),
             (0x1013, Bcu1, Family::BCU_1),
@@ -435,6 +461,7 @@ mod tests {
             Family::SYSTEM_300,
             Family::COUPLER,
             Family::COUPLER_1_2,
+            Family::IP_ROUTER,
             Family::COUPLER_LATER,
             Family::MEDIA_COUPLER_PL,
             Family::MEDIA_COUPLER_RF,

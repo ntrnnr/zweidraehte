@@ -209,9 +209,9 @@ pub(crate) const STANDARD_SYSTEM_300: &str = "MV-0300-01000001000000000000";
 
 /// The profile a build for `device` on mask `mask_id` uses.
 ///
-/// The first application program selects the built-in profiles. Line
-/// couplers 0912 and 091A use legacy configuration 1 unless the program
-/// asks for the new programming style.
+/// The first application program selects the built-in profiles, and says
+/// whether a device whose family is loaded by a legacy configuration is
+/// loaded in the current programming style.
 pub fn device_profile(
     master_data: &zweidraehte_ets_files::MasterData,
     mask_id: &str,
@@ -235,12 +235,10 @@ pub fn device_profile(
     facts.extended_property_services = options.supports_extended_property_services().value;
     facts.rf_multi_device = device.rf.multi_program;
 
-    let legacy_coupler = matches!(mask_id, "MV-0912" | "MV-091A");
-    let legacy_version = u32::from(legacy_coupler && !options.line_coupler_0912_new_programming_style().value);
-    DeviceProfile::from_master_data(
+    DeviceProfile::for_program(
         master_data,
         mask_id,
-        legacy_version,
+        options.line_coupler_0912_new_programming_style().value,
         crate::profile::BuiltinProfile::for_program(&facts),
     )
 }
@@ -365,10 +363,6 @@ impl<'a> Builder<'a> {
 
     fn second(&self) -> Option<&'a Application> {
         self.input.device.applications.get(1)
-    }
-
-    fn mask(&self) -> u16 {
-        self.input.profile.mask_version()
     }
 
     fn full(&self) -> bool {

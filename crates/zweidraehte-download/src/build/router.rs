@@ -199,7 +199,7 @@ impl Builder<'_> {
         // a repeater.
         // TODO: RF media couplers.
         let tp_repeater = (profile.medium_type() == Some(TP1) && profile.other_medium_type() == Some(TP1))
-            || (self.mask() == 0x0912 && profile.legacy_version() == 0);
+            || profile.couples_twisted_pair();
 
         let mut writes = Vec::new();
 

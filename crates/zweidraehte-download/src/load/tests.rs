@@ -1040,13 +1040,26 @@ fn build_under_mask(
     options: DownloadOptions,
     product: impl Fn(String) -> String,
 ) -> crate::Build {
+    build_under_mask_of(mask_id, mask_number, model, options, |master| master, product)
+}
+
+/// [`build_under_mask`] with `master` editing the fixture's Master Data
+/// as well.
+fn build_under_mask_of(
+    mask_id: &str,
+    mask_number: u16,
+    model: &str,
+    options: DownloadOptions,
+    master: impl Fn(String) -> String,
+    product: impl Fn(String) -> String,
+) -> crate::Build {
     let of_mask = |xml: &str| {
         xml.replace("MV-0012", mask_id)
             .replace(r#"MaskVersion="18""#, &format!(r#"MaskVersion="{mask_number}""#))
             .replace(r#"ManagementModel="Bcu1""#, &format!(r#"ManagementModel="{model}""#))
     };
 
-    let xml = of_mask(MASTER_DATA).replace("{features}", "").replace("{resources}", "");
+    let xml = master(of_mask(MASTER_DATA)).replace("{features}", "").replace("{resources}", "");
     let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
 
     let document = product(of_mask(PRODUCT)).replace("{options}", "").replace("{secure}", "");
@@ -1298,6 +1311,101 @@ fn the_pei_type_goes_where_the_family_keeps_it_when_the_mask_names_no_place() {
         let segment = image.get(image.find(&location).expect("the written property has a segment")).expect("found");
 
         assert_eq!(segment.data(), [held], "{mask_id}");
+    }
+}
+
+/// A full download of the fixture as a coupler at 1.1.23 under another
+/// mask, whose procedure loads its router object.
+///
+/// The program asks for the current programming style where `current`
+/// says so. The mask has its configuration under legacy version 1 in
+/// place of the plain one where `legacy` says so, and names twisted pair
+/// as its second medium too where `both_tp1` does.
+fn coupler_under_mask(
+    mask_id: &str,
+    mask_number: u16,
+    model: &str,
+    current: bool,
+    legacy: bool,
+    both_tp1: bool,
+) -> crate::Build {
+    build_under_mask_of(
+        mask_id,
+        mask_number,
+        model,
+        DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION,
+        |master| {
+            let mut master =
+                master.replace("<LdCtrlConnect />", r#"<LdCtrlConnect /><LdCtrlLoad ObjType="6" Occurrence="1" />"#);
+
+            if legacy {
+                master = master.replace("<HawkConfigurationData>", r#"<HawkConfigurationData LegacyVersion="1">"#);
+            }
+
+            if both_tp1 {
+                master = master
+                    .replace(r#"MediumTypeRefId="MT-0""#, r#"MediumTypeRefId="MT-0" OtherMediumTypeRefId="MT-0""#);
+            }
+
+            master
+        },
+        |product| {
+            let options = if current { r#"<Options LineCoupler0912NewProgrammingStyle="true" />"# } else { "" };
+
+            product.replace("{options}", options)
+        },
+    )
+}
+
+#[test]
+fn a_coupler_1_2_is_loaded_by_its_legacy_configuration_unless_its_program_asks_otherwise() {
+    // Whether the build finds a procedure tells which configuration of the
+    // mask it took: the fixture has one, plain or legacy.
+    for (mask_id, number, current, legacy, found) in [
+        ("MV-0912", 0x0912, false, true, true),
+        ("MV-0912", 0x0912, true, true, false),
+        ("MV-0912", 0x0912, true, false, true),
+        ("MV-0912", 0x0912, false, false, false),
+        ("MV-091A", 0x091A, false, true, true),
+        ("MV-091A", 0x091A, true, false, true),
+        // No other coupler has a legacy configuration to be loaded by.
+        ("MV-0911", 0x0911, false, true, false),
+        ("MV-0920", 0x0920, false, true, false),
+        ("MV-0920", 0x0920, false, false, true),
+    ] {
+        let built = coupler_under_mask(mask_id, number, "Bcu1", current, legacy, false);
+
+        assert_eq!(built.procedure.is_some(), found, "{mask_id} current={current} legacy={legacy}");
+    }
+}
+
+#[test]
+fn only_a_coupler_between_two_twisted_pair_segments_runs_as_a_repeater() {
+    // A repeater has its router object's coupler type (property 59)
+    // written.
+    for (mask_id, number, model, current, legacy, both_tp1, repeater) in [
+        // Coupler 1.2 couples twisted pair, though its mask names one
+        // medium. It is set up so in the current programming style only.
+        ("MV-0912", 0x0912, "Bcu1", true, false, false, true),
+        ("MV-0912", 0x0912, "Bcu1", false, true, false, false),
+        // The KNXnet/IP router does not.
+        ("MV-091A", 0x091A, "Bcu1", true, false, false, false),
+        ("MV-091A", 0x091A, "Bcu1", false, true, false, false),
+        // Any other coupler does where Master Data names twisted pair on
+        // both sides.
+        ("MV-0920", 0x0920, "Bcu1", true, false, false, false),
+        ("MV-0920", 0x0920, "Bcu1", true, false, true, true),
+        ("MV-2920", 0x2920, "SystemB", true, false, false, false),
+        ("MV-2920", 0x2920, "SystemB", true, false, true, true),
+    ] {
+        let built = coupler_under_mask(mask_id, number, model, current, legacy, both_tp1);
+        let procedure = built.procedure.expect("the fixture mask has a load procedure");
+        let coupler_type = procedure.controls().iter().any(|control| {
+            matches!(control.as_record(), Some(LoadControl::LdCtrlWriteProp(write))
+                if write.obj_type == Some(6) && write.prop_id == 59)
+        });
+
+        assert_eq!(coupler_type, repeater, "{mask_id} current={current} both_tp1={both_tp1}");
     }
 }
 
