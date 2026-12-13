@@ -6,7 +6,7 @@
 //! always takes precedence where it defines a value.
 
 use super::schema::{FeatureName, ResourceName};
-use super::{InterfaceObject, ResourceInfo};
+use super::{InterfaceObject, ResourceInfo, family};
 use crate::location::ResourceLocation;
 use zweidraehte_proto::pdt::PropertyDataType;
 
@@ -61,8 +61,12 @@ impl BuiltinProfile {
             profiles.push(Self::DataSecurity);
         }
 
-        // RF couplers and retransmitters (29xx, 23xx) are not end devices.
-        if facts.rf_multi_device && !facts.mask_id.starts_with("MV-29") && !facts.mask_id.starts_with("MV-23") {
+        // A media coupler and an RF USB interface come with an RF Multi
+        // program too, and are no end devices. A mask identifier that names
+        // no mask version says nothing against one.
+        let system_component = family::mask_version_of(facts.mask_id).is_some_and(family::is_rf_system_component);
+
+        if facts.rf_multi_device && !system_component {
             profiles.push(Self::RfMultiEndDevice);
         }
 
@@ -207,15 +211,28 @@ mod tests {
     }
 
     #[test]
-    fn custom_ip_and_rf_couplers_add_nothing() {
+    fn custom_ip_and_rf_system_components_add_nothing() {
         let custom = ProgramProfileFacts {
             ip_enabled: true,
             custom_ip_configuration: true,
             ..ProgramProfileFacts::new("MV-57B0")
         };
-        let coupler = ProgramProfileFacts { rf_multi_device: true, ..ProgramProfileFacts::new("MV-2920") };
+        let rf_multi = |mask_id| ProgramProfileFacts { rf_multi_device: true, ..ProgramProfileFacts::new(mask_id) };
 
         assert!(BuiltinProfile::for_program(&custom).is_empty());
-        assert!(BuiltinProfile::for_program(&coupler).is_empty());
+
+        // The media coupler and the RF USB interface.
+        assert!(BuiltinProfile::for_program(&rf_multi("MV-2920")).is_empty());
+        assert!(BuiltinProfile::for_program(&rf_multi("MV-2311")).is_empty());
+
+        // An end device on RF, a coupler on another medium, and an
+        // identifier that names no mask version.
+        for mask_id in ["MV-27B0", "MV-2705", "MV-0912", "MV-0300-01000001000000000000", ""] {
+            assert_eq!(
+                BuiltinProfile::for_program(&rf_multi(mask_id)),
+                [BuiltinProfile::RfMultiEndDevice],
+                "{mask_id}"
+            );
+        }
     }
 }

@@ -29,9 +29,10 @@ use zweidraehte_proto::device::MaskVersion;
 // ================================================================================
 
 // Master Data names a mask's medium and its management model, so the
-// engine reads only two things from the parts of the mask version (03/05/01
-// §4.1.2.1): whether the firmware is a coupler's, and how far a firmware
-// has come where a family changed with it.
+// engine reads only three things from the parts of the mask version
+// (03/05/01 §4.1.2.1): whether the firmware is a coupler's, how far a
+// firmware has come where a family changed with it, and whether an RF
+// mask is a system component's.
 
 /// The firmware type of line, backbone and media couplers (03/05/01
 /// §4.1.2.2, Table 7).
@@ -39,16 +40,27 @@ const COUPLER: u8 = 0x9;
 /// The firmware version of the KNXnet/IP router among the couplers: mask
 /// 091Ah (03/05/01 §4.1.2.2, Table 7).
 const IP_ROUTER_FIRMWARE: u8 = 0x1A;
-/// The medium types of TP1, KNX PL110 and KNX IP (03/05/01 §4.1.2.2,
-/// Table 7).
+/// The medium types of TP1, KNX PL110, KNX RF and KNX IP (03/05/01
+/// §4.1.2.2, Table 7).
 const TP1: u8 = 0x0;
 const PL110: u8 = 0x1;
+const RF: u8 = 0x2;
 const KNX_IP: u8 = 0x5;
 
 /// Whether the mask is a coupler's, on any medium and under any management
 /// model. The project model has no separate device class.
 pub(super) const fn is_coupler(mask_version: MaskVersion) -> bool {
     mask_version.firmware_type() == COUPLER
+}
+
+/// Whether the mask is an RF system component's and no end device's: the
+/// media coupler between twisted pair and RF (2920h), or the RF USB
+/// interface (2311h, 06/03/31). Either may come with an RF Multi program,
+/// and has none of what an RF Multi end device adds to its mask.
+// TODO: this takes every RF mask of firmware type 3 for an interface. A
+// System 300 on RF (2300h) would be an end device; Master Data lists none.
+pub(super) const fn is_rf_system_component(mask_version: MaskVersion) -> bool {
+    mask_version.medium_type() == RF && matches!(mask_version.firmware_type(), COUPLER | SYSTEM_300)
 }
 
 /// Whether the mask's medium carries frames longer than a standard one.
@@ -734,6 +746,24 @@ mod tests {
 
         for mask_version in [0x0012, 0x0020, 0x0300, 0x0705, 0x07B0, 0x57B0, 0xFFFF] {
             assert!(!is_coupler(MaskVersion::from(mask_version)), "mask {mask_version:04X}");
+        }
+    }
+
+    /// The rule this replaced read the first two digits of the mask's
+    /// identifier: 29 and 23. Every mask Master Data lists gets the answer
+    /// it had, and so do the masks of either kind it does not list.
+    #[test]
+    fn an_rf_system_component_is_a_coupler_or_an_interface_on_rf() {
+        for mask_version in [0x2920, 0x2311, 0x2900, 0x2300] {
+            assert!(is_rf_system_component(MaskVersion::from(mask_version)), "mask {mask_version:04X}");
+        }
+
+        // End devices on RF, and couplers and interfaces on another medium.
+        for mask_version in [
+            0x2705, 0x27B0, 0x0001, 0x0012, 0x0020, 0x0300, 0x0310, 0x0705, 0x07B0, 0x0900, 0x0912, 0x091A, 0x1012,
+            0x1310, 0x17B0, 0x1900, 0x5705, 0x57B0, 0x6800, 0x6900, 0xFFFF,
+        ] {
+            assert!(!is_rf_system_component(MaskVersion::from(mask_version)), "mask {mask_version:04X}");
         }
     }
 
