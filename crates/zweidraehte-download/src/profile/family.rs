@@ -16,8 +16,9 @@
 //! [`Family::COMMON`] set it, and the task that needs it reads it through
 //! the profile.
 //!
-//! TODO: most facts below are known from devices and cite no KNX document.
-//! Add the section to each as it is found.
+//! Each fact says what it rests on: a clause of the KNX specification, or
+//! what Master Data names for the family's masks. A fact that rests on
+//! neither carries a TODO that says so, and says what was looked for.
 
 use super::schema::{ManagementModel, ResourceFlavour};
 use crate::image::Image;
@@ -150,18 +151,31 @@ pub(super) struct Family {
     /// Whether the devices have interface objects, and with them the
     /// property services. One without is never asked for a property: not
     /// for the objects it has, its serial number or its APDU length.
+    ///
+    /// The Profiles volume leaves interface objects to the device for
+    /// System 1, BCU 1 and mask 0700h (06 Profiles §4.2) and for the
+    /// couplers of masks 0910h and 0911h (§5.3.1). Master Data names no
+    /// property for any mask of the families that have none here, and
+    /// that is what the engine goes by.
     pub interface_objects: bool,
 
     /// How many of the lowest object indexes name their own object type on
     /// a mask that declares no interface objects. The load controls of such
-    /// a mask address its load state machines by these indexes.
+    /// a mask address its load state machines by these indexes. A load
+    /// state machine is numbered by the type of the object it is in:
+    /// address table 1, association table 2, application program 3 and
+    /// PEI program 4 (03/05/02 §3.31.1).
     pub implicit_object_types: u8,
 
     /// Whether one memory service may carry more than 12 octets where the
-    /// connection carries long frames.
+    /// connection carries long frames. Twelve is what a device without
+    /// extended frames takes; one with them takes what the way to it
+    /// carries (03/05/02 §3.16.2, §3.18.2).
     pub long_memory_services: bool,
 
-    /// Whether a coupler has a second router object, for its other side.
+    /// Whether a coupler has a second router object, for its other side:
+    /// one for each side, the primary side's at the lower index (06/02/01
+    /// §1.1).
     pub secondary_router_object: bool,
 
     /// The memory the application program writes itself while it runs, by
@@ -196,7 +210,8 @@ pub(super) struct Family {
     /// program's own procedure may only drive its program's machines. The
     /// first program's keeps every other machine, the second's this one
     /// and those behind it. Without a second program the first still
-    /// unloads this machine.
+    /// unloads this machine. It is machine 4, the PEI program's (03/05/02
+    /// §3.31.1).
     pub second_program_machine: Option<u8>,
 
     /// The lowest load state machine at which a task segment announces
@@ -219,8 +234,8 @@ pub(super) struct Family {
 
     /// Whether the coupler joins two twisted-pair segments, where Master
     /// Data names one medium for its mask. Placed on a device address it
-    /// works as a repeater. It is set up so in the current programming
-    /// style only.
+    /// works as a repeater (03/05/01 §4.5.10.2). It is set up so in the
+    /// current programming style only.
     pub couples_twisted_pair: bool,
 
     /// Whether the association table is built into a segment the program
@@ -281,9 +296,14 @@ impl TableFormat {
     /// whose rows have one. A build refuses an object whose size the field
     /// cannot name.
     ///
-    /// The original descriptor keeps bits 6 and 7 of its type octet
-    /// reserved (03/05/01 §4.18.3.1.2.1); System B's descriptor gives the
-    /// type the whole octet (§4.18.6.2.4.1).
+    /// The descriptor of a BCU 1 and of a BCU 2 loaded like one keeps
+    /// bits 6 and 7 of its type octet reserved (03/05/01 §4.18.3.1.2.1);
+    /// System B's descriptor gives the type the whole octet
+    /// (§4.18.6.2.4.1.1, Table 87).
+    // TODO: no document found has the descriptor of a System 7 device:
+    // 03/05/01 names no System 7 mask for either layout, and 06/01/33
+    // §4.7.1 leaves the realisation of mask 2705h open. Name the product
+    // data that shows its six bits.
     pub(crate) const fn object_type_field_bits(self) -> Option<u32> {
         match self {
             Self::Bcu1 | Self::Bcu2 | Self::System7 => Some(6),
@@ -309,13 +329,16 @@ pub enum SerialAddressing {
     Unsupported,
 }
 
-/// The cells of a coupler's memory that hold its settings.
+/// The cells of a coupler's memory that hold its settings. The
+/// specification names the four in standard memory `LKstat`, `LKerror`,
+/// `LKdef` and `LKgrpconf` (03/05/01 §5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CouplerMemory {
     /// The coupler's mode, in standard memory. Bit 0 says that its filter
     /// table is valid.
     pub mode: u32,
-    /// Its error flags, in standard memory.
+    /// Its error flags, in standard memory. A flag is raised where its bit
+    /// is 0.
     pub error: u32,
     /// How it routes frames by their destination address, in standard
     /// memory.
@@ -328,7 +351,7 @@ pub(crate) struct CouplerMemory {
 }
 
 /// A page of EEPROM that the device guards by a checksum, up to a limit
-/// its application program sets.
+/// its application program sets (09/04/01 §3.1.10.3.7, `CheckLim`).
 ///
 /// What lies from the limit on is left out of the checksum, because the
 /// application writes there itself: values it keeps over a power failure.
@@ -339,7 +362,8 @@ pub(super) struct ChecksumLimit {
     /// The address of the octet that holds the limit, as an offset into
     /// the page.
     pub limit_at: u32,
-    /// The first address behind the unguarded memory.
+    /// The first address behind the unguarded memory: the octet that
+    /// holds the checksum.
     pub end: u32,
 }
 
@@ -394,16 +418,17 @@ impl Family {
     };
 
     /// BCU 1, System 1: masks 0010h to 0013h and their power-line
-    /// counterparts 1011h to 1013h. Everything is managed through memory.
+    /// counterparts 1011h to 1013h. Everything is managed through memory:
+    /// Master Data names no property for any of these masks.
     ///
-    /// Its EEPROM from 0100h on is guarded by a checksum, up to the limit
-    /// in the octet at 0108h. The unguarded memory is taken to end one
-    /// octet before the page does, so 01FFh stays in a comparison.
+    /// Its EEPROM is guarded by a checksum from 0108h up to the limit that
+    /// the octet at 0108h names (09/04/01 §3.1.10.3.7, and §4.1.10.3.8 on
+    /// power line). The user EEPROM ends at 01FEh and the octet at 01FFh
+    /// is the checksum itself (§3.1.10.3.1, §3.1.10.3.22), so the
+    /// unguarded memory ends before it and 01FFh stays in a comparison.
     ///
     /// The individual address follows the length of the address table at
-    /// 0116h.
-    // TODO: find what 01FFh holds, or a device whose application writes
-    // it, and let the range run to the end of the page.
+    /// 0116h (03/05/01 §4.16.3.1, §4.16.3.2).
     // TODO: Master Data names 0117h as the `IndividualAddress` resource of
     // BCU 1 and BCU 2 masks; read it from there. Mask 091Ah names it too
     // and is not treated so.
@@ -418,11 +443,18 @@ impl Family {
     };
 
     /// BCU 2, System 2: masks 0020h, 0021h and 0025h. It keeps the address
-    /// table where a BCU 1 has it.
+    /// table where a BCU 1 has it (03/05/01 §4.16.4.2).
     ///
-    /// A BCU 2 can be managed like a BCU 1 or by load state machines, and
-    /// is loaded the first way by its mask's default procedure. A task
-    /// segment may announce its program at machine 0 as well.
+    /// A BCU 2 can be managed like a BCU 1 or by load state machines
+    /// (09/04/01 §5.1.2.2), and is loaded the first way by its mask's
+    /// default procedure: Master Data names both ways as the `simple` and
+    /// the `lsm` management style of its resources, and the procedure
+    /// writes memory. A task segment may announce its program at machine 0
+    /// as well.
+    // TODO: no document found has a program at machine 0. The machines
+    // are numbered from the address table at 1 (03/05/02 §3.31.1), and
+    // Master Data names machines 1 to 3 for these masks. Name the product
+    // that announces itself there.
     pub(super) const BCU_2: Self = Self {
         name: "BCU 2",
         individual_address: Some(0x117),
@@ -434,15 +466,22 @@ impl Family {
     };
 
     /// Where a BIM M112 keeps its PEI type: property 16 of the application
-    /// object.
+    /// program object (`PID_PEI_TYPE`, 03/05/01 §4.2.16; 06 Profiles A.2.6
+    /// lists it for that object of System 7). Master Data names no
+    /// `PeiType` resource for these masks.
     const BIM_M112_PEI_TYPE: ResourceLocation = ResourceLocation::system_property(3, 16, 0);
 
     /// BIM M112, System 7: masks 0701h and 0705h, and 2705h and 5705h on RF
     /// and KNX IP. Its address table starts at 4000h, the individual
-    /// address behind its length.
+    /// address behind its length (03/05/01 §4.16.9, which names mask 5705h;
+    /// Master Data places the table of every System 7 mask there).
     ///
     /// Its application program has load state machines 1 to 3, a second
-    /// one machine 4.
+    /// one machine 4 (03/05/02 §3.31.1).
+    ///
+    /// Its association table lies where the program says, in a segment the
+    /// program brings (03/05/03 §3.9.2.2 for mask 5705h; Master Data
+    /// reaches the table of every System 7 mask through a pointer).
     pub(super) const SYSTEM_7: Self = Self {
         name: "System 7",
         individual_address: Some(0x4001),
@@ -457,13 +496,15 @@ impl Family {
     /// The first BIM M112 mask, 0700h. It has no property services yet,
     /// and still numbers its load state machines like the object types
     /// later masks declare: device, address table, association table,
-    /// application and PEI program.
+    /// application and PEI program. Master Data names no property for the
+    /// mask, and its procedures address machines 1 to 4.
     pub(super) const SYSTEM_7_0700: Self =
         Self { name: "BIM M112 7.0", interface_objects: false, implicit_object_types: 5, ..Self::SYSTEM_7 };
 
     /// System B: masks 07B0h, 17B0h, 27B0h and 57B0h. Its application
     /// program is object 4 and a second one object 5, where a System 7
-    /// device has them at 3 and 4.
+    /// device has them at 3 and 4: the indexes of its objects are fixed,
+    /// and the group object table is object 3 (03/05/03 §3.9.3.3).
     // TODO: Master Data names both objects as the locations of the
     // `ApplicationId` and `PeiprogId` resources; read them from there.
     pub(super) const SYSTEM_B: Self = Self {
@@ -475,7 +516,9 @@ impl Family {
         ..Self::COMMON
     };
 
-    /// System 300: mask 0300h and its variants by management descriptor.
+    /// System 300: mask 0300h and its variants by management descriptor
+    /// (03/05/01 §4.3.23). Its group tables are properties (§4.16.7,
+    /// §4.17.5, §4.18.5), at the places Master Data names.
     pub(super) const SYSTEM_300: Self = Self {
         name: "System 300",
         serial_addressing: SerialAddressing::Required,
@@ -483,11 +526,17 @@ impl Family {
         ..Self::COMMON
     };
 
-    /// Where a coupler before firmware 2.0 keeps its settings.
+    /// Where a coupler before firmware 2.0 keeps its settings: 0119h to
+    /// 011Ch in standard memory (03/05/01 §5.1, for masks 0910h and
+    /// 0911h).
     // TODO: Master Data names the four cells of standard memory as the
     // resources `LcMode`, `LcError`, `LcConfig` and `LcGrpConfig` for
     // masks 0900h to 0911h and the legacy configuration of 0912h, though
     // not for the KNXnet/IP router's. Read them from there where named.
+    // TODO: no document found has the cell of filter memory at 0424h, nor
+    // bit 0 of the mode as the mark of a valid filter table: §5.1 gives
+    // the low bits of `LKstat` to the kind of coupler. Name the device
+    // that shows both.
     const COUPLER_MEMORY: CouplerMemory = CouplerMemory {
         mode: 0x119,
         error: 0x11A,
@@ -498,8 +547,14 @@ impl Family {
 
     /// The registers a coupler before firmware 2.0 keeps in its EEPROM,
     /// with the values a build gives them: the run error flags at 010Dh,
-    /// an address table that holds the individual address alone at 0116h,
-    /// and the coupler's error flags and configuration from 011Ah on.
+    /// none raised (09/04/01 §3.1.10.3.12), an address table that holds
+    /// the individual address alone at 0116h (03/05/01 §5.1: the length
+    /// "shall be 1"), and the coupler's error flags, none raised, and its
+    /// configuration from 011Ah on (§5.1).
+    // TODO: no document found has C3h at 0112h to 0115h, which §5.1 calls
+    // unused in mask 0910h and the repetition counters of mask 0911h, nor
+    // CCh and FFh as the configuration at 011Bh and 011Ch. Name the device
+    // or the product data that shows them.
     const COUPLER_REGISTERS: &'static [(u32, u8)] = &[
         (0x10D, 0xFF),
         (0x112, 0xC3),
@@ -513,7 +568,9 @@ impl Family {
     ];
 
     /// The couplers before firmware 1.2: masks 0900h, 0910h and 0911h.
-    /// They are managed like a BCU 1, through memory.
+    /// They are managed like a BCU 1, through memory: Master Data names no
+    /// property for them. They pass no extended frames (03/05/03
+    /// §2.6.2.3).
     pub(super) const COUPLER: Self = Self {
         name: "Coupler",
         interface_objects: false,
@@ -522,14 +579,17 @@ impl Family {
         ..Self::COMMON
     };
 
-    /// Coupler 1.2: mask 0912h. It has interface objects, and answers a
-    /// long memory service wrongly although its connection carries long
-    /// frames.
+    /// Coupler 1.2: mask 0912h. It has interface objects (06 Profiles
+    /// §5.3.1), and answers a long memory service wrongly although its
+    /// connection carries long frames.
     ///
     /// Master Data describes it twice: as it was first programmed, under
     /// legacy version 1, and as programs made for the current style
     /// program it. It is a line coupler between two twisted-pair
-    /// segments, though its mask names the medium once.
+    /// segments, though its mask names the medium once (03/05/01 §4.1.2.2,
+    /// Table 7).
+    // TODO: no document found says how a Coupler 1.2 answers a long
+    // memory service. Name the device that answers one wrongly.
     pub(super) const COUPLER_1_2: Self = Self {
         name: "Coupler 1.2",
         long_memory_services: false,
@@ -541,8 +601,9 @@ impl Family {
     };
 
     /// The KNXnet/IP router: mask 091Ah. It is a Coupler 1.2 whose main
-    /// side is KNX IP. Unlike the couplers of masks 0910h to 0912h it has
-    /// to take its address by serial number (06 Profiles §5.5).
+    /// side is KNX IP (03/05/01 §4.1.2.2, Table 7). Unlike the couplers of
+    /// masks 0910h to 0912h it has to take its address by serial number
+    /// (06 Profiles §5.5).
     pub(super) const IP_ROUTER: Self = Self {
         name: "KNXnet/IP Router",
         couples_twisted_pair: false,
@@ -556,9 +617,10 @@ impl Family {
     /// assumed of it.
     pub(super) const COUPLER_LATER: Self = Self { name: "Coupler", ..Self::COMMON };
 
-    /// The media coupler between twisted pair and power line: mask 1900h.
-    /// It is managed like a BIM M112 and its programs are laid out like
-    /// one's.
+    /// The media coupler between twisted pair and power line: mask 1900h
+    /// (03/05/01 §4.1.2.2, Table 7). It is managed like a BIM M112 and its
+    /// programs are laid out like one's: Master Data files it under that
+    /// management model, and names no property for it.
     // TODO: a coupler has a filter table and no association table, so a
     // build never looks for the segment. Requiring one refuses every full
     // download of such a program; drop it once a product shows that.
@@ -573,8 +635,8 @@ impl Family {
 
     /// The media coupler between twisted pair and RF: mask 2920h. It is
     /// managed like a System B device and has a router object for each
-    /// side. What the engine knows of a System B device's program objects
-    /// is not assumed of it.
+    /// side (06/02/01 §1.1, 06/02/42 §2.5.1). What the engine knows of a
+    /// System B device's program objects is not assumed of it.
     pub(super) const MEDIA_COUPLER_RF: Self = Self {
         name: "Media Coupler RF-TP",
         secondary_router_object: true,
