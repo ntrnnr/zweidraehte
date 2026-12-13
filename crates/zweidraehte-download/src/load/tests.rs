@@ -5520,10 +5520,20 @@ fn a_plug_in_product_builds_no_application_download_but_still_unloads() {
 #[test]
 fn a_property_based_device_that_does_not_say_how_wide_its_association_rows_are_gets_no_table() {
     // A property-based mask whose association rows may have two octets or
-    // four: the device says which.
-    const ASSOCIATIONS: &str = r#"<Resource Name="GroupAssociationTable" Access="remote">
+    // four: the device says which. It names its three group tables as
+    // properties by the type of their object, as the System 300 mask does;
+    // the builder writes them where the mask says.
+    const ASSOCIATIONS: &str = r#"<Resource Name="GroupAddressTable" Access="remote">
+      <Location AddressSpace="Property" InterfaceObjectRef="1" PropertyID="23" StartAddress="0"/>
+      <ResourceType Length="2"/>
+      <AccessRights Read="Runtime" Write="Configuration"/></Resource>
+    <Resource Name="GroupAssociationTable" Access="remote">
       <Location AddressSpace="Property" InterfaceObjectRef="2" PropertyID="23" StartAddress="0"/>
       <ResourceType Length="2" Flavour="AssociationTable_SystemB"/>
+      <AccessRights Read="Runtime" Write="Configuration"/></Resource>
+    <Resource Name="GroupObjectTable" Access="remote">
+      <Location AddressSpace="Property" InterfaceObjectRef="9" PropertyID="51" StartAddress="0"/>
+      <ResourceType Length="6"/>
       <AccessRights Read="Runtime" Write="Configuration"/></Resource>"#;
 
     let xml = MASTER_DATA

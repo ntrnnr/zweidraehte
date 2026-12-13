@@ -476,4 +476,17 @@ fn installed_master_data_matches_the_mask_matrix() {
         assert_eq!(profile.individual_address_in_image(), individual_address, "{mask} individual address");
         assert_eq!(!profile.fixed_memory().is_empty(), fixed, "{mask} fixed memory");
     }
+
+    // Where the property-based mask keeps its group tables. The builder
+    // takes the three properties from here; they are the ones it had
+    // written down for itself before.
+    for (table, object_type, property) in [
+        (ResourceName::GroupAddressTable, 1, 23),
+        (ResourceName::GroupAssociationTable, 2, 23),
+        (ResourceName::GroupObjectTable, 9, 51),
+    ] {
+        let location = get("MV-0300-01000001000000000000").remote_resource(table).and_then(|table| table.location);
+
+        assert_eq!(location, Some(ResourceLocation::property(object_type, 0, property, 0)), "{table:?}");
+    }
 }
