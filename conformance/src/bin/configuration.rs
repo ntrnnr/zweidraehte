@@ -254,15 +254,41 @@ impl DeviceManagement for Recording<'_> {
         self.inner.is_connected()
     }
 
-    // A task narrows the connection to what the way to the DUT passes; the
-    // bus access that splits the transfers has to hear of it, and says how
-    // much of a frame its security envelope takes.
+    // What a task says of how the DUT is talked to is the bus access's to
+    // honour, since it is the one that splits a transfer into services and
+    // frames. Every such call is passed on, the ones the trait has a
+    // default for included: a default here would leave the access as it
+    // was, and nothing would say so.
+
+    // A task narrows the connection to what the way to the DUT passes, and
+    // asks how much of a frame the security envelope takes.
     fn limit_apdu(&mut self, max_apdu: u16) -> u16 {
         self.inner.limit_apdu(max_apdu)
     }
 
     fn envelope(&self) -> u16 {
         self.inner.envelope()
+    }
+
+    // A connection that fell back to shorter frames says so here.
+    fn carried_apdu(&self) -> Option<u16> {
+        self.inner.carried_apdu()
+    }
+
+    // A DUT on a mask without long memory services is served 12 octets at
+    // a time, however long a frame its connection carries.
+    fn limit_memory_services(&mut self, octets: Option<u16>) {
+        self.inner.limit_memory_services(octets);
+    }
+
+    async fn accept_unacknowledged_frames(&mut self) {
+        self.inner.accept_unacknowledged_frames().await;
+    }
+
+    // The access of `Recording::new` has no direct connection to switch
+    // to and stays on the bus; asking it keeps that its answer.
+    async fn switch_to_direct(&mut self, serial: [u8; 6], credential: &Credential) -> bool {
+        self.inner.switch_to_direct(serial, credential).await
     }
 
     async fn synchronize(&mut self) -> AccessResult<()> {
