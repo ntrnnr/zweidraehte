@@ -187,8 +187,9 @@ pub struct DeviceProfile {
     mask_id: String,
     mask_version: u16,
     legacy_version: u32,
-    management_model: ManagementModel,
-    /// What the mask's family does beyond its Master Data.
+    /// What the mask's family does beyond its Master Data. The management
+    /// model that selects it is not kept: a task that could ask for it
+    /// could branch on it.
     family: Family,
     medium_type: Option<String>,
     other_medium_type: Option<String>,
@@ -332,7 +333,6 @@ impl DeviceProfile {
             mask_id,
             mask_version,
             legacy_version,
-            management_model,
             family: Family::of(management_model, Descriptor::from(mask_version)),
             medium_type,
             other_medium_type,
@@ -371,10 +371,6 @@ impl DeviceProfile {
 
     pub fn legacy_version(&self) -> u32 {
         self.legacy_version
-    }
-
-    pub fn management_model(&self) -> ManagementModel {
-        self.management_model
     }
 
     pub fn medium_type(&self) -> Option<&str> {
