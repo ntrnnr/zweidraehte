@@ -56,7 +56,7 @@ use zweidraehte_conformance::harness::{ChildLifecycle, DutMode};
 use zweidraehte_conformance::logger;
 use zweidraehte_download::access::{
     AccessResult, ConnectionFacts, CouplerAccess, Credential, DeviceManagement, InterfaceControl,
-    MemorySpace as AccessMemorySpace, ObjectSelector, PropertyDescription,
+    MemorySpace as AccessMemorySpace, ObjectSelector, PropertyDescription, RfFrames,
 };
 use zweidraehte_download::provider::{
     Device, EncodedConfiguration, EncodedParameter, GroupObjectProtection, GroupObjectSecurity,
@@ -399,16 +399,67 @@ impl DeviceManagement for Recording<'_> {
     }
 }
 
-impl InterfaceControl for Recording<'_> {}
+// The interface is the bus access's to describe. A wrapper that says
+// nothing of it answers with the trait's defaults: the longest frames,
+// from an address nobody knows, through no RF Multi interface. A task then
+// neither refuses to give a device the interface's own address nor keeps
+// that address among the ones it takes from a KNXnet/IP device.
+impl InterfaceControl for Recording<'_> {
+    fn interface_apdu(&self) -> u16 {
+        self.inner.interface_apdu()
+    }
 
+    fn interface_address(&self) -> Option<IndividualAddress> {
+        self.inner.interface_address()
+    }
+
+    fn rf_multi_interface(&self) -> bool {
+        self.inner.rf_multi_interface()
+    }
+
+    async fn set_interface_frames(&mut self, frames: RfFrames) -> AccessResult<()> {
+        self.inner.set_interface_frames(frames).await
+    }
+}
+
+// No scenario puts a coupler on the way to its DUT, so none of these is
+// asked. They are passed on all the same: what the bus access answers for
+// a coupler is not the wrapper's to replace.
 impl CouplerAccess for Recording<'_> {
     async fn set_rf_coupler_frames(
         &mut self,
         coupler: IndividualAddress,
-        unicast: Option<zweidraehte_download::access::RfFrames>,
-        broadcast: Option<zweidraehte_download::access::RfFrames>,
+        unicast: Option<RfFrames>,
+        broadcast: Option<RfFrames>,
     ) -> AccessResult<()> {
         self.inner.set_rf_coupler_frames(coupler, unicast, broadcast).await
+    }
+
+    async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {
+        self.inner.connect_coupler(coupler).await
+    }
+
+    async fn read_coupler_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+        start: u16,
+        count: u16,
+        element_size: u16,
+    ) -> AccessResult<Vec<u8>> {
+        self.inner.read_coupler_property(object, pid, start, count, element_size).await
+    }
+
+    async fn describe_coupler_property(
+        &mut self,
+        object: ObjectSelector,
+        pid: u16,
+    ) -> AccessResult<PropertyDescription> {
+        self.inner.describe_coupler_property(object, pid).await
+    }
+
+    async fn disconnect_coupler(&mut self) -> AccessResult<()> {
+        self.inner.disconnect_coupler().await
     }
 }
 
