@@ -206,3 +206,56 @@ fn a_write_whose_coded_size_disagrees_with_the_storage_is_not_sent() {
         }
     }
 }
+
+/// The read-on-init scan sends one read per `READ_ON_INIT_INTERVAL`, however
+/// often the router polls. The router polls every layer whenever any layer's
+/// timer ends, so a scan that stepped on every poll would send its reads as
+/// fast as unrelated timers fire.
+#[test]
+fn read_on_init_sends_one_read_per_interval_however_often_it_is_polled() {
+    use crate::{
+        context::layer::LayerContext, layers::application::group_data::GroupDataProvider, objects::tables::TableMemory,
+    };
+
+    let stack = stack();
+    let state = stack.state();
+    // Two linked objects with the read-on-init flag set: the address table
+    // holds one group address, and the association table links both
+    // objects to it.
+    state.adt().borrow_mut().write(0, &[0, 1, 0x10, 1]);
+    state.ast().borrow_mut().write(0, &[0, 2, 0, 1, 0, 1, 0, 1, 0, 2]);
+    // Flags `0xff` include the read-on-init flag (0x20).
+    state.cot().borrow_mut().write(0, &[0, 2, 0xff, 7, 0xff, 0]);
+    start_application(stack);
+    load_tables(stack);
+
+    let buffers = Box::leak(Box::new([[0u8; 128]; 4]));
+    // SAFETY: both manager and backing memory live for the whole test run.
+    let manager = Box::leak(Box::new(unsafe { BufferManager::new(buffers) }));
+    let context = LayerContext::<Definition>::new(manager.dyn_buffer_manager(), &());
+    let group = GroupDataProvider::new(state, &context);
+
+    stack.objects().borrow_mut().white.status = ComObjectStatus::Uninitialized;
+    stack.objects().borrow_mut().enabled.status = ComObjectStatus::Uninitialized;
+    // An object the scan has read no longer reports `Uninitialized`: its
+    // read is under way (`Busy` while it waits for the transport layer).
+    let read = || {
+        let objects = stack.objects().borrow();
+        (
+            objects.white.status != ComObjectStatus::Uninitialized,
+            objects.enabled.status != ComObjectStatus::Uninitialized,
+        )
+    };
+
+    // The first poll starts the scan and reads the first object at once.
+    group.poll();
+    assert_eq!(read(), (true, false));
+    let due = group.next_deadline().expect("the scan is still running");
+
+    // Polls before the interval has passed, as another layer's timer would
+    // cause them, send nothing and leave the scan's own deadline alone.
+    group.poll();
+    group.poll();
+    assert_eq!(read(), (true, false));
+    assert_eq!(group.next_deadline(), Some(due));
+}

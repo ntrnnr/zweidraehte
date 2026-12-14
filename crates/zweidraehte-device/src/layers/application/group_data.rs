@@ -45,6 +45,10 @@ pub struct PendingGroupSend {
     pub read: bool,
 }
 
+/// The pause between two reads of the read-on-init scan, so that the scan
+/// does not crowd out other traffic after a start-up.
+const READ_ON_INIT_INTERVAL: embassy_time::Duration = embassy_time::Duration::from_millis(100);
+
 /// State machine for the read-on-init cycle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -73,6 +77,12 @@ pub struct GroupDataState {
     /// when the application transitions from stopped to running.
     pub(crate) read_on_init: core::cell::Cell<ReadOnInitState>,
 
+    /// When the scan may send its next read. The router polls every layer
+    /// as soon as any layer's deadline elapses, so the scan keeps its own
+    /// time instead of stepping on every poll. `None` while no step is
+    /// scheduled, which lets the first step of a new scan run at once.
+    pub(crate) read_on_init_due: core::cell::Cell<Option<embassy_time::Instant>>,
+
     /// Pending group value send awaiting TL confirmation. When
     /// populated, the next TL confirmation resolves the matching
     /// communication object status.
@@ -94,6 +104,7 @@ impl GroupDataState {
     pub const fn new() -> Self {
         Self {
             read_on_init: core::cell::Cell::new(ReadOnInitState::Idle),
+            read_on_init_due: core::cell::Cell::new(None),
             pending_group_send: core::cell::Cell::new(None),
             roi_settled_fired: core::cell::Cell::new(false),
         }
@@ -672,9 +683,8 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
     /// Returns the next deadline for the read-on-init cycle, if active.
     pub fn next_deadline(&self) -> Option<embassy_time::Instant> {
         match self.lctx.group_data.read_on_init.get() {
-            ReadOnInitState::Scanning(cursor) => {
-                debug!("AL next_deadline: ROI active (cursor={}), next step in 100ms", cursor);
-                Some(embassy_time::Instant::now() + embassy_time::Duration::from_millis(100))
+            ReadOnInitState::Scanning(_) => {
+                Some(self.lctx.group_data.read_on_init_due.get().unwrap_or_else(embassy_time::Instant::now))
             }
             ReadOnInitState::Idle => {
                 // Self-detect: when the application is operational but
@@ -716,9 +726,18 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
         {
             info!("AL read-on-init: starting cycle (detected uninitialized objects)");
             self.lctx.group_data.read_on_init.set(ReadOnInitState::Scanning(D::FIRST_ASAP));
+            self.lctx.group_data.read_on_init_due.set(None);
         }
 
-        self.read_on_init_step();
+        // Step the scan only when its own time has come. Another layer's
+        // timer also ends in this poll, and stepping then would send the
+        // reads faster than one every `READ_ON_INIT_INTERVAL`.
+        let now = embassy_time::Instant::now();
+        let scanning = matches!(self.lctx.group_data.read_on_init.get(), ReadOnInitState::Scanning(_));
+        if scanning && self.lctx.group_data.read_on_init_due.get().is_none_or(|due| now >= due) {
+            self.read_on_init_step();
+            self.lctx.group_data.read_on_init_due.set(Some(now + READ_ON_INIT_INTERVAL));
+        }
 
         // Publish `LifecycleEvent::ReadOnInitComplete` once per AL
         // startup — either the scan ran to `Done`, or preconditions
