@@ -41,7 +41,7 @@
 
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
-use syn::{Data, DeriveInput, Fields, parse_quote};
+use syn::{Attribute, Data, DeriveInput, Fields, Meta, Token, parse_quote};
 
 use crate::ets_params::derive_ets_params_impl;
 use crate::parse::parse_field_attrs;
@@ -196,6 +196,7 @@ pub(crate) fn ets_params_impl(input: &DeriveInput) -> syn::Result<TokenStream2> 
     // Tool-only fields are carried through in declaration order but without a
     // filler, so the metadata pass still sees them where the author wrote them.
     // They are removed again before the struct is emitted.
+    let serde_skip = serde_skip_attrs(&input.attrs);
     let mut padded = syn::punctuated::Punctuated::new();
     let mut layout_j = 0usize;
     for field in &originals {
@@ -216,7 +217,7 @@ pub(crate) fn ets_params_impl(input: &DeriveInput) -> syn::Result<TokenStream2> 
         // the emitted shape uniform.
         padded.push(parse_quote! {
             #[ets(skip)]
-            #[serde(skip)]
+            #(#serde_skip)*
             #vis #pad_name: [u8; #off_ident - #prev_end]
         });
         padded.push(field.clone());
@@ -225,7 +226,7 @@ pub(crate) fn ets_params_impl(input: &DeriveInput) -> syn::Result<TokenStream2> 
     let last_vis = layout_fields.last().map(|f| f.vis.clone()).unwrap_or(syn::Visibility::Inherited);
     padded.push(parse_quote! {
         #[ets(skip)]
-        #[serde(skip)]
+        #(#serde_skip)*
         #last_vis _pad_tail: [u8; #total_ident - #end_ident]
     });
 
@@ -271,5 +272,63 @@ pub(crate) fn ets_params_impl(input: &DeriveInput) -> syn::Result<TokenStream2> 
         }
 
         #metadata
+    })
+}
+
+// ============================================================================
+// Serde on the fillers
+// ============================================================================
+
+/// The attribute that keeps Serde off the fillers, under the condition the
+/// item derives Serde at all. Shared with `#[ets_union]`.
+///
+/// The fillers are layout, not settings, so an item that derives
+/// `Serialize` or `Deserialize` must skip them. `#[serde(...)]` is a helper
+/// attribute of those derives, though: on an item without them it is an
+/// unknown attribute and fails to compile. So the fillers get
+/// `#[serde(skip)]` where a derive names Serde, and
+/// `#[cfg_attr(any(..), serde(skip))]` where only a `cfg_attr` does, under
+/// the same predicates. Derives are recognised by their last path segment,
+/// which covers `Serialize` and `serde::Serialize` alike.
+pub(crate) fn serde_skip_attrs(attrs: &[Attribute]) -> Vec<Attribute> {
+    let mut unconditional = false;
+    let mut predicates: Vec<Meta> = Vec::new();
+
+    for attr in attrs {
+        if attr.path().is_ident("derive") {
+            unconditional |= derive_names_serde(&attr.meta);
+        } else if attr.path().is_ident("cfg_attr") {
+            // `cfg_attr(predicate, attr, attr, ...)`: the first meta is the
+            // predicate, the rest are the attributes it guards.
+            let Ok(list) = attr.parse_args_with(syn::punctuated::Punctuated::<Meta, Token![,]>::parse_terminated)
+            else {
+                continue;
+            };
+            let mut metas = list.into_iter();
+            let Some(predicate) = metas.next() else { continue };
+            if metas.any(|meta| meta.path().is_ident("derive") && derive_names_serde(&meta)) {
+                predicates.push(predicate);
+            }
+        }
+    }
+
+    if unconditional {
+        vec![parse_quote!(#[serde(skip)])]
+    } else if predicates.is_empty() {
+        Vec::new()
+    } else {
+        vec![parse_quote!(#[cfg_attr(any(#(#predicates),*), serde(skip))])]
+    }
+}
+
+/// Whether a `derive(...)` list names `Serialize` or `Deserialize`.
+fn derive_names_serde(meta: &Meta) -> bool {
+    let Meta::List(list) = meta else { return false };
+    let Ok(paths) = list.parse_args_with(syn::punctuated::Punctuated::<syn::Path, Token![,]>::parse_terminated) else {
+        return false;
+    };
+
+    paths.iter().any(|path| {
+        path.segments.last().is_some_and(|segment| segment.ident == "Serialize" || segment.ident == "Deserialize")
     })
 }

@@ -7,3 +7,9 @@ description = "ETS data model: parameter/comm-object metadata types and the ets 
 [dependencies]
 zweidraehte-proto = { path = "../zweidraehte-proto", default-features = false }
 zweidraehte-ets = { path = "../zweidraehte-ets" }
+
+# The code `#[ets_params]` emits names these crates; the doctests below
+# need them to reach the checks they prove.
+[dev-dependencies]
+zerocopy = { workspace = true }
+const-default = { workspace = true }

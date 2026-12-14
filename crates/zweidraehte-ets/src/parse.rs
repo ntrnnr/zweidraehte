@@ -296,7 +296,7 @@ pub(crate) fn get_type_info(ty: &Type) -> syn::Result<TypeInfo> {
                     param_type: quote!(zweidraehte_ets_model::EtsParamType::UnsignedInt),
                 }),
                 // Big-endian types - KNX uses big-endian for parameter storage
-                // BeU16/BeU32/etc are custom wrappers with serde support
+                // BeU16/BeU32/etc are custom wrappers over big-endian byte arrays
                 // BigU16/U16/etc are from zerocopy::big_endian
                 "BeU16" | "BigU16" | "U16" => Ok(TypeInfo {
                     size_bytes: 2,

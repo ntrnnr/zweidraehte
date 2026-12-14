@@ -85,7 +85,7 @@ Use `#[ets_params]` on a struct to define device parameters.
 
 ```rust
 #[ets_params]
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct MyDeviceParams {
     /// Simple numeric parameter
     #[ets(display = "Startup Timeout", suffix = "s", default = 2)]
@@ -111,7 +111,7 @@ pub struct MyDeviceParams {
 
 ```rust
 #[ets_params]
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct MyParams {
     #[ets(display = "Timeout", default = 100)]
     pub timeout: u16,
@@ -234,14 +234,14 @@ When your field type is an `EtsEnum`, use the `ets_enum` attribute:
 
 ```rust
 #[ets_params]
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct Params {
     // Use the enum's ETS_VARIANTS for the dropdown
     #[ets(display = "Enable Feature", ets_enum)]
     pub feature_enable: EnableDisable,
 }
 
-#[derive(Debug, Clone, Copy, Default, EtsEnum, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, EtsEnum)]
 #[derive(zerocopy::IntoBytes, zerocopy::KnownLayout, zerocopy::Immutable)]
 #[repr(u8)]
 pub enum EnableDisable {
@@ -1117,7 +1117,7 @@ Use `#[ets(module = ModuleType)]` on array fields to automatically generate `Has
 
 ```rust
 #[ets_params]
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct DeviceParams {
     pub enable_ch1: u8,
     pub enable_ch2: u8,
@@ -1598,12 +1598,6 @@ pub field: EnumName,
 ### Error: "conflicting implementations of trait ConstDefault"
 
 This happens when `#[derive(EtsEnum)]` auto-generates `ConstDefault` but you also have a manual impl. Remove the manual impl.
-
-### Error about a missing `serde` attribute in a parameter struct
-
-`#[ets_params]` marks generated padding fields with `#[serde(skip)]`. Derive
-`serde::Serialize` and `serde::Deserialize` on the parameter struct so the
-compiler recognizes that attribute.
 
 ### Parameter not showing in ETS
 

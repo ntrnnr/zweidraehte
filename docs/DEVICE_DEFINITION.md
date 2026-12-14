@@ -641,7 +641,7 @@ use zweidraehte_ets_model::{ets_com_objects, ets_params};
 use zweidraehte_proto::dpt::DPT_Switch;
 
 #[ets_params]
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct MyParams {
     #[ets(display = "Brightness")]
     pub brightness: u8,

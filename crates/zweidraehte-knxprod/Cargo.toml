@@ -10,8 +10,6 @@ description = "KNX product definition generator and page-layout DSL"
 zweidraehte-ets-files = { path = "../zweidraehte-ets-files", default-features = false }
 zweidraehte-ets-model = { path = "../zweidraehte-ets-model" }
 zweidraehte-proto = { path = "../zweidraehte-proto" }
-
-serde = { workspace = true }
 chrono = { workspace = true }
 base64 = { workspace = true }
 regex = { workspace = true }

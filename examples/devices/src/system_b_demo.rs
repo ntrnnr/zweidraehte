@@ -9,7 +9,6 @@
 //! `firmware/linux/eth_light_switch`).
 
 use const_default::ConstDefault;
-use serde::{Deserialize, Serialize};
 use zerocopy::{Immutable, IntoBytes, KnownLayout};
 
 use zweidraehte_knxprod::definition::page_layout::{EtsPageLayout, PageStructure};
@@ -17,7 +16,7 @@ use zweidraehte_knxprod::ets_pages;
 /// Big-endian u16 for KNX parameter storage.
 ///
 /// KNX stores multi-byte parameters in big-endian format (network byte order).
-/// This wrapper type stores the value in big-endian and provides serde support.
+/// This wrapper type stores the value in big-endian.
 #[derive(Debug, Clone, Copy, KnownLayout, Immutable, IntoBytes)]
 #[repr(transparent)]
 pub struct BeU16([u8; 2]);
@@ -34,25 +33,6 @@ impl BeU16 {
 
 impl const_default::ConstDefault for BeU16 {
     const DEFAULT: Self = Self::new(0);
-}
-
-impl serde::Serialize for BeU16 {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        self.get().serialize(serializer)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for BeU16 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = u16::deserialize(deserializer)?;
-        Ok(Self::new(value))
-    }
 }
 
 impl core::fmt::Display for BeU16 {
@@ -108,7 +88,7 @@ pub struct SystemBDemoDevice;
 /// - Switch mode: DPT_Switch (1 bit)
 /// - Dimmer mode: DPT_Value_1_Ucount (8 bit, 0-255)
 /// - Blind mode: DPT_Value_1_Ucount (8 bit, 0-100% position)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum)]
 #[repr(u8)]
 pub enum ChannelMode {
     /// Disabled - no output
@@ -247,7 +227,7 @@ pub mod comm_objs {
 // ----------------------------------------------------------------------------
 
 /// Analog input type selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, KnownLayout, Immutable, IntoBytes)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum AnalogInputType {
     #[ets(display = "0-10V")]
@@ -261,7 +241,7 @@ impl ConstDefault for AnalogInputType {
 }
 
 /// Temperature sensor type selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, KnownLayout, Immutable, IntoBytes)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum SensorType {
     #[ets(display = "PT100")]
@@ -277,7 +257,7 @@ impl ConstDefault for SensorType {
 }
 
 /// Yes/No boolean selector for invert options.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, KnownLayout, Immutable, IntoBytes)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum YesNo {
     #[ets(display = "No")]
@@ -313,7 +293,7 @@ impl From<YesNo> for bool {
 /// - `ETS_SELECTOR_VARIANTS`: Enum variants for the discriminant/selector
 /// - `EtsUnionType` trait implementation
 #[ets_union]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub enum OutputConfig {
     /// Output disabled
     #[ets(default_variant, display = "Disabled")]
@@ -354,7 +334,7 @@ pub enum OutputConfig {
 ///
 /// Demonstrates a union with different input types, each with their own parameters.
 #[ets_union]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub enum InputSource {
     /// No input source configured
     #[ets(default_variant, display = "None")]
@@ -401,7 +381,7 @@ pub enum InputSource {
 ///
 /// Demonstrates a simple union for scene recall/store behavior.
 #[ets_union]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub enum SceneConfig {
     /// Scene disabled
     #[ets(default_variant, display = "Disabled")]
@@ -445,7 +425,7 @@ pub enum SceneConfig {
 /// Union fields can be placed anywhere in the struct. The macro uses `core::mem::offset_of!`
 /// to correctly calculate field offsets regardless of union placement.
 #[ets_params]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct DemoParams {
     /// Channel A output configuration - controls comm object DPT and mode-specific params
     #[ets(union, display = "Channel A Config")]

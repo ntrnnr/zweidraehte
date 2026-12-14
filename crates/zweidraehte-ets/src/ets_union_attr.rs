@@ -46,6 +46,7 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{Data, DeriveInput, Fields, FieldsNamed, parse_quote};
 
+use crate::ets_params_attr::serde_skip_attrs;
 use crate::ets_union::derive_ets_union_impl;
 
 // ============================================================================
@@ -190,6 +191,7 @@ pub(crate) fn ets_union_impl(input: &DeriveInput) -> syn::Result<TokenStream2> {
     // to name `_pad_before_x` / `_pad_tail` explicitly, since Rust has no
     // functional-update syntax for enum variants. `Union::variant(field, ..)`
     // keeps call sites reading exactly as they did before the padding existed.
+    let serde_skip = serde_skip_attrs(&input.attrs);
     let mut constructors = Vec::new();
     let mut rewritten = data.clone();
     for (variant, end_ident) in rewritten.variants.iter_mut().zip(&variant_end_idents) {
@@ -228,7 +230,7 @@ pub(crate) fn ets_union_impl(input: &DeriveInput) -> syn::Result<TokenStream2> {
             // keeps the emitted shape uniform.
             padded.push(parse_quote! {
                 #[ets(skip)]
-                #[serde(skip)]
+                #(#serde_skip)*
                 #pad_name: [u8; #off_ident - #prev_end]
             });
             padded.push(field.clone());
@@ -236,7 +238,7 @@ pub(crate) fn ets_union_impl(input: &DeriveInput) -> syn::Result<TokenStream2> {
 
         padded.push(parse_quote! {
             #[ets(skip)]
-            #[serde(skip)]
+            #(#serde_skip)*
             _pad_tail: [u8; #total_ident - #end_ident]
         });
 

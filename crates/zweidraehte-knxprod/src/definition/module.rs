@@ -1225,7 +1225,7 @@ macro_rules! __define_module_params_struct {
             // guarantee as a hand-written one, without the macro here having to
             // reason about layout at all.
             #[::zweidraehte_ets_model::ets_params]
-            #[derive(Debug, Clone, Copy, ::serde::Serialize, ::serde::Deserialize)]
+            #[derive(Debug, Clone, Copy)]
             $vis struct [<$module_name Params>] {
                 $(
                     $(#[$p_attr])*

@@ -44,6 +44,50 @@ pub use zweidraehte_ets::ets_range_enum;
 pub use zweidraehte_ets::{ets_params, ets_union};
 
 // ============================================================================
+// Serde is optional
+// ============================================================================
+
+/// Proof that parameter types need no Serde derive.
+///
+/// The macros mark their generated fillers `#[serde(skip)]` only where the
+/// item derives `Serialize` or `Deserialize`, under the same `cfg_attr`
+/// predicate if it is conditional. Without a derive the helper attribute
+/// would be unknown and the item would not compile.
+///
+/// ```
+/// use zweidraehte_ets_model::{ets_params, ets_union};
+///
+/// #[ets_union]
+/// #[derive(Debug, Clone, Copy)]
+/// pub enum Choice {
+///     #[ets(default_variant, display = "a")]
+///     A { #[ets(display = "v")] v: u8 },
+///     #[ets(display = "b")]
+///     B { #[ets(display = "w")] w: u16 },
+/// }
+///
+/// #[ets_params]
+/// #[derive(Debug, Clone, Copy)]
+/// pub struct Params {
+///     #[ets(display = "Brightness")]
+///     pub brightness: u8,
+///     #[ets(display = "Choice", union)]
+///     pub choice: Choice,
+/// }
+///
+/// // A derive behind a predicate that never holds names no Serde at all.
+/// #[ets_params]
+/// #[derive(Debug, Clone, Copy)]
+/// #[cfg_attr(any(), derive(serde::Serialize))]
+/// pub struct Delays {
+///     #[ets(display = "Delay")]
+///     pub delay: u16,
+/// }
+/// ```
+#[allow(dead_code)]
+struct SerdeIsOptional;
+
+// ============================================================================
 // `#[ets(no_memory)]` — rejected combinations
 // ============================================================================
 //
@@ -59,11 +103,10 @@ pub use zweidraehte_ets::{ets_params, ets_union};
 /// is never downloaded.
 ///
 /// ```compile_fail
-/// use serde::{Deserialize, Serialize};
 /// use zweidraehte_ets_model::{ets_params, ets_union};
 ///
 /// #[ets_union]
-/// #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// #[derive(Debug, Clone, Copy)]
 /// pub enum Choice {
 ///     #[ets(display = "a")]
 ///     A { #[ets(display = "v")] v: u8 },
@@ -72,7 +115,7 @@ pub use zweidraehte_ets::{ets_params, ets_union};
 /// }
 ///
 /// #[ets_params]
-/// #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// #[derive(Debug, Clone, Copy)]
 /// pub struct Params {
 ///     // `union` + `no_memory` — must not compile.
 ///     #[ets(display = "Choice", union, no_memory)]
@@ -88,11 +131,10 @@ struct NoMemoryOnUnionIsRejected;
 /// device memory, so asking for both says nothing coherent.
 ///
 /// ```compile_fail
-/// use serde::{Deserialize, Serialize};
 /// use zweidraehte_ets_model::ets_params;
 ///
 /// #[ets_params]
-/// #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// #[derive(Debug, Clone, Copy)]
 /// pub struct Params {
 ///     // `skip` + `no_memory` — must not compile.
 ///     #[ets(no_memory, skip)]
@@ -108,11 +150,10 @@ struct NoMemoryWithSkipIsRejected;
 /// cannot be tool-only.
 ///
 /// ```compile_fail
-/// use serde::{Deserialize, Serialize};
 /// use zweidraehte_ets_model::ets_params;
 ///
 /// #[ets_params]
-/// #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// #[derive(Debug, Clone, Copy)]
 /// pub struct Params {
 ///     // `module` + `no_memory` — must not compile.
 ///     #[ets(no_memory, module = u8)]
@@ -132,11 +173,10 @@ struct NoMemoryOnModuleIsRejected;
 /// inline variants.
 ///
 /// ```compile_fail
-/// use serde::{Deserialize, Serialize};
 /// use zweidraehte_ets_model::ets_params;
 ///
 /// #[ets_params]
-/// #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// #[derive(Debug, Clone, Copy)]
 /// pub struct Params {
 ///     // Inline variants + `no_memory` and no `default` — must not compile.
 ///     #[ets(display = "Mode", no_memory, enum_variants("Off" => 0, "On" => 1))]

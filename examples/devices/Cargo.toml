@@ -16,7 +16,6 @@ zweidraehte-microdevice = { path = "../../crates/zweidraehte-microdevice", optio
 zweidraehte-util = { path = "../../crates/zweidraehte-util" }
 const-default = { workspace = true }
 zerocopy = { workspace = true }
-serde = { workspace = true }
 zweidraehte-knxprod = { path = "../../crates/zweidraehte-knxprod", optional = true }
 embassy-time = { workspace = true, optional = true }
 zweidraehte-ets-files = { version = "0.1.0", path = "../../crates/zweidraehte-ets-files", optional = true }

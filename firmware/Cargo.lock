@@ -3567,7 +3567,6 @@ version = "0.1.0"
 dependencies = [
  "const-default",
  "embassy-time",
- "serde",
  "zerocopy",
  "zweidraehte-device",
  "zweidraehte-ets-model",

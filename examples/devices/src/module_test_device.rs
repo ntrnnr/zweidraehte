@@ -226,7 +226,6 @@
 //! collisions from multiple `#[ets_com_objects]` invocations. Each derive
 //! generates its own `Index` type, so they need separate namespaces.
 
-use serde::{Deserialize, Serialize};
 use zerocopy::{Immutable, IntoBytes, KnownLayout};
 
 use zweidraehte_device::prelude::*;
@@ -372,9 +371,7 @@ zweidraehte_ets_model::ets_virtual_params! {
 pub const NUM_CHANNELS: usize = 4;
 
 /// Enable/Disable enum for channel activation.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, EtsEnum, Serialize, Deserialize, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, EtsEnum, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum ChannelEnable {
     #[default]
@@ -386,9 +383,7 @@ pub enum ChannelEnable {
 
 /// Icon selection enum - stored on device to select which icon to display in ETS.
 /// The default variant (Christmas = 1) is automatically used as the parameter default.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, EtsEnum, Serialize, Deserialize, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, EtsEnum, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum IconSelection {
     #[default]
@@ -425,7 +420,7 @@ pub enum IconSelection {
 /// let ch2_obj0 = DeviceParams::channel_object_index(2, 0); // = 3
 /// ```
 #[ets_params]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct DeviceParams {
     /// Enable channel 1
     #[ets(display = "Enable channel 1", ets_enum)]

@@ -9,8 +9,6 @@
 //! - 4-channel Logic unit
 //! - 87 Communication objects
 
-use serde::{Deserialize, Serialize};
-
 use zerocopy::{Immutable, IntoBytes, KnownLayout};
 use zweidraehte_device::prelude::*;
 use zweidraehte_ets_model::ets_range_enum;
@@ -57,9 +55,7 @@ pub struct MdtPushButtonLiteDevice;
 // ============================================================================
 
 /// GEboolEnableDisable - 1-bit enable/disable toggle
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum GEboolEnableDisable {
     #[default]
@@ -72,9 +68,7 @@ pub enum GEboolEnableDisable {
 /// ObjectType enum for send values mode - matches MDT's DPTType1Bit values
 /// Used as selector_param values for ComObjectRefs in send values mode
 /// Note: Switch is at value 10 (not 0) to match MDT's DPTType1Bit
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 #[ets(type_name = "ObjectType")]
 pub enum ObjectType {
@@ -109,9 +103,7 @@ pub enum ObjectType {
 }
 
 /// DptType enum for cases where Switch (10) is not an option
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum DptType {
     /// 2Bit DPT 2.001 Forcible control
@@ -142,9 +134,7 @@ pub enum DptType {
 }
 
 /// Zwangsfuehrung - Priority/Forcible control
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum Zwangsfuehrung {
     #[default]
@@ -159,9 +149,7 @@ pub enum Zwangsfuehrung {
 }
 
 /// LogicObjectType - Logic output object type
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum LogicObjectType {
     #[default]
@@ -176,9 +164,7 @@ pub enum LogicObjectType {
 }
 
 /// ExtInputLogicType - External logic input configuration
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum ExtInputLogicType {
     #[default]
@@ -195,9 +181,7 @@ pub enum ExtInputLogicType {
 }
 
 /// LogicButton - Button selection for logic inputs
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum LogicButton {
     #[default]
@@ -212,7 +196,7 @@ pub enum LogicButton {
 // SceneValue - Scene number selection (1-64)
 // Display shows 1-64, stored as 0-63 (DPT 17.001 format)
 ets_range_enum! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, KnownLayout, Immutable, IntoBytes)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, KnownLayout, Immutable, IntoBytes)]
     #[ets(type_name = "SceneValue")]
     pub enum SceneValue {
         range 0..64 => "Scene{}";
@@ -223,7 +207,7 @@ ets_range_enum! {
 // Select0to100Percent - Percentage selection (0-100%)
 // Maps percentage display to byte values using formula: round(percent * 2.55)
 ets_range_enum! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, KnownLayout, Immutable, IntoBytes)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, KnownLayout, Immutable, IntoBytes)]
     #[ets(type_name = "select0to100percent")]
     pub enum Select0to100Percent {
         range 0..=100 => percent_to_byte "P{}%";
@@ -232,9 +216,7 @@ ets_range_enum! {
 }
 
 /// GEDPT_Switch - Basic ON/OFF switch value
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[ets(type_name = "GEDPT_Switch")]
 #[repr(u8)]
 pub enum GedptSwitch {
@@ -247,9 +229,7 @@ pub enum GedptSwitch {
 
 /// ColourControl - RGB/HSV colour mode selector
 /// Used for colour control parameters (12 occurrences)
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum ColourControl {
     #[default]
@@ -261,9 +241,7 @@ pub enum ColourControl {
 
 /// PressedOnOff - Which value is sent when pressed
 /// Used for switch function configuration (8 occurrences)
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum PressedOnOff {
     #[default]
@@ -275,9 +253,7 @@ pub enum PressedOnOff {
 
 /// YesNo - Simple yes/no toggle
 /// Used for various confirmation parameters (4 occurrences)
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum YesNo {
     #[default]
@@ -288,9 +264,7 @@ pub enum YesNo {
 }
 
 /// TipOperationCount - Number of tip operations
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum TipOperationCount {
     #[default]
@@ -301,9 +275,7 @@ pub enum TipOperationCount {
 }
 
 /// ValueCount - Number of values/scenes
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum ValueCount {
     #[default]
@@ -316,9 +288,7 @@ pub enum ValueCount {
 }
 
 /// TimeForLongKeypress - Time duration for long keypress detection
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u16)]
 pub enum TimeForLongKeypress {
     #[ets(display = "basic setting")]
@@ -381,9 +351,7 @@ pub enum TimeForLongKeypress {
 }
 
 /// DelayTime1sTo60min - Delay time from 1 second to 60 minutes
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u16)]
 pub enum DelayTime1sTo60min {
     #[default]
@@ -452,9 +420,7 @@ pub enum DelayTime1sTo60min {
 }
 
 /// SceneToggleDelayTime - Delay time for scene toggling (0-10 seconds)
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u16)]
 pub enum SceneToggleDelayTime {
     #[default]
@@ -485,9 +451,7 @@ pub enum SceneToggleDelayTime {
 }
 
 /// ExtraLongKeypressTime - Time for extra long keypress (no basic setting option)
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u16)]
 pub enum ExtraLongKeypressTime {
     #[ets(display = "0,1 s")]
@@ -548,9 +512,7 @@ pub enum ExtraLongKeypressTime {
 }
 
 /// SendingCondition - When to send logic output
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum SendingCondition {
     #[ets(display = "not automatic")]
@@ -567,9 +529,7 @@ pub enum SendingCondition {
 }
 
 /// NoYes - No/Yes toggle (different from YesNo)
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum NoYes {
     #[default]
@@ -580,9 +540,7 @@ pub enum NoYes {
 }
 
 /// ForcibleControlValue - 2-bit forcible control value (used in unions)
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum ForcibleControlValue {
     #[default]
@@ -597,9 +555,7 @@ pub enum ForcibleControlValue {
 }
 
 /// ReactionTime - Reaction time on keypress
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum ReactionTime {
     #[default]
@@ -612,9 +568,7 @@ pub enum ReactionTime {
 }
 
 /// CyclicSendInterval - Cyclic sending interval
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum CyclicSendInterval {
     #[default]
@@ -641,9 +595,7 @@ pub enum CyclicSendInterval {
 }
 
 /// RequestNoRequest - Request/No request toggle
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum RequestNoRequest {
     #[ets(display = "no request")]
@@ -654,9 +606,7 @@ pub enum RequestNoRequest {
 }
 
 /// ButtonsType - Button 1/2 function type
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum ButtonsType {
     #[ets(display = "not active")]
@@ -671,9 +621,7 @@ pub enum ButtonsType {
 }
 
 /// ButtonFunction - Main button function mode
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u16)]
 pub enum ButtonFunction {
     #[ets(display = "not active")]
@@ -694,9 +642,7 @@ pub enum ButtonFunction {
 }
 
 /// SwitchSubfunction - Switch subfunction type
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u16)]
 pub enum SwitchSubfunction {
     #[ets(display = "switch")]
@@ -709,9 +655,7 @@ pub enum SwitchSubfunction {
 }
 
 /// LogicType - Logic channel type
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum LogicType {
     #[ets(display = "not active")]
@@ -726,9 +670,7 @@ pub enum LogicType {
 }
 
 /// SlapObjectType - Slap button object type selector
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum SlapObjectType {
     #[default]
@@ -757,9 +699,7 @@ pub enum SlapObjectType {
 }
 
 /// LogicOutputType - Logic output object type selector
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum LogicOutputType {
     #[default]
@@ -774,9 +714,7 @@ pub enum LogicOutputType {
 }
 
 /// ButtonValueFunction - Button value function mode
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum ButtonValueFunction {
     #[default]
@@ -791,9 +729,7 @@ pub enum ButtonValueFunction {
 }
 
 /// SpecialFunction - Button special function selector
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum SpecialFunction {
     #[default]
@@ -804,9 +740,7 @@ pub enum SpecialFunction {
 }
 
 /// BlindsOperationFunction - Operation function for blinds
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum BlindsOperationFunction {
     #[default]
@@ -817,9 +751,7 @@ pub enum BlindsOperationFunction {
 }
 
 /// TipOutputObjects - Tip output objects mode
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum TipOutputObjects {
     #[default]
@@ -830,9 +762,7 @@ pub enum TipOutputObjects {
 }
 
 /// SlapCleaningMode - Slap cleaning function mode
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum SlapCleaningMode {
     #[default]
@@ -845,9 +775,7 @@ pub enum SlapCleaningMode {
 }
 
 /// TwoButtonValueFunction - Two-button value function mode
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum TwoButtonValueFunction {
     #[default]
@@ -860,9 +788,7 @@ pub enum TwoButtonValueFunction {
 }
 
 /// GroupSendOption - Group send option for two-button mode
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum GroupSendOption {
     #[default]
@@ -875,9 +801,7 @@ pub enum GroupSendOption {
 }
 
 /// LongAction - Action for long keypress
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum LongAction {
     #[default]
@@ -894,9 +818,7 @@ pub enum LongAction {
 }
 
 /// ShortAction - Action for short keypress in SwitchSendValuesShortLong mode
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u8)]
 pub enum ShortAction {
     #[default]
@@ -913,9 +835,7 @@ pub enum ShortAction {
 }
 
 /// TwoButtonFunction - Two-button function selector
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u16)]
 pub enum TwoButtonFunction {
     #[default]
@@ -932,9 +852,7 @@ pub enum TwoButtonFunction {
 }
 
 /// ButtonAssignment - Button assignment for two-button mode
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Serialize, Deserialize, Default, KnownLayout, Immutable, IntoBytes,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, Default, KnownLayout, Immutable, IntoBytes)]
 #[repr(u16)]
 pub enum ButtonAssignment {
     #[default]
@@ -951,7 +869,7 @@ pub enum ButtonAssignment {
 /// SubTypeH Union (8-bit) - Number of tip-operations or values
 /// Used for multi-tip and toggle value modes
 #[ets_union]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub enum SubTypeHUnion {
     /// Number of tip-operations for Multi-tip mode (2 or 3 operations)
     /// MDT: TipValueCount enum - Value=1 means "2 operations", Value=2 means "3 operations"
@@ -974,7 +892,7 @@ pub enum SubTypeHUnion {
 /// This union allows the same memory to be interpreted as different value types
 /// Discriminant values MUST match ObjectType enum for choose/when to work correctly!
 #[ets_union]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub enum ButtonValueUnion {
     /// Switch value (ON/OFF) - matches ObjectType::Switch = 0 (button_object_type "1Bit")
     #[ets(default_variant, display = "Switch")]
@@ -1073,7 +991,7 @@ pub enum ButtonValueUnion {
 
 /// Time Duration Union (16-bit) - Various time values
 #[ets_union]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub enum TimeDurationUnion {
     /// Time for long keypress (with "basic setting" option) - TimeforLongSwitchGroup0-30s
     #[ets(default_variant, display = "Long keypress time")]
@@ -1120,7 +1038,7 @@ pub enum TimeDurationUnion {
 
 /// Extra Long Values Union (16-bit) - Values for extra long keypress
 #[ets_union]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub enum ExtraLongValueUnion {
     /// Switch value
     #[ets(default_variant, display = "Switch")]
@@ -1170,7 +1088,7 @@ pub enum ExtraLongValueUnion {
 /// Send Condition Union (8-bit) - Condition for sending logic output
 /// Used for logic channel configuration - determines when output is sent
 #[ets_union]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub enum SendConditionUnion {
     /// Standard send condition with enum selection
     #[ets(default_variant, display = "Send condition")]
@@ -1190,7 +1108,7 @@ pub enum SendConditionUnion {
 /// Logic Value To Send Union (8-bit) - Value type for logic output
 /// Used for logic channel "send value when pressed" mode
 #[ets_union]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub enum LogicValueUnion {
     /// Switch value (Yes/No)
     #[ets(display = "    Switch")]
@@ -2486,7 +2404,7 @@ pub mod comm_objs {
 /// If you reorder or resize fields, re-derive the hole positions; `IntoBytes`
 /// refuses to compile if you get it wrong, which is the point.
 #[ets_params]
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct MdtParams {
     /// Startup time in seconds (2-240), default 2s
     #[ets(display = "Startup time", suffix = "s", default = 2)]
