@@ -65,6 +65,11 @@ pub enum KeyStoreError {
     Malformed(String),
     #[error("key-material persistence failed: {0}")]
     Persistence(String),
+    /// The new key file replaced the old one, but a step after the
+    /// replacement failed, so whether it is private and survives a crash
+    /// is unknown. The store holds the new contents, as the file does.
+    #[error("key-material persistence is uncertain: {0}")]
+    PersistenceUncertain(String),
 }
 
 // Storage callers retain their existing error vocabulary; the shared value
@@ -237,6 +242,8 @@ impl ProjectKeyStore {
         document["version"] = value(1);
         document["state_id"] = value(state_id);
         let original = document.to_string();
+        // On `PersistenceUncertain` the file exists; the caller can open
+        // it, while a second `create` refuses to replace it.
         atomic_replace(&path, &original)?;
 
         Ok(Self { path, original, document })
@@ -654,11 +661,21 @@ impl ProjectKeyStore {
         }
 
         let rendered = document.to_string();
-        atomic_replace(&self.path, &rendered)?;
+        let replaced = atomic_replace(&self.path, &rendered);
+
+        // Once the new file is in place the store must follow it, even if
+        // a later step failed: keeping the old contents would make the
+        // next write see a file that "changed after it was opened" and
+        // refuse it.
+        if let Err(error) = &replaced
+            && !matches!(error, KeyStoreError::PersistenceUncertain(_))
+        {
+            return replaced;
+        }
         self.original = rendered;
         self.document = document;
 
-        Ok(())
+        replaced
     }
 }
 
@@ -1283,14 +1300,30 @@ fn atomic_replace(path: &Path, contents: &str) -> Result<(), KeyStoreError> {
     let mut file = options
         .open(&temporary)
         .map_err(|error| KeyStoreError::Persistence(format!("cannot create {}: {error}", temporary.display())))?;
-    file.write_all(contents.as_bytes())
+    // Until the rename, a failure leaves the old file as it was. The
+    // temporary file then holds key material nobody will read, so it is
+    // removed rather than left beside the store.
+    let written = file
+        .write_all(contents.as_bytes())
         .and_then(|()| file.sync_all())
-        .map_err(|error| KeyStoreError::Persistence(format!("cannot write {}: {error}", temporary.display())))?;
-    fs::rename(&temporary, path)
-        .map_err(|error| KeyStoreError::Persistence(format!("cannot replace {}: {error}", path.display())))?;
-    enforce_private_permissions(path)?;
+        .map_err(|error| format!("cannot write {}: {error}", temporary.display()))
+        .and_then(|()| {
+            fs::rename(&temporary, path).map_err(|error| format!("cannot replace {}: {error}", path.display()))
+        });
+    if let Err(message) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(KeyStoreError::Persistence(message));
+    }
+
+    // From here on the new file is in place. A failure no longer means
+    // the old contents are still there, so it is reported as uncertain
+    // rather than as a failed write.
+    let uncertain = |error: KeyStoreError| {
+        KeyStoreError::PersistenceUncertain(format!("{} was replaced, but {error}", path.display()))
+    };
+    enforce_private_permissions(path).map_err(uncertain)?;
     FileSync::sync_directory(parent)
-        .map_err(|error| KeyStoreError::Persistence(format!("cannot sync {}: {error}", parent.display())))?;
+        .map_err(|error| uncertain(KeyStoreError::Persistence(format!("cannot sync {}: {error}", parent.display()))))?;
     Ok(())
 }
 
@@ -1331,8 +1364,20 @@ fn enforce_private_permissions(_path: &Path) -> Result<(), KeyStoreError> {
 
 struct FileSync;
 
+#[cfg(test)]
+thread_local! {
+    /// Makes the next directory sync on this thread fail, so that tests can
+    /// reach the failure after a replacement, which no real file system
+    /// produces on demand.
+    static FAIL_NEXT_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl FileSync {
     fn sync_directory(path: &Path) -> std::io::Result<()> {
+        #[cfg(test)]
+        if FAIL_NEXT_DIRECTORY_SYNC.with(|fail| fail.replace(false)) {
+            return Err(std::io::Error::other("injected directory sync failure"));
+        }
         std::fs::File::open(path)?.sync_all()
     }
 }
@@ -1564,6 +1609,32 @@ mod tests {
         for id in ids {
             assert!(reopened.read(&id, None).is_err(), "a default read must not return non-active {id:?}");
         }
+    }
+
+    #[test]
+    fn a_failure_after_the_replacement_is_uncertain_and_the_store_follows_the_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("keys.toml");
+        let mut document = ProjectKeyStore::create(&path, "state").expect("key store creates");
+        let mut store = ProjectKeys::new(&mut document);
+
+        FAIL_NEXT_DIRECTORY_SYNC.with(|fail| fail.set(true));
+        let outcome = store.put_device_tool_key("button", "00112233445566778899AABBCCDDEEFF", KeyOrigin::Manual);
+        assert!(matches!(outcome, Err(KeyStoreError::PersistenceUncertain(_))), "{outcome:?}");
+
+        // The file holds the new key, and the store agrees with it, so the
+        // next write is accepted rather than refused as a concurrent change.
+        assert!(fs::read_to_string(&path).expect("key file reads").contains("00112233445566778899AABBCCDDEEFF"));
+        store
+            .put_device_tool_key("dimmer", "FFEEDDCCBBAA99887766554433221100", KeyOrigin::Manual)
+            .expect("the next write persists");
+
+        // No temporary file is left beside the store.
+        let names: Vec<_> = fs::read_dir(directory.path())
+            .expect("directory lists")
+            .map(|entry| entry.expect("entry reads").file_name())
+            .collect();
+        assert_eq!(names, ["keys.toml"]);
     }
 
     #[cfg(unix)]
