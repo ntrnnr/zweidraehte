@@ -330,7 +330,9 @@ fn download_and_cache_master_data(version: u16) -> Result<String, MasterDataErro
 }
 
 /// Keep cache lookup and storage together so every caller uses the same
-/// versioned name. A failed download must never become a cached document.
+/// versioned name. A failed download must never become a cached document,
+/// and neither may a document that is not the generation asked for: once
+/// cached, it would be read in place of a download for good.
 #[cfg(feature = "master-data-download")]
 fn resolve_cached_master_data(
     version: u16,
@@ -356,18 +358,60 @@ fn resolve_cached_master_data(
     log::info!("Downloading knx_master.xml from {}", url);
     let content = fetch(&url)?;
 
-    // Cache for future use
+    // The server can answer with something other than the catalog, such as
+    // an error page, or with another generation. Parse the download and
+    // check its namespace before it is cached or handed on. This parses
+    // only on a download; a cached document is validated when it loads.
+    let document: MasterData = content.parse()?;
+    validate_document(&document, &MasterDataOrigin::VersionedResolver(version))?;
+
+    // Caching is an optimisation, so a failure to cache is logged and the
+    // download still returned.
     if let Some(cache_dir) = cache_dir {
-        let _ = fs::create_dir_all(cache_dir);
-        let cache_path = cache_dir.join(&cache_filename);
-        if let Err(e) = fs::write(&cache_path, &content) {
-            log::warn!("Failed to cache {}: {}", cache_filename, e);
-        } else {
-            log::info!("Cached {} to {:?}", cache_filename, cache_path);
+        match publish_cache_file(cache_dir, &cache_filename, &content) {
+            Ok(cache_path) => log::info!("Cached {} to {:?}", cache_filename, cache_path),
+            Err(e) => log::warn!("Failed to cache {}: {}", cache_filename, e),
         }
     }
 
     Ok(content)
+}
+
+/// Write a cache file so that readers see either no file or the whole of
+/// it: the content goes to a temporary file in the same directory, is
+/// flushed to disk, and is then renamed over the cache name. A process
+/// that stops midway leaves at most a stray temporary file, never a
+/// truncated document under the cache name.
+#[cfg(feature = "master-data-download")]
+fn publish_cache_file(cache_dir: &Path, cache_filename: &str, content: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // The process id keeps concurrent processes apart, the counter
+    // concurrent threads of this one.
+    static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+    fs::create_dir_all(cache_dir)?;
+    let cache_path = cache_dir.join(cache_filename);
+    let temporary = cache_dir.join(format!(
+        ".{cache_filename}.{}.{}.tmp",
+        std::process::id(),
+        NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(content.as_bytes()).and_then(|()| file.sync_all()))
+        .and_then(|()| fs::rename(&temporary, &cache_path));
+    if let Err(error) = written {
+        // The temporary file is ours and holds nothing anyone reads.
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+
+    Ok(cache_path)
 }
 
 /// Get the cache directory for KNX data.
@@ -599,7 +643,7 @@ mod tests {
     #[test]
     fn absent_generation_is_fetched_once_and_reused_from_its_versioned_cache() {
         let directory = tempfile::tempdir().expect("temporary cache");
-        let xml = r#"<KNX xmlns="http://knx.org/xml/project/11"/>"#;
+        let xml = r#"<KNX xmlns="http://knx.org/xml/project/11"><MasterData Id="MD" Version="7"/></KNX>"#;
 
         let downloaded = resolve_cached_master_data(11, Some(directory.path()), |url| {
             assert_eq!(url, "https://update.knx.org/data/XML/project-11/knx_master.xml");
@@ -633,6 +677,23 @@ mod tests {
 
         assert!(result.is_err());
         assert!(!directory.path().join("knx_master_v11.xml").exists());
+    }
+
+    #[cfg(feature = "master-data-download")]
+    #[test]
+    fn a_download_of_another_generation_or_no_catalog_is_not_cached() {
+        let directory = tempfile::tempdir().expect("temporary cache");
+
+        let other_generation = resolve_cached_master_data(11, Some(directory.path()), |_| Ok(XML.to_owned()));
+        assert!(matches!(other_generation, Err(MasterDataError::SchemaMismatch { expected: 11, actual: 23 })));
+
+        let error_page = resolve_cached_master_data(11, Some(directory.path()), |_| {
+            Ok("<html><body>Service unavailable</body></html>".to_owned())
+        });
+        assert!(error_page.is_err());
+
+        // Neither left a cache file, nor a temporary file behind.
+        assert_eq!(fs::read_dir(directory.path()).expect("cache directory lists").count(), 0);
     }
 
     /// The cache directory is platform-dependent and may legitimately
