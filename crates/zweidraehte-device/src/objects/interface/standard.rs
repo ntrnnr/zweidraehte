@@ -750,10 +750,19 @@ impl<'a, T: HasLoadStateMachine, S: TableObjectSpec> TableInterfaceObject<'a, T,
     ///  - PID 5 PID_LOAD_STATE_CONTROL: declared with `wl=1` rather
     ///    than the recommended `wl=3` (07B0h/17B0h `3/(3)`, 57B0h `3/3`).
     ///    Annex A levels are recommended defaults: the legend (06 Profiles
-    ///    A.1.2.1 Table 3) allows write level 0 or 1 for both `m/(n)` and
-    ///    `m/n` entries. The vendor Load State Machines template case 2.6
-    ///    ("Test without access rights") needs it: it keys every level
-    ///    and expects an unauthorised connection to be refused.
+    ///    A.1.2.1 Table 3) allows any write level, 0 to 3, for both
+    ///    `m/(n)` and `m/n` entries. The level is a choice, and the reason
+    ///    to restrict it is that this property is the only gate on the
+    ///    tables: PID_TABLE below is writable at level 3, but only while
+    ///    the load state machine is loading. At the recommended level an
+    ///    unauthorised connection could unload and rewrite them.
+    ///    Refusing such a connection, which keys of every level put at
+    ///    level 3, only needs a level of 2 or less; that is what the
+    ///    handwritten case L-2.6 checks. Level 1 additionally keeps a
+    ///    level 2 key from loading, which nothing requires. System 7's
+    ///    table object uses 2.
+    // TODO: decide between 1 and 2 once a product or a tool's behaviour
+    //       shows which one loads in practice.
     ///  - PID 5 and PID 23 PID_TABLE carry `3FF/04C`
     ///    ([`OPEN_OFF_TOOL_WRITES_ON`](AccessPolicy::OPEN_OFF_TOOL_WRITES_ON))
     ///    rather than AN193's `3FF/0CC`: 03/05/01 §4.16.2, §4.17.2 and
