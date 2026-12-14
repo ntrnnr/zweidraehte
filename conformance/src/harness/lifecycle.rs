@@ -63,6 +63,12 @@ use crate::logger::{self, LogEntry};
 /// legitimately have slightly different modification times.
 const SAME_BUILD_GRACE: Duration = Duration::from_secs(60);
 
+/// How long a step may take to answer with its `StepComplete`. The DUT
+/// answers as soon as its stack has gone quiet, a few milliseconds after
+/// the command, so this only bounds a lost or never-sent reply: without
+/// it, such a step would hang the whole run instead of failing its case.
+const STEP_COMPLETE_TIMEOUT: Duration = Duration::from_secs(10);
+
 // ============================================================================
 // Concurrency primitive
 // ============================================================================
@@ -591,9 +597,21 @@ impl ChildLifecycle {
     /// `StepComplete`, we do one extra short poll for a follow-up
     /// message to catch the `Exiting` and drive the lifecycle
     /// transition inline.
+    ///
+    /// A `StepComplete` that has not arrived within
+    /// [`STEP_COMPLETE_TIMEOUT`] fails the step with
+    /// [`io::ErrorKind::TimedOut`] and kills the DUT. Its state is
+    /// unknown by then, and a late `StepComplete` would otherwise be read
+    /// as the reply to the next step; the next step respawns it.
     async fn read_until_step_complete(&mut self, want_seq: u32) -> io::Result<usize> {
         let mut appended = 0;
         let mut got_step_complete = false;
+
+        // One deadline for the whole step rather than one per read, so
+        // that log messages and unsolicited frames cannot keep extending
+        // the wait.
+        let step_deadline = Timer::after(STEP_COMPLETE_TIMEOUT);
+        let mut step_deadline = std::pin::pin!(step_deadline);
 
         loop {
             let socket = match self.state.socket() {
@@ -612,16 +630,26 @@ impl ChildLifecycle {
             // dead time to every inject and push the runner's
             // inject cadence past the DUT's 60 ms TL ACK window —
             // triggering spurious retransmissions.
-            let msg = if got_step_complete {
+            let read = if got_step_complete {
                 let deadline = Timer::after(Duration::from_millis(2));
                 let mut deadline = std::pin::pin!(deadline);
 
-                match read_before(socket, deadline.as_mut()).await {
-                    Some(r) => r?,
-                    None => return Ok(appended),
-                }
+                read_before(socket, deadline.as_mut()).await
             } else {
-                socket.read().await?
+                read_before(socket, step_deadline.as_mut()).await
+            };
+
+            let msg = match read {
+                Some(r) => r?,
+                None if got_step_complete => return Ok(appended),
+                None => {
+                    self.kill().await;
+
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("no StepComplete for step {want_seq} within {STEP_COMPLETE_TIMEOUT:?}"),
+                    ));
+                }
             };
 
             match msg {
