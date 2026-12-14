@@ -16,7 +16,7 @@
 
 use const_default::ConstDefault;
 
-use zerocopy::{Immutable, IntoBytes, KnownLayout};
+use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 use zweidraehte_ets_model::{EtsEnum, ets_params, ets_range_enum, ets_union};
 
 // ============================================================================
@@ -24,7 +24,7 @@ use zweidraehte_ets_model::{EtsEnum, ets_params, ets_range_enum, ets_union};
 // ============================================================================
 
 /// Debounce time for button inputs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, KnownLayout, Immutable, IntoBytes)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, KnownLayout, Immutable, IntoBytes, TryFromBytes)]
 #[repr(u8)]
 pub enum DebounceTime {
     #[ets(display = "20 ms")]
@@ -61,7 +61,7 @@ impl DebounceTime {
 }
 
 /// Threshold for distinguishing short from long button presses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, KnownLayout, Immutable, IntoBytes)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, KnownLayout, Immutable, IntoBytes, TryFromBytes)]
 #[repr(u8)]
 pub enum LongPressTime {
     #[ets(display = "300 ms")]
@@ -105,7 +105,7 @@ impl LongPressTime {
 ///
 /// In 2-function mode, each button has its own independent function
 /// configuration and comm objects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, KnownLayout, Immutable, IntoBytes)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, KnownLayout, Immutable, IntoBytes, TryFromBytes)]
 #[repr(u8)]
 pub enum ButtonsMode {
     #[ets(display = "1-function")]
@@ -122,7 +122,7 @@ impl ConstDefault for ButtonsMode {
 ///
 /// Controls which physical button maps to which logical direction.
 /// Only visible in the ETS UI when `buttons_mode` is `OneFunction`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, KnownLayout, Immutable, IntoBytes)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, KnownLayout, Immutable, IntoBytes, TryFromBytes)]
 #[repr(u8)]
 pub enum RockerDirection {
     #[ets(display = "Top = ON / Up / Brighter")]
@@ -139,7 +139,7 @@ impl ConstDefault for RockerDirection {
 ///
 /// In 1-function Switch mode, the action is always fixed on/off based
 /// on which physical button is pressed, so this parameter is hidden.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, KnownLayout, Immutable, IntoBytes)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EtsEnum, KnownLayout, Immutable, IntoBytes, TryFromBytes)]
 #[repr(u8)]
 pub enum SwitchAction {
     /// Invert the last known state (requires status feedback object)
@@ -161,7 +161,7 @@ impl ConstDefault for SwitchAction {
 // Stored as 0–63 internally, matching DPT 17.001 wire format.
 // Displayed as "1" through "64" in the ETS dropdown.
 ets_range_enum! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, KnownLayout, Immutable, IntoBytes)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, KnownLayout, Immutable, IntoBytes, TryFromBytes)]
     #[ets(type_name = "SceneNumber")]
     pub enum SceneNumber {
         range 0..64 => "Scene{}";
@@ -189,7 +189,7 @@ ets_range_enum! {
 /// - **Scene**: short press recalls a scene, long press stores it.
 ///   Scene number is configurable.
 #[ets_union]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, TryFromBytes)]
 pub enum ButtonConfig {
     /// Switch on/off
     #[ets(default_variant, display = "Switch")]
@@ -247,7 +247,7 @@ zweidraehte_ets_model::ets_virtual_params! {
 /// In 2-function mode, each button has its own independent `ButtonConfig`.
 /// The `rocker_direction` parameter is hidden.
 #[ets_params]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, TryFromBytes)]
 pub struct LightSwitchParams {
     /// Button input debounce time (applies to both buttons)
     #[ets(display = "Debounce time", ets_enum)]

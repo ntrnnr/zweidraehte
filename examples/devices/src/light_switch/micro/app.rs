@@ -1,5 +1,6 @@
 //! Polled light-switch application and micro-stack adapter.
 
+use zerocopy::TryFromBytes;
 use zweidraehte_microdevice::co_flags;
 use zweidraehte_microdevice::device::Microdevice;
 use zweidraehte_microdevice::family::MicroDeviceFamily;
@@ -17,16 +18,20 @@ const fn asap(index: Index) -> u8 {
     index as u8
 }
 
-/// Read the parameter block directly from the EEPROM image ETS writes.
+/// Read the parameter block from the EEPROM image the download writes.
 ///
-/// An undersized image is a family-wiring error; defaults keep that error from
-/// turning into an out-of-bounds read. Every field accepts all bit patterns
-/// the product database can produce.
+/// The bytes are decoded and checked, not reinterpreted: the enum fields
+/// accept only their listed values, while the EEPROM can hold any byte, for
+/// example an erased cell or a value of a later product version. Bytes that
+/// are not a valid parameter block, and an image too short to hold one,
+/// leave the device on its default parameters. A short image is a
+/// family-wiring error; the defaults keep it from becoming an out-of-bounds
+/// read.
 fn read_params(eeprom: &[u8], offset: usize) -> LightSwitchParams {
-    match eeprom.get(offset..offset + core::mem::size_of::<LightSwitchParams>()) {
-        Some(bytes) => unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const LightSwitchParams) },
-        None => const_default::ConstDefault::DEFAULT,
-    }
+    eeprom
+        .get(offset..offset + core::mem::size_of::<LightSwitchParams>())
+        .and_then(|bytes| LightSwitchParams::try_read_from_bytes(bytes).ok())
+        .unwrap_or(const_default::ConstDefault::DEFAULT)
 }
 
 /// Two polled buttons and their persistent behavior state.
@@ -145,5 +150,27 @@ mod tests {
         assert_eq!(params.debounce_time.as_ms(), 50);
         assert_eq!(params.long_press_time.as_ms(), 500);
         assert!(matches!(params.button1_config, ButtonConfig::Switch { .. }));
+    }
+
+    #[test]
+    fn a_parameter_block_with_an_unlisted_value_leaves_the_defaults() {
+        // A valid block that differs from the defaults is read as written:
+        // 150 ms debounce, 1 s long press, button 2 recalling scene 5.
+        let valid = [4, 3, 1, 0, 0, 0, 3, 4];
+        let params = read_params(&valid, 0);
+        assert_eq!(params.debounce_time.as_ms(), 150);
+        assert_eq!(params.long_press_time.as_ms(), 1000);
+        assert!(matches!(params.button2_config, ButtonConfig::Scene { .. }));
+
+        // An erased debounce cell, an unknown button function and a scene
+        // number past 64 each make the block invalid, so the defaults
+        // apply instead of an enum holding a value it cannot have.
+        for (index, value) in [(0, 0xFF), (6, 4), (7, 0x40)] {
+            let mut invalid = valid;
+            invalid[index] = value;
+            let params = read_params(&invalid, 0);
+            assert_eq!(params.debounce_time.as_ms(), 50, "byte {index} = {value:#04X}");
+            assert!(matches!(params.button2_config, ButtonConfig::Switch { .. }), "byte {index} = {value:#04X}");
+        }
     }
 }
