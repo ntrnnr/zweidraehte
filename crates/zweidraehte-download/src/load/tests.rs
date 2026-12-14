@@ -314,6 +314,8 @@ struct Fake {
     sending: u16,
     /// Whether the device answers no extended memory service.
     no_extended_memory: bool,
+    /// Whether the device refuses a master reset.
+    refuses_master_reset: bool,
     /// Every wait the task asked for, in milliseconds.
     delays: Vec<u32>,
     /// The individual address the tool's interface sends from.
@@ -353,6 +355,7 @@ impl Fake {
             passes: None,
             sending: 15,
             no_extended_memory: false,
+            refuses_master_reset: false,
             delays: Vec::new(),
             interface_address: None,
             direct: false,
@@ -650,6 +653,10 @@ impl DeviceManagement for Fake {
 
     async fn master_reset(&mut self, erase_code: u8, _channel: u8) -> AccessResult<u16> {
         self.calls.push(format!("master reset {erase_code}"));
+
+        if self.refuses_master_reset {
+            return Err(AccessError::new(AccessErrorKind::Failed, "the device refuses the reset"));
+        }
 
         // A factory reset (erase code 2, or 7 keeping the address) returns
         // the device to its FDSK; a confirmed restart (1) keeps its key.
@@ -4505,6 +4512,22 @@ fn load_coupler(running: u8) -> Fake {
 
 /// The same under `mask` in place of the fixture's coupler mask.
 fn load_coupler_of_mask(mask: u16, running: u8) -> Fake {
+    let (target, outcome) = load_coupler_with(mask, running, "", DownloadOptions::APPLICATION, Fake::new(mask));
+    outcome.result.expect("the coupler downloads");
+
+    target
+}
+
+/// Load the secure-capable coupler of `mask`, whose router object reports
+/// coupler type `running`, into `target` with `options`. `resources` adds
+/// resources to the mask.
+fn load_coupler_with(
+    mask: u16,
+    running: u8,
+    resources: &str,
+    options: DownloadOptions,
+    mut target: Fake,
+) -> (Fake, LoadOutcome) {
     let of_mask = |xml: &str| {
         as_coupler(xml)
             .replace("MV-0920", &format!("MV-{mask:04X}"))
@@ -4513,7 +4536,7 @@ fn load_coupler_of_mask(mask: u16, running: u8) -> Fake {
     let catalog: Arc<MasterData> = Arc::new(
         of_mask(MASTER_DATA)
             .replace("{features}", "")
-            .replace("{resources}", "")
+            .replace("{resources}", resources)
             .parse()
             .expect("fixture Master Data parses"),
     );
@@ -4530,7 +4553,6 @@ fn load_coupler_of_mask(mask: u16, running: u8) -> Fake {
         ResolvedKeyMaterial::default(),
     )
     .expect("fixture device normalizes");
-    let mut target = Fake::new(mask);
     target.properties.insert((0, 1), vec![0, 0]);
     target.properties.insert((1, 1), vec![0, 6]);
     target.properties.insert((1, 59), vec![running]);
@@ -4538,18 +4560,22 @@ fn load_coupler_of_mask(mask: u16, running: u8) -> Fake {
     let request = LoadRequest {
         device: &configured,
         master_data: &catalog,
-        options: DownloadOptions::APPLICATION,
+        options,
         access_key: None,
         local: Domain::new(Medium::Tp1, None),
         path: &DIRECT,
         ip_routing: false,
         local_address: None,
     };
-    block_on(load_device(&mut target, &mut NoNetwork, request, DeviceProgrammingState::default(), &mut NoCallbacks))
-        .result
-        .expect("the coupler downloads");
+    let outcome = block_on(load_device(
+        &mut target,
+        &mut NoNetwork,
+        request,
+        DeviceProgrammingState::default(),
+        &mut NoCallbacks,
+    ));
 
-    target
+    (target, outcome)
 }
 
 #[test]
@@ -4565,6 +4591,24 @@ fn a_coupler_running_as_another_coupler_type_is_reset_before_the_download() {
     let target = load_coupler(1);
     let calls = reconciliation(&target);
     assert_eq!(calls[calls.len() - check.len() - 1..], [&check[..], &["disconnect"]].concat());
+}
+
+/// A partial download of a coupler that runs as another coupler type
+/// becomes a full one only where the reset happened. A device that refuses
+/// the reset still holds its program, so the partial download goes on.
+#[test]
+fn a_coupler_that_refuses_the_reset_is_loaded_as_asked() {
+    for refuses in [false, true] {
+        let mut target = holding(1, PROGRAM);
+        target.descriptor = 0x0920;
+        target.refuses_master_reset = refuses;
+
+        let (target, outcome) = load_coupler_with(0x0920, 0, PARTIAL_RESOURCES, DownloadOptions::parameters(), target);
+        outcome.result.expect("the coupler downloads");
+
+        assert!(target.calls.iter().any(|call| call == "master reset 7"));
+        assert_eq!(outcome.state.communication_part_loaded, !refuses, "refuses={refuses}");
+    }
 }
 
 /// A KNXnet/IP router has KNX/IP on its other side, so at a device

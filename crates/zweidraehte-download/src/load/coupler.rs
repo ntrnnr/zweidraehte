@@ -110,13 +110,24 @@ impl<D: ToolAccess> DeviceLink<'_, D> {
 
         let mismatch = matches!(running, Ok(ref running) if running.first() != Some(&expected));
 
-        if mismatch && let Ok(seconds) = device.master_reset(FACTORY_RESET_KEEP_ADDRESS, 0).await {
-            // Wait out the restart it announces, twice over, before the
-            // download connects again.
-            device.delay(u32::from(seconds) * 2 * 1000).await;
-        }
+        // Only a reset that happened erased the device. Where the device
+        // refuses it, it still holds what it held, so the download goes on
+        // as it was asked for, as the module documentation says.
+        let reset = if mismatch {
+            match device.master_reset(FACTORY_RESET_KEEP_ADDRESS, 0).await {
+                Ok(seconds) => {
+                    // Wait out the restart it announces, twice over, before
+                    // the download connects again.
+                    device.delay(u32::from(seconds) * 2 * 1000).await;
+                    true
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
 
         let _ = device.disconnect().await;
-        mismatch
+        reset
     }
 }
