@@ -833,8 +833,7 @@ mod tests {
     fn system_broadcast_requires_sbc_only_for_secure_data() {
         let device = TestContext::new(false, EthernetAddress([1, 2, 3, 4, 5, 6]));
         device.set_max_apdu_length(64);
-        let indications = Channel::<NoopRawMutex, _, 1>::new();
-        let context = ServerContext::new(&device, indications.dyn_sender(), &[], None, 0);
+        let context = ServerContext::new(&device, &[], None, 0);
         let mut server = RoutingServer::new(Ipv4Addr::new(224, 0, 23, 12), 3671);
 
         // The IP service is authoritative. Exercise both cEMI control-flag
@@ -910,8 +909,7 @@ mod tests {
     fn truncated_cemi_is_dropped_without_reaching_the_network_layer() {
         let device = TestContext::new(false, EthernetAddress([1, 2, 3, 4, 5, 6]));
         device.set_max_apdu_length(64);
-        let indications = Channel::<NoopRawMutex, _, 1>::new();
-        let context = ServerContext::new(&device, indications.dyn_sender(), &[], None, 0);
+        let context = ServerContext::new(&device, &[], None, 0);
         let mut server = RoutingServer::new(Ipv4Addr::new(224, 0, 23, 12), 3671);
 
         let mut plain = secure_frame(DestinationAddress::SystemBroadcast, SecurityControlField {
@@ -1077,8 +1075,7 @@ mod tests {
         let device = TestContext::new(false, EthernetAddress([1, 2, 3, 4, 5, 6]));
         device.set_max_apdu_length(64);
         device.ip_state_mut().set_routing_busy_wait_time(60);
-        let indications = Channel::<NoopRawMutex, _, 1>::new();
-        let context = ServerContext::new(&device, indications.dyn_sender(), &[], None, 0);
+        let context = ServerContext::new(&device, &[], None, 0);
         let multicast = Ipv4Addr::new(239, 1, 2, 3);
         let mut server = RoutingServer::new(multicast, 3671);
 
@@ -1115,7 +1112,6 @@ mod tests {
         }
         assert_eq!(receive([0x12, 0x07]), Some((0x00, 60, 0x0000)));
         assert_eq!(server.inbox.len(), 10);
-        assert!(indications.try_receive().is_err(), "queued frames wait for the runtime");
     }
 
     #[test]
@@ -1123,7 +1119,7 @@ mod tests {
         let device = TestContext::new(false, EthernetAddress([1, 2, 3, 4, 5, 6]));
         device.set_max_apdu_length(64);
         let indications = Channel::<NoopRawMutex, _, 1>::new();
-        let context = ServerContext::new(&device, indications.dyn_sender(), &[], None, 0);
+        let context = ServerContext::new(&device, &[], None, 0);
         let mut server = RoutingServer::new(Ipv4Addr::new(224, 0, 23, 12), 3671);
 
         // Nothing queued: the runtime's select arm stays idle.

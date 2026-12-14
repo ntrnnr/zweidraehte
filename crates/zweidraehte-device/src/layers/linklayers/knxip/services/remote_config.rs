@@ -328,10 +328,8 @@ mod tests {
     use crate::layers::linklayers::knxip::features::{NoRemoteConfig, RemoteConfigFeature};
     use core::net::{Ipv4Addr, SocketAddrV4};
     use embassy_futures::block_on;
-    use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel::Channel};
     use zweidraehte_platform::address::EthernetAddress;
     use zweidraehte_proto::address::IndividualAddress;
-    use zweidraehte_proto::messages::builder::IndicationMessage;
     use zweidraehte_proto::messages::knx::DestinationAddress;
     use zweidraehte_proto::messages::knxip::substructs::{HPAI, IpConfig, Selector};
     use zweidraehte_proto::messages::knxip::{RemoteBasicConfigurationRequestBuilder, RemoteResetRequestBuilder};
@@ -373,12 +371,6 @@ mod tests {
         (buf, len)
     }
 
-    /// Channel used to satisfy `ServerContext`'s `ind_tx` (unused by the
-    /// handlers under test, but required to construct the context).
-    fn ind_channel() -> Channel<NoopRawMutex, IndicationMessage<Buffer<'static>>, 1> {
-        Channel::new()
-    }
-
     /// The filter must read the individual address **live** on every frame, not
     /// snapshot it at construction: a virgin device boots at 15.15.255, ETS
     /// writes a new IA, then verifies by addressing the device at the new IA
@@ -391,8 +383,7 @@ mod tests {
 
         let device = TestContext::new(false, TEST_MAC);
         device.addresses.ia.set(virgin);
-        let ind = ind_channel();
-        let filter = ServerContext::new(&device, ind.dyn_sender(), &[], None, 0);
+        let filter = ServerContext::new(&device, &[], None, 0);
 
         // Before assignment: accepts the boot address, not the (future) new one.
         assert!(filter.accepts_destination(DestinationAddress::Individual(virgin)));
@@ -417,8 +408,7 @@ mod tests {
     #[test]
     fn server_context_keeps_provider_types_and_live_values() {
         let device = TestContext::new(false, TEST_MAC);
-        let ind = ind_channel();
-        let context = ServerContext::new(&device, ind.dyn_sender(), &[], None, 2);
+        let context = ServerContext::new(&device, &[], None, 2);
 
         // These annotations also guard against helper-level type erasure.
         let diagnostics: &TestContext = context.ip_diagnostics();
@@ -444,8 +434,7 @@ mod tests {
     #[test]
     fn disabled_remote_config_dispatch_cannot_reset_device() {
         let device = TestContext::new(true, TEST_MAC);
-        let ind = ind_channel();
-        let context = ServerContext::new(&device, ind.dyn_sender(), &[], None, 0);
+        let context = ServerContext::new(&device, &[], None, 0);
 
         assert!(!NoRemoteConfig::handles(KNXnetIPServiceType::RemoteResetRequest, 0, &[0]));
 
@@ -471,8 +460,7 @@ mod tests {
 
         fn check<RC: RemoteConfigFeature>(expected_ip_dibs: bool) {
             let device = TestContext::new(false, TEST_MAC);
-            let ind = ind_channel();
-            let context = ServerContext::new(&device, ind.dyn_sender(), &[], None, 0);
+            let context = ServerContext::new(&device, &[], None, 0);
             let endpoint = HPAI::ipv4_udp(Ipv4Addr::LOCALHOST, 3671);
             let mut server = DiscoveryServer::<RC>::new(endpoint, Vec::new());
             let request = DescriptionRequestBuilder::new(endpoint);
@@ -516,8 +504,7 @@ mod tests {
         cmd: ResetCommand,
     ) -> Option<RestartRequest> {
         let device = TestContext::new(prog_mode, mac);
-        let ind = ind_channel();
-        let ctx = ServerContext::new(&device, ind.dyn_sender(), &[], None, 0);
+        let ctx = ServerContext::new(&device, &[], None, 0);
 
         let (frame, len) = reset_frame(selector, cmd);
         let server = RemoteConfigurationServer::new();
@@ -556,8 +543,7 @@ mod tests {
     /// dirty, for the given selector / programming-mode combination.
     fn run_basic_config(prog_mode: bool, selector: Selector) -> (Ipv4Addr, Ipv4Addr, Ipv4Addr, u8, bool) {
         let device = TestContext::new(prog_mode, TEST_MAC);
-        let ind = ind_channel();
-        let ctx = ServerContext::new(&device, ind.dyn_sender(), &[], None, 0);
+        let ctx = ServerContext::new(&device, &[], None, 0);
 
         let requested = IpConfig {
             ip_address: Ipv4Addr::new(10, 0, 0, 5),

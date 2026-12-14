@@ -5,7 +5,6 @@
 
 use core::net::SocketAddrV4;
 
-use embassy_sync::channel::DynamicSender;
 use heapless::Vec;
 
 use super::KnxNetIpContext;
@@ -14,7 +13,6 @@ use crate::layers::linklayers::address_check::DeviceAddressChecker;
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::messages::knx::DestinationAddress;
 use zweidraehte_proto::messages::{
-    builder::IndicationMessage,
     knx::KnxMessageBuffer,
     knxip::{KNXnetIPServiceType, substructs},
 };
@@ -115,7 +113,6 @@ pub struct PendingResponse {
 /// carries providers and packet-local data without duplicating feature gates.
 pub struct ServerContext<'a, CTX: KnxNetIpContext> {
     context: &'a CTX,
-    ind_tx: DynamicSender<'a, IndicationMessage<Buffer<'static>>>,
     additional_addresses: &'a [IndividualAddress],
     tunneling_slot_info: Option<(u16, &'a [substructs::TunnelingSlotInfo])>,
     /// Index of the UDP socket on which this indication arrived.
@@ -142,15 +139,14 @@ pub struct ServerContext<'a, CTX: KnxNetIpContext> {
 }
 
 impl<'a, CTX: KnxNetIpContext> ServerContext<'a, CTX> {
-    /// Borrow the device context and this dispatch's channel and slot snapshot.
+    /// Borrow the device context and this dispatch's slot snapshot.
     pub fn new(
         context: &'a CTX,
-        ind_tx: DynamicSender<'a, IndicationMessage<Buffer<'static>>>,
         additional_addresses: &'a [IndividualAddress],
         tunneling_slot_info: Option<(u16, &'a [substructs::TunnelingSlotInfo])>,
         socket_idx: usize,
     ) -> Self {
-        Self { context, ind_tx, additional_addresses, tunneling_slot_info, socket_idx, tcp_idx: None }
+        Self { context, additional_addresses, tunneling_slot_info, socket_idx, tcp_idx: None }
     }
 
     /// Mark this indication as having arrived over the TCP stream `tcp_idx`.
@@ -227,12 +223,6 @@ impl<'a, CTX: KnxNetIpContext> ServerContext<'a, CTX> {
     /// Get the KNX IP Secure configuration view, if the device is secure.
     pub fn ip_secure(&self) -> Option<&CTX::SecureState> {
         self.context.ip_secure_view()
-    }
-
-    /// Send an indication to the network layer (L_Data.ind).
-    pub async fn send_to_network_layer(&self, message: KnxMessageBuffer<Buffer<'static>>) {
-        let indication = IndicationMessage::indication(message);
-        self.ind_tx.send(indication).await;
     }
 
     /// Allocate a buffer for responses.

@@ -179,7 +179,7 @@ where
 
                 // Retries are outgoing routing frames, not replies to an
                 // incoming UDP packet, so no source socket is meaningful here.
-                let context = ServerContext::new(self.context, self.ind_tx, &addr_buf[..addr_count], tunnel_ref, 0);
+                let context = ServerContext::new(self.context, &addr_buf[..addr_count], tunnel_ref, 0);
 
                 match F::Routing::on_request(&mut self.routing, &pending.message, &context).await {
                     Ok(responses) => {
@@ -353,7 +353,7 @@ where
 
         // An outgoing routing frame, not a reply to an incoming UDP packet:
         // socket_idx is unused.
-        let context = ServerContext::new(self.context, self.ind_tx, &addr_buf[..addr_count], tunnel_ref, 0);
+        let context = ServerContext::new(self.context, &addr_buf[..addr_count], tunnel_ref, 0);
 
         match F::Routing::on_request(&mut self.routing, &message, &context).await {
             Ok(responses) => {
@@ -752,8 +752,8 @@ where
         // that are disjoint from the mutable server fields.
         // `socket_idx` is captured so that responses are routed back on the
         // same UDP socket the request arrived on.
-        let make_ctx = |ind_tx| {
-            ServerContext::new(self.context, ind_tx, additional_addresses, tunnel_ref, socket_idx)
+        let make_ctx = || {
+            ServerContext::new(self.context, additional_addresses, tunnel_ref, socket_idx)
                 // Responses must mirror the request's transport; see
                 // `ServerContext::response_target`.
                 .with_tcp_origin(tcp_idx)
@@ -778,7 +778,7 @@ where
             let in_discovery_scope = tcp_idx.is_some() || self.discovery_socket_indices.contains(&socket_idx);
 
             if discovery_service_types.contains(&service_type) && in_discovery_scope {
-                let context = make_ctx(self.ind_tx);
+                let context = make_ctx();
 
                 match self.discovery.on_indication(service_type, buffer, source, &context).await {
                     Ok(responses) => {
@@ -795,7 +795,7 @@ where
 
         // Routing server (compiles to nothing when NoRouting)
         if F::Routing::handles(service_type, socket_idx, &self.routing_socket_indices) {
-            let context = make_ctx(self.ind_tx);
+            let context = make_ctx();
 
             match F::Routing::on_indication(&mut self.routing, service_type, buffer, source, &context).await {
                 Ok(responses) => {
@@ -822,7 +822,7 @@ where
 
         // Remote config server (compiles to nothing when NoRemoteConfig)
         if F::RemoteConfig::handles(service_type, socket_idx, &self.remote_config_socket_indices) {
-            let context = make_ctx(self.ind_tx);
+            let context = make_ctx();
 
             match F::RemoteConfig::on_indication(&mut self.remote_config, service_type, buffer, source, &context).await
             {
