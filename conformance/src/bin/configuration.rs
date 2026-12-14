@@ -17,8 +17,10 @@
 //!   cargo run -p zweidraehte-conformance --bin conformance-configuration [filter...]
 //!
 //! Arguments:
+//!   --list      Print every scenario name, by group, and run nothing.
 //!   filter      Optional case-insensitive substring filters on
-//!               scenario names.
+//!               scenario names. A filter that matches no scenario is an
+//!               error, so a typo cannot pass as an empty, green run.
 //!
 //! Environment:
 //!   RUST_LOG    Log level (error, warn, info, debug, trace)
@@ -637,7 +639,21 @@ impl Run {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let filters: Vec<String> = env::args().skip(1).map(|f| f.to_lowercase()).collect();
+    // Anything that looks like an option and is not `--list` is refused
+    // rather than taken as a filter, which would then match nothing.
+    let mut list = false;
+    let mut filters: Vec<String> = Vec::new();
+    for argument in env::args().skip(1) {
+        match argument.as_str() {
+            "--list" => list = true,
+            option if option.starts_with('-') => {
+                eprintln!("unknown option {option}; the runner takes --list and scenario name filters");
+
+                return ExitCode::FAILURE;
+            }
+            filter => filters.push(filter.to_lowercase()),
+        }
+    }
 
     let log_level = match env::var("RUST_LOG").ok().as_deref() {
         Some("error") => LevelFilter::Error,
@@ -756,14 +772,42 @@ async fn main() -> ExitCode {
         )]),
     ];
 
+    let matches = |name: &str| filters.is_empty() || filters.iter().any(|f| name.to_lowercase().contains(f));
+
+    if list {
+        for (group_name, _, scenarios) in groups {
+            println!("── {group_name}");
+            for (name, _) in *scenarios {
+                println!("   {name}");
+            }
+        }
+
+        return ExitCode::SUCCESS;
+    }
+
+    // Every filter must select something. Without this check a misspelt
+    // filter ran nothing, or less than intended, and still reported
+    // success.
+    let unmatched: Vec<&String> = filters
+        .iter()
+        .filter(|filter| {
+            !groups
+                .iter()
+                .flat_map(|(_, _, scenarios)| scenarios.iter())
+                .any(|(name, _)| name.to_lowercase().contains(*filter))
+        })
+        .collect();
+    if !unmatched.is_empty() {
+        eprintln!("no scenario matches {unmatched:?}; run with --list to see the scenario names");
+
+        return ExitCode::FAILURE;
+    }
+
     let mut passed = 0usize;
     let mut failed = 0usize;
 
     for (group_name, dut_mode, scenarios) in groups {
-        let selected: Vec<_> = scenarios
-            .iter()
-            .filter(|(name, _)| filters.is_empty() || filters.iter().any(|f| name.to_lowercase().contains(f)))
-            .collect();
+        let selected: Vec<_> = scenarios.iter().filter(|(name, _)| matches(name)).collect();
 
         if selected.is_empty() {
             continue;
