@@ -78,7 +78,7 @@ pub type LlConfirmationSender<'a> = DynamicSender<'a, ConfirmationMessage<Buffer
 ///
 /// Two built-in builders are provided:
 /// - [`PlainDeviceBuilder`] — standard `(NL, TL, AL)` stack, no extra channels
-/// - [`PlainIpDeviceBuilder`] — `(NL, CemiTL<TL>, AL)` stack with cEMI channels
+/// - `PlainIpDeviceBuilder` (feature `knxip`) — `(NL, CemiTL<TL>, AL)` stack with cEMI channels
 pub trait LayerStackBuilder<D: StackDefinition>: Sized {
     /// Composed layer stack produced by [`build`](Self::build).
     type Stack<'a>: LayerRegistry<D>

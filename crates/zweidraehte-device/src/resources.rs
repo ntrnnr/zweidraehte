@@ -13,7 +13,7 @@ use crate::{
 /// # Buffer Sizing
 ///
 /// [`StackDefinition::BUFFER_SIZE`] defaults to [`StackDefinition::MAX_APDU_LENGTH`]
-/// plus the overhead calculated by [`buffer_size_for_apdu()`]. This includes:
+/// plus the overhead calculated by [`buffer_size_for_apdu()`](crate::buffers::buffer_size_for_apdu). This includes:
 /// - Frame overhead (9 bytes): for cEMI compatibility
 /// - APDU data (up to `MAX_APDU_LENGTH`)
 /// - Headroom (16 bytes): for zero-copy header prepending

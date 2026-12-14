@@ -9,7 +9,7 @@
 //!
 //! Per-device secrets (PIDs 91–97) belong to the IP extension's
 //! persistent config and reach this layer through
-//! [`IpSecureConfigContext`](super::context::IpSecureConfigContext);
+//! [`IpSecureConfigContext`];
 //! per-session scratch is link-layer state and lives here. Sessions are
 //! TCP-only per §2.2.3.3, so the pool is sized by `MAX_TCP_STREAMS`
 //! with a 1:1 session-per-stream affinity (closing the TCP connection

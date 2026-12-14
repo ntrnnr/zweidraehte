@@ -7,9 +7,9 @@
 //! - [`ip_secure_ccm`] — **KNX IP Secure** (03/08/09 §2.2.1.3,
 //!   16-byte MAC, sequence/serial/tag nonce).
 //!
-//! [`session_key`] (feature `ip-secure`) adds the Curve25519 + SHA-256
+//! `session_key` (feature `ip-secure`) adds the Curve25519 + SHA-256
 //! session-key agreement for the IP Secure handshake.
-//! [`ip_secure_password`] (feature `ip-secure-passwords`) derives the IP
+//! `ip_secure_password` (feature `ip-secure-passwords`) derives the IP
 //! Secure device authentication code and user password hashes from their
 //! texts.
 //!

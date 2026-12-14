@@ -47,7 +47,7 @@ use core::cell::Cell;
 /// 06 Profiles Annex A tabulates every mask's levels in the 4-level
 /// notation regardless of the mask's own model (§A.1.2.1 NOTE 2, "This
 /// AN uses the access levels from 0 to 3. For the relation to access
-/// levels 0 to 15 as used in certain Profiles, please refer to [10]"),
+/// levels 0 to 15 as used in certain Profiles, please refer to \[10\]"),
 /// so reading a level off Annex A means deciding which of the two
 /// audiences a `3` in that table stands for.
 ///
@@ -388,7 +388,7 @@ impl AccessPolicy {
 /// knows how to resolve the effective [`AccessContext`]:
 ///
 /// - **Connectionless** messages (broadcast, group, individual-unaddressed)
-///   use the default access level from [`StackState::default_access_level()`](crate::StackState::default_access_level).
+///   use the default access level from `zweidraehte_device`'s `StackState::default_access_level()`.
 /// - **Connection-oriented** messages reference a slot in the shared
 ///   [`ConnectionAuthLevels`] where the transport layer maintains the
 ///   current authorization level per connection.

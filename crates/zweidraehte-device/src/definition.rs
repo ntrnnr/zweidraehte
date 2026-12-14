@@ -222,8 +222,8 @@ pub trait StackDefinition: Copy + 'static {
 
     /// Platform abstraction for querying/applying network configuration.
     ///
-    /// For KNX/IP devices, implement [`NetworkInfo`](crate::IpPlatform) +
-    /// [`NetworkConfig`](crate::IpPlatformConfig) on your platform type.
+    /// For KNX/IP devices, implement `NetworkInfo` (`IpPlatform`, feature `knxip`) +
+    /// `NetworkConfig` (`IpPlatformConfig`) on your platform type.
     /// For non-IP devices (TP1, USB), use the default `()`.
     ///
     /// The platform is stored in the stack's `Inner` and passed to
@@ -280,7 +280,7 @@ pub trait StackDefinition: Copy + 'static {
     /// Common choices:
     /// - `()` — no extension (mock/test devices)
     /// - [`Tp1ExtensionState`](crate::bcus::system_b::Tp1ExtensionState) — TP1 devices
-    /// - [`IpExtensionState`](crate::bcus::system_b::IpExtensionState) — KNX/IP devices
+    /// - `IpExtensionState` (feature `knxip`) — KNX/IP devices
     type ES;
 
     /// Unified device state containing both runtime state and tables.
@@ -299,7 +299,7 @@ pub trait StackDefinition: Copy + 'static {
     /// to repeat them.
     ///
     /// For System B devices, use [`SystemBDeviceState`](crate::bcus::system_b::SystemBDeviceState)
-    /// or [`IpSystemBDeviceState`](crate::bcus::system_b::IpSystemBDeviceState).
+    /// or `IpSystemBDeviceState` (feature `knxip`).
     type State: CoreDeviceState<Self::CO>;
 
     /// Profile-owned application readiness. The default requires the APP,
@@ -457,7 +457,7 @@ pub trait StackDefinition: Copy + 'static {
     /// Device-model lifecycle hook run by the layer-stack router.
     ///
     /// Wired into [`StandardLayerStack`](crate::composition::StandardLayerStack)
-    /// and [`IpLayerStack`](crate::composition::IpLayerStack) as the
+    /// and `IpLayerStack` (feature `knxip`) as the
     /// `#[service(lifecycle)]` field: its [`init`](LifecycleHook::init) runs
     /// once before the router loop and [`drain_events`](LifecycleHook::drain_events)
     /// after each dispatch cycle.
@@ -491,7 +491,7 @@ pub trait StackDefinition: Copy + 'static {
     /// and link-layer endpoint wiring.
     ///
     /// Use [`PlainDeviceBuilder`](crate::PlainDeviceBuilder) for standard
-    /// `(NL, TL, AL)` stacks or [`PlainIpDeviceBuilder`](crate::PlainIpDeviceBuilder)
+    /// `(NL, TL, AL)` stacks or `PlainIpDeviceBuilder` (feature `knxip`)
     /// for KNX/IP `(NL, CemiTL<TL>, AL)` stacks.
     ///
     /// This associated type intentionally has no eager bound. The stack factory

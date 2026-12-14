@@ -38,7 +38,7 @@
 //! §2.5): the TP1 bus, the device's own stack, and the other tunnelling
 //! connections, each with an individual address of its own. The bridge
 //! loop delivers a frame to everyone on that line it addresses, and
-//! confirms it to its sender once it is sent. See [`Bridge`].
+//! confirms it to its sender once it is sent. See `Bridge`.
 
 use core::future::pending;
 

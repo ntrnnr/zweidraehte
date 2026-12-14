@@ -92,8 +92,8 @@ pub trait IndividualAddressContext {
 
 /// Provides access to the device's address table for ACK decisions.
 ///
-/// Used by the TPUART link layer's [`AutoAddressChecker`](crate::layers::linklayers::tpuart::AutoAddressChecker)
-/// to construct a [`DeviceAddressChecker`](crate::layers::linklayers::tpuart::DeviceAddressChecker)
+/// Used by the TPUART link layer's `AutoAddressChecker` (feature `tp1`)
+/// to construct a `DeviceAddressChecker`
 /// at link layer build time, when the address table is at a stable memory
 /// location inside [`StackResources`](crate::StackResources).
 pub trait AddressTableContext {

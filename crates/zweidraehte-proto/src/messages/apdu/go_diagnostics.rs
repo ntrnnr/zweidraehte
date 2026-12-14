@@ -14,7 +14,7 @@
 //! The wire layout follows KNX spec 03/05/01 §4.8.1. Unlike the
 //! `group_value` module, the caller does not supply a `MessageBuilder`
 //! buffer here — function-property service data lives inside the
-//! [`PropertyBuf`](crate::PropertyBuf) payload of a
+//! `PropertyBuf` (`zweidraehte_device`) payload of a
 //! [`FunctionPropertyResult`](crate::messages::apdu::function_property),
 //! so the writers return the populated byte slice directly.
 //!

@@ -404,7 +404,7 @@ impl<const CAPS: u16> ExtensionState for IpExtensionState<CAPS> {
     }
 }
 
-/// One Record, [`IpRecord`].
+/// One Record, `IpRecord`.
 impl<const CAPS: u16> ExtensionSections for IpExtensionState<CAPS> {
     fn owns(id: SectionId) -> bool {
         id == ids::IP

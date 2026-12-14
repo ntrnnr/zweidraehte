@@ -456,7 +456,7 @@ impl<'a> SyncReqRef<'a> {
 /// This is the tool/client-role counterpart to [`SyncReqRef`]: the side
 /// that sent an S-A_Sync_Req parses the device's response with this view,
 /// recovers `Random = challenge XOR challenge_xor_random`, and verifies
-/// and decrypts the payload with [`ccm::verify_and_decrypt_sync_res`]
+/// and decrypts the payload with [`ccm::verify_and_decrypt_sync_res`](crate::crypto::ccm::verify_and_decrypt_sync_res)
 /// (nonce = Random, not a sequence number).
 ///
 /// Sync response layout (after header):
@@ -503,7 +503,7 @@ impl<'a> SyncResRef<'a> {
     }
 
     /// The 12-byte encrypted payload: SeqNr_remote(6) + SeqNr_local(6).
-    /// Copy for in-place decryption with [`ccm::verify_and_decrypt_sync_res`].
+    /// Copy for in-place decryption with [`ccm::verify_and_decrypt_sync_res`](crate::crypto::ccm::verify_and_decrypt_sync_res).
     pub fn payload_enc(&self) -> [u8; 12] {
         let mut payload = [0u8; 12];
         payload.copy_from_slice(&self.buf[sync::SEQ_NR_REMOTE..sync::SEQ_NR_REMOTE + 12]);
@@ -543,7 +543,7 @@ impl<'a> SyncResRef<'a> {
 /// Writes header, SCF, challenge_xor_random, and plaintext
 /// SeqNr_remote + SeqNr_local. The caller must then encrypt the
 /// payload region (bytes 15..27) and write the MAC (bytes 27..31)
-/// using [`ccm::encrypt_and_mac_sync_res`].
+/// using [`ccm::encrypt_and_mac_sync_res`](crate::crypto::ccm::encrypt_and_mac_sync_res).
 ///
 /// `buf` must be at least 31 bytes.
 ///
@@ -594,7 +594,7 @@ pub fn build_sync_response(
 /// Writes header + Secure APCI + SCF + SeqNr_local + KNX_Serial +
 /// plaintext Challenge. The caller must then encrypt the challenge
 /// region (bytes 21..27) and write the MAC (bytes 27..31) using
-/// [`ccm::encrypt_and_mac_sync_req`].
+/// [`ccm::encrypt_and_mac_sync_req`](crate::crypto::ccm::encrypt_and_mac_sync_req).
 ///
 /// `buf` must be at least 31 bytes.
 ///

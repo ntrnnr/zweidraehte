@@ -41,7 +41,7 @@ use super::{DeviceStorage, FlushError};
 /// TL's retry window to see it) before the device disappears from the bus.
 ///
 /// This is the wall-clock value; conformance builds compress it — see
-/// [`restart_settle_delay`].
+/// `restart_settle_delay`.
 pub const RESTART_SETTLE_DELAY: Duration = Duration::from_millis(100);
 
 /// [`RESTART_SETTLE_DELAY`] scaled by [`time_divisor`].

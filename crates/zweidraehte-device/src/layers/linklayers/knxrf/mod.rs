@@ -462,7 +462,7 @@ pub struct RfReceived {
 /// the APDU ceiling, destination filtering and the system-broadcast rule;
 /// on transmission, the block-1 address and the link-layer Frame Number.
 ///
-/// [`KnxRfLinkLayer`] runs it between its radio and the network layer. It is
+/// `KnxRfLinkLayer` runs it between its radio and the network layer. It is
 /// public so that a link layer over another transport (a conformance test's
 /// IPC channel standing in for the radio) runs the same RF behaviour.
 pub struct RfFraming {

@@ -41,7 +41,7 @@ mod state_machine;
 /// which makes it an unambiguous marker for "this came from the local
 /// device-management client rather than the bus".
 ///
-/// It lives here rather than in [`cemi`] because the Secure Application Layer
+/// It lives here rather than in `cemi` because the Secure Application Layer
 /// must recognise it even in builds without the `knxip` feature (a TP1 or RF
 /// Data Secure device compiles the same Secure AL). KNX Data Secure binds the
 /// source and destination into the CCM nonce, so a peer on this path computes

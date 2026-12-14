@@ -105,7 +105,7 @@ pub trait LinkLayerBuilderBase: Sized {
     /// [`build_and_run`](LinkLayerBuilder::build_and_run).
     ///
     /// Defaults to `()` for link layers that don't need extra channels.
-    /// KNX/IP uses [`CemiTransportLayerEndpoints`](crate::context::CemiTransportLayerEndpoints).
+    /// KNX/IP uses `CemiTransportLayerEndpoints` (feature `knxip`).
     type LLEndpoints<'a> = ();
 
     /// Create the resources needed by this link layer.
@@ -130,7 +130,7 @@ pub trait LinkLayerCapabilities {
     /// PID\_KNXNETIP\_DEVICE\_CAPABILITIES (PID 68) bitfield.
     ///
     /// Non-IP link layers leave this at the default `0`.
-    /// KNX/IP builders derive it from their [`FeatureSet`](crate::layers::linklayers::knxip::features::FeatureSet).
+    /// KNX/IP builders derive it from their `FeatureSet`.
     const KNXNETIP_DEVICE_CAPABILITIES: u16 = 0;
 }
 
@@ -150,7 +150,7 @@ pub trait LinkLayerCapabilities {
 /// | Mock | *(none — `impl<CTX> LinkLayerBuilder<CTX>`)* | `()` |
 /// | USB | [`LinkLayerBufferContext`](crate::context::LinkLayerBufferContext) | `()` |
 /// | TPUART | [`LinkLayerBufferContext`](crate::context::LinkLayerBufferContext) | `()` |
-/// | KNX/IP | `KnxNetIpContext` | [`CemiTransportLayerEndpoints`](crate::context::CemiTransportLayerEndpoints) |
+/// | KNX/IP | `KnxNetIpContext` | `CemiTransportLayerEndpoints` |
 ///
 /// At stack level the concrete context is [`StackContext`](crate::context::StackContext),
 /// which implements `BufferManagerContext`, `ApduLengthContext`, and

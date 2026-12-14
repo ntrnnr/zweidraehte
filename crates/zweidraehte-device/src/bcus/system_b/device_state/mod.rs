@@ -84,7 +84,7 @@ use crate::objects::tables::sections::ProgramVersions;
 /// - `D`: Stack definition — provides `D::P` (parameters) and `D::CO`
 ///   (communication objects) as well as mutex types for channels
 /// - `ES`: Extension state — link-layer config and/or augment state (e.g.,
-///   [`IpExtensionState`](crate::bcus::system_b::IpExtensionState) for KNX/IP,
+///   `IpExtensionState` (feature `knxip`) for KNX/IP,
 ///   [`Tp1ExtensionState`](crate::bcus::system_b::Tp1ExtensionState) for TP1, `()` for plain TP1)
 pub struct SystemBDeviceState<
     const ADT_SIZE: usize,

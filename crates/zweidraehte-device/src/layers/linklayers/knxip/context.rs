@@ -171,7 +171,7 @@ impl<T: IpAdditionalIndividualAddressContext + ?Sized> IpAdditionalIndividualAdd
 // ============================================================================
 
 /// Bridges the device state's KNX IP Secure configuration
-/// ([`IpSecureStateView`](crate::ip::IpSecureStateView), PIDs 91–97)
+/// ([`IpSecureStateView`], PIDs 91–97)
 /// plus the KNX serial number and device RNG into the link-layer context.
 ///
 /// Part of `KnxNetIpContext` unconditionally:

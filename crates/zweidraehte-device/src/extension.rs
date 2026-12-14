@@ -89,8 +89,8 @@ impl ExtensionState for () {
 /// - `()` — no extension, no augment
 /// - [`Tp1ExtensionState`](crate::bcus::system_b::Tp1ExtensionState) — creates a
 ///   [`Tp1Augment`](crate::bcus::system_b::Tp1Augment) borrowing self
-/// - [`IpExtensionState`](crate::bcus::system_b::IpExtensionState) — creates an
-///   [`IpAugment`](crate::bcus::system_b::IpAugment) from self + platform
+/// - `IpExtensionState` (feature `knxip`) — creates an
+///   `IpAugment` from self + platform
 pub trait Extension<Platform = ()>: ExtensionState {
     /// The augment type this extension creates.
     ///
