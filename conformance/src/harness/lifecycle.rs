@@ -53,7 +53,7 @@ use futures_lite::future::or;
 use zweidraehte_proto::messages::knx::ServiceType;
 
 use super::frame_source::{CapturedLinkLayerMessage, FrameSource, TaggedFrame};
-use crate::ipc::framing::{read_msg_async, write_msg_async};
+use crate::ipc::framing::{FrameReader, write_msg_async};
 use crate::ipc::protocol::{CapturedFrame, DutMessage, ExitReason, RunnerMessage};
 use crate::ipc::shm::SharedMemory;
 
@@ -67,17 +67,37 @@ const SAME_BUILD_GRACE: Duration = Duration::from_secs(60);
 // Concurrency primitive
 // ============================================================================
 
+/// The runner's end of a DUT's socket, with the reader that owns its
+/// partly read frames.
+struct DutSocket {
+    stream: Async<UnixStream>,
+    frames: FrameReader,
+}
+
+impl DutSocket {
+    fn new(stream: Async<UnixStream>) -> Self {
+        Self { stream, frames: FrameReader::new() }
+    }
+
+    /// The next message; `None` on EOF. Cancellation-safe
+    /// ([`FrameReader`]), which [`read_before`] relies on.
+    async fn read(&mut self) -> io::Result<Option<DutMessage>> {
+        self.frames.read_msg(&self.stream).await
+    }
+}
+
 /// Race one socket read against a deadline.
 ///
 /// `Some(result)` when the socket answered first (the inner
-/// `Option<DutMessage>` is `None` on EOF, as `read_msg_async`
-/// reports it); `None` when the deadline won.
+/// `Option<DutMessage>` is `None` on EOF); `None` when the deadline
+/// won. A message the deadline cut into stays buffered in the socket's
+/// reader for the next read.
 ///
 /// This is the harness's only concurrent construct. Both futures are
 /// backed by async-io's reactor, which keeps the whole parent side
 /// runtime-agnostic — see the module docs.
-async fn read_before(socket: &Async<UnixStream>, deadline: Pin<&mut Timer>) -> Option<io::Result<Option<DutMessage>>> {
-    or(async { Some(read_msg_async::<DutMessage>(socket).await) }, async {
+async fn read_before(socket: &mut DutSocket, deadline: Pin<&mut Timer>) -> Option<io::Result<Option<DutMessage>>> {
+    or(async { Some(socket.read().await) }, async {
         deadline.await;
         None
     })
@@ -159,14 +179,14 @@ enum LifecycleState {
     Dead,
     Running {
         child: Child,
-        socket: Async<UnixStream>,
+        socket: DutSocket,
     },
     /// Set by [`ChildLifecycle::step`] when the DUT replied with
     /// `Exiting` instead of `StepComplete`. The caller (usually the
     /// test runner) knows to wait for EOF + respawn.
     Exiting {
         child: Child,
-        socket: Async<UnixStream>,
+        socket: DutSocket,
         /// Preserved for diagnostics / future use; the current runner
         /// only needs the state transition.
         #[allow(dead_code)]
@@ -175,7 +195,7 @@ enum LifecycleState {
 }
 
 impl LifecycleState {
-    fn socket(&self) -> Option<&Async<UnixStream>> {
+    fn socket(&mut self) -> Option<&mut DutSocket> {
         match self {
             Self::Running { socket, .. } | Self::Exiting { socket, .. } => Some(socket),
             Self::Dead => None,
@@ -508,7 +528,7 @@ impl ChildLifecycle {
             self.auto_respawn_if_dead(false).await?;
 
             let socket = self.state.socket().expect("running state has socket");
-            let result = write_msg_async(socket, cmd).await;
+            let result = write_msg_async(&socket.stream, cmd).await;
 
             match result {
                 Ok(()) => return Ok(()),
@@ -601,7 +621,7 @@ impl ChildLifecycle {
                     None => return Ok(appended),
                 }
             } else {
-                read_msg_async::<DutMessage>(socket).await?
+                socket.read().await?
             };
 
             match msg {
@@ -711,7 +731,7 @@ impl ChildLifecycle {
     /// messages, late retransmits, etc.). Does not respawn.
     async fn drain_to_eof(&mut self) {
         while let Some(socket) = self.state.socket() {
-            match read_msg_async::<DutMessage>(socket).await {
+            match socket.read().await {
                 Ok(Some(msg)) => {
                     let _ = self.ingest_dut_message(msg);
                 }
@@ -762,7 +782,7 @@ impl ChildLifecycle {
                     return Err(io::Error::new(io::ErrorKind::NotConnected, "child not running"));
                 }
             };
-            match read_msg_async::<DutMessage>(socket).await {
+            match socket.read().await {
                 Ok(Some(DutMessage::Ready)) => {
                     log::info!("Child DUT is ready");
                     return Ok(());
@@ -797,7 +817,7 @@ impl ChildLifecycle {
                     return Err(io::Error::new(io::ErrorKind::NotConnected, "child not running"));
                 }
             };
-            match read_msg_async::<DutMessage>(socket).await {
+            match socket.read().await {
                 Ok(Some(DutMessage::RoiComplete)) => return Ok(()),
                 Ok(Some(DutMessage::UnsolicitedFrame { frame, .. })) => {
                     // Frames that land during `wait_for_roi_complete`
@@ -886,7 +906,7 @@ impl ChildLifecycle {
         drop(child_stream);
         let async_socket = Async::new(parent_stream)?;
 
-        self.state = LifecycleState::Running { child, socket: async_socket };
+        self.state = LifecycleState::Running { child, socket: DutSocket::new(async_socket) };
         Ok(())
     }
 }

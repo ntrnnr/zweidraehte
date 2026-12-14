@@ -58,7 +58,7 @@ use zweidraehte_proto::messages::buffers::MessageBuffer;
 use zweidraehte_proto::messages::builder::{ConfirmationMessage, IndicationMessage, RequestMessage};
 use zweidraehte_proto::messages::knx::*;
 
-use crate::ipc::framing::{read_msg_async, write_msg_async};
+use crate::ipc::framing::{FrameReader, write_msg_async};
 
 use super::common::drain_logs;
 
@@ -423,6 +423,10 @@ impl<M: IpcMedium, R: Inbox<RequestMessage<Buffer<'static>>>> IpcPort for FrameP
 /// for one [`IpcPort`]. See the module docs for semantics.
 pub struct IpcEndpoint<'a, P> {
     socket: Async<UnixStream>,
+    /// The runner's commands, read from `socket`. The main loop races a
+    /// read against the outbox, so the reader keeps a partly read command
+    /// when the outbox wins.
+    frames: FrameReader,
     command_tx: DynamicSender<'a, IpcCommand>,
     port: P,
     /// Monotonic counter for `DutMessage::UnsolicitedFrame::frame_seq`.
@@ -432,7 +436,7 @@ pub struct IpcEndpoint<'a, P> {
 impl<'a, P: IpcPort> IpcEndpoint<'a, P> {
     /// An endpoint on the child's end of the socketpair.
     pub fn new(socket: Async<UnixStream>, command_tx: DynamicSender<'a, IpcCommand>, port: P) -> Self {
-        Self { socket, command_tx, port, unsolicited_seq: 0 }
+        Self { socket, frames: FrameReader::new(), command_tx, port, unsolicited_seq: 0 }
     }
 
     /// Serve the runner until the process exits.
@@ -452,7 +456,7 @@ impl<'a, P: IpcPort> IpcEndpoint<'a, P> {
 
         // Main loop: step-driven with unsolicited-frame passthrough.
         loop {
-            match select(read_msg_async::<RunnerMessage>(&self.socket), self.port.wait_outgoing()).await {
+            match select(self.frames.read_msg::<RunnerMessage>(&self.socket), self.port.wait_outgoing()).await {
                 Either::First(Ok(Some(cmd))) => self.dispatch_command(cmd).await,
                 Either::First(Ok(None)) => {
                     log::info!("IPC LL: EOF from parent, exiting");
