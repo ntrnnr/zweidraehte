@@ -1,7 +1,7 @@
 use core::future::pending;
 use core::net::Ipv4Addr;
 
-use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
+use embassy_futures::select::{Either3, Either4, select3, select4};
 use embassy_sync::channel::DynamicSender;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
@@ -70,6 +70,9 @@ pub struct KnxNetIp<
     pub(super) conf_tx: DynamicSender<'res, ConfirmationMessage<Buffer<'static>>>,
     /// Queue of messages waiting to be retried after rate limiting.
     pub(super) retry_queue: Vec<PendingRequest, MAX_RETRY_QUEUE_SIZE>,
+    /// Tunnelled frames addressed to the device's own stack, waiting for
+    /// room in `ind_tx`; see `deliver_tunnel_frame`.
+    pub(super) local_tunnel_frames: <F::Tunneling as features::TunnelingFeature>::LocalFrames,
     /// Connection manager for connection-oriented services.
     /// The handler collection is a `CompositeHandlers` with the tunneling
     /// slot selected by `TunnelingFeature::Tunnel`.
@@ -380,17 +383,26 @@ where
             // cancelled forward has delivered nothing and the frame stays.
             let routing_drain = F::Routing::forward_queued(&self.routing, buffer_manager, self.ind_tx);
 
-            let result = select(
+            // Tunnelled frames for the device's own stack wait in a queue of
+            // their own for the same reason, and are handed on from this arm.
+            let local_tunnel_drain = Self::local_tunnel_frame_ready(&self.local_tunnel_frames, self.ind_tx);
+
+            let result = select3(
                 routing_drain,
+                local_tunnel_drain,
                 select4(transport_future, req_rx.next(), response_channel.receive(), timer_or_rebind),
             )
             .await;
             let result = match result {
-                Either::First(()) => {
+                Either3::First(()) => {
                     F::Routing::pop_forwarded(&mut self.routing);
                     continue;
                 }
-                Either::Second(result) => result,
+                Either3::Second(()) => {
+                    self.forward_local_tunnel_frame();
+                    continue;
+                }
+                Either3::Third(result) => result,
             };
 
             match result {

@@ -395,6 +395,7 @@ impl<
             ind_tx,
             conf_tx,
             retry_queue: Vec::new(),
+            local_tunnel_frames: Default::default(),
             connection_manager,
             context,
             cemi_response_receiver: cemi_ll.response_receiver,

@@ -482,6 +482,73 @@ impl RemoteConfigFeature for NoRemoteConfig {
 // Tunneling Feature
 // ============================================================================
 
+/// A tunnelled frame addressed to the device's own stack, on its way to the
+/// network layer.
+pub type LocalTunnelFrame = IndicationMessage<Buffer<'static>>;
+
+/// The queue in which tunnelled frames for the device's own stack wait for
+/// room in the network layer's channel (see `deliver_tunnel_frame`). Its
+/// type comes from the tunnelling feature, so a device without a
+/// tunnelling server carries no queue at all.
+pub trait LocalTunnelFrames: Default + 'static {
+    fn is_empty(&self) -> bool;
+
+    /// Queue a frame at the back; hands it back when the queue is full.
+    fn push_back(&mut self, frame: LocalTunnelFrame) -> Result<(), LocalTunnelFrame>;
+
+    /// Put a frame that could not be sent back at the front.
+    fn push_front(&mut self, frame: LocalTunnelFrame) -> Result<(), LocalTunnelFrame>;
+
+    fn pop_front(&mut self) -> Option<LocalTunnelFrame>;
+}
+
+/// How many tunnelled frames addressed to the device's own stack may wait
+/// for the network layer. A tunnelling client sends one frame per
+/// TUNNELLING_ACK round trip, far slower than the network layer takes
+/// them, so the queue fills only while the stack is stalled.
+pub(super) const MAX_LOCAL_TUNNEL_FRAMES: usize = 4;
+
+impl LocalTunnelFrames for heapless::Deque<LocalTunnelFrame, MAX_LOCAL_TUNNEL_FRAMES> {
+    fn is_empty(&self) -> bool {
+        heapless::Deque::is_empty(self)
+    }
+
+    fn push_back(&mut self, frame: LocalTunnelFrame) -> Result<(), LocalTunnelFrame> {
+        heapless::Deque::push_back(self, frame)
+    }
+
+    fn push_front(&mut self, frame: LocalTunnelFrame) -> Result<(), LocalTunnelFrame> {
+        heapless::Deque::push_front(self, frame)
+    }
+
+    fn pop_front(&mut self) -> Option<LocalTunnelFrame> {
+        heapless::Deque::pop_front(self)
+    }
+}
+
+/// The queue of a device without a tunnelling server: no tunnelled frame
+/// ever arrives, so it is always empty and takes no memory.
+#[derive(Default)]
+pub struct NoLocalTunnelFrames;
+
+impl LocalTunnelFrames for NoLocalTunnelFrames {
+    fn is_empty(&self) -> bool {
+        true
+    }
+
+    fn push_back(&mut self, frame: LocalTunnelFrame) -> Result<(), LocalTunnelFrame> {
+        Err(frame)
+    }
+
+    fn push_front(&mut self, frame: LocalTunnelFrame) -> Result<(), LocalTunnelFrame> {
+        Err(frame)
+    }
+
+    fn pop_front(&mut self) -> Option<LocalTunnelFrame> {
+        None
+    }
+}
+
 /// Compile-time feature slot for KNX/IP Tunneling.
 ///
 /// Controls whether the connection manager includes a
@@ -510,6 +577,10 @@ pub trait TunnelingFeature: 'static {
     /// outlives the runtime and can be shared by reference with a
     /// composite address checker (see `IpInterfaceAddressChecker`).
     type Resources: Default + 'static;
+
+    /// The queue for tunnelled frames addressed to the device's own stack:
+    /// [`NoLocalTunnelFrames`] without tunnelling, a short deque with it.
+    type LocalFrames: LocalTunnelFrames;
 
     fn supported_service() -> Option<SupportedService>;
 
@@ -545,6 +616,7 @@ impl<const N: usize> TunnelingFeature for WithTunneling<N> {
     const CAPACITY: usize = N;
     type Tunnel = super::connections::WithTunnel<N>;
     type Resources = super::connections::TunnelOccupancy;
+    type LocalFrames = heapless::Deque<LocalTunnelFrame, MAX_LOCAL_TUNNEL_FRAMES>;
 
     fn supported_service() -> Option<SupportedService> {
         Some(SupportedService { family: substructs::ServiceFamily::Tunneling, version: 1 })
@@ -592,6 +664,7 @@ impl TunnelingFeature for NoTunneling {
     const CAPACITY: usize = 0;
     type Tunnel = super::connections::NoTunnel;
     type Resources = ();
+    type LocalFrames = NoLocalTunnelFrames;
 
     fn supported_service() -> Option<SupportedService> {
         None

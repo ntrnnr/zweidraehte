@@ -7,7 +7,11 @@ use core::net::SocketAddrV4;
 
 use crate::buffers::{Buffer, DynBufferManager};
 use crate::layers::linklayers::knxip::context::IpAdditionalIndividualAddressContext;
-use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel::Channel};
+use core::future::{pending, poll_fn};
+use embassy_sync::{
+    blocking_mutex::raw::NoopRawMutex,
+    channel::{Channel, DynamicSender, TrySendError},
+};
 use embassy_time::{Duration, Instant};
 use zweidraehte_proto::encoding::cemi::CemiMessageCode;
 use zweidraehte_proto::messages::{
@@ -27,6 +31,7 @@ use super::{
     services,
 };
 
+use super::features::LocalTunnelFrames as _;
 use super::runtime::KnxNetIp;
 
 type AddressAndTunnelSnapshot<const N: usize> = (
@@ -274,8 +279,53 @@ where
         // of the local stack.
         self.send_on_medium(RequestMessage::request(message), FrameOrigin::Tunnel(channel_id), response_channel).await;
 
-        if let Some(local) = local {
-            self.ind_tx.send(IndicationMessage::indication(local)).await;
+        // The local copy is queued, not sent: awaiting room in the network
+        // layer's channel here would stop this task reading its sockets and
+        // its request channel. The router can be waiting on that very
+        // request channel to hand this task a frame, and the two would then
+        // wait on each other for good. The runtime's select hands queued
+        // frames on whenever the network layer has room.
+        //
+        // A full queue means the stack has stalled. The frame is dropped
+        // rather than waited for, for the same reason: a stalled task is
+        // worse than a lost frame, which a connection-oriented sender
+        // repeats.
+        if let Some(local) = local
+            && self.local_tunnel_frames.push_back(IndicationMessage::indication(local)).is_err()
+        {
+            warn!("Tunnel: local stack is not taking frames, dropping one (channel {})", channel_id);
+        }
+    }
+
+    /// Wait until the network layer has room for the oldest tunnelled frame
+    /// addressed to the device's own stack; pends while none is queued.
+    ///
+    /// The frame stays queued: [`forward_local_tunnel_frame`] sends it once
+    /// this completes. Waiting holds no frame, so a select that takes
+    /// another branch first loses nothing.
+    ///
+    /// [`forward_local_tunnel_frame`]: Self::forward_local_tunnel_frame
+    pub(super) async fn local_tunnel_frame_ready(
+        local_tunnel_frames: &<F::Tunneling as features::TunnelingFeature>::LocalFrames,
+        ind_tx: DynamicSender<'_, IndicationMessage<Buffer<'static>>>,
+    ) {
+        if local_tunnel_frames.is_empty() {
+            return pending().await;
+        }
+        poll_fn(|cx| ind_tx.poll_ready_to_send(cx)).await;
+    }
+
+    /// Send the oldest queued local tunnel frame, after
+    /// [`local_tunnel_frame_ready`](Self::local_tunnel_frame_ready) found
+    /// room for it. Another task that shares the channel can take that room
+    /// first; the frame then goes back to the front of the queue to wait
+    /// for the next.
+    pub(super) fn forward_local_tunnel_frame(&mut self) {
+        let Some(frame) = self.local_tunnel_frames.pop_front() else { return };
+
+        if let Err(TrySendError::Full(frame)) = self.ind_tx.try_send(frame) {
+            // The frame just left this slot, so it has room.
+            let _ = self.local_tunnel_frames.push_front(frame);
         }
     }
 
