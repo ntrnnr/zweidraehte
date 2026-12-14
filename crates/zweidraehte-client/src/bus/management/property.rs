@@ -92,7 +92,7 @@ impl ExtendedProperty {
 }
 
 fn property_elements(actual: u16, expected: u16, data: &[u8]) -> Result<&[u8]> {
-    if actual != expected || data.is_empty() || data.len() % usize::from(actual) != 0 {
+    if actual != expected || data.is_empty() || !data.len().is_multiple_of(usize::from(actual)) {
         return Err(Error::UnexpectedResponse);
     }
     Ok(data)
@@ -123,7 +123,7 @@ fn validate_property_range(start: u16, count: u16, max_start: u16, max_count: u1
 }
 
 fn validate_property_data(count: u16, data: &[u8]) -> Result<()> {
-    if count == 0 || data.is_empty() || data.len() % usize::from(count) != 0 {
+    if count == 0 || data.is_empty() || !data.len().is_multiple_of(usize::from(count)) {
         return Err(Error::Parse("property write must contain complete nonempty elements"));
     }
     Ok(())

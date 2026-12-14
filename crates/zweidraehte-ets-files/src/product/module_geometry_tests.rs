@@ -63,7 +63,7 @@ fn evaluated_roster_resolves_without_replaying_dynamic_instances() {
     let properties: Vec<_> = resolved
         .property_parameters()
         .iter()
-        .map(|p| (p.id.as_str(), p.object.clone(), p.property_id, p.offset, p.bit_offset, p.size_bits))
+        .map(|p| (p.id.as_str(), p.object, p.property_id, p.offset, p.bit_offset, p.size_bits))
         .collect();
     // A property's module argument places each instance in its own slice,
     // as for memory; without one, every instance shares the authored offset.

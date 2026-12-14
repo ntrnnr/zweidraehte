@@ -1221,11 +1221,11 @@ fn canonical_dpt(value: &str, value_span: SourceSpan, source: &str) -> Result<St
 }
 
 fn parse_group_address(pair: Pair<'_, Rule>, source: &str) -> Result<GroupAddress, ParseError> {
-    pair.as_str().parse().map_err(|error| error_at(source, span(&pair), &format!("group address: {error}")))
+    pair.as_str().parse().map_err(|error| error_at(source, span(&pair), format!("group address: {error}")))
 }
 
 fn parse_individual_address(pair: Pair<'_, Rule>, source: &str) -> Result<IndividualAddress, ParseError> {
-    pair.as_str().parse().map_err(|error| error_at(source, span(&pair), &format!("individual address: {error}")))
+    pair.as_str().parse().map_err(|error| error_at(source, span(&pair), format!("individual address: {error}")))
 }
 
 fn bounded_u8(pair: &Pair<'_, Rule>, maximum: u8, message: &str, source: &str) -> Result<u8, ParseError> {

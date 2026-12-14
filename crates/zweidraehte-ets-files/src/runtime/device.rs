@@ -59,6 +59,9 @@ use crate::schema::{
     ParameterType, ParameterTypeDef, ParameterValidation, Repeat, RepeatItem, WhenItem,
 };
 
+/// Parameter values keyed by parameter or parameter-reference ID.
+type ParameterValues = HashMap<String, ParameterValue>;
+
 /// A complete KNX device instance with all state needed for configuration and programming.
 ///
 /// This struct combines:
@@ -789,9 +792,7 @@ impl Device {
     /// Root entries are parameter IDs; module entries are
     /// `instance_id::parameter_id`, matching the stored-parameter IDs.
     pub(crate) fn active_storage_parameters(&self) -> Option<HashSet<String>> {
-        if self.definition.program.dynamic.is_none() {
-            return None;
-        }
+        self.definition.program.dynamic.as_ref()?;
 
         let mut parameters = HashSet::new();
         for id in &self.active_param_refs {
@@ -1551,7 +1552,7 @@ impl Device {
     fn derive_parameter_values(
         &self,
         assignments: &[ActiveAssignment],
-    ) -> Result<(HashMap<String, ParameterValue>, HashMap<String, ParameterValue>), String> {
+    ) -> Result<(ParameterValues, ParameterValues), String> {
         let mut root = HashMap::new();
         let mut modules = HashMap::new();
 
@@ -2884,6 +2885,7 @@ fn initialize_module_param_values(
 /// order. Their `maxInclusive` value is the first value after the allocated
 /// range in real Manufacturer Tool products (for example 12 arguments of
 /// size 78 span `2442..3378`), so the post-allocation cursor may equal it.
+#[allow(clippy::too_many_arguments)]
 fn expand_active_modules(
     program: &ApplicationProgram,
     module_defs: &HashMap<String, ModuleDef>,

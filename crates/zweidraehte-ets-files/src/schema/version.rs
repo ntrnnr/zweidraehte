@@ -82,6 +82,20 @@ impl TryFrom<u16> for KnxSchemaVersion {
     }
 }
 
+/// Parse a KNX project namespace without imposing a consumer's supported range.
+///
+/// Older imported documents and newer inspection-only documents retain their
+/// declared version. Generation and commissioning validate their own ranges.
+///
+/// ```
+/// use zweidraehte_ets_files::schema::schema_version_from_namespace;
+/// assert_eq!(schema_version_from_namespace("http://knx.org/xml/project/11"), Some(11));
+/// assert_eq!(schema_version_from_namespace("urn:other:23"), None);
+/// ```
+pub fn schema_version_from_namespace(namespace: &str) -> Option<u16> {
+    namespace.trim_end_matches('/').strip_prefix("http://knx.org/xml/project/")?.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,18 +109,4 @@ mod tests {
         assert_eq!(KnxSchemaVersion::try_from(19), Err(UnsupportedKnxSchemaVersion(19)));
         assert_eq!(KnxSchemaVersion::try_from(24), Err(UnsupportedKnxSchemaVersion(24)));
     }
-}
-
-/// Parse a KNX project namespace without imposing a consumer's supported range.
-///
-/// Older imported documents and newer inspection-only documents retain their
-/// declared version. Generation and commissioning validate their own ranges.
-///
-/// ```
-/// use zweidraehte_ets_files::schema::schema_version_from_namespace;
-/// assert_eq!(schema_version_from_namespace("http://knx.org/xml/project/11"), Some(11));
-/// assert_eq!(schema_version_from_namespace("urn:other:23"), None);
-/// ```
-pub fn schema_version_from_namespace(namespace: &str) -> Option<u16> {
-    namespace.trim_end_matches('/').strip_prefix("http://knx.org/xml/project/")?.parse().ok()
 }

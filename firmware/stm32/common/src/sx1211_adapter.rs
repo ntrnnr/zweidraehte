@@ -172,10 +172,10 @@ where
 {
     const PAIR_TIMEOUT: Duration = Duration::from_millis(20);
 
-    if !threshold.is_high() {
-        if let Either::Second(_) = select(threshold.wait_for_rising_edge(), Timer::after(PAIR_TIMEOUT)).await {
-            return None;
-        }
+    if !threshold.is_high()
+        && let Either::Second(_) = select(threshold.wait_for_rising_edge(), Timer::after(PAIR_TIMEOUT)).await
+    {
+        return None;
     }
     let high = radio.read_fifo().ok()?;
     let low = radio.read_fifo().ok()?;

@@ -459,8 +459,7 @@ mod tests {
 
         let error =
             load_program(&path, ProgramSelection { catalog_product: Some(PRODUCT), application_program: Some(FIRST) })
-                .err()
-                .expect("the entry name and catalogue cannot impersonate another application");
+                .expect_err("the entry name and catalogue cannot impersonate another application");
         assert!(matches!(
             error,
             ProductLoadError::ApplicationMismatch { actual, expected, .. }

@@ -272,6 +272,9 @@ fn device_with(catalog: &Arc<MasterData>, options: &str) -> Device {
 /// Analogue input value returned on every channel by the simulated device.
 const ADC_SUM: u16 = 1570;
 
+/// A coupler's descriptor and its properties by object index and PID.
+type CouplerAnswers = (u16, HashMap<(u16, u16), Vec<u8>>);
+
 /// A device that answers from maps and records each service.
 struct Fake {
     descriptor: u16,
@@ -319,7 +322,7 @@ struct Fake {
     direct: bool,
     /// The couplers that answer, by address: each one's descriptor and
     /// its properties by object index and PID.
-    couplers: HashMap<IndividualAddress, (u16, HashMap<(u16, u16), Vec<u8>>)>,
+    couplers: HashMap<IndividualAddress, CouplerAnswers>,
     /// Coupler selected for the current management request.
     asked: Option<IndividualAddress>,
     calls: Vec<String>,

@@ -1262,7 +1262,7 @@ fn read_application_header<R: Read + Seek>(
                 })?;
             let is_secure_enabled = attributes
                 .get("IsSecureEnabled")
-                .map(|value| parse_xml_bool(path, "ApplicationProgram/@IsSecureEnabled", &value))
+                .map(|value| parse_xml_bool(path, "ApplicationProgram/@IsSecureEnabled", value))
                 .transpose()?
                 .unwrap_or(false);
             #[cfg(feature = "signing")]
@@ -1866,11 +1866,9 @@ fn preflight_archive(bytes: &[u8]) -> Result<(), PackageStoreError> {
 fn preflight_archive_with_size_limit(bytes: &[u8], max_expanded_bytes: u64) -> Result<(), PackageStoreError> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(ArchiveError::from)?;
 
-    let declared_entries = central_directory_entry_count(bytes).ok_or_else(|| {
-        PackageStoreError::Archive(ArchiveError::Zip(zip::result::ZipError::InvalidArchive(
-            "cannot locate a consistent ZIP central directory",
-        )))
-    })?;
+    let declared_entries = central_directory_entry_count(bytes).ok_or(PackageStoreError::Archive(
+        ArchiveError::Zip(zip::result::ZipError::InvalidArchive("cannot locate a consistent ZIP central directory")),
+    ))?;
     if declared_entries != archive.len() as u64 {
         return Err(PackageStoreError::ArchiveDirectoryEntryMismatch {
             declared: declared_entries,
@@ -1944,7 +1942,7 @@ fn preflight_archive_with_size_limit(bytes: &[u8], max_expanded_bytes: u64) -> R
         }
     }
 
-    for (path, _) in &kinds {
+    for path in kinds.keys() {
         let mut prefix = String::new();
         for component in path.split('/').take(path.split('/').count().saturating_sub(1)) {
             if !prefix.is_empty() {
@@ -2097,8 +2095,7 @@ fn validate_member_path(path: &str, directory: bool) -> Result<String, PackageSt
     let mut components = path.split('/');
     let first = components.next().expect("a non-empty path has one component");
 
-    let drive_prefix =
-        first.as_bytes().len() == 2 && first.as_bytes()[0].is_ascii_alphabetic() && first.as_bytes()[1] == b':';
+    let drive_prefix = first.len() == 2 && first.as_bytes()[0].is_ascii_alphabetic() && first.as_bytes()[1] == b':';
     if drive_prefix || first.is_empty() || first == "." || first == ".." {
         return Err(PackageStoreError::UnsafeEntry { path: path.to_owned(), reason: "absolute or traversing path" });
     }
@@ -2819,7 +2816,7 @@ fn materialize_baggages<R: Read + Seek>(
         requested_entries.push((relative_path, member_path));
     }
 
-    ensure_plain_cache_directory(&cache_root)?;
+    ensure_plain_cache_directory(cache_root)?;
 
     let destination =
         cache_root.join(format!("{}-baggage-v{MATERIALIZED_BAGGAGE_VERSION}", cache_key.directory_name()));
@@ -2870,7 +2867,7 @@ fn materialize_baggages<R: Read + Seek>(
         Err(source) => return Err(PackageStoreError::InstallPackage { path: destination.clone(), source }),
     }
 
-    sync_directory(&cache_root)?;
+    sync_directory(cache_root)?;
 
     let root = existing_materialized_root(&destination, manufacturer_id)?.ok_or_else(|| {
         PackageStoreError::UnsafeStoreNode { path: destination.clone(), expected: "complete baggage directory" }
@@ -3253,7 +3250,7 @@ mod index_tests {
 
     fn hardware(product_registration: &str, relation_registration: &str, has_application: bool) -> String {
         let reference =
-            has_application.then(|| format!(r#"<ApplicationProgramRef RefId="{AP1}"/>"#)).unwrap_or_default();
+            if has_application { format!(r#"<ApplicationProgramRef RefId="{AP1}"/>"#) } else { Default::default() };
         format!(
             r#"<KNX {ROOT}><ManufacturerData><Manufacturer RefId="{MANUFACTURER}"><Hardware><Hardware Id="M-00FA_H-1" Name="Hardware" SerialNumber="1" VersionNumber="1" HasIndividualAddress="true" HasApplicationProgram="{has_application}"><Products><Product Id="{PRODUCT}" Text="Switch" OrderNumber="S-1" IsRailMounted="false" DefaultLanguage="en-US">{product_registration}</Product></Products><Hardware2Programs><Hardware2Program Id="{RELATION}" MediumTypes="MT-0">{reference}{relation_registration}</Hardware2Program></Hardware2Programs></Hardware></Hardware></Manufacturer></ManufacturerData></KNX>"#
         )

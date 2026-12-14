@@ -495,6 +495,7 @@ pub(crate) struct BusTask<C: KnxConnector> {
 }
 
 impl<C: KnxConnector> BusTask<C> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         connector: C,
         info: ConnectorInfo,
@@ -2150,32 +2151,31 @@ impl<C: KnxConnector> BusTask<C> {
 
         if let Some(deadline) = self.tl_sync.as_ref().and_then(|sync| sync.deadline)
             && now >= deadline
+            && let Some(mut sync) = self.tl_sync.take()
         {
-            if let Some(mut sync) = self.tl_sync.take() {
-                sync.deadline = None;
-                let scope = sync.scope;
-                let can_retry = sync.retry_count == 0
-                    && (scope == SyncScope::Connectionless || self.tl.state != ConnectionState::Closed);
+            sync.deadline = None;
+            let scope = sync.scope;
+            let can_retry = sync.retry_count == 0
+                && (scope == SyncScope::Connectionless || self.tl.state != ConnectionState::Closed);
 
-                if can_retry {
-                    // One retry with a fresh challenge — the first attempt
-                    // may have fallen into the device's 1 s sync-response
-                    // rate-limit window.
-                    sync.retry_count = 1;
-                    getrandom::fill(&mut sync.challenge).expect("OS CSPRNG is available");
-                    self.tl_sync = Some(sync);
+            if can_retry {
+                // One retry with a fresh challenge — the first attempt
+                // may have fallen into the device's 1 s sync-response
+                // rate-limit window.
+                sync.retry_count = 1;
+                getrandom::fill(&mut sync.challenge).expect("OS CSPRNG is available");
+                self.tl_sync = Some(sync);
 
-                    if let Some(result) = self.send_secure_sync_attempt().await? {
-                        self.execute_tl(result, None).await?;
-                    }
-                } else {
-                    log::warn!("S-A_Sync handshake timed out");
-                    self.resolve_sync_open(scope, Err(Error::SecuritySyncTimeout));
-
-                    // Nothing owns the connection once the open failed —
-                    // close it rather than leaving it to hit ConnectionBusy.
-                    self.abandon_sync_scope(scope).await?;
+                if let Some(result) = self.send_secure_sync_attempt().await? {
+                    self.execute_tl(result, None).await?;
                 }
+            } else {
+                log::warn!("S-A_Sync handshake timed out");
+                self.resolve_sync_open(scope, Err(Error::SecuritySyncTimeout));
+
+                // Nothing owns the connection once the open failed —
+                // close it rather than leaving it to hit ConnectionBusy.
+                self.abandon_sync_scope(scope).await?;
             }
         }
 

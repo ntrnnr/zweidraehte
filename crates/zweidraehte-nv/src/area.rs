@@ -35,7 +35,7 @@ impl Area {
 
     /// Whether the area starts and ends on `granule` boundaries.
     pub const fn is_aligned(&self, granule: u32) -> bool {
-        self.offset % granule == 0 && self.len % granule == 0
+        self.offset.is_multiple_of(granule) && self.len.is_multiple_of(granule)
     }
 
     /// Whether `offset` lies inside the area.

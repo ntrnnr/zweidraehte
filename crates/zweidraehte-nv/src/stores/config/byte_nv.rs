@@ -405,13 +405,14 @@ impl<M: ByteIo> NvStore for ByteNv<M> {
         })?;
 
         walk(state, |section, at| {
-            if section.kind == SectionKind::Image && self.load_image(state, section, at)? {
-                if let Some(control_id) = state.image_crc_mismatch(section.id) {
-                    let (control, control_at) =
-                        Self::locate(state, control_id).expect("image owner named its control Record");
-                    assert_eq!(control.kind, SectionKind::Record, "image owner named a non-Record control");
-                    self.persist_record(state, control, control_at)?;
-                }
+            if section.kind == SectionKind::Image
+                && self.load_image(state, section, at)?
+                && let Some(control_id) = state.image_crc_mismatch(section.id)
+            {
+                let (control, control_at) =
+                    Self::locate(state, control_id).expect("image owner named its control Record");
+                assert_eq!(control.kind, SectionKind::Record, "image owner named a non-Record control");
+                self.persist_record(state, control, control_at)?;
             }
             Ok(())
         })?;

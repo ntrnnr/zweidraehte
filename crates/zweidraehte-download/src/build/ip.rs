@@ -207,9 +207,9 @@ impl Builder<'_> {
 
         // Routing is secured by the backbone key and the timing its
         // configuration names.
-        let routing = intent
-            .filter(|intent| intent.routing == IpServiceSecurity::Secure)
-            .and_then(|intent| secrets?.backbone_key().map(|key| (key, intent)));
+        let routing = secrets
+            .and_then(|secrets| secrets.backbone_key())
+            .zip(intent.filter(|intent| intent.routing == IpServiceSecurity::Secure));
         let hashes: Option<Vec<[u8; 16]>> = secrets
             .map(|secrets| secrets.password_hashes().map(|(_, hash)| *hash).collect())
             .filter(|hashes: &Vec<_>| !hashes.is_empty());

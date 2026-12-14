@@ -244,6 +244,9 @@ impl<L: crate::layers::LinkLayerBuilderBase, S: DeviceStorage<St>, St> McTimerRe
     );
 }
 
+/// The error a device's storage reports when it cannot be used.
+type StorageError<D> = <<D as StackDefinition>::Storage as DeviceStorage<<D as StackDefinition>::State>>::Error;
+
 /// Create a new KNX stack.
 ///
 /// The runner creates the [`LayerContext`](crate::context::layer::LayerContext)
@@ -279,7 +282,7 @@ pub fn new<D: StackDefinition, const BUF_SZ: usize>(
     platform: D::Platform,
     memory_map: D::Mem,
     storage: &'static D::Storage,
-) -> Result<(Stack<'static, D>, Runner<'static, D>), <D::Storage as DeviceStorage<D::State>>::Error>
+) -> Result<(Stack<'static, D>, Runner<'static, D>), StorageError<D>>
 where
     D::LayerBuilder: LayerStackBuilder<D>,
     D::Storage: DeviceStorage<D::State>,

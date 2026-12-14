@@ -180,19 +180,19 @@ impl KnxBus {
             }
         }
 
-        if let PlaintextAccess::Allowed { validate_descriptor } = plaintext {
-            if let Ok(mut connection) = self.connect_device_under(address, LinkCredential::Plain, false).await {
-                if !validate_descriptor
-                    || connection
-                        .device_descriptor_read(0)
-                        .await
-                        .is_ok_and(|descriptor| descriptor.len() >= 2 && descriptor[..2] != [0xff, 0xff])
-                {
-                    return Ok((connection, ManagementCredential::Plaintext));
-                }
-
-                let _ = connection.close().await;
+        if let PlaintextAccess::Allowed { validate_descriptor } = plaintext
+            && let Ok(mut connection) = self.connect_device_under(address, LinkCredential::Plain, false).await
+        {
+            if !validate_descriptor
+                || connection
+                    .device_descriptor_read(0)
+                    .await
+                    .is_ok_and(|descriptor| descriptor.len() >= 2 && descriptor[..2] != [0xff, 0xff])
+            {
+                return Ok((connection, ManagementCredential::Plaintext));
             }
+
+            let _ = connection.close().await;
         }
 
         Err(Error::ManagementAccessUnavailable)

@@ -1227,6 +1227,11 @@ impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
                 }
                 // The device was just reset to factory data. Where it shows
                 // that it holds that data, the data is known device content.
+                // Deciding whether the device holds its factory data means
+                // reading it over the bus. That read belongs in the body of
+                // the arm, where it is visible, rather than in a match
+                // guard, so the nested `if` is kept on purpose.
+                #[allow(clippy::collapsible_match)]
                 Some(InternalAction::FactoryDataOptimization { erase_code, restored }) => {
                     if self.holds_factory_data(&restored.proof, *erase_code).await? {
                         let held =

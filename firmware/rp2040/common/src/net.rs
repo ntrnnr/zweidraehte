@@ -103,6 +103,9 @@ impl<const N: usize> UdpPool<N> {
         Self { slots: [const { UdpBufferSlot::new() }; N], next: critical_section::Mutex::new(Cell::new(0)) }
     }
 
+    // The pool hands out every slot at most once (see the SAFETY note
+    // below), so the `&mut` derived from `&self` never aliases another.
+    #[allow(clippy::mut_from_ref)]
     fn alloc_slot(&'static self) -> &'static mut UdpBuffers {
         critical_section::with(|cs| {
             let slot = self.next.borrow(cs).get();
@@ -215,6 +218,9 @@ impl<const N: usize> TcpPool<N> {
     /// The guard owns the slot for as long as it lives; drop it
     /// (typically by dropping the surrounding [`EmbassyTcpStream`]) to
     /// return the slot to the free-list.
+    // A slot's free bit stays clear for as long as its guard lives, so the
+    // `&mut` slices derived from `&self` never alias another allocation.
+    #[allow(clippy::mut_from_ref)]
     fn alloc_slot(&'static self) -> Option<(PoolSlotGuard, &'static mut [u8], &'static mut [u8])> {
         critical_section::with(|cs| {
             let bits = self.free_bits.borrow(cs).get();
@@ -332,6 +338,10 @@ impl UdpInner {
         SocketAddrV4::new(ip, self.local_port)
     }
 
+    // The mutable borrow is held for as long as the receive waits. That is
+    // sound only because the KNX/IP stack never sends on a socket while a
+    // receive on it is pending, as the documentation of `UdpInner` explains.
+    #[allow(clippy::await_holding_refcell_ref)]
     async fn recv_from_v4(&self, buf: &mut [u8]) -> Result<(usize, SocketAddrV4, Option<Ipv4Addr>), UdpError> {
         let mut socket = self.socket.borrow_mut();
         let result = socket
@@ -357,6 +367,9 @@ impl UdpInner {
         Ok(result)
     }
 
+    // The shared borrow is held while the send waits; it relies on the same
+    // invariant as the receive in `recv_from_v4`.
+    #[allow(clippy::await_holding_refcell_ref)]
     async fn send_to_v4(&self, buf: &[u8], addr: SocketAddrV4) -> Result<usize, UdpError> {
         let ep = IpEndpoint::new(embassy_net::IpAddress::Ipv4(*addr.ip()), addr.port());
         self.socket.borrow().send_to(buf, ep).await.map_err(UdpError::SendError)?;

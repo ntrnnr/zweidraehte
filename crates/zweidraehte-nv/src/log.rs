@@ -95,8 +95,8 @@ impl LogGeometry {
     /// not start on a sector boundary. In a `const` context that is a
     /// compile error.
     pub const fn two_banks(offset: u32, len: u32, sector_size: u32) -> Self {
-        assert!(offset % sector_size == 0, "a log starts on a sector boundary");
-        assert!(len % (2 * sector_size) == 0, "a two-bank log splits into two banks of whole sectors");
+        assert!(offset.is_multiple_of(sector_size), "a log starts on a sector boundary");
+        assert!(len.is_multiple_of(2 * sector_size), "a two-bank log splits into two banks of whole sectors");
         assert!(len > 0, "a log needs at least one sector per bank");
         Self { offset, sector_size, sectors_per_bank: len / sector_size / 2, banks: 2 }
     }
@@ -111,8 +111,8 @@ impl LogGeometry {
     /// boundary, or has fewer than the two sectors rotation needs. In a
     /// `const` context that is a compile error.
     pub const fn one_sector_per_bank(offset: u32, len: u32, sector_size: u32) -> Self {
-        assert!(offset % sector_size == 0, "a log starts on a sector boundary");
-        assert!(len % sector_size == 0, "a one-sector-per-bank log is whole sectors");
+        assert!(offset.is_multiple_of(sector_size), "a log starts on a sector boundary");
+        assert!(len.is_multiple_of(sector_size), "a one-sector-per-bank log is whole sectors");
         assert!(len >= 2 * sector_size, "rotation needs at least two banks");
         Self { offset, sector_size, sectors_per_bank: 1, banks: len / sector_size }
     }

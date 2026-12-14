@@ -344,6 +344,10 @@ impl DirectUart {
     /// - The UART FIFO is **disabled** so each byte triggers an interrupt
     /// - The ISR reads bytes into a ring buffer
     /// - RX and TX interrupts are enabled
+    // This returns the two halves rather than `Self`. `DirectUart` itself
+    // is only a name for the driver; the firmware keeps and uses the
+    // transmit and receive halves.
+    #[allow(clippy::new_ret_no_self)]
     pub fn new<T: DirectUartInstance>(
         _uart: Uart<'_, Blocking>,
         _irq: impl Binding<T::Interrupt, DirectInterruptHandler<T>>,

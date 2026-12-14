@@ -245,16 +245,18 @@ async fn knx_task(runner: Runner<'static, PicoEthSecureLightSwitch>) -> ! {
     runner.run().await
 }
 
+/// The W5500 driver's runner: the chip on SPI0 with its interrupt input and
+/// reset output.
+type W5500Runner = embassy_net_wiznet::Runner<
+    'static,
+    W5500,
+    ExclusiveDevice<Spi<'static, SPI0, Async>, Output<'static>, Delay>,
+    Input<'static>,
+    Output<'static>,
+>;
+
 #[embassy_executor::task]
-async fn w5500_task(
-    runner: embassy_net_wiznet::Runner<
-        'static,
-        W5500,
-        ExclusiveDevice<Spi<'static, SPI0, Async>, Output<'static>, Delay>,
-        Input<'static>,
-        Output<'static>,
-    >,
-) -> ! {
+async fn w5500_task(runner: W5500Runner) -> ! {
     runner.run().await
 }
 

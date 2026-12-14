@@ -301,8 +301,7 @@ fn wrapping_image_range_is_rejected<B: Backend>() {
 
     let failure =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.persist(&state, IMG_LARGE, u16::MAX, 2)))
-            .err()
-            .expect("wrapping range must panic");
+            .expect_err("wrapping range must panic");
 
     let message = failure
         .downcast_ref::<std::string::String>()

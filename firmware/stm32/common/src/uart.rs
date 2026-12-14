@@ -314,6 +314,10 @@ impl DirectUart {
     ///   via EIE) are enabled so the ISR can drop corrupted bytes.
     /// - TXE interrupts are enabled only when the sender has more bytes
     ///   to push than TDR can currently hold.
+    // This returns the two halves rather than `Self`. `DirectUart` itself
+    // is only a name for the driver; the firmware keeps and uses the
+    // transmit and receive halves.
+    #[allow(clippy::new_ret_no_self)]
     pub fn new<T: DirectUartInstance>(
         uart: Uart<'_, Blocking>,
         _irq: impl Binding<T::Interrupt, DirectInterruptHandler<T>>,

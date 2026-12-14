@@ -93,6 +93,9 @@ fn parse_access_key_arg(value: &str) -> std::result::Result<u32, String> {
     zweidraehte_project::parse_access_key(value).map_err(|error| error.to_string())
 }
 
+// The command is parsed once per run, so its size does not matter, and
+// boxing the large variants would only obscure the clap definitions.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// List the interfaces found: the KNXnet/IP servers that answer a

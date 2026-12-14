@@ -62,8 +62,8 @@ static RNG: Mutex<RefCell<Option<ChaCha20Rng>>> = Mutex::new(RefCell::new(None))
 
 /// Number of ADC samples collected at boot to build the seed.
 ///
-/// Each sample contributes ~0.5–1 bit of real entropy (quantisation
-/// + thermal noise + ambient EMI). At ~12 µs per sample (ADC clock /
+/// Each sample contributes ~0.5–1 bit of real entropy (quantisation,
+/// thermal noise and ambient EMI). At ~12 µs per sample (ADC clock /
 /// 160.5 cycles sample-time, 12-bit conversion) 1024 samples adds
 /// ~12 ms to boot — unnoticeable. With 1024 bits of raw-LSB input
 /// folded into a 256-bit seed, the seed has well over 256 bits of
