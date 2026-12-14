@@ -621,15 +621,15 @@ impl Family {
     /// (03/05/01 §4.1.2.2, Table 7). It is managed like a BIM M112 and its
     /// programs are laid out like one's: Master Data files it under that
     /// management model, and names no property for it.
-    // TODO: a coupler has a filter table and no association table, so a
-    // build never looks for the segment. Requiring one refuses every full
-    // download of such a program; drop it once a product shows that.
+    ///
+    /// Its group tables are a coupler's, not a BIM M112 end device's: it
+    /// has a filter table and no association table, so its programs need
+    /// no segment for one.
     pub(super) const MEDIA_COUPLER_PL: Self = Self {
         name: "Media Coupler PL-TP",
         interface_objects: false,
         second_program_machine: Some(4),
         pei_type: Some(Self::BIM_M112_PEI_TYPE),
-        association_segment_required: true,
         ..Self::COMMON
     };
 

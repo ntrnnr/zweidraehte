@@ -460,12 +460,9 @@ mod tests {
         // Other management models place their tables differently.
         assert_eq!(unprogrammable(&product, master.get_mask_version("MV-0300"), FULL), None);
 
-        // The media coupler that is managed like a System 7 device is
-        // refused like one.
-        assert_eq!(
-            unprogrammable(&product, master.get_mask_version("MV-1900"), FULL),
-            Some(Unprogrammable::MissingAssociationTable)
-        );
+        // The media coupler that is managed like a System 7 device is not
+        // refused: a coupler has a filter table and no association table.
+        assert_eq!(unprogrammable(&product, master.get_mask_version("MV-1900"), FULL), None);
     }
 
     #[test]
