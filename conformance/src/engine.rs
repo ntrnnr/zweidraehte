@@ -1529,6 +1529,10 @@ pub struct Summary {
     pub failed: usize,
     /// Selected cases blocked by suite preparation or an earlier sequential failure.
     pub blocked: usize,
+    /// Selected cases that hold nothing but comments, which say why: a
+    /// case that does not apply to the device, or a check not written
+    /// yet. They exercise nothing, so they neither pass nor fail.
+    pub not_exercised: usize,
     /// Suites with at least one failed preparation step, even if no cases exist.
     pub preparation_failed: usize,
     /// Suites with at least one failed teardown step, even if no cases exist.
@@ -1559,6 +1563,7 @@ impl Summary {
         println!("  Passed:       {} ✅", self.passed);
         println!("  Failed:       {} ❌", self.failed);
         println!("  Blocked:      {}", self.blocked);
+        println!("  Not Exercised: {}", self.not_exercised);
         println!("  Prep Failed:  {} suite(s)", self.preparation_failed);
         println!("  Cleanup Failed: {} suite(s)", self.teardown_failed);
         println!("  Attempted Steps: {}", self.steps);
@@ -1795,6 +1800,28 @@ pub async fn run_suites(suites: &[TestSuite], opts: &EngineOptions) -> Summary {
             if opts.case_order == CaseOrder::Sequential && summary.failed > 0 {
                 summary.blocked += 1;
                 println!("❌ Blocked {}: an earlier case failed", test.name);
+                continue;
+            }
+
+            // A case made of comments alone sends and expects nothing, so
+            // running it would count a pass for a check that never happened.
+            // Its comments say why: the case does not apply to the device,
+            // or its check is not written yet.
+            if test
+                .preparation
+                .iter()
+                .chain(&test.steps)
+                .chain(&test.teardown)
+                .all(|step| matches!(step, TestStep::Comment(_)))
+            {
+                summary.not_exercised += 1;
+                println!("⚠️  Not exercised: {}", test.name);
+                for step in test.preparation.iter().chain(&test.steps).chain(&test.teardown) {
+                    if let TestStep::Comment(text) = step {
+                        println!("    {text}");
+                    }
+                }
+                println!();
                 continue;
             }
 

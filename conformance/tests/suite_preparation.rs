@@ -8,7 +8,7 @@ use std::sync::Once;
 use zweidraehte_conformance::engine::{CaseOrder, EngineOptions, run_suites};
 use zweidraehte_conformance::harness::DutMode;
 use zweidraehte_conformance::logger;
-use zweidraehte_conformance::tests::helpers::{expect, inject, set_programming_mode};
+use zweidraehte_conformance::tests::helpers::{expect, inject, set_programming_mode, wait};
 use zweidraehte_conformance::{TestCase, TestSuite};
 
 static LOGGER: Once = Once::new();
@@ -230,15 +230,19 @@ async fn teardown_failures_fail_the_run_but_finish_cleanup() {
 async fn sequential_teardown_failure_blocks_dependent_cases() {
     LOGGER.call_once(|| logger::init(log::LevelFilter::Warn, false));
 
+    // Each case does the least that counts as exercising the DUT: a case
+    // with no steps at all is reported as not exercised, not as passed.
+    let case = |name: &'static str| TestCase::new(name).with_steps(vec![wait(0)]);
+
     for suite_cleanup in [false, true] {
         let mut first = TestSuite::new("Provisioning", BTreeMap::new())
-            .with_cases(vec![TestCase::new("prerequisite"), TestCase::new("depends on prerequisite")]);
+            .with_cases(vec![case("prerequisite"), case("depends on prerequisite")]);
         if suite_cleanup {
             first.teardown = vec![inject("#MISSING")];
         } else {
             first.cases[0].teardown = vec![inject("#MISSING")];
         }
-        let next = TestSuite::new("Later suite", BTreeMap::new()).with_cases(vec![TestCase::new("target")]);
+        let next = TestSuite::new("Later suite", BTreeMap::new()).with_cases(vec![case("target")]);
         let opts = EngineOptions {
             divisor: 1,
             dut_mode: DutMode::SystemB,
@@ -254,7 +258,9 @@ async fn sequential_teardown_failure_blocks_dependent_cases() {
         assert_eq!(summary.preparation_failed, 0);
         assert_eq!(summary.teardown_failed, usize::from(suite_cleanup));
         assert_eq!(summary.blocked, if suite_cleanup { 1 } else { 2 });
-        assert_eq!(summary.steps, 1, "the failed cleanup counts; blocked cases do not");
+        // The cases that ran count one step each, and the failed cleanup one
+        // more; blocked cases count none.
+        assert_eq!(summary.steps, if suite_cleanup { 3 } else { 2 }, "the failed cleanup counts; blocked cases do not");
         assert_eq!(summary.exit_code(), ExitCode::FAILURE);
     }
 }

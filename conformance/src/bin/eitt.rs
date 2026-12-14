@@ -238,6 +238,7 @@ async fn run() -> ExitCode {
                     total.passed += summary.passed;
                     total.failed += summary.failed;
                     total.blocked += summary.blocked;
+                    total.not_exercised += summary.not_exercised;
                     total.preparation_failed += summary.preparation_failed;
                     total.teardown_failed += summary.teardown_failed;
                     total.steps += summary.steps;
