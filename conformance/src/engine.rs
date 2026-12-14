@@ -113,6 +113,24 @@ fn scale_ms(ms: u32, divisor: u64) -> u64 {
     scale_with_floor(ms, divisor, EXPECT_FLOOR_MS)
 }
 
+/// Time a scaled run allows on top of a window that waits for a frame to
+/// arrive, for the host's scheduling. In fast mode a window of 2 s is
+/// 40 ms, and the DUT's timer for a randomly delayed answer has been seen
+/// to wake 43 ms late on a loaded host, so a correct answer missed its
+/// window. The allowance costs a passing run nothing, since such a window
+/// ends when the frame arrives; it only lengthens a failure.
+///
+/// It is not added where the window is the check: an `ExpectNone` waits
+/// out its whole window, and a longer one would only slow every run. A
+/// realtime run keeps the exact windows of the specification.
+const ARRIVAL_SLACK_MS: u64 = 100;
+
+/// Scale the window of a step that waits for a frame to arrive; see
+/// [`ARRIVAL_SLACK_MS`].
+fn scale_arrival_ms(ms: u32, divisor: u64) -> u64 {
+    if divisor <= 1 { ms as u64 } else { scale_ms(ms, divisor) + ARRIVAL_SLACK_MS }
+}
+
 /// Scale a short inter-step delay. Uses the low
 /// [`DELAY_FLOOR_MS`] so scaling matches baseline timing — too
 /// much delay provokes DUT TL retransmissions that pollute the
@@ -373,7 +391,7 @@ async fn step_expect(
     timeout_ms: u32,
     time_divisor: u64,
 ) -> StepOk {
-    let ms = if timeout_ms == 0 { scale_ms(1000, time_divisor) } else { scale_ms(timeout_ms, time_divisor) };
+    let ms = scale_arrival_ms(if timeout_ms == 0 { 1000 } else { timeout_ms }, time_divisor);
     println!("  [{}] ⬆️  Expect: {:02X?} ({}ms)", index, matcher.expected, ms);
     match harness.next_frame(Duration::from_millis(ms)).await {
         Ok(Some(tagged)) => {
@@ -420,7 +438,7 @@ async fn step_expect_block(
     ctx: &mut StepContext<'_>,
 ) -> StepOk {
     let time_divisor = ctx.divisor;
-    let ms = if timeout_ms == 0 { scale_ms(1000, time_divisor) } else { scale_ms(timeout_ms, time_divisor) };
+    let ms = scale_arrival_ms(if timeout_ms == 0 { 1000 } else { timeout_ms }, time_divisor);
     println!("  [{}] ⬆️⬆️  ExpectBlock ({} elements, total window {}ms)", index, matchers.len(), ms);
 
     let needs_secure = matchers.iter().any(|m| matches!(m, BlockExpect::Secure { .. }));
@@ -788,7 +806,7 @@ async fn step_expect_secure(
         return false;
     };
 
-    let ms = if timeout_ms == 0 { scale_ms(1000, time_divisor) } else { scale_ms(timeout_ms, time_divisor) };
+    let ms = scale_arrival_ms(if timeout_ms == 0 { 1000 } else { timeout_ms }, time_divisor);
 
     println!(
         "  [{}] 🔒⬆️  ExpectSecure ({:?}, key={}, timeout={}ms)",
@@ -1040,7 +1058,7 @@ async fn receive_sync_res(
     };
 
     let key = security_key(sec, &sync_expect.key_name, index)?;
-    let ms = scale_ms(timeout_ms, time_divisor);
+    let ms = scale_arrival_ms(timeout_ms, time_divisor);
     println!("  [{}] 🔄⬆️  ExpectSyncRes (timeout={}ms)", index, ms);
 
     let tagged = match harness.next_frame(Duration::from_millis(ms)).await {
@@ -1349,7 +1367,7 @@ async fn step_expect_sync_req_then_respond(
     let Some(response_key) = security_key(sec, &params.key_name, index) else {
         return false;
     };
-    let ms = scale_ms(timeout_ms, time_divisor);
+    let ms = scale_arrival_ms(timeout_ms, time_divisor);
     println!("  [{}] ExpectSyncReqThenRespond (timeout={}ms)", index, ms);
 
     let tagged = match harness.next_frame(Duration::from_millis(ms)).await {
