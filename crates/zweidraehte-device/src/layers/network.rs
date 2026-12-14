@@ -26,8 +26,14 @@ pub struct NetworkLayer<'a, D: StackDefinition> {
     /// LL confirmation's service type back to the correct N_*_Con form.
     /// Multiple requests can be in-flight because TL sends fire-and-forget;
     /// confirmations arrive in the same order as requests.
-    pending_addr_types: Deque<AddressType, 4>,
+    pending_addr_types: Deque<AddressType, MAX_UNCONFIRMED_REQUESTS>,
 }
+
+/// How many link layer requests the network layer lets wait for their
+/// confirmation at once. A further request is dropped here before it reaches
+/// the link layer, so a link layer that queues this many frames never has to
+/// turn one away.
+pub(crate) const MAX_UNCONFIRMED_REQUESTS: usize = 4;
 
 impl<'a, D: StackDefinition> NetworkLayer<'a, D> {
     /// Create a new Network Layer from a [`StackContext`].

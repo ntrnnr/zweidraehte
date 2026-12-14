@@ -57,6 +57,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_sync::channel::{DynamicReceiver, DynamicSender};
 use embassy_time::{Instant, Timer};
+use heapless::Deque;
 
 use crate::actor::Request;
 use busy::ChipBusyRequest;
@@ -71,6 +72,7 @@ use zweidraehte_proto::messages::{
 };
 
 use crate::layers::Inbox;
+use crate::layers::network::MAX_UNCONFIRMED_REQUESTS;
 use zweidraehte_proto::messages::builder::RequestMessage;
 
 pub mod busmon;
@@ -366,8 +368,9 @@ where
     // Receive buffer
     receive_buffer: Option<Buffer<'static>>,
 
-    // Transmission state
-    pending_tx: Option<PendingTransmission>,
+    // Transmission state. Frames wait here, in the order the network layer
+    // sent them, until the frame on the wire is confirmed.
+    pending_tx: Deque<PendingTransmission, MAX_UNCONFIRMED_REQUESTS>,
     current_tx: Option<CurrentTransmission>,
 
     // Timeout tracking — main and send state machines use independent deadlines
@@ -451,7 +454,7 @@ where
             retry_config: RetryConfig::default(),
             address_checker,
             receive_buffer: None,
-            pending_tx: None,
+            pending_tx: Deque::new(),
             current_tx: None,
             timeout_deadline: None,
             send_timeout_deadline: None,
@@ -1088,29 +1091,43 @@ where
         }
     }
 
-    /// Queue a frame for transmission
+    /// Queue a frame for transmission.
+    ///
+    /// The network layer pairs each confirmation with the oldest request that
+    /// has none yet, so frames must be sent and confirmed in the order they
+    /// arrive. A frame that cannot start at once therefore waits behind the
+    /// others instead of replacing one: a replaced frame would be confirmed
+    /// before the frame on the wire, and every later confirmation would be
+    /// paired with the wrong request.
+    ///
+    /// The request channel is still read while frames wait. Refusing to read
+    /// it would let the router block on a full request channel while this
+    /// layer blocks on a full indication channel, and neither would move.
     async fn queue_transmission(&mut self, msg: Buffer<'static>) {
         // If idle and nothing pending, start immediately
-        if self.main_ctx.main_state == MainState::Idle && self.pending_tx.is_none() && self.current_tx.is_none() {
+        if self.main_ctx.main_state == MainState::Idle && self.pending_tx.is_empty() && self.current_tx.is_none() {
             self.start_transmission(msg).await;
             return;
         }
 
-        // Replace any pending transmission — send error confirmation for the displaced one
-        if let Some(old) = self.pending_tx.take() {
-            let mut error_msg = KnxMessageBuffer::new(old.buffer, ServiceType::L_Data_Con);
+        // The network layer holds back any request beyond
+        // `MAX_UNCONFIRMED_REQUESTS`, and the frame on the wire is one of
+        // them, so the queue cannot be full. Should it be anyway, the newest
+        // frame is refused. Its negative confirmation then overtakes those of
+        // the waiting frames, which does less harm than losing an older frame.
+        if let Err(rejected) = self.pending_tx.push_back(PendingTransmission { buffer: msg }) {
+            error!("TPUART: transmit queue full, refusing a frame");
+            let mut error_msg = KnxMessageBuffer::new(rejected.buffer, ServiceType::L_Data_Con);
             error_msg.ctrl_field_mut().set_c(Confirm::Err);
             self.conf_tx.send(ConfirmationMessage::confirmation(error_msg)).await;
         }
-
-        self.pending_tx = Some(PendingTransmission { buffer: msg });
     }
 
     /// Check and start pending transmission if idle
     async fn check_pending_transmission(&mut self) {
         if self.main_ctx.main_state == MainState::Idle
             && self.current_tx.is_none()
-            && let Some(pending) = self.pending_tx.take()
+            && let Some(pending) = self.pending_tx.pop_front()
         {
             self.start_transmission(pending.buffer).await;
         }
@@ -1319,6 +1336,94 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffers::{BufferManager, DynBufferManager};
+    use crate::context::{ApduLengthContext, BufferManagerContext};
+    use embassy_futures::block_on;
+    use embassy_sync::{blocking_mutex::raw::NoopRawMutex, channel::Channel};
+
+    // ========================================================================
+    // Queueing frames behind the one on the wire
+    // ========================================================================
+
+    /// A context that only hands out buffers, which is all queueing needs.
+    struct QueueContext {
+        buffers: DynBufferManager<'static>,
+    }
+
+    impl BufferManagerContext for QueueContext {
+        fn buffer_manager(&self) -> &DynBufferManager<'static> {
+            &self.buffers
+        }
+    }
+
+    impl ApduLengthContext for QueueContext {
+        fn max_apdu_length(&self) -> u16 {
+            15
+        }
+
+        fn set_max_apdu_length(&self, _length: u16) {}
+    }
+
+    /// A UART that swallows what is written and never receives anything.
+    struct SilentUart;
+
+    impl embedded_io_async::ErrorType for SilentUart {
+        type Error = core::convert::Infallible;
+    }
+
+    impl embedded_io_async::Write for SilentUart {
+        async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+            Ok(buf.len())
+        }
+    }
+
+    impl embedded_io_async::Read for SilentUart {
+        async fn read(&mut self, _buf: &mut [u8]) -> Result<usize, Self::Error> {
+            core::future::pending().await
+        }
+    }
+
+    /// Frames that arrive while the link layer is busy are sent in their
+    /// order and none is confirmed early. The network layer pairs each
+    /// confirmation with its oldest open request, so a frame that was
+    /// dropped with a negative confirmation while an earlier one was still
+    /// on the wire would shift every later pairing by one.
+    #[test]
+    fn frames_arriving_while_busy_wait_in_order() {
+        // Buffers sent through the stack channels require static backing memory.
+        let pool = Box::leak(Box::new([[0u8; 64]; 8]));
+
+        // SAFETY: the leaked pool outlives every buffer and the manager.
+        let manager = Box::leak(Box::new(unsafe { BufferManager::new(pool) }));
+        let ctx = QueueContext { buffers: manager.dyn_buffer_manager() };
+        let indications = Channel::<NoopRawMutex, _, 1>::new();
+        let confirmations = Channel::<NoopRawMutex, _, 4>::new();
+        let mut layer =
+            TpUartLinkLayer::new(SilentUart, SilentUart, &ctx, indications.dyn_sender(), confirmations.dyn_sender());
+
+        // The layer has not finished its reset, so nothing can start yet and
+        // every frame has to wait. The frames differ in their last octet.
+        let frames: [[u8; 9]; 3] = core::array::from_fn(|i| [0xBC, 0x11, 0x01, 0x12, 0x03, 0x60, 0x00, 0x80, i as u8]);
+        for frame in &frames {
+            let buffer = ctx.buffers.try_alloc_from_slice(frame).expect("pool has room for every frame");
+            block_on(layer.queue_transmission(buffer));
+        }
+
+        assert!(confirmations.try_receive().is_err(), "no frame is confirmed before it is sent");
+        let waiting: Vec<u8> = layer.pending_tx.iter().map(|pending| pending.buffer[8]).collect();
+        assert_eq!(waiting, [0, 1, 2]);
+
+        // Once the layer is idle, the oldest frame goes on the wire first and
+        // the others keep their order behind it.
+        layer.main_ctx.main_state = MainState::Idle;
+        block_on(layer.check_pending_transmission());
+
+        let current = layer.current_tx.as_ref().expect("the oldest frame started");
+        assert_eq!(current.knx_buffer[8], 0);
+        let waiting: Vec<u8> = layer.pending_tx.iter().map(|pending| pending.buffer[8]).collect();
+        assert_eq!(waiting, [1, 2]);
+        assert!(confirmations.try_receive().is_err());
+    }
 
     #[test]
     fn standard_apdu_boundary_matches_the_wire_frame() {
