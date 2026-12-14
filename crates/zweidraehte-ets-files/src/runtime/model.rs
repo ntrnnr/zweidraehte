@@ -141,7 +141,7 @@ impl ParameterInfo {
     /// The raw value of an untouched instance, optionally through one reference.
     ///
     /// Any `InitialValue` outranks the `Value` defaults, the reference's
-    /// first: the reference tool resets an instance to its initial value and
+    /// first: an instance is reset to its initial value and
     /// falls back to the reference's or parameter's default only without one.
     /// A parameter without an active instance stores its `Value` instead.
     pub fn untouched_default<'a>(&'a self, reference: Option<&'a crate::schema::ParameterRef>) -> &'a str {

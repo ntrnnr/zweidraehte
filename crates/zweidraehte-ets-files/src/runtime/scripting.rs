@@ -7,8 +7,8 @@
 //! one. A `ParameterValidation` decides whether an edit is acceptable before
 //! the value is stored.
 //!
-//! Neither kind derives values continuously. The reference executes them only
-//! while a user edits one parameter: validations gate the edit, the new value
+//! Neither kind derives values continuously. They run only while a user
+//! edits one parameter: validations gate the edit, the new value
 //! is stored, and the calculations reachable from that parameter run once in
 //! dependency order. Their results become ordinary stored values. Adding a
 //! device, loading a project, and compiling a download never run a script,
@@ -17,8 +17,8 @@
 //!
 //! This module holds the parts which do not need a live device: the
 //! dependency plan, the `context` argument parser and the script host. The
-//! host follows the reference's classic JScript engine, which the reference
-//! prefers on its own platform, rather than its portable fallbacks.
+//! host follows classic JScript semantics rather than those of a portable
+//! ECMAScript fallback.
 
 use std::collections::HashMap;
 
@@ -50,18 +50,18 @@ pub(crate) struct CalculationEdges {
 
 /// The calculations an edit of `changed` triggers, in execution order.
 ///
-/// This mirrors the reference's planner. Starting at the edited parameter it
-/// adds every calculation mentioning it, in declaration order; the direction
-/// is left-to-right when the parameter is an `L` member and right-to-left
-/// otherwise. A calculation's outputs then become parameters whose own
-/// calculations are added in turn. A calculation already planned in the
-/// opposite direction is not added again: editing `R` runs the right-to-left
-/// transformation, whose `L` outputs must not immediately trigger the same
-/// calculation left-to-right. The nodes are finally ordered topologically
+/// Starting at the edited parameter, the plan adds every calculation
+/// mentioning it, in declaration order; the direction is left-to-right when
+/// the parameter is an `L` member and right-to-left otherwise. A
+/// calculation's outputs then become parameters whose own calculations are
+/// added in turn. A calculation already planned in the opposite direction is
+/// not added again: editing `R` runs the right-to-left transformation, whose
+/// `L` outputs must not immediately trigger the same calculation
+/// left-to-right. The nodes are finally ordered topologically
 /// from the edited parameter.
 ///
 /// # Errors
-/// A cyclic dependency yields no plan; the reference then runs nothing.
+/// A cyclic dependency yields no plan, and then nothing runs.
 pub(crate) fn plan_for_change(
     calculations: &[CalculationEdges],
     changed: &str,
@@ -268,7 +268,7 @@ pub(crate) fn script_name(alias: Option<&str>, reference_name: Option<&str>, par
 ///
 /// `{{name}}` placeholders take the textual value of the executing module
 /// instance's argument of that name, or `""` (two quote characters) when
-/// there is none. The result is then parsed as the reference's lenient JSON:
+/// there is none. The result is then parsed as lenient JSON:
 /// unquoted property names such as `{ LR: 1 }` are common.
 pub(crate) fn context_arguments(
     parameters: Option<&str>,
@@ -280,7 +280,7 @@ pub(crate) fn context_arguments(
         argument(&captures["arg"]).unwrap_or_else(|| "\"\"".to_owned())
     });
     // Arrays also become objects, so only the leading brace tells the
-    // object the reference requires apart from them.
+    // required object apart from them.
     match LenientJson::new(&expanded).document()? {
         ContextValue::Object(fields) if expanded.trim_start().starts_with('{') => Ok(fields),
         _ => Err(format!("script parameters {parameters:?} are not a JSON object")),
@@ -288,7 +288,7 @@ pub(crate) fn context_arguments(
 }
 
 /// A `context` member. Arrays become objects keyed `"0"`, `"1"`, … without a
-/// `length`, as the reference's host objects do.
+/// `length`, like the other host objects.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ContextValue {
     Null,
@@ -501,12 +501,11 @@ fn integer_from_number(number: f64) -> Result<i64, String> {
     }
 }
 
-/// `Double.ToString()` of the reference's runtime: fifteen significant
-/// digits, exponent notation for exponents below -4 or above 14.
+/// Format a number with fifteen significant digits, exponent notation for
+/// exponents below -4 or above 14.
 ///
-/// TODO: the reference formats with the user's culture, so a German
-/// installation writes a decimal comma. Model the culture once projects
-/// record it.
+/// TODO: format with the user's culture, so that a German installation
+/// writes a decimal comma. Model the culture once projects record it.
 #[cfg_attr(not(feature = "javascript"), allow(dead_code))]
 fn format_double(number: f64) -> String {
     if number.is_nan() {
@@ -558,8 +557,8 @@ mod host {
     /// Host objects every function-style script call receives. They are
     /// JavaScript so that no native closure has to outlive one call.
     ///
-    /// `expando` reproduces the reference's host objects: a script may read
-    /// and assign their existing fields but adding one fails the call.
+    /// `expando` makes the host objects closed: a script may read and assign
+    /// their existing fields but adding one fails the call.
     const PRELUDE: &str = r#"(function (messagesByName, messagesByNumber) {
         function toInt32(value) {
             var number = Number(value);
@@ -609,7 +608,7 @@ mod host {
     impl Session {
         fn new(host: &ScriptHost<'_>, with_globals: bool) -> Result<Self, String> {
             let mut context = Context::default();
-            // The reference imposes no limits. These only stop a runaway
+            // Scripts have no defined limits. These only stop a runaway
             // script from hanging the caller.
             context.runtime_limits_mut().set_loop_iteration_limit(10_000_000);
             context.runtime_limits_mut().set_recursion_limit(512);
@@ -647,8 +646,8 @@ mod host {
             };
             let expando = member("expando", &mut context);
             if with_globals {
-                // The reference registers both objects with their members
-                // as globals, so `getMessage(3)` and `info("…")` resolve
+                // Both objects and their members are registered as
+                // globals, so `getMessage(3)` and `info("…")` resolve
                 // without a qualifier.
                 let application = member("application", &mut context);
                 let log = member("log", &mut context);
@@ -701,7 +700,7 @@ mod host {
         fn context_object(&mut self, fields: &[(String, ContextValue)]) -> Result<JsValue, String> {
             let mut values = Vec::new();
             for (name, value) in fields {
-                // The reference omits members whose value is `null`.
+                // Members whose value is `null` are omitted.
                 if *value != ContextValue::Null {
                     values.push((name.clone(), self.context_value(value)?));
                 }
@@ -709,19 +708,18 @@ mod host {
             Ok(self.fields(values)?.1)
         }
 
-        /// `CoerceToScriptingType` of the reference's JScript engine.
+        /// Coerce a parameter value into the script value a script sees.
         fn script_value(&mut self, binding: &ScriptBinding<'_>) -> Result<JsValue, String> {
             Ok(match &binding.value {
                 ParameterValue::Integer(value) => JsValue::from(*value as f64),
                 ParameterValue::Float(value) => JsValue::from(*value),
                 ParameterValue::Text(value) => match binding.type_def {
                     Some(ParameterTypeDef::TypeColor(color)) => {
-                        // The reference parses three-octet colours with
-                        // `Color.FromArgb(r, g, b)`, which is opaque, and hands
-                        // scripts `Color.ToArgb()`: a signed 32-bit integer
-                        // with the alpha octet set, so `#FF0000` is -65536.
-                        // TODO: four-octet spaces such as RGBW; the reference's
-                        // parser reads only three octets of them.
+                        // A three-octet colour is opaque: scripts receive it
+                        // as an ARGB value, a signed 32-bit integer with the
+                        // alpha octet set, so `#FF0000` is -65536.
+                        // TODO: four-octet spaces such as RGBW. How a script
+                        // sees them is not settled; this hands it all four.
                         let bytes = color
                             .space
                             .decode_value(value)
@@ -739,11 +737,11 @@ mod host {
             })
         }
 
-        /// `CoerceToParameterType` of the reference's JScript engine.
+        /// Coerce a script value back into a parameter value.
         /// `None` keeps the parameter's value.
         ///
-        /// The reference coerces undefined to null; its final parameter
-        /// setter ignores null and retains the previous value.
+        /// Undefined coerces to null, and storing null ignores it and
+        /// retains the previous value.
         fn parameter_value(
             &mut self,
             value: &JsValue,
@@ -827,8 +825,8 @@ mod host {
                     _ => return Err(format!("`{name}` received an unsupported value")),
                 },
             };
-            // The reference's checked numeric setter enforces the declared
-            // bounds after coercion. Check here so downstream calculations
+            // Storing a number enforces the declared bounds after
+            // coercion. Check here so downstream calculations
             // cannot consume an invalid intermediate result. Editor access
             // checks do not apply: calculations can write hidden outputs.
             // TODO: verify the final setter constraints for other types.
@@ -928,7 +926,7 @@ mod host {
         inputs: &[ScriptBinding<'_>],
         outputs: &[ScriptBinding<'_>],
     ) -> Result<Vec<Option<ParameterValue>>, String> {
-        // The reference declares every alias globally and wraps the body in a
+        // Every alias is declared globally and the body is wrapped in a
         // function, so `return` is legal and a `var` inside the body shadows
         // the output of the same name.
         let mut source = String::new();
@@ -1040,8 +1038,7 @@ pub(crate) fn execute_calculation(
         // TODO: interpret VBScript. Product bodies use `Dim`, `If`,
         // `While`, `Select Case`, integer division, `&H` literals and only
         // `CInt`, `Int`, `CLng`, `CByte`, `CDbl`, `CStr`, `IsNumeric` and
-        // `Round`; the reference's own portable interpreter supports the
-        // same subset.
+        // `Round`, so an interpreter of that subset suffices.
         "vbscript" => Err(format!("calculation `{}` needs a VBScript interpreter", calculation.id)),
         other => Err(format!("calculation `{}` uses unsupported language `{other}`", calculation.id)),
     }
@@ -1168,7 +1165,7 @@ mod tests {
     #[test]
     fn a_chain_writing_back_into_the_edited_parameter_is_no_cycle() {
         // Editing `b` runs calc 0 backwards into `a`; `a` feeds `c`, whose
-        // calculation writes `b` again. The reference plans all three.
+        // calculation writes `b` again. All three are planned.
         let calculations = [edges(&["a"], &["b"]), edges(&["a"], &["c"]), edges(&["c"], &["b"])];
         assert_eq!(plan_for_change(&calculations, "b").expect("only the edited parameter is revisited"), [
             (0, Direction::RightToLeft),

@@ -52,8 +52,8 @@ pub struct ParameterOverlay<'a> {
 /// Where one visible ParameterRef falls among the others for its stored
 /// parameter when a download writes them.
 ///
-/// Every active reference owns its own value, and the reference tool writes
-/// each active reference's value to the shared storage in turn, so the last
+/// Every active reference owns its own value, and a download writes each
+/// active reference's value to the shared storage in turn, so the last
 /// write survives. References are written in this order:
 ///
 /// 1. references without a numeric `Tag` before tagged ones;
@@ -77,8 +77,8 @@ impl ReferenceWriteOrder {
     /// instance prefix.
     pub fn of(reference: &ParameterRef) -> ReferenceWriteOrder {
         // An unsigned decimal tag counts; any other text behaves as no tag.
-        // TODO: also accept a leading `-0`, which the reference tool's
-        // integer parser reads as zero; no corpus product uses one.
+        // TODO: also accept a leading `-0` and read it as zero; no corpus
+        // product uses one.
         let tag = reference.tag.as_deref().and_then(|tag| tag.trim().parse().ok());
         let number = reference.id.rsplit_once("_R-").and_then(|(_, number)| number.parse().ok());
         ReferenceWriteOrder { tag, number }
@@ -199,13 +199,13 @@ impl<'a> EvaluatedProduct<'a> {
     /// clone editor state.
     pub fn parameter_overlays(&self) -> impl Iterator<Item = ParameterOverlay<'_>> {
         // `DownloadInvisibleParameters` other than `DefaultValue` gives an
-        // inactive parameter no value: the reference formatter marks it
-        // `InactiveNull` and its bytes keep the segment's seed or fill. MDT's
+        // inactive parameter no value: the download formats none for it
+        // and its bytes keep the segment's seed or fill. MDT's
         // GTS (M-0083_A-018C-23-81D7, `Background`) is the witness: its
         // inactive ambient-lighting settings store zeros, and their declared
         // defaults switch the ambient light on.
         // TODO: under `Background`, store an inactive parameter's authored
-        // value; the reference keeps a once-edited value in the background.
+        // value, so a once-edited value is kept in the background.
         let active = match self.product.programming_options().download_invisible_parameters().value {
             DownloadBehavior::DefaultValue => None,
             _ => self.device.active_storage_parameters(),

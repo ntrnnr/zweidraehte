@@ -36,8 +36,8 @@ pub struct ParameterRef {
     #[serde(rename = "@Value", skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
     /// The value a new parameter instance starts with, ahead of `Value`.
-    /// The reference resets an untouched instance to it, so it is the
-    /// instance's default. Translations may replace it, as MDT does for
+    /// An untouched instance is reset to it, so it is the instance's
+    /// default. Translations may replace it, as MDT does for
     /// labels such as "Bus failure" ("Busausfall" in de-DE).
     #[serde(rename = "@InitialValue", skip_serializing_if = "Option::is_none")]
     pub initial_value: Option<String>,

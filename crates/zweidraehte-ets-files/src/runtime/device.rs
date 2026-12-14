@@ -448,7 +448,7 @@ impl Device {
     /// field does not reject the edit or discard its value. Both root references
     /// and concrete `instance::reference` IDs use this boundary.
     ///
-    /// This is the only place product scripts run, as in the reference: the
+    /// This is the only place product scripts run: the
     /// product's validations may reject the value first, then the
     /// calculations reachable from the edited parameter store their results.
     /// Defaults, loaded projects and downloads never run a script.
@@ -492,7 +492,7 @@ impl Device {
 
         // Then the calculations reachable from the edited parameter run once,
         // in dependency order, and their results are stored like the edit.
-        // TODO: the reference keeps the edit when a calculation throws; this
+        // TODO: keep the edit when a calculation throws; this
         // restores the whole draft so a failed script cannot leave its
         // outputs half-written.
         if self.derivation_error.is_none() {
@@ -2664,12 +2664,12 @@ fn build_parameter_lookup(
 /// Parse an MTXML `Value` attribute the way the device model does at
 /// construction: integer first, then float, then verbatim text. Also
 /// used by product/project configuration to interpret `ParameterRef` value overrides.
-/// `TypeRawData` values are base64 (`xs:base64Binary`): the reference
-/// decodes them with a plain base64 conversion and neither pads nor
-/// truncates them. Every non-empty catalogue default is base64, for example
-/// 688 characters for a 516-byte `MaxSize`. The numeric-first default guess
-/// would turn `1234` into an integer, so decode them explicitly; malformed
-/// base64 stays text rather than inventing bytes.
+/// `TypeRawData` values are base64 (`xs:base64Binary`), decoded with a
+/// plain base64 conversion that neither pads nor truncates them. Every
+/// non-empty catalogue default is base64, for example 688 characters for a
+/// 516-byte `MaxSize`. The numeric-first default guess would turn `1234`
+/// into an integer, so decode them explicitly; malformed base64 stays text
+/// rather than inventing bytes.
 fn parse_raw_data_value(value: &str) -> ParameterValue {
     use base64::Engine;
 

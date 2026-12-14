@@ -677,7 +677,7 @@ impl MaskVersion {
     /// The address of a mask OS entry point, looked up by the
     /// `_ME-…` id suffix a program's `Fixup/@FunctionRef` carries.
     ///
-    /// Matched by suffix, never by the full id: the reference embeds
+    /// Matched by suffix, never by the full id: the `FunctionRef` embeds
     /// the *product's* mask (`MV-0012_ME-U.5Fdeb30`) while every
     /// mask's own entry carries its own prefix — and the point of the
     /// lookup is resolving a BCU1 program's routine names against the

@@ -54,9 +54,9 @@ impl ParameterTypeDef {
     ///
     /// Only numeric encodings have a byte order: numbers, restrictions,
     /// floats and times are reversed for a little-endian product, while
-    /// text, IP addresses, colours and raw data keep their byte sequence,
-    /// as the reference encoder does. A `BinaryValue` restriction stores
-    /// its enumeration's authored bytes, which the reference never reverses.
+    /// text, IP addresses, colours and raw data keep their byte sequence.
+    /// A `BinaryValue` restriction stores its enumeration's authored bytes,
+    /// which are never reversed.
     pub fn byte_ordered(&self) -> bool {
         match self {
             Self::TypeRestriction(restriction) => restriction.base != "BinaryValue",
@@ -306,10 +306,9 @@ impl TypeIpAddress {
     /// Decode the parameter's textual address into network-order octets.
     /// Family mismatches and non-address spellings fail closed.
     ///
-    /// IPv4 values follow the reference product parser, which accepts the
-    /// classic numeric forms as well as dotted quads: one to four parts, each
-    /// decimal, octal (leading `0`) or hexadecimal (`0x`), the last part
-    /// filling the remaining octets. Product defaults rely on this
+    /// IPv4 values accept the classic numeric forms as well as dotted
+    /// quads: one to four parts, each decimal, octal (leading `0`) or
+    /// hexadecimal (`0x`), with the last part filling the remaining octets. Product defaults rely on this
     /// (witness: M-0083_A-0133-10 P-97 defaults to `"0"`, 0.0.0.0).
     pub fn decode_value(&self, value: &str) -> Option<Vec<u8>> {
         match self.version {
@@ -375,16 +374,16 @@ pub struct TypeDate {
 }
 
 impl TypeDate {
-    /// The storage width: three octets for the `DPT 11` encoding, the only
-    /// one the reference encoder accepts; 0 for any other.
+    /// The storage width in bits: 24 for the `DPT 11` encoding, which is the
+    /// only one supported, and 0 for any other encoding.
     pub fn size_bits(&self) -> u16 {
         if self.encoding == "DPT 11" { 24 } else { 0 }
     }
 
     /// Encode an ISO `YYYY-MM-DD` value as `DPT 11`: day, month and the
-    /// year modulo 100, the reference encoder's octets (31 Dec 2020 is
-    /// `1F 0C 14`, 13 Mar 1972 is `0D 03 48`). A yearless field stores a
-    /// zero year octet, matching ETS's `DateWithoutYear` formatting option.
+    /// year modulo 100 (31 Dec 2020 is `1F 0C 14`, 13 Mar 1972 is
+    /// `0D 03 48`). A yearless field stores a zero year octet, matching
+    /// ETS's `DateWithoutYear` formatting option.
     pub fn encode_value(&self, value: &str) -> Result<Vec<u8>, String> {
         if self.size_bits() != 24 {
             return Err(format!("date encoding {:?} is not supported", self.encoding));
@@ -607,7 +606,7 @@ mod color_tests {
     #[test]
     fn binary_value_restrictions_keep_their_authored_byte_order() {
         // M-0007_A-A043-12-77D0-O0002 stores 96-bit BinaryValue restrictions
-        // in a little-endian product; the reference writes their bytes as
+        // in a little-endian product; their bytes are written as
         // authored, while value restrictions are numbers and get reordered.
         let parse = |base: &str| -> ParameterType {
             quick_xml::de::from_str(&format!(
@@ -621,8 +620,8 @@ mod color_tests {
 
     #[test]
     fn type_date_encodes_day_month_and_two_digit_year() {
-        // M-006B_A-FFD8-12-E61A stores `DPT 11` dates; the reference writes
-        // day, month and the year modulo 100.
+        // M-006B_A-FFD8-12-E61A stores `DPT 11` dates as day, month and the
+        // year modulo 100.
         let parameter: ParameterType = quick_xml::de::from_str(
             r#"<ParameterType Id="M-006B_A-1_PT-DATE" Name="Date"><TypeDate Encoding="DPT 11" /></ParameterType>"#,
         )
