@@ -1,15 +1,22 @@
 //! Live integration tests against a real KNX/IP interface.
 //!
-//! These need hardware, so they are gated on environment variables and
-//! silently skip otherwise (so `cargo test` stays hermetic). The combined
-//! suite requires `commissioning,keyring` for profile and secure-group tests:
+//! These need hardware, so every one of them is `#[ignore]`d: a plain
+//! `cargo test` stays hermetic and reports them as ignored, never as
+//! passed. They run only when asked for with `--ignored`, and then every
+//! input a test needs must be present; a missing environment variable
+//! fails the test with its name rather than letting it pass without
+//! having touched the bus. Select the tests the installation has inputs
+//! for by name. The suite requires `download,keyring` for the
+//! profile and secure-group tests:
 //!
 //! ```bash
-//! # Tunnel connection, group traffic, NM scan:
-//! KNX_TUNNEL_ADDR=192.168.1.10:3671 cargo test -p zweidraehte-client --features commissioning,keyring --test live_tunnel
+//! # Tunnel connection and NM scan:
+//! KNX_TUNNEL_ADDR=192.168.1.10:3671 cargo test -p zweidraehte-client --features download,keyring \
+//!     --test live_tunnel -- --ignored tunnel_connect_disconnect programming_mode_scan_completes
 //!
 //! # Additionally exercise device management against one device:
-//! KNX_TUNNEL_ADDR=192.168.1.10:3671 KNX_TARGET_IA=1.1.42 cargo test -p zweidraehte-client --features commissioning,keyring --test live_tunnel
+//! KNX_TUNNEL_ADDR=192.168.1.10:3671 KNX_TARGET_IA=1.1.42 cargo test -p zweidraehte-client \
+//!     --features download,keyring --test live_tunnel -- --ignored device_management_reads
 //! ```
 //!
 //! The device-management test reads properties and the device descriptor
@@ -36,6 +43,12 @@ use zweidraehte_ets_files::master_data::MasterDataLoadRequest;
 /// PID_SERIAL_NUMBER on the Device Object.
 const PID_SERIAL_NUMBER: u16 = 11;
 
+/// Unwrap an input a live test needs. The tests run only when asked for,
+/// so an absent input is an operator error and fails the test.
+fn required<T>(input: Option<T>, missing: &str) -> T {
+    input.unwrap_or_else(|| panic!("{missing}; this live test needs it"))
+}
+
 fn tunnel_addr() -> Option<SocketAddrV4> {
     let addr = std::env::var("KNX_TUNNEL_ADDR").ok()?;
     Some(addr.parse().expect("KNX_TUNNEL_ADDR is host:port"))
@@ -61,11 +74,9 @@ fn env_hex<const N: usize>(var: &str) -> Option<[u8; N]> {
 }
 
 #[tokio::test]
+#[ignore = "needs a live KNX/IP interface; see the module documentation"]
 async fn tunnel_connect_disconnect() {
-    let Some(addr) = tunnel_addr() else {
-        eprintln!("skipped: KNX_TUNNEL_ADDR not set");
-        return;
-    };
+    let addr = required(tunnel_addr(), "KNX_TUNNEL_ADDR not set");
 
     let bus = KnxBus::connect_ip(addr).await.expect("tunnel connects");
     assert_ne!(bus.assigned_address(), IndividualAddress::new(0, 0, 0));
@@ -74,11 +85,9 @@ async fn tunnel_connect_disconnect() {
 }
 
 #[tokio::test]
+#[ignore = "needs a live KNX/IP interface; see the module documentation"]
 async fn programming_mode_scan_completes() {
-    let Some(addr) = tunnel_addr() else {
-        eprintln!("skipped: KNX_TUNNEL_ADDR not set");
-        return;
-    };
+    let addr = required(tunnel_addr(), "KNX_TUNNEL_ADDR not set");
 
     let bus = KnxBus::connect_ip(addr).await.expect("tunnel connects");
     // Usually no device is in programming mode; the point is that the
@@ -93,15 +102,10 @@ async fn programming_mode_scan_completes() {
 }
 
 #[tokio::test]
+#[ignore = "needs a live KNX/IP interface; see the module documentation"]
 async fn device_management_reads() {
-    let Some(addr) = tunnel_addr() else {
-        eprintln!("skipped: KNX_TUNNEL_ADDR not set");
-        return;
-    };
-    let Some(target) = target_ia() else {
-        eprintln!("skipped: KNX_TARGET_IA not set");
-        return;
-    };
+    let addr = required(tunnel_addr(), "KNX_TUNNEL_ADDR not set");
+    let target = required(target_ia(), "KNX_TARGET_IA not set");
 
     let bus = KnxBus::connect_ip(addr).await.expect("tunnel connects");
 
@@ -132,32 +136,17 @@ async fn device_management_reads() {
 ///
 /// Read-only: sync handshake, serial-number property, device descriptor.
 #[tokio::test]
+#[ignore = "needs a live KNX/IP interface; see the module documentation"]
 async fn secure_connect_and_read() {
-    let Some(addr) = tunnel_addr() else {
-        eprintln!("skipped: KNX_TUNNEL_ADDR not set");
-
-        return;
-    };
-    let Some(target) = target_ia() else {
-        eprintln!("skipped: KNX_TARGET_IA not set");
-
-        return;
-    };
+    let addr = required(tunnel_addr(), "KNX_TUNNEL_ADDR not set");
+    let target = required(target_ia(), "KNX_TARGET_IA not set");
 
     let tool_key = env_hex::<16>("KNX_TOOL_KEY");
 
     let fdsk = env_hex::<16>("KNX_FDSK");
-    if tool_key.is_none() && fdsk.is_none() {
-        eprintln!("skipped: neither KNX_TOOL_KEY nor KNX_FDSK set");
+    assert!(tool_key.is_some() || fdsk.is_some(), "neither KNX_TOOL_KEY nor KNX_FDSK set");
 
-        return;
-    }
-
-    let Some(serial) = env_hex::<6>("KNX_DEVICE_SERIAL") else {
-        eprintln!("skipped: KNX_DEVICE_SERIAL not set");
-
-        return;
-    };
+    let serial = required(env_hex::<6>("KNX_DEVICE_SERIAL"), "KNX_DEVICE_SERIAL not set");
 
     let mut security = SecurityStore::new();
     security.set_device_security(
@@ -206,19 +195,11 @@ fn group_ga(var: &str) -> Option<GroupAddress> {
 /// KNX_GROUP_GA=2/0/3              # a GA with secure traffic on it
 /// ```
 #[tokio::test]
+#[ignore = "needs a live KNX/IP interface; see the module documentation"]
 async fn secure_group_monitor() {
-    let Some(addr) = tunnel_addr() else {
-        eprintln!("skipped: KNX_TUNNEL_ADDR not set");
-        return;
-    };
-    let Some(security) = keyring_security() else {
-        eprintln!("skipped: KNX_KEYRING / KNX_KEYRING_PASSWORD not set");
-        return;
-    };
-    let Some(ga) = group_ga("KNX_GROUP_GA") else {
-        eprintln!("skipped: KNX_GROUP_GA not set");
-        return;
-    };
+    let addr = required(tunnel_addr(), "KNX_TUNNEL_ADDR not set");
+    let security = required(keyring_security(), "KNX_KEYRING / KNX_KEYRING_PASSWORD not set");
+    let ga = required(group_ga("KNX_GROUP_GA"), "KNX_GROUP_GA not set");
 
     let bus = KnxBus::builder().with_security(security).connect(&BusTarget::Ip(addr)).await.expect("tunnel connects");
     let mut events = bus.group_events();
@@ -254,23 +235,15 @@ async fn secure_group_monitor() {
 /// KNX_GROUP_WRITE_VALUE=1         # single 6-bit value, short encoding
 /// ```
 #[tokio::test]
+#[ignore = "needs a live KNX/IP interface; see the module documentation"]
 async fn secure_group_write_live() {
-    let Some(addr) = tunnel_addr() else {
-        eprintln!("skipped: KNX_TUNNEL_ADDR not set");
-        return;
-    };
-    let Some(security) = keyring_security() else {
-        eprintln!("skipped: KNX_KEYRING / KNX_KEYRING_PASSWORD not set");
-        return;
-    };
-    let Some(ga) = group_ga("KNX_GROUP_WRITE_GA") else {
-        eprintln!("skipped: KNX_GROUP_WRITE_GA not set");
-        return;
-    };
-    let Some(value) = std::env::var("KNX_GROUP_WRITE_VALUE").ok().map(|v| v.parse::<u8>().expect("0..=63")) else {
-        eprintln!("skipped: KNX_GROUP_WRITE_VALUE not set");
-        return;
-    };
+    let addr = required(tunnel_addr(), "KNX_TUNNEL_ADDR not set");
+    let security = required(keyring_security(), "KNX_KEYRING / KNX_KEYRING_PASSWORD not set");
+    let ga = required(group_ga("KNX_GROUP_WRITE_GA"), "KNX_GROUP_WRITE_GA not set");
+    let value = required(
+        std::env::var("KNX_GROUP_WRITE_VALUE").ok().map(|v| v.parse::<u8>().expect("0..=63")),
+        "KNX_GROUP_WRITE_VALUE not set",
+    );
 
     let bus = KnxBus::builder().with_security(security).connect(&BusTarget::Ip(addr)).await.expect("tunnel connects");
     bus.group_write(ga, &[value], GroupValueEncoding::Short)
@@ -289,27 +262,19 @@ async fn secure_group_write_live() {
 /// against a commissioned installation.
 ///
 /// ```bash
-/// KNX_TUNNEL_ADDR=... KNX_TARGET_IA=1.1.42 cargo test -p zweidraehte-client --features commissioning,keyring --test live_tunnel
+/// KNX_TUNNEL_ADDR=... KNX_TARGET_IA=1.1.42 cargo test -p zweidraehte-client --features download,keyring \
+///     --test live_tunnel -- --ignored system7_load_states_readable
 /// ```
 #[tokio::test]
+#[ignore = "needs a live KNX/IP interface; see the module documentation"]
 async fn system7_load_states_readable() {
-    let Some(addr) = tunnel_addr() else {
-        eprintln!("skipped: KNX_TUNNEL_ADDR not set");
-
-        return;
-    };
-    let Some(target) = target_ia() else {
-        eprintln!("skipped: KNX_TARGET_IA not set");
-
-        return;
-    };
+    let addr = required(tunnel_addr(), "KNX_TUNNEL_ADDR not set");
+    let target = required(target_ia(), "KNX_TARGET_IA not set");
 
     // This protocol-only test has no product; select its catalog explicitly.
-    let Ok(master_data) = MasterDataLoadRequest::Version(23).load() else {
-        eprintln!("skipped: no project-23 Master Data (enable master-data-download)");
-
-        return;
-    };
+    let master_data = MasterDataLoadRequest::Version(23)
+        .load()
+        .expect("project-23 Master Data loads (enable master-data-download if it is not cached)");
 
     let profile = DeviceProfile::from_master_data(&master_data, "MV-0705", 0, Vec::new())
         .expect("the exact MV-0705 profile resolves");
@@ -335,14 +300,7 @@ async fn system7_load_states_readable() {
 
     let facts =
         device.connect(false, &zweidraehte_download::access::Credential::Plain).await.expect("device connection opens");
-    if facts.descriptor != 0x0705 {
-        eprintln!("skipped: {target} is mask {:04X}, not System 7 (0705)", facts.descriptor);
-        device.disconnect().await.expect("connection closes");
-        drop(device);
-        bus.disconnect().await.expect("tunnel disconnects");
-
-        return;
-    }
+    assert_eq!(facts.descriptor, 0x0705, "KNX_TARGET_IA {target} is a System 7 (0705) device");
 
     // The four load-state bytes at B6EAh (ADT, AST, APP, PEI) — a
     // commissioned device answers Loaded (01) on the first three.
