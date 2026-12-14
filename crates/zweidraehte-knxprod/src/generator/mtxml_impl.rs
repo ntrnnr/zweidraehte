@@ -2539,11 +2539,22 @@ impl MtxmlGenerator {
                 Some(layout) => Self::build_system_7_load_procedures(layout)?,
                 None => LoadProcedures { procedures: vec![] },
             },
-            // We only *parse* vendor BCU1/BCU2 products; generating our own
-            // is not supported. BCU1 is DefaultProcedure (the mask template
-            // is the whole procedure, so an empty product contribution is
-            // even correct); a BCU2 ProductProcedure would need the task
-            // records of a real BCU2 firmware, which we do not produce.
+            // For these families the generated product contains no load
+            // procedure, and none is needed:
+            //
+            // - A BCU 1 program is loaded with the default procedure that
+            //   Master Data defines for its mask. That procedure is complete
+            //   on its own, so the product has nothing to add.
+            // - The BCU 2 products we generate (those with a `bcu2_layout`,
+            //   for masks 0020h and 0021h) are likewise loaded with the
+            //   procedures Master Data defines for their mask. A BCU 2 mask
+            //   for which Master Data defines no load procedure, such as
+            //   0025h, would need the product to bring its own procedure.
+            //   Writing that procedure requires the load tasks of a real
+            //   BCU 2 firmware, which we do not have, so we cannot generate
+            //   products for such a mask.
+            // - We never generate coupler products. Coupler products are
+            //   only read from manufacturers' files.
             MaskFamily::Bcu1 | MaskFamily::Bcu2 | MaskFamily::CouplerLegacy | MaskFamily::CouplerModel2 => {
                 Self::build_empty_load_procedures()
             }

@@ -11,8 +11,8 @@
 /// KNX mask family — groups mask versions by BCU architecture.
 ///
 /// Different families have different memory models, load procedures,
-/// and feature sets. This is relevant for both the runtime stack and
-/// for MTXML/knxprod generation.
+/// and feature sets. The product generator and the client use it; the
+/// device stacks do not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaskFamily {
     /// BCU1 / System 1 masks (0010–0013, 1012, 1013)

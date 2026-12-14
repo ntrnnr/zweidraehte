@@ -38,8 +38,9 @@ pub struct ProjectDeviceDraft {
     pub domain: Option<DomainAddress>,
     /// Shared KNX/IP project identifier and secure-routing timing values.
     pub ip_line: Option<IpLineConfiguration>,
-    /// RF Medium Object PID 51 value for this device, when required by its
-    /// programming profile.
+    /// The device's own KNX/IP settings (address assignment, TTL, name,
+    /// additional addresses, security), for a device on a KNX/IP line or a
+    /// KNXnet/IP router whose IP side the project declares.
     pub ip: Option<IpDeviceConfiguration>,
     pub routing: Option<CouplerRoutingPolicy>,
     pub serial: Option<[u8; 6]>,

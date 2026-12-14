@@ -23,9 +23,9 @@ use crate::equivalence::{CanonicalProgram, ComparisonConfig, EquivalenceChecker}
 /// Print what a program contains, before any differences are reported.
 ///
 /// The mask version and application number are shown but never compared: a
-/// replication frequently targets a different mask than the device it mirrors
-/// (the MDT reference is System 7, ours is System B), so a mismatch there is
-/// context for reading the report rather than a defect in its own right.
+/// replication may target a different mask than the device it mirrors, so a
+/// mismatch there is context for reading the report rather than a defect in
+/// its own right.
 fn print_program_summary(role: &str, program: &CanonicalProgram) {
     let metadata = &program.metadata;
     println!("{} program: {} ({})", role, metadata.name, metadata.id);

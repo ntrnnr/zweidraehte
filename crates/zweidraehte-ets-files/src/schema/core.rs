@@ -10,7 +10,7 @@ use super::languages::Languages;
 use super::modules::ModuleDefs;
 use super::static_section::StaticSection;
 
-// Re-export MaskFamily from the stack crate. The enum and
+// Re-export MaskFamily from the protocol crate. The enum and
 // `from_mask_version()` live in `zweidraehte_proto::device`;
 // generation-specific behaviour is added via `MaskFamilyExt` below.
 pub use zweidraehte_proto::device::MaskFamily;
