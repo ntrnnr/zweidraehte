@@ -15,7 +15,7 @@
 /// device stacks do not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaskFamily {
-    /// BCU1 / System 1 masks (0010–0013, 1012, 1013)
+    /// BCU1 / System 1 masks (0010–0013, 1011–1013)
     /// - Fully memory-mapped management: no interface objects, no
     ///   properties, no load state machines
     /// - DefaultProcedure load style (the mask's own template applies)
@@ -61,7 +61,7 @@ impl MaskFamily {
     /// from its digits.
     pub fn from_mask_version(mask: u16) -> Option<Self> {
         match mask {
-            0x0010..=0x0013 | 0x1012 | 0x1013 => Some(MaskFamily::Bcu1),
+            0x0010..=0x0013 | 0x1011..=0x1013 => Some(MaskFamily::Bcu1),
             0x0020 | 0x0021 | 0x0025 => Some(MaskFamily::Bcu2),
             0x0701 | 0x0705 | 0x2705 | 0x5705 | 0x0700 => Some(MaskFamily::System7),
             0x07B0 | 0x17B0 | 0x27B0 | 0x57B0 => Some(MaskFamily::SystemB),
@@ -101,19 +101,23 @@ create_protocol_enum!(
 );
 
 impl MaskVersion {
-    /// Check if this is a KNX/IP device (mask version 57B0).
+    // The medium queries read the medium type out of the mask version
+    // rather than matching the named variants, so that they answer for
+    // every mask, including those that only `Other` can hold.
+
+    /// Check if this is a KNX IP device: medium type 5, as on 57B0.
     pub fn is_knxip(&self) -> bool {
-        matches!(self, MaskVersion::SystemBKnxIp)
+        self.medium_type() == 5
     }
 
-    /// Check if this is a TP1 device (0012, 0021, 0705 or 07B0).
+    /// Check if this is a TP1 device: medium type 0, as on 0701 or 07B0.
     pub fn is_tp1(&self) -> bool {
-        matches!(self, MaskVersion::Bcu1Tp1 | MaskVersion::Bcu2Tp1 | MaskVersion::System7Tp1 | MaskVersion::SystemBTp1)
+        self.medium_type() == 0
     }
 
-    /// Check if this is a KNX-RF device (mask version 27B0).
+    /// Check if this is a KNX-RF device: medium type 2, as on 27B0.
     pub fn is_rf(&self) -> bool {
-        matches!(self, MaskVersion::SystemBRf)
+        self.medium_type() == 2
     }
 
     /// Get the raw u16 value.
@@ -331,12 +335,12 @@ impl DeviceDescriptor {
         self.mask_version.to_bytes()
     }
 
-    /// Check if this is a KNX/IP device (mask version 57B0).
+    /// Check if this is a KNX IP device; see [`MaskVersion::is_knxip`].
     pub fn is_knxip(&self) -> bool {
         self.mask_version.is_knxip()
     }
 
-    /// Check if this is a TP1 device (mask version 07B0 or 27B0).
+    /// Check if this is a TP1 device; see [`MaskVersion::is_tp1`].
     pub fn is_tp1(&self) -> bool {
         self.mask_version.is_tp1()
     }
@@ -369,8 +373,8 @@ mod tests {
 
     #[test]
     fn mask_versions_map_to_their_families() {
-        // BCU1: the TP1 quartet plus the PL110 pair.
-        for mask in [0x0010, 0x0011, 0x0012, 0x0013, 0x1012, 0x1013] {
+        // BCU1: the TP1 quartet plus the PL110 trio.
+        for mask in [0x0010, 0x0011, 0x0012, 0x0013, 0x1011, 0x1012, 0x1013] {
             assert_eq!(MaskFamily::from_mask_version(mask), Some(MaskFamily::Bcu1), "{mask:04X}");
         }
         for mask in [0x0020, 0x0021, 0x0025] {
@@ -403,6 +407,29 @@ mod tests {
         assert_eq!(MaskVersion::Bcu2Tp1.as_u16(), 0x0021);
         assert_eq!(MaskVersion::Bcu1Tp1.family(), Some(MaskFamily::Bcu1));
         assert_eq!(MaskVersion::Bcu2Tp1.family(), Some(MaskFamily::Bcu2));
+    }
+
+    #[test]
+    fn a_mask_version_names_its_medium_whether_or_not_it_has_a_variant() {
+        // 0701, 2705 and 5705 have no variant of their own, so they arrive
+        // as `Other` and must still be placed on their medium.
+        for (mask, tp1, rf, knxip) in [
+            (0x0012, true, false, false),
+            (0x0701, true, false, false),
+            (0x0920, true, false, false),
+            (0x1900, false, false, false),
+            (0x2705, false, true, false),
+            (0x27B0, false, true, false),
+            (0x5705, false, false, true),
+            (0x57B0, false, false, true),
+        ] {
+            let mask_version = MaskVersion::from(mask);
+            assert_eq!(
+                (mask_version.is_tp1(), mask_version.is_rf(), mask_version.is_knxip()),
+                (tp1, rf, knxip),
+                "{mask:04X}"
+            );
+        }
     }
 
     #[test]
