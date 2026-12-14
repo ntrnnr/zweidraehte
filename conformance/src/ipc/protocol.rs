@@ -133,6 +133,10 @@ pub enum DutMessage {
     Exiting { reason: ExitReason },
 
     /// Forwarded log entry. `level` matches the `log::Level` numeric
-    /// values (1=Error .. 5=Trace).
-    Log { level: u8, target: String, message: String },
+    /// values (1=Error .. 5=Trace). `unix_ms` is when the DUT logged it,
+    /// in milliseconds since the Unix epoch: the DUT queues records and
+    /// writes them before its next protocol message, which can be a step
+    /// later, so the time the runner reads one says little about when it
+    /// happened.
+    Log { level: u8, target: String, message: String, unix_ms: u64 },
 }

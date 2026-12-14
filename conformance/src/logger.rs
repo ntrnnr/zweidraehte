@@ -59,12 +59,11 @@ impl Log for ConformanceLogger {
         let storage = STORAGE.get().expect("Logger not initialized");
         let mut storage = storage.lock().unwrap();
 
-        let elapsed = START_TIME.get().map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
         let entry = LogEntry {
             level: record.level(),
             target: record.target().to_string(),
             message: format!("{}", record.args()),
-            timestamp_ms: elapsed,
+            timestamp_ms: elapsed_ms(),
         };
 
         // Store the log entry
@@ -80,6 +79,13 @@ impl Log for ConformanceLogger {
     }
 
     fn flush(&self) {}
+}
+
+/// Milliseconds since the logger was initialised: the one time scale of the
+/// transcript, for the runner's own records and those forwarded from the
+/// DUT alike.
+pub fn elapsed_ms() -> u64 {
+    START_TIME.get().map(|t| t.elapsed().as_millis() as u64).unwrap_or(0)
 }
 
 /// Format timestamp as seconds.milliseconds

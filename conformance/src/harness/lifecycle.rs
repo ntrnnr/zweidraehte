@@ -42,7 +42,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command};
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 
 use core::pin::Pin;
 use core::time::Duration;
@@ -675,8 +675,8 @@ impl ChildLifecycle {
                     });
                     appended += 1;
                 }
-                Some(DutMessage::Log { level, target, message }) => {
-                    forward_log(level, target, message);
+                Some(DutMessage::Log { level, target, message, unix_ms }) => {
+                    forward_log(level, target, message, unix_ms);
                 }
                 Some(DutMessage::Ready) | Some(DutMessage::RoiComplete) => {
                     // Shouldn't happen outside startup; ignore with a warning.
@@ -736,8 +736,8 @@ impl ChildLifecycle {
                 self.unsolicited_frames.extend(iter);
                 first
             }
-            DutMessage::Log { level, target, message } => {
-                forward_log(level, target, message);
+            DutMessage::Log { level, target, message, unix_ms } => {
+                forward_log(level, target, message, unix_ms);
                 None
             }
             DutMessage::Ready | DutMessage::RoiComplete => None,
@@ -815,7 +815,9 @@ impl ChildLifecycle {
                     log::info!("Child DUT is ready");
                     return Ok(());
                 }
-                Ok(Some(DutMessage::Log { level, target, message })) => forward_log(level, target, message),
+                Ok(Some(DutMessage::Log { level, target, message, unix_ms })) => {
+                    forward_log(level, target, message, unix_ms)
+                }
                 Ok(Some(other)) => {
                     log::warn!("Unexpected pre-Ready message: {:?}", other);
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "expected Ready"));
@@ -859,7 +861,9 @@ impl ChildLifecycle {
                         message: captured_frame_to_message(frame),
                     });
                 }
-                Ok(Some(DutMessage::Log { level, target, message })) => forward_log(level, target, message),
+                Ok(Some(DutMessage::Log { level, target, message, unix_ms })) => {
+                    forward_log(level, target, message, unix_ms)
+                }
                 Ok(Some(other)) => {
                     log::warn!("Unexpected message while waiting for RoiComplete: {:?}", other);
                 }
@@ -1013,7 +1017,11 @@ fn stale_dut_warning(
     ))
 }
 
-fn forward_log(level: u8, target: String, message: String) {
+/// Record a DUT log line at the time the DUT logged it, `unix_ms`, on the
+/// runner's own time scale: the time of receipt less the record's age. A
+/// record can wait in the DUT's queue for a step or more, and stamping it
+/// at receipt made a prompt event look up to a second late.
+fn forward_log(level: u8, target: String, message: String, unix_ms: u64) {
     let level = match level {
         1 => log::Level::Error,
         2 => log::Level::Warn,
@@ -1021,13 +1029,10 @@ fn forward_log(level: u8, target: String, message: String) {
         4 => log::Level::Debug,
         _ => log::Level::Trace,
     };
-    logger::add_entry(LogEntry { level, target, message, timestamp_ms: elapsed_ms() });
-}
-
-static START_TIME: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-
-fn elapsed_ms() -> u64 {
-    START_TIME.get_or_init(Instant::now).elapsed().as_millis() as u64
+    let now_unix_ms =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64);
+    let age_ms = now_unix_ms.saturating_sub(unix_ms);
+    logger::add_entry(LogEntry { level, target, message, timestamp_ms: logger::elapsed_ms().saturating_sub(age_ms) });
 }
 
 fn clear_cloexec(fd: std::os::unix::io::RawFd) -> io::Result<()> {

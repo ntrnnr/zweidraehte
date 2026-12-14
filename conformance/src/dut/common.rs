@@ -144,6 +144,7 @@ impl log::Log for IpcLogger {
             level: record.level() as u8,
             target: record.target().to_string(),
             message: format!("{}", record.args()),
+            unix_ms: unix_ms(),
         };
 
         let Ok(mut queue) = LOG_QUEUE.lock() else { return };
@@ -162,6 +163,12 @@ impl log::Log for IpcLogger {
     fn flush(&self) {}
 }
 
+/// The wall-clock time a log record is stamped with. The runner and the DUT
+/// run on one host, so the runner can compare it with its own clock.
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
+}
+
 /// Take everything the logger has queued, oldest first.
 ///
 /// Call this immediately before writing a protocol frame — that keeps a
@@ -176,6 +183,7 @@ pub fn drain_logs() -> Vec<DutMessage> {
             level: log::Level::Warn as u8,
             target: "dut::common".to_string(),
             message: format!("{} log records dropped: the DUT out-logged the drain", *dropped),
+            unix_ms: unix_ms(),
         });
         *dropped = 0;
     }
