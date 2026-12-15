@@ -733,6 +733,7 @@ area 1 bench {
                 project_installation_id: ProjectInstallationId::new(7, 1).expect("valid identifier"),
                 multicast_latency_tolerance_ms: Some(2000),
                 sync_latency_fraction: Some(10),
+                routing: None,
             }),
         };
         let project = reparsed(bench().render_line_update(1, 0, &ip).expect("the header is replaced"));

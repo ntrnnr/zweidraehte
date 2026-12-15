@@ -20,7 +20,7 @@ fn project(tunnelling: &str) -> AuthoredProject {
             {secure}
             ip_assignment dhcp multicast_ttl 32 friendly_name "Main"
             additional_address 1.0.2
-            ip_routing plain ip_device_management {tunnelling} ip_tunnelling {tunnelling}
+            ip_device_management {tunnelling} ip_tunnelling {tunnelling}
             ip_password_user 1 ip_password_user 2 ip_tunnelling_user 2 1
         }}
         device main_button {{ {PRODUCT} address 1.0.10 }}

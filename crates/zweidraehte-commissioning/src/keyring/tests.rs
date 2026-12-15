@@ -150,6 +150,7 @@ area 1 bench {
         project_installation_id 42.3
         multicast_latency_tolerance 2000
         sync_latency_fraction 2
+        ip_routing secure
 
         device router {
             product package:"sha256:0000000000000000000000000000000000000000000000000000000000000000"
@@ -159,7 +160,6 @@ area 1 bench {
             multicast_ttl 16
             friendly_name "Main IP router"
             additional_address 1.1.11
-            ip_routing secure
             ip_device_management secure
             ip_tunnelling secure
             ip_password_user 1
@@ -535,7 +535,6 @@ area 1 bench {
             multicast_ttl 16
             friendly_name "Bench interface"
             additional_address 1.1.21
-            ip_routing plain
             ip_device_management secure
             ip_tunnelling secure
             ip_password_user 1

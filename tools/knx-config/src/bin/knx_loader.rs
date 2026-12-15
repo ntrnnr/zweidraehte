@@ -348,6 +348,8 @@ struct AddTopologyArgs {
     friendly_name: Option<String>,
     #[arg(long, value_parser = zweidraehte_client::cli::parse_ia)]
     additional_address: Vec<zweidraehte_client::IndividualAddress>,
+    /// Routing security of the KNX/IP line, like the line values above:
+    /// every router on a line secures routing or none does
     #[arg(long, value_enum)]
     ip_routing: Option<ProjectIpSecurity>,
     #[arg(long, value_enum)]
@@ -422,7 +424,6 @@ impl AddTopologyArgs {
             multicast_ttl: self.multicast_ttl,
             friendly_name: self.friendly_name.clone(),
             additional_addresses: self.additional_address.clone(),
-            routing: self.ip_routing.map(Into::into),
             device_management: self.ip_device_management.map(Into::into),
             tunnelling: self.ip_tunnelling.map(Into::into),
             password_users: self.ip_password_user.clone(),
@@ -431,6 +432,7 @@ impl AddTopologyArgs {
         let any_ip_argument = self.project_installation_id.is_some()
             || self.multicast_latency_tolerance.is_some()
             || self.sync_latency_fraction.is_some()
+            || self.ip_routing.is_some()
             || !device_ip.is_empty();
 
         if medium != Medium::Ip && any_ip_argument {
@@ -455,6 +457,7 @@ impl AddTopologyArgs {
                 project_installation_id,
                 self.multicast_latency_tolerance,
                 self.sync_latency_fraction,
+                self.ip_routing.map(Into::into),
             )
             .context("while attempting to read the KNX/IP line values")?;
             let ip = device_ip.build(Some(&ip_line)).context("while attempting to read the KNX/IP device values")?;
@@ -2499,7 +2502,9 @@ mod tests {
 
         let topology = topology.to_draft(address).expect("KNX/IP topology lowers");
         assert_eq!(topology.domain, Some(DomainAddress::Ip([224, 0, 23, 12])));
-        assert_eq!(topology.ip_line.expect("IP line values exist").project_installation_id.encode(), 0x02A3);
+        let ip_line = topology.ip_line.expect("IP line values exist");
+        assert_eq!(ip_line.project_installation_id.encode(), 0x02A3);
+        assert_eq!(ip_line.routing, Some(zweidraehte_project::IpServiceSecurity::Secure), "routing is the line's");
         assert!(validate_ip_configuration_ownership(&topology, &IpConfigurationMode::Tool).is_ok());
         assert!(validate_ip_configuration_ownership(&topology, &IpConfigurationMode::Custom).is_err());
 
@@ -2816,7 +2821,6 @@ area 1 bench {
             friendly_name "Bench interface"
             additional_address 1.1.21
             additional_address 1.1.22
-            ip_routing plain
             ip_device_management secure
             ip_tunnelling secure
             ip_password_user 1
@@ -2878,7 +2882,6 @@ area 1 bench {
             multicast_ttl 16
             friendly_name "Bench interface"
             additional_address 1.1.21
-            ip_routing plain
             ip_device_management secure
             ip_tunnelling secure
             ip_password_user 1

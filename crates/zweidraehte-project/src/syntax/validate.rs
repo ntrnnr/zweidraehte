@@ -231,12 +231,16 @@ impl AuthoredProject {
                         && (IpLineConfiguration::multicast_latency_tolerance_ms_of(line.as_ref())
                             != security.multicast_latency_tolerance_ms
                             || IpLineConfiguration::sync_latency_fraction_of(line.as_ref())
-                                != security.sync_latency_fraction)
+                                != security.sync_latency_fraction
+                            || IpLineConfiguration::routing_of(line.as_ref()) != security.routing)
                     {
                         error(
                             &mut diagnostics,
                             device.span,
-                            format!("IP Secure device `{}` timing values disagree with its authored line", device.id),
+                            format!(
+                                "IP Secure device `{}` routing or timing values disagree with its authored line",
+                                device.id
+                            ),
                         );
                     }
 
@@ -670,7 +674,7 @@ mod tests {
                 "area 1 x {{ line 1 x {{ medium tp1 device interface {{ PRODUCT address 1.1.1 data_secure enabled \
                  ip_assignment dhcp multicast_ttl 16 friendly_name \"Interface\" \
                  additional_address 1.1.2 \
-                 ip_routing plain ip_device_management secure ip_tunnelling secure \
+                 ip_device_management secure ip_tunnelling secure \
                  ip_password_user 1 ip_password_user 2 ip_tunnelling_user 2 {index} }} }} }}"
             )))
             .expect("project parses")
@@ -742,7 +746,7 @@ mod tests {
             let source = format!(
                 "area 1 x {{ line 1 x {{ medium tp1 device d {{ PRODUCT address 1.1.1 data_secure {data_secure} \
                  ip_assignment dhcp multicast_ttl 32 friendly_name \"Interface\" additional_address 1.1.2 \
-                 ip_routing plain ip_device_management {tunnelling} ip_tunnelling {tunnelling} \
+                 ip_device_management {tunnelling} ip_tunnelling {tunnelling} \
                  ip_password_user 1 ip_password_user 2 ip_tunnelling_user 2 1 }} }} }}"
             );
             let project = AuthoredProject::parse(with_product(&source)).expect("project parses");

@@ -510,7 +510,8 @@ fn validate_topology_draft(draft: &ProjectDeviceDraft) -> Result<(), RenderError
             if let Some(security) = &device.security
                 && (IpLineConfiguration::multicast_latency_tolerance_ms_of(Some(line))
                     != security.multicast_latency_tolerance_ms
-                    || IpLineConfiguration::sync_latency_fraction_of(Some(line)) != security.sync_latency_fraction)
+                    || IpLineConfiguration::sync_latency_fraction_of(Some(line)) != security.sync_latency_fraction
+                    || IpLineConfiguration::routing_of(Some(line)) != security.routing)
             {
                 return Err(RenderError::InvalidIpLine { medium: draft.medium });
             }
@@ -703,6 +704,10 @@ pub(super) fn header_declarations(
         if let Some(value) = ip.sync_latency_fraction {
             declarations.push(format!("sync_latency_fraction {value}"));
         }
+
+        if let Some(routing) = ip.routing {
+            declarations.push(format!("ip_routing {}", ip_security_name(routing)));
+        }
     }
 
     declarations
@@ -783,8 +788,6 @@ pub(super) fn render_declaration(draft: &ProjectDeviceDraft, prefix: &str, keywo
         }
 
         if let Some(security) = &ip.security {
-            writeln!(output, "{nested}ip_routing {}", ip_security_name(security.routing))
-                .expect("String writes cannot fail");
             writeln!(output, "{nested}ip_device_management {}", ip_security_name(security.device_management))
                 .expect("String writes cannot fail");
             writeln!(output, "{nested}ip_tunnelling {}", ip_security_name(security.tunnelling))
@@ -1035,6 +1038,7 @@ pub(super) mod tests {
             project_installation_id: crate::ProjectInstallationId::new(42, 3).expect("valid project ID"),
             multicast_latency_tolerance_ms: Some(50),
             sync_latency_fraction: Some(4),
+            routing: Some(IpServiceSecurity::Secure),
         });
         let user = std::num::NonZeroU8::new(1).expect("user one is nonzero");
         ip.ip = Some(IpDeviceConfiguration {
@@ -1056,6 +1060,7 @@ pub(super) mod tests {
         let source = render_single_device_project(&ip).expect("IP draft renders");
         assert!(source.contains("domain \"224.0.23.12\""));
         assert!(source.contains("project_installation_id 42.3"));
+        assert!(source.contains("sync_latency_fraction 4\n        ip_routing secure\n"));
         assert!(source.contains("ip_tunnelling_user 1 1"));
         let parsed = AuthoredProject::parse(source).expect("rendered IP project parses");
 

@@ -150,6 +150,7 @@ impl App {
                 project_installation_id: ProjectInstallationId::new(0, 0).expect("0.0 is in range"),
                 multicast_latency_tolerance_ms: None,
                 sync_latency_fraction: None,
+                routing: None,
             })
         });
 

@@ -185,16 +185,19 @@ pub fn check_routing(
 }
 
 /// The values of a line's KNX/IP side from their texts: the project and
-/// installation are required, the secure timing values are optional.
+/// installation are required, the secure timing values and the routing
+/// security are optional.
 pub fn ip_line(
     project_installation_id: &str,
     multicast_latency_tolerance_ms: Option<u16>,
     sync_latency_fraction: Option<u8>,
+    routing: Option<IpServiceSecurity>,
 ) -> Result<IpLineConfiguration, TopologyInputError> {
     Ok(IpLineConfiguration {
         project_installation_id: parse_project_installation_id(project_installation_id)?,
         multicast_latency_tolerance_ms,
         sync_latency_fraction,
+        routing,
     })
 }
 
@@ -216,7 +219,6 @@ pub struct IpDeviceInput {
     pub multicast_ttl: Option<u8>,
     pub friendly_name: Option<String>,
     pub additional_addresses: Vec<IndividualAddress>,
-    pub routing: Option<IpServiceSecurity>,
     pub device_management: Option<IpServiceSecurity>,
     pub tunnelling: Option<IpServiceSecurity>,
     pub password_users: Vec<NonZeroU8>,
@@ -243,7 +245,6 @@ impl IpDeviceInput {
             multicast_ttl: Some(configuration.multicast_ttl),
             friendly_name: Some(configuration.friendly_name.clone()),
             additional_addresses: configuration.additional_individual_addresses.clone(),
-            routing: security.map(|security| security.routing),
             device_management: security.map(|security| security.device_management),
             tunnelling: security.map(|security| security.tunnelling),
             password_users: configuration.password_users.clone(),
@@ -261,10 +262,10 @@ impl IpDeviceInput {
     ///
     /// A fixed address needs its address, mask and gateway, which DHCP
     /// refuses; the multicast TTL and the friendly name are required. The
-    /// three service securities come together or not at all, and with them
-    /// the secure timing of the line the device's KNX/IP side is on
-    /// (`line`), or the default where it declares none or the device has no
-    /// KNX/IP line (`None`).
+    /// device management and tunnelling securities come together or not at
+    /// all, and with them the routing security and secure timing of the
+    /// line the device's KNX/IP side is on (`line`), or the defaults where
+    /// it declares none or the device has no KNX/IP line (`None`).
     pub fn build(
         &self,
         line: Option<&IpLineConfiguration>,
@@ -290,14 +291,14 @@ impl IpDeviceInput {
             },
         };
 
-        let security = match (self.routing, self.device_management, self.tunnelling) {
-            (None, None, None) if self.password_users.is_empty() && self.tunnelling_users.is_empty() => None,
-            (Some(routing), Some(device_management), Some(tunnelling)) => {
+        let security = match (self.device_management, self.tunnelling) {
+            (None, None) if self.password_users.is_empty() && self.tunnelling_users.is_empty() => None,
+            (Some(device_management), Some(tunnelling)) => {
                 let multicast_latency_tolerance_ms = IpLineConfiguration::multicast_latency_tolerance_ms_of(line);
                 let sync_latency_fraction = IpLineConfiguration::sync_latency_fraction_of(line);
 
                 Some(IpSecurityIntent {
-                    routing,
+                    routing: IpLineConfiguration::routing_of(line),
                     device_management,
                     tunnelling,
                     multicast_latency_tolerance_ms,
@@ -306,7 +307,7 @@ impl IpDeviceInput {
                 })
             }
             _ => {
-                return Err(invalid("IP Secure needs the routing, device management and tunnelling security together"));
+                return Err(invalid("IP Secure needs the device management and tunnelling security together"));
             }
         };
 
@@ -379,29 +380,29 @@ mod tests {
 
         assert!(fixed_without_gateway.build(None).is_err());
 
-        let partly_secure = IpDeviceInput { routing: Some(IpServiceSecurity::Secure), ..dhcp.clone() };
+        let partly_secure = IpDeviceInput { device_management: Some(IpServiceSecurity::Secure), ..dhcp.clone() };
         assert!(partly_secure.build(None).is_err());
 
-        let secure = IpDeviceInput {
-            device_management: Some(IpServiceSecurity::Secure),
-            tunnelling: Some(IpServiceSecurity::Plain),
-            ..partly_secure
-        };
+        let secure = IpDeviceInput { tunnelling: Some(IpServiceSecurity::Plain), ..partly_secure };
 
         // Without a KNX/IP line, or where it declares none, the secure
         // timing is the default.
         let built = secure.build(None).expect("complete").expect("some values");
-        let timing = |built: IpDeviceConfiguration| {
-            built.security.map(|security| (security.multicast_latency_tolerance_ms, security.sync_latency_fraction))
+        let line_values = |built: IpDeviceConfiguration| {
+            built.security.map(|security| {
+                (security.routing, security.multicast_latency_tolerance_ms, security.sync_latency_fraction)
+            })
         };
-        assert_eq!(timing(built), Some((2000, 26)));
+        assert_eq!(line_values(built), Some((IpServiceSecurity::Plain, 2000, 26)));
 
+        // The routing security is the line's as well.
         let line = IpLineConfiguration {
             project_installation_id: ProjectInstallationId::new(1, 0).expect("in range"),
             multicast_latency_tolerance_ms: Some(1500),
             sync_latency_fraction: Some(10),
+            routing: Some(IpServiceSecurity::Secure),
         };
         let built = secure.build(Some(&line)).expect("complete").expect("some values");
-        assert_eq!(timing(built), Some((1500, 10)));
+        assert_eq!(line_values(built), Some((IpServiceSecurity::Secure, 1500, 10)));
     }
 }

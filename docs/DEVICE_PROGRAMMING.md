@@ -330,6 +330,7 @@ area 1 ground_floor {
         project_installation_id 42.3
         multicast_latency_tolerance 2000
         sync_latency_fraction 2
+        ip_routing secure
 
         device ip_router {
             product package:"sha256:6666666666666666666666666666666666666666666666666666666666666666"
@@ -344,7 +345,6 @@ area 1 ground_floor {
             friendly_name "Ground-floor IP router"
             additional_address 1.1.11
 
-            ip_routing secure
             ip_device_management secure
             ip_tunnelling secure
             ip_password_user 1
@@ -364,8 +364,8 @@ the device to describe the properties it writes.
 A KNXnet/IP router is the coupler of the line it serves: it is declared on
 that twisted-pair line at address zero and has its KNX/IP side on the line
 above, the area's main line or the backbone. It takes the routing multicast
-address, the `project_installation_id` and the secure timing from that line
-and declares the device fields itself:
+address, the `project_installation_id`, the routing security and the secure
+timing from that line and declares the device fields itself:
 
 ```knx
 area 1 ground_floor {
@@ -415,7 +415,6 @@ area 1 bench {
             friendly_name "Bench interface"
             additional_address 1.0.2
 
-            ip_routing plain
             ip_device_management secure
             ip_tunnelling secure
             ip_password_user 1
@@ -430,7 +429,7 @@ Loose application XML binds no hardware and has the side its mask promises.
 A device with a KNX/IP side but no KNX/IP line (an interface like this one,
 or a router below a line that is not declared `medium ip`) takes the
 standard routing multicast address `224.0.23.12` and project and
-installation `0.0`. Where it declares no IP fields, it is loaded without its
+installation `0.0`, and routes plainly. Where it declares no IP fields, it is loaded without its
 IP side, with a warning. A device whose product has no KNX/IP side is
 refused with them.
 
@@ -450,6 +449,13 @@ keyring backbone metadata. A line that declares neither, and a device
 without a KNX/IP line, take the KNX IP Secure defaults: 2000 ms and `26`
 (10.2 %). Only secure routing writes them (PIDs 95 and 96).
 
+`ip_routing plain` or `ip_routing secure` is the routing security of the
+whole KNX/IP line, and a line that declares none routes plainly. Every
+router on a line shares one multicast group and one backbone key, so a
+device does not choose it: each IP Secure device on a secure line has its
+routing secured with the project's backbone key. A device that still
+declares `ip_routing` is refused with a pointer to its line.
+
 `ip_assignment dhcp` writes PID 55 value `04h` and forbids `ip_address`,
 `subnet_mask`, and `default_gateway`. `ip_assignment fixed` writes value
 `01h` and requires all three four-octet values, which become PIDs 60, 61, and
@@ -464,9 +470,9 @@ hard PID 53 capacity. The compiler writes the complete capacity and fills
 unused two-octet slots with `FFFFh`; a zero capacity means PID 53 is not
 touched.
 
-An IP Secure-capable product requires all three `ip_routing`,
-`ip_device_management`, and `ip_tunnelling` policies, each `plain` or
-`secure`, even when all three are plain. Secure device management or
+An IP Secure-capable product requires both the `ip_device_management` and
+the `ip_tunnelling` policy, each `plain` or `secure`, even when both are
+plain; its routing policy is its line's. Secure device management or
 tunnelling requires password users dense from `1` through `N`; user 1 is the
 management user. Repeat `ip_password_user` for each user. A tunnelling row is
 `ip_tunnelling_user USER ADDRESS_INDEX`; it binds one declared password user

@@ -258,6 +258,7 @@ struct LineHeader {
     project_installation_id: Option<ProjectInstallationId>,
     multicast_latency_tolerance_ms: Option<u16>,
     sync_latency_fraction: Option<u8>,
+    routing: Option<IpServiceSecurity>,
 }
 
 impl LineHeader {
@@ -268,6 +269,7 @@ impl LineHeader {
             project_installation_id,
             multicast_latency_tolerance_ms: self.multicast_latency_tolerance_ms,
             sync_latency_fraction: self.sync_latency_fraction,
+            routing: self.routing,
         })
     }
 }
@@ -291,6 +293,7 @@ fn parse_line_header<'a>(
         project_installation_id: None,
         multicast_latency_tolerance_ms: None,
         sync_latency_fraction: None,
+        routing: None,
     };
 
     while let Some(field) = fields.next_if(|field| {
@@ -300,6 +303,7 @@ fn parse_line_header<'a>(
                 | Rule::project_installation_id_decl
                 | Rule::multicast_latency_tolerance_decl
                 | Rule::sync_latency_fraction_decl
+                | Rule::ip_routing_decl
         )
     }) {
         header.span.end = span(&field).end;
@@ -352,6 +356,8 @@ fn parse_line_header<'a>(
                     return Err(error_at(source, line_span, "a line may declare sync latency fraction only once"));
                 }
             }
+            // The grammar allows the declaration once, after the timing.
+            Rule::ip_routing_decl => header.routing = Some(parse_ip_service_security(field, source, "ip_routing")?),
             rule => unreachable!("the header fields were matched above, not {rule:?}"),
         }
     }
@@ -446,7 +452,8 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, ip_lines: &IpLines, source: &str) 
 
     let any_ip_field = header.project_installation_id.is_some()
         || header.multicast_latency_tolerance_ms.is_some()
-        || header.sync_latency_fraction.is_some();
+        || header.sync_latency_fraction.is_some()
+        || header.routing.is_some();
 
     let ip = match medium {
         Medium::Ip => header.ip(),
@@ -576,7 +583,6 @@ fn parse_device(
     let mut friendly_name = None;
 
     let mut additional_individual_addresses = Vec::new();
-    let mut ip_routing = None;
     let mut ip_device_management = None;
     let mut ip_tunnelling = None;
 
@@ -745,8 +751,15 @@ fn parse_device(
                 let value = meaningful(item).next().expect("grammar supplies additional address");
                 additional_individual_addresses.push(parse_individual_address(value, source)?);
             }
+            // Routing security was once a device's own declaration. It is
+            // the KNX/IP line's now, and a device that still declares it
+            // is told where it went rather than met with a syntax error.
             Rule::ip_routing_decl => {
-                parse_unique_ip_service(item, source, device_span, "ip_routing", &mut ip_routing)?;
+                return Err(error_at(
+                    source,
+                    span(&item),
+                    "ip_routing belongs to the KNX/IP line the device routes on; declare it in that line's header",
+                ));
             }
             Rule::ip_device_management_decl => {
                 parse_unique_ip_service(item, source, device_span, "ip_device_management", &mut ip_device_management)?;
@@ -895,7 +908,6 @@ fn parse_device(
         || multicast_ttl.is_some()
         || friendly_name.is_some()
         || !additional_individual_addresses.is_empty()
-        || ip_routing.is_some()
         || ip_device_management.is_some()
         || ip_tunnelling.is_some()
         || !ip_password_users.is_empty()
@@ -937,12 +949,13 @@ fn parse_device(
             },
             None => return Err(error_at(source, device_span, "IP configuration needs ip_assignment")),
         };
-        let security = match (ip_routing, ip_device_management, ip_tunnelling) {
-            (None, None, None) if ip_password_users.is_empty() && ip_tunnelling_users.is_empty() => None,
-            (Some(routing), Some(device_management), Some(tunnelling)) => {
-                // A KNX/IP line must declare its values. Its secure timing
-                // is the line's where it says, the default where it does not
-                // or where the device has no KNX/IP line.
+        let security = match (ip_device_management, ip_tunnelling) {
+            (None, None) if ip_password_users.is_empty() && ip_tunnelling_users.is_empty() => None,
+            (Some(device_management), Some(tunnelling)) => {
+                // A KNX/IP line must declare its values. Its routing
+                // security and secure timing are the line's where it says,
+                // the defaults where it does not or where the device has no
+                // KNX/IP line.
                 let line = match ip_line {
                     Some(line) => Some(line.ok_or_else(|| {
                         error_at(source, device_span, "IP Secure configuration needs line project_installation_id")
@@ -954,7 +967,7 @@ fn parse_device(
                 let sync_latency_fraction = IpLineConfiguration::sync_latency_fraction_of(line.as_ref());
 
                 Some(IpSecurityIntent {
-                    routing,
+                    routing: IpLineConfiguration::routing_of(line.as_ref()),
                     device_management,
                     tunnelling,
                     multicast_latency_tolerance_ms,
@@ -966,7 +979,7 @@ fn parse_device(
                 return Err(error_at(
                     source,
                     device_span,
-                    "IP Secure configuration must declare ip_routing, ip_device_management, and ip_tunnelling",
+                    "IP Secure configuration must declare ip_device_management and ip_tunnelling",
                 ));
             }
         };
@@ -1306,24 +1319,30 @@ fn parse_unique_ip_service(
     name: &'static str,
     slot: &mut Option<IpServiceSecurity>,
 ) -> Result<(), ParseError> {
-    let value = meaningful(item).next().expect("grammar supplies IP service security");
-
-    let parsed = match value.as_str() {
-        "plain" => IpServiceSecurity::Plain,
-        "secure" => IpServiceSecurity::Secure,
-        other => {
-            return Err(error_at(
-                source,
-                span(&value),
-                format!("unknown {name} mode `{other}`; expected `plain` or `secure`"),
-            ));
-        }
-    };
+    let parsed = parse_ip_service_security(item, source, name)?;
     if slot.replace(parsed).is_some() {
         return Err(error_at(source, device_span, format!("a device may declare {name} only once")));
     }
 
     Ok(())
+}
+
+/// The `plain` or `secure` of the KNX/IP service family declaration `item`,
+/// which is named `name` in a message.
+fn parse_ip_service_security(
+    item: Pair<'_, Rule>,
+    source: &str,
+    name: &'static str,
+) -> Result<IpServiceSecurity, ParseError> {
+    let value = meaningful(item).next().expect("grammar supplies IP service security");
+
+    match value.as_str() {
+        "plain" => Ok(IpServiceSecurity::Plain),
+        "secure" => Ok(IpServiceSecurity::Secure),
+        other => {
+            Err(error_at(source, span(&value), format!("unknown {name} mode `{other}`; expected `plain` or `secure`")))
+        }
+    }
 }
 
 fn pest_error(error: pest::error::Error<Rule>) -> ParseError {
@@ -1602,6 +1621,7 @@ external_sender visualisation {
         project_installation_id 42.3
         multicast_latency_tolerance 50
         sync_latency_fraction 4
+        ip_routing secure
         device router {
             product package:"sha256:4444444444444444444444444444444444444444444444444444444444444444"
             catalog_item "M-00FA_H-4_P-1_CI-1"
@@ -1613,7 +1633,6 @@ external_sender visualisation {
             multicast_ttl 16
             friendly_name "Main IP Router"
             additional_address 1.0.2
-            ip_routing secure
             ip_device_management secure
             ip_tunnelling secure
             ip_password_user 1
@@ -1639,8 +1658,8 @@ external_sender visualisation {
     /// KNX/IP side on the line above, whichever of the two is declared
     /// first. Any other device of that line has no KNX/IP line: it may
     /// declare IP values, whose side its hardware decides. A device takes
-    /// the secure timing of its KNX/IP line, or the default where it has
-    /// none.
+    /// the routing security and secure timing of its KNX/IP line, or the
+    /// defaults where it has none.
     #[test]
     fn a_line_coupler_below_an_ip_line_takes_its_ip_side_from_that_line() {
         let product = concat!(
@@ -1648,10 +1667,10 @@ external_sender visualisation {
             "catalog_item \"M-00FA_H-4_P-1_CI-1\"",
         );
         let ip_fields = "ip_assignment dhcp multicast_ttl 16 friendly_name \"Line router\"";
-        let secure = "ip_routing secure ip_device_management secure ip_tunnelling plain ip_password_user 1";
+        let secure = "ip_device_management secure ip_tunnelling plain ip_password_user 1";
         let main_line = concat!(
             "line 0 main { medium ip domain \"224.0.23.12\" project_installation_id 42.3 ",
-            "multicast_latency_tolerance 50 sync_latency_fraction 4 }",
+            "multicast_latency_tolerance 50 sync_latency_fraction 4 ip_routing secure }",
         );
         let served = |device: &str| format!("line 1 served {{ medium tp1 {device} }}");
         let router = format!("device router {{ {product} address 1.1.0 routing filter {ip_fields} {secure} }}");
@@ -1662,6 +1681,7 @@ external_sender visualisation {
             assert_eq!(device.medium, Medium::Tp1);
 
             let security = device.ip.as_ref().expect("router IP values").security.as_ref().expect("IP Secure intent");
+            assert_eq!(security.routing, IpServiceSecurity::Secure);
             assert_eq!(security.multicast_latency_tolerance_ms, 50);
             assert_eq!(security.sync_latency_fraction, 4);
             assert_eq!(project.ip_line_of(device).expect("the line above").line, 0);
@@ -1679,8 +1699,31 @@ external_sender visualisation {
         let ip = project.devices["router"].ip.as_ref().expect("router IP values");
         let security = ip.security.as_ref().expect("IP Secure intent");
 
+        assert_eq!(security.routing, IpServiceSecurity::Plain);
         assert_eq!(security.multicast_latency_tolerance_ms, 2000);
         assert_eq!(security.sync_latency_fraction, 26);
+    }
+
+    /// Routing security is the KNX/IP line's. A device that declares it
+    /// is told where it belongs, and a line of another medium may not
+    /// declare it.
+    #[test]
+    fn routing_security_is_declared_by_the_ip_line_only() {
+        let product = concat!(
+            "product package:\"sha256:4444444444444444444444444444444444444444444444444444444444444444\" ",
+            "catalog_item \"M-00FA_H-4_P-1_CI-1\"",
+        );
+        let on_device = format!(
+            "area 1 a {{ line 0 main {{ medium ip domain \"224.0.23.12\" project_installation_id 1.0 \
+             device router {{ {product} address 1.0.1 ip_assignment dhcp multicast_ttl 16 friendly_name \"R\" \
+             ip_routing secure ip_device_management secure ip_tunnelling secure ip_password_user 1 }} }} }}"
+        );
+        let error = AuthoredProject::parse(on_device).expect_err("a device may not declare routing security");
+        assert!(error.message.contains("ip_routing belongs to the KNX/IP line"), "{}", error.message);
+
+        let on_twisted_pair = "area 1 a { line 1 l { medium tp1 ip_routing secure } }";
+        let error = AuthoredProject::parse(on_twisted_pair).expect_err("only an IP line declares routing security");
+        assert!(error.message.contains("only an IP line may declare IP installation values"), "{}", error.message);
     }
 
     #[test]

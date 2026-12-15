@@ -181,6 +181,12 @@ pub struct IpLineConfiguration {
     pub project_installation_id: ProjectInstallationId,
     pub multicast_latency_tolerance_ms: Option<u16>,
     pub sync_latency_fraction: Option<u8>,
+    /// Whether routing on this line is secured with the project's backbone
+    /// key, where the line says. Every router on a line shares one
+    /// multicast group and one backbone key, so this is the line's choice
+    /// and not a device's: a device that routed plainly on a secure line
+    /// would not be heard.
+    pub routing: Option<IpServiceSecurity>,
 }
 
 impl IpLineConfiguration {
@@ -203,6 +209,14 @@ impl IpLineConfiguration {
     /// default. A device without a KNX/IP line passes `None`.
     pub fn sync_latency_fraction_of(line: Option<&Self>) -> u8 {
         line.and_then(|line| line.sync_latency_fraction).unwrap_or(Self::DEFAULT_SYNC_LATENCY_FRACTION)
+    }
+
+    /// The routing security of `line`: its own, or plain where it declares
+    /// none. A device without a KNX/IP line, such as a KNXnet/IP interface
+    /// on a twisted-pair line, routes on no line the project knows, and
+    /// passes `None`.
+    pub fn routing_of(line: Option<&Self>) -> IpServiceSecurity {
+        line.and_then(|line| line.routing).unwrap_or(IpServiceSecurity::Plain)
     }
 }
 
@@ -229,6 +243,9 @@ pub struct IpTunnellingUserBinding {
 /// in the project key store and never enter this inspectable topology value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IpSecurityIntent {
+    /// The routing security of the device's KNX/IP line
+    /// ([`IpLineConfiguration::routing_of`]), resolved like the secure
+    /// timing below so that a device carries everything it is loaded with.
     pub routing: IpServiceSecurity,
     pub device_management: IpServiceSecurity,
     pub tunnelling: IpServiceSecurity,

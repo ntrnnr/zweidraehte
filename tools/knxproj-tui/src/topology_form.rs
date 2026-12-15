@@ -321,7 +321,6 @@ impl TopologyForm {
             ),
             text(FieldKey::FriendlyName, "Friendly name", input.friendly_name.clone().unwrap_or_default()),
             text(FieldKey::AdditionalAddresses, "Additional addresses", joined(&input.additional_addresses)),
-            choice(FieldKey::IpRouting, "Routing security", SECURITY, security_word(input.routing)),
             choice(
                 FieldKey::IpDeviceManagement,
                 "Device management security",
@@ -377,9 +376,10 @@ impl TopologyForm {
 
         match key {
             FieldKey::Domain => self.medium() != Medium::Tp1,
-            FieldKey::ProjectInstallation | FieldKey::MulticastLatency | FieldKey::SyncLatency => {
-                matches!(self.kind, FormKind::Line { .. }) && self.medium() == Medium::Ip
-            }
+            FieldKey::ProjectInstallation
+            | FieldKey::MulticastLatency
+            | FieldKey::SyncLatency
+            | FieldKey::IpRouting => matches!(self.kind, FormKind::Line { .. }) && self.medium() == Medium::Ip,
             FieldKey::Routing => {
                 matches!(&self.kind, FormKind::DeviceSettings { address, .. } if address.device() == 0)
             }
@@ -390,7 +390,6 @@ impl TopologyForm {
             FieldKey::MulticastTtl
             | FieldKey::FriendlyName
             | FieldKey::AdditionalAddresses
-            | FieldKey::IpRouting
             | FieldKey::IpDeviceManagement
             | FieldKey::IpTunnelling
             | FieldKey::PasswordUsers
@@ -502,9 +501,20 @@ impl TopologyForm {
                         .map(|value| u8::try_from(value).map_err(|_| "the sync latency fraction is 0..255".to_owned()))
                         .transpose()?;
 
+                    let routing = match self.chosen(FieldKey::IpRouting) {
+                        "plain" => Some(IpServiceSecurity::Plain),
+                        "secure" => Some(IpServiceSecurity::Secure),
+                        _ => None,
+                    };
+
                     Some(
-                        zweidraehte_project::ip_line(self.text(FieldKey::ProjectInstallation), latency, fraction)
-                            .map_err(|error| error.to_string())?,
+                        zweidraehte_project::ip_line(
+                            self.text(FieldKey::ProjectInstallation),
+                            latency,
+                            fraction,
+                            routing,
+                        )
+                        .map_err(|error| error.to_string())?,
                     )
                 } else {
                     None
@@ -602,7 +612,6 @@ impl TopologyForm {
                         .ok_or_else(|| format!("`{item}` is no individual address"))
                 })
                 .collect::<Result<_, _>>()?,
-            routing: security(FieldKey::IpRouting),
             device_management: security(FieldKey::IpDeviceManagement),
             tunnelling: security(FieldKey::IpTunnelling),
             password_users: list(FieldKey::PasswordUsers)
@@ -661,6 +670,12 @@ fn line_fields(
             "Sync latency % (IP Secure)",
             ip.and_then(|ip| ip.sync_latency_fraction).map_or_else(String::new, |value| value.to_string()),
         ),
+        choice(
+            FieldKey::IpRouting,
+            "Routing security (IP Secure)",
+            SECURITY,
+            security_word(ip.and_then(|ip| ip.routing)),
+        ),
     ]
 }
 
@@ -703,6 +718,7 @@ mod tests {
                 project_installation_id: ProjectInstallationId::new(0, 0).expect("in range"),
                 multicast_latency_tolerance_ms: None,
                 sync_latency_fraction: None,
+                routing: None,
             }),
         };
         let mut form = TopologyForm::new_line(1, 3, defaults);
@@ -782,6 +798,7 @@ mod tests {
             project_installation_id: ProjectInstallationId::new(1, 0).expect("in range"),
             multicast_latency_tolerance_ms: None,
             sync_latency_fraction: None,
+            routing: Some(IpServiceSecurity::Secure),
         };
         let device: ProjectDeviceId = "router".parse().expect("identifier");
 

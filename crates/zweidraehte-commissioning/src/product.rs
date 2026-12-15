@@ -881,7 +881,6 @@ mod tests {
             multicast_ttl 16
             friendly_name "Bench interface"
             additional_address 1.0.2
-            ip_routing plain
             ip_device_management secure
             ip_tunnelling secure
             ip_password_user 1
