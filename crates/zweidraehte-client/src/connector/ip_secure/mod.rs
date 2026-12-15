@@ -465,13 +465,12 @@ mod tests {
         Keyring::new("Project".into(), "ETS".into(), "2026-11-08T00:00:00".into())
             .with_interfaces(vec![
                 KeyringInterface::new(KeyringInterfaceType::Tunneling, IndividualAddress::new(1, 0, 1))
-                    .with_host(Some(host))
-                    .with_user_id(Some(2))
-                    .with_password(Some("tunnel-secret".into())),
-                KeyringInterface::new(KeyringInterfaceType::Tunneling, IndividualAddress::new(1, 0, 2))
-                    .with_host(Some(host)),
+                    .with_host(host)
+                    .with_user_id(2)
+                    .with_password("tunnel-secret".into()),
+                KeyringInterface::new(KeyringInterfaceType::Tunneling, IndividualAddress::new(1, 0, 2)).with_host(host),
             ])
-            .with_devices(vec![KeyringDevice::new(host).with_authentication(Some("trustme".into()))])
+            .with_devices(vec![KeyringDevice::new(host).with_authentication("trustme".into())])
     }
 
     #[test]
@@ -501,8 +500,8 @@ mod tests {
         let host = IndividualAddress::new(1, 0, 0);
         let with_password = keyring().with_devices(vec![
             KeyringDevice::new(host)
-                .with_management_password(Some("admin-secret".into()))
-                .with_authentication(Some("trustme".into())),
+                .with_management_password("admin-secret".into())
+                .with_authentication("trustme".into()),
         ]);
 
         let target = SecureTunnelTarget::from_keyring(SERVER, &with_password, host).expect("the device is complete");

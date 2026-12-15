@@ -125,7 +125,7 @@ pub fn build_project_keyring(
                     )));
                 }
             };
-            Ok(KeyringBackbone::new(multicast_address, latency_ms).with_key(Some(key)))
+            Ok(KeyringBackbone::new(multicast_address, latency_ms).with_key(key))
         })
         .transpose()?;
 
@@ -190,13 +190,16 @@ pub fn build_project_keyring(
             };
             let Some(address) = address else { continue };
 
-            interfaces.push(
-                KeyringInterface::new(KeyringInterfaceType::Tunneling, address)
-                    .with_host(Some(device.address))
-                    .with_user_id(Some(binding.user_id.get()))
-                    .with_password(user_password(binding.user_id)?)
-                    .with_authentication(authentication.clone()),
-            );
+            let mut interface = KeyringInterface::new(KeyringInterfaceType::Tunneling, address)
+                .with_host(device.address)
+                .with_user_id(binding.user_id.get());
+            if let Some(password) = user_password(binding.user_id)? {
+                interface = interface.with_password(password);
+            }
+            if let Some(authentication) = authentication.clone() {
+                interface = interface.with_authentication(authentication);
+            }
+            interfaces.push(interface);
         }
 
         // Plain, unobserved devices with no credentials add no information to
@@ -219,15 +222,25 @@ pub fn build_project_keyring(
             ))));
         }
 
-        devices.push(
-            KeyringDevice::new(device.address)
-                .with_tool_key(tool_key)
-                .with_fdsk(fdsk)
-                .with_serial(serial)
-                .with_sequence_number(sequence_number)
-                .with_management_password(management_password)
-                .with_authentication(authentication),
-        );
+        // The store may lack any of a device's credentials; the keyring
+        // entry then leaves that element out.
+        let mut entry = KeyringDevice::new(device.address).with_sequence_number(sequence_number);
+        if let Some(tool_key) = tool_key {
+            entry = entry.with_tool_key(tool_key);
+        }
+        if let Some(fdsk) = fdsk {
+            entry = entry.with_fdsk(fdsk);
+        }
+        if let Some(serial) = serial {
+            entry = entry.with_serial(serial);
+        }
+        if let Some(management_password) = management_password {
+            entry = entry.with_management_password(management_password);
+        }
+        if let Some(authentication) = authentication {
+            entry = entry.with_authentication(authentication);
+        }
+        devices.push(entry);
     }
 
     // Unmanaged secure senders have no project key slot, but their observed
@@ -251,11 +264,12 @@ pub fn build_project_keyring(
     }
     devices.sort_by_key(|device| u16::from_be_bytes(device.individual_address.0));
 
-    Ok(Keyring::new(project_name, created_by, created)
-        .with_backbone(backbone)
+    let mut keyring = Keyring::new(project_name, created_by, created)
         .with_interfaces(interfaces)
         .with_group_keys(group_keys)
-        .with_devices(devices))
+        .with_devices(devices);
+    keyring.backbone = backbone;
+    Ok(keyring)
 }
 
 /// Save the device state established by a load or unload, including progress before

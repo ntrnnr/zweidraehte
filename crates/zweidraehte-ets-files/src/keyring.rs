@@ -138,8 +138,8 @@ impl KeyringBackbone {
         Self { multicast_address, latency_ms, key: None }
     }
 
-    pub fn with_key(mut self, key: Option<[u8; 16]>) -> Self {
-        self.key = key.map(SecretBytes::from);
+    pub fn with_key(mut self, key: [u8; 16]) -> Self {
+        self.key = Some(SecretBytes::from(key));
         self
     }
 
@@ -161,23 +161,23 @@ impl KeyringInterface {
         }
     }
 
-    pub fn with_host(mut self, host: Option<IndividualAddress>) -> Self {
-        self.host = host;
+    pub fn with_host(mut self, host: IndividualAddress) -> Self {
+        self.host = Some(host);
         self
     }
 
-    pub fn with_user_id(mut self, user_id: Option<u8>) -> Self {
-        self.user_id = user_id;
+    pub fn with_user_id(mut self, user_id: u8) -> Self {
+        self.user_id = Some(user_id);
         self
     }
 
-    pub fn with_password(mut self, password: Option<String>) -> Self {
-        self.password = password.map(SecretBytes::from);
+    pub fn with_password(mut self, password: String) -> Self {
+        self.password = Some(SecretBytes::from(password));
         self
     }
 
-    pub fn with_authentication(mut self, authentication: Option<String>) -> Self {
-        self.authentication = authentication.map(SecretBytes::from);
+    pub fn with_authentication(mut self, authentication: String) -> Self {
+        self.authentication = Some(SecretBytes::from(authentication));
         self
     }
 
@@ -210,18 +210,18 @@ impl KeyringDevice {
         }
     }
 
-    pub fn with_tool_key(mut self, tool_key: Option<[u8; 16]>) -> Self {
-        self.tool_key = tool_key.map(SecretBytes::from);
+    pub fn with_tool_key(mut self, tool_key: [u8; 16]) -> Self {
+        self.tool_key = Some(SecretBytes::from(tool_key));
         self
     }
 
-    pub fn with_fdsk(mut self, fdsk: Option<[u8; 16]>) -> Self {
-        self.fdsk = fdsk.map(SecretBytes::from);
+    pub fn with_fdsk(mut self, fdsk: [u8; 16]) -> Self {
+        self.fdsk = Some(SecretBytes::from(fdsk));
         self
     }
 
-    pub fn with_serial(mut self, serial: Option<[u8; 6]>) -> Self {
-        self.serial = serial;
+    pub fn with_serial(mut self, serial: [u8; 6]) -> Self {
+        self.serial = Some(serial);
         self
     }
 
@@ -230,13 +230,13 @@ impl KeyringDevice {
         self
     }
 
-    pub fn with_management_password(mut self, management_password: Option<String>) -> Self {
-        self.management_password = management_password.map(SecretBytes::from);
+    pub fn with_management_password(mut self, management_password: String) -> Self {
+        self.management_password = Some(SecretBytes::from(management_password));
         self
     }
 
-    pub fn with_authentication(mut self, authentication: Option<String>) -> Self {
-        self.authentication = authentication.map(SecretBytes::from);
+    pub fn with_authentication(mut self, authentication: String) -> Self {
+        self.authentication = Some(SecretBytes::from(authentication));
         self
     }
 
@@ -272,8 +272,8 @@ impl Keyring {
         }
     }
 
-    pub fn with_backbone(mut self, backbone: Option<KeyringBackbone>) -> Self {
-        self.backbone = backbone;
+    pub fn with_backbone(mut self, backbone: KeyringBackbone) -> Self {
+        self.backbone = Some(backbone);
         self
     }
 
@@ -875,11 +875,15 @@ impl RawKeyring {
 
     /// Turn the raw (still encrypted) form into the public one.
     fn decrypt(self, key: &[u8; 16], iv: &[u8; 16]) -> Result<Keyring, KnxKeysError> {
+        // The decrypted entries are built field by field rather than through
+        // their `with_*` builders: each element of the file is optional, and
+        // the builders take only values that are present.
         let backbone = match self.backbone {
-            Some(raw) => Some(
-                KeyringBackbone::new(raw.multicast_address, raw.latency_ms)
-                    .with_key(raw.key.map(|k| decrypt_key16(&k, key, iv, "Backbone Key")).transpose()?),
-            ),
+            Some(raw) => Some(KeyringBackbone {
+                multicast_address: raw.multicast_address,
+                latency_ms: raw.latency_ms,
+                key: raw.key.map(|k| decrypt_key16(&k, key, iv, "Backbone Key")).transpose()?.map(SecretBytes::from),
+            }),
             None => None,
         };
 
@@ -891,21 +895,23 @@ impl RawKeyring {
                 "USB" => KeyringInterfaceType::Usb,
                 _ => return Err(KnxKeysError::MalformedAttribute("Interface Type")),
             };
-            interfaces.push(
-                KeyringInterface::new(
-                    interface_type,
-                    parse_ia(&raw.individual_address, "Interface IndividualAddress")?,
-                )
-                .with_host(raw.host.map(|h| parse_ia(&h, "Interface Host")).transpose()?)
-                .with_user_id(raw.user_id)
-                .with_password(raw.password.map(|p| decrypt_password(&p, key, iv, "Interface Password")).transpose()?)
-                .with_authentication(
-                    raw.authentication
-                        .map(|a| decrypt_password(&a, key, iv, "Interface Authentication"))
-                        .transpose()?,
-                )
-                .with_group_addresses(raw.group_addresses),
-            );
+            interfaces.push(KeyringInterface {
+                interface_type,
+                individual_address: parse_ia(&raw.individual_address, "Interface IndividualAddress")?,
+                host: raw.host.map(|h| parse_ia(&h, "Interface Host")).transpose()?,
+                user_id: raw.user_id,
+                password: raw
+                    .password
+                    .map(|p| decrypt_password(&p, key, iv, "Interface Password"))
+                    .transpose()?
+                    .map(SecretBytes::from),
+                authentication: raw
+                    .authentication
+                    .map(|a| decrypt_password(&a, key, iv, "Interface Authentication"))
+                    .transpose()?
+                    .map(SecretBytes::from),
+                group_addresses: raw.group_addresses,
+            });
         }
 
         let mut group_keys = BTreeMap::new();
@@ -915,30 +921,35 @@ impl RawKeyring {
 
         let mut devices = Vec::with_capacity(self.devices.len());
         for raw in self.devices {
-            devices.push(
-                KeyringDevice::new(parse_ia(&raw.individual_address, "Device IndividualAddress")?)
-                    .with_tool_key(raw.tool_key.map(|k| decrypt_key16(&k, key, iv, "ToolKey")).transpose()?)
-                    .with_fdsk(raw.fdsk.map(|k| decrypt_key16(&k, key, iv, "FDSK")).transpose()?)
-                    .with_serial(raw.serial.map(|s| parse_serial(&s)).transpose()?)
-                    .with_sequence_number(raw.sequence_number)
-                    .with_management_password(
-                        raw.management_password
-                            .map(|p| decrypt_password(&p, key, iv, "ManagementPassword"))
-                            .transpose()?,
-                    )
-                    .with_authentication(
-                        raw.authentication
-                            .map(|a| decrypt_password(&a, key, iv, "Device Authentication"))
-                            .transpose()?,
-                    ),
-            );
+            devices.push(KeyringDevice {
+                individual_address: parse_ia(&raw.individual_address, "Device IndividualAddress")?,
+                tool_key: raw
+                    .tool_key
+                    .map(|k| decrypt_key16(&k, key, iv, "ToolKey"))
+                    .transpose()?
+                    .map(SecretBytes::from),
+                fdsk: raw.fdsk.map(|k| decrypt_key16(&k, key, iv, "FDSK")).transpose()?.map(SecretBytes::from),
+                serial: raw.serial.map(|s| parse_serial(&s)).transpose()?,
+                sequence_number: raw.sequence_number,
+                management_password: raw
+                    .management_password
+                    .map(|p| decrypt_password(&p, key, iv, "ManagementPassword"))
+                    .transpose()?
+                    .map(SecretBytes::from),
+                authentication: raw
+                    .authentication
+                    .map(|a| decrypt_password(&a, key, iv, "Device Authentication"))
+                    .transpose()?
+                    .map(SecretBytes::from),
+            });
         }
 
-        Ok(Keyring::new(self.project, self.created_by, self.created)
-            .with_backbone(backbone)
+        let mut keyring = Keyring::new(self.project, self.created_by, self.created)
             .with_interfaces(interfaces)
             .with_group_keys(group_keys)
-            .with_devices(devices))
+            .with_devices(devices);
+        keyring.backbone = backbone;
+        Ok(keyring)
     }
 }
 
@@ -1067,24 +1078,24 @@ mod tests {
     #[test]
     fn exported_keyring_round_trips_every_supported_secret() {
         let expected = Keyring::new("Bench & workshop".into(), "zweidraehte".into(), "2026-08-25T12:34:56".into())
-            .with_backbone(Some(KeyringBackbone::new(Some("224.0.23.12".into()), Some(50)).with_key(Some([0x10; 16]))))
+            .with_backbone(KeyringBackbone::new(Some("224.0.23.12".into()), Some(50)).with_key([0x10; 16]))
             .with_interfaces(vec![
                 KeyringInterface::new(KeyringInterfaceType::Tunneling, IndividualAddress::new(1, 0, 2))
-                    .with_host(Some(IndividualAddress::new(1, 0, 1)))
-                    .with_user_id(Some(2))
-                    .with_password(Some("tunnel password".into()))
-                    .with_authentication(Some("authentication code".into()))
+                    .with_host(IndividualAddress::new(1, 0, 1))
+                    .with_user_id(2)
+                    .with_password("tunnel password".into())
+                    .with_authentication("authentication code".into())
                     .with_group_addresses(vec![(1, vec![IndividualAddress::new(1, 0, 10)])]),
             ])
             .with_group_keys(BTreeMap::from([(1, [0x20; 16])]))
             .with_devices(vec![
                 KeyringDevice::new(IndividualAddress::new(1, 0, 10))
-                    .with_tool_key(Some([0x30; 16]))
-                    .with_fdsk(Some([0x40; 16]))
-                    .with_serial(Some([0x00, 0xFA, 0, 0, 0, 1]))
+                    .with_tool_key([0x30; 16])
+                    .with_fdsk([0x40; 16])
+                    .with_serial([0x00, 0xFA, 0, 0, 0, 1])
                     .with_sequence_number(1234)
-                    .with_management_password(Some("management password".into()))
-                    .with_authentication(Some("device authentication".into())),
+                    .with_management_password("management password".into())
+                    .with_authentication("device authentication".into()),
             ]);
 
         let xml = expected.to_xml(PASSWORD).expect("keyring exports");
@@ -1110,20 +1121,20 @@ mod tests {
     #[test]
     fn debug_redacts_every_keyring_secret() {
         let keyring = Keyring::new("canary project".into(), "test".into(), "now".into())
-            .with_backbone(Some(KeyringBackbone::new(None, None).with_key(Some([0xDE; 16]))))
+            .with_backbone(KeyringBackbone::new(None, None).with_key([0xDE; 16]))
             .with_interfaces(vec![
                 KeyringInterface::new(KeyringInterfaceType::Tunneling, IndividualAddress::new(1, 1, 1))
-                    .with_password(Some("swordfish".into()))
-                    .with_authentication(Some("interface-canary".into())),
+                    .with_password("swordfish".into())
+                    .with_authentication("interface-canary".into()),
             ])
             .with_group_keys(BTreeMap::from([(1, [0xAD; 16])]))
             .with_devices(vec![
                 KeyringDevice::new(IndividualAddress::new(1, 1, 2))
-                    .with_tool_key(Some([0xBE; 16]))
-                    .with_fdsk(Some([0xEF; 16]))
+                    .with_tool_key([0xBE; 16])
+                    .with_fdsk([0xEF; 16])
                     .with_sequence_number(1)
-                    .with_management_password(Some("management-canary".into()))
-                    .with_authentication(Some("device-canary".into())),
+                    .with_management_password("management-canary".into())
+                    .with_authentication("device-canary".into()),
             ]);
         let debug = format!("{keyring:?}");
         for secret in ["swordfish", "interface-canary", "management-canary", "device-canary", "222", "173"] {

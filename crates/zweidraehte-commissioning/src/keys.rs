@@ -731,36 +731,34 @@ mod tests {
             zweidraehte_ets_files::keyring::KeyringInterfaceType::Tunneling,
             IndividualAddress::new(1, 1, 43),
         )
-        .with_host(Some(configuration.individual_address))
-        .with_user_id(Some(1))
-        .with_authentication(Some("router auth".into()))
-        .with_password(Some("router password".into()));
+        .with_host(configuration.individual_address)
+        .with_user_id(1)
+        .with_authentication("router auth".into())
+        .with_password("router password".into());
 
         for conflict in 0..4 {
             let mut candidate = interface.clone();
 
             match conflict {
-                1 => candidate = candidate.with_authentication(Some("different auth".into())),
-                2 => candidate = candidate.with_password(Some("different password".into())),
-                3 => candidate = candidate.with_user_id(Some(2)).with_password(Some("unused password".into())),
+                1 => candidate = candidate.with_authentication("different auth".into()),
+                2 => candidate = candidate.with_password("different password".into()),
+                3 => candidate = candidate.with_user_id(2).with_password("unused password".into()),
                 _ => {}
             }
 
             let foreign = interface
                 .clone()
-                .with_host(Some(IndividualAddress::new(2, 1, 42)))
-                .with_authentication(Some("foreign auth".into()))
-                .with_password(Some("foreign password".into()));
+                .with_host(IndividualAddress::new(2, 1, 42))
+                .with_authentication("foreign auth".into())
+                .with_password("foreign password".into());
             let keys = keyring(
                 keyring_device()
-                    .with_authentication(Some("router auth".into()))
-                    .with_management_password(Some("router password".into())),
+                    .with_authentication("router auth".into())
+                    .with_management_password("router password".into()),
                 GROUP_KEY,
                 Vec::new(),
             )
-            .with_backbone(Some(
-                zweidraehte_ets_files::keyring::KeyringBackbone::new(None, None).with_key(Some([0x31; 16])),
-            ))
+            .with_backbone(zweidraehte_ets_files::keyring::KeyringBackbone::new(None, None).with_key([0x31; 16]))
             .with_interfaces(vec![candidate, foreign]);
             let merged = KeyResolver::new(&source).with_keyring(Some(&keys)).material(
                 &device(&configuration),
@@ -886,9 +884,9 @@ mod tests {
 
     fn keyring_device() -> KeyringDevice {
         KeyringDevice::new(IndividualAddress::new(1, 1, 42))
-            .with_tool_key(Some(TOOL_KEY))
-            .with_fdsk(Some(FDSK))
-            .with_serial(Some([0, 0xFA, 0, 0, 0, 1]))
+            .with_tool_key(TOOL_KEY)
+            .with_fdsk(FDSK)
+            .with_serial([0, 0xFA, 0, 0, 0, 1])
             .with_sequence_number(100)
     }
 

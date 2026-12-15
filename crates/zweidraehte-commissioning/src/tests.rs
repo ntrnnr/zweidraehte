@@ -128,12 +128,12 @@ area 1 bench {
         .with_group_keys(BTreeMap::from([(0x0801, [0x33; 16])]))
         .with_devices(vec![
             KeyringDevice::new(IndividualAddress::new(1, 1, 10))
-                .with_serial(Some([0, 0xFA, 0, 0, 0, 1]))
-                .with_tool_key(Some([0x22; 16]))
-                .with_fdsk(Some([0x11; 16])),
+                .with_serial([0, 0xFA, 0, 0, 0, 1])
+                .with_tool_key([0x22; 16])
+                .with_fdsk([0x11; 16]),
             KeyringDevice::new(sender)
-                .with_serial(Some([0, 0xFA, 0, 0, 0, 2]))
-                .with_tool_key(Some([0x44; 16]))
+                .with_serial([0, 0xFA, 0, 0, 0, 2])
+                .with_tool_key([0x44; 16])
                 .with_sequence_number(123),
         ]);
 

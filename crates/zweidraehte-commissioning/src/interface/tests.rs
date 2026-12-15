@@ -123,8 +123,8 @@ fn a_secured_interface_needs_its_credentials() {
 
     let keyring = Keyring::new("test".into(), "test".into(), "test".into()).with_devices(vec![
         zweidraehte_client::security::KeyringDevice::new(IndividualAddress::new(1, 0, 1))
-            .with_management_password(Some("management".into()))
-            .with_authentication(Some("authentication".into())),
+            .with_management_password("management".into())
+            .with_authentication("authentication".into()),
     ]);
     let choice = choose_interface(&project, &device("main_button"), &found, Some(&keyring)).expect("secure tunnel");
 

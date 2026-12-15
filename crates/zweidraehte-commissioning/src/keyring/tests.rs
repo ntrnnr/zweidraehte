@@ -43,8 +43,8 @@ fn keyring() -> Keyring {
         .with_group_keys(BTreeMap::from([(1, [0x33; 16])]))
         .with_devices(vec![
             KeyringDevice::new(IndividualAddress::new(1, 1, 10))
-                .with_serial(Some([0, 0xFA, 0, 0, 0, 1]))
-                .with_tool_key(Some([0x22; 16]))
+                .with_serial([0, 0xFA, 0, 0, 0, 1])
+                .with_tool_key([0x22; 16])
                 .with_sequence_number(123),
         ])
 }
@@ -63,9 +63,9 @@ fn keyring_import_persists_project_keys_and_forward_sequence_observations() {
         .with_devices(vec![
             // Matching is deliberately by serial, not the stale IA.
             KeyringDevice::new(IndividualAddress::new(1, 1, 99))
-                .with_tool_key(Some(tool_key))
-                .with_fdsk(Some(fdsk))
-                .with_serial(Some([0x00, 0xFA, 0, 0, 0, 1]))
+                .with_tool_key(tool_key)
+                .with_fdsk(fdsk)
+                .with_serial([0x00, 0xFA, 0, 0, 0, 1])
                 .with_sequence_number(123),
             KeyringDevice::new(IndividualAddress::new(1, 1, 250)).with_sequence_number(456),
         ]);
@@ -179,25 +179,25 @@ area 1 bench {
 
     let backbone_key = [0x51; 16];
     let mut keyring = Keyring::new("test".into(), "test".into(), "test".into())
-        .with_backbone(Some(KeyringBackbone::new(Some("224.0.23.12".into()), Some(2000)).with_key(Some(backbone_key))))
+        .with_backbone(KeyringBackbone::new(Some("224.0.23.12".into()), Some(2000)).with_key(backbone_key))
         .with_devices(vec![
             KeyringDevice::new(IndividualAddress::new(1, 1, 10))
-                .with_management_password(Some("management-password".into()))
-                .with_authentication(Some("device-code".into())),
+                .with_management_password("management-password".into())
+                .with_authentication("device-code".into()),
         ])
         .with_interfaces(vec![
             KeyringInterface::new(KeyringInterfaceType::Tunneling, IndividualAddress::new(1, 1, 11))
-                .with_host(Some(IndividualAddress::new(1, 1, 10)))
-                .with_user_id(Some(2))
-                .with_password(Some("tunnel-password".into()))
-                .with_authentication(Some("device-code".into())),
+                .with_host(IndividualAddress::new(1, 1, 10))
+                .with_user_id(2)
+                .with_password("tunnel-password".into())
+                .with_authentication("device-code".into()),
         ]);
 
     let session = ProjectCommissioningSession::begin(store).expect("writer acquired");
     keyring.interfaces.push(
         KeyringInterface::new(KeyringInterfaceType::Tunneling, IndividualAddress::new(1, 1, 11))
-            .with_host(Some(IndividualAddress::new(1, 1, 10)))
-            .with_authentication(Some("conflicting-device-code".into())),
+            .with_host(IndividualAddress::new(1, 1, 10))
+            .with_authentication("conflicting-device-code".into()),
     );
     let error = session.plan_keyring_import(&keyring).expect_err("hosted interface disagrees with device");
     assert!(error.to_string().contains("conflicting ETS keyring values"));
@@ -252,7 +252,7 @@ fn matching_keeps_import_and_runtime_fallback_rules_explicit() {
             .is_some()
     );
 
-    keys.devices.push(KeyringDevice::new(IndividualAddress::new(1, 1, 99)).with_serial(Some(serial)));
+    keys.devices.push(KeyringDevice::new(IndividualAddress::new(1, 1, 99)).with_serial(serial));
     keys.devices[0].serial = Some([2; 6]);
     assert_eq!(
         select_keyring_device(Some(&keys), Some(serial), address, DeviceMatchPolicy::Import)
@@ -277,10 +277,12 @@ fn duplicate_device_matches_are_rejected_by_both_policies() {
     let serial = [0, 0xFA, 0, 0, 0, 1];
     for policy in [DeviceMatchPolicy::Import, DeviceMatchPolicy::Resolve] {
         for identity in [None, Some(serial)] {
-            let keys = keyring().with_devices(vec![
-                KeyringDevice::new(address).with_serial(identity),
-                KeyringDevice::new(address).with_serial(identity),
-            ]);
+            let entry = || {
+                let mut device = KeyringDevice::new(address);
+                device.serial = identity;
+                device
+            };
+            let keys = keyring().with_devices(vec![entry(), entry()]);
             assert!(select_keyring_device(Some(&keys), identity, address, policy).is_err());
         }
     }
@@ -295,10 +297,9 @@ fn a_serial_match_cannot_bypass_a_repeated_desired_address() {
     // another serial or by none: the address check must not depend on which
     // entry comes first.
     for other_serial in [Some([0, 0xFA, 0, 0, 0, 2]), None] {
-        let mut keys = keyring().with_devices(vec![
-            KeyringDevice::new(desired).with_serial(Some(serial)),
-            KeyringDevice::new(desired).with_serial(other_serial),
-        ]);
+        let mut other = KeyringDevice::new(desired);
+        other.serial = other_serial;
+        let mut keys = keyring().with_devices(vec![KeyringDevice::new(desired).with_serial(serial), other]);
         for _ in 0..2 {
             for requested in [Some(serial), None] {
                 assert!(
@@ -316,14 +317,14 @@ fn a_serial_match_may_readdress_unless_another_device_owns_the_address() {
     let desired = IndividualAddress::new(1, 1, 43);
     let serial = [0, 0xFA, 0, 0, 0, 1];
     let mut keys =
-        keyring().with_devices(vec![KeyringDevice::new(IndividualAddress::new(1, 1, 42)).with_serial(Some(serial))]);
+        keyring().with_devices(vec![KeyringDevice::new(IndividualAddress::new(1, 1, 42)).with_serial(serial)]);
 
     let (_, selected) = select_keyring_device(Some(&keys), Some(serial), desired, DeviceMatchPolicy::Resolve)
         .expect("the desired address is unclaimed")
         .expect("the serial matches");
     assert_eq!(selected.individual_address, IndividualAddress::new(1, 1, 42));
 
-    keys.devices.push(KeyringDevice::new(desired).with_serial(Some([0, 0xFA, 0, 0, 0, 2])));
+    keys.devices.push(KeyringDevice::new(desired).with_serial([0, 0xFA, 0, 0, 0, 2]));
     assert!(select_keyring_device(Some(&keys), Some(serial), desired, DeviceMatchPolicy::Resolve).is_err());
 }
 
@@ -333,7 +334,7 @@ fn unrelated_entries_and_serial_misses_remain_ignored() {
     let session = ProjectCommissioningSession::begin(store).expect("writer");
     let keys = keyring()
         .with_devices(vec![
-            KeyringDevice::new(IndividualAddress::new(1, 1, 10)).with_serial(Some([2; 6])),
+            KeyringDevice::new(IndividualAddress::new(1, 1, 10)).with_serial([2; 6]),
             KeyringDevice::new(IndividualAddress::new(1, 1, 250)).with_sequence_number(456),
         ])
         .with_group_keys(BTreeMap::from([(1, [0x33; 16]), (3, [0x44; 16])]));
@@ -511,7 +512,7 @@ fn a_device_taken_over_without_its_certificate_is_named() {
     let (_directory, store) = project(PROJECT);
     let session = ProjectCommissioningSession::begin(store).expect("writer acquired");
     let mut certified = keyring();
-    certified.devices[0] = certified.devices[0].clone().with_fdsk(Some([0x11; 16]));
+    certified.devices[0] = certified.devices[0].clone().with_fdsk([0x11; 16]);
 
     let plan = session.plan_keyring_import(&certified).expect("keyring reconciles");
     assert!(plan.summary().uncertified_devices.is_empty());

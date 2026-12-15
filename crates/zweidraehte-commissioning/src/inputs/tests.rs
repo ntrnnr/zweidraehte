@@ -326,10 +326,13 @@ fn missing_credentials_and_tool_key_generation_are_typed() {
     assert!(matches!(inputs.plan(), Err(Error::ProjectSetup(ProjectSetupRequirement::ManagementCredential { device }))
         if device == ProjectDeviceId::new("receiver").expect("literal is an identifier")));
 
-    inputs.keyring =
-        Some(inputs.keyring.take().expect("keyring").with_devices(vec![
-            zweidraehte_client::security::KeyringDevice::new(receiver).with_fdsk(Some([0x11; 16])),
-        ]));
+    inputs.keyring = Some(
+        inputs
+            .keyring
+            .take()
+            .expect("keyring")
+            .with_devices(vec![zweidraehte_client::security::KeyringDevice::new(receiver).with_fdsk([0x11; 16])]),
+    );
     let plan = inputs.plan().expect("FDSK permits initial commissioning");
 
     assert!(inputs.requirements(&plan).contains(&ProjectSetupRequirement::GenerateToolKey {

@@ -76,12 +76,12 @@ mod tests {
         let devices = vec![
             // Fully exported: tool key + FDSK + serial + seq.
             KeyringDevice::new(IndividualAddress::new(1, 0, 203))
-                .with_tool_key(Some(KEY))
-                .with_fdsk(Some(FDSK))
-                .with_serial(Some(SERIAL))
+                .with_tool_key(KEY)
+                .with_fdsk(FDSK)
+                .with_serial(SERIAL)
                 .with_sequence_number(1000),
             // No serial: entry still lands, counters unpersisted.
-            KeyringDevice::new(IndividualAddress::new(1, 0, 201)).with_tool_key(Some(KEY)).with_sequence_number(500),
+            KeyringDevice::new(IndividualAddress::new(1, 0, 201)).with_tool_key(KEY).with_sequence_number(500),
             // No key material at all: skipped.
             KeyringDevice::new(IndividualAddress::new(1, 0, 7)),
         ];

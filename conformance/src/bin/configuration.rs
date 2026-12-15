@@ -1233,10 +1233,7 @@ fn fixture_keyring(serial_number: [u8; 6], tool_key: [u8; 16], group_keys: &[(Gr
         ])
         .with_group_keys(group_keys)
         .with_devices(vec![
-            KeyringDevice::new(dut_ia())
-                .with_tool_key(Some(tool_key))
-                .with_fdsk(Some(SECURE_FDSK))
-                .with_serial(Some(serial_number)),
+            KeyringDevice::new(dut_ia()).with_tool_key(tool_key).with_fdsk(SECURE_FDSK).with_serial(serial_number),
         ])
 }
 

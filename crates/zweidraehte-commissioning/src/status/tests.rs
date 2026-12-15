@@ -83,7 +83,7 @@ fn revision_tracks_drafts_catalog_bytes_and_redacted_keyring_credentials() {
     let changed_catalogs = ProjectMasterData::with_installation(std::sync::Arc::new(changed_catalog));
     assert_ne!(original.revision(), snapshot(&fixture.project, &changed_catalogs, &fixture.keyring).revision());
 
-    fixture.keyring.devices[0] = fixture.keyring.devices[0].clone().with_tool_key(Some([0x55; 16]));
+    fixture.keyring.devices[0] = fixture.keyring.devices[0].clone().with_tool_key([0x55; 16]);
 
     let changed = snapshot(&fixture.project, &fixture.catalogs, &fixture.keyring);
     assert_ne!(original.revision(), changed.revision());
