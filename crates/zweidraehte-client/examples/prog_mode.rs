@@ -9,25 +9,22 @@
 //! The serial (12 hex chars; `line_scan`/`device_scan` print it)
 //! resolves to the device's individual address via
 //! `NM_IndividualAddress_SerialNumber_Read`, which every device
-//! answers whether or not it is in programming mode. How the mode is
-//! then flipped depends on the device generation, read from its
-//! descriptor:
+//! answers whether or not it is in programming mode.
 //!
-//! - System 7 / BCU-era masks keep programming mode as bit 0 of the
-//!   memory byte at 0060h (03/05/01) — a read-modify-write preserving
-//!   the byte's other bits.
-//! - Everything newer exposes it as PID_PROGMODE (54) on the device
-//!   object — a plain property write.
+//! The example handles System B devices only, which keep the mode in
+//! PID_PROGMODE (54) of the device object. Other masks keep it where
+//! their Master Data's `ProgrammingMode` resource says: a bit of a memory
+//! octet shared with other data (with a parity bit), or a property. A
+//! guess would rewrite memory that holds something else, so the example
+//! refuses them; switching those needs the mask's profile from Master
+//! Data, as the download engine reads it.
 
 mod common;
 
 use clap::Parser;
 use common::{TargetArgs, format_serial, parse_hex_array};
-use zweidraehte_client::{AddressTarget, MemorySpace, PropertyAddress, WriteCheck};
+use zweidraehte_client::{AddressTarget, PropertyAddress};
 use zweidraehte_client::{BusError, KnxBus, MaskFamily, MaskVersion, pid};
-
-/// The System 7 / BCU programming-mode byte (03/05/01: 0060h, bit 0).
-const BCU_PROG_MODE_ADDR: u16 = 0x0060;
 
 /// Switch a device's programming mode by serial number.
 #[derive(Parser)]
@@ -64,62 +61,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         nm.read_individual_address(AddressTarget::Serial(args.serial), std::time::Duration::from_secs(3)).await?;
     println!("Device answers as {addr}.");
 
-    // The descriptor decides which realization of programming mode
-    // this generation has.
+    // Only a System B device is known, without Master Data, to keep the
+    // mode in the device object's PID_PROGMODE.
     let descriptor = nm.device_descriptor_read(addr, 0).await?;
     let mask = MaskVersion::from(u16::from_be_bytes([descriptor[0], descriptor[1]]));
+    if mask.family() != Some(MaskFamily::SystemB) {
+        return Err(format!("{addr} reports mask {mask:?}; this example switches System B devices only").into());
+    }
 
-    let now_active = match mask.family() {
-        // System B is the property generation; everything else
-        // (System 7, the BIMs, the BCU-era masks, and masks with no
-        // known family) keeps the mode in memory.
-        Some(MaskFamily::SystemB) => {
-            // Property realization: PID_PROGMODE on the device object.
-            let mut connection = bus.connect_device(addr).await?;
-            let result = async {
-                connection
-                    .property_write(PropertyAddress::indexed(0, pid::device::PROGMODE)?, 1, 1, &[u8::from(
-                        args.mode == Mode::On,
-                    )])
-                    .await?;
-                let read_back =
-                    connection.property_read(PropertyAddress::indexed(0, pid::device::PROGMODE)?, 1, 1).await?;
+    let mut connection = bus.connect_device(addr).await?;
+    let result = async {
+        connection
+            .property_write(PropertyAddress::indexed(0, pid::device::PROGMODE)?, 1, 1, &[u8::from(
+                args.mode == Mode::On,
+            )])
+            .await?;
+        let read_back = connection.property_read(PropertyAddress::indexed(0, pid::device::PROGMODE)?, 1, 1).await?;
 
-                Ok::<_, BusError>(read_back.first().is_some_and(|b| b & 0x01 != 0))
-            }
-            .await;
-            let _ = connection.close().await;
-            result?
-        }
-        _ => {
-            // Memory realization: bit 0 of 0060h, other bits preserved.
-            let mut connection = bus.connect_device(addr).await?;
-            let result = async {
-                let byte = connection.memory_read(MemorySpace::Standard, u32::from(BCU_PROG_MODE_ADDR), 1).await?[0];
-
-                let new = if args.mode == Mode::On { byte | 0x01 } else { byte & !0x01 };
-
-                if new != byte {
-                    connection
-                        .memory_write(
-                            MemorySpace::Standard,
-                            u32::from(BCU_PROG_MODE_ADDR),
-                            &[new],
-                            WriteCheck::ReadBack,
-                        )
-                        .await?;
-                }
-
-                Ok::<_, BusError>(
-                    connection.memory_read(MemorySpace::Standard, u32::from(BCU_PROG_MODE_ADDR), 1).await?[0] & 0x01
-                        != 0,
-                )
-            }
-            .await;
-            let _ = connection.close().await;
-            result?
-        }
-    };
+        Ok::<_, BusError>(read_back.first().is_some_and(|b| b & 0x01 != 0))
+    }
+    .await;
+    let _ = connection.close().await;
+    let now_active = result?;
 
     if now_active == (args.mode == Mode::On) {
         println!("Programming mode on {addr} ({:?}) is now {}.", mask, if now_active { "ON" } else { "OFF" });
