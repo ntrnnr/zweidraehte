@@ -16,8 +16,8 @@
 //! their Master Data's `ProgrammingMode` resource says: a bit of a memory
 //! octet shared with other data (with a parity bit), or a property. A
 //! guess would rewrite memory that holds something else, so the example
-//! refuses them; switching those needs the mask's profile from Master
-//! Data, as the download engine reads it.
+//! refuses them. `knx-loader prog-mode DEVICE on|off` switches a project
+//! device of any mask, where its Master Data says.
 
 mod common;
 

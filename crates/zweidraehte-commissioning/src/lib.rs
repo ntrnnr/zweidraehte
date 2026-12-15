@@ -117,6 +117,10 @@ pub enum ProjectTask {
     /// Restart each device. Nothing is loaded or erased, and nothing on
     /// record about the device changes.
     Reset,
+    /// Switch each device's programming mode on (`true`) or off, as its
+    /// programming button would. Nothing is loaded or erased, and nothing
+    /// on record about the device changes.
+    ProgrammingMode(bool),
     /// Compare the device's current configuration with the project. Return
     /// differences in the device report without updating the device or its
     /// programming record.
@@ -142,7 +146,7 @@ impl ProjectTask {
             Self::Load(options) => {
                 options.intersects(DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION)
             }
-            Self::Unload(_) | Self::Reset | Self::Compare | Self::Info | Self::Read => false,
+            Self::Unload(_) | Self::Reset | Self::ProgrammingMode(_) | Self::Compare | Self::Info | Self::Read => false,
         }
     }
 
@@ -814,8 +818,11 @@ impl ProjectPlanner<'_> {
                 }
                 ProjectTask::Load(options) | ProjectTask::Unload(options) => options,
                 // A restart loads and unloads no part, and neither does
-                // asking a device what it holds.
-                ProjectTask::Reset | ProjectTask::Info | ProjectTask::Read => DownloadOptions::from_bits(0),
+                // switching the programming mode or asking a device what it
+                // holds.
+                ProjectTask::Reset | ProjectTask::ProgrammingMode(_) | ProjectTask::Info | ProjectTask::Read => {
+                    DownloadOptions::from_bits(0)
+                }
                 // A comparison is of the application, all of it.
                 ProjectTask::Compare => DownloadOptions::APPLICATION,
             };

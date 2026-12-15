@@ -284,8 +284,16 @@ pub(super) fn record_outcome(
     // journaled, not even for a device without a record yet. Neither does
     // a comparison change the device, and what it found is no record of a
     // load: a device that differs today was still loaded as recorded. The
-    // same holds for what a device says when asked what it holds.
-    if matches!(planned.task(), ProjectTask::Reset | ProjectTask::Compare | ProjectTask::Info | ProjectTask::Read) {
+    // same holds for what a device says when asked what it holds, and for
+    // its programming mode, which a restart ends.
+    if matches!(
+        planned.task(),
+        ProjectTask::Reset
+            | ProjectTask::ProgrammingMode(_)
+            | ProjectTask::Compare
+            | ProjectTask::Info
+            | ProjectTask::Read
+    ) {
         // What such a task learned about the device is kept all the same:
         // the width of its association entries, which its offline builds
         // need, is no record of a load. A width the plan only assumed is
@@ -321,7 +329,11 @@ pub(super) fn record_outcome(
     match planned.task() {
         // A failed unload may have unloaded anything it names.
         ProjectTask::Unload(options) => build::record_unload(&mut record, options),
-        ProjectTask::Reset | ProjectTask::Compare | ProjectTask::Info | ProjectTask::Read => {
+        ProjectTask::Reset
+        | ProjectTask::ProgrammingMode(_)
+        | ProjectTask::Compare
+        | ProjectTask::Info
+        | ProjectTask::Read => {
             unreachable!("a task that writes nothing returned before any record was made")
         }
         ProjectTask::Update | ProjectTask::Load(_) => build::record_load(

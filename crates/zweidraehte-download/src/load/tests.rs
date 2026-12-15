@@ -5342,6 +5342,48 @@ fn programming_mode_is_switched_on_as_the_mask_realises_it_or_not_at_all() {
     assert!(!calls.iter().any(|call| call.starts_with("write")), "{calls:?}");
 }
 
+/// The programming mode switch writes the mode where the mask realises it
+/// and nothing else, and switching off a mode the mask has no place for
+/// does nothing.
+#[test]
+fn the_programming_mode_switch_writes_only_the_mode() {
+    let switch = |resources: &str, on: bool| {
+        let catalog = unload_catalog(resources);
+        let configured = device(&catalog);
+        let mut target = Fake::new(0x0012);
+        target.properties.insert((0, 54), vec![0]);
+        let request = TaskRequest::new(&configured, &catalog, &DIRECT);
+        let outcome =
+            block_on(DeviceLink::new(&mut target, request).perform(ProgrammingMode::new(on, &mut Key(None)), loaded()));
+
+        (outcome.result, outcome.state, target.calls)
+    };
+
+    // Bit 0 of the status octet, with bit 7 keeping its parity even.
+    let (result, state, calls) = switch(PROGRAMMING_MODE_RESOURCE, true);
+    result.expect("the switch succeeds");
+    assert_eq!(calls, ["credential plain", "connect", "read 0x60 1", "write 0x60 81", "disconnect"]);
+    assert_eq!(state, loaded(), "nothing on record changes");
+
+    // The property holds the mode alone.
+    let property = r#"<Resource Name="ProgrammingMode" Access="remote">
+      <Location AddressSpace="SystemProperty" InterfaceObjectRef="0" PropertyID="54" StartAddress="0"/>
+      <ResourceType Length="1" Flavour="ProgrammingMode_Prop"/>
+      <AccessRights Read="Runtime" Write="Configuration"/></Resource>"#;
+    let (result, _, calls) = switch(property, false);
+    result.expect("the switch succeeds");
+    assert_eq!(calls, ["credential plain", "connect", "write Index(0) pid 54[1] 00", "disconnect"]);
+
+    // A mask without a place for the mode has none to switch off, and
+    // cannot have it switched on.
+    let (result, _, calls) = switch("", false);
+    result.expect("there is nothing to switch off");
+    assert!(!calls.iter().any(|call| call.starts_with("write")), "{calls:?}");
+
+    let (result, _, _) = switch("", true);
+    assert!(matches!(result, Err(LoadError::Unsupported(_))), "{result:?}");
+}
+
 #[test]
 fn a_reset_to_the_ex_factory_state_leaves_no_tool_key_and_a_factory_reset_no_address() {
     let catalog = unload_catalog(SERIAL_RESOURCE);

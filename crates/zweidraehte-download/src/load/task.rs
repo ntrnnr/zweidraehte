@@ -6,8 +6,8 @@
 //!
 //! A [`TaskRequest`] identifies the target and route. [`DeviceTask`] supplies the
 //! operation: [`Load`](super::Load), [`Unload`](super::Unload),
-//! [`Compare`](super::Compare), [`Info`](super::Info), [`Read`](super::Read), or
-//! [`Reset`](super::Reset).
+//! [`Compare`](super::Compare), [`Info`](super::Info), [`Read`](super::Read),
+//! [`Reset`](super::Reset), or [`ProgrammingMode`](super::ProgrammingMode).
 
 use zweidraehte_ets_files::MasterData;
 use zweidraehte_proto::address::IndividualAddress;

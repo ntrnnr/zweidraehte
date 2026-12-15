@@ -1007,6 +1007,11 @@ cargo run --bin knx-loader -- --project project.knx --usb read-parameters button
 # Restart the device; nothing it holds is erased.
 cargo run --bin knx-loader -- --project project.knx --usb reset button
 
+# Switch the device's programming mode on or off, as its button would,
+# where its mask's Master Data says the mode is kept.
+cargo run --bin knx-loader -- --project project.knx --usb prog-mode button on
+cargo run --bin knx-loader -- --project project.knx --usb prog-mode button off
+
 # Synchronise or reconstruct secure mutable state.
 cargo run --bin knx-loader -- --project project.knx --usb sync
 cargo run --bin knx-loader -- --project project.knx --usb recover-state

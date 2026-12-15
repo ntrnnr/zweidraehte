@@ -200,6 +200,7 @@ async fn reconcile_serials(
             ProjectTask::Unload(options) if options.intersects(DownloadOptions::NETWORK_CONFIGURATION) => None,
             ProjectTask::Unload(_)
             | ProjectTask::Reset
+            | ProjectTask::ProgrammingMode(_)
             | ProjectTask::Compare
             | ProjectTask::Info
             | ProjectTask::Read => continue,

@@ -260,6 +260,15 @@ enum Command {
         /// Device to restart
         device: String,
     },
+    /// Switch the selected device's programming mode on or off, as its
+    /// programming button would, in the way its mask's Master Data names
+    ProgMode {
+        /// Device whose programming mode to switch
+        device: String,
+        /// Whether programming mode is to be on or off
+        #[arg(value_enum)]
+        mode: Switch,
+    },
     /// Read the selected device back and compare it with the project;
     /// nothing is written. Exits with 1 when the device differs, a device
     /// that does not answer included, and with 2 when it could not be
@@ -307,6 +316,13 @@ enum ProjectRouting {
 enum ProjectIpAssignment {
     Dhcp,
     Fixed,
+}
+
+/// The two positions of a switch, as `prog-mode` takes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -643,6 +659,33 @@ async fn main() -> Result<()> {
                 reading: false,
             };
             run_reset(store, args.master_data.as_deref(), &args.target, &args.security, &device, observer).await
+        }
+        Command::ProgMode { device, mode } => {
+            // Switching the mode asks only for an access key where the
+            // device wants one the project does not hold.
+            let observer = ProgressPrinter {
+                programming_mode_wait: PROGRAMMING_MODE_WAIT,
+                access_key: args.access_key,
+                device_certificate: args.device_certificate.clone(),
+                accept_unexpected_key: false,
+                accept_replacement: false,
+                accept_full_download: false,
+                unload_conflicting_device: false,
+                interface_programming_mode: false,
+                reading: false,
+            };
+            let on = mode == Switch::On;
+
+            run_programming_mode(
+                store,
+                args.master_data.as_deref(),
+                &args.target,
+                &args.security,
+                &device,
+                on,
+                observer,
+            )
+            .await
         }
         Command::Compare { device } => {
             // A comparison asks none of a load's questions either.
@@ -1933,6 +1976,38 @@ async fn run_reset(
     Ok(())
 }
 
+/// Switch the programming mode of the project device `device_id` on or off.
+async fn run_programming_mode(
+    store: ProjectStore,
+    master_data: Option<&Path>,
+    target: &OptionalTargetArgs,
+    security: &SecurityArgs,
+    device_id: &str,
+    on: bool,
+    mut observer: ProgressPrinter,
+) -> Result<()> {
+    let project_keys = project_tunnel_keyring(target, security, &store)
+        .context("while attempting to select the secure tunnel's credentials")?;
+    let selected = [ProjectDeviceId::new(device_id).context("while attempting to parse the device identifier")?];
+    let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, ProjectTask::ProgrammingMode(on));
+    request.sources.master_data = master_data;
+    request.sources.keyring_path = security.keyring_path();
+
+    let inputs = ProjectOperationInputs::load(store, request, || security.load_keyring().map_err(Into::into))
+        .context("while attempting to acquire the project inputs of the switch")?;
+    let programming = inputs.into_programming().context("while attempting to plan the switch")?;
+    let target =
+        require_target(target, security, project_keys).context("while attempting to select the bus interface")?;
+    programming
+        .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut observer)
+        .await
+        .context("while attempting to switch the programming mode")?;
+
+    println!("programming mode of `{device_id}` is {}", if on { "on" } else { "off" });
+
+    Ok(())
+}
+
 /// Print the interfaces a search finds, a line each: how it is reached, its
 /// individual address and medium where it says them, and its name.
 async fn run_interfaces(wait: Duration, from: Option<std::net::Ipv4Addr>) -> Result<()> {
@@ -2579,6 +2654,20 @@ mod tests {
             Command::Reset { device } if device == "button"
         ));
         assert!(Args::try_parse_from(["knx-loader", "reset"]).is_err());
+    }
+
+    #[test]
+    fn cli_exposes_the_programming_mode_switch() {
+        assert!(matches!(
+            Args::try_parse_from(["knx-loader", "prog-mode", "button", "on"]).expect("switch parses").command,
+            Command::ProgMode { device, mode: Switch::On } if device == "button"
+        ));
+        assert!(matches!(
+            Args::try_parse_from(["knx-loader", "prog-mode", "button", "off"]).expect("switch parses").command,
+            Command::ProgMode { mode: Switch::Off, .. }
+        ));
+        assert!(Args::try_parse_from(["knx-loader", "prog-mode", "button"]).is_err());
+        assert!(Args::try_parse_from(["knx-loader", "prog-mode", "button", "toggle"]).is_err());
     }
 
     #[test]

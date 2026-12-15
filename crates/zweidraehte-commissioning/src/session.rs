@@ -16,7 +16,7 @@ use zweidraehte_download::path::{CommunicationPath, Domain};
 use zweidraehte_download::state::DeviceProgrammingState;
 use zweidraehte_download::{
     AdjustedParameter, Compare, Comparison, DeviceInfo, DeviceLink, DownloadOptions, Info, Load, LoadCallbacks,
-    LoadOutcome, LoadStage, LoadWarning, Read, Reset, TaskRequest, Unload,
+    LoadOutcome, LoadStage, LoadWarning, ProgrammingMode, Read, Reset, TaskRequest, Unload,
 };
 use zweidraehte_ets_files::product::ProductData;
 use zweidraehte_ets_files::runtime::model::ParameterValue;
@@ -436,9 +436,13 @@ impl ProjectCommissioningSession {
                 let planned = self.replan_queued_device(&original, &inputs)?;
 
                 // Nothing to load or unload leaves the device alone. A
-                // restart and a device info name no part and still run.
+                // restart, a programming mode switch and a device info name
+                // no part and still run.
                 if planned.options.is_empty()
-                    && !matches!(planned.task, ProjectTask::Reset | ProjectTask::Info | ProjectTask::Read)
+                    && !matches!(
+                        planned.task,
+                        ProjectTask::Reset | ProjectTask::ProgrammingMode(_) | ProjectTask::Info | ProjectTask::Read
+                    )
                 {
                     return Ok(None);
                 }
@@ -826,6 +830,9 @@ impl DeviceJob<'_> {
                 (link.perform(Unload::new(options, &mut network, &mut callbacks), state).await, None)
             }
             ProjectTask::Reset => (link.perform(Reset, state).await, None),
+            ProjectTask::ProgrammingMode(on) => {
+                (link.perform(ProgrammingMode::new(on, &mut callbacks), state).await, None)
+            }
             ProjectTask::Compare => {
                 let (outcome, found) = link.perform(Compare, state).await.split();
                 (outcome, found.map(Finding::Comparison))
