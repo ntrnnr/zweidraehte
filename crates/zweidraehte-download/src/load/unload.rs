@@ -104,8 +104,9 @@ impl<N: NetworkConfiguration, C: LoadCallbacks> DeviceTask for Unload<'_, N, C> 
             // fast frames before the device is connected to.
             link.before_device_work().await;
 
-            // An unload raises no warnings.
-            // Nor does it look for a key, so it asks for no certificate.
+            // An unload raises no warnings of its own: the only ones it
+            // reports are the quirks it acted on, after the procedure.
+            // It does not look for a key, so it asks for no certificate.
             // A device left with a tool key is managed securely under it.
             //
             // The session is not told the device's address: an unload
