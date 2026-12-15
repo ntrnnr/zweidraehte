@@ -70,6 +70,11 @@ struct Args {
     /// one the project last loaded, as the replacement of that device
     #[arg(long, global = true)]
     accept_replacement: bool,
+    /// Load a device completely where a partial load was to be made but
+    /// the device does not hold the configured program, and its product
+    /// asks before such a load
+    #[arg(long, global = true)]
+    accept_full_download: bool,
     /// Take the address of a device from another device that answers at
     /// it: that device is given the address of a device without one, by
     /// its serial number, and keeps everything else it holds
@@ -539,6 +544,7 @@ async fn main() -> Result<()> {
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
+                accept_full_download: args.accept_full_download,
                 unload_conflicting_device: args.unload_conflicting_device,
                 interface_programming_mode: args.interface_programming_mode,
                 dump_blobs: None,
@@ -559,6 +565,7 @@ async fn main() -> Result<()> {
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
+                accept_full_download: args.accept_full_download,
                 unload_conflicting_device: args.unload_conflicting_device,
                 interface_programming_mode: args.interface_programming_mode,
                 dump_blobs: dump_blobs.as_deref(),
@@ -579,6 +586,7 @@ async fn main() -> Result<()> {
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
+                accept_full_download: args.accept_full_download,
                 unload_conflicting_device: args.unload_conflicting_device,
                 interface_programming_mode: args.interface_programming_mode,
                 dump_blobs: dump_blobs.as_deref(),
@@ -596,6 +604,7 @@ async fn main() -> Result<()> {
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: args.accept_unexpected_key,
                 accept_replacement: args.accept_replacement,
+                accept_full_download: args.accept_full_download,
                 unload_conflicting_device: args.unload_conflicting_device,
                 interface_programming_mode: args.interface_programming_mode,
                 reading: false,
@@ -613,6 +622,7 @@ async fn main() -> Result<()> {
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: false,
                 accept_replacement: false,
+                accept_full_download: false,
                 unload_conflicting_device: false,
                 interface_programming_mode: false,
                 reading: false,
@@ -627,6 +637,7 @@ async fn main() -> Result<()> {
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: false,
                 accept_replacement: false,
+                accept_full_download: false,
                 unload_conflicting_device: false,
                 interface_programming_mode: false,
                 reading: true,
@@ -655,6 +666,7 @@ async fn main() -> Result<()> {
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: false,
                 accept_replacement: false,
+                accept_full_download: false,
                 unload_conflicting_device: false,
                 interface_programming_mode: false,
                 reading: true,
@@ -669,6 +681,7 @@ async fn main() -> Result<()> {
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: false,
                 accept_replacement: false,
+                accept_full_download: false,
                 unload_conflicting_device: false,
                 interface_programming_mode: false,
                 reading: true,
@@ -1319,6 +1332,7 @@ struct ProgrammingRun<'a> {
     device_certificate: Option<zweidraehte_project::DecodedFdsk>,
     accept_unexpected_key: bool,
     accept_replacement: bool,
+    accept_full_download: bool,
     unload_conflicting_device: bool,
     interface_programming_mode: bool,
     dump_blobs: Option<&'a Path>,
@@ -1346,6 +1360,7 @@ async fn run_programming(
         device_certificate,
         accept_unexpected_key,
         accept_replacement,
+        accept_full_download,
         unload_conflicting_device,
         interface_programming_mode,
         dump_blobs,
@@ -1433,6 +1448,7 @@ async fn run_programming(
             device_certificate,
             accept_unexpected_key,
             accept_replacement,
+            accept_full_download,
             unload_conflicting_device,
             interface_programming_mode,
             reading: false,
@@ -1479,6 +1495,7 @@ struct ProgressPrinter {
     /// `--accept-replacement`: a device answering with another serial
     /// number than the one last loaded is programmed in its place.
     accept_replacement: bool,
+    accept_full_download: bool,
     /// `--unload-conflicting-device`: a device answering at the address
     /// another one is to get is moved out of the way.
     unload_conflicting_device: bool,
@@ -1571,8 +1588,18 @@ impl ProgrammingObserver for ProgressPrinter {
     }
 
     async fn confirm_full_download(&mut self, device: &ProjectDeviceId) -> bool {
-        eprintln!("warning: {device} does not hold the configured program; loading it completely");
-        true
+        // Decided beforehand like the other answers: a complete load
+        // replaces whatever program the device holds.
+        if self.accept_full_download {
+            eprintln!("warning: {device} does not hold the configured program; loading it completely");
+        } else {
+            eprintln!(
+                "{device}: does not hold the configured program, and its product asks before loading it \
+                 completely; load it completely with --accept-full-download"
+            );
+        }
+
+        self.accept_full_download
     }
 
     async fn confirm_replacement(&mut self, device: &ProjectDeviceId, previous: [u8; 6], current: [u8; 6]) -> bool {
@@ -2578,6 +2605,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_complete_load_in_place_of_a_partial_one_needs_the_operators_flag() {
+        let device = ProjectDeviceId::new("button").expect("literal is an identifier");
+
+        for decided in [false, true] {
+            let mut observer = ProgressPrinter {
+                programming_mode_wait: PROGRAMMING_MODE_WAIT,
+                access_key: None,
+                device_certificate: None,
+                accept_unexpected_key: false,
+                accept_replacement: false,
+                accept_full_download: decided,
+                unload_conflicting_device: false,
+                interface_programming_mode: false,
+                reading: false,
+            };
+
+            assert_eq!(observer.confirm_full_download(&device).await, decided);
+        }
+
+        assert!(
+            Args::try_parse_from(["knx-loader", "program", "button", "--accept-full-download"])
+                .expect("accepting a complete load after the command parses")
+                .accept_full_download
+        );
+    }
+
+    #[tokio::test]
     async fn an_occupied_address_is_freed_only_by_the_operators_flag() {
         let device = ProjectDeviceId::new("button").expect("literal is an identifier");
         let address = IndividualAddress::new(1, 1, 5);
@@ -2589,6 +2643,7 @@ mod tests {
                 device_certificate: None,
                 accept_unexpected_key: false,
                 accept_replacement: false,
+                accept_full_download: false,
                 unload_conflicting_device: decided,
                 interface_programming_mode: false,
                 reading: false,
@@ -2608,6 +2663,7 @@ mod tests {
             device_certificate: None,
             accept_unexpected_key: false,
             accept_replacement: false,
+            accept_full_download: false,
             unload_conflicting_device: false,
             interface_programming_mode: true,
             reading: false,
@@ -2640,6 +2696,7 @@ mod tests {
             device_certificate,
             accept_unexpected_key: false,
             accept_replacement: false,
+            accept_full_download: false,
             unload_conflicting_device: false,
             interface_programming_mode: false,
             reading: false,

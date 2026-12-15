@@ -1056,8 +1056,9 @@ object cannot fill this metadata gap.
 A partial download (parameters or group communication) reuses the
 application the device already holds. The load task checks the device's
 application identity first; when the device does not hold the configured
-program, it asks the caller whether a full download may replace the partial
-one. The CLI accepts that fallback. The TUI asks the operator to confirm it.
+program, a full download replaces the partial one. Where the product asks
+before such a download, the load asks the caller first: the CLI goes on only
+with `--accept-full-download`, and the TUI asks the operator to confirm it.
 
 Construct each planner from a short-lived snapshot; queued devices are
 replanned after preceding results are persisted. A
