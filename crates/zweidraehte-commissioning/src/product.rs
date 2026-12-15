@@ -448,6 +448,24 @@ impl<'a> PlacedDevice<'a> {
             product.programming_options().ip_configuration().value,
         )?;
 
+        // The product's `AdditionalAddressesCount` is the number of slots
+        // in PID 53. The download fills that many slots and drops whatever
+        // does not fit, so a project with more addresses than slots would
+        // load without some of them, and a tunnel bound to a dropped
+        // address would never open. Refuse such a project here, before any
+        // bus access, rather than load a device that differs from it.
+        if let Some(ip) = &ip {
+            let capacity = product.programming_options().additional_addresses_count().value;
+
+            if ip.additional_individual_addresses.len() > capacity as usize {
+                return Err(Error::InvalidProject(ErrorDetail::new(format!(
+                    "device `{}` declares {} additional addresses, but its product holds {capacity}",
+                    self.device.id,
+                    ip.additional_individual_addresses.len(),
+                ))));
+            }
+        }
+
         Ok(TopologyConfiguration {
             domain_address,
             group_filter,
@@ -974,6 +992,52 @@ mod tests {
         );
 
         AuthoredProject::parse(source).expect("topology parses")
+    }
+
+    #[test]
+    fn a_device_declares_no_more_additional_addresses_than_its_product_has_slots() {
+        let project = AuthoredProject::parse(
+            r#"area 1 floor {
+    line 0 main {
+        medium tp1
+        device router {
+            product package:"sha256:0000000000000000000000000000000000000000000000000000000000000000" catalog_item "router"
+            address 1.0.0
+            routing filter
+            ip_assignment dhcp
+            multicast_ttl 16
+            friendly_name "Line router"
+            additional_address 1.0.2
+            additional_address 1.0.3
+        }
+    }
+}"#,
+        )
+        .expect("the project parses");
+
+        // The System 7 program under a router's mask, so that it has a
+        // KNX/IP side, with `capacity` additional-address slots.
+        let product = |capacity: u32| {
+            let xml = zweidraehte_ets_files::product::fixtures::SYSTEM7_MTXML
+                .replace(r#"MaskVersion="MV-0705""#, r#"MaskVersion="MV-091A""#)
+                .replace(
+                    "<ApplicationProgram ",
+                    &format!(r#"<ApplicationProgram AdditionalAddressesCount="{capacity}" "#),
+                );
+
+            ProductData::from_mtxml_str(&xml).expect("the fixture parses")
+        };
+        let configuration = |capacity| {
+            PlacedDevice::new(&project, &project.devices["router"]).topology_configuration(&product(capacity), false)
+        };
+
+        let configured = configuration(2).expect("two addresses fit two slots");
+
+        assert_eq!(configured.ip.expect("the tool configures the router").additional_individual_addresses.len(), 2);
+
+        let refused = configuration(1).expect_err("two addresses do not fit one slot").to_string();
+
+        assert!(refused.contains("declares 2 additional addresses, but its product holds 1"), "{refused}");
     }
 
     #[test]

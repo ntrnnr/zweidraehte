@@ -285,6 +285,24 @@ impl AuthoredProject {
                             );
                         }
 
+                        // Index 0 is the primary address and index N the
+                        // Nth `additional_address`. An index past the
+                        // declared addresses names an empty slot, which no
+                        // client can tunnel to.
+                        if usize::from(binding.address_index) > ip.additional_individual_addresses.len() {
+                            error(
+                                &mut diagnostics,
+                                device.span,
+                                format!(
+                                    "IP Secure device `{}` binds tunnelling user {} to address index {}, but declares only {} additional addresses",
+                                    device.id,
+                                    binding.user_id,
+                                    binding.address_index,
+                                    ip.additional_individual_addresses.len(),
+                                ),
+                            );
+                        }
+
                         if !ip.password_users.contains(&binding.user_id) {
                             error(
                                 &mut diagnostics,
@@ -643,6 +661,29 @@ mod tests {
             "ga a = 1/0/1\nnet a : 1.001 {{ security plain }}\narea 1 x {{ line 1 x {{ medium tp1 device d {{ PRODUCT address 1.1.1 object 0 {{ {object} }} }} }} }}"
         )))
         .expect("project parses")
+    }
+
+    #[test]
+    fn a_tunnelling_user_is_bound_only_to_a_declared_address() {
+        let device = |index: u8| {
+            AuthoredProject::parse(with_product(&format!(
+                "area 1 x {{ line 1 x {{ medium tp1 device interface {{ PRODUCT address 1.1.1 data_secure enabled \
+                 ip_assignment dhcp multicast_ttl 16 friendly_name \"Interface\" \
+                 additional_address 1.1.2 \
+                 ip_routing plain ip_device_management secure ip_tunnelling secure \
+                 ip_password_user 1 ip_password_user 2 ip_tunnelling_user 2 {index} }} }} }}"
+            )))
+            .expect("project parses")
+        };
+
+        // Index 0 is the primary address and index 1 the one additional
+        // address; index 2 names a slot the project leaves empty.
+        device(0).validate_download().expect("the primary address is declared");
+        device(1).validate_download().expect("the first additional address is declared");
+
+        let error = device(2).validate_download().expect_err("an empty slot is refused");
+
+        assert!(error.diagnostics().iter().any(|diagnostic| diagnostic.message.contains("address index 2")));
     }
 
     #[test]

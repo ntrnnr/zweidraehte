@@ -470,12 +470,18 @@ An IP Secure-capable product requires all three `ip_routing`,
 tunnelling requires password users dense from `1` through `N`; user 1 is the
 management user. Repeat `ip_password_user` for each user. A tunnelling row is
 `ip_tunnelling_user USER ADDRESS_INDEX`; it binds one declared password user
-to one product `<BusInterface AccessType="Tunneling" AddressIndex="...">`
-and project IA. Address index 0 selects the primary IA; index `1..N` selects
-that `additional_address` slot. Users and address indices may each occur only
-once. Secure tunnelling needs at least one row, secure routing needs a product
-`Routing` BusInterface, and the product's user, tunnelling-user, and
-additional-address capacities are enforced before bus access.
+to one of the device's individual addresses. Address index 0 selects the
+primary IA, and index `N` the `N`th `additional_address`; an index past the
+declared addresses is refused. Users and address indices may each occur only
+once. Secure tunnelling without a row leaves the device with no tunnel that a
+client can open.
+
+A device may declare no more `additional_address` entries than its product's
+`AdditionalAddressesCount`, no more password users than `MaxUserEntries`, and
+no more tunnelling rows than `MaxTunnelingUserEntries`; each excess is refused
+before bus access. The product's `<BusInterface>` elements are not consulted.
+Few products declare a `Routing` one, and most secure routers do not; and
+the `Tunneling` ones correspond one to one to the product's address slots.
 
 The three service policies configure the target device. Select the tool’s own
 connection separately, for example with `--secure-tunnel` or `--secure-routing`.
