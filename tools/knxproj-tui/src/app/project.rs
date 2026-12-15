@@ -634,12 +634,6 @@ impl ProjectEditor {
             None
         };
 
-        let imported_group_addresses = keyring
-            .as_ref()
-            .map_or_else(BTreeSet::new, |keyring| keyring.group_keys().map(|(address, _)| address).collect());
-        let required_group_keys = group_keys_to_materialize(&checked, &imported_group_addresses);
-        let ip_passwords = ip_secure_passwords_to_materialize(&checked, keyring.as_ref());
-
         // Keep exclusion across credentials and source. Check the editor's
         // saved base before initializing or generating any keys.
         let mut writer =
@@ -653,8 +647,7 @@ impl ProjectEditor {
 
         writer
             .update_authored_with_keys(expected, source.clone(), |keys| {
-                keys.materialize_group_keys(required_group_keys)?;
-                keys.materialize_ip_secure_passwords(ip_passwords)
+                zweidraehte_commissioning::generate_missing_keys(keys, &checked, keyring.as_ref())
             })
             .map_err(|error| error.to_string())?;
 
@@ -801,44 +794,4 @@ pub(super) fn project_dpt(references: &str, size: &str) -> String {
         _ => "1.001",
     }
     .to_string()
-}
-
-/// The IP Secure passwords to generate for the devices that need them,
-/// leaving out the devices an imported keyring has IP Secure credentials
-/// for: those come from the keyring.
-pub(super) fn ip_secure_passwords_to_materialize(
-    project: &AuthoredProject,
-    keyring: Option<&zweidraehte_client::security::Keyring>,
-) -> Vec<(String, Vec<std::num::NonZeroU8>)> {
-    let imported = |address: zweidraehte_client::IndividualAddress| {
-        keyring.is_some_and(|keyring| {
-            keyring.interfaces.iter().any(|interface| interface.host == Some(address))
-                || keyring.devices.iter().any(|device| {
-                    device.individual_address == address
-                        && (device.management_password().is_some() || device.authentication().is_some())
-                })
-        })
-    };
-
-    project
-        .ip_secure_password_users()
-        .into_iter()
-        .filter(|(id, _)| !imported(project.devices[id].address))
-        .map(|(id, users)| (id.to_string(), users))
-        .collect()
-}
-
-pub(super) fn group_keys_to_materialize(project: &AuthoredProject, imported_addresses: &BTreeSet<u16>) -> Vec<String> {
-    project
-        .nets
-        .values()
-        .filter(|net| {
-            matches!(
-                project.effective_net_security(&net.id),
-                Some(NetSecurityPolicy::Authentication | NetSecurityPolicy::AuthenticationConfidentiality)
-            )
-        })
-        .filter(|net| !imported_addresses.contains(&u16::from_be_bytes(net.address.0)))
-        .map(|net| net.id.0.clone())
-        .collect()
 }

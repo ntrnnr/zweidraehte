@@ -28,9 +28,9 @@ pub use operations::{
 };
 mod project;
 mod topology;
-use project::{ProjectEditor, StartupStatusUi};
 #[cfg(test)]
-use project::{group_keys_to_materialize, project_dpt};
+use project::project_dpt;
+use project::{ProjectEditor, StartupStatusUi};
 pub use topology::{CatalogPlacement, TopologyDeletion};
 mod product;
 pub use editor::{EditorDocument, PreparedEditorProduct};
@@ -3406,36 +3406,6 @@ mod project_editor_tests {
     use super::*;
     use zweidraehte_ets_files::runtime::parser::parse_application_program;
     use zweidraehte_ets_files::runtime::presentation::FormPresentation;
-
-    #[test]
-    fn save_materializes_effectively_secure_nets_without_imported_keys() {
-        let project = AuthoredProject::parse(
-            "ga plain = 1/0/1\n\
-             ga automatic_secure = 1/0/2\n\
-             ga auth = 1/0/3\n\
-             ga confidential = 1/0/4\n\
-             ga automatic_mixed = 1/0/5\n\
-             ga automatic_external = 1/0/6\n\
-             net plain : 1.001 { security plain }\n\
-             net automatic_secure : 1.001 { security automatic }\n\
-             net auth : 1.001 { security authentication }\n\
-             net confidential : 1.001 { security authentication_confidentiality }\n\
-             net automatic_mixed : 1.001 { security automatic }\n\
-             net automatic_external : 1.001 { security automatic }\n\
-             external_sender legacy { address 1.1.250 data_secure disabled on automatic_external }\n\
-             area 1 bench { line 1 main { medium tp1\n\
-               device secure { product package:\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" catalog_item \"secure\" address 1.1.1 data_secure enabled object 0 { on automatic_secure } object 1 { on automatic_mixed } object 2 { on automatic_external } }\n\
-               device legacy { product package:\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" catalog_item \"legacy\" address 1.1.2 object 0 { on automatic_mixed } }\n\
-               device parked { active false product package:\"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\" catalog_item \"parked\" address 1.1.3 object 0 { on automatic_secure } }\n\
-             } }\n",
-        )
-        .expect("project parses");
-        let imported = BTreeSet::from([u16::from_be_bytes(
-            project.nets.get(&NetId("confidential".into())).expect("confidential net exists").address.0,
-        )]);
-
-        assert_eq!(group_keys_to_materialize(&project, &imported), ["auth", "automatic_secure"]);
-    }
 
     const PROJECT_STATUS_FIXTURE: &str = "ga lights = 1/0/1\n\
          net lights : 1.001 { security automatic }\n\

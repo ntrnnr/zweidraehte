@@ -170,6 +170,11 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Generate the group keys of the secure nets and the IP Secure
+    /// passwords of the devices that secure device management or
+    /// tunnelling, where the project holds none yet, as a save in the
+    /// editor does. What --keyring holds is left to import-keyring
+    GenerateKeys,
     /// Copy matching device and group credentials from an ETS keyring into
     /// this project's authoritative key store
     ImportKeyring,
@@ -526,6 +531,12 @@ async fn main() -> Result<()> {
             unreachable!("commands that need no open project return before one is opened")
         }
         Command::Status => print_status(&store, args.master_data.as_deref(), &args.security),
+        Command::GenerateKeys => {
+            let generated = run_generate_keys(store, &args.security)?;
+            println!("generated {generated} keys and passwords");
+
+            Ok(())
+        }
         Command::ImportKeyring => run_import_keyring(store, &args.security),
         Command::ExportKeyring { out, name } => run_export_keyring(&store, &args.security, &out, name.as_deref()),
         Command::Check => run_check(&store, args.master_data.as_deref(), &args.security),
@@ -1210,6 +1221,30 @@ fn run_allocate_rf_slots(store: ProjectStore, dry_run: bool) -> Result<()> {
 // ============================================================================
 // Explicit ETS keyring import
 // ============================================================================
+
+/// Generate the keys a hand-written project needs before `check` or
+/// `program` can resolve its security. The editor generates them on each
+/// save; a project written in a text editor otherwise has no way to get
+/// them. Return how many were generated.
+fn run_generate_keys(store: ProjectStore, security: &SecurityArgs) -> Result<usize> {
+    store.authored().validate_download().map_err(|error| {
+        anyhow::anyhow!(
+            "{}",
+            error.diagnostics().iter().map(|diagnostic| diagnostic.message.as_str()).collect::<Vec<_>>().join("; ")
+        )
+    })?;
+    let keyring = security.load_keyring().context("while attempting to load the ETS keyring")?;
+
+    // Keep the source under the writer while the keys are written, so that
+    // the keys match the project they were generated for.
+    let expected = store.authored().source().to_string();
+    let project = store.authored().clone();
+    let mut writer = store.into_writer().context("while attempting to acquire the project writer")?;
+    writer.check_authored(&expected).context("while attempting to confirm the project is unchanged")?;
+    let mut keys = writer.keys_mut().context("initialize the project before generating its keys")?;
+    zweidraehte_commissioning::generate_missing_keys(&mut keys, &project, keyring.as_ref())
+        .context("while attempting to generate the project's keys")
+}
 
 fn run_import_keyring(store: ProjectStore, security: &SecurityArgs) -> Result<()> {
     let keyring = security
@@ -2822,5 +2857,60 @@ area 1 bench {
         // A tunnelling address no user is bound to has no credentials.
         let unbound = tunnel("1.1.22@192.0.2.5").expect_err("unbound address");
         assert!(format!("{unbound:#}").contains("no tunnelling interface 1.1.22"), "{unbound:#}");
+    }
+
+    /// A project written by hand gets the keys its editor would have
+    /// generated on a save, once.
+    #[test]
+    fn a_hand_written_project_gets_its_keys_from_generate_keys() {
+        const PROJECT: &str = r#"
+ga lights = 1/0/1
+net lights : 1.001 { security authentication }
+area 1 bench {
+    line 1 main {
+        medium tp1
+        device interface {
+            product package:"sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            catalog_item "interface"
+            address 1.1.20
+            data_secure enabled
+            ip_assignment dhcp
+            multicast_ttl 16
+            friendly_name "Bench interface"
+            additional_address 1.1.21
+            ip_routing plain
+            ip_device_management secure
+            ip_tunnelling secure
+            ip_password_user 1
+            ip_password_user 2
+            ip_tunnelling_user 2 1
+        }
+    }
+}
+"#;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let project_path = directory.path().join("project.knx");
+        fs::write(&project_path, PROJECT).expect("project writes");
+        ProjectStore::open(&project_path).expect("project opens").initialize().expect("project initializes");
+        let args = Args::try_parse_from(["knx-loader", "generate-keys"]).expect("command parses");
+        let generate = || {
+            let store = ProjectStore::open(&project_path).expect("project opens");
+            run_generate_keys(store, &args.security).expect("keys generate")
+        };
+
+        // The net's group key, the interface's Device Authentication Code
+        // and the passwords of its two users; nothing on a second run.
+        assert_eq!(generate(), 4);
+        assert_eq!(generate(), 0);
+
+        let store = ProjectStore::open(&project_path).expect("project opens");
+        let args = Args::try_parse_from(["knx-loader", "--secure-tunnel", "1.1.21@192.0.2.5", "info", "interface"])
+            .expect("info command parses");
+        let keys = project_tunnel_keyring(&args.target, &args.security, &store).expect("project keys are read");
+
+        assert!(matches!(
+            require_target(&args.target, &args.security, keys).expect("the tunnel has its password"),
+            BusTarget::IpSecureTunnel(_)
+        ));
     }
 }
