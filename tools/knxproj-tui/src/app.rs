@@ -556,24 +556,26 @@ impl App {
         self.start_startup_status_refresh();
         self.persist_tui_preferences()
     }
+    /// Save before a device operation. No status is calculated now: the
+    /// operation writes the project state while it runs, so a calculation
+    /// started beside it would find its inputs changed under it. The
+    /// operation's completion calculates the status instead.
+    fn save_project_for_operation(&mut self) -> Result<(), String> {
+        self.project
+            .save(self.product.view(), self.operations.download_context.as_ref().map(|context| &context.security))?;
+        self.persist_tui_preferences()
+    }
     pub fn poll_startup_status(&mut self) -> bool {
         let (changed, message) = self.project.poll_status();
         if let Some(message) = message {
             self.navigation.status_message = Some(message);
         }
+
         changed
     }
     pub fn set_download_context(&mut self, context: DownloadContext) {
         self.operations.download_context = Some(context);
         self.start_startup_status_refresh();
-    }
-
-    fn start_programming_status_refresh(&mut self, scope: BTreeSet<ProjectDeviceId>) {
-        // Durable changes may affect any dependency. Until cross-revision reuse
-        // has a proof, refresh the entire authored draft after an operation.
-        if !scope.is_empty() {
-            self.start_startup_status_refresh();
-        }
     }
 
     #[cfg(feature = "images")]
@@ -2169,7 +2171,7 @@ impl App {
 
         // The preview and every status built with the old width are stale.
         self.product.invalidate_memory();
-        self.start_programming_status_refresh(BTreeSet::from([device.clone()]));
+        self.start_startup_status_refresh();
         self.navigation.status_message =
             Some(format!("{device}: assuming {size}-octet association rows until the device says"));
     }
@@ -2877,7 +2879,7 @@ impl App {
 
         // The device is compared with the project as it is on screen, so
         // what is on screen is what the worker reads.
-        if let Err(error) = self.save_project() {
+        if let Err(error) = self.save_project_for_operation() {
             self.navigation.status_message = Some(format!("Project save failed: {error}"));
 
             return;
@@ -2910,7 +2912,7 @@ impl App {
             return;
         };
 
-        if let Err(error) = self.save_project() {
+        if let Err(error) = self.save_project_for_operation() {
             self.navigation.status_message = Some(format!("Project save failed: {error}"));
 
             return;
@@ -2957,7 +2959,7 @@ impl App {
             return;
         };
 
-        if let Err(error) = self.save_project() {
+        if let Err(error) = self.save_project_for_operation() {
             self.navigation.status_message = Some(format!("Project save failed: {error}"));
 
             return;
@@ -2993,7 +2995,11 @@ impl App {
     /// Drain the worker's progress; called every UI tick.
     pub fn poll_download(&mut self) {
         let Some(completion) = self.operations.poll() else { return };
-        let (result, status_scope, execution) = match completion {
+        // The save that started the operation calculated no status, because
+        // the operation writes the project state while it runs. A worker that
+        // failed before it said which project it worked on was started on the
+        // open one.
+        let (result, status_scope, refresh, execution) = match completion {
             Ok(outcome) => {
                 let same_project = self.project.context().is_some_and(|context| context.path == outcome.project_path);
                 let report = match &outcome.execution {
@@ -3017,15 +3023,18 @@ impl App {
                         result.unwrap_or_else(|error| error)
                     )),
                 };
-                (result, if same_project { outcome.status_scope } else { BTreeSet::new() }, Some(outcome.execution))
+                let status_scope = if same_project { outcome.status_scope } else { BTreeSet::new() };
+                (result, status_scope, same_project, Some(outcome.execution))
             }
-            Err(error) => (Err(error), BTreeSet::new(), None),
+            Err(error) => (Err(error), BTreeSet::new(), true, None),
         };
         self.operations.complete(result, execution);
         if !status_scope.is_empty() {
             self.product.invalidate_memory();
         }
-        self.start_programming_status_refresh(status_scope);
+        if refresh {
+            self.start_startup_status_refresh();
+        }
     }
 
     pub(crate) fn startup_status_ratio(&self) -> u16 {
@@ -4159,6 +4168,34 @@ mod project_editor_tests {
         app.operations.answer_question(false);
 
         assert_eq!(answers.try_recv(), Ok(crate::download::DownloadControl::Answer(false)));
+    }
+
+    #[test]
+    fn an_operation_calculates_the_status_after_it_ends_not_beside_it() {
+        let (_directory, mut app, _) = app_with_project();
+        let project_path = app.project.context().expect("context").path.clone();
+
+        // A calculation started by the save would read the project state
+        // while the operation writes it, and report its inputs changed.
+        app.save_project_for_operation().expect("the project saves");
+
+        assert!(app.project.status().is_none(), "the save before an operation calculates nothing");
+
+        // A task records nothing, so its status scope is empty; the status
+        // is calculated all the same, as the save left none.
+        let (tx, receiver) = std::sync::mpsc::channel();
+        let (control, _) = tokio::sync::mpsc::unbounded_channel();
+        app.operations.start(DeviceOperation::Task(crate::download::DeviceTask::Info), receiver, control);
+        tx.send(crate::download::DownloadMsg::Done(Ok(crate::download::DownloadOutcome {
+            project_path,
+            summary: String::new(),
+            execution: Ok(Default::default()),
+            status_scope: BTreeSet::new(),
+        })))
+        .expect("send worker outcome");
+        app.poll_download();
+
+        assert!(app.project.status().is_some(), "the end of the operation calculates the status");
     }
 
     #[test]
