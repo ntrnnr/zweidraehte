@@ -60,13 +60,19 @@ mod raw {
         pub status_or_reserved: u8,
     }
 
-    /// Tunneling feature header (4 bytes)
+    /// The connection header and Feature Identifier that open every
+    /// tunnelling feature service (03_08_04 §5.4.8 to §5.4.11). The
+    /// connection header is the same 4 octets as a TUNNELLING_REQUEST's,
+    /// its own reserved octet included; the Feature Identifier follows it.
+    /// The octet after the identifier is reserved in a get, set or info and
+    /// holds the Return Code in a response, so each message handles it.
     #[derive(Copy, Clone, Debug, FromBytes, IntoBytes, Unaligned, KnownLayout, Immutable)]
     #[repr(C)]
     pub(super) struct TunnelingFeatureHeader {
         pub structure_length: u8,
         pub communication_channel_id: u8,
         pub sequence_counter: u8,
+        pub reserved: u8,
         pub feature_identifier: u8,
     }
 }
@@ -516,6 +522,7 @@ impl<B: SplitByteSlice> ParsablePacket<B, ()> for TunnelingFeatureGet {
         }
 
         let feat_header = buffer.take_obj_front::<raw::TunnelingFeatureHeader>().ok_or(ParseError::Format)?;
+        buffer.take_byte_front().ok_or(ParseError::Format)?;
 
         Ok(TunnelingFeatureGet {
             communication_channel_id: feat_header.communication_channel_id,
@@ -550,7 +557,7 @@ impl TunnelingFeatureGetBuilder {
 
 impl SerializablePacket for TunnelingFeatureGetBuilder {
     fn bytes_len(&self) -> usize {
-        mem::size_of::<KNXnetIPHeader>() + mem::size_of::<raw::TunnelingFeatureHeader>()
+        mem::size_of::<KNXnetIPHeader>() + mem::size_of::<raw::TunnelingFeatureHeader>() + 1
     }
 
     fn serialize<B: SplitByteSliceMut, BV: BufferViewMut<B>>(&self, bv: &mut BV) {
@@ -563,12 +570,14 @@ impl SerializablePacket for TunnelingFeatureGetBuilder {
         bv.write_obj_front(&header).expect("too few bytes for KNXnet/IP header");
 
         let feat_header = raw::TunnelingFeatureHeader {
-            structure_length: mem::size_of::<raw::TunnelingFeatureHeader>() as u8,
+            structure_length: CONNECTION_HEADER_SIZE as u8,
             communication_channel_id: self.communication_channel_id,
             sequence_counter: self.sequence_counter,
+            reserved: 0,
             feature_identifier: self.feature_identifier,
         };
         bv.write_obj_front(&feat_header).expect("too few bytes for feature header");
+        bv.write_obj_front(&0u8).expect("too few bytes for the reserved octet");
     }
 }
 
@@ -706,9 +715,10 @@ impl SerializablePacket for TunnelingFeatureResponseBuilder<'_> {
         bv.write_obj_front(&header).expect("too few bytes for KNXnet/IP header");
 
         let feat_header = raw::TunnelingFeatureHeader {
-            structure_length: mem::size_of::<raw::TunnelingFeatureHeader>() as u8,
+            structure_length: CONNECTION_HEADER_SIZE as u8,
             communication_channel_id: self.communication_channel_id,
             sequence_counter: self.sequence_counter,
+            reserved: 0,
             feature_identifier: self.feature_identifier,
         };
         bv.write_obj_front(&feat_header).expect("too few bytes for feature header");
@@ -729,7 +739,7 @@ impl SerializablePacket for TunnelingFeatureResponseBuilder<'_> {
 /// KNXnet/IP TUNNELING_FEATURE_SET (0x0424)
 ///
 /// Sent by the client to set a tunneling feature value on the server.
-/// The feature value follows the 4-byte feature header.
+/// The feature value follows the feature header and its reserved octet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TunnelingFeatureSet {
     pub communication_channel_id: u8,
@@ -748,6 +758,7 @@ impl<B: SplitByteSlice> ParsablePacket<B, ()> for TunnelingFeatureSet {
         }
 
         let feat_header = buffer.take_obj_front::<raw::TunnelingFeatureHeader>().ok_or(ParseError::Format)?;
+        buffer.take_byte_front().ok_or(ParseError::Format)?;
 
         // The remaining bytes in the buffer are the feature value — left for
         // the caller to read since the length is variable.
@@ -762,8 +773,8 @@ impl<B: SplitByteSlice> ParsablePacket<B, ()> for TunnelingFeatureSet {
 
 /// Builder for TunnelingFeatureSet message (client side).
 ///
-/// The feature value bytes follow the 4-byte feature header directly — unlike
-/// the response there is no return code octet.
+/// The feature value bytes follow the reserved octet after the Feature
+/// Identifier, where a response carries its Return Code.
 pub struct TunnelingFeatureSetBuilder<'a> {
     pub communication_channel_id: u8,
     pub sequence_counter: u8,
@@ -785,7 +796,7 @@ impl<'a> TunnelingFeatureSetBuilder<'a> {
 
 impl SerializablePacket for TunnelingFeatureSetBuilder<'_> {
     fn bytes_len(&self) -> usize {
-        mem::size_of::<KNXnetIPHeader>() + mem::size_of::<raw::TunnelingFeatureHeader>() + self.feature_value.len()
+        mem::size_of::<KNXnetIPHeader>() + mem::size_of::<raw::TunnelingFeatureHeader>() + 1 + self.feature_value.len()
     }
 
     fn serialize<B: SplitByteSliceMut, BV: BufferViewMut<B>>(&self, bv: &mut BV) {
@@ -798,12 +809,14 @@ impl SerializablePacket for TunnelingFeatureSetBuilder<'_> {
         bv.write_obj_front(&header).expect("too few bytes for KNXnet/IP header");
 
         let feat_header = raw::TunnelingFeatureHeader {
-            structure_length: mem::size_of::<raw::TunnelingFeatureHeader>() as u8,
+            structure_length: CONNECTION_HEADER_SIZE as u8,
             communication_channel_id: self.communication_channel_id,
             sequence_counter: self.sequence_counter,
+            reserved: 0,
             feature_identifier: self.feature_identifier,
         };
         bv.write_obj_front(&feat_header).expect("too few bytes for feature header");
+        bv.write_obj_front(&0u8).expect("too few bytes for the reserved octet");
 
         if !self.feature_value.is_empty() {
             let mut value_buf = bv.take_front(self.feature_value.len()).expect("too few bytes for feature value");
@@ -839,6 +852,7 @@ impl<B: SplitByteSlice> ParsablePacket<B, ()> for TunnelingFeatureInfo {
         }
 
         let feat_header = buffer.take_obj_front::<raw::TunnelingFeatureHeader>().ok_or(ParseError::Format)?;
+        buffer.take_byte_front().ok_or(ParseError::Format)?;
 
         Ok(TunnelingFeatureInfo {
             communication_channel_id: feat_header.communication_channel_id,
@@ -870,7 +884,7 @@ impl<'a> TunnelingFeatureInfoBuilder<'a> {
 
 impl SerializablePacket for TunnelingFeatureInfoBuilder<'_> {
     fn bytes_len(&self) -> usize {
-        mem::size_of::<KNXnetIPHeader>() + mem::size_of::<raw::TunnelingFeatureHeader>() + self.feature_value.len()
+        mem::size_of::<KNXnetIPHeader>() + mem::size_of::<raw::TunnelingFeatureHeader>() + 1 + self.feature_value.len()
     }
 
     fn serialize<B: SplitByteSliceMut, BV: BufferViewMut<B>>(&self, bv: &mut BV) {
@@ -883,12 +897,14 @@ impl SerializablePacket for TunnelingFeatureInfoBuilder<'_> {
         bv.write_obj_front(&header).expect("too few bytes for KNXnet/IP header");
 
         let feat_header = raw::TunnelingFeatureHeader {
-            structure_length: mem::size_of::<raw::TunnelingFeatureHeader>() as u8,
+            structure_length: CONNECTION_HEADER_SIZE as u8,
             communication_channel_id: self.communication_channel_id,
             sequence_counter: self.sequence_counter,
+            reserved: 0,
             feature_identifier: self.feature_identifier,
         };
         bv.write_obj_front(&feat_header).expect("too few bytes for feature header");
+        bv.write_obj_front(&0u8).expect("too few bytes for the reserved octet");
 
         if !self.feature_value.is_empty() {
             let mut value_buf = bv.take_front(self.feature_value.len()).expect("too few bytes for feature value");
@@ -941,6 +957,54 @@ mod tests {
         assert_eq!(parsed.communication_channel_id, 20);
         assert_eq!(parsed.sequence_counter, 5);
         assert_eq!(parsed.feature_identifier, tunneling_feature_id::FEATURE_INFO_ENABLE);
+    }
+
+    /// The feature services carry the whole 4-octet connection header, its
+    /// reserved octet included, and then the Feature Identifier and a
+    /// reserved octet or, in a response, the Return Code (03_08_04 §5.4.8
+    /// to §5.4.11). A round trip cannot show a layout both sides get wrong
+    /// alike, so these frames are compared with the octets the standard
+    /// lays out. An interface given the frame without those two reserved
+    /// octets answers nothing, and one at least then sends the connection's
+    /// tunnel traffic outside its secure session.
+    #[test]
+    fn feature_services_carry_the_layout_of_the_standard() {
+        let serialized = |builder: &dyn Fn(&mut &mut [u8]) -> usize, buffer: &mut [u8; 32]| {
+            let mut cursor = &mut buffer[..];
+            let length = builder(&mut cursor);
+            buffer[..length].to_vec()
+        };
+        let mut buffer = [0u8; 32];
+
+        let get = TunnelingFeatureGetBuilder::new(0x10, 0, tunneling_feature_id::MAX_APDU_LENGTH);
+        assert_eq!(serialized(&|cursor| cursor.serialize(&get).0.len(), &mut buffer), [
+            0x06, 0x10, 0x04, 0x22, 0x00, 0x0C, 0x04, 0x10, 0x00, 0x00, 0x07, 0x00
+        ],);
+
+        let set = TunnelingFeatureSetBuilder::new(0x10, 1, tunneling_feature_id::FEATURE_INFO_ENABLE, &[0x01]);
+        assert_eq!(serialized(&|cursor| cursor.serialize(&set).0.len(), &mut buffer), [
+            0x06, 0x10, 0x04, 0x24, 0x00, 0x0D, 0x04, 0x10, 0x01, 0x00, 0x08, 0x00, 0x01
+        ],);
+
+        let info = TunnelingFeatureInfoBuilder::new(0x10, 2, 0x03, &[0x01]);
+        assert_eq!(serialized(&|cursor| cursor.serialize(&info).0.len(), &mut buffer), [
+            0x06, 0x10, 0x04, 0x25, 0x00, 0x0D, 0x04, 0x10, 0x02, 0x00, 0x03, 0x00, 0x01
+        ],);
+
+        // A server's answer: maximum APDU length 254, return code 0.
+        let mut response: &[u8] = &[0x06, 0x10, 0x04, 0x23, 0x00, 0x0E, 0x04, 0x10, 0x00, 0x00, 0x07, 0x00, 0x00, 0xFE];
+        let response = response.parse::<TunnelingFeatureResponse>().expect("a well-formed response");
+
+        assert_eq!(response.communication_channel_id, 0x10);
+        assert_eq!(response.feature_identifier, tunneling_feature_id::MAX_APDU_LENGTH);
+        assert_eq!(response.return_code, 0);
+        assert_eq!(response.value_u16(), Some(254));
+
+        // Each frame parses back to what it was built from.
+        let mut get: &[u8] = &[0x06, 0x10, 0x04, 0x22, 0x00, 0x0C, 0x04, 0x10, 0x00, 0x00, 0x07, 0x00];
+        let get = get.parse::<TunnelingFeatureGet>().expect("a well-formed get");
+
+        assert_eq!((get.communication_channel_id, get.feature_identifier), (0x10, 0x07));
     }
 
     #[test]
