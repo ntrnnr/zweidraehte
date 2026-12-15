@@ -145,11 +145,11 @@ why = """
 2.6 denies itself access by writing a key for level 3. Level 3 is the \
 level a connection has when it has not authorised at all, so on a \
 System B device it is keyless by construction (`SYSTEMB_NUM_AUTH_KEYS = 3`, \
-levels 0-2) and A_Key_Write answers 0xFF. The case is optional, and the \
-behaviour it is after — the load state machine refusing an \
-unauthorised connection — is covered by the hand-written L-2.6, which \
-keys levels 0-2 instead and so leaves an unauthorised connection at \
-level 3.\
+levels 0-2) and A_Key_Write answers 0xFF. The case is optional, and \
+the behaviour it is after, the load state machine refusing an \
+unauthorised connection, does not apply either: the table objects \
+declare PID_LOAD_STATE_CONTROL at the write level 3 that Annex A \
+recommends (07B0h `3/(3)`), so level 3 may write it.\
 """
 
 # ============================================================================

@@ -187,7 +187,6 @@ async fn main() -> ExitCode {
         tests::load_state_machines::create_loaded_state_suite(),
         tests::load_state_machines::create_loading_state_suite(),
         tests::load_state_machines::create_error_state_suite(),
-        tests::load_state_machines::create_no_access_rights_suite(),
         tests::run_state_machines::create_preparation_suite(),
         tests::run_state_machines::create_halted_state_suite(),
         tests::run_state_machines::create_running_state_suite(),

@@ -500,11 +500,14 @@ fn restart(security_mode: bool) -> Vec<TestStep> {
 // Security Mode off, or the plain one under `--non-secure` — whose four
 // levels are keyed by A_Key_Write and selected by A_Authorize_Request
 // (03/03/07 §3.5.7-3.5.8).
-// Two services draw the boundaries the cases probe:
+// The fixture's two level-gated memory blocks draw the boundaries the cases
+// probe, read with A_Memory_Read:
 //
-// - A no-op write of the Address Table's PID_LOAD_STATE_CONTROL: read
-//   level 3, write level 1 (06 Profiles Annex A.2.4 permits 0/1 there).
-// - A_Memory_Read of the fixture's level-2 block at 0320h.
+// - the level-1 block at 0400h;
+// - the level-2 block at 0320h.
+//
+// A connectionless request has no memory service, so AC-L2 probes it with
+// the Device Object's hardware type instead (06 Profiles Annex A.2.3 3/1).
 //
 // Level 0 and 1 get their own keys in the suite preparation; level 2 keeps
 // FFFFFFFFh, so an unauthorised connection starts at level 2.
@@ -568,14 +571,10 @@ impl Connection {
         self.request(&format!("03 D3 {level:02X} {key}"), Some(&format!("03 D4 {result:02X}")));
     }
 
-    /// Read and no-op write of the Address Table's load state (write
-    /// level 1). A refused write answers with no element.
-    fn load_state(&mut self, writable: bool) {
-        self.request("03 D5 01 05 10 01", Some("03 D6 01 05 10 01 ??"));
-        self.request(
-            "03 D7 01 05 10 01 00 00 00 00 00 00 00 00 00 00",
-            Some(if writable { "03 D6 01 05 10 01 ??" } else { "03 D6 01 05 00 01" }),
-        );
+    /// A_Memory_Read of the level-1 block. A refused read answers with no
+    /// octet.
+    fn level_1_memory(&mut self, readable: bool) {
+        self.request("02 01 04 00", Some(if readable { "02 41 04 00 ??" } else { "02 40 04 00" }));
     }
 
     /// A_Memory_Read of the level-2 block. A refused read answers with no
@@ -586,7 +585,7 @@ impl Connection {
 
     /// Both boundaries at once, as they follow from `level`.
     fn probe(&mut self, level: u8) {
-        self.load_state(level <= 1);
+        self.level_1_memory(level <= 1);
         self.level_2_memory(level <= 2);
     }
 
@@ -633,16 +632,19 @@ fn legacy_cases() -> Vec<TestCase> {
 
     // Without A_Authorize_Request, the most privileged level keyed
     // FFFFFFFFh applies (03/03/07 §3.5.7), connectionless requests included.
+    // Memory services need a connection, so the connectionless probe is a
+    // property with a level-1 write: the hardware type (A.2.3 3/1). Only
+    // its refusal is sent, which changes nothing.
     let mut connection = Connection::open();
     connection.note("Connection-oriented, unauthorised: level 2");
     connection.probe(2);
     let mut steps = connection.close();
     steps.extend([
         comment("Connectionless: level 2 as well"),
-        inject("BC #EDI #BDUT 65 03 D5 01 05 10 01"),
-        expect("BC #BDUT #EDI 66 03 D6 01 05 10 01 ??", TIMEOUT),
-        inject("BC #EDI #BDUT 6F 03 D7 01 05 10 01 00 00 00 00 00 00 00 00 00 00"),
-        expect("BC #BDUT #EDI 65 03 D6 01 05 00 01", TIMEOUT),
+        inject("BC #EDI #BDUT 65 03 D5 00 4E 10 01"),
+        expect("BC #BDUT #EDI 6B 03 D6 00 4E 10 01 ?? ?? ?? ?? ?? ??", TIMEOUT),
+        inject("BC #EDI #BDUT 6B 03 D7 00 4E 10 01 00 00 00 00 00 00"),
+        expect("BC #BDUT #EDI 65 03 D6 00 4E 00 01", TIMEOUT),
     ]);
     cases.push(TestCase::new("AC-L2 Unauthorised access gets the level keyed FFFFFFFFh").with_steps(steps));
 

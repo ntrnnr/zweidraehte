@@ -113,15 +113,7 @@ pub fn secure_device(base: &[Expected]) -> Vec<Expected> {
 const fn system_b_table(object_type: u16) -> [Expected; 6] {
     [
         e(object_type, 1, Ro, Free, Sm, OPEN_TOOL, "A.2.4 3/x"),
-        e(
-            object_type,
-            5,
-            Rw,
-            Free,
-            Pm,
-            TABLE_WRITE,
-            "A.2.4 3/(3); write level 1 is allowed (Table 3) and LSM 2.6 needs it; AN193 0CC vs 03/05/01 §4.16.2",
-        ),
+        e(object_type, 5, Rw, Free, Free, TABLE_WRITE, "A.2.4 3/(3); AN193 0CC vs 03/05/01 §4.16.2"),
         e(object_type, 7, Ro, Free, Sm, OPEN_TOOL, "A.2.4 3/x"),
         e(object_type, 23, Rw, Free, Free, TABLE_WRITE, "A.2.4 3/(3); AN193 0CC vs 03/05/01 §4.16.2"),
         // TODO: Annex A lists PID_MCB_TABLE (3/3), which the legend makes

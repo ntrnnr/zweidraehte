@@ -33,10 +33,6 @@ pub fn create_test_variables() -> BTreeMap<String, TestVariable> {
     vars.insert("TEST_OBJ_INDEX".to_string(), TestVariable::Bytes(vec![0x02]));
     // Default key for level 0 - matches the stack's initial key configuration
     vars.insert("LEV_0_KEY".to_string(), TestVariable::Bytes(vec![0xFF, 0xFF, 0xFF, 0xFF]));
-    // Non-default keys L-2.6 writes to every level, as the vendor template does
-    vars.insert("LEV_0_KEY_NONDEFAULT".to_string(), TestVariable::Bytes(vec![0xAA, 0xAA, 0xAA, 0xAA]));
-    vars.insert("LEV_1_KEY_NONDEFAULT".to_string(), TestVariable::Bytes(vec![0xBB, 0xBB, 0xBB, 0xBB]));
-    vars.insert("LEV_2_KEY_NONDEFAULT".to_string(), TestVariable::Bytes(vec![0xCC, 0xCC, 0xCC, 0xCC]));
     vars
 }
 
@@ -1240,117 +1236,6 @@ pub fn create_error_state_suite() -> TestSuite {
     TestSuite::new("L-2.5 Tests with initial state LOAD_STATE_ERROR", vars).with_cases(cases)
 }
 
-// ============================================================================
-// L-2.6 Test without access rights
-// ============================================================================
-
-/// Create test for access rights verification
-///
-/// This test verifies that the device denies access to the load state machine
-/// when no authorization has been performed. The device should return an error
-/// response with count=0 (no elements) indicating access denied.
-///
-/// The test keys every level that has a key (System B: levels 0-2), attempts
-/// to write without authorization and expects access denied. Finally it
-/// restores the default keys.
-///
-/// Keying level 0 alone is not enough. An unauthorised connection gets the
-/// lowest level whose key is still the default, so it would land on level 1,
-/// and the table objects accept PID_LOAD_STATE_CONTROL writes from level 1.
-/// Only with every key changed does the connection fall to level 3, which
-/// the load state machine refuses. The vendor template's 2.6 keys every level
-/// for the same reason; it is not applicable to us only because it also keys
-/// level 3, which System B does not have.
-pub fn create_no_access_rights_suite() -> TestSuite {
-    let vars = create_test_variables();
-
-    // Preparation: change the keys of levels 0-2 so an unauthorised
-    // connection gets access level 3
-    let preparation = vec![
-        comment("Preparation: Set the keys of levels 0-2 to non-default values"),
-        comment("Connect to BDUT"),
-        inject_delay("B0 #EDI #BDUT 60 80", 200),
-        comment("Authorize with default key (0xFFFFFFFF) to get level 0 access"),
-        inject("BC #EDI #BDUT 66 43 D1 00 FF FF FF FF"),
-        expect("B0 #BDUT #EDI 60 C2", 0),
-        expect("BC #BDUT #EDI 62 43 D2 00", 400),
-        inject_delay("B0 #EDI #BDUT 60 C2", 200),
-        comment("A_Key_Write: Set key for level 0 to 0xAAAAAAAA"),
-        inject("BC #EDI #BDUT 66 47 D3 00 #LEV_0_KEY_NONDEFAULT"),
-        expect("B0 #BDUT #EDI 60 C6", 0),
-        expect("BC #BDUT #EDI 62 47 D4 00", 400),
-        inject_delay("B0 #EDI #BDUT 60 C6", 200),
-        comment("A_Key_Write: Set key for level 1 to 0xBBBBBBBB"),
-        inject("BC #EDI #BDUT 66 4B D3 01 #LEV_1_KEY_NONDEFAULT"),
-        expect("B0 #BDUT #EDI 60 CA", 0),
-        expect("BC #BDUT #EDI 62 4B D4 01", 400),
-        inject_delay("B0 #EDI #BDUT 60 CA", 200),
-        comment("A_Key_Write: Set key for level 2 to 0xCCCCCCCC"),
-        inject("BC #EDI #BDUT 66 4F D3 02 #LEV_2_KEY_NONDEFAULT"),
-        expect("B0 #BDUT #EDI 60 CE", 0),
-        expect("BC #BDUT #EDI 62 4F D4 02", 400),
-        inject_delay("B0 #EDI #BDUT 60 CE", 200),
-        comment("Close connection"),
-        inject_delay("B0 #EDI #BDUT 60 81", 200),
-    ];
-
-    // Teardown: restore the keys of levels 0-2 to the default (0xFFFFFFFF)
-    let teardown = vec![
-        comment("Cleanup: Restore the keys of levels 0-2 to default (0xFFFFFFFF)"),
-        comment("Connect to BDUT"),
-        inject_delay("B0 #EDI #BDUT 60 80", 200),
-        comment("Authorize with the level 0 key we set (0xAAAAAAAA)"),
-        inject("BC #EDI #BDUT 66 43 D1 00 #LEV_0_KEY_NONDEFAULT"),
-        expect("B0 #BDUT #EDI 60 C2", 0),
-        expect("BC #BDUT #EDI 62 43 D2 00", 400),
-        inject_delay("B0 #EDI #BDUT 60 C2", 200),
-        comment("A_Key_Write: Restore default key for level 0"),
-        inject("BC #EDI #BDUT 66 47 D3 00 FF FF FF FF"),
-        expect("B0 #BDUT #EDI 60 C6", 0),
-        expect("BC #BDUT #EDI 62 47 D4 00", 400),
-        inject_delay("B0 #EDI #BDUT 60 C6", 200),
-        comment("A_Key_Write: Restore default key for level 1"),
-        inject("BC #EDI #BDUT 66 4B D3 01 FF FF FF FF"),
-        expect("B0 #BDUT #EDI 60 CA", 0),
-        expect("BC #BDUT #EDI 62 4B D4 01", 400),
-        inject_delay("B0 #EDI #BDUT 60 CA", 200),
-        comment("A_Key_Write: Restore default key for level 2"),
-        inject("BC #EDI #BDUT 66 4F D3 02 FF FF FF FF"),
-        expect("B0 #BDUT #EDI 60 CE", 0),
-        expect("BC #BDUT #EDI 62 4F D4 02", 400),
-        inject_delay("B0 #EDI #BDUT 60 CE", 200),
-        comment("Close connection"),
-        inject_delay("B0 #EDI #BDUT 60 81", 200),
-    ];
-
-    let cases = vec![
-        // ====================================================================
-        // L-2.6 Test without access rights
-        // ====================================================================
-        TestCase::new("L-2.6 Test without access rights").with_steps(vec![
-            comment("Testcase 2.6 Test without access rights"),
-            comment("Connect to BDUT without authorization"),
-            inject_delay("B0 #EDI #BDUT 60 80", 200),
-            comment("No authorization! Connection has default access level 3."),
-            comment("Send to association table object a LOAD_EVENT_UNLOAD"),
-            comment("Acceptance: BDUT denies access to load state machine"),
-            inject("BC #EDI #BDUT 6F 43 D7 #TEST_OBJ_INDEX 05 10 01 04 00 00 00 00 00 00 00 00 00"),
-            expect("B0 #BDUT #EDI 60 C2", 0),
-            // Access denied response: count=0, start_idx=1 (no data payload)
-            expect("BC #BDUT #EDI 65 43 D6 #TEST_OBJ_INDEX 05 00 01", 400),
-            inject_delay("B0 #EDI #BDUT 60 C2", 200),
-            comment("Close connection with BDUT"),
-            inject_delay("B0 #EDI #BDUT 60 81", 200),
-            comment("================================================================================"),
-        ]),
-    ];
-
-    TestSuite::new("L-2.6 Test without access rights", vars)
-        .with_preparation(preparation)
-        .with_cases(cases)
-        .with_teardown(teardown)
-}
-
 /// Get all load state machine test suites
 pub fn get_all_suites() -> Vec<TestSuite> {
     vec![
@@ -1359,6 +1244,5 @@ pub fn get_all_suites() -> Vec<TestSuite> {
         create_loaded_state_suite(),
         create_loading_state_suite(),
         create_error_state_suite(),
-        create_no_access_rights_suite(),
     ]
 }
