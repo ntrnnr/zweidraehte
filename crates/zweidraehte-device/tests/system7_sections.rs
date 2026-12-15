@@ -6,7 +6,7 @@
 use std::vec::Vec;
 
 use const_default::ConstDefault;
-use zerocopy::{Immutable, IntoBytes, KnownLayout};
+use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 use zweidraehte_device::DeviceDefinition;
 use zweidraehte_device::HasAuthorization;
 use zweidraehte_device::bcus::system_7::{System7DeviceState, Tp1, Tp1ExtensionState};
@@ -32,7 +32,7 @@ use zweidraehte_proto::device::{DeviceDescriptor, MaskVersion};
 const DEVICE: DeviceDescriptor =
     DeviceDescriptor::new(MaskVersion::System7Tp1, 0x00FA, [0; 6], 0xF003, 0x01, 3, 5, 7, 0);
 
-#[derive(Clone, Copy, Debug, PartialEq, ConstDefault, IntoBytes, KnownLayout, Immutable)]
+#[derive(Clone, Copy, Debug, PartialEq, ConstDefault, IntoBytes, TryFromBytes, KnownLayout, Immutable)]
 #[repr(C)]
 struct TestParams {
     bytes: [u8; 24],

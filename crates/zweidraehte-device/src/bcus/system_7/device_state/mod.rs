@@ -308,7 +308,7 @@ impl<
     pub fn reset_parameters(&self) {
         use const_default::ConstDefault;
         let mut app = self.app.borrow_mut();
-        *app.params_mut() = D::P::DEFAULT;
+        app.set_params(D::P::DEFAULT);
         self.mark_dirty();
     }
 

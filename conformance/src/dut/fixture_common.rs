@@ -16,7 +16,7 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use const_default::ConstDefault;
-use zerocopy::{Immutable, IntoBytes, KnownLayout};
+use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 use zweidraehte_device::objects::tables::{HasLoadStateMachine, LoadControlPolicy, Table, TableMemory};
 use zweidraehte_device::{
@@ -63,7 +63,7 @@ pub fn configure_polling_socket(socket: &UnixStream, time_divisor: u32) -> io::R
 // ============================================================================
 
 /// The conformance application's (empty) ETS parameter block.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, IntoBytes, KnownLayout, Immutable)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, IntoBytes, TryFromBytes, KnownLayout, Immutable)]
 pub struct TestParameters;
 
 impl ConstDefault for TestParameters {

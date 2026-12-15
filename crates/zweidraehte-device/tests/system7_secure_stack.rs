@@ -18,7 +18,7 @@
 #![allow(dead_code)]
 
 use const_default::ConstDefault;
-use zerocopy::{Immutable, IntoBytes, KnownLayout};
+use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 use zweidraehte_device::bcus::system_7::{
     SecureTp1StateFor7, System7StackDefinition, System7StateInit, Tp1Augment, Tp1ExtensionState,
@@ -135,7 +135,7 @@ impl ComObjects for NoCo {
 
 impl ComObjectBusHook for NoCo {}
 
-#[derive(Clone, IntoBytes, KnownLayout, Immutable)]
+#[derive(Clone, IntoBytes, TryFromBytes, KnownLayout, Immutable)]
 struct NoDeviceParams;
 
 impl ConstDefault for NoDeviceParams {

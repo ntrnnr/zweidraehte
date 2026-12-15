@@ -16,8 +16,6 @@
 
 use core::cell::RefCell;
 
-use const_default::ConstDefault;
-use zerocopy::{Immutable, IntoBytes, KnownLayout};
 use zweidraehte_proto::device::DeviceDescriptor;
 
 use crate::sections::{
@@ -25,7 +23,7 @@ use crate::sections::{
     checked_section_len, read_image, whole_record,
 };
 
-use super::app::{Application, ApplicationImpl};
+use super::app::{Application, ApplicationImpl, ApplicationParameters};
 use super::{CONTROL_RECORD_LEN, LoadControlPolicy, Table, TableMemory};
 
 /// Control record of the address table.
@@ -131,7 +129,7 @@ where
     A: TableMemory,
     S: TableMemory,
     C: TableMemory,
-    P: ConstDefault + IntoBytes + KnownLayout + Immutable,
+    P: ApplicationParameters,
     L: LoadControlPolicy,
 {
     pub adt: &'a RefCell<Table<A, L>>,
@@ -146,7 +144,7 @@ where
     A: TableMemory,
     S: TableMemory,
     C: TableMemory,
-    P: ConstDefault + IntoBytes + KnownLayout + Immutable,
+    P: ApplicationParameters,
     L: LoadControlPolicy,
 {
     /// Whether `id` is one of the table sections.
@@ -205,7 +203,16 @@ where
             SECTION_ADT_DATA => apply_image(self.adt.borrow_mut().data_image_mut(), offset, bytes),
             SECTION_AST_DATA => apply_image(self.ast.borrow_mut().data_image_mut(), offset, bytes),
             SECTION_COT_DATA => apply_image(self.cot.borrow_mut().data_image_mut(), offset, bytes),
-            SECTION_APP_DATA => apply_image(self.app.borrow_mut().inner_mut().data_image_mut(), offset, bytes),
+            SECTION_APP_DATA => {
+                let mut app = self.app.borrow_mut();
+                let table = app.inner_mut();
+                apply_image(table.data_image_mut(), offset, bytes)?;
+                // A section may arrive in pieces, and the image between two
+                // of them need not be valid parameters: the device stays
+                // unconfigured until the image is whole and valid.
+                table.commit_image();
+                Ok(())
+            }
             _ => Err(SectionError::UnknownSection),
         }
     }
@@ -265,7 +272,7 @@ where
             }
             SECTION_APP_DATA => {
                 let mut app = self.app.borrow_mut();
-                *app.params_mut() = P::DEFAULT;
+                app.set_params(P::DEFAULT);
                 app.inner_mut().unload_control();
             }
             _ => {}

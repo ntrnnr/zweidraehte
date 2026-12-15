@@ -14,7 +14,7 @@
 use core::fmt::Debug;
 
 use const_default::ConstDefault;
-use zerocopy::{Immutable, IntoBytes, KnownLayout};
+use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 use zweidraehte_device::DeviceDefinition;
 use zweidraehte_device::layers::linklayers::mock::MockLinkLayerBuilder;
 use zweidraehte_device::objects::comm::{ComObjects, NoComObjects};
@@ -97,7 +97,7 @@ fn key(level: u8) -> [u8; 4] {
 }
 
 /// Non-empty application parameters, so the parameter section has bytes.
-#[derive(Clone, Copy, Debug, PartialEq, ConstDefault, IntoBytes, KnownLayout, Immutable)]
+#[derive(Clone, Copy, Debug, PartialEq, ConstDefault, IntoBytes, TryFromBytes, KnownLayout, Immutable)]
 #[repr(C)]
 struct TestParams {
     bytes: [u8; 24],
@@ -153,8 +153,8 @@ macro_rules! common_fields {
         fn application_parameters() {
             assert_field_persists(
                 $fresh,
-                |s| s.app().borrow_mut().params_mut().bytes[5] = 0x55,
-                |s| *s.app().borrow().params(),
+                |s| s.app().borrow_mut().params_mut().expect("a fresh device holds its defaults").bytes[5] = 0x55,
+                |s| s.app().borrow().params().copied(),
             );
         }
 

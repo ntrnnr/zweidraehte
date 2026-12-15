@@ -54,7 +54,7 @@ use zweidraehte_device::objects::interface::{
 };
 use zweidraehte_device::storage::StaticIdentity;
 
-use zerocopy::{Immutable, IntoBytes, KnownLayout};
+use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 use zweidraehte_device::buffers::{BufferManager, DynBufferManager};
 use zweidraehte_proto::AccessContext;
 use zweidraehte_proto::device::{DeviceDescriptor, MaskVersion};
@@ -129,7 +129,7 @@ impl ComObjectBusHook for NoCo {}
 // Trivial parameters.
 // ============================================================================
 
-#[derive(Clone, IntoBytes, KnownLayout, Immutable)]
+#[derive(Clone, IntoBytes, TryFromBytes, KnownLayout, Immutable)]
 struct NoParams;
 
 impl ConstDefault for NoParams {

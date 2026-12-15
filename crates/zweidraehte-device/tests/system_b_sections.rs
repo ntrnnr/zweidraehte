@@ -9,7 +9,7 @@
 use std::vec::Vec;
 
 use const_default::ConstDefault;
-use zerocopy::{Immutable, IntoBytes, KnownLayout};
+use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 use zweidraehte_device::DeviceDefinition;
 use zweidraehte_device::bcus::system_b::{
     RfExtensionState, RfRetransmitterExtension, SecureExtensionState, SecureResources, SystemBDeviceState, Tp1,
@@ -40,7 +40,7 @@ const DEVICE: DeviceDescriptor =
     DeviceDescriptor::new(MaskVersion::SystemBTp1, 0x00FA, [0; 6], 0xF001, 0x01, 3, 5, 7, 0);
 
 /// Non-empty application parameters, so the parameter section has bytes.
-#[derive(Clone, Copy, Debug, PartialEq, ConstDefault, IntoBytes, KnownLayout, Immutable)]
+#[derive(Clone, Copy, Debug, PartialEq, ConstDefault, IntoBytes, TryFromBytes, KnownLayout, Immutable)]
 #[repr(C)]
 struct TestParams {
     bytes: [u8; 24],
@@ -114,7 +114,7 @@ macro_rules! configure_core {
         state.adt().borrow_mut().write(0, &bytes.vec(ADT));
         state.ast().borrow_mut().write(0, &bytes.vec(AST));
         state.cot().borrow_mut().write(0, &bytes.vec(COT));
-        state.app().borrow_mut().params_mut().bytes = bytes.fill();
+        state.app().borrow_mut().set_params(TestParams { bytes: bytes.fill() });
         load(&mut *state.adt().borrow_mut());
         load(&mut *state.ast().borrow_mut());
         load(&mut *state.cot().borrow_mut());

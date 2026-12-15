@@ -10,7 +10,6 @@ use const_default::ConstDefault;
 use embassy_sync::blocking_mutex::raw::{NoopRawMutex, RawMutex};
 
 use crate::buffers::{BufferManager, BufferPool};
-use zerocopy::{Immutable, IntoBytes, KnownLayout};
 use zweidraehte_proto::device::DeviceDescriptor;
 
 use crate::{
@@ -45,18 +44,22 @@ use crate::{
 /// type P = NoParams;
 /// ```
 #[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, zerocopy::KnownLayout, zerocopy::Immutable, zerocopy::IntoBytes,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    zerocopy::KnownLayout,
+    zerocopy::Immutable,
+    zerocopy::IntoBytes,
+    zerocopy::TryFromBytes,
 )]
 #[repr(C)]
-pub struct NoParams {
-    // A ZST would not satisfy `IntoBytes`'s layout requirements as a bare
-    // unit struct here, so the private unit field stands in — the same trick
-    // each device previously wrote out by hand.
-    _private: (),
-}
+pub struct NoParams;
 
 impl ConstDefault for NoParams {
-    const DEFAULT: Self = Self { _private: () };
+    const DEFAULT: Self = Self;
 }
 
 impl NoParams {
@@ -235,19 +238,24 @@ pub trait StackDefinition: Copy + 'static {
     ///
     /// Must implement:
     /// - [`ConstDefault`] — zero-arg const construction for stack startup.
-    /// - [`IntoBytes`] — no padding bytes, so that `ApplicationImpl`
-    ///   can expose the raw memory of `D` as a `&[u8]` slice without reading
-    ///   uninitialized padding bytes (which would be UB in the Rust abstract
-    ///   machine).
-    /// - [`KnownLayout`] and [`Immutable`] — required by
-    ///   the `IntoBytes` derive.
+    /// - [`IntoBytes`](zerocopy::IntoBytes) — no padding bytes, so that
+    ///   `ApplicationImpl` can expose its parameter image as a `&[u8]` slice
+    ///   without reading uninitialized padding bytes (which would be UB in
+    ///   the Rust abstract machine).
+    /// - [`TryFromBytes`](zerocopy::TryFromBytes) — the check a downloaded
+    ///   image passes before the application runs with it, so a value no
+    ///   variant of an enum field has is refused instead of read.
+    /// - [`KnownLayout`](zerocopy::KnownLayout) and
+    ///   [`Immutable`](zerocopy::Immutable) — required by the `IntoBytes`
+    ///   derive.
     ///
-    /// Add `#[derive(IntoBytes, KnownLayout, Immutable)]` to the params struct.
-    /// Union fields declared with `#[ets_union]` carry their own padding and
-    /// `IntoBytes` check, so structs containing them derive cleanly too — a
-    /// manual `unsafe impl` is never the right answer here. See the
-    /// `ApplicationImpl` documentation for the full contract.
-    type P: ConstDefault + IntoBytes + KnownLayout + Immutable;
+    /// Add `#[derive(TryFromBytes, IntoBytes, KnownLayout, Immutable)]` to
+    /// the params struct. `#[ets_params]` and `#[ets_union]` derive all but
+    /// `TryFromBytes`; union fields declared with `#[ets_union]` carry their
+    /// own padding and `IntoBytes` check, so structs containing them derive
+    /// cleanly too — a manual `unsafe impl` is never the right answer here.
+    /// See the `ApplicationImpl` documentation for the full contract.
+    type P: crate::objects::tables::app::ApplicationParameters;
 
     /// Communication-object container. Must also implement
     /// [`ComObjectBusHook`](crate::objects::comm::ComObjectBusHook) —

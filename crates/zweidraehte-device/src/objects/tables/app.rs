@@ -17,61 +17,65 @@
 //!
 //! The type alias `Application<D>` provides the complete stack.
 //!
-//! # Soundness requirements for `D`
+//! # The parameter image
 //!
-//! `D` must implement [`zerocopy::IntoBytes`] (guaranteed no padding bytes and all
-//! bit patterns are valid `u8` values), [`zerocopy::KnownLayout`], and
-//! [`zerocopy::Immutable`]. These bounds are enforced at compile time on
-//! [`ApplicationImpl`].
+//! A download writes the application's parameter block in pieces, and a
+//! tool reads it back the same way. Those bytes need not be a valid `D`
+//! at every moment, nor at the end: a piece may end inside a field, and
+//! an enum field may hold a value no variant has. Reading such bytes as a
+//! `D` would be undefined behaviour.
 //!
-//! ## Why `IntoBytes`?
+//! So the table holds the block once, as an image of bytes, and remembers
+//! whether those bytes were last checked to be a valid `D`
+//! ([`zerocopy::TryFromBytes`]). [`ApplicationImpl::params`] reads the
+//! image while it is valid and gives `None` while it is not: the device
+//! is then unconfigured. Any write to the image clears the mark, and
+//! [`TableMemory::commit_image`] checks the image again:
 //!
-//! `data_ref` and `data_ref_mut` expose the raw bytes of `_data: D` as a `&[u8]`
-//! slice. Reading padding bytes — bytes that `#[repr(C)]` inserts between fields to
-//! satisfy alignment — as `u8` is undefined behaviour in the Rust abstract machine
-//! because padding bytes are considered "uninitialised". `IntoBytes` requires that a
-//! type has **no padding bytes**, eliminating this hazard entirely.
+//! - when a load completes. An image that is no valid `D` then puts the
+//!   load state machine in its error state with a configuration fault;
+//! - after a write outside a load, such as a tool changing one parameter
+//!   of a loaded application;
+//! - after each restored piece of the persisted image.
 //!
-//! ## Write-path validity (known limitation)
+//! While a load is in progress, and after one that failed, the
+//! application therefore has no parameters. The check reads the image in
+//! place, so it costs one flag and no copy of the block.
 //!
-//! The table-download write path (`TableMemory::write` → `data_ref_mut`) can install
-//! arbitrary byte patterns into `_data`. For types that contain `#[repr(u8)]` or
-//! `#[repr(u16)]` enums this means invalid discriminants could be loaded, which is
-//! undefined behaviour the moment `params()` returns `&D`.
+//! # Requirements on `D`
 //!
-//! A fully validated write path would require [`zerocopy::TryFromBytes`] on `D`. This
-//! cannot currently be derived for the `#[repr(C, u8)]` data-carrying enums produced
-//! by `#[derive(EtsUnion)]` — zerocopy's derive macro rejects `#[repr(C, u8)]`
-//! outright. Therefore the write-path validity guarantee is documented as a **caller
-//! responsibility**: device firmware should only allow ETS to load a well-formed
-//! application image, and the conformance test harness only loads trusted byte images.
+//! - [`zerocopy::IntoBytes`]: no padding bytes, so every byte of a `D` is
+//!   initialised and the image built from one is all initialised bytes.
+//! - [`zerocopy::TryFromBytes`]: the check an image passes before it is
+//!   read as a `D`.
+//! - [`zerocopy::KnownLayout`] and [`zerocopy::Immutable`]: no interior
+//!   mutability, required for byte-level access.
 //!
-//! The stack transition from `LoadState::Loading` → `LoadState::Loaded` (via
-//! `LoadCompleted`) does NOT currently validate the downloaded bytes. A future
-//! improvement could add a validation hook here once `TryFromBytes` support lands in
-//! zerocopy for the affected repr forms.
+//! All are derived; `#[ets_params]` and `#[ets_union]` derive
+//! all but `TryFromBytes`, which a parameter struct and its unions derive
+//! themselves.
+
+use core::mem::MaybeUninit;
 
 use const_default::ConstDefault;
-use zerocopy::{Immutable, IntoBytes, KnownLayout};
+use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 use super::{LoadControlPolicy, RelativeAlloc, RunnableApplication, Table, TableMemory};
 
-/// Inner implementation for application data storage.
+/// The bounds every application parameter type meets; see the module
+/// documentation.
+pub trait ApplicationParameters: ConstDefault + IntoBytes + TryFromBytes + KnownLayout + Immutable {}
+
+impl<D: ConstDefault + IntoBytes + TryFromBytes + KnownLayout + Immutable> ApplicationParameters for D {}
+
+/// Inner implementation for application data storage: the parameter image
+/// and whether it is a valid `D`.
 ///
 /// Generic over `D`, the application-specific parameter struct stored inside
-/// the application program object. `D` must implement:
-///
-/// - [`zerocopy::IntoBytes`] — no padding bytes, all bytes are defined. This
-///   ensures `data_ref` does not read uninitialized padding.
-/// - [`zerocopy::KnownLayout`] — required by `IntoBytes`.
-/// - [`zerocopy::Immutable`] — no interior mutability, required for safe shared
-///   byte-level access.
-///
-/// Derive all three; never hand-write `unsafe impl IntoBytes`. Union fields
-/// declared with `#[ets_union]` are padded and `IntoBytes`-checked by that
-/// macro, so a param struct containing them derives cleanly. A hand-written
-/// impl only asserts the invariant — and historically asserted it falsely,
-/// putting uninitialized bytes on the bus through `data_ref`.
+/// the application program object. Derive its bounds; never hand-write
+/// `unsafe impl IntoBytes`. A hand-written impl only asserts the invariant,
+/// and historically asserted it falsely, putting uninitialized bytes on the
+/// bus.
 ///
 /// # Compile-fail example
 ///
@@ -91,50 +95,87 @@ use super::{LoadControlPolicy, RelativeAlloc, RunnableApplication, Table, TableM
 /// // This must not compile: Cell<u8> violates the Immutable bound.
 /// fn _check(_: ApplicationImpl<BadParams>) {}
 /// ```
-#[derive(Debug, Clone, PartialEq, ConstDefault)]
-pub struct ApplicationImpl<D: ConstDefault + IntoBytes + KnownLayout + Immutable> {
-    _data: D,
+pub struct ApplicationImpl<D: ApplicationParameters> {
+    /// The parameter block as the table's memory shows it. Always fully
+    /// initialised: it is built from a `D`, which has no padding, and is
+    /// written only as bytes. It is a valid `D` only while `valid` is set.
+    image: MaybeUninit<D>,
+    /// Whether `image` passed the `TryFromBytes` check and has not been
+    /// written as bytes since.
+    valid: bool,
 }
 
-impl<D: ConstDefault + IntoBytes + KnownLayout + Immutable> ApplicationImpl<D> {
-    /// Get a type-safe reference to the application parameters.
-    ///
-    /// This provides direct access to the stored data without going through byte slices.
-    pub fn params(&self) -> &D {
-        &self._data
-    }
+impl<D: ApplicationParameters> ConstDefault for ApplicationImpl<D> {
+    const DEFAULT: Self = Self { image: MaybeUninit::new(D::DEFAULT), valid: true };
+}
 
-    /// Get a type-safe mutable reference to the application parameters.
-    ///
-    /// This provides direct mutable access to the stored data.
-    pub fn params_mut(&mut self) -> &mut D {
-        &mut self._data
+impl<D: ApplicationParameters> Clone for ApplicationImpl<D> {
+    fn clone(&self) -> Self {
+        let mut image = MaybeUninit::<D>::uninit();
+        // SAFETY: both pointers come from distinct `MaybeUninit<D>`s. A `D`
+        // is plain bytes (`IntoBytes` and `TryFromBytes`), so a bitwise copy
+        // duplicates nothing it owns.
+        unsafe { core::ptr::copy_nonoverlapping(self.image.as_ptr(), image.as_mut_ptr(), 1) };
+        Self { image, valid: self.valid }
     }
 }
 
-impl<D: ConstDefault + IntoBytes + KnownLayout + Immutable> TableMemory for ApplicationImpl<D> {
+impl<D: ApplicationParameters> PartialEq for ApplicationImpl<D> {
+    fn eq(&self, other: &Self) -> bool {
+        self.valid == other.valid && self.image_bytes() == other.image_bytes()
+    }
+}
+
+impl<D: ApplicationParameters> core::fmt::Debug for ApplicationImpl<D> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ApplicationImpl")
+            .field("valid", &self.valid)
+            .field("image", &self.image_bytes())
+            .finish()
+    }
+}
+
+impl<D: ApplicationParameters> ApplicationImpl<D> {
+    /// The parameters the application runs with, or `None` while the
+    /// image is not a valid `D`: the device is unconfigured.
+    pub fn params(&self) -> Option<&D> {
+        // SAFETY: `valid` is set only after the image passed the
+        // `TryFromBytes` check, and cleared by every byte-level write.
+        self.valid.then(|| unsafe { self.image.assume_init_ref() })
+    }
+
+    /// Change the parameters in place, or `None` while the image is not a
+    /// valid `D`. A `D` written through the reference stays valid.
+    pub fn params_mut(&mut self) -> Option<&mut D> {
+        // SAFETY: as for `params`.
+        self.valid.then(|| unsafe { self.image.assume_init_mut() })
+    }
+
+    /// Replace the whole image by `params`, which makes it valid.
+    pub fn set_params(&mut self, params: D) {
+        self.image.write(params);
+        self.valid = true;
+    }
+
+    fn image_bytes(&self) -> &[u8] {
+        // SAFETY: the image has the size of a `D` and is fully initialised
+        // (see the field), and a `u8` may hold any initialised byte.
+        unsafe { core::slice::from_raw_parts(self.image.as_ptr().cast::<u8>(), core::mem::size_of::<D>()) }
+    }
+}
+
+impl<D: ApplicationParameters> TableMemory for ApplicationImpl<D> {
     fn data_ref(&self) -> &[u8] {
-        // Using zerocopy::IntoBytes::as_bytes avoids the padding-read UB that
-        // the previous from_raw_parts approach had: IntoBytes guarantees no
-        // padding bytes, so every byte in the slice is a defined value.
-        self._data.as_bytes()
+        self.image_bytes()
     }
 
+    /// Raw byte access invalidates the image until it is committed again.
     fn data_ref_mut(&mut self) -> &mut [u8] {
-        // SAFETY:
-        // - `IntoBytes` guarantees no padding bytes, so every byte in the
-        //   returned slice corresponds to a field byte (not an uninitialized gap).
-        // - `as_mut_bytes()` is not available without `FromBytes` (which would
-        //   require all bit patterns to be valid — too strong for enum fields).
-        //   We use the raw pointer form instead: this is safe because IntoBytes
-        //   already guarantees the absence of padding, and writing arbitrary byte
-        //   patterns into individual field bytes (e.g. a single octet of a `u8`
-        //   enum) does not produce UB by itself until the written value is
-        //   interpreted as `D` via `params()`. See the module-level documentation
-        //   for the write-path validity contract.
-        unsafe {
-            core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(self._data).cast::<u8>(), core::mem::size_of::<D>())
-        }
+        self.valid = false;
+        // SAFETY: as for `image_bytes`. With `valid` cleared, the bytes
+        // written here are not read as a `D` before they are checked.
+        unsafe { core::slice::from_raw_parts_mut(self.image.as_mut_ptr().cast::<u8>(), core::mem::size_of::<D>()) }
     }
 
     const MAX_SIZE: usize = core::mem::size_of::<D>();
@@ -167,6 +208,12 @@ impl<D: ConstDefault + IntoBytes + KnownLayout + Immutable> TableMemory for Appl
             dst[offset..end].copy_from_slice(&data[..copy_len]);
         }
     }
+
+    /// Check the image in place; see the module documentation.
+    fn commit_image(&mut self) -> bool {
+        self.valid = D::try_ref_from_bytes(self.image_bytes()).is_ok();
+        self.valid
+    }
 }
 
 /// Application Program table with both Load and Run state machines.
@@ -195,40 +242,41 @@ impl<D: ConstDefault + IntoBytes + KnownLayout + Immutable> TableMemory for Appl
 /// ```
 pub type Application<D, P = RelativeAlloc> = RunnableApplication<Table<ApplicationImpl<D>, P>>;
 
-impl<D: ConstDefault + IntoBytes + KnownLayout + Immutable, P: LoadControlPolicy> Application<D, P> {
-    /// Get a type-safe reference to the application parameters.
-    ///
-    /// This provides direct access to your application data struct without going through byte slices.
+impl<D: ApplicationParameters, P: LoadControlPolicy> Application<D, P> {
+    /// The application parameters, or `None` while the device is
+    /// unconfigured; see the module documentation.
     ///
     /// # Example
     ///
     /// ```rust,ignore
     /// let app: Application<MyAppParams> = Application::new();
-    /// let params: &MyAppParams = app.params();
-    /// let value = params.some_field;
+    /// if let Some(params) = app.params() {
+    ///     let value = params.some_field;
+    /// }
     /// ```
-    pub fn params(&self) -> &D {
+    pub fn params(&self) -> Option<&D> {
         self.inner().table.params()
     }
 
-    /// Get a type-safe mutable reference to the application parameters.
-    ///
-    /// This allows you to modify your application data directly.
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// let mut app: Application<MyAppParams> = Application::new();
-    /// let params: &mut MyAppParams = app.params_mut();
-    /// params.some_field = 42;
-    /// ```
+    /// Change the application parameters in place, or `None` while the
+    /// device is unconfigured.
     ///
     /// The whole parameter image counts as changed, so a write-through store
     /// persists it.
-    pub fn params_mut(&mut self) -> &mut D {
+    pub fn params_mut(&mut self) -> Option<&mut D> {
         let table = self.inner_mut();
         table.mark_all_dirty();
         table.table.params_mut()
+    }
+
+    /// Replace the application parameters, configured or not.
+    ///
+    /// The whole parameter image counts as changed, so a write-through store
+    /// persists it.
+    pub fn set_params(&mut self, params: D) {
+        let table = self.inner_mut();
+        table.mark_all_dirty();
+        table.table.set_params(params);
     }
 }
 
@@ -263,7 +311,8 @@ pub type PeiApplication = RunnableApplication<Table<ApplicationImpl<()>>>;
 mod tests {
     use super::*;
     use crate::objects::tables::{
-        AbsoluteAlloc, HasLoadStateMachine, HasRunStateMachine, LoadEvent, LoadState, RunConditions, RunEvent, RunState,
+        AbsoluteAlloc, HasLoadStateMachine, HasRunStateMachine, LoadError, LoadEvent, LoadState, RunConditions,
+        RunEvent, RunState,
     };
 
     #[test]
@@ -283,7 +332,7 @@ mod tests {
         app.write_lsm(&[LoadEvent::Unload.into()], None);
 
         assert!(!app.is_loaded());
-        assert_eq!(app.params(), &[50, 70, 1, 90]);
+        assert_eq!(app.params(), Some(&[50, 70, 1, 90]));
 
         app.write_lsm(&[LoadEvent::StartLoading.into()], None);
 
@@ -293,7 +342,7 @@ mod tests {
         app.write_lsm(&[LoadEvent::LoadCompleted.into()], None);
 
         assert!(app.is_loaded());
-        assert_eq!(app.params(), &[50, 70, 0, 90]);
+        assert_eq!(app.params(), Some(&[50, 70, 0, 90]));
     }
 
     #[test]
@@ -308,8 +357,9 @@ mod tests {
 
         // Mode=1 fills only the allocated region, even after preserving unload.
         app.write_lsm(&[LoadEvent::AdditionalLoadControls.into(), 0x0b, 0, 0, 0, 3, 1, 0xa5, 0xff, 0xff], Some(0x4300));
+        app.write_lsm(&[LoadEvent::LoadCompleted.into()], None);
 
-        assert_eq!(app.params(), &[0xa5, 0xa5, 0xa5, 90]);
+        assert_eq!(app.params(), Some(&[0xa5, 0xa5, 0xa5, 90]));
     }
 
     #[test]
@@ -331,7 +381,103 @@ mod tests {
         app.write_lsm(&[LoadEvent::LoadCompleted.into()], None);
 
         assert!(app.is_loaded());
-        assert_eq!(app.params(), &[50, 70, 0, 90]);
+        assert_eq!(app.params(), Some(&[50, 70, 0, 90]));
+    }
+
+    /// A parameter block with a field that not every byte is a value of,
+    /// as an ETS enumeration parameter is.
+    #[derive(Debug, Clone, Copy, PartialEq, TryFromBytes, IntoBytes, KnownLayout, Immutable)]
+    #[repr(u8)]
+    enum Mode {
+        Off = 0,
+        On = 1,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, TryFromBytes, IntoBytes, KnownLayout, Immutable)]
+    #[repr(C)]
+    struct ModeParams {
+        mode: Mode,
+        level: u8,
+    }
+
+    impl ConstDefault for ModeParams {
+        const DEFAULT: Self = Self { mode: Mode::Off, level: 0 };
+    }
+
+    fn load(app: &mut Application<ModeParams>, image: &[u8]) -> LoadAction {
+        app.write_lsm(&[LoadEvent::StartLoading.into()], None);
+        app.write(0, image);
+        app.write_lsm(&[LoadEvent::LoadCompleted.into()], None)
+    }
+
+    #[test]
+    fn a_completed_load_becomes_the_parameters() {
+        let mut app = Application::<ModeParams>::new();
+        load(&mut app, &[1, 80]);
+
+        assert!(app.is_loaded());
+        assert_eq!(app.params(), Some(&ModeParams { mode: Mode::On, level: 80 }));
+    }
+
+    #[test]
+    fn a_load_of_an_undefined_value_is_a_configuration_fault() {
+        let mut app = Application::<ModeParams>::new();
+        load(&mut app, &[1, 80]);
+        load(&mut app, &[7, 20]);
+
+        assert_eq!(app.load_state(), LoadState::Err);
+        assert_eq!(app.last_error_code(), LoadError::ConfigurationFault as u8);
+        // The device is unconfigured, while the memory still shows what the
+        // tool wrote.
+        assert_eq!(app.params(), None);
+        let mut image = [0; 2];
+        app.read(0, &mut image);
+        assert_eq!(image, [7, 20]);
+    }
+
+    #[test]
+    fn an_image_being_loaded_is_no_parameters() {
+        let mut app = Application::<ModeParams>::new();
+        load(&mut app, &[1, 80]);
+        app.write_lsm(&[LoadEvent::StartLoading.into()], None);
+        app.write(1, &[90]);
+
+        assert_eq!(app.params(), None);
+    }
+
+    #[test]
+    fn a_write_outside_a_load_leaves_no_parameters_until_valid() {
+        let mut app = Application::<ModeParams>::new();
+        load(&mut app, &[1, 80]);
+
+        app.write(1, &[90]);
+        assert_eq!(app.params(), Some(&ModeParams { mode: Mode::On, level: 90 }));
+
+        app.write(0, &[9]);
+        assert_eq!(app.params(), None);
+
+        app.write(0, &[0]);
+        assert_eq!(app.params(), Some(&ModeParams { mode: Mode::Off, level: 90 }));
+    }
+
+    #[test]
+    fn an_unconfigured_device_takes_whole_parameters_only() {
+        let mut app = Application::<ModeParams>::new();
+        load(&mut app, &[7, 20]);
+        assert!(app.params_mut().is_none());
+
+        app.set_params(ModeParams { mode: Mode::On, level: 5 });
+        assert_eq!(app.params(), Some(&ModeParams { mode: Mode::On, level: 5 }));
+    }
+
+    #[test]
+    fn changed_parameters_reach_the_image() {
+        let mut app = Application::<ModeParams>::new();
+        app.params_mut().expect("a new application holds its defaults").level = 33;
+
+        let mut image = [0; 2];
+        app.read(0, &mut image);
+        assert_eq!(image, [0, 33]);
     }
 
     #[test]

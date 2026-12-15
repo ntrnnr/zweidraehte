@@ -307,13 +307,15 @@ async fn app_task(knx: Stack<'static, Stm32G0System7LightSwitch>, btn_pin: ExtiI
     let mut button_state = app::ButtonState::new();
 
     loop {
-        if !knx.status().application.is_operational() {
+        // An unconfigured device has no parameters to run on, even while
+        // its application is operational: a write may have left them invalid.
+        let params = knx.state().app().borrow().params().copied();
+        let Some(params) = params.filter(|_| knx.status().application.is_operational()) else {
             DIM_RAMP.store(0, Ordering::Relaxed);
             Timer::after(Duration::from_millis(200)).await;
             continue;
-        }
+        };
 
-        let params = *knx.state().app().borrow().params();
         let debounce = params.debounce_time.as_duration();
         let long_press = params.long_press_time.as_duration();
 

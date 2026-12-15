@@ -303,12 +303,14 @@ async fn button_task(knx: Stack<'static, PicoEthSecureLightSwitch>, button_id: B
     let mut button = DebouncedButton::new(pin);
 
     loop {
-        if !knx.status().application.is_operational() {
+        // An unconfigured device has no parameters to run on, even while
+        // its application is operational: a write may have left them invalid.
+        let params = knx.state().app().borrow().params().copied();
+        let Some(params) = params.filter(|_| knx.status().application.is_operational()) else {
             Timer::after(Duration::from_millis(200)).await;
             continue;
-        }
+        };
 
-        let params = *knx.state().app().borrow().params();
         let debounce = params.debounce_time.as_duration();
         let long_press = params.long_press_time.as_duration();
         let event = button.wait_for_event(debounce, Some(long_press)).await;

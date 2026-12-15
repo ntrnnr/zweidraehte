@@ -23,7 +23,7 @@ use zweidraehte_device::storage::StaticIdentity;
 use zweidraehte_device::{HasAuthorization, HasPersistence, StackState};
 use zweidraehte_device::{PlainDeviceBuilder, StackDefinition};
 
-use zerocopy::{Immutable, IntoBytes, KnownLayout};
+use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 use zweidraehte_device::restart::EraseCode;
 use zweidraehte_proto::AccessContext;
 use zweidraehte_proto::address::IndividualAddress;
@@ -87,7 +87,7 @@ impl ComObjects for NoCo {
 
 impl ComObjectBusHook for NoCo {}
 
-#[derive(Clone, IntoBytes, KnownLayout, Immutable)]
+#[derive(Clone, IntoBytes, TryFromBytes, KnownLayout, Immutable)]
 struct NoParams;
 
 impl ConstDefault for NoParams {

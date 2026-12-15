@@ -10,9 +10,7 @@
 //! presets.
 
 use crate::buffers::{BufferManager, BufferPool};
-use const_default::ConstDefault;
 use embassy_sync::blocking_mutex::raw::{NoopRawMutex, RawMutex};
-use zerocopy::{Immutable, IntoBytes, KnownLayout};
 use zweidraehte_proto::device::DeviceDescriptor;
 
 use crate::context::layer::LayerContext;
@@ -68,8 +66,9 @@ pub trait DeviceDefinition: 'static {
     /// Platform state, normally `()` outside KNX/IP devices.
     type Platform: 'static = ();
 
-    /// ETS application parameter block.
-    type Params: ConstDefault + IntoBytes + KnownLayout + Immutable;
+    /// ETS application parameter block; see [`StackDefinition::P`] for
+    /// what its bounds guarantee.
+    type Params: crate::objects::tables::app::ApplicationParameters;
 
     /// Communication-object container.
     type ComObjects: ComObjects + ComObjectBusHook;

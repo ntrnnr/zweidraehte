@@ -167,6 +167,17 @@ pub trait TableMemory: ConstDefault + Sized {
     fn clear_on_unload(&mut self) {
         // Intentionally retain the payload; the LSM controls its validity.
     }
+
+    /// Check whether the bytes written so far are data the device can run
+    /// with, and return the result. A table whose bytes are not valid
+    /// leaves the device unconfigured until a later check passes.
+    ///
+    /// Most tables run on their bytes directly and accept any; the
+    /// application program checks its parameter image (see
+    /// [`ApplicationImpl`](crate::objects::tables::app::ApplicationImpl)).
+    fn commit_image(&mut self) -> bool {
+        true
+    }
 }
 
 pub trait HasLoadStateMachine: TableMemory {
@@ -225,6 +236,10 @@ pub trait HasLoadStateMachine: TableMemory {
 pub enum LoadError {
     /// No fault — load state machine is not in `Err`.
     None = 0,
+    /// The completed load left data the device cannot run with, such as a
+    /// parameter value its application does not define. Maps to
+    /// "configuration fault" in DPT 20.011.
+    ConfigurationFault = 3,
     /// A loaded table's stored image failed its CRC check at boot.
     CrcError = 9,
     /// Memory allocation request exceeded the configured table capacity.
@@ -661,6 +676,7 @@ impl<T: TableMemory, P: LoadControlPolicy> Table<T, P> {
     pub fn with_data(data: &[u8], table_reference: u32) -> Self {
         let mut table = Self::new();
         table.table.data_ref_mut()[..data.len()].copy_from_slice(data);
+        assert!(table.table.commit_image(), "preloaded table data is valid data");
         table.state = LoadState::Loaded;
         table.table_reference = table_reference;
         // Initialize MCB with data size and CRC
@@ -709,8 +725,16 @@ impl<T: TableMemory, P: LoadControlPolicy> Table<T, P> {
     }
 
     /// Mutable access to the table's data bytes, for restoring its section.
+    /// Follow it with [`commit_image`](Self::commit_image) once the
+    /// section is restored.
     pub fn data_image_mut(&mut self) -> &mut [u8] {
         self.table.data_ref_mut()
+    }
+
+    /// Make the restored data bytes the data the device runs with, where
+    /// they are valid; see [`TableMemory::commit_image`].
+    pub fn commit_image(&mut self) -> bool {
+        self.table.commit_image()
     }
 
     /// The persistent control fields as one record:
@@ -807,6 +831,15 @@ impl<T: TableMemory, P: LoadControlPolicy> HasLoadStateMachine for Table<T, P> {
                 let data = self.table.data_ref();
                 let covered = (stored_mcb.requested_memory_size.get() as usize).min(data.len());
                 stored_mcb.crc.set(crc16_ccitt(&data[0..covered]));
+
+                // The load is complete only if the device can run with what
+                // it loaded. A table that cannot leaves the device
+                // unconfigured and reports the fault instead of the Loaded
+                // state.
+                if !self.table.commit_image() {
+                    new_state = LoadState::Err;
+                    self.last_error_code = LoadError::ConfigurationFault as u8;
+                }
             }
             LoadAction::Unload => {
                 self.mcb_table.set_value([0; 8]);
@@ -876,9 +909,21 @@ impl<T: TableMemory, P: LoadControlPolicy> TableMemory for Table<T, P> {
         self.table.read(offset, data)
     }
 
+    /// A write during a load is checked when the load completes. A write at
+    /// any other time, such as a tool changing one parameter of a loaded
+    /// application, is checked at once: where it leaves invalid data, the
+    /// device is unconfigured until a later write makes the bytes valid
+    /// again.
     fn write(&mut self, offset: usize, data: &[u8]) {
         self.table.write(offset, data);
         self.mark_dirty_range(offset, offset + data.len());
+        if self.state != LoadState::Loading {
+            self.table.commit_image();
+        }
+    }
+
+    fn commit_image(&mut self) -> bool {
+        self.table.commit_image()
     }
 }
 
@@ -1106,6 +1151,10 @@ impl<T: HasLoadStateMachine + TableMemory> TableMemory for RunnableApplication<T
 
     fn write(&mut self, offset: usize, data: &[u8]) {
         self.table.write(offset, data)
+    }
+
+    fn commit_image(&mut self) -> bool {
+        self.table.commit_image()
     }
 }
 

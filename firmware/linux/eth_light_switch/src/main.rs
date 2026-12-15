@@ -110,14 +110,16 @@ async fn app_task(knx: Stack<'static, LinuxEthLightSwitch>, mut btn1: EvdevButto
     let mut btn2_state = app::ButtonState::new();
 
     loop {
-        if !knx.status().application.is_operational() {
+        // An unconfigured device has no parameters to run on, even while
+        // its application is operational: a write may have left them invalid.
+        let params = knx.state().app().borrow().params().copied();
+        let Some(params) = params.filter(|_| knx.status().application.is_operational()) else {
             embassy_time::Timer::after(Duration::from_millis(200)).await;
             continue;
-        }
+        };
 
         // Re-read parameters each iteration so a fresh ETS download takes effect
         // immediately.
-        let params = *knx.state().app().borrow().params();
         let debounce = params.debounce_time.as_duration();
         let long_press = params.long_press_time.as_duration();
 
@@ -348,8 +350,7 @@ async fn main(spawner: Spawner) {
             }
 
             // Print the ETS-programmed parameters once the application is loaded.
-            if app.is_loaded() {
-                let params = app.params();
+            if let Some(params) = app.params().filter(|_| app.is_loaded()) {
                 println!("  Application Parameters:");
                 println!("    Buttons mode:     {:?}", params.buttons_mode);
                 println!("    Rocker direction: {:?}", params.rocker_direction);
@@ -358,7 +359,7 @@ async fn main(spawner: Spawner) {
                 println!("    Debounce time:    {:?}", params.debounce_time);
                 println!("    Long-press time:  {:?}", params.long_press_time);
             } else {
-                println!("  Application Parameters: Not loaded");
+                println!("  Application Parameters: Not configured");
             }
 
             println!("---------------------\n");

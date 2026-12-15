@@ -85,7 +85,16 @@ pub const DEVICE_DESCRIPTOR: DeviceDescriptor = DeviceDescriptor {
 // ============================================================================
 
 #[derive(
-    Debug, Clone, Copy, Default, Serialize, Deserialize, zerocopy::KnownLayout, zerocopy::Immutable, zerocopy::IntoBytes,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    Serialize,
+    Deserialize,
+    zerocopy::KnownLayout,
+    zerocopy::Immutable,
+    zerocopy::IntoBytes,
+    zerocopy::TryFromBytes,
 )]
 #[repr(C)]
 pub struct IpSecureDutParams {
