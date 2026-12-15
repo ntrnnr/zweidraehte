@@ -180,11 +180,11 @@ impl<'a, D: StackDefinition> ApplicationLayer<'a, D> {
     }
 
     /// Effective APDU budget for an outgoing response, accounting for
-    /// the secure envelope when the request arrived secured. See
-    /// [`ServiceCtx::effective_apdu_budget`](crate::service::ServiceCtx::effective_apdu_budget).
+    /// the secure envelope when the request arrived secured. The rule
+    /// lives in [`ServiceCtx::effective_apdu_budget`] alone, so that the
+    /// layer's own responses and the service handlers' cannot disagree.
     fn effective_apdu_budget(&self, access_ctx: AccessContext) -> usize {
-        use zweidraehte_proto::access::SecurityMode;
-        max_outgoing_msg_len(self.state.max_apdu_length(), access_ctx.security != SecurityMode::Plain)
+        ServiceCtx::new(self.state, self.lctx, access_ctx).effective_apdu_budget()
     }
 
     /// Access the unified device state.
