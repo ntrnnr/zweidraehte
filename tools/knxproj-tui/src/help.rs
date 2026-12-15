@@ -18,6 +18,7 @@ pub const KEY_GROUPS: &[KeyGroup] = &[
             ("Tab / Shift+Tab", "next / previous pane"),
             ("Ctrl+arrows", "resize the focused pane"),
             ("e", "save the project"),
+            ("Ctrl+R", "reload project.knx after an edit outside the editor (twice to discard unsaved edits)"),
             ("a / +", "add a device from the package catalogue"),
             ("p", "program: the selected device, or every affected one"),
             ("A", "program every affected device"),

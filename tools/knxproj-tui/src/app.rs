@@ -426,6 +426,12 @@ pub struct LoadedProjectDevice {
 /// Transient navigation, focus, selection, scrolling, and popup state.
 pub struct NavigationState {
     pending_project_device: Option<ProjectDeviceId>,
+    /// The saved project is to be read again and the open device reopened
+    /// from it; `main.rs` loads the product.
+    pending_project_reload: bool,
+    /// A reload was asked for while the editor held unsaved edits; the next
+    /// request discards them. Any other key withdraws it.
+    project_reload_armed: bool,
     package_catalog: Option<PackageCatalogView<PackageCatalogSelector>>,
     project_overview: Option<ProjectOverview>,
     key_editor: Option<ProjectKeyEditor>,
@@ -489,6 +495,8 @@ impl App {
             project: ProjectEditor::default(),
             navigation: NavigationState {
                 pending_project_device: None,
+                pending_project_reload: false,
+                project_reload_armed: false,
                 package_catalog: None,
                 project_overview: None,
                 key_editor: None,
@@ -569,6 +577,18 @@ impl App {
         let (changed, message) = self.project.poll_status();
         if let Some(message) = message {
             self.navigation.status_message = Some(message);
+        }
+
+        // A calculation fails on a project that was edited outside the
+        // editor. Without edits of its own the editor reads it again by
+        // itself; with them, the failure stays up and offers the reload.
+        if changed
+            && self.startup_status_failed()
+            && self.project.saved_source_changed()
+            && !self.project.has_unsaved_edits(self.product.view())
+        {
+            self.project.dismiss_status();
+            self.navigation.pending_project_reload = true;
         }
 
         changed
@@ -1937,6 +1957,44 @@ impl App {
         self.refresh_project_navigation()?;
         self.start_startup_status_refresh();
         Ok(())
+    }
+
+    /// Ask to read the saved project again, after it was changed outside
+    /// the editor. Unsaved edits would be lost, so with them the first
+    /// request only says so and the second one reloads.
+    pub fn request_project_reload(&mut self) {
+        if self.authored_project().is_none() {
+            self.navigation.status_message = Some("No project is open to reload".into());
+
+            return;
+        }
+
+        if !self.navigation.project_reload_armed && self.project.has_unsaved_edits(self.product.view()) {
+            self.navigation.project_reload_armed = true;
+            self.navigation.status_message =
+                Some("The editor holds unsaved edits; press Ctrl+R again to discard them and reload".into());
+
+            return;
+        }
+
+        self.navigation.project_reload_armed = false;
+        self.navigation.pending_project_reload = true;
+    }
+
+    /// Withdraw a reload that waits for its confirmation.
+    pub fn disarm_project_reload(&mut self) {
+        self.navigation.project_reload_armed = false;
+    }
+
+    pub fn take_pending_project_reload(&mut self) -> bool {
+        std::mem::take(&mut self.navigation.pending_project_reload)
+    }
+
+    /// Replace the editor's project with `loaded`, read again from disk.
+    /// Whatever the draft held is gone.
+    pub fn reload_project_device(&mut self, loaded: LoadedProjectDevice) {
+        self.project.discard_draft();
+        self.open_project_device(loaded);
     }
 
     pub fn take_pending_project_device(&mut self) -> Option<ProjectDeviceId> {
@@ -4402,6 +4460,67 @@ mod project_editor_tests {
         assert!(!app.startup_status_active());
         assert_eq!(app.project_programming_status(&button), Some(DeviceProgrammingStatus::NONE));
         assert_eq!(app.project_programming_status(&relay), Some(DeviceProgrammingStatus::NONE));
+    }
+
+    #[test]
+    fn a_project_edited_outside_is_reloaded_by_itself_only_without_unsaved_edits() {
+        let (_directory, mut app, _) = app_with_project();
+        let path = app.project.context().expect("context").path.clone();
+
+        // The fixture's product has none of the project's object links;
+        // the save makes the project what the editor shows.
+        app.save_project().expect("the project saves");
+        app.project.invalidate();
+
+        assert!(!app.project.has_unsaved_edits(app.product.view()), "a project just saved has no edits");
+
+        // A calculation that fails on an unchanged project is only shown.
+        let fail = |app: &mut App| {
+            let tx = status_worker(app);
+            tx.send(crate::status::StatusRefreshMsg::Done {
+                generation: app.project.generation(),
+                result: Err("project status inputs changed; reload before comparing programming state".into()),
+            })
+            .expect("result is delivered");
+            app.poll_startup_status();
+        };
+        fail(&mut app);
+
+        assert!(app.startup_status_failed());
+        assert!(!app.take_pending_project_reload());
+
+        // Edited outside, the project is read again by itself.
+        let source = fs::read_to_string(&path).expect("project reads");
+        fs::write(&path, format!("{source}\n# edited outside the editor\n")).expect("project writes");
+        fail(&mut app);
+
+        assert!(!app.startup_status_failed(), "the failure gives way to the reload");
+        assert!(app.take_pending_project_reload());
+
+        // With an edit of its own, the editor keeps the failure up and
+        // asks before it discards the edit.
+        app.project.set_language(Some("en-US")).expect("language changes the draft");
+
+        assert!(app.project.has_unsaved_edits(app.product.view()));
+
+        fail(&mut app);
+
+        assert!(app.startup_status_failed());
+        assert!(!app.take_pending_project_reload());
+
+        app.dismiss_startup_status();
+        app.request_project_reload();
+
+        assert!(!app.take_pending_project_reload(), "the first request asks");
+
+        app.disarm_project_reload();
+        app.request_project_reload();
+
+        assert!(!app.take_pending_project_reload(), "a withdrawn request asks again");
+
+        app.request_project_reload();
+
+        assert!(app.take_pending_project_reload(), "the second request reloads");
     }
 
     #[test]

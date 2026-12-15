@@ -198,6 +198,52 @@ impl ProjectEditor {
         crate::status::spawn(job, tx);
     }
 
+    /// Whether `project.knx` on disk is no longer the saved base the editor
+    /// started its draft from: it was edited outside the editor. A file
+    /// that cannot be read says nothing here; the next save or status
+    /// calculation reports it.
+    pub(super) fn saved_source_changed(&self) -> bool {
+        let Some(context) = &self.context else { return false };
+        let Some(original) = &context.original_source else { return false };
+
+        std::fs::read_to_string(&context.path).is_ok_and(|source| source != *original)
+    }
+
+    /// Whether the editor holds edits that its saved base does not have:
+    /// the open device's settings, a topology edit, a net policy or a
+    /// deleted device. A draft that cannot be rendered counts as edited,
+    /// so that nothing is discarded without being asked.
+    ///
+    /// Edits other than the open device's are already in the draft source.
+    /// The open device's settings are compared as the model they render to,
+    /// not as text: the renderer lays a device block out in its own way, so
+    /// a hand-written block that renders unchanged still reads differently.
+    pub(super) fn has_unsaved_edits(&self, product: &ProductView) -> bool {
+        let Some(context) = &self.context else { return false };
+        let Some(project) = &context.authored else { return false };
+
+        if Some(project.source()) != context.original_source.as_deref()
+            || !self.forget.is_empty()
+            || !self.net_policy_overrides.is_empty()
+        {
+            return true;
+        }
+
+        let rendered = self.draft(product).and_then(|draft| {
+            let source = project.render_device_update(&draft).map_err(|error| error.to_string())?;
+            project.reparse(source).map_err(|error| error.to_string())
+        });
+
+        rendered.map_or(true, |rendered| rendered.devices != project.devices || rendered.nets != project.nets)
+    }
+
+    /// Forget what belongs to the draft beyond the context, before the
+    /// context is replaced by the saved project.
+    pub(super) fn discard_draft(&mut self) {
+        self.forget.clear();
+        self.net_policy_overrides.clear();
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.snapshot = None;
         self.procedure = None;

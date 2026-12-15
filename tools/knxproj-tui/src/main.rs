@@ -668,6 +668,42 @@ fn switch_project_device(app: &mut App, device: ProjectDeviceId) -> Result<(), S
     Ok(())
 }
 
+/// Read the saved project again and reopen the open device from it, or the
+/// project's first device when the saved project no longer has it.
+fn reload_project(app: &mut App) -> Result<String, String> {
+    let path = app.project_path().ok_or("no project is open")?.to_path_buf();
+    let open = app.current_project_device().cloned();
+    let store = zweidraehte_project::ProjectStore::open(&path).map_err(|error| error.to_string())?;
+    let authored = store.authored().clone();
+    let device = open
+        .filter(|device| authored.devices.contains_key(device))
+        .or_else(|| authored.devices.keys().next().cloned())
+        .ok_or("the saved project has no device")?;
+    let context = ProjectContext {
+        path: path.clone(),
+        device: device.clone(),
+        original_source: Some(authored.source().to_owned()),
+        authored: Some(authored),
+    };
+    let loaded = load_project_editor(context, &device, None, app.master_data_override())
+        .map_err(|error| error_message(&*error))?;
+    app.reload_project_device(loaded);
+
+    Ok(format!("Reloaded {}", path.display()))
+}
+
+/// Carry out a reload the editor asked for, by a key or by itself.
+fn apply_pending_reload(app: &mut App) {
+    if !app.take_pending_project_reload() {
+        return;
+    }
+
+    match reload_project(app) {
+        Ok(done) => app.set_status_message(done),
+        Err(error) => app.set_status_message(format!("Cannot reload the project: {error}")),
+    }
+}
+
 fn run_tui(mut app: App) -> io::Result<()> {
     // Setup terminal
     enable_raw_mode()?;
@@ -703,6 +739,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
 
     loop {
         needs_redraw |= app.poll_startup_status();
+        apply_pending_reload(app);
         app.poll_download();
         needs_redraw |= app.operations_mut().poll_interface_search();
         needs_redraw |= app.poll_status_message();
@@ -732,6 +769,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     handle_key(app, key.code, key.modifiers);
+                    apply_pending_reload(app);
 
                     if let Some(device) = app.take_pending_project_device()
                         && let Err(error) = switch_project_device(app, device)
@@ -774,11 +812,26 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
 }
 
 fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+    let reload = code == KeyCode::Char('r') && modifiers.contains(KeyModifiers::CONTROL);
+
+    // A reload that waits for its confirmation is confirmed by the same
+    // key and by nothing else.
+    if !reload {
+        app.disarm_project_reload();
+    }
+
     // Startup comparison owns the keyboard. It is read-only and normally
     // closes itself; a failure remains visible until acknowledged.
     if app.startup_status_active() {
         if app.startup_status_failed() && matches!(code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) {
             app.dismiss_startup_status();
+        }
+
+        // The failure is often a project edited outside the editor. The
+        // dialog closes so that a request for confirmation can be read.
+        if app.startup_status_failed() && (code == KeyCode::Char('r') || reload) {
+            app.dismiss_startup_status();
+            app.request_project_reload();
         }
 
         return;
@@ -1048,6 +1101,12 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
 
     // Check if we're in edit mode
     let in_edit_mode = app.is_editing();
+
+    if !in_edit_mode && reload {
+        app.request_project_reload();
+
+        return;
+    }
 
     if !in_edit_mode && modifiers.contains(KeyModifiers::CONTROL) {
         match code {

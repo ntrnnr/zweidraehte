@@ -2835,7 +2835,9 @@ fn render_startup_status_popup(frame: &mut Frame, app: &App) {
             chunks[0],
         );
         frame.render_widget(
-            Paragraph::new("Enter / Esc: close").alignment(Alignment::Center).style(Style::default().fg(Color::Gray)),
+            Paragraph::new("Enter / Esc: close · r: reload the project")
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(Color::Gray)),
             chunks[1],
         );
         return;

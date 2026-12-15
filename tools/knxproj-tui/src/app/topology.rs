@@ -275,6 +275,11 @@ impl App {
     }
 
     /// The device open in the editor.
+    /// The path of the open project; a standalone product has none.
+    pub fn project_path(&self) -> Option<&std::path::Path> {
+        self.project.context().filter(|context| context.authored.is_some()).map(|context| context.path.as_path())
+    }
+
     pub fn current_project_device(&self) -> Option<&ProjectDeviceId> {
         self.project.context().map(|context| &context.device)
     }
