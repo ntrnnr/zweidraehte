@@ -30,6 +30,11 @@ pub enum BusError {
     #[error("request timed out")]
     Timeout,
 
+    /// A plain connection went unanswered by a server that takes the
+    /// service only secured, as its extended search answer says.
+    #[error("{addr} takes {service} only secured and does not answer a plain connection; open a secure one")]
+    PlainConnectionToSecuredService { addr: SocketAddrV4, service: &'static str },
+
     #[error("tunnel ACK timeout after retransmission")]
     AckTimeout,
 

@@ -13,10 +13,16 @@
 //!    a tunnel through it reaches its own management, as the management
 //!    user where its tunnelling is secured.
 //! 2. The project interface with the fewest couplers between it and the
-//!    device, tunnelled into securely where the project secures its
-//!    tunnelling.
+//!    device, tunnelled into securely where its tunnelling is secured.
 //! 3. A server the project does not know, plainly, and only where its own
 //!    individual address puts it on the device's line or a line above.
+//!    One that secures its tunnelling is passed over: nothing gives its
+//!    credentials.
+//!
+//! An interface's tunnelling is secured where the project secures it or
+//! where the server says so in its answer to the search. A server answers
+//! no plain tunnel to a secured service, so its own word wins over a
+//! project that has not caught up with it.
 //!
 //! A server found more than once (on several networks) is the same
 //! candidate; the first of its answers is taken.
@@ -113,6 +119,7 @@ pub fn choose_interface(
 
         let segment = match project_device {
             Some(device) => Some(device.segment_ref()),
+            None if reports_secured_tunnelling(interface) => None,
             None => interface
                 .individual_address
                 .and_then(|address| project.segments_at(address).candidates.first().copied()),
@@ -165,11 +172,12 @@ pub fn choose_interface(
     };
 
     let project_interface = &project.devices[interface];
-    let secure = project_interface
-        .ip
-        .as_ref()
-        .and_then(|ip| ip.security.as_ref())
-        .is_some_and(|security| security.tunnelling == IpServiceSecurity::Secure);
+    let secure = reports_secured_tunnelling(best.found)
+        || project_interface
+            .ip
+            .as_ref()
+            .and_then(|ip| ip.security.as_ref())
+            .is_some_and(|security| security.tunnelling == IpServiceSecurity::Secure);
 
     let target = if secure {
         // The interface's own address opens the tunnel as its management
@@ -193,6 +201,11 @@ pub fn choose_interface(
         target,
         interface: ChosenInterface::Project { device: interface.clone(), server: best.server, secure },
     })
+}
+
+/// Whether the server says it takes tunnelling only secured.
+fn reports_secured_tunnelling(interface: &FoundInterface) -> bool {
+    matches!(interface.access, InterfaceAccess::Ip { secured, .. } if secured.tunnelling)
 }
 
 /// Choose one interface that reaches every one of `devices`. Devices that

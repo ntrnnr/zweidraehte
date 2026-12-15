@@ -45,6 +45,7 @@ fn server(last: u8, address: IndividualAddress, serial: Option<[u8; 6]>) -> Foun
         tunnelling: true,
         routing: None,
         device_management: None,
+        secured: Default::default(),
     });
     found.individual_address = Some(address);
     found.serial_number = serial;
@@ -129,6 +130,27 @@ fn a_secured_interface_needs_its_credentials() {
 
     assert!(matches!(choice.target, BusTarget::IpSecureTunnel(_)));
     assert!(matches!(choice.interface, ChosenInterface::Project { secure: true, .. }));
+}
+
+/// A server that says it secures its tunnelling is tunnelled into
+/// securely although the project calls it plain; one the project does not
+/// know is passed over, as nothing gives its credentials.
+#[test]
+fn a_server_that_secures_its_tunnelling_is_never_tunnelled_into_plainly() {
+    let project = project("plain");
+    let secured = |mut found: FoundInterface| {
+        let InterfaceAccess::Ip { secured, .. } = &mut found.access else { panic!("a KNXnet/IP server") };
+        secured.tunnelling = true;
+
+        found
+    };
+
+    let missing = choose_interface(&project, &device("main_button"), &[secured(main_server())], None);
+    assert!(matches!(missing, Err(InterfaceChoiceError::Credentials { .. })), "{missing:?}");
+
+    let foreign = [secured(server(9, IndividualAddress::new(1, 1, 250), None))];
+    let passed_over = choose_interface(&project, &device("floor_button"), &foreign, None);
+    assert_eq!(passed_over.err(), Some(InterfaceChoiceError::NoInterface(device("floor_button"))));
 }
 
 /// A batch runs over one interface; devices that need different ones are

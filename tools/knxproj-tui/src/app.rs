@@ -2789,7 +2789,35 @@ impl App {
         let Some(found) = self.operations.interface_menu.as_ref().and_then(|menu| menu.highlighted()).cloned() else {
             return;
         };
-        let Some(target) = found.target() else {
+
+        // A server that takes only secure tunnels does not answer a plain
+        // one: it is opened as its management user, with the password the
+        // keyring or the project holds for it.
+        let secured_tunnel = match found.access {
+            zweidraehte_client::InterfaceAccess::Ip { control, tunnelling: true, secured, .. }
+                if secured.tunnelling =>
+            {
+                Some(control)
+            }
+            _ => None,
+        };
+
+        let target = if let Some(server) = secured_tunnel {
+            let secure = self.secure_credentials(&found, |keyring, address| {
+                zweidraehte_client::SecureTunnelTarget::from_keyring(server, keyring, address)
+            });
+
+            match secure {
+                Ok(secure) => zweidraehte_client::BusTarget::IpSecureTunnel(secure),
+                Err(error) => {
+                    self.navigation.status_message = Some(format!("This interface takes only secure tunnels: {error}"));
+
+                    return;
+                }
+            }
+        } else if let Some(target) = found.target() {
+            target
+        } else {
             self.navigation.status_message =
                 Some("This interface only routes: start the TUI with --routing and an address of its own".into());
 
@@ -2815,28 +2843,37 @@ impl App {
         let Some(found) = self.operations.interface_menu.as_ref().and_then(|menu| menu.highlighted()).cloned() else {
             return;
         };
-        let Some(mut target) = found.device_management_target() else {
-            self.navigation.status_message = Some("This interface offers no device management to load over".into());
+        let (server, secured) = match found.access {
+            zweidraehte_client::InterfaceAccess::Ip { control, device_management: Some(version), secured, .. }
+                if version >= 2 =>
+            {
+                (control, secured.device_management)
+            }
+            _ => {
+                self.navigation.status_message = Some("This interface offers no device management to load over".into());
 
-            return;
+                return;
+            }
         };
 
-        if let (zweidraehte_client::BusTarget::IpDeviceManagement(plain), Some(address), Some(context)) =
-            (&target, found.individual_address, &self.operations.download_context)
-        {
-            let server = plain.server();
+        let secure = self.secure_credentials(&found, |keyring, address| {
+            zweidraehte_client::SecureTunnelTarget::device_management_from_keyring(server, keyring, address)
+        });
 
-            // A keyring that cannot be read is no reason to refuse the
-            // plain connection: the device says when it wants a secure one.
-            if let Ok(Some(keyring)) = context.security.load_keyring()
-                && let Ok(secure) =
-                    zweidraehte_client::SecureTunnelTarget::device_management_from_keyring(server, &keyring, address)
-            {
-                target = zweidraehte_client::BusTarget::IpDeviceManagement(
-                    zweidraehte_client::DeviceManagementTarget::Secure(secure),
-                );
+        // A device that does not secure its management is still reached
+        // securely where its password is known. Without one, the plain
+        // connection is no reason to refuse; a secured device cannot be
+        // reached without it.
+        let target = match (secure, secured) {
+            (Ok(secure), _) => zweidraehte_client::DeviceManagementTarget::Secure(secure),
+            (Err(_), false) => zweidraehte_client::DeviceManagementTarget::Plain(server),
+            (Err(error), true) => {
+                self.navigation.status_message = Some(format!("This interface secures its management: {error}"));
+
+                return;
             }
-        }
+        };
+        let target = zweidraehte_client::BusTarget::IpDeviceManagement(target);
 
         let label = crate::download::target_label(&target);
 
@@ -2846,6 +2883,33 @@ impl App {
 
         self.operations.interface_menu = None;
         self.navigation.status_message = Some(format!("Interface: {label}"));
+    }
+
+    /// The secure connection `credentials` makes to the found KNXnet/IP
+    /// device from the keyring the TUI was started with, or else from the
+    /// project's own keys, as `export-keyring` would write them.
+    fn secure_credentials<E: std::fmt::Display>(
+        &self,
+        found: &zweidraehte_client::FoundInterface,
+        credentials: impl FnOnce(
+            &zweidraehte_client::security::Keyring,
+            zweidraehte_client::IndividualAddress,
+        ) -> Result<zweidraehte_client::SecureTunnelTarget, E>,
+    ) -> Result<zweidraehte_client::SecureTunnelTarget, String> {
+        let address = found.individual_address.ok_or("the interface did not say its address")?;
+        let context = self.operations.download_context.as_ref().ok_or("no project is open")?;
+
+        let keyring = match context.security.keyring_path() {
+            Some(_) => context.security.load_keyring().map_err(|error| error.to_string())?,
+            None => {
+                let path = self.project_path().ok_or("no project is open")?;
+                let store = zweidraehte_project::ProjectStore::open(path).map_err(|error| error.to_string())?;
+                Some(zweidraehte_commissioning::project_keyring(&store).map_err(|error| error.to_string())?)
+            }
+        };
+        let keyring = keyring.ok_or("no keyring holds its password")?;
+
+        credentials(&keyring, address).map_err(|error| error.to_string())
     }
 
     /// The interface in use, as the chooser names it. `None` where no
@@ -5393,6 +5457,63 @@ mod project_editor_tests {
     }
 
     #[test]
+    fn a_secured_tunnel_is_opened_with_its_password_or_not_at_all() {
+        use crate::app::InterfaceMenu;
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        use zweidraehte_client::{FoundInterface, InterfaceAccess, SecuredServices};
+
+        /// The security arguments of a command line that names none.
+        #[derive(clap::Parser)]
+        struct NoArguments {
+            #[command(flatten)]
+            security: zweidraehte_client::cli::SecurityArgs,
+        }
+        use clap::Parser as _;
+
+        let (_directory, mut app, _) = app_with_project();
+        app.operations.download_context = Some(DownloadContext {
+            target: InterfaceSelection::Automatic,
+            master_data: None,
+            security: NoArguments::parse_from(["tui"]).security,
+        });
+
+        let control = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
+        let mut secured = SecuredServices::default();
+        secured.tunnelling = true;
+        let mut tunnel = FoundInterface::new("Secure line", InterfaceAccess::Ip {
+            control,
+            tunnelling: true,
+            routing: None,
+            device_management: None,
+            secured,
+        });
+        tunnel.individual_address = Some(zweidraehte_client::IndividualAddress::new(1, 1, 0));
+
+        assert_eq!(
+            crate::download::interface_label(&tunnel),
+            "Secure line 1.1.0 — KNX/IP secure tunnel 192.168.1.20:3671"
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.operations.interface_menu = Some(InterfaceMenu::new(rx));
+        tx.send(crate::download::InterfaceSearch { found: vec![tunnel], errors: Vec::new() })
+            .expect("the chooser listens");
+        app.operations.poll_interface_search();
+        app.operations.move_interface_selection(1);
+
+        // The project holds no password for it, and a plain tunnel would go
+        // unanswered: it is not taken, and the reason is said.
+        app.confirm_interface();
+
+        assert!(app.operations.interface_menu_active());
+        assert_eq!(app.interface_in_use().as_deref(), Some("automatic"));
+
+        let message = app.navigation.status_message.clone().expect("a reason");
+
+        assert!(message.starts_with("This interface takes only secure tunnels: "), "{message}");
+    }
+
+    #[test]
     fn the_interface_chooser_takes_what_a_search_found_and_uses_the_chosen_one() {
         use crate::app::InterfaceMenu;
         use crate::download::InterfaceSearch;
@@ -5442,12 +5563,14 @@ mod project_editor_tests {
             tunnelling: false,
             routing: Some(Ipv4Addr::new(224, 0, 23, 12)),
             device_management: None,
+            secured: Default::default(),
         });
         let tunnel = FoundInterface::new("Line 1", InterfaceAccess::Ip {
             control,
             tunnelling: true,
             routing: None,
             device_management: None,
+            secured: Default::default(),
         });
         tx.send(InterfaceSearch { found: vec![router, tunnel], errors: vec!["USB: no access".to_owned()] })
             .expect("the chooser listens");
@@ -5495,12 +5618,14 @@ mod project_editor_tests {
             tunnelling: true,
             routing: None,
             device_management: Some(2),
+            secured: Default::default(),
         });
         let tunnel = FoundInterface::new("Line 1", InterfaceAccess::Ip {
             control,
             tunnelling: true,
             routing: None,
             device_management: Some(1),
+            secured: Default::default(),
         });
         tx.send(InterfaceSearch { found: vec![tunnel, managed], errors: Vec::new() }).expect("the chooser listens");
 

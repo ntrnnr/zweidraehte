@@ -90,7 +90,7 @@ pub use connector::{
     BusMedium, BusTarget, ConnectorInfo, DeviceManagementConnector, DeviceManagementTarget, FoundInterface,
     InterfaceAccess, IpRoutingConnector, IpSearch, IpSecureTunnelConnector, IpTunnelConnector, KnxConnector,
     LocalAccess, LocalNetwork, RoutingSecurity, RoutingTarget, SecureCredentials, SecureError, SecureTunnelTarget,
-    find_by_serial, local_networks, search_ip, search_ip_on,
+    SecuredServices, find_by_serial, local_networks, search_ip, search_ip_on,
 };
 #[cfg(feature = "usb")]
 pub use connector::{UsbConnector, UsbSelector};

@@ -5,8 +5,11 @@
 //! endpoint can open it directly.
 //!
 //! ```text
-//! search_ip:   SEARCH_REQUEST to the system setup multicast address
-//!                -> a SEARCH_RESPONSE from each server, until the wait is over
+//! search_ip:   SEARCH_REQUEST and SEARCH_REQUEST_EXTENDED to the system
+//!              setup multicast address
+//!                -> a SEARCH_RESPONSE from each server, and a
+//!                   SEARCH_RESPONSE_EXTENDED from each Core v2 server,
+//!                   until the wait is over
 //!                -> one FoundInterface for each control endpoint
 //! search_usb:  the HID devices of the machine
 //!                -> one FoundInterface for each known KNX interface
@@ -23,8 +26,12 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 use zweidraehte_proto::address::IndividualAddress;
-use zweidraehte_proto::messages::knxip::substructs::{HPAI, KNXMedium, ServiceFamily};
-use zweidraehte_proto::messages::knxip::{SearchRequestBuilder, SearchResponse};
+use zweidraehte_proto::messages::knxip::substructs::{
+    DescriptionInformationBlock, DeviceInformation, HPAI, KNXMedium, ServiceFamily, SupportedService,
+};
+use zweidraehte_proto::messages::knxip::{
+    SearchRequestBuilder, SearchRequestExtendedBuilder, SearchResponse, SearchResponseExtended,
+};
 use zweidraehte_proto::util::packets::{ParseBuffer, SerializablePacket, SerializeBuffer};
 
 use super::ip_routing::{KNXNETIP_PORT, SYSTEM_SETUP_MULTICAST_ADDRESS};
@@ -63,9 +70,42 @@ pub enum InterfaceAccess {
         /// Advertised KNXnet/IP device-management version, if supported. Version 2
         /// can carry the cEMI transport services used by a download (03/08/03 §2.6).
         device_management: Option<u8>,
+        /// The service families the server takes only secured.
+        secured: SecuredServices,
     },
     /// A KNX USB interface, by its USB vendor and product ID.
     Usb { vendor_id: u16, product_id: u16 },
+}
+
+/// The service families a KNXnet/IP server takes only secured, as its
+/// answer to an extended search says (03/08/09 §2.6.2.2). A server that
+/// answers only the plain search secures nothing: KNX IP Secure needs the
+/// extended search of Core v2, and a secured server leaves out of its
+/// plain answer what it secures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SecuredServices {
+    pub tunnelling: bool,
+    pub routing: bool,
+    pub device_management: bool,
+}
+
+impl SecuredServices {
+    /// The families of a Secured service families DIB.
+    fn from_families(families: impl IntoIterator<Item = ServiceFamily>) -> Self {
+        let mut secured = Self::default();
+
+        for family in families {
+            match family {
+                ServiceFamily::Tunneling => secured.tunnelling = true,
+                ServiceFamily::Routing => secured.routing = true,
+                ServiceFamily::DeviceManagement => secured.device_management = true,
+                _ => {}
+            }
+        }
+
+        secured
+    }
 }
 
 impl FoundInterface {
@@ -77,14 +117,16 @@ impl FoundInterface {
 
     /// Construct a tunnel or USB target from this discovery result. A routing-only
     /// server also needs an individual address for the tool, which discovery cannot
-    /// supply. Return `None` for such a server or when USB support is unavailable
-    /// for a USB target.
-    // TODO: a server that takes secure tunnels only is not told apart
-    // from a plain one; the extended search says which services a server
-    // secures.
+    /// supply, and a server that secures tunnelling needs credentials, which a
+    /// keyring supplies ([`SecureTunnelTarget::from_keyring`]). Return `None`
+    /// for such a server or when USB support is unavailable for a USB target.
+    ///
+    /// [`SecureTunnelTarget::from_keyring`]: super::SecureTunnelTarget
     pub fn target(&self) -> Option<BusTarget> {
         match self.access {
-            InterfaceAccess::Ip { control, tunnelling: true, .. } => Some(BusTarget::Ip(control)),
+            InterfaceAccess::Ip { control, tunnelling: true, secured, .. } if !secured.tunnelling => {
+                Some(BusTarget::Ip(control))
+            }
             InterfaceAccess::Ip { .. } => None,
             #[cfg(feature = "usb")]
             InterfaceAccess::Usb { vendor_id, product_id } => {
@@ -98,12 +140,15 @@ impl FoundInterface {
 
 impl FoundInterface {
     /// Construct a plaintext device-management target when the server supports
-    /// version 2. For a device requiring secure management, use
+    /// version 2 and does not secure it. For a device requiring secure
+    /// management, use
     /// [`SecureTunnelTarget::device_management_from_keyring`](super::SecureTunnelTarget)
     /// with its keyring entry.
     pub fn device_management_target(&self) -> Option<BusTarget> {
         match self.access {
-            InterfaceAccess::Ip { control, device_management: Some(version), .. } if version >= 2 => {
+            InterfaceAccess::Ip { control, device_management: Some(version), secured, .. }
+                if version >= 2 && !secured.device_management =>
+            {
                 Some(BusTarget::IpDeviceManagement(super::DeviceManagementTarget::Plain(control)))
             }
             _ => None,
@@ -291,9 +336,15 @@ pub async fn search_ip(search: IpSearch) -> Result<Vec<FoundInterface>> {
         unreachable!("a socket bound to an IPv4 address has one");
     };
 
+    // A Core v2 server answers the extended search as well, and only
+    // there says which services it secures. A server of Core v1 does not
+    // know the extended search and answers the plain one alone.
     socket.send_to(&search_request(endpoint), search.destination).await?;
+    socket.send_to(&search_request_extended(endpoint), search.destination).await?;
 
     let mut found: Vec<FoundInterface> = Vec::new();
+    // Whether each found endpoint was described by an extended answer.
+    let mut extended: Vec<bool> = Vec::new();
     let deadline = Instant::now() + search.wait;
 
     let mut datagram = [0u8; 1024];
@@ -305,16 +356,33 @@ pub async fn search_ip(search: IpSearch) -> Result<Vec<FoundInterface>> {
         let (length, SocketAddr::V4(sender)) = received? else { continue };
 
         // Whatever else arrives on the port is not an answer to a search.
-        let Some(interface) = search_response(&datagram[..length], sender) else { continue };
+        let Some((interface, is_extended)) = search_response(&datagram[..length], sender) else { continue };
 
         // A server that answers on several of its addresses, or twice, is
-        // one interface for each endpoint it names.
-        if !found.iter().any(|known| known.access == interface.access) {
-            found.push(interface);
+        // one interface for each endpoint it names. Of its two answers the
+        // extended one says more, whichever comes first.
+        match found.iter().position(|known| control_endpoint(known) == control_endpoint(&interface)) {
+            Some(index) if is_extended && !extended[index] => {
+                found[index] = interface;
+                extended[index] = true;
+            }
+            Some(_) => {}
+            None => {
+                found.push(interface);
+                extended.push(is_extended);
+            }
         }
     }
 
     Ok(found)
+}
+
+/// The control endpoint a found KNXnet/IP server is reached at.
+fn control_endpoint(interface: &FoundInterface) -> Option<SocketAddrV4> {
+    match interface.access {
+        InterfaceAccess::Ip { control, .. } => Some(control),
+        InterfaceAccess::Usb { .. } => None,
+    }
 }
 
 /// The SEARCH_REQUEST of a client that takes answers at `endpoint`.
@@ -329,23 +397,84 @@ fn search_request(endpoint: SocketAddrV4) -> Vec<u8> {
     octets
 }
 
-/// The interface a SEARCH_RESPONSE from `sender` describes. `None` for a
-/// datagram that is none.
-fn search_response(datagram: &[u8], sender: SocketAddrV4) -> Option<FoundInterface> {
-    let mut slice = datagram;
-    let response = slice.parse::<SearchResponse<&[u8]>>().ok()?;
+/// The SEARCH_REQUEST_EXTENDED of a client that takes answers at
+/// `endpoint`. It carries no search parameter: a server answers it with
+/// its basic descriptions and, where it secures a service, with its
+/// Secured service families (03/08/09 §2.6.2.2), and a parameter that a
+/// server does not know would keep it from answering at all.
+fn search_request_extended(endpoint: SocketAddrV4) -> Vec<u8> {
+    let request = SearchRequestExtendedBuilder::new(HPAI::Ipv4Udp { addr: *endpoint.ip(), port: endpoint.port() }, &[]);
+    let mut octets = vec![0u8; request.bytes_len()];
+    {
+        let mut slice: &mut [u8] = &mut octets;
+        slice.serialize(&request);
+    }
 
+    octets
+}
+
+/// The interface a SEARCH_RESPONSE or SEARCH_RESPONSE_EXTENDED from
+/// `sender` describes, and whether it was the extended one. `None` for a
+/// datagram that is neither, and for an extended answer that leaves out
+/// the device or its services.
+fn search_response(datagram: &[u8], sender: SocketAddrV4) -> Option<(FoundInterface, bool)> {
+    let mut slice = datagram;
+
+    if let Ok(response) = slice.parse::<SearchResponse<&[u8]>>() {
+        let services: Vec<SupportedService> = response.supported_services.iter().collect();
+        let interface = describe(
+            response.control_endpoint,
+            sender,
+            &response.device_hardware,
+            &services,
+            SecuredServices::default(),
+        );
+
+        return Some((interface, false));
+    }
+
+    let mut slice = datagram;
+    let response = slice.parse::<SearchResponseExtended<&[u8]>>().ok()?;
+
+    let mut device = None;
+    let mut services = None;
+    let mut secured = SecuredServices::default();
+
+    for dib in response.description_information_blocks.iter() {
+        match dib {
+            DescriptionInformationBlock::DeviceInformation(information) => device = Some(information),
+            DescriptionInformationBlock::SupportedServiceFamilies(supported) => {
+                services = Some(supported.iter().collect::<Vec<_>>());
+            }
+            DescriptionInformationBlock::SecuredServiceFamilies(families) => {
+                secured = SecuredServices::from_families(families.iter().map(|service| service.family));
+            }
+            _ => {}
+        }
+    }
+
+    Some((describe(response.control_endpoint, sender, &device?, &services?, secured), true))
+}
+
+/// The interface a server describes with `device` and `services`, at the
+/// control endpoint it names or else at `sender`.
+fn describe(
+    control_endpoint: HPAI,
+    sender: SocketAddrV4,
+    device: &DeviceInformation,
+    services: &[SupportedService],
+    secured: SecuredServices,
+) -> FoundInterface {
     // A server behind address translation names no endpoint of its own:
     // it is reached where its answer came from.
-    let control = match response.control_endpoint {
+    let control = match control_endpoint {
         HPAI::Ipv4Udp { addr, port } | HPAI::Ipv4Tcp { addr, port } if !addr.is_unspecified() && port != 0 => {
             SocketAddrV4::new(addr, port)
         }
         _ => sender,
     };
 
-    let device = &response.device_hardware;
-    let offers = |family: ServiceFamily| response.supported_services.iter().any(|service| service.family == family);
+    let offers = |family: ServiceFamily| services.iter().any(|service| service.family == family);
 
     // The name is ISO 8859-1, of which each octet is the character of
     // that number, and ends at its first zero.
@@ -360,7 +489,7 @@ fn search_response(datagram: &[u8], sender: SocketAddrV4) -> Option<FoundInterfa
         _ => None,
     };
 
-    Some(FoundInterface {
+    FoundInterface {
         name: name.trim().to_owned(),
         individual_address: Some(device.individual_address),
         medium,
@@ -369,14 +498,14 @@ fn search_response(datagram: &[u8], sender: SocketAddrV4) -> Option<FoundInterfa
             control,
             tunnelling: offers(ServiceFamily::Tunneling),
             routing: offers(ServiceFamily::Routing).then_some(device.routing_multicast_address),
-            device_management: response
-                .supported_services
+            device_management: services
                 .iter()
                 .filter(|service| service.family == ServiceFamily::DeviceManagement)
                 .map(|service| service.version)
                 .max(),
+            secured,
         },
-    })
+    }
 }
 
 /// The KNXnet/IP device with serial number `serial`, as a search finds it.
@@ -438,17 +567,25 @@ pub async fn search_usb() -> Result<Vec<FoundInterface>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use zweidraehte_proto::messages::knxip::substructs::{DeviceInformation, DeviceStatus, SupportedService};
-    use zweidraehte_proto::messages::knxip::{SearchRequest, SearchResponseBuilder};
+    use zweidraehte_proto::messages::knxip::substructs::{
+        DescriptionInformationBlockBuilder, DeviceStatus, SecuredServiceFamiliesBuilder,
+        SupportedServiceFamiliesBuilder,
+    };
+    use zweidraehte_proto::messages::knxip::{SearchRequest, SearchResponseBuilder, SearchResponseExtendedBuilder};
 
-    /// The SEARCH_RESPONSE of a server at `control` that offers `families`.
-    fn response(control: HPAI, name: &str, families: &[ServiceFamily]) -> Vec<u8> {
+    /// The interface a datagram describes, whichever search it answers.
+    fn answered(datagram: &[u8], sender: SocketAddrV4) -> Option<FoundInterface> {
+        search_response(datagram, sender).map(|(interface, _)| interface)
+    }
+
+    /// The description of a server named `name`.
+    fn device(name: &str) -> DeviceInformation {
         let mut friendly_name = [0u8; 30];
         friendly_name[..name.len()].copy_from_slice(name.as_bytes());
 
-        let device = DeviceInformation {
+        DeviceInformation {
             medium: KNXMedium::TP1,
             device_status: DeviceStatus::None,
             individual_address: IndividualAddress::new(1, 1, 0),
@@ -457,8 +594,12 @@ mod tests {
             routing_multicast_address: SYSTEM_SETUP_MULTICAST_ADDRESS,
             mac_address: Default::default(),
             friendly_name,
-        };
-        let services: Vec<SupportedService> = families
+        }
+    }
+
+    /// `families` in the versions a server offers them.
+    fn services(families: &[ServiceFamily]) -> Vec<SupportedService> {
+        families
             .iter()
             .map(|family| SupportedService {
                 family: *family,
@@ -466,9 +607,48 @@ mod tests {
                 // the cEMI transport layer.
                 version: if *family == ServiceFamily::DeviceManagement { 2 } else { 1 },
             })
-            .collect();
+            .collect()
+    }
 
-        let builder = SearchResponseBuilder::new(control, device, &services);
+    /// The SEARCH_RESPONSE_EXTENDED of a server at `control` that offers
+    /// `families` and secures `secured` of them.
+    pub(in crate::connector) fn extended_response(
+        control: HPAI,
+        name: &str,
+        families: &[ServiceFamily],
+        secured: &[ServiceFamily],
+    ) -> Vec<u8> {
+        let device = device(name);
+        let offered = services(families);
+        let secured = services(secured);
+        let mut dibs = vec![
+            DescriptionInformationBlockBuilder::DeviceInformation(&device),
+            DescriptionInformationBlockBuilder::SupportedServiceFamilies(SupportedServiceFamiliesBuilder::new(
+                &offered,
+            )),
+        ];
+
+        // A server that secures nothing sends no Secured service families.
+        if !secured.is_empty() {
+            dibs.push(DescriptionInformationBlockBuilder::SecuredServiceFamilies(SecuredServiceFamiliesBuilder::new(
+                &secured,
+            )));
+        }
+
+        let builder = SearchResponseExtendedBuilder::new(control, &dibs);
+        let mut octets = vec![0u8; builder.bytes_len()];
+        {
+            let mut slice: &mut [u8] = &mut octets;
+            slice.serialize(&builder);
+        }
+
+        octets
+    }
+
+    /// The SEARCH_RESPONSE of a server at `control` that offers `families`.
+    fn response(control: HPAI, name: &str, families: &[ServiceFamily]) -> Vec<u8> {
+        let services = services(families);
+        let builder = SearchResponseBuilder::new(control, device(name), &services);
         let mut octets = vec![0u8; builder.bytes_len()];
         {
             let mut slice: &mut [u8] = &mut octets;
@@ -482,9 +662,8 @@ mod tests {
     fn an_answer_describes_the_server_and_what_it_offers() {
         let sender = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
         let named = HPAI::Ipv4Udp { addr: Ipv4Addr::new(192, 168, 1, 21), port: 3671 };
-        let found =
-            search_response(&response(named, "Line 1", &[ServiceFamily::Core, ServiceFamily::Tunneling]), sender)
-                .expect("a search response");
+        let found = answered(&response(named, "Line 1", &[ServiceFamily::Core, ServiceFamily::Tunneling]), sender)
+            .expect("a search response");
 
         assert_eq!(found.name, "Line 1");
         assert_eq!(found.individual_address, Some(IndividualAddress::new(1, 1, 0)));
@@ -497,16 +676,15 @@ mod tests {
             control,
             tunnelling: true,
             routing: None,
-            device_management: None
+            device_management: None,
+            secured: SecuredServices::default(),
         });
         assert!(matches!(found.target(), Some(BusTarget::Ip(target)) if target == control));
 
         // A server that offers device management says in which version.
-        let managed = search_response(
-            &response(named, "Router", &[ServiceFamily::Core, ServiceFamily::DeviceManagement]),
-            sender,
-        )
-        .expect("a search response");
+        let managed =
+            answered(&response(named, "Router", &[ServiceFamily::Core, ServiceFamily::DeviceManagement]), sender)
+                .expect("a search response");
 
         assert!(matches!(managed.access, InterfaceAccess::Ip { device_management: Some(2), .. }));
         assert!(matches!(managed.device_management_target(), Some(BusTarget::IpDeviceManagement(_))));
@@ -515,21 +693,103 @@ mod tests {
         // A server behind address translation is reached where it answered
         // from; one that only routes cannot be opened without an address.
         let unnamed = HPAI::Ipv4Udp { addr: Ipv4Addr::UNSPECIFIED, port: 0 };
-        let router =
-            search_response(&response(unnamed, "Router", &[ServiceFamily::Core, ServiceFamily::Routing]), sender)
-                .expect("a search response");
+        let router = answered(&response(unnamed, "Router", &[ServiceFamily::Core, ServiceFamily::Routing]), sender)
+            .expect("a search response");
 
         assert_eq!(router.access, InterfaceAccess::Ip {
             control: sender,
             tunnelling: false,
             routing: Some(SYSTEM_SETUP_MULTICAST_ADDRESS),
-            device_management: None
+            device_management: None,
+            secured: SecuredServices::default(),
         });
         assert!(router.target().is_none());
 
         // Anything else on the port is passed over.
-        assert!(search_response(&search_request(sender), sender).is_none());
-        assert!(search_response(&[], sender).is_none());
+        assert!(answered(&search_request(sender), sender).is_none());
+        assert!(answered(&[], sender).is_none());
+    }
+
+    #[test]
+    fn an_extended_answer_says_which_services_are_secured() {
+        let sender = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
+        let named = HPAI::Ipv4Udp { addr: *sender.ip(), port: sender.port() };
+        let families = [ServiceFamily::Core, ServiceFamily::Tunneling, ServiceFamily::DeviceManagement];
+        let answer = extended_response(named, "Secure line", &families, &[ServiceFamily::Tunneling]);
+        let (found, extended) = search_response(&answer, sender).expect("an extended search response");
+
+        assert!(extended);
+        assert_eq!(found.name, "Secure line");
+
+        let InterfaceAccess::Ip { tunnelling, secured, .. } = found.access else { panic!("a KNXnet/IP server") };
+
+        assert!(tunnelling);
+        assert_eq!(secured, SecuredServices { tunnelling: true, ..SecuredServices::default() });
+
+        // A plain tunnel to it would go unanswered; its management is plain.
+        assert!(found.target().is_none());
+        assert!(matches!(found.device_management_target(), Some(BusTarget::IpDeviceManagement(_))));
+
+        // A server that secures nothing says so by leaving the DIB out.
+        let plain = answered(&extended_response(named, "Line", &families, &[]), sender).expect("an answer");
+
+        assert!(matches!(plain.access, InterfaceAccess::Ip { secured, .. } if secured == SecuredServices::default()));
+        assert!(plain.target().is_some());
+    }
+
+    /// A Core v2 server answers both searches; its extended answer stands,
+    /// whichever arrives first.
+    #[tokio::test]
+    async fn the_extended_answer_of_a_server_stands_for_its_plain_one() {
+        use zweidraehte_proto::messages::knxip::SearchRequestExtended;
+
+        for extended_first in [false, true] {
+            let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("a loopback socket");
+
+            let SocketAddr::V4(at) = server.local_addr().expect("a bound socket") else { panic!("an IPv4 socket") };
+
+            let serving = tokio::spawn(async move {
+                let control = HPAI::Ipv4Udp { addr: *at.ip(), port: at.port() };
+                let families = [ServiceFamily::Core, ServiceFamily::Tunneling];
+                let mut answers = Vec::new();
+
+                for _ in 0..2 {
+                    let mut datagram = [0u8; 64];
+                    let (length, _) = server.recv_from(&mut datagram).await.expect("a request");
+
+                    let mut slice = &datagram[..length];
+                    let (endpoint, answer) = if let Ok(request) = slice.parse::<SearchRequest>() {
+                        (request.discovery_endpoint, response(control, "Secure line", &families))
+                    } else {
+                        let mut slice = &datagram[..length];
+                        let request = slice.parse::<SearchRequestExtended<&[u8]>>().expect("an extended request");
+                        let answer = extended_response(control, "Secure line", &families, &[ServiceFamily::Tunneling]);
+                        (request.discovery_endpoint, answer)
+                    };
+
+                    let HPAI::Ipv4Udp { addr, port } = endpoint else { panic!("a UDP endpoint") };
+                    answers.push((answer, (addr, port)));
+                }
+
+                // The requests came plain first; the answers go in either order.
+                if extended_first {
+                    answers.reverse();
+                }
+
+                for (answer, to) in answers {
+                    server.send_to(&answer, to).await.expect("an answer");
+                }
+            });
+
+            let found = search_ip(IpSearch::new().to(at).waiting(Duration::from_millis(300))).await.expect("a search");
+            serving.await.expect("the server ran");
+
+            assert_eq!(found.len(), 1);
+            assert!(
+                matches!(found[0].access, InterfaceAccess::Ip { secured, .. } if secured.tunnelling),
+                "extended answer first: {extended_first}"
+            );
+        }
     }
 
     /// A search sent to one address finds the server there: the request
@@ -570,7 +830,8 @@ mod tests {
             control: at,
             tunnelling: true,
             routing: None,
-            device_management: None
+            device_management: None,
+            secured: SecuredServices::default(),
         });
     }
 
@@ -583,13 +844,17 @@ mod tests {
         let SocketAddr::V4(at) = server.local_addr().expect("a bound socket") else { panic!("an IPv4 socket") };
 
         let serving = tokio::spawn(async move {
-            // Both searches reach it, and it answers both.
-            for _ in 0..2 {
+            // Both searches reach it, and it answers both plain requests.
+            // Their extended requests go unanswered, as by a Core v1 server.
+            let mut answered = 0;
+
+            while answered < 2 {
                 let mut datagram = [0u8; 64];
                 let (length, _) = server.recv_from(&mut datagram).await.expect("a request");
 
                 let mut slice = &datagram[..length];
-                let request = slice.parse::<SearchRequest>().expect("a search request");
+                let Ok(request) = slice.parse::<SearchRequest>() else { continue };
+                answered += 1;
 
                 let HPAI::Ipv4Udp { addr, port } = request.discovery_endpoint else { panic!("a UDP endpoint") };
 

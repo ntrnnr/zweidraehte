@@ -1896,15 +1896,29 @@ async fn run_interfaces(wait: Duration, from: Option<std::net::Ipv4Addr>) -> Res
 
     for interface in found {
         let access = match interface.access {
-            InterfaceAccess::Ip { control, tunnelling, routing, .. } => {
-                let services = match (tunnelling, routing) {
-                    (true, Some(group)) => format!("tunnelling, routing on {group}"),
-                    (true, None) => "tunnelling".to_owned(),
-                    (false, Some(group)) => format!("routing on {group}"),
-                    (false, None) => "no bus access".to_owned(),
-                };
+            InterfaceAccess::Ip { control, tunnelling, routing, device_management, secured } => {
+                // A secured service takes credentials: a plain connection
+                // to it goes unanswered, so it is named as such.
+                let secure = |is_secured: bool| if is_secured { "secure " } else { "" };
+                let mut services = Vec::new();
 
-                format!("--server={control} ({services})")
+                if tunnelling {
+                    services.push(format!("{}tunnelling", secure(secured.tunnelling)));
+                }
+
+                if let Some(group) = routing {
+                    services.push(format!("{}routing on {group}", secure(secured.routing)));
+                }
+
+                if services.is_empty() {
+                    services.push("no bus access".to_owned());
+                }
+
+                if device_management.is_some_and(|version| version >= 2) {
+                    services.push(format!("{}device management", secure(secured.device_management)));
+                }
+
+                format!("--server={control} ({})", services.join(", "))
             }
             InterfaceAccess::Usb { vendor_id, product_id } => format!("--usb={vendor_id:04X}:{product_id:04X}"),
             _ => "unknown".to_owned(),

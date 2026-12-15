@@ -523,16 +523,21 @@ pub fn interface_label(interface: &zweidraehte_client::FoundInterface) -> String
     use zweidraehte_client::InterfaceAccess;
 
     let access = match &interface.access {
-        InterfaceAccess::Ip { control, tunnelling, routing, device_management } => {
+        InterfaceAccess::Ip { control, tunnelling, routing, device_management, secured } => {
+            // A secured service takes credentials, so it is named as such:
+            // a plain connection to it goes unanswered.
+            let secure = |is_secured: bool| if is_secured { "secure " } else { "" };
             let access = match (tunnelling, routing) {
-                (true, _) => format!("KNX/IP tunnel {control}"),
-                (false, Some(group)) => format!("KNX/IP router {control}, routes on {group}"),
+                (true, _) => format!("KNX/IP {}tunnel {control}", secure(secured.tunnelling)),
+                (false, Some(group)) => {
+                    format!("KNX/IP {}router {control}, routes on {group}", secure(secured.routing))
+                }
                 (false, None) => format!("KNX/IP {control}, no bus access"),
             };
 
             // A device a load can run over directly (`d` in the chooser).
             if device_management.is_some_and(|version| version >= 2) {
-                format!("{access}, device management")
+                format!("{access}, {}device management", secure(secured.device_management))
             } else {
                 access
             }
@@ -1086,6 +1091,7 @@ mod tests {
             tunnelling: true,
             routing: None,
             device_management: None,
+            secured: Default::default(),
         });
         tunnel.individual_address = Some(IndividualAddress::new(1, 1, 0));
         tunnel.medium = Some(BusMedium::Tp1);
@@ -1100,6 +1106,7 @@ mod tests {
             tunnelling: false,
             routing: Some(Ipv4Addr::new(224, 0, 23, 12)),
             device_management: None,
+            secured: Default::default(),
         });
 
         assert_eq!(interface_label(&router), "Router — KNX/IP router 192.168.1.20:3671, routes on 224.0.23.12");
@@ -1112,6 +1119,7 @@ mod tests {
             tunnelling: true,
             routing: None,
             device_management: Some(2),
+            secured: Default::default(),
         });
 
         assert_eq!(interface_label(&managed), "IP router — KNX/IP tunnel 192.168.1.20:3671, device management");

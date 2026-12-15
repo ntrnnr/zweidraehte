@@ -3138,6 +3138,7 @@ mod layout_tests {
             tunnelling: true,
             routing: None,
             device_management: None,
+            secured: Default::default(),
         });
         let usb = FoundInterface::new("Stick", InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120 });
         tx.send(InterfaceSearch { found: vec![tunnel, usb], errors: vec!["USB: no access".to_owned()] })

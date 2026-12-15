@@ -38,6 +38,29 @@ pub struct IpTunnelConnector {
     closed: bool,
 }
 
+/// The service a plain connection of `kind` asked `server` for, where the
+/// server takes it only secured. A server that secures the service ignores
+/// a plain request for it (03/08/09), so the connection times out with no
+/// word of why; its answer to an extended search says why. `None` where it
+/// does not answer that search or does not secure the service.
+async fn secured_service(server: SocketAddrV4, kind: ConnectionKind) -> Option<&'static str> {
+    let search = super::IpSearch::new().to(server).waiting(std::time::Duration::from_secs(1));
+    let found = super::search_ip(search).await.ok()?;
+
+    // Only the server asked answers; it may name another endpoint of its
+    // own than the one it was asked at.
+    let secured = found.iter().find_map(|interface| match interface.access {
+        super::InterfaceAccess::Ip { secured, .. } => Some(secured),
+        super::InterfaceAccess::Usb { .. } => None,
+    })?;
+
+    match kind {
+        ConnectionKind::Tunnel(_) if secured.tunnelling => Some("tunnelling"),
+        ConnectionKind::DeviceManagement if secured.device_management => Some("device management"),
+        _ => None,
+    }
+}
+
 impl IpTunnelConnector {
     /// Open a tunneling connection to a KNX/IP interface.
     pub async fn connect(server: SocketAddrV4) -> Result<(Self, ConnectorInfo)> {
@@ -73,6 +96,12 @@ impl IpTunnelConnector {
         // connect timeout inside the session bounds this loop).
         while opened.is_none() {
             if let Some(err) = connector.fatal {
+                if err == SessionError::ConnectTimeout
+                    && let Some(service) = secured_service(server, kind).await
+                {
+                    return Err(Error::PlainConnectionToSecuredService { addr: server, service });
+                }
+
                 return Err(connector.map_error(err));
             }
 
@@ -256,6 +285,49 @@ pub(crate) mod session;
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    /// A server that takes tunnelling only secured says so to the extended
+    /// search that follows a plain connection it left unanswered.
+    #[tokio::test]
+    async fn a_secured_server_is_named_as_the_cause_of_an_unanswered_connection() {
+        use crate::connector::discovery::tests::extended_response;
+        use zweidraehte_proto::messages::knxip::SearchRequestExtended;
+        use zweidraehte_proto::messages::knxip::substructs::{HPAI, ServiceFamily};
+        use zweidraehte_proto::util::packets::ParseBuffer;
+
+        let families = [ServiceFamily::Core, ServiceFamily::Tunneling, ServiceFamily::DeviceManagement];
+
+        for (secured, kind, cause) in [
+            (&[ServiceFamily::Tunneling][..], ConnectionKind::Tunnel(None), Some("tunnelling")),
+            (&[ServiceFamily::Tunneling][..], ConnectionKind::DeviceManagement, None),
+            (&[][..], ConnectionKind::Tunnel(None), None),
+        ] {
+            let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("a loopback socket");
+
+            let SocketAddr::V4(at) = server.local_addr().expect("a bound socket") else { panic!("an IPv4 socket") };
+
+            let answer =
+                extended_response(HPAI::Ipv4Udp { addr: *at.ip(), port: at.port() }, "Line", &families, secured);
+            let serving = tokio::spawn(async move {
+                // The plain search goes unanswered here; the extended one
+                // is answered.
+                loop {
+                    let mut datagram = [0u8; 64];
+                    let (length, _) = server.recv_from(&mut datagram).await.expect("a request");
+
+                    let mut slice = &datagram[..length];
+                    let Ok(request) = slice.parse::<SearchRequestExtended<&[u8]>>() else { continue };
+                    let HPAI::Ipv4Udp { addr, port } = request.discovery_endpoint else { panic!("a UDP endpoint") };
+                    server.send_to(&answer, (addr, port)).await.expect("an answer");
+
+                    break;
+                }
+            });
+
+            assert_eq!(secured_service(at, kind).await, cause, "{secured:?}, {kind:?}");
+            serving.await.expect("the server ran");
+        }
+    }
 
     #[test]
     fn provenance_preserves_negotiated_and_nat_endpoints() {

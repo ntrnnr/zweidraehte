@@ -29,7 +29,8 @@ mod usb;
 #[cfg(feature = "usb")]
 pub use discovery::search_usb;
 pub use discovery::{
-    FoundInterface, InterfaceAccess, IpSearch, LocalNetwork, find_by_serial, local_networks, search_ip, search_ip_on,
+    FoundInterface, InterfaceAccess, IpSearch, LocalNetwork, SecuredServices, find_by_serial, local_networks,
+    search_ip, search_ip_on,
 };
 pub use ip_device_management::{DeviceManagementConnector, DeviceManagementTarget};
 #[cfg(feature = "keyring")]
