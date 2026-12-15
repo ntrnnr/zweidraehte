@@ -1452,7 +1452,7 @@ async fn run_programming(
         println!("{}: {} {}", completed.id, operation_completed(operation), completed.options);
 
         for warning in &completed.warnings {
-            eprintln!("warning: {}: {warning:?}", completed.id);
+            eprintln!("warning: {}: {warning}", completed.id);
         }
     }
 

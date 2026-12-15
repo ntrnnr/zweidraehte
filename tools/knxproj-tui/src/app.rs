@@ -4257,6 +4257,39 @@ mod project_editor_tests {
     }
 
     #[test]
+    fn the_result_lists_the_load_warnings_of_every_device_reached() {
+        use zweidraehte_commissioning::{
+            ProjectBatchFailure, ProjectBatchFailureStage, ProjectBatchReport, ProjectDeviceReport, ProjectTask,
+        };
+        use zweidraehte_download::LoadWarning;
+
+        let (_directory, mut app, button) = app_with_project();
+        let project_path = app.project.context().expect("context").path.clone();
+        let (tx, receiver) = std::sync::mpsc::channel();
+        let (control, _) = tokio::sync::mpsc::unbounded_channel();
+        app.operations.start(DeviceOperation::Programming, receiver, control);
+
+        // The device programmed before the failure keeps its warning.
+        let mut reached = ProjectDeviceReport::new(button.clone(), ProjectTask::Update);
+        reached.warnings = vec![LoadWarning::LockingFailed { level: 2 }];
+        let mut report = ProjectBatchReport::default();
+        report.devices.push(reached);
+        let failure = ProjectBatchFailure::new(ProjectBatchFailureStage::Programming, report);
+        tx.send(crate::download::DownloadMsg::Done(Ok(crate::download::DownloadOutcome {
+            project_path,
+            summary: String::new(),
+            execution: Err(ProjectError::ProjectBatch(Box::new(failure))),
+            status_scope: BTreeSet::new(),
+        })))
+        .expect("send worker outcome");
+        app.poll_download();
+
+        assert_eq!(app.operations.download().expect("download").warnings(), [
+            "button: setting the access key of level 2 failed; the device stays unlocked at that level"
+        ]);
+    }
+
+    #[test]
     fn download_completion_retains_typed_failure_and_ignores_another_projects_serials() {
         use zweidraehte_commissioning::{ProjectBatchFailure, ProjectBatchFailureStage, ProjectBatchReport};
 

@@ -2635,7 +2635,7 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
             Err(error) => (error.as_str(), Style::default().fg(Color::Red)),
         };
 
-        render_download_result(frame, chunks[0], message, style, download.result_scroll)
+        render_download_result(frame, chunks[0], message, style, &download.warnings(), download.result_scroll)
     } else {
         // While running, retain as many completed tasks as fit above the
         // current task and the optional programming-button prompt.
@@ -2879,9 +2879,22 @@ fn render_download_result(
     area: Rect,
     message: &str,
     style: Style,
+    warnings: &[String],
     requested_scroll: u16,
 ) -> (u16, u16) {
-    let lines = download_result_lines(message, area.width, style);
+    let mut lines = download_result_lines(message, area.width, style);
+
+    // A load warning says the device was left otherwise than the project
+    // asks, so it follows the result itself, after an empty row.
+    if !warnings.is_empty() {
+        let warning = Style::default().fg(Color::Yellow);
+        lines.push(Line::default());
+
+        for text in warnings {
+            lines.extend(download_result_lines(&format!("⚠ {text}"), area.width, warning));
+        }
+    }
+
     let maximum = lines.len().saturating_sub(area.height as usize).min(u16::MAX as usize) as u16;
     let scroll = requested_scroll.min(maximum);
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), area);
@@ -3334,7 +3347,7 @@ mod layout_tests {
         let mut initial_scroll = (0, 0);
         terminal
             .draw(|frame| {
-                initial_scroll = render_download_result(frame, frame.area(), &message, Style::default(), 0);
+                initial_scroll = render_download_result(frame, frame.area(), &message, Style::default(), &[], 0);
             })
             .expect("initial result renders");
         let initial = rendered_text(&terminal);
@@ -3347,7 +3360,7 @@ mod layout_tests {
         let mut final_scroll = (0, 0);
         terminal
             .draw(|frame| {
-                final_scroll = render_download_result(frame, frame.area(), &message, Style::default(), u16::MAX);
+                final_scroll = render_download_result(frame, frame.area(), &message, Style::default(), &[], u16::MAX);
             })
             .expect("scrolled result renders");
         let tail = rendered_text(&terminal);

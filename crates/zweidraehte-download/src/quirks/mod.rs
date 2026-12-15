@@ -100,6 +100,42 @@ pub enum Quirk {
     RoutingLengthOverstated { reported: u16, passes: u16 },
 }
 
+/// What a quirk made the task do, in a sentence fragment that follows
+/// "the load …" in a warning.
+impl core::fmt::Display for Quirk {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::StandardMemoryAfterFailedExtended => {
+                f.write_str("used the standard memory services after an extended one failed")
+            }
+            Self::ManufacturerStandsFor { manufacturer } => {
+                write!(f, "took the manufacturer the device reports for {manufacturer:04X}")
+            }
+            Self::NeverReadSerialNumber => f.write_str("did not read the serial number"),
+            Self::KeepControlsOfEveryLoadStateMachine => {
+                f.write_str("kept the load procedure's controls of every load state machine")
+            }
+            Self::KeepObjectPointerMasks => f.write_str("kept the group object table's own pointer bits"),
+            Self::MarkOnlyUsedBitsValid => f.write_str("wrote only the bits of each parameter's field"),
+            Self::StaticGroupCommunicationTables => {
+                f.write_str("placed the group address and association tables at their fixed places")
+            }
+            Self::QuietAfterRestart { milliseconds } => {
+                write!(f, "left the device alone for {milliseconds} ms after its restart")
+            }
+            Self::AccessKeyOctetsReversed => f.write_str("tried the access key with its octets reversed"),
+            Self::MasterResetAsApplicationFunction => {
+                f.write_str("sent the master reset as a function of the first application object")
+            }
+            Self::ShortMemoryServices => f.write_str("carried at most 12 octets in each memory service"),
+            Self::UnacknowledgedFramesAccepted => f.write_str("took unacknowledged frames as sent"),
+            Self::RoutingLengthOverstated { reported, passes } => {
+                write!(f, "took a coupler's routing APDU length of {reported} octets as {passes}")
+            }
+        }
+    }
+}
+
 // ================================================================================
 // Matching
 // ================================================================================

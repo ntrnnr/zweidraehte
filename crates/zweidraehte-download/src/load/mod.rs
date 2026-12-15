@@ -382,6 +382,30 @@ pub enum LoadWarning {
     DeviceAuthenticationCodeKept,
 }
 
+impl core::fmt::Display for LoadWarning {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::UnassignedSecondApplicationLoaded => {
+                f.write_str("the device has a second application loaded, although the project configures none")
+            }
+            Self::UnassignedSecondApplicationState { state } => {
+                write!(f, "the unconfigured second application is in load state {state:02X}h but identifies no program")
+            }
+            Self::LockingFailed { level } => {
+                write!(f, "setting the access key of level {level} failed; the device stays unlocked at that level")
+            }
+            Self::QuirkApplied(quirk) => write!(f, "a quirk of this device: the load {quirk}"),
+            Self::LocalNetworkConfigurationRefused => f.write_str(
+                "the interface refused the address or RF domain it was to take; the address is not recorded as loaded",
+            ),
+            Self::DeviceAuthenticationCodeKept => f.write_str(
+                "IP Secure was reset without the device's FDSK, so the device authentication code was kept; \
+                 write it with the FDSK once the project has that",
+            ),
+        }
+    }
+}
+
 /// Why a load stopped.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]

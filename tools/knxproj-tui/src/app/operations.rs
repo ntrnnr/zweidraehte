@@ -68,6 +68,25 @@ pub struct DownloadUi {
     control: tokio::sync::mpsc::UnboundedSender<crate::download::DownloadControl>,
 }
 
+impl DownloadUi {
+    /// What the operation did against the wishes of the project on each
+    /// device it reached, one line per warning, also after a failure: a
+    /// device programmed before the failing one keeps its warnings.
+    pub fn warnings(&self) -> Vec<String> {
+        let report = match &self.execution {
+            Some(Ok(report)) => report,
+            Some(Err(zweidraehte_commissioning::Error::ProjectBatch(failure))) => &failure.report,
+            _ => return Vec::new(),
+        };
+
+        report
+            .devices
+            .iter()
+            .flat_map(|device| device.warnings.iter().map(move |warning| format!("{}: {warning}", device.id)))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssignmentPrompt {
     pub serial_number: Option<[u8; 6]>,
