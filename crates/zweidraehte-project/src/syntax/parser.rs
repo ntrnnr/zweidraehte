@@ -174,7 +174,8 @@ fn parse_group_address_declaration(
 ) -> Result<(NetId, GroupAddress, SourceSpan), ParseError> {
     let declaration_span = span(&pair);
     let mut fields = meaningful(pair);
-    let id = NetId(required_text(fields.next(), Rule::identifier));
+    let id = NetId::new(required_text(fields.next(), Rule::identifier))
+        .expect("the grammar's identifier rule is the net-id rule");
     let address = parse_group_address(fields.next().expect("grammar supplies group address"), source)?;
     Ok((id, address, declaration_span))
 }
@@ -182,7 +183,8 @@ fn parse_group_address_declaration(
 fn parse_net(pair: Pair<'_, Rule>, source: &str) -> Result<RawNet, ParseError> {
     let declaration_span = span(&pair);
     let mut fields = meaningful(pair);
-    let id = NetId(required_text(fields.next(), Rule::identifier));
+    let id = NetId::new(required_text(fields.next(), Rule::identifier))
+        .expect("the grammar's identifier rule is the net-id rule");
     let dpt_pair = fields.next().expect("grammar supplies DPT");
     let dpt = canonical_dpt(dpt_pair.as_str(), span(&dpt_pair), source)?;
     let next = fields.next().expect("grammar supplies net contents");
@@ -846,7 +848,8 @@ fn parse_device(
                 for entry in meaningful(item) {
                     let entry_span = span(&entry);
                     let mut fields = meaningful(entry);
-                    let net = NetId(required_text(fields.next(), Rule::identifier));
+                    let net = NetId::new(required_text(fields.next(), Rule::identifier))
+                        .expect("the grammar's identifier rule is the net-id rule");
                     let number = fields.next().expect("grammar supplies a slot number");
 
                     let slot = u8::try_from(parse_u64(&number, source)?)
@@ -856,7 +859,7 @@ fn parse_device(
                             error_at(source, span(&number), "an acknowledge slot is 1 to 63; 0 is the media coupler's")
                         })?;
                     if rf_ack_slots.insert(net.clone(), slot).is_some() {
-                        return Err(error_at(source, entry_span, format!("net `{}` has two acknowledge slots", net.0)));
+                        return Err(error_at(source, entry_span, format!("net `{}` has two acknowledge slots", net)));
                     }
                 }
             }
@@ -1053,7 +1056,8 @@ fn parse_object(pair: Pair<'_, Rule>, source: &str) -> Result<ProjectObjectConfi
                     MembershipRole::Additional
                 };
                 let membership_span = span(&item);
-                let net = NetId(required_text(meaningful(item).next(), Rule::identifier));
+                let net = NetId::new(required_text(meaningful(item).next(), Rule::identifier))
+                    .expect("the grammar's identifier rule is the net-id rule");
                 memberships.push(ObjectMembership { net, role, span: membership_span });
             }
             Rule::flags_block if !saw_flags => {
@@ -1139,7 +1143,10 @@ fn parse_external_sender(pair: Pair<'_, Rule>, source: &str) -> Result<ExternalS
                 };
             }
             Rule::primary_membership => {
-                nets.push(NetId(required_text(meaningful(field).next(), Rule::identifier)));
+                nets.push(
+                    NetId::new(required_text(meaningful(field).next(), Rule::identifier))
+                        .expect("the grammar's identifier rule is the net-id rule"),
+                );
             }
             rule => unreachable!("grammar yielded unexpected external-sender rule {rule:?}"),
         }
@@ -1405,8 +1412,14 @@ external_sender visualisation {
     fn parses_the_minimal_language_without_reformatting_it() {
         let project = AuthoredProject::parse(PROJECT).expect("project parses");
         assert_eq!(project.source(), PROJECT);
-        assert_eq!(project.nets[&NetId("kitchen_switch".into())].address, GroupAddress::from_three_level(1, 0, 1));
-        assert_eq!(project.nets[&NetId("kitchen_switch".into())].name.as_deref(), Some("Kitchen switch"));
+        assert_eq!(
+            project.nets[&NetId::new("kitchen_switch").expect("literal is an identifier")].address,
+            GroupAddress::from_three_level(1, 0, 1)
+        );
+        assert_eq!(
+            project.nets[&NetId::new("kitchen_switch").expect("literal is an identifier")].name.as_deref(),
+            Some("Kitchen switch")
+        );
         assert_eq!(project.devices["button"].serial, Some([0x00, 0xFA, 0, 0, 0, 1]));
         assert_eq!(project.language.as_deref(), Some("de-DE"));
         assert!(project.devices["button"].active);
@@ -1707,7 +1720,7 @@ external_sender visualisation {
         .expect("RF settings parse");
         let rf = &project.devices.values().next().expect("one device").rf;
         assert!(rf.retransmitter && !rf.slow_resender);
-        assert_eq!(rf.ack_slots.get(&NetId("light_net".into())), Some(&3));
+        assert_eq!(rf.ack_slots.get(&NetId::new("light_net").expect("literal is an identifier")), Some(&3));
 
         project.validate_download().expect("a slot of a net the device receives is valid");
 

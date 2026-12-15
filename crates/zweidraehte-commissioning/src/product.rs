@@ -225,7 +225,7 @@ impl ProjectProduct {
                         unreachable!("effective net security never remains automatic")
                     }
                 });
-                net_ids.insert(net.address, membership.net.0.clone());
+                net_ids.insert(net.address, membership.net.to_string());
             }
         }
 

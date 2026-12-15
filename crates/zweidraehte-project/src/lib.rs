@@ -37,7 +37,7 @@ pub use keys::{
 };
 pub use model::{
     CouplerRole, CouplerRoutingPolicy, DataSecureMode, Diagnostic, DiagnosticLevel, DomainAddress, ExternalSender,
-    InvalidDeviceId, IpAssignment, IpDeviceConfiguration, IpLineConfiguration, IpSecurityIntent, IpServiceSecurity,
+    InvalidIdentifier, IpAssignment, IpDeviceConfiguration, IpLineConfiguration, IpSecurityIntent, IpServiceSecurity,
     IpTunnellingUserBinding, LineTopology, Medium, MembershipRole, Net, NetId, NetSecurityPolicy, ObjectFlagOverrides,
     ObjectMembership, ObjectPriority, ParamValue, ParameterAssignment, PathHop, ProductReference, ProjectDevice,
     ProjectDeviceId, ProjectDeviceRf, ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId,

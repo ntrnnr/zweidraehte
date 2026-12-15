@@ -1807,7 +1807,7 @@ impl App {
             .and_then(|context| context.authored.as_ref())
             .and_then(|project| project.nets.get(&net))
             .and_then(|entry| entry.name.clone())
-            .unwrap_or_else(|| net.0.clone());
+            .unwrap_or_else(|| net.to_string());
         let cursor = name.len();
         self.navigation.edit_mode = EditMode::NetNameInput { net, buffer: name, cursor };
     }
@@ -4392,7 +4392,7 @@ mod project_editor_tests {
     #[test]
     fn selected_group_address_survives_staging_before_rename() {
         let (_directory, mut app, _button) = app_with_project();
-        let net = NetId("lights".into());
+        let net = NetId::new("lights").expect("literal is an identifier");
         app.navigation.focus = Focus::Project;
         app.project
             .navigation_mut()
@@ -4637,7 +4637,7 @@ mod project_editor_tests {
 
         app.product.set_parameter(&mut app.navigation, "M-00FA_A-1_P-1_R-1", ParameterValue::Integer(42));
         let draft = app.project.draft(app.product_view()).expect("draft uses evaluated product");
-        assert_eq!(draft.nets[&NetId("ga_7_1_1".into())].dpt, "5.010");
+        assert_eq!(draft.nets[&NetId::new("ga_7_1_1").expect("literal is an identifier")].dpt, "5.010");
 
         app.navigation.current_tab = MainTab::CommObjects;
         app.ensure_tab_data();

@@ -86,7 +86,7 @@ pub fn build_project_keyring(
 
     let mut group_keys = BTreeMap::new();
     for net in project.nets.values() {
-        let id = KeyId { scope: KeyScope::Group(net.id.0.clone()), kind: KeyKind::GroupKey };
+        let id = KeyId { scope: KeyScope::Group(net.id.to_string()), kind: KeyKind::GroupKey };
         let Some(record) = keys.read(&id, None)? else { continue };
         let address = u16::from_be_bytes(net.address.0);
 

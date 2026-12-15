@@ -384,7 +384,7 @@ impl AuthoredProject {
                     error(
                         &mut diagnostics,
                         device.span,
-                        format!("device `{}` has an acknowledge slot for unknown net `{}`", device.id, net.0),
+                        format!("device `{}` has an acknowledge slot for unknown net `{}`", device.id, net),
                     );
                 } else if !received {
                     error(
@@ -392,7 +392,7 @@ impl AuthoredProject {
                         device.span,
                         format!(
                             "device `{}` has an acknowledge slot for net `{}`, which none of its objects is on",
-                            device.id, net.0
+                            device.id, net
                         ),
                     );
                 }
@@ -841,7 +841,7 @@ mod tests {
         ))
         .expect("secure automatic project parses");
         assert_eq!(
-            all_secure.effective_net_security(&crate::NetId("a".into())),
+            all_secure.effective_net_security(&crate::NetId::new("a").expect("literal is an identifier")),
             Some(crate::NetSecurityPolicy::AuthenticationConfidentiality),
         );
 
@@ -850,7 +850,7 @@ mod tests {
         ))
         .expect("mixed automatic project parses");
         assert_eq!(
-            insecure_device.effective_net_security(&crate::NetId("a".into())),
+            insecure_device.effective_net_security(&crate::NetId::new("a").expect("literal is an identifier")),
             Some(crate::NetSecurityPolicy::Plain),
         );
 
@@ -859,7 +859,7 @@ mod tests {
         ))
         .expect("external-sender automatic project parses");
         assert_eq!(
-            insecure_external.effective_net_security(&crate::NetId("a".into())),
+            insecure_external.effective_net_security(&crate::NetId::new("a").expect("literal is an identifier")),
             Some(crate::NetSecurityPolicy::Plain),
         );
     }
@@ -879,7 +879,7 @@ mod tests {
     fn write_and_update_do_not_make_a_sender() {
         let project = project("on a flags { communication true write true update true }");
         project.validate_download().expect("project validates");
-        assert!(project.explicit_sender_devices(&crate::NetId("a".into())).is_empty());
+        assert!(project.explicit_sender_devices(&crate::NetId::new("a").expect("literal is an identifier")).is_empty());
     }
 
     #[test]

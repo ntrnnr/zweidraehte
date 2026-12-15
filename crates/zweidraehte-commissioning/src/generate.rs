@@ -46,7 +46,7 @@ fn group_keys_to_generate(project: &AuthoredProject, keyring: Option<&Keyring>) 
             )
         })
         .filter(|net| !imported.contains(&u16::from_be_bytes(net.address.0)))
-        .map(|net| net.id.0.clone())
+        .map(|net| net.id.to_string())
         .collect()
 }
 
@@ -107,8 +107,9 @@ mod tests {
         assert_eq!(group_keys_to_generate(&project, None), ["auth", "automatic_secure", "confidential"]);
 
         // A net whose key a keyring holds is left to that keyring's import.
-        let confidential =
-            u16::from_be_bytes(project.nets[&zweidraehte_project::NetId("confidential".into())].address.0);
+        let confidential = u16::from_be_bytes(
+            project.nets[&zweidraehte_project::NetId::new("confidential").expect("literal is an identifier")].address.0,
+        );
         let keyring = Keyring::new("Bench".into(), "test".into(), "2026-12-15T00:00:00Z".into())
             .with_group_keys([(confidential, [0x55; 16])].into());
 

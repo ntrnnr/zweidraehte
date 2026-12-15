@@ -88,9 +88,9 @@ impl ProjectEditor {
             EditableKey::AccessKey(device) => keys
                 .put_access_key(device.as_ref().map(ProjectDeviceId::as_str), input, KeyOrigin::Manual)
                 .map_err(|error| error.to_string()),
-            EditableKey::GroupKey { net, epoch } => {
-                keys.put_group_key(&net.0, epoch, input, KeyOrigin::Manual, true).map_err(|error| error.to_string())
-            }
+            EditableKey::GroupKey { net, epoch } => keys
+                .put_group_key(net.as_str(), epoch, input, KeyOrigin::Manual, true)
+                .map_err(|error| error.to_string()),
         }
     }
 
@@ -508,7 +508,13 @@ impl ProjectEditor {
             for binding in bindings {
                 let address = binding.group_address;
                 let id = address_to_id.get(&address).cloned().unwrap_or_else(|| {
-                    NetId(format!("ga_{}_{}_{}", address.main_group(), address.middle_group(), address.sub_group8()))
+                    NetId::new(format!(
+                        "ga_{}_{}_{}",
+                        address.main_group(),
+                        address.middle_group(),
+                        address.sub_group8()
+                    ))
+                    .expect("`ga_` and digits form an identifier")
                 });
                 address_to_id.insert(address, id.clone());
                 nets.entry(id.clone()).or_insert_with(|| DraftNet {

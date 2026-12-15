@@ -143,7 +143,10 @@ impl<'a> KeyResolver<'a> {
                     GroupObjectProtection::AuthenticationConfidentiality
                 }
                 NetSecurityPolicy::Authentication | NetSecurityPolicy::AuthenticationConfidentiality => {
-                    return Err(ProjectSetupRequirement::GroupKey { net: NetId(net_id.clone()) }.into());
+                    return Err(ProjectSetupRequirement::GroupKey {
+                        net: NetId::new(net_id.clone()).expect("the map holds the project's net ids"),
+                    }
+                    .into());
                 }
             };
 
@@ -979,7 +982,7 @@ mod tests {
 
         assert!(matches!(
             KeyResolver::new(&source).with_keyring(None).material(&device(&configuration()), &ProjectDeviceId::new("button").expect("literal is an identifier"), &net_ids(), &[], true),
-            Err(Error::ProjectSetup(ProjectSetupRequirement::GroupKey { net })) if net == NetId("switch".into())
+            Err(Error::ProjectSetup(ProjectSetupRequirement::GroupKey { net })) if net == NetId::new("switch").expect("literal is an identifier")
         ));
     }
 

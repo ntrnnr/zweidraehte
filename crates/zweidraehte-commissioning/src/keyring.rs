@@ -282,7 +282,7 @@ impl KeyringImportPlan {
         for (address, key) in keyring.group_keys() {
             let Some(net) = nets_by_address.get(&address) else { continue };
             matched_groups += 1;
-            let id = KeyId { scope: KeyScope::Group(net.0.clone()), kind: KeyKind::GroupKey };
+            let id = KeyId { scope: KeyScope::Group(net.to_string()), kind: KeyKind::GroupKey };
             let existing = keys.read(&id, None)?;
             let epoch = existing.as_ref().and_then(|record| record.metadata.epoch).unwrap_or(KeyEpoch(1));
             records.push(imported_key_record(id.clone(), Some(epoch), SecretBytes::new(key), None));

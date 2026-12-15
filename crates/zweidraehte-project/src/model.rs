@@ -18,78 +18,87 @@ pub struct SourceSpan {
     pub end: usize,
 }
 
-/// The authored name of one device, unique within a project.
-///
-/// The field is private so every identifier satisfies the project grammar's
-/// `identifier` rule: an ASCII letter or `_`, followed by ASCII letters,
-/// digits, `_` or `-`. An identifier that renders into a project document
-/// therefore parses back to the same device.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ProjectDeviceId(String);
-
-/// A device name that the project grammar cannot express.
+/// A name that the project grammar cannot express as an identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("`{0}` is not a project identifier (start with a letter or `_`, then letters, digits, `_` or `-`)")]
-pub struct InvalidDeviceId(String);
+pub struct InvalidIdentifier(String);
 
-impl ProjectDeviceId {
-    pub fn new(id: impl Into<String>) -> Result<Self, InvalidDeviceId> {
-        let id = id.into();
-        let mut characters = id.chars();
-        let starts = characters.next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_');
+/// Check `id` against the project grammar's `identifier` rule: an ASCII
+/// letter or `_`, followed by ASCII letters, digits, `_` or `-`.
+fn identifier(id: String) -> Result<String, InvalidIdentifier> {
+    let mut characters = id.chars();
+    let starts = characters.next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_');
 
-        if starts && characters.all(|next| next.is_ascii_alphanumeric() || matches!(next, '_' | '-')) {
-            Ok(Self(id))
-        } else {
-            Err(InvalidDeviceId(id))
+    if starts && characters.all(|next| next.is_ascii_alphanumeric() || matches!(next, '_' | '-')) {
+        Ok(id)
+    } else {
+        Err(InvalidIdentifier(id))
+    }
+}
+
+// A project identifier type wraps a private `String` that satisfies the
+// grammar's `identifier` rule, so that an identifier rendered into a project
+// document parses back to the same name. Both identifier types share their
+// whole surface; this macro writes it once.
+macro_rules! project_identifier {
+    ($(#[$attribute:meta])* $name:ident) => {
+        $(#[$attribute])*
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn new(id: impl Into<String>) -> Result<Self, InvalidIdentifier> {
+                identifier(id.into()).map(Self)
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+
+            pub fn into_string(self) -> String {
+                self.0
+            }
         }
-    }
 
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
+        impl FromStr for $name {
+            type Err = InvalidIdentifier;
 
-    pub fn into_string(self) -> String {
-        self.0
-    }
+            fn from_str(id: &str) -> Result<Self, Self::Err> {
+                Self::new(id)
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(&self.0)
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        // Ordering and hashing are those of the wrapped string, so maps
+        // keyed by the identifier can be queried with a borrowed name.
+        impl std::borrow::Borrow<str> for $name {
+            fn borrow(&self) -> &str {
+                &self.0
+            }
+        }
+    };
 }
 
-impl FromStr for ProjectDeviceId {
-    type Err = InvalidDeviceId;
+project_identifier!(
+    /// The authored name of one device, unique within a project.
+    ProjectDeviceId
+);
 
-    fn from_str(id: &str) -> Result<Self, Self::Err> {
-        Self::new(id)
-    }
-}
-
-impl std::fmt::Display for ProjectDeviceId {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl AsRef<str> for ProjectDeviceId {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-// Ordering and hashing are those of the wrapped string, so maps keyed by
-// device id can be queried with a borrowed name.
-impl std::borrow::Borrow<str> for ProjectDeviceId {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NetId(pub String);
-
-impl std::fmt::Display for NetId {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
+project_identifier!(
+    /// The authored name of one net, unique within a project.
+    NetId
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Medium {
@@ -701,6 +710,21 @@ mod tests {
             "sha256:000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F",
         ] {
             assert!(value.parse::<ProjectPackageId>().is_err(), "{value:?} must be rejected");
+        }
+    }
+
+    /// A device or net name renders into a project document as written, so
+    /// each must satisfy the grammar's identifier rule to parse back.
+    #[test]
+    fn device_and_net_names_are_grammar_identifiers() {
+        for valid in ["kitchen_switch", "_spare", "line-2"] {
+            assert_eq!(ProjectDeviceId::new(valid).expect("valid device name").as_str(), valid);
+            assert_eq!(valid.parse::<NetId>().expect("valid net name").as_str(), valid);
+        }
+
+        for invalid in ["", "2nd_floor", "kitchen switch", "light.1", "küche"] {
+            assert!(ProjectDeviceId::new(invalid).is_err(), "{invalid:?} must be rejected as a device name");
+            assert!(NetId::new(invalid).is_err(), "{invalid:?} must be rejected as a net name");
         }
     }
 }

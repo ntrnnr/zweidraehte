@@ -455,7 +455,7 @@ impl PlacedDevice<'_> {
         let Self { project, device } = *self;
 
         let address_of =
-            |net| project.nets.get(net).map(|net| net.address).ok_or_else(|| Error::UnknownNet(net.clone()));
+            |net: &NetId| project.nets.get(net).map(|net| net.address).ok_or_else(|| Error::UnknownNet(net.clone()));
 
         let mut slots = BTreeMap::new();
         for (net, slot) in &device.rf.ack_slots {
@@ -939,7 +939,10 @@ mod tests {
 
         let changed = allocate_rf_ack_slots(&project, &products).expect("the slots allocate");
         let slots = |entries: &[(&str, u8)]| {
-            entries.iter().map(|(net, slot)| (NetId((*net).into()), *slot)).collect::<BTreeMap<_, _>>()
+            entries
+                .iter()
+                .map(|(net, slot)| (NetId::new(*net).expect("literal is an identifier"), *slot))
+                .collect::<BTreeMap<_, _>>()
         };
         let id = |id: &str| ProjectDeviceId::new(id).expect("literal is an identifier");
 

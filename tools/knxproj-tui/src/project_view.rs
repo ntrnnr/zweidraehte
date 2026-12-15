@@ -254,7 +254,7 @@ impl ProjectKeyEditor {
         }
 
         for net in store.authored().nets.keys() {
-            let id = KeyId { scope: KeyScope::Group(net.0.clone()), kind: KeyKind::GroupKey };
+            let id = KeyId { scope: KeyScope::Group(net.to_string()), kind: KeyKind::GroupKey };
             let active = keys.read(&id, None).map_err(|error| error.to_string())?;
             let epoch = active.as_ref().and_then(|record| record.metadata.epoch).unwrap_or(KeyEpoch(1));
             entries.push(KeyEditorEntry {

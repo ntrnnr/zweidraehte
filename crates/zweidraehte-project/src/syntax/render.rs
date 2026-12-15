@@ -949,7 +949,7 @@ pub(super) mod tests {
     /// A plain TP1 push button at 1.1.10 on net `switch`.
     pub(crate) fn draft() -> ProjectDeviceDraft {
         let net = DraftNet {
-            id: NetId("switch".into()),
+            id: NetId::new("switch").expect("literal is an identifier"),
             address: GroupAddress::from_three_level(1, 0, 1),
             dpt: "1.001".into(),
             security: NetSecurityPolicy::Automatic,
@@ -1142,16 +1142,21 @@ pub(super) mod tests {
         let source = "# before\nga switch = 1/0/1\nnet switch : 1.001 { security automatic } # after\n";
         let project = AuthoredProject::parse(source).expect("project parses");
 
-        let renamed = project.render_net_name_update(&NetId("switch".into()), "Kitchen button").expect("name inserts");
+        let renamed = project
+            .render_net_name_update(&NetId::new("switch").expect("literal is an identifier"), "Kitchen button")
+            .expect("name inserts");
         assert_eq!(
             renamed,
             "# before\nga switch = 1/0/1\nnet switch : 1.001 { name \"Kitchen button\" security automatic } # after\n"
         );
         let parsed = AuthoredProject::parse(renamed.clone()).expect("renamed project parses");
-        assert_eq!(parsed.nets[&NetId("switch".into())].name.as_deref(), Some("Kitchen button"));
+        assert_eq!(
+            parsed.nets[&NetId::new("switch").expect("literal is an identifier")].name.as_deref(),
+            Some("Kitchen button")
+        );
 
         let renamed_again = parsed
-            .render_net_name_update(&NetId("switch".into()), r#"Kitchen "button""#)
+            .render_net_name_update(&NetId::new("switch").expect("literal is an identifier"), r#"Kitchen "button""#)
             .expect("existing name replaces");
         assert_eq!(renamed_again.matches("name ").count(), 1);
         assert!(renamed_again.contains(r#"name "Kitchen \"button\"""#));
@@ -1260,7 +1265,7 @@ pub(super) mod tests {
         );
         let project = AuthoredProject::parse(source).expect("project parses");
         let mut changed = draft();
-        changed.nets.get_mut(&NetId("switch".into())).expect("net exists").security =
+        changed.nets.get_mut(&NetId::new("switch").expect("literal is an identifier")).expect("net exists").security =
             NetSecurityPolicy::AuthenticationConfidentiality;
 
         let updated = project.render_device_update(&changed).expect("net policy updates");
@@ -1273,7 +1278,7 @@ pub(super) mod tests {
         draft.rf = ProjectDeviceRf {
             retransmitter: true,
             slow_resender: true,
-            ack_slots: BTreeMap::from([(NetId("switch".into()), 3)]),
+            ack_slots: BTreeMap::from([(NetId::new("switch").expect("literal is an identifier"), 3)]),
             ack_slots_span: None,
         };
 
@@ -1321,7 +1326,10 @@ area 1 house {
         let project = AuthoredProject::parse(source.to_owned()).expect("project parses");
         let id = |id: &str| ProjectDeviceId::new(id).expect("literal is an identifier");
         let slots = |entries: &[(&str, u8)]| {
-            entries.iter().map(|(net, slot)| (NetId((*net).into()), *slot)).collect::<BTreeMap<_, _>>()
+            entries
+                .iter()
+                .map(|(net, slot)| (NetId::new(*net).expect("literal is an identifier"), *slot))
+                .collect::<BTreeMap<_, _>>()
         };
         let changes = BTreeMap::from([
             (id("first"), slots(&[("light", 1)])),
