@@ -1055,8 +1055,25 @@ impl std::fmt::Display for ProjectBatchFailure {
             write!(f, ": {source}")?;
         }
 
-        if !self.report.devices.is_empty() {
-            write!(f, "; programmed: {:?}", self.report.devices.iter().map(|device| &device.id).collect::<Vec<_>>())?;
+        // A failed operation still leaves its device's report, the last one,
+        // so that the state it reached is kept. That device is named as
+        // attempted, apart from the devices whose operation completed. A
+        // device whose success was not journaled did complete on the bus.
+        let attempted = match (self.stage, self.report.devices.last()) {
+            (crate::ProjectBatchFailureStage::Programming, Some(last)) if self.device.as_ref() == Some(&last.id) => {
+                Some(&last.id)
+            }
+            _ => None,
+        };
+        let completed = &self.report.devices[..self.report.devices.len() - usize::from(attempted.is_some())];
+
+        for (index, device) in completed.iter().enumerate() {
+            let separator = if index == 0 { "; completed: " } else { ", " };
+            write!(f, "{separator}`{}`", device.id)?;
+        }
+
+        if let Some(device) = attempted {
+            write!(f, "; attempted: `{device}`")?;
         }
 
         for error in &self.state_errors {
@@ -1074,5 +1091,51 @@ impl std::fmt::Display for ProjectBatchFailure {
 impl std::error::Error for ProjectBatchFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.source.as_deref().map(|source| source as &(dyn std::error::Error + 'static))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(name: &str) -> ProjectDeviceId {
+        ProjectDeviceId::new(name).expect("literal is an identifier")
+    }
+
+    fn failure(stage: ProjectBatchFailureStage, devices: &[&str]) -> ProjectBatchFailure {
+        let task = ProjectTask::Load(DownloadOptions::APPLICATION);
+
+        ProjectBatchFailure {
+            device: Some(id("dimmer")),
+            stage,
+            report: ProjectBatchReport {
+                devices: devices.iter().map(|name| ProjectDeviceReport::new(id(name), task)).collect(),
+                ..Default::default()
+            },
+            source: None,
+            state_errors: Vec::new(),
+            finalization: Vec::new(),
+        }
+    }
+
+    /// The device whose operation failed keeps its report for the state it
+    /// reached, but the message must not count it among the completed ones.
+    #[test]
+    fn a_failed_device_is_named_as_attempted_not_completed() {
+        assert_eq!(
+            failure(ProjectBatchFailureStage::Programming, &["switch", "dimmer"]).to_string(),
+            "project batch programming failed at `dimmer`; completed: `switch`; attempted: `dimmer`"
+        );
+        assert_eq!(
+            failure(ProjectBatchFailureStage::Programming, &["dimmer"]).to_string(),
+            "project batch programming failed at `dimmer`; attempted: `dimmer`"
+        );
+
+        // A device whose operation succeeded but whose record failed to
+        // persist did complete on the bus.
+        assert_eq!(
+            failure(ProjectBatchFailureStage::SuccessPersistence, &["switch", "dimmer"]).to_string(),
+            "project batch success persistence failed at `dimmer`; completed: `switch`, `dimmer`"
+        );
     }
 }
