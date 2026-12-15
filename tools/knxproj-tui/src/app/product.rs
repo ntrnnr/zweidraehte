@@ -8,10 +8,8 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use zweidraehte_commissioning::product_object_flags;
-use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_ets_files::runtime::configuration::{
-    EffectiveValueSource, ObjectSetting, ProductConfiguration, apply_configuration, configuration_from_device,
-    effective_com_objects,
+    EffectiveValueSource, ObjectSetting, ProductConfiguration, effective_com_objects,
 };
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_ets_files::schema::master_data::MaskVersion;
@@ -115,46 +113,23 @@ impl ProductEditor {
     }
 
     pub(super) fn switch_language(&mut self, next: Option<String>) -> Result<bool, String> {
-        let Some(context) = &self.view.language_context else {
+        if self.view.language_context.is_none() {
             return Ok(false);
-        };
+        }
 
         if next == self.view.current_language {
             return Ok(false);
         }
 
-        // Snapshot the session's edits, rebuild in the new language,
-        // and replay them.
-        let mut edits = configuration_from_device(&self.view.device);
-        edits.objects = self
-            .view
-            .object_flag_overrides
-            .iter()
-            .map(|(&com_object, &flags)| ObjectSetting { com_object, flags: product_object_flags(flags) })
-            .collect();
-
-        let bindings: Vec<_> = self
+        // The device rebuilds itself from its own product: every value the
+        // user touched crosses over, hidden parameters and inactive module
+        // instances included, and so do its group address bindings. The
+        // project's object flag overrides live in the view and stay.
+        let device = self
             .view
             .device
-            .all_bindings()
-            .map(|(object, bindings)| {
-                (object, bindings.iter().map(|binding| binding.group_address).collect::<Vec<_>>())
-            })
-            .collect();
-
-        let mut device = Device::from_product(context.selected.clone(), context.baggage.clone(), next.as_deref());
-        if let Err(e) = apply_configuration(&mut device, &edits) {
-            // Values that applied to the old device apply to the new
-            // one — same program, different texts. Failing here would
-            // be a bug worth seeing, not hiding.
-            return Err(format!("Language switch failed replaying edits: {e}"));
-        }
-
-        for (object, addresses) in bindings {
-            for address in addresses {
-                device.assign_group_address(object, address);
-            }
-        }
+            .with_language(next.as_deref())
+            .map_err(|error| format!("Language switch failed: {error}"))?;
 
         self.view.device = device;
         self.view.current_language = next;
@@ -605,12 +580,10 @@ pub struct ComObjectRow {
 
 /// Everything a language switch needs to rebuild the device.
 pub struct LanguageContext {
-    /// The document's `<Languages>` translations.
+    /// The document's `<Languages>` translations. The device rebuilds
+    /// itself from the product it holds (`Device::with_language`), so
+    /// that each language starts from the untranslated document.
     pub translations: zweidraehte_ets_files::runtime::Translations,
-    /// Each language starts from the same immutable product document.
-    pub selected: std::sync::Arc<SelectedProduct>,
-    /// The baggage the device was originally built with.
-    pub baggage: Option<zweidraehte_ets_files::runtime::BaggageIndex>,
 }
 
 fn source_letter(source: EffectiveValueSource) -> char {

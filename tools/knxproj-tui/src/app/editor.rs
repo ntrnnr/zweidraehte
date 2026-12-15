@@ -90,15 +90,14 @@ impl EditorDocument {
         // must never become the starting point for a different translation.
         let current_language =
             language.filter(|language| translations.languages().contains(language)).map(str::to_owned);
-        let mut device = Device::from_product(selected.clone(), baggage.clone(), current_language.as_deref());
+        let mut device = Device::from_product(selected, baggage, current_language.as_deref());
         apply_configuration(&mut device, configuration)?;
         for (object, addresses) in bindings {
             for address in addresses {
                 device.assign_group_address(object, address);
             }
         }
-        let language_context =
-            (!translations.is_empty()).then_some(LanguageContext { translations, selected, baggage });
+        let language_context = (!translations.is_empty()).then_some(LanguageContext { translations });
         Ok(PreparedEditorProduct { device, master_data: document, language_context, current_language })
     }
 }
