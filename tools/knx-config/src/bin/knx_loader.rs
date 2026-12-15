@@ -170,10 +170,11 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Generate the group keys of the secure nets and the IP Secure
+    /// Generate the group keys of the secure nets, the IP Secure
     /// passwords of the devices that secure device management or
-    /// tunnelling, where the project holds none yet, as a save in the
-    /// editor does. What --keyring holds is left to import-keyring
+    /// tunnelling, and the backbone key of secure routing, where the
+    /// project holds none yet, as a save in the editor does. What
+    /// --keyring holds is left to import-keyring
     GenerateKeys,
     /// Copy matching device and group credentials from an ETS keyring into
     /// this project's authoritative key store

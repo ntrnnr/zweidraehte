@@ -474,6 +474,25 @@ impl<'a> ProjectKeys<'a> {
         })
     }
 
+    /// Generate the IP Secure backbone key if the store holds none. Returns
+    /// how many keys were generated: one, or none where a key, generated or
+    /// imported, is already stored.
+    pub fn materialize_ip_backbone_key(&mut self) -> Result<usize, KeyStoreError> {
+        let id = KeyId { scope: KeyScope::IpBackbone, kind: KeyKind::BackboneKey };
+        if self.read(&id, None)?.is_some() {
+            return Ok(0);
+        }
+
+        let mut key = [0; 16];
+        getrandom::fill(&mut key).map_err(|error| KeyStoreError::Unavailable(format!("OS random source: {error}")))?;
+
+        self.transaction(|transaction| {
+            transaction.put(record(id, None, KeyOrigin::Generated, KeyEncoding::Hex, KeyState::Active, key))
+        })?;
+
+        Ok(1)
+    }
+
     /// Store the access key of one project device, or with `device` `None`
     /// the key every device without its own shares. Replacing a different
     /// stored key is a conflict, as for every other singleton key.

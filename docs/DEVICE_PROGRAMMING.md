@@ -453,8 +453,11 @@ without a KNX/IP line, take the KNX IP Secure defaults: 2000 ms and `26`
 whole KNX/IP line, and a line that declares none routes plainly. Every
 router on a line shares one multicast group and one backbone key, so a
 device does not choose it: each IP Secure device on a secure line has its
-routing secured with the project's backbone key. A device that still
-declares `ip_routing` is refused with a pointer to its line.
+routing secured with the project's backbone key. `generate-keys`, and the
+editor on every save, generate that key where an IP Secure device routes
+on a secure line and neither the key store nor the keyring holds one. A
+device that still declares `ip_routing` is refused with a pointer to its
+line.
 
 `ip_assignment dhcp` writes PID 55 value `04h` and forbids `ip_address`,
 `subnet_mask`, and `default_gateway`. `ip_assignment fixed` writes value
@@ -788,9 +791,10 @@ secured gets the code and passwords it lacks generated as random
 24-character passwords when `knx-loader add` adds it, the TUI saves the
 project, or `knx-loader generate-keys` runs, unless an imported keyring has
 IP Secure credentials for it. `generate-keys` is the way for a project
-written in a text editor: it generates the IP Secure passwords and the group
-keys of the secure nets that the project lacks, leaves out what the
-`--keyring` given holds, and generates nothing on a second run.
+written in a text editor: it generates the IP Secure passwords, the group
+keys of the secure nets and the backbone key of secure routing that the
+project lacks, leaves out what the `--keyring` given holds, and generates
+nothing on a second run.
 
 ```toml
 [ip_interface.interface.password_hash.2]

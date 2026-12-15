@@ -1,8 +1,9 @@
 //! Generate the secrets a project asks for and nobody hands it.
 //!
-//! A secure net needs a group key and an IP Secure device needs its Device
-//! Authentication Code and user passwords. Neither comes from a product or
-//! a device label: the tool creating the project makes them up. The
+//! A secure net needs a group key, an IP Secure device needs its Device
+//! Authentication Code and user passwords, and a KNX/IP line that routes
+//! securely needs the backbone key. None of them comes from a product or a
+//! device label: the tool creating the project makes them up. The
 //! editor generates them on every save and the loader on `generate-keys`,
 //! both through [`generate_missing_keys`], so that a project written by
 //! hand ends up with the same kinds of keys as one written in the editor.
@@ -11,10 +12,11 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU8;
 
 use zweidraehte_client::security::Keyring;
-use zweidraehte_project::{AuthoredProject, KeyStoreError, NetSecurityPolicy, ProjectKeys};
+use zweidraehte_project::{AuthoredProject, IpServiceSecurity, KeyStoreError, NetSecurityPolicy, ProjectKeys};
 
-/// Generate the group keys and IP Secure passwords `project` needs and
-/// `keys` does not hold yet. Return how many secrets were generated.
+/// Generate the group keys, IP Secure passwords and backbone key `project`
+/// needs and `keys` does not hold yet. Return how many secrets were
+/// generated.
 ///
 /// What `keyring` holds is left out. Those secrets belong to devices
 /// another tool has already loaded; `import-keyring` takes them over, and a
@@ -26,8 +28,28 @@ pub fn generate_missing_keys(
 ) -> Result<usize, KeyStoreError> {
     let groups = group_keys_to_generate(project, keyring);
     let passwords = ip_secure_passwords_to_generate(project, keyring);
+    let backbone = if backbone_key_to_generate(project, keyring) { keys.materialize_ip_backbone_key()? } else { 0 };
 
-    Ok(keys.materialize_group_keys(groups)? + keys.materialize_ip_secure_passwords(passwords)?)
+    Ok(keys.materialize_group_keys(groups)? + keys.materialize_ip_secure_passwords(passwords)? + backbone)
+}
+
+/// Whether the project needs a backbone key the keyring does not bring: an
+/// active IP Secure device on a KNX/IP line that routes securely.
+///
+/// The project holds one backbone key, not one per line. A keyring holds
+/// one too, and where it has one that key is the backbone's: the routers
+/// another tool has loaded already use it.
+fn backbone_key_to_generate(project: &AuthoredProject, keyring: Option<&Keyring>) -> bool {
+    let routes_securely = project.devices.values().filter(|device| device.active).any(|device| {
+        device
+            .ip
+            .as_ref()
+            .and_then(|ip| ip.security.as_ref())
+            .is_some_and(|security| security.routing == IpServiceSecurity::Secure)
+    });
+    let imported = keyring.and_then(|keyring| keyring.backbone.as_ref()).and_then(|backbone| backbone.key()).is_some();
+
+    routes_securely && !imported
 }
 
 /// The nets whose effective security needs a group key, leaving out those
@@ -114,5 +136,29 @@ mod tests {
             .with_group_keys([(confidential, [0x55; 16])].into());
 
         assert_eq!(group_keys_to_generate(&project, Some(&keyring)), ["auth", "automatic_secure"]);
+    }
+
+    /// A backbone key is needed where an IP Secure device routes on a line
+    /// that secures routing, and not where the line routes plainly or a
+    /// keyring brings the key.
+    #[test]
+    fn a_secure_routing_line_gets_a_backbone_key() {
+        let project = |routing: &str| {
+            AuthoredProject::parse(format!(
+                "area 1 bench {{ line 0 main {{ medium ip domain \"224.0.23.12\" project_installation_id 1.0 {routing} \
+                 device router {{ product package:\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" \
+                 catalog_item \"router\" address 1.0.1 data_secure enabled ip_assignment dhcp multicast_ttl 16 \
+                 friendly_name \"Router\" ip_device_management secure ip_tunnelling plain ip_password_user 1 }} }} }}"
+            ))
+            .expect("project parses")
+        };
+
+        assert!(backbone_key_to_generate(&project("ip_routing secure"), None));
+        assert!(!backbone_key_to_generate(&project("ip_routing plain"), None));
+        assert!(!backbone_key_to_generate(&project(""), None), "a line routes plainly unless it says");
+
+        let keyring = Keyring::new("Bench".into(), "test".into(), "2026-12-15T00:00:00Z".into())
+            .with_backbone(zweidraehte_ets_files::keyring::KeyringBackbone::new(None, None).with_key([0x33; 16]));
+        assert!(!backbone_key_to_generate(&project("ip_routing secure"), Some(&keyring)));
     }
 }
