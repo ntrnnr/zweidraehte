@@ -36,6 +36,7 @@ use crate::{
     restart::EraseCode,
 };
 use zweidraehte_proto::address::IndividualAddress;
+use zweidraehte_proto::security::GoSecurityFlags;
 use zweidraehte_proto::{AccessContext, HasConnectionAuth};
 
 use crate::{HasDiagnosticsContext, HasExtensionState, HasSecurityMode};
@@ -624,7 +625,7 @@ impl<
     ES: ExtensionState + HasGoSecurityView,
 > HasGoSecurityView for System7DeviceState<ADT_SIZE, AST_SIZE, COT_SIZE, D, ES>
 {
-    fn go_security_flags(&self, asap: u16) -> Option<u8> {
+    fn go_security_flags(&self, asap: u16) -> Option<GoSecurityFlags> {
         // The GO security flags table is positional; the wire ASAP is
         // numbered from `FIRST_ASAP` (1 on System B, 0 on System 7).
         // This is the one place that translation happens — the extension

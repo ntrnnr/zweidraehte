@@ -3,6 +3,7 @@ use core::cell::RefCell;
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 use zweidraehte_proto::dpt::DatapointType;
 use zweidraehte_proto::messages::knx::RequiredSecurity;
+use zweidraehte_proto::security::GoSecurityFlags;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -617,13 +618,13 @@ pub trait HasGoSecurityView {
     /// The `PID_GO_SECURITY_FLAGS` entry of the group object at wire
     /// ASAP `asap`, or `None` when the table has no entry for it.
     ///
-    /// Bit 0 is `auth`, bit 1 `conf` (03/05/01 §6.3.15). Devices without
+    /// Devices without
     /// KNX Data Secure have no table and keep the default. This is the
     /// one primitive the per-object security decisions derive from:
     /// [`required_security_for_asap`](Self::required_security_for_asap)
     /// for sending, and the security floor and configuration report of
     /// Group Object Diagnostics.
-    fn go_security_flags(&self, _asap: u16) -> Option<u8> {
+    fn go_security_flags(&self, _asap: u16) -> Option<GoSecurityFlags> {
         None
     }
 
@@ -641,9 +642,9 @@ pub trait HasGoSecurityView {
     /// to a level the receivers do not expect, as the receive-side check
     /// treats an absent entry.
     fn required_security_for_asap(&self, asap: u16) -> RequiredSecurity {
-        match self.go_security_flags(asap).map(|flags| flags & 0b11) {
-            Some(0b01) => RequiredSecurity::Auth,
-            Some(0b11) => RequiredSecurity::AuthConf,
+        match self.go_security_flags(asap) {
+            Some(flags) if flags.auth() && flags.conf() => RequiredSecurity::AuthConf,
+            Some(flags) if flags.auth() => RequiredSecurity::Auth,
             _ => RequiredSecurity::Plain,
         }
     }

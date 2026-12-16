@@ -42,7 +42,7 @@ use zweidraehte_proto::messages::apdu::go_diagnostics::{
 };
 use zweidraehte_proto::messages::apdu::property_ext::PropertyReturnCode;
 use zweidraehte_proto::messages::knx::{ApciCode, Priority, RequiredSecurity};
-use zweidraehte_proto::security::{go_diagnostics_accept, go_flags_accept};
+use zweidraehte_proto::security::{GoSecurityFlags, go_diagnostics_accept, go_flags_accept};
 
 // ============================================================================
 // State
@@ -355,7 +355,7 @@ fn go_index(service_data: &[u8]) -> Option<u16> {
 /// standard Return Code for a refused access applies; §4.8.1 defines none
 /// of its own for this.
 fn security_floor(
-    required: Option<u8>,
+    required: Option<GoSecurityFlags>,
     req: &FunctionPropertyRequest<'_>,
     service_id: u8,
 ) -> Option<FunctionPropertyResult> {
@@ -652,7 +652,7 @@ impl<'a> DiagnosticsAugment<'a> {
             return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x01]);
         }
 
-        let Some((sec_bits, security)) = requested_security(flags) else {
+        let Some((requested, security)) = requested_security(flags) else {
             return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x01]);
         };
 
@@ -665,7 +665,7 @@ impl<'a> DiagnosticsAugment<'a> {
         // Security needs a group key for the GA (Table 37). A device
         // without KNX Data Secure has none, and would otherwise send the
         // stamped telegram plain.
-        if sec_bits != 0 && !ctx.state.has_group_key(tsap) {
+        if !requested.is_plain() && !ctx.state.has_group_key(tsap) {
             return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x01]);
         }
 
@@ -701,12 +701,12 @@ impl<'a> DiagnosticsAugment<'a> {
             "GO diag: GroupValue_Write to TSAP {} (GA 0x{:04X}) sec_bits={:#04X}",
             tsap,
             u16::from_be_bytes([data[3], data[4]]),
-            sec_bits
+            requested.bits()
         );
 
         let group = ctx.group_value_sender();
         group.send_group_write_tsap(tsap, Priority::Low, encoding, value, security);
-        if local_indication_accepted(ctx.state, tsap, sec_bits) {
+        if local_indication_accepted(ctx.state, tsap, requested) {
             group.deliver_write(tsap, ApciCode::GroupValueWrite, local_value);
         }
 
@@ -811,7 +811,7 @@ impl<'a> DiagnosticsAugment<'a> {
             return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x03]);
         }
 
-        let Some((sec_bits, security)) = requested_security(flags) else {
+        let Some((requested, security)) = requested_security(flags) else {
             return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x03]);
         };
 
@@ -822,7 +822,7 @@ impl<'a> DiagnosticsAugment<'a> {
         };
 
         // Same group-key requirement as the direct write.
-        if sec_bits != 0 && !ctx.state.has_group_key(tsap) {
+        if !requested.is_plain() && !ctx.state.has_group_key(tsap) {
             return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x03]);
         }
 
@@ -830,12 +830,12 @@ impl<'a> DiagnosticsAugment<'a> {
             "GO diag: GroupValue_Read to TSAP {} (GA 0x{:04X}) sec_bits={:#04X}",
             tsap,
             u16::from_be_bytes([data[3], data[4]]),
-            sec_bits
+            requested.bits()
         );
 
         let group = ctx.group_value_sender();
         group.send_group_read_tsap(tsap, Priority::Low, security);
-        if local_indication_accepted(ctx.state, tsap, sec_bits) {
+        if local_indication_accepted(ctx.state, tsap, requested) {
             group.deliver_read(tsap, Priority::Low);
         }
 
@@ -926,9 +926,8 @@ impl<'a> DiagnosticsAugment<'a> {
         // Security flags: the per-GO `auth` / `conf` bits of
         // PID_GO_SECURITY_FLAGS. A device without KNX Data Secure, or an
         // object without an entry, reports 0 (plain).
-        let sec_raw = state.go_security_flags(go_idx).unwrap_or(0);
-        let auth = sec_raw & 0x01 != 0;
-        let conf = sec_raw & 0x02 != 0;
+        let flags = state.go_security_flags(go_idx).unwrap_or(GoSecurityFlags::PLAIN);
+        let (auth, conf) = (flags.auth(), flags.conf());
 
         // `Size` is the Value Field Type code per Realisation Type 7
         // Table 87 — exactly the `ComObjectType` enum's `u8` repr, not
@@ -1012,20 +1011,22 @@ fn go_status_value<S: HasCommObjects>(
 }
 
 /// Decode the security bits of a direct GroupValue_Write/_Read flags
-/// octet (03/05/01 §4.8.1.3.3): `00b` plain, `01b` authenticated, `11b`
-/// authenticated and confidential. Returns the bits with the stamp the
-/// telegram needs, or `None` for the invalid `10b`.
-fn requested_security(flags: u8) -> Option<(u8, RequiredSecurity)> {
-    match flags & 0x03 {
-        0x00 => Some((0x00, RequiredSecurity::Plain)),
-        0x01 => Some((0x01, RequiredSecurity::Auth)),
-        0x03 => Some((0x03, RequiredSecurity::AuthConf)),
+/// octet (03/05/01 §4.8.1.3.3), coded as the GO security flags: `00b`
+/// plain, `01b` authenticated, `11b` authenticated and confidential.
+/// Returns them with the stamp the telegram needs, or `None` for the
+/// invalid `10b`.
+fn requested_security(flags: u8) -> Option<(GoSecurityFlags, RequiredSecurity)> {
+    let requested = GoSecurityFlags::from_entry(flags);
+    match requested {
+        GoSecurityFlags::PLAIN => Some((requested, RequiredSecurity::Plain)),
+        GoSecurityFlags::AUTH => Some((requested, RequiredSecurity::Auth)),
+        GoSecurityFlags::AUTH_CONF => Some((requested, RequiredSecurity::AuthConf)),
         _ => None,
     }
 }
 
 /// Whether the local indication of a diagnostic group telegram sent at
-/// `sec_bits` reaches the objects on `tsap`.
+/// `requested` security reaches the objects on `tsap`.
 ///
 /// The indication inherits the security of the request (03/05/01 NOTE 37),
 /// so the objects take it on exactly the terms on which they take the same
@@ -1033,9 +1034,13 @@ fn requested_security(flags: u8) -> Option<(u8, RequiredSecurity)> {
 /// that security, as the Secure Application Layer requires of a received
 /// frame. A device without KNX Data Secure has no flags, so everything
 /// passes.
-fn local_indication_accepted<S: HasAssociationTable + HasGoSecurityView>(state: &S, tsap: u16, sec_bits: u8) -> bool {
+fn local_indication_accepted<S: HasAssociationTable + HasGoSecurityView>(
+    state: &S,
+    tsap: u16,
+    requested: GoSecurityFlags,
+) -> bool {
     let ast = state.ast().borrow();
-    go_flags_accept(ast.asaps_for_tsap(tsap).map(|asap| state.go_security_flags(asap)), sec_bits)
+    go_flags_accept(ast.asaps_for_tsap(tsap).map(|asap| state.go_security_flags(asap)), requested)
 }
 
 // `Augment<D>` impl is generated by the

@@ -39,8 +39,7 @@ pub mod tables;
 
 pub use failures::{SecurityFailureEntry, SecurityFailureType, SecurityFailuresLog};
 pub use policy::{
-    GO_FLAG_SECURITY_MASK, go_diagnostics_accept, go_flags_accept, restart_access_policy, restart_required_level,
-    security_bits,
+    GoSecurityFlags, go_diagnostics_accept, go_flags_accept, restart_access_policy, restart_required_level,
 };
 pub use seq::{
     DEFAULT_SENDING, SEQ_EXHAUSTION_THRESHOLD, SEQ_REINIT_VALUE, SEQ6_MAX, SeqVerdict, SequenceNumberStorage,

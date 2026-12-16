@@ -265,9 +265,9 @@ impl<const GRP: usize, const P2P: usize, const GO: usize> SecurityState<GRP, P2P
     }
 
     /// Look up GO security flags by 0-based group object index.
-    pub fn go_security_flags_for(&self, go_index: u16) -> Option<u8> {
+    pub fn go_security_flags_for(&self, go_index: u16) -> Option<super::GoSecurityFlags> {
         let table = self.go_flags.borrow();
-        table.get(go_index).map(|entry| entry[0])
+        table.get(go_index).map(|entry| super::GoSecurityFlags::from_entry(entry[0]))
     }
 
     /// Get the security report value (PID 57).

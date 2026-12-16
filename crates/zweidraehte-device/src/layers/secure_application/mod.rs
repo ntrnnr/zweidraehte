@@ -35,7 +35,7 @@ use zweidraehte_proto::messages::{
     builder::{ConfirmationExt, MessageBuilder},
     knx::{ApciCode, DestinationAddress, KnxMessageBuffer, Priority, ServiceType, offsets},
 };
-use zweidraehte_proto::security::{self, SeqVerdict, policy};
+use zweidraehte_proto::security::{self, GoSecurityFlags, SeqVerdict, policy};
 
 use crate::logging::{debug, warn};
 use crate::objects::comm::HasGoSecurityView;
@@ -293,15 +293,12 @@ where
     /// Check whether the received security level matches the GO security flags
     /// for all group objects associated with the given TSAP.
     ///
-    /// `received_security_bits` encodes what the frame provides:
-    /// - 0x00 = plain (no security)
-    /// - 0x01 = authentication only
-    /// - 0x03 = authentication + confidentiality
+    /// `received` is what the frame provides.
     ///
     /// Returns `true` if the frame should be accepted, `false` if it should
     /// be rejected. The check is **exact match**: the received bits must equal
     /// the GO's required security flag bits (bits 0-1).
-    fn check_go_security_flags(&self, tsap: u16, received_security_bits: u8) -> bool {
+    fn check_go_security_flags(&self, tsap: u16, received: GoSecurityFlags) -> bool {
         let state = self.inner.state();
         let ast = state.ast().borrow();
 
@@ -311,10 +308,7 @@ where
         // them at once (an object the table does not cover has no requirement).
         // Group Object Diagnostics applies the same rule to its local
         // indications.
-        policy::go_flags_accept(
-            ast.asaps_for_tsap(tsap).map(|asap| state.go_security_flags(asap)),
-            received_security_bits,
-        )
+        policy::go_flags_accept(ast.asaps_for_tsap(tsap).map(|asap| state.go_security_flags(asap)), received)
     }
 
     /// Check GO security flags for a plain (non-secure) group frame.
@@ -326,7 +320,7 @@ where
     fn check_plain_group_allowed(&self, msg: &KnxMessageBuffer<Buffer<'static>>) -> bool {
         let buf = msg.buf();
         let tsap = u16::from_be_bytes([buf[offsets::MSG_DEST_ADDR], buf[offsets::MSG_DEST_ADDR + 1]]);
-        self.check_go_security_flags(tsap, 0x00)
+        self.check_go_security_flags(tsap, GoSecurityFlags::PLAIN)
     }
 
     // ========================================================================
@@ -669,11 +663,11 @@ where
         // exact match: auth-only frames are only accepted by GOs requiring
         // auth-only (flag 0x01), auth+conf by flag 0x03, etc.
         if !scf.tool_access && ctrl2.is_group_addressed() {
-            let received_bits = if scf.confidentiality { 0x03 } else { 0x01 };
+            let received = if scf.confidentiality { GoSecurityFlags::AUTH_CONF } else { GoSecurityFlags::AUTH };
             // TSAP is in the destination bytes (set by TL's set_connection_nr).
             let tsap = u16::from_be_bytes([buf[offsets::MSG_DEST_ADDR], buf[offsets::MSG_DEST_ADDR + 1]]);
-            if !self.check_go_security_flags(tsap, received_bits) {
-                warn!("S-AL: GO security flag mismatch for TSAP {} (received={:#04X})", tsap, received_bits);
+            if !self.check_go_security_flags(tsap, received) {
+                warn!("S-AL: GO security flag mismatch for TSAP {} (received={:#04X})", tsap, received.bits());
                 // Authentication succeeded; the GO's access policy rejects
                 // the security level (03/05/01 §6.3.15.3, Table 108).
                 self.log_security_failure_and_maybe_report(SecurityFailureType::AccessError, src, &[]);

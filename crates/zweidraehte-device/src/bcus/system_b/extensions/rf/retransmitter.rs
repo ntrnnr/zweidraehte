@@ -70,6 +70,7 @@ use crate::sections::{
 use zweidraehte_proto::access::AccessPolicy;
 use zweidraehte_proto::dpt::{InterfaceObjectType, PDT_BinaryInformation, PDT_UnsignedChar};
 use zweidraehte_proto::messages::knx::RequiredSecurity;
+use zweidraehte_proto::security::GoSecurityFlags;
 
 // ============================================================================
 // The persisted record
@@ -228,7 +229,7 @@ forward_to_field! {
 
 forward_to_field! {
     impl<[]> HasGoSecurityView for RfRetransmitterExtension {
-        get fn go_security_flags(&self, asap: u16) -> Option<u8>;
+        get fn go_security_flags(&self, asap: u16) -> Option<GoSecurityFlags>;
         get fn required_security_for_p2p(&self, peer_ia: u16) -> RequiredSecurity;
         get fn required_security_for_broadcast(&self) -> RequiredSecurity;
         get fn required_security_for_tool_access(&self) -> RequiredSecurity;

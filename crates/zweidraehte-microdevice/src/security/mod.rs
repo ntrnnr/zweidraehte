@@ -23,7 +23,7 @@ use zweidraehte_proto::memory::MemoryOperation;
 use zweidraehte_proto::messages::apdu::property_ext::PropertyReturnCode;
 use zweidraehte_proto::messages::apdu::restart::EraseCode;
 use zweidraehte_proto::properties::PropertyDescriptor;
-use zweidraehte_proto::security::{SequenceNumberStorage, SiatAccess};
+use zweidraehte_proto::security::{GoSecurityFlags, SequenceNumberStorage, SiatAccess};
 
 use crate::family::PropertySpec;
 use crate::frame::FrameBuf;
@@ -258,7 +258,7 @@ pub trait SecurityModule: 'static {
     }
 
     /// Required security bits for a zero-based group-object slot.
-    fn group_security_flags(_state: &Self::State, _go_index: u16) -> Option<u8> {
+    fn group_security_flags(_state: &Self::State, _go_index: u16) -> Option<GoSecurityFlags> {
         None
     }
 
@@ -267,7 +267,7 @@ pub trait SecurityModule: 'static {
     fn wrap_group(
         _state: &mut Self::State,
         _group_key_index: u16,
-        _security_flags: u8,
+        _security_flags: GoSecurityFlags,
         _buf: &mut [u8],
         _len: &mut usize,
         _capacity: usize,
@@ -341,7 +341,7 @@ impl SecurityModule for NoSecurity {
     }
 
     #[inline(always)]
-    fn group_security_flags(_state: &Self::State, _go_index: u16) -> Option<u8> {
+    fn group_security_flags(_state: &Self::State, _go_index: u16) -> Option<GoSecurityFlags> {
         None
     }
 }

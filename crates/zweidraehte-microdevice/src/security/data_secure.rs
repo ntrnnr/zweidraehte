@@ -23,7 +23,7 @@ use zweidraehte_proto::messages::knx::{AddressType, KnxMessageBuffer};
 use zweidraehte_proto::pid;
 use zweidraehte_proto::properties::{PropertyAccess, PropertyDescriptor};
 use zweidraehte_proto::security::{
-    FunctionPropertyAnswer, SecurityConfig, SecurityFailureType, SecurityState, SecurityTable,
+    FunctionPropertyAnswer, GoSecurityFlags, SecurityConfig, SecurityFailureType, SecurityState, SecurityTable,
 };
 
 use crate::family::{PropertyBacking, PropertySpec};
@@ -918,14 +918,14 @@ impl<S: MicroSecurityResources + 'static, const GRP: usize, const GO: usize, P: 
         state.security.security_mode_enabled()
     }
 
-    fn group_security_flags(state: &Self::State, go_index: u16) -> Option<u8> {
+    fn group_security_flags(state: &Self::State, go_index: u16) -> Option<GoSecurityFlags> {
         state.security.go_security_flags_for(go_index)
     }
 
     fn wrap_group(
         state: &mut Self::State,
         group_key_index: u16,
-        security_flags: u8,
+        security_flags: GoSecurityFlags,
         buf: &mut [u8],
         len: &mut usize,
         capacity: usize,
@@ -944,7 +944,7 @@ impl<S: MicroSecurityResources + 'static, const GRP: usize, const GO: usize, P: 
         let scf_byte = SecurityControlField {
             service: SecureServiceType::Data,
             system_broadcast: false,
-            confidentiality: security_flags & 0x02 != 0,
+            confidentiality: security_flags.conf(),
             tool_access: false,
         }
         .encode();
@@ -953,7 +953,7 @@ impl<S: MicroSecurityResources + 'static, const GRP: usize, const GO: usize, P: 
             return false;
         };
         let context = SecureApduRef::parse(&buf[..needed]).expect("just built").ccm_context(source);
-        let mac = if security_flags & 0x02 != 0 {
+        let mac = if security_flags.conf() {
             ccm::encrypt_and_mac(&key, &context, scf_byte, &mut buf[layout.payload_start..layout.payload_end])
         } else {
             ccm::compute_mac_auth_only(&key, &context, scf_byte, &buf[layout.payload_start..layout.payload_end])

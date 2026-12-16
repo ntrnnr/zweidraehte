@@ -16,7 +16,7 @@
 //! reads, which is exactly the state ETS relies on during a download.
 
 use zweidraehte_proto::com_object::{ComObjectFlags, ComObjectType};
-use zweidraehte_proto::security::go_flags_accept;
+use zweidraehte_proto::security::{GoSecurityFlags, go_flags_accept};
 
 use crate::co_flags;
 use crate::device::{Microdevice, PollOutput, RAM_SIZE};
@@ -141,11 +141,7 @@ impl<F: MicroDeviceFamily, const FRAME_CAP: usize, SEC: SecurityModule> Microdev
         // apply; buffering matches would impose an artificial fan-out limit.
         // The security table is positional from `FIRST_ASAP`, while this
         // stack's associations carry wire ASAPs.
-        let received_security = match request.access.security {
-            zweidraehte_proto::access::SecurityMode::Plain => 0,
-            zweidraehte_proto::access::SecurityMode::AuthOnly => 1,
-            zweidraehte_proto::access::SecurityMode::AuthConf => 3,
-        };
+        let received_security = GoSecurityFlags::of(request.access.security);
         let association_count = self.tables().assoc_count();
         for number in 0..association_count {
             let Some((association_tsap, asap)) = self.tables().association(number) else { continue };
@@ -276,7 +272,7 @@ impl<F: MicroDeviceFamily, const FRAME_CAP: usize, SEC: SecurityModule> Microdev
         };
 
         if let Some(required) = SEC::group_security_flags(&self.sec, go_index)
-            && required & zweidraehte_proto::security::GO_FLAG_SECURITY_MASK != 0
+            && !required.is_plain()
         {
             let plain_len = frame.len();
 
@@ -357,7 +353,7 @@ impl<F: MicroDeviceFamily, const FRAME_CAP: usize, SEC: SecurityModule> Microdev
                     };
 
                     if let Some(required) = SEC::group_security_flags(&self.sec, go_index)
-                        && required & zweidraehte_proto::security::GO_FLAG_SECURITY_MASK != 0
+                        && !required.is_plain()
                     {
                         let plain_len = frame.len();
 

@@ -94,7 +94,7 @@ pub mod logging;
 #[doc(hidden)]
 pub mod __macro_support {
     pub use ::embassy_futures;
-    pub use ::zweidraehte_proto::{access, device, dpt, messages, properties};
+    pub use ::zweidraehte_proto::{access, device, dpt, messages, properties, security};
 }
 
 // Device-specific modules

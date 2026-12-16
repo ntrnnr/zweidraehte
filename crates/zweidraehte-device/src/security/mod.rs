@@ -56,6 +56,7 @@ pub use augment::SecurityAugment;
 #[cfg(feature = "ip-secure")]
 pub(crate) use augment::{read_table_with_count_probe, write_security_table};
 use zweidraehte_proto::messages::knx::RequiredSecurity;
+use zweidraehte_proto::security::GoSecurityFlags;
 
 use crate::HasSecurityMode;
 use crate::StackDefinition;
@@ -324,7 +325,7 @@ impl<Inner: ExtensionState, const GRP: usize, const P2P: usize, const GO: usize>
 impl<Inner: ExtensionState, const GRP: usize, const P2P: usize, const GO: usize> HasGoSecurityView
     for SecureExtensionState<Inner, GRP, P2P, GO>
 {
-    fn go_security_flags(&self, go_slot: u16) -> Option<u8> {
+    fn go_security_flags(&self, go_slot: u16) -> Option<GoSecurityFlags> {
         // At this level the argument is already the 0-based GO-flags table
         // slot. Which wire ASAP that corresponds to depends on the hosting
         // family's numbering base (`StackDefinition::FIRST_ASAP` — 1 for

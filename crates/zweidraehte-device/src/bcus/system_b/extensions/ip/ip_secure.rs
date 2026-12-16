@@ -35,6 +35,7 @@ use zweidraehte_proto::dpt::{
 };
 use zweidraehte_proto::messages::apdu::property_ext::PropertyReturnCode;
 use zweidraehte_proto::messages::knxip::substructs::ServiceFamily;
+use zweidraehte_proto::security::GoSecurityFlags;
 
 /// PBKDF2 hash of the empty password (§2.3.1.4.3) — the ex-factory
 /// value of every PID_PASSWORD_HASHES entry:
@@ -785,7 +786,7 @@ forward_to_field! {
     impl<[const N: usize, const CAPS: u16, const MAX_PW: usize, const MAX_TU: usize]> HasGoSecurityView
         for IpSecureInterfaceExtension<N, CAPS, MAX_PW, MAX_TU>
     {
-        get fn go_security_flags(&self, asap: u16) -> Option<u8>;
+        get fn go_security_flags(&self, asap: u16) -> Option<GoSecurityFlags>;
         get fn required_security_for_p2p(&self, peer_ia: u16) -> zweidraehte_proto::messages::knx::RequiredSecurity;
         get fn required_security_for_broadcast(&self) -> zweidraehte_proto::messages::knx::RequiredSecurity;
         get fn required_security_for_tool_access(&self) -> zweidraehte_proto::messages::knx::RequiredSecurity;
