@@ -19,11 +19,16 @@
 //!     cargo run -p zweidraehte-client --features cli --example group_monitor -- \
 //!         --secure-tunnel=1.1.250@192.168.1.100 \
 //!         --keyring project.knxkeys --keyring-password secret
+//!
+//! A zweidraehte project's keys serve in place of the keyring:
+//!
+//!     cargo run -p zweidraehte-client --features cli --example group_monitor -- \
+//!         --secure-tunnel=1.1.250@192.168.1.100 --project project/project.knx
 
 mod common;
 
 use clap::Parser;
-use common::TargetArgs;
+use common::{ProjectKeysArgs, TargetArgs};
 use zweidraehte_client::security::Keyring;
 use zweidraehte_client::{GroupService, KnxBus, SecurityStore};
 
@@ -33,8 +38,11 @@ struct Args {
     #[command(flatten)]
     target: TargetArgs,
 
+    #[command(flatten)]
+    keys: ProjectKeysArgs,
+
     /// ETS keyring export (.knxkeys) with the group keys
-    #[arg(long, requires = "keyring_password")]
+    #[arg(long, requires = "keyring_password", conflicts_with = "project")]
     keyring: Option<String>,
 
     /// Password the keyring was exported with
@@ -52,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let keyring = match args.keyring.as_deref().zip(args.keyring_password.as_deref()) {
         Some((path, password)) => Some(Keyring::load(path, password)?),
-        None => None,
+        None => args.keys.load_keyring()?,
     };
 
     if let Some(keyring) = &keyring {

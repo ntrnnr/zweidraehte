@@ -28,6 +28,7 @@ zweidraehte-util = { version = "0.1.0", path = "../zweidraehte-util", default-fe
 zweidraehte-download = { version = "0.1.0", path = "../zweidraehte-download", optional = true }
 socket2 = { version = "0.6", features = ["all"] }
 zweidraehte-platform = { version = "0.1.0", path = "../zweidraehte-platform", features = ["linux"] }
+zweidraehte-project = { version = "0.1.0", path = "../zweidraehte-project", default-features = false, features = ["keyring"], optional = true }
 
 [features]
 default = []
@@ -40,9 +41,10 @@ javascript = ["dep:zweidraehte-ets-files", "zweidraehte-ets-files/javascript"]
 
 # The shared bus-target CLI vocabulary (`cli::TargetArgs`), so every
 # binary speaks the same --server/--usb flags without copying them.
-# The existing CLI vocabulary offers both USB and keyring inputs. It does not
-# require project storage or the load task.
-cli = ["dep:clap", "usb", "keyring"]
+# The vocabulary takes credentials from an ETS keyring or from a zweidraehte
+# project's key store (`cli::ProjectKeysArgs`), so it carries project storage
+# but not the load task.
+cli = ["dep:clap", "usb", "keyring", "dep:zweidraehte-project"]
 
 # Let catalog loading fetch knx_master.xml from update.knx.org and
 # cache it on disk, the way ETS does. Off by default: a library that

@@ -14,3 +14,24 @@ pub fn format_serial(serial: &[u8]) -> String {
         Err(_) => serial.iter().map(|byte| format!("{byte:02X}")).collect(),
     }
 }
+
+/// Connect to the bus `target` selects, with the keys of the project
+/// `keys` names, if any: they open a secure tunnel and the secure devices
+/// the project holds keys for. Without `--project`, a target that needs
+/// keys is refused.
+#[allow(dead_code)] // the keyring-taking examples connect on their own
+pub async fn connect(
+    target: &TargetArgs,
+    keys: &ProjectKeysArgs,
+) -> Result<zweidraehte_client::KnxBus, Box<dyn std::error::Error>> {
+    let keyring = keys.load_keyring()?;
+    let mut security = zweidraehte_client::SecurityStore::new();
+    if let Some(keyring) = &keyring {
+        security.import_keyring(keyring)?;
+    }
+
+    Ok(zweidraehte_client::KnxBus::builder()
+        .with_security(security)
+        .connect(&target.to_target(keyring.as_ref())?)
+        .await?)
+}

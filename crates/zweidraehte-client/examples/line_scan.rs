@@ -17,14 +17,17 @@ use std::time::Duration;
 use zweidraehte_client::PropertyAddress;
 
 use clap::Parser;
-use common::{TargetArgs, format_serial};
-use zweidraehte_client::{IndividualAddress, KnxBus, pid};
+use common::{ProjectKeysArgs, TargetArgs, format_serial};
+use zweidraehte_client::{IndividualAddress, pid};
 
 /// Scan a KNX line for present individual addresses.
 #[derive(Parser)]
 struct Args {
     #[command(flatten)]
     target: TargetArgs,
+
+    #[command(flatten)]
+    keys: ProjectKeysArgs,
 
     /// The line to sweep, as `area.line` (e.g. 1.1)
     #[arg(short, long, value_parser = parse_line)]
@@ -71,7 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (area, line) = args.line;
     let window = Duration::from_millis(args.timeout_ms);
 
-    let bus = KnxBus::connect(&args.target.to_target(None)?).await?;
+    let bus = common::connect(&args.target, &args.keys).await?;
     let own = bus.assigned_address();
     let nm = bus.network_management();
 

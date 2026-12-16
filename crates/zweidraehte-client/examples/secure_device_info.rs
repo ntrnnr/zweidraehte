@@ -17,13 +17,16 @@
 //!         --server 192.168.1.100:3671 --ia 1.1.42 \
 //!         --keyring project.knxkeys --keyring-password secret
 //!
+//! `--project project/project.knx` takes them from a zweidraehte project's
+//! keys instead.
+//!
 //! Sequence counters live in memory and the sync handshake recovers them on
 //! every run. Project frontends provide durable project-owned state.
 
 mod common;
 
 use clap::Parser;
-use common::TargetArgs;
+use common::{ProjectKeysArgs, TargetArgs};
 use zweidraehte_client::PropertyAddress;
 use zweidraehte_client::security::Keyring;
 use zweidraehte_client::{IndividualAddress, KnxBus, SecurityEntry, SecurityStore};
@@ -34,24 +37,27 @@ struct Args {
     #[command(flatten)]
     target: TargetArgs,
 
+    #[command(flatten)]
+    keys: ProjectKeysArgs,
+
     /// Target device individual address, e.g. 1.1.42
     #[arg(long, value_parser = common::parse_ia)]
     ia: IndividualAddress,
 
     /// Commissioned tool key (32 hex chars)
-    #[arg(long, value_parser = common::parse_hex_array::<16>, conflicts_with = "keyring")]
+    #[arg(long, value_parser = common::parse_hex_array::<16>, conflicts_with_all = ["keyring", "project"])]
     tool_key: Option<[u8; 16]>,
 
     /// Factory-default setup key (32 hex chars)
-    #[arg(long, value_parser = common::parse_hex_array::<16>, conflicts_with = "keyring")]
+    #[arg(long, value_parser = common::parse_hex_array::<16>, conflicts_with_all = ["keyring", "project"])]
     fdsk: Option<[u8; 16]>,
 
     /// Device KNX serial number (12 hex chars)
-    #[arg(long, value_parser = common::parse_hex_array::<6>, conflicts_with = "keyring")]
+    #[arg(long, value_parser = common::parse_hex_array::<6>, conflicts_with_all = ["keyring", "project"])]
     serial: Option<[u8; 6]>,
 
     /// ETS keyring export (.knxkeys) to load keys from
-    #[arg(long, requires = "keyring_password")]
+    #[arg(long, requires = "keyring_password", conflicts_with = "project")]
     keyring: Option<String>,
 
     /// Password the keyring was exported with
@@ -69,7 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let keyring = match args.keyring.as_deref().zip(args.keyring_password.as_deref()) {
         Some((path, password)) => Some(Keyring::load(path, password)?),
-        None => None,
+        None => args.keys.load_keyring()?,
     };
 
     if let Some(keyring) = &keyring {
@@ -77,7 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Keyring '{}': imported {} secure device(s).", keyring.project, imported);
     } else {
         if args.tool_key.is_none() && args.fdsk.is_none() {
-            return Err("one of --tool-key / --fdsk (or --keyring) is required".into());
+            return Err("one of --tool-key / --fdsk (or --keyring or --project) is required".into());
         }
 
         let serial = args.serial.ok_or("--serial is required with manual key material")?;

@@ -14,7 +14,7 @@
 mod common;
 
 use clap::{Parser, ValueEnum};
-use common::TargetArgs;
+use common::{ProjectKeysArgs, TargetArgs};
 use zweidraehte_client::PropertyAddress;
 use zweidraehte_client::{IndividualAddress, KnxBus};
 
@@ -376,6 +376,9 @@ struct Config {
     #[command(flatten)]
     target: TargetArgs,
 
+    #[command(flatten)]
+    keys: ProjectKeysArgs,
+
     /// Target device individual address, e.g. 1.0.101
     #[arg(short, long, value_parser = common::parse_ia)]
     device: IndividualAddress,
@@ -414,7 +417,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::parse();
 
     // Connect to the bus.
-    let bus = KnxBus::connect(&config.target.to_target(None)?).await?;
+    let bus = common::connect(&config.target, &config.keys).await?;
     println!("Connected. Assigned address: {}, interface max APDU: {}", bus.assigned_address(), bus.max_apdu());
 
     // Dispatch the requested command.

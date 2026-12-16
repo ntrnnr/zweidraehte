@@ -22,15 +22,18 @@
 mod common;
 
 use clap::Parser;
-use common::{TargetArgs, format_serial, parse_hex_array};
+use common::{ProjectKeysArgs, TargetArgs, format_serial, parse_hex_array};
 use zweidraehte_client::{AddressTarget, PropertyAddress};
-use zweidraehte_client::{BusError, KnxBus, MaskFamily, MaskVersion, pid};
+use zweidraehte_client::{BusError, MaskFamily, MaskVersion, pid};
 
 /// Switch a device's programming mode by serial number.
 #[derive(Parser)]
 struct Args {
     #[command(flatten)]
     target: TargetArgs,
+
+    #[command(flatten)]
+    keys: ProjectKeysArgs,
 
     /// The device's 6-byte serial number, 12 hex chars (see line_scan)
     #[arg(long, value_parser = parse_hex_array::<6>)]
@@ -52,7 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
 
     let args = Args::parse();
-    let bus = KnxBus::connect(&args.target.to_target(None)?).await?;
+    let bus = common::connect(&args.target, &args.keys).await?;
     let nm = bus.network_management();
 
     println!("Looking up serial {}…", format_serial(&args.serial));

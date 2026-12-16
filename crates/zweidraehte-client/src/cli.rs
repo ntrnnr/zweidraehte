@@ -36,6 +36,15 @@
 //! `knx-loader --usb unload` must select the subcommand, not fail
 //! parsing "unload" as a VID:PID.
 //! ```
+//!
+//! The targets that need keys take them from an ETS keyring. A binary that
+//! also flattens [`ProjectKeysArgs`] takes them instead from a zweidraehte
+//! project's key store, as `knx-loader` does for the project it works on:
+//!
+//! ```text
+//! --project <FILE>         zweidraehte project (project.knx) whose keys
+//!                          open the secure tunnel and the secure devices
+//! ```
 
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
@@ -199,7 +208,7 @@ type IpFlags<'a> = (
 #[non_exhaustive]
 pub enum TargetArgsError {
     #[error(
-        "--secure-routing, --secure-tunnel and a secured --device-management take their keys from an ETS keyring; give --keyring"
+        "--secure-routing, --secure-tunnel and a secured --device-management take their keys from an ETS keyring or a project; give --keyring or --project"
     )]
     MissingKeyring,
     #[error(transparent)]
@@ -300,6 +309,47 @@ impl SecurityArgs {
     /// environment-variable fallback used by all commissioning frontends.
     pub fn keyring_password(&self) -> Option<String> {
         self.keyring_password.clone().or_else(|| std::env::var("KNX_KEYRING_PASSWORD").ok())
+    }
+}
+
+/// Credentials from a zweidraehte project, for binaries that take keys
+/// without an ETS keyring file.
+///
+/// The project's key store holds the IP Secure passwords of its interfaces
+/// and the keys of its Data Secure devices. [`load_keyring`](Self::load_keyring)
+/// presents them as the keyring every other part of the client reads, so
+/// `TargetArgs::to_target` and `SecurityStore::import_keyring` need no
+/// second path for them.
+#[derive(Debug, Clone, clap::Args)]
+pub struct ProjectKeysArgs {
+    /// zweidraehte project (project.knx) whose keys open the secure tunnel
+    /// and the secure devices
+    #[arg(long, value_name = "FILE")]
+    project: Option<PathBuf>,
+}
+
+/// A project whose keys cannot be read.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ProjectKeysError {
+    #[error("cannot open the project")]
+    Open(#[from] zweidraehte_project::ProjectStoreError),
+    #[error("cannot take the keys from the project")]
+    Keyring(#[from] zweidraehte_project::ProjectKeyringError),
+}
+
+impl ProjectKeysArgs {
+    /// The project's credentials as a keyring, or `None` without `--project`.
+    ///
+    /// The keyring is a snapshot: the project's store is released before
+    /// this returns, so a commissioning tool may open the same project while
+    /// the caller runs. Sequence numbers the caller uses are not written back;
+    /// a secure device that has seen newer ones answers the first request with
+    /// a synchronisation, which the client follows.
+    pub fn load_keyring(&self) -> Result<Option<Keyring>, ProjectKeysError> {
+        let Some(path) = &self.project else { return Ok(None) };
+        let store = zweidraehte_project::ProjectStore::open(path)?;
+        Ok(Some(zweidraehte_project::project_keyring(&store)?))
     }
 }
 

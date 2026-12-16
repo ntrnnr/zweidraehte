@@ -18,15 +18,18 @@
 mod common;
 
 use clap::Parser;
-use common::TargetArgs;
+use common::{ProjectKeysArgs, TargetArgs};
+use zweidraehte_client::IndividualAddress;
 use zweidraehte_client::PropertyAddress;
-use zweidraehte_client::{IndividualAddress, KnxBus};
 
 /// Send a connectionless A_FunctionPropertyCommand to a device.
 #[derive(Parser)]
 struct Config {
     #[command(flatten)]
     target: TargetArgs,
+
+    #[command(flatten)]
+    keys: ProjectKeysArgs,
 
     /// Target device individual address, e.g. 1.1.1
     #[arg(short, long, value_parser = common::parse_ia)]
@@ -57,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Connect to the bus
     // ========================================================================
 
-    let bus = KnxBus::connect(&config.target.to_target(None)?).await?;
+    let bus = common::connect(&config.target, &config.keys).await?;
 
     println!("Connected. Assigned address: {}", bus.assigned_address());
 

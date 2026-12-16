@@ -11,14 +11,17 @@ use std::time::Duration;
 use zweidraehte_client::{AddressTarget, PropertyAddress};
 
 use clap::Parser;
-use common::{TargetArgs, format_serial};
-use zweidraehte_client::{KnxBus, pid};
+use common::{ProjectKeysArgs, TargetArgs, format_serial};
+use zweidraehte_client::pid;
 
 /// Scan for KNX devices in programming mode.
 #[derive(Parser)]
 struct Args {
     #[command(flatten)]
     target: TargetArgs,
+
+    #[command(flatten)]
+    keys: ProjectKeysArgs,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -26,7 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
 
     let args = Args::parse();
-    let bus = KnxBus::connect(&args.target.to_target(None)?).await?;
+    let bus = common::connect(&args.target, &args.keys).await?;
 
     println!("Scanning for devices in programming mode (3 s)...");
 
