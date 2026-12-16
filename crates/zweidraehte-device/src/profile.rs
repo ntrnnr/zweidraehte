@@ -15,7 +15,7 @@ use zweidraehte_proto::device::DeviceDescriptor;
 
 use crate::context::layer::LayerContext;
 use crate::layers::LinkLayerBuilderBase;
-use crate::objects::comm::{ComObjectBusHook, ComObjects};
+use crate::objects::comm::ComObjects;
 use crate::rng::{NoRng, Rng};
 use crate::service::Augment;
 use crate::storage::{DeviceIdentity, StaticIdentity};
@@ -71,7 +71,7 @@ pub trait DeviceDefinition: 'static {
     type Params: crate::objects::tables::app::ApplicationParameters;
 
     /// Communication-object container.
-    type ComObjects: ComObjects + ComObjectBusHook;
+    type ComObjects: ComObjects;
 
     /// Physical/link-layer builder selected by the hardware integration.
     type LinkLayer: LinkLayerBuilderBase;

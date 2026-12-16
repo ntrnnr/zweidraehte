@@ -181,10 +181,7 @@ pub struct SystemBDeviceState<
     /// Group object values and runtime status.
     ///
     /// Holds the actual data values for each communication object plus
-    /// their transmission status. Bus-inbound hooks (`prepare_read` /
-    /// `handle_write`) are implemented on the concrete `D::CO` type via
-    /// the [`ComObjectBusHook`](crate::objects::comm::ComObjectBusHook) trait — any context the hook needs must
-    /// be held inside `D::CO` itself.
+    /// their transmission status.
     pub comm_objs: RefCell<D::CO>,
 
     // ========================================================================
@@ -258,9 +255,6 @@ impl<
     ///   copied out; the FDSK, if present, travels separately through
     ///   `extension_resources`).
     /// - `comm_objs`: Communication objects (group object values + status).
-    ///   Any bus-inbound hook state (e.g. `CoTab` references used by
-    ///   conformance-style shadow objects) must live inside `comm_objs`
-    ///   itself — see [`ComObjectBusHook`](crate::objects::comm::ComObjectBusHook).
     /// - `extension_resources`: Non-serialisable resources required by
     ///   the extension state. `()` for non-secure devices;
     ///   [`SecureResources`] for Data Secure devices — the FDSK lives in

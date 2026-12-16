@@ -77,11 +77,7 @@ pub mod comm_objs {
     use zweidraehte_ets_model::ets_com_objects;
     use zweidraehte_proto::dpt::{DPT_Switch, DPT_Value_1_Ucount};
 
-    // `bus_hook` keeps the derive-generated `ComObjects` dispatch but lets
-    // us write the `ComObjectBusHook` impl (the shadow-object mirroring)
-    // ourselves — see the hook impl below the module.
     #[ets_com_objects]
-    #[ets(bus_hook)]
     pub struct System7ComObjects {
         /// GO0: Main 1-bit object (UINT1) whose flags/value the shadows
         /// GO1-GO3 access.
@@ -95,7 +91,7 @@ pub mod comm_objs {
 
         /// GO2: GO0's configuration flags from the COT. Seeded with
         /// GO0's default flags byte so the shadow value is sensible
-        /// before the first `prepare_read` recomputes it.
+        /// before the shadow application first mirrors the live CoTab.
         #[ets(index = 3, initial = DPT_Value_1_Ucount::from(0xDFu8))]
         pub go_2_config_flags: DPT_Value_1_Ucount,
 
@@ -134,93 +130,12 @@ pub mod comm_objs {
     }
 }
 
-use comm_objs::{Index as CoIndex, System7ComObjects};
-use std::sync::atomic::{AtomicPtr, Ordering};
-use zweidraehte_device::objects::comm::ComObjectBusHook;
-use zweidraehte_device::objects::tables::CommunicationObjectTable;
+use crate::dut::shadow_objects::ShadowSet;
+use comm_objs::System7ComObjects;
 
-// ============================================================================
-// CoTab pointer for the ComObjectBusHook shadow objects
-// ============================================================================
-//
-// Same pattern as `dut::systemb_stack::set_conformance_cot`: the shadow
-// hook needs the live CoTab from `&mut self` alone, so the DUT binary
-// parks a pointer to it in a process-global static. The System 7 DUT is
-// its own process, so a second static per binary is fine.
-
-static COT_PTR: AtomicPtr<RefCell<conformance_config::CoTab>> = AtomicPtr::new(core::ptr::null_mut());
-
-/// Publish the COT reference used by the shadow-object hook.
-///
-/// Call once from the System 7 DUT binary's `main` after stack
-/// construction.
-///
-/// # Safety
-/// The caller guarantees that `cot` remains a valid reference for
-/// the duration of the process.
-pub unsafe fn set_system7_cot(cot: &RefCell<conformance_config::CoTab>) {
-    COT_PTR.store(cot as *const _ as *mut _, Ordering::Release);
-}
-
-fn system7_cot() -> Option<&'static RefCell<conformance_config::CoTab>> {
-    let ptr = COT_PTR.load(Ordering::Acquire);
-    // SAFETY: if non-null, the pointer was installed by `set_system7_cot`
-    // with the caller's guarantee that the referent outlives the process.
-    unsafe { ptr.as_ref() }
-}
-
-// BCU1-style shadow-object hook: GO1/GO2/GO3 mirror GO0's runtime state
-// for the 1.4.1 group-object cases. The AL calls `prepare_read` before a
-// `GroupValue_Response` and `handle_write` after an accepted
-// `GroupValue_Write`.
-
-impl ComObjectBusHook for System7ComObjects {
-    fn prepare_read(&mut self, idx: u16) {
-        match CoIndex::from_index(idx) {
-            Some(CoIndex::Go1CommFlags) => {
-                let flags = self.go_0.status.to_flags_byte();
-                self.go_1_comm_flags.value.as_mut()[0] = flags;
-            }
-            Some(CoIndex::Go2ConfigFlags) => {
-                // GO0 is at wire ASAP 1 — this DUT's numbering starts at
-                // 1 because the EITT templates pin its ASAPs (and with
-                // FIRST_ASAP = 0, logical == wire). The COT is
-                // wire-indexed.
-                if let Some(cot) = system7_cot()
-                    && let Some(flags) = cot.borrow().object_flags(1)
-                {
-                    self.go_2_config_flags.value.as_mut()[0] = flags.to_byte();
-                }
-            }
-            Some(CoIndex::Go3Value) => {
-                let go0_value = self.go_0.value.as_ref()[0];
-                self.go_3_value.value.as_mut()[0] = go0_value;
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_write(&mut self, idx: u16) {
-        match CoIndex::from_index(idx) {
-            Some(CoIndex::Go1CommFlags) => {
-                let flags = self.go_1_comm_flags.value.as_ref()[0];
-                self.go_0.status = ComObjectStatus::from_flags_byte(flags);
-            }
-            Some(CoIndex::Go2ConfigFlags) => {
-                // GO0 is at wire ASAP 1 (see prepare_read above).
-                if let Some(cot) = system7_cot() {
-                    let new_flags = ComObjectFlags::from_byte(self.go_2_config_flags.value.as_ref()[0]);
-                    cot.borrow_mut().set_object_flags(1, new_flags);
-                }
-            }
-            Some(CoIndex::Go3Value) => {
-                let new_value = self.go_3_value.value.as_ref()[0];
-                self.go_0.value.as_mut()[0] = new_value;
-            }
-            _ => {}
-        }
-    }
-}
+/// GO0 (logical 1, as the wire ASAP under `FIRST_ASAP = 0`) with its
+/// GO1–GO3 shadows; see [`crate::dut::shadow_objects`].
+pub const SHADOW_SETS: &[ShadowSet] = &[ShadowSet { main: 1, comm_flags: 2, config_flags: 3, value: 4 }];
 
 // ============================================================================
 // Compile-time configuration (RT8 tables)

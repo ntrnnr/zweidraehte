@@ -16,9 +16,7 @@ use zweidraehte_device::extension::Extension;
 use zweidraehte_device::layers::linklayers::mock::MockLinkLayerBuilder;
 use zweidraehte_device::layers::transport::Style3;
 use zweidraehte_device::memory::NoMemoryMap;
-use zweidraehte_device::objects::comm::{
-    ComObjectBusHook, ComObjectIndex, ComObjectInfo, ComObjectInfoMut, ComObjects,
-};
+use zweidraehte_device::objects::comm::{ComObjectIndex, ComObjectInfo, ComObjectInfoMut, ComObjects};
 use zweidraehte_device::storage::StaticIdentity;
 use zweidraehte_device::{HasAuthorization, HasPersistence, StackState};
 use zweidraehte_device::{PlainDeviceBuilder, StackDefinition};
@@ -84,8 +82,6 @@ impl ComObjects for NoCo {
         None
     }
 }
-
-impl ComObjectBusHook for NoCo {}
 
 #[derive(Clone, IntoBytes, TryFromBytes, KnownLayout, Immutable)]
 struct NoParams;

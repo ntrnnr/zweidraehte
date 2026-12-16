@@ -515,8 +515,7 @@ type is the object's **factory-default DPT** (a plain
 - **runtime**: the full stack's container — the struct is re-emitted
   with `ComObject<...>` fields (multi-DPT objects get a
   `ComObjectStorage` automatically sized to the widest `#[ets_ref]`
-  DPT), plus the `ComObjects`/`ComObjectIndex`/`ComObjectBusHook`
-  impls. With `#[ets_com_objects(runtime_cfg = "full")]` this half is
+  DPT), plus the `ComObjects`/`ComObjectIndex` impls. With `#[ets_com_objects(runtime_cfg = "full")]` this half is
   emitted behind `#[cfg(feature = "full")]` of the declaring crate,
   leaving a unit struct + metadata for builds without the device
   stack; without the argument the runtime is unconditional.
@@ -626,12 +625,11 @@ Field-level `#[ets(...)]`:
 
 Struct-level `#[ets(...)]`:
 
-- `bus_hook` — the derive still generates the `ComObjects` dispatch
-  but leaves the `ComObjectBusHook` impl to you (custom reaction to
-  bus writes).
 - `manual_impl` — generate only the metadata (`ETS_COMM_OBJECTS`,
-  `Index`, …); you hand-write both the `ComObjects` impl and the bus
-  hook.
+  `Index`, …); you hand-write the `ComObjects` impl.
+
+An application reacts to bus traffic through the stack's object events
+(`Stack::events`), not inside the container.
 
 ### What Gets Generated
 
@@ -642,8 +640,7 @@ Struct-level `#[ets(...)]`:
   `ETS_COMM_OBJECT_REFS: &'static [EtsCommObjectRefDef]`
 - `NUM_COMM_OBJECTS: usize`
 - `new()` seeding each object (honouring `initial = …`), plus the
-  `ComObjects` impl and bus hook unless `bus_hook` / `manual_impl`
-  opt out
+  `ComObjects` impl unless `manual_impl` opts out
 
 ---
 

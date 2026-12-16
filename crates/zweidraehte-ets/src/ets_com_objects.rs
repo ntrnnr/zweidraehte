@@ -1,7 +1,6 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::parse::ParseStream;
-use syn::spanned::Spanned;
 use syn::{Attribute, Fields, Token};
 
 /// Parse the attribute macro's arguments: optionally
@@ -382,20 +381,7 @@ pub(crate) fn ets_com_objects_impl(args: TokenStream2, item: TokenStream2) -> sy
         quote!()
     };
 
-    // Generate ComObjects impl unless manual_impl is set. Unless the
-    // user opted into writing the hook themselves via `#[ets(bus_hook)]`,
-    // also emit an empty `ComObjectBusHook` so the generated container
-    // satisfies the `StackDefinition::CO: ComObjects + ComObjectBusHook`
-    // bound.
-    let hook_impl = if struct_attrs.bus_hook {
-        // User writes `impl ComObjectBusHook for #struct_name { … }`
-        // next to the derive; the standard dispatch is still generated.
-        quote!()
-    } else {
-        quote! {
-            impl zweidraehte_device::objects::comm::ComObjectBusHook for #struct_name {}
-        }
-    };
+    // Generate ComObjects impl unless manual_impl is set.
     let com_objects_impl = if struct_attrs.manual_impl {
         quote!()
     } else {
@@ -424,7 +410,6 @@ pub(crate) fn ets_com_objects_impl(args: TokenStream2, item: TokenStream2) -> sy
                 }
             }
 
-            #hook_impl
         }
     };
 
@@ -602,8 +587,8 @@ fn emit_struct_verbatim(input: &syn::ItemStruct) -> TokenStream2 {
 
 /// Attach `#[cfg(feature = ...)]` to every top-level item in `tokens`.
 ///
-/// The runtime token streams may hold several items (an impl plus the
-/// bus hook, the selector enum plus its accessor impls); a cfg
+/// The runtime token streams may hold several items (the selector enum
+/// plus its accessor impls); a cfg
 /// attribute only applies to one item, so the stream is parsed back
 /// into items and each gets its own.
 fn apply_cfg_to_items(tokens: &TokenStream2, feature: &str) -> syn::Result<TokenStream2> {
@@ -671,16 +656,6 @@ fn generate_module_based_impl(
     // Users can still use helper methods to get human-readable indices.
 
     // Generate ComObjects impl that forwards to the array elements.
-    // Unless `#[ets(bus_hook)]` says the user writes the hook, also emit
-    // an empty `ComObjectBusHook` so the resulting type satisfies the
-    // `StackDefinition::CO` bound; manual_impl users must write both.
-    let hook_impl = if struct_attrs.bus_hook {
-        quote!()
-    } else {
-        quote! {
-            impl zweidraehte_device::objects::comm::ComObjectBusHook for #struct_name {}
-        }
-    };
     let com_objects_impl = if struct_attrs.manual_impl {
         quote!()
     } else {
@@ -709,7 +684,6 @@ fn generate_module_based_impl(
                 }
             }
 
-            #hook_impl
         }
     };
 
@@ -1022,9 +996,6 @@ fn to_title_case(s: &str) -> String {
 struct ComObjectsStructAttrs {
     /// Don't generate ComObjects trait impl
     manual_impl: bool,
-    /// Generate the ComObjects impl but skip the empty
-    /// `ComObjectBusHook` impl — the user writes the hook themselves.
-    bus_hook: bool,
     /// Selector enum type for generating variant struct
     selector_enum: Option<syn::Type>,
 }
@@ -1086,7 +1057,7 @@ struct ComObjectRefAttrs {
 }
 
 fn parse_com_objects_struct_attrs(attrs: &[Attribute]) -> syn::Result<ComObjectsStructAttrs> {
-    let mut result = ComObjectsStructAttrs { manual_impl: false, bus_hook: false, selector_enum: None };
+    let mut result = ComObjectsStructAttrs { manual_impl: false, selector_enum: None };
 
     for attr in attrs {
         if !attr.path().is_ident("ets") {
@@ -1100,8 +1071,6 @@ fn parse_com_objects_struct_attrs(attrs: &[Attribute]) -> syn::Result<ComObjects
 
                 if ident == "manual_impl" {
                     result.manual_impl = true;
-                } else if ident == "bus_hook" {
-                    result.bus_hook = true;
                 } else if ident == "selector_enum" {
                     input.parse::<Token![=]>()?;
                     result.selector_enum = Some(input.parse()?);
@@ -1115,14 +1084,6 @@ fn parse_com_objects_struct_attrs(attrs: &[Attribute]) -> syn::Result<ComObjects
         };
 
         syn::parse::Parser::parse2(parser, tokens)?;
-
-        if result.manual_impl && result.bus_hook {
-            return Err(syn::Error::new(
-                attr.span(),
-                "`bus_hook` is redundant with `manual_impl` — a manual impl already writes \
-                 `ComObjectBusHook` itself",
-            ));
-        }
     }
 
     Ok(result)

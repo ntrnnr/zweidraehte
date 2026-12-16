@@ -69,6 +69,17 @@ async fn handle_commands(stack: Stack<'static, IpcSecureConformanceTestStack>, c
 
 // ============================================================================
 // Entry point
+/// GO1–GO3 of the group-object sample application
+/// ([`zweidraehte_conformance::dut::shadow_objects`]).
+#[embassy_executor::task]
+async fn run_shadow_objects(stack: Stack<'static, IpcSecureConformanceTestStack>) {
+    zweidraehte_conformance::dut::shadow_objects::run_shadow_objects(
+        stack,
+        zweidraehte_conformance::dut::systemb_stack::SHADOW_SETS,
+    )
+    .await
+}
+
 // ============================================================================
 
 #[embassy_executor::main]
@@ -118,15 +129,6 @@ async fn main(spawner: Spawner) {
         seed_eitt_boot_siat(&mut storage.seq.borrow_mut());
     }
 
-    // Publish the CoTab reference used by the conformance-specific
-    // shadow-object hook (`ComObjectBusHook` impl on
-    // `ConformanceComObjects`). SAFETY: the CoTab lives inside
-    // `StackResources` which is 'static — the pointer remains valid
-    // for the process.
-    unsafe {
-        zweidraehte_conformance::dut::systemb_stack::set_conformance_cot(stack.communication_object_table());
-    }
-
     // Spawn the lifecycle → IPC bridge BEFORE the stack runner so its
     // subscriber is registered on the PubSubChannel before the AL's
     // first `poll()` publishes `ReadOnInitComplete`.
@@ -138,6 +140,9 @@ async fn main(spawner: Spawner) {
         unsafe { core::mem::transmute(lifecycle_sub) };
     spawner.spawn(dut_common::bridge_lifecycle_to_ipc(lifecycle_sub)).expect("spawn lifecycle bridge");
 
+    // The shadow objects subscribe to the object events before the runner
+    // can publish one.
+    spawner.spawn(run_shadow_objects(stack)).expect("spawn shadow objects");
     spawner.spawn(run_stack(runner)).expect("spawn stack runner");
     spawner.spawn(handle_commands(stack, command_channel)).expect("spawn command handler");
     spawner.spawn(storage_task(stack)).expect("storage_task spawnable once");

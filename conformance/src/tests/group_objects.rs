@@ -85,13 +85,11 @@
 //!
 //! ## Implementation Notes
 //!
-//! The shadow object mechanism (GO1/GO2/GO3 accessing GO0's internal state) is
-//! implemented via the `handle_write` and `prepare_read` hooks in the conformance
-//! harness's `ConformanceComObjects` implementation.
-//!
-//! A request flag written through GO1 goes out at once, as on a BCU1/BCU2: the
-//! application layer serves the flagged objects after every write hook, just as
-//! it does after a `Stack` request.
+//! The shadow objects (GO1/GO2/GO3 accessing GO0's internal state) are the DUT
+//! application's: it reacts to the stack's object events and mirrors GO0 into
+//! them (`dut::shadow_objects`). A request flag written through GO1 goes out at
+//! once, as on a BCU1/BCU2, because the application passes it on as a `Stack`
+//! request.
 //!
 //! ## Tests Implemented
 //!

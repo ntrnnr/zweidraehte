@@ -14,10 +14,7 @@ use crate::{
     layers::application::capabilities::{GroupValueAddressedSender, GroupValueEncoding, GroupValueSender},
     lifecycle::LifecycleEvent,
     objects::{
-        comm::{
-            ComObjectBusHook, ComObjectEvent, ComObjectIndex, ComObjectStatus, ComObjects, HasCommObjects,
-            HasGoSecurityView,
-        },
+        comm::{ComObjectEvent, ComObjectIndex, ComObjectStatus, ComObjects, HasCommObjects, HasGoSecurityView},
         tables::{
             AssociationTable, ComObjectTableEntry, CommunicationObjectTable, HasApplication, HasAssociationTable,
             HasCommunicationObjectTable, HasRunStateMachine,
@@ -415,8 +412,8 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
     /// Store `value` into the object at wire ASAP `asap` as an accepted
     /// `A_GroupValue_Write.ind` or `A_GroupValue_Response.ind`.
     ///
-    /// Sets the update flag, runs the application's write hook and
-    /// publishes the event. The caller has checked the configuration flags
+    /// Sets the update flag and publishes the event the application
+    /// reacts to. The caller has checked the configuration flags
     /// and that `value` has the object's size. Returns `false` when the
     /// object's storage disagrees with that size or does not exist.
     pub(crate) fn store_value(&self, asap: u16, apci: ApciCode, value: &[u8]) -> bool {
@@ -463,18 +460,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             if !pending {
                 objs.set_status(logical, ComObjectStatus::Updated);
             }
-
-            // Call write hook
-            objs.handle_write(logical);
         }
-
-        // The hook is application code, and an application reacts to a
-        // value by flagging requests: a BCU application that sets an
-        // object's transmit request expects its Group Object Server to send
-        // it (03/04/01 §3.3.2). Wake this layer so that a request the hook
-        // flagged goes out as one flagged through the `Stack` would. With
-        // nothing flagged, the wake-up costs one walk over the objects.
-        self.lctx.wake_application();
 
         // Publish event to the event channel
         if let Some(index) = <<D as StackDefinition>::CO as ComObjects>::Index::from_index(logical) {
@@ -566,9 +552,6 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             let response_tsap = self.state.ast().borrow().sending_tsap(asap).unwrap_or(tsap);
 
             info!("AL sending GroupValueResponse for ASAP {} TSAP {} size {}", asap, response_tsap, object_size);
-
-            // Call read hook
-            self.state.comm_objects().borrow_mut().prepare_read(logical);
 
             // The ASAP comes from the downloaded association table; an entry
             // outside the device's comm-object range (or whose storage size
@@ -729,7 +712,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             // Communication disabled - set error status but preserve the request type
             // BCU1/BCU2 behavior: Read/Write request stays pending with error indication
             let new_status = if read { ComObjectStatus::ReadRequestError } else { ComObjectStatus::WriteRequestError };
-            self.state.comm_objects().borrow_mut().set_status(logical, new_status);
+            self.settle_send(logical, new_status);
 
             debug!("AL comm object {} not enabled for communication (flags=0x{:02x})", asap, cot_info.flags.to_byte());
             return true;
@@ -738,7 +721,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
         if !cot_info.flags.transmission_enable() {
             // Transmission disabled - set error status but preserve the request type
             let new_status = if read { ComObjectStatus::ReadRequestError } else { ComObjectStatus::WriteRequestError };
-            self.state.comm_objects().borrow_mut().set_status(logical, new_status);
+            self.settle_send(logical, new_status);
 
             debug!("AL comm object {} transmission not enabled", asap);
 
@@ -771,7 +754,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
                 let stored = self.state.comm_objects().borrow().value(logical).map(<[u8]>::len);
                 if stored != Some(object_size) {
                     warn!("AL ASAP {} size mismatch: COT {} vs storage {:?}", asap, object_size, stored);
-                    self.state.comm_objects().borrow_mut().set_status(logical, ComObjectStatus::WriteRequestError);
+                    self.settle_send(logical, ComObjectStatus::WriteRequestError);
 
                     return true;
                 }
@@ -818,7 +801,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
                 );
                 let new_status =
                     if read { ComObjectStatus::ReadRequestError } else { ComObjectStatus::WriteRequestError };
-                self.state.comm_objects().borrow_mut().set_status(logical, new_status);
+                self.settle_send(logical, new_status);
                 return true;
             }
 
@@ -830,7 +813,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
                 warn!("AL no buffer for GroupValue {} of ASAP {}", if read { "Read" } else { "Write" }, asap);
                 let new_status =
                     if read { ComObjectStatus::ReadRequestError } else { ComObjectStatus::WriteRequestError };
-                self.state.comm_objects().borrow_mut().set_status(logical, new_status);
+                self.settle_send(logical, new_status);
                 return true;
             };
 
@@ -880,7 +863,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
         } else {
             // No sending TSAP found - error
             let new_status = if read { ComObjectStatus::ReadRequestError } else { ComObjectStatus::WriteRequestError };
-            self.state.comm_objects().borrow_mut().set_status(logical, new_status);
+            self.settle_send(logical, new_status);
 
             error!("AL no sending TSAP or transmission flag not set for ASAP {} - Flags: {:?}", asap, cot_info.flags);
         }
@@ -901,6 +884,21 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
     ///
     /// Returns `true` if a pending group send was found and processed,
     /// `false` if no group send was pending (confirmation is for something else).
+    /// Settle the group send of the object at `logical` with `status`, and
+    /// tell the application how it ended: `IdleOk` and `ReadRequest` mean
+    /// the telegram went out, every other status that it did not.
+    fn settle_send(&self, logical: u16, status: ComObjectStatus) {
+        self.state.comm_objects().borrow_mut().set_status(logical, status);
+
+        let event = match status {
+            ComObjectStatus::IdleOk | ComObjectStatus::ReadRequest => ComObjectEvent::Transmitted,
+            _ => ComObjectEvent::TransmitFailed,
+        };
+        if let Some(index) = <<D as StackDefinition>::CO as ComObjects>::Index::from_index(logical) {
+            self.lctx.publish_event(index, event);
+        }
+    }
+
     pub fn handle_tl_confirmation(&self, conf: &KnxMessageBuffer<Buffer<'static>>) -> bool {
         if conf.service_type() != ServiceType::T_GroupData_Con {
             return false;
@@ -913,14 +911,14 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
 
         if conf.ctrl_field().c() == Confirm::NoError {
             if pending.read {
-                self.state.comm_objects().borrow_mut().set_status(pending.logical, ComObjectStatus::ReadRequest);
+                self.settle_send(pending.logical, ComObjectStatus::ReadRequest);
             } else {
-                self.state.comm_objects().borrow_mut().set_status(pending.logical, ComObjectStatus::IdleOk);
+                self.settle_send(pending.logical, ComObjectStatus::IdleOk);
             }
         } else {
             let new_status =
                 if pending.read { ComObjectStatus::ReadRequestError } else { ComObjectStatus::WriteRequestError };
-            self.state.comm_objects().borrow_mut().set_status(pending.logical, new_status);
+            self.settle_send(pending.logical, new_status);
         }
 
         // Send the next flagged object from the wake-up dispatch rather
@@ -947,7 +945,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
         self.lctx.group_data.pending_group_send.set(None);
         let new_status =
             if pending.read { ComObjectStatus::ReadRequestError } else { ComObjectStatus::WriteRequestError };
-        self.state.comm_objects().borrow_mut().set_status(pending.logical, new_status);
+        self.settle_send(pending.logical, new_status);
         self.lctx.wake_application();
     }
 

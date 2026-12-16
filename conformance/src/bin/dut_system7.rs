@@ -3,7 +3,7 @@
 //! Spawned by the conformance-runner parent for the System 7 suites and
 //! the System 7 EITT profile. Same lifecycle as the plain DUT
 //! (`dut.rs`), specialised for `IpcSystem7TestStack`: the shadow-object
-//! hook and the EEPROM test regions live in the conformance wrapper
+//! sets and the EEPROM test regions live in the conformance wrapper
 //! types (`dut::system7_stack`), with the family memory map
 //! underneath as the surface under test.
 //!
@@ -108,6 +108,17 @@ async fn run_association_application(stack: Stack<'static, IpcSystem7TestStack>)
 
 // ============================================================================
 // Entry point
+/// GO1–GO3 of the group-object sample application
+/// ([`zweidraehte_conformance::dut::shadow_objects`]).
+#[embassy_executor::task]
+async fn run_shadow_objects(stack: Stack<'static, IpcSystem7TestStack>) {
+    zweidraehte_conformance::dut::shadow_objects::run_shadow_objects(
+        stack,
+        zweidraehte_conformance::dut::system7_stack::SHADOW_SETS,
+    )
+    .await
+}
+
 // ============================================================================
 
 #[embassy_executor::main]
@@ -151,14 +162,6 @@ async fn main(spawner: Spawner) {
         stack.flush_config().expect("the shared memory takes the conformance setup");
     }
 
-    // The shadow-object hook needs the live CoTab; the stack's tables live in
-    // STACK_RESOURCES, which is 'static, so the pointer remains valid for the
-    // process.
-    // SAFETY: the pointer outlives the stack (process-lifetime).
-    unsafe {
-        zweidraehte_conformance::dut::system7_stack::set_system7_cot(stack.communication_object_table());
-    }
-
     // Spawn the lifecycle → IPC bridge BEFORE the stack runner so its
     // subscriber is registered on the PubSubChannel before the AL's
     // first `poll()` publishes `ReadOnInitComplete`.
@@ -172,6 +175,9 @@ async fn main(spawner: Spawner) {
 
     // Register before the runner can publish the first incoming bus update.
     spawner.spawn(run_association_application(stack)).expect("spawn association application");
+    // The shadow objects subscribe to the object events before the runner
+    // can publish one.
+    spawner.spawn(run_shadow_objects(stack)).expect("spawn shadow objects");
     spawner.spawn(run_stack(runner)).expect("spawn stack runner");
     spawner.spawn(handle_commands(stack, command_channel)).expect("spawn command handler");
     spawner.spawn(storage_task(stack)).expect("storage_task spawnable once");

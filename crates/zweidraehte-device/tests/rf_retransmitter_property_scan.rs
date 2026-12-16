@@ -46,9 +46,7 @@ use zweidraehte_device::bcus::system_b::{
 use zweidraehte_device::context::layer::LayerContext;
 use zweidraehte_device::layers::linklayers::mock::MockLinkLayerBuilder;
 use zweidraehte_device::layers::transport::Style3;
-use zweidraehte_device::objects::comm::{
-    ComObjectBusHook, ComObjectIndex, ComObjectInfo, ComObjectInfoMut, ComObjects,
-};
+use zweidraehte_device::objects::comm::{ComObjectIndex, ComObjectInfo, ComObjectInfoMut, ComObjects};
 use zweidraehte_device::objects::interface::{
     FullPropertyReadRequest, FullPropertyWriteRequest, PropertyServiceHandler, pid,
 };
@@ -123,7 +121,6 @@ impl ComObjects for NoCo {
 }
 
 // Both bus-hook methods default to no-ops.
-impl ComObjectBusHook for NoCo {}
 
 // ============================================================================
 // Trivial parameters.

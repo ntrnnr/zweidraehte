@@ -464,8 +464,6 @@ impl ComObjects for NoComObjects {
     }
 }
 
-impl ComObjectBusHook for NoComObjects {}
-
 /// Trait for managing communication objects in a KNX application.
 ///
 /// All index-taking accessors return `None` (or no-op) for an out-of-range
@@ -540,42 +538,6 @@ pub trait ComObjects {
     {
         *self = Self::new();
     }
-}
-
-/// Opt-in bus-inbound hook for comm-object containers.
-///
-/// The application layer calls [`prepare_read`](Self::prepare_read) before
-/// serving an incoming `GroupValue_Read` and
-/// [`handle_write`](Self::handle_write) after processing an incoming
-/// `GroupValue_Write` or `GroupValue_Response`. The vast majority of
-/// devices don't need either hook — the ETS-macro-generated containers
-/// rely on the empty defaults below.
-///
-/// Devices that do need the hooks (e.g. BCU1-style shadow objects in
-/// the conformance harness) override them on their concrete
-/// `ComObjects` type. Any references to other stack state the hook
-/// needs (e.g. the CoTab for runtime flag mutation) must be held by the
-/// implementing type directly — the trait deliberately has no
-/// associated "context" type so that the `ComObjects` trait itself
-/// stays minimal.
-pub trait ComObjectBusHook {
-    /// Called synchronously just before a `GroupValue_Read` response
-    /// is serialised. Typical use: populate a synthesised value into
-    /// `self` that mirrors some other live state.
-    #[inline]
-    fn prepare_read(&mut self, _idx: u16) {}
-
-    /// Called synchronously immediately after a bus-originated update
-    /// to the object at `idx`. The new value has already been written
-    /// into `self` and the status set to `Updated`. Typical use:
-    /// propagate the write elsewhere (side-effect another object,
-    /// mutate a live CoTab entry, …).
-    ///
-    /// A request the hook flags on an object (status `WriteRequest` or
-    /// `ReadQueued`) goes out as one flagged through the `Stack` does: the
-    /// application layer serves the flagged objects after every hook.
-    #[inline]
-    fn handle_write(&mut self, _idx: u16) {}
 }
 
 /// Trait for device states that provide access to communication objects.
@@ -701,6 +663,21 @@ pub enum ComObjectEvent {
 
     /// A response to a read request was received
     ReadResponse,
+
+    /// The write or read this object requested went out: the transport
+    /// layer confirmed it. The object is `IdleOk` after a write and
+    /// `ReadRequest` after a read, which waits for its `ReadResponse`.
+    Transmitted,
+
+    /// The write or read this object requested did not go out. The C or T
+    /// flag forbade it, the object has no group address to send on, the
+    /// value did not fit, no buffer was free, or the transport layer
+    /// confirmed an error or never confirmed. The object carries
+    /// `WriteRequestError` or `ReadRequestError`.
+    ///
+    /// A BCU application learns the same by polling the transmission
+    /// status; this event spares the poll.
+    TransmitFailed,
 }
 
 #[cfg(test)]

@@ -559,7 +559,7 @@ impl<'a> DiagnosticsAugment<'a> {
     /// 03/05/01 §4.8.1.3.2 handles the command "as an accepted
     /// A_GroupValue_Write-PDU for the GO", subject to its configuration
     /// flags: the object updates as it would from the bus, with the update
-    /// flag, the application's write hook and the update event. NOTE 36
+    /// flag and the update event. NOTE 36
     /// confines it to the one object; other objects on the same group
     /// addresses keep their values.
     fn handle_go_diag_write_local<D: StackDefinition>(

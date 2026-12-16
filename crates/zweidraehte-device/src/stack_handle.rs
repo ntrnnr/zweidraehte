@@ -341,7 +341,13 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
                         ComObjectEvent::ReadResponse => {
                             return;
                         }
-                        ComObjectEvent::Updated | ComObjectEvent::LocallyUpdated | ComObjectEvent::Read => {
+                        // TODO: a `TransmitFailed` read can never be answered;
+                        // ending the wait there needs a `ReadObjectError` for it.
+                        ComObjectEvent::Updated
+                        | ComObjectEvent::LocallyUpdated
+                        | ComObjectEvent::Read
+                        | ComObjectEvent::Transmitted
+                        | ComObjectEvent::TransmitFailed => {
                             // Continue waiting - these are not read responses
                             continue;
                         }

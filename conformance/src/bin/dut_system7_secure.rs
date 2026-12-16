@@ -2,8 +2,7 @@
 //!
 //! Identical structure to [`dut_systemb_secure.rs`](conformance-dut-systemb-secure); the
 //! variations are the stack type (`IpcSystem7SecureTestStack`, mask
-//! 0705h) and the CoTab publication for this DUT's own shadow-object
-//! hook.
+//! 0705h) and this DUT's own shadow-object sets.
 //!
 //! Usage: `conformance-dut-system7-secure --shm-fd <N> --socket-fd <M>`
 
@@ -20,7 +19,7 @@ use zweidraehte_conformance::dut::fixture_common::{
 };
 use zweidraehte_conformance::dut::link::{IpcLinkLayerBuilder, set_primary_socket_fd};
 use zweidraehte_conformance::dut::system7_secure_stack::{
-    IpcSystem7SecureTestStack, SecureSystem7MemoryMap, device_info, set_system7_secure_cot,
+    IpcSystem7SecureTestStack, SecureSystem7MemoryMap, device_info,
 };
 use zweidraehte_conformance::ipc::shm::SharedMemory;
 use zweidraehte_nv::Loaded;
@@ -71,6 +70,17 @@ async fn handle_commands(stack: Stack<'static, IpcSystem7SecureTestStack>, comma
 
 // ============================================================================
 // Entry point
+/// GO1–GO3 of the group-object sample application
+/// ([`zweidraehte_conformance::dut::shadow_objects`]).
+#[embassy_executor::task]
+async fn run_shadow_objects(stack: Stack<'static, IpcSystem7SecureTestStack>) {
+    zweidraehte_conformance::dut::shadow_objects::run_shadow_objects(
+        stack,
+        zweidraehte_conformance::dut::system7_secure_stack::SHADOW_SETS,
+    )
+    .await
+}
+
 // ============================================================================
 
 #[embassy_executor::main]
@@ -120,12 +130,6 @@ async fn main(spawner: Spawner) {
         seed_eitt_boot_siat(&mut storage.seq.borrow_mut());
     }
 
-    // Publish the CoTab reference used by this DUT's shadow-object hook.
-    // SAFETY: the CoTab lives inside `StackResources`, which is 'static.
-    unsafe {
-        set_system7_secure_cot(stack.communication_object_table());
-    }
-
     // Spawn the lifecycle → IPC bridge BEFORE the stack runner so its
     // subscriber is registered before the AL's first poll publishes
     // `ReadOnInitComplete`.
@@ -135,6 +139,9 @@ async fn main(spawner: Spawner) {
         unsafe { core::mem::transmute(lifecycle_sub) };
     spawner.spawn(dut_common::bridge_lifecycle_to_ipc(lifecycle_sub)).expect("spawn lifecycle bridge");
 
+    // The shadow objects subscribe to the object events before the runner
+    // can publish one.
+    spawner.spawn(run_shadow_objects(stack)).expect("spawn shadow objects");
     spawner.spawn(run_stack(runner)).expect("spawn stack runner");
     spawner.spawn(handle_commands(stack, command_channel)).expect("spawn command handler");
     spawner.spawn(storage_task(stack)).expect("storage_task spawnable once");

@@ -30,9 +30,7 @@ use zweidraehte_device::layers::application::services::{PropertyExtValueService,
 use zweidraehte_device::layers::linklayers::knxip::{
     KnxNetIpBuilder, KnxNetIpDefinition, features::KnxIpSecureDeviceTcp,
 };
-use zweidraehte_device::objects::comm::{
-    ComObjectBusHook, ComObjectIndex, ComObjectInfo, ComObjectInfoMut, ComObjects,
-};
+use zweidraehte_device::objects::comm::{ComObjectIndex, ComObjectInfo, ComObjectInfoMut, ComObjects};
 use zweidraehte_device::prelude::IpPlatform;
 use zweidraehte_device::{DEFAULT_MULTICAST_ADDR, NoParams, PlainIpDeviceBuilder};
 use zweidraehte_device::{IpStateView, StackState};
@@ -110,8 +108,6 @@ impl ComObjects for IpSecureDutComObjects {
         None
     }
 }
-
-impl ComObjectBusHook for IpSecureDutComObjects {}
 
 // ============================================================================
 // Loopback platform

@@ -28,9 +28,7 @@ use zweidraehte_device::context::layer::LayerContext;
 use zweidraehte_device::layers::application::SecureEraseCodes;
 use zweidraehte_device::layers::application::services::StandardSecureAlServices;
 use zweidraehte_device::layers::linklayers::mock::MockLinkLayerBuilder;
-use zweidraehte_device::objects::comm::{
-    ComObjectBusHook, ComObjectIndex, ComObjectInfo, ComObjectInfoMut, ComObjects,
-};
+use zweidraehte_device::objects::comm::{ComObjectIndex, ComObjectInfo, ComObjectInfoMut, ComObjects};
 use zweidraehte_device::security::{SecureAugmentBundle, SecureResources};
 use zweidraehte_device::service::{Augment, ServiceRegistry};
 use zweidraehte_device::storage::{KeyValueStore, SecureStorage, SiatStore, StaticSecureIdentity};
@@ -132,8 +130,6 @@ impl ComObjects for NoCo {
         None
     }
 }
-
-impl ComObjectBusHook for NoCo {}
 
 #[derive(Clone, IntoBytes, TryFromBytes, KnownLayout, Immutable)]
 struct NoDeviceParams;

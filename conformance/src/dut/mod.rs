@@ -24,6 +24,8 @@
 //!   the exit sequence
 //! - [`link`] — the DUT's KNX link layer over the IPC socket (a
 //!   `LinkLayerBuilder`, so the stack sits on it unmodified)
+//! - [`shadow_objects`] — the group-object sample application's GO1–GO3,
+//!   which expose GO0's flags and value over the bus
 //! - [`fixture_common`] — family-neutral fixture vocabulary: the
 //!   conformance application's constants, the certification object, the
 //!   shm sequence store shared by the secure DUTs
@@ -60,6 +62,7 @@ pub mod micro_system7_secure_stack;
 pub mod micro_system7_stack;
 pub mod rf_light_switch_product;
 pub mod rf_light_switch_stack;
+pub mod shadow_objects;
 pub mod system7_product;
 pub mod system7_secure_stack;
 pub mod system7_stack;

@@ -51,18 +51,15 @@ use zweidraehte_proto::memory::{MemoryOperation, MemoryPermission, MemoryRegion,
 // - GO3 (ASAP 4): Exposes GO0's value as 8-bit
 // - GO4 (ASAP 5): For Read on Init testing
 //
-// Writing to GO1/GO2/GO3 modifies the internal state of GO0.
-// This is achieved through the prepare_read and handle_write hooks.
+// Writing to GO1/GO2/GO3 modifies the internal state of GO0. The DUT
+// application does this from the stack's object events; see
+// `dut::shadow_objects` and `SHADOW_SETS` below.
 
 pub mod comm_objs {
     use zweidraehte_ets_model::ets_com_objects;
     use zweidraehte_proto::dpt::{DPT_Colour_RGB, DPT_Switch, DPT_Value_1_Ucount};
 
-    // `bus_hook` keeps the derive-generated `ComObjects` dispatch but lets
-    // us write the `ComObjectBusHook` impl (the shadow-object mirroring)
-    // ourselves — see the hook impl below the module.
     #[ets_com_objects]
-    #[ets(bus_hook)]
     pub struct ConformanceComObjects {
         // ================================================================
         // GO0-GO3: 1-bit main object and shadow objects (ASAP 1-4)
@@ -90,8 +87,8 @@ pub mod comm_objs {
         /// Bit 7: Update Enable (Read Response Update)
         ///
         /// Seeded with GO0's default flags byte so the shadow value is
-        /// sensible even before the first `prepare_read` recomputes it
-        /// from the live CoTab.
+        /// sensible even before the shadow application first mirrors the
+        /// live CoTab.
         #[ets(index = 2, initial = DPT_Value_1_Ucount::from(0xDFu8))]
         pub go_2_config_flags: DPT_Value_1_Ucount,
 
@@ -189,158 +186,18 @@ pub mod comm_objs {
     }
 }
 
-// Custom bus hooks for the shadow objects (`#[ets(bus_hook)]` above).
-use comm_objs::{ConformanceComObjects, Index as CoIndex};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use crate::dut::shadow_objects::ShadowSet;
+use comm_objs::ConformanceComObjects;
 use zweidraehte_device::layers::application::services::StandardAlServices;
-use zweidraehte_device::objects::comm::ComObjectBusHook;
-use zweidraehte_device::objects::tables::CommunicationObjectTable;
 
-// ============================================================================
-// CoTab pointer for the ComObjectBusHook shadow objects
-// ============================================================================
-//
-// The 1.4.1 group-object tests synthesise BCU1-style "shadow" GOs
-// (GO1/GO2/GO3) that mirror GO0's status + configured CoTab flags +
-// value. `GO2 ← bus-write` mutates the live CoTab (to toggle ROI),
-// which means `ComObjectBusHook::handle_write` needs a reference to
-// the CoTab from `&mut self` alone. Rather than fight the
-// `#[ets_com_objects]` macro — which requires every struct
-// field to be a ComObject with an index — we park the CoTab pointer
-// in a process-global static set once from each DUT binary's startup.
-// Same pattern as `dut::link::PRIMARY_SOCKET_FD`. This keeps all
-// the unsafety localised to the conformance crate, off the library's
-// public traits.
-
-static COT_PTR: AtomicPtr<RefCell<conformance_config::CoTab>> = AtomicPtr::new(core::ptr::null_mut());
-
-/// Publish the COT reference used by the shadow-object hook.
-///
-/// Call once from each DUT binary's `main` after stack construction.
-/// The reference must outlive the hook's use of it — the conformance
-/// DUT keeps the stack + its tables alive for the entire process, so
-/// any reference from the stack's `communication_object_table()`
-/// satisfies that.
-///
-/// # Safety
-/// The caller guarantees that `cot` remains a valid reference for
-/// the duration of the process.
-pub unsafe fn set_conformance_cot(cot: &RefCell<conformance_config::CoTab>) {
-    COT_PTR.store(cot as *const _ as *mut _, Ordering::Release);
-}
-
-fn conformance_cot() -> Option<&'static RefCell<conformance_config::CoTab>> {
-    let ptr = COT_PTR.load(Ordering::Acquire);
-    // SAFETY: if non-null, the pointer was installed by `set_conformance_cot`
-    // with the caller's guarantee that the referent outlives the process.
-    unsafe { ptr.as_ref() }
-}
-
-// `ComObjects` (the per-index dispatch) is derive-generated —
-// `#[ets(bus_hook)]` only leaves the `ComObjectBusHook` impl below to us.
-
-// ============================================================================
-// BCU1-style shadow-object hook
-// ============================================================================
-//
-// GO1/GO2/GO3 (and their BYTE3 siblings) are synthesised objects that
-// mirror GO0's runtime state for the 1.4.1 group-object conformance
-// tests. The AL calls `prepare_read` before emitting a
-// `GroupValue_Response` and `handle_write` after accepting a
-// `GroupValue_Write`, giving us a synchronous place to wire the
-// mirroring logic. The CoTab pointer used by GO2's runtime-flag
-// mutation comes from the static installed by `set_conformance_cot`.
-
-impl ComObjectBusHook for ConformanceComObjects {
-    fn prepare_read(&mut self, idx: u16) {
-        match CoIndex::from_index(idx) {
-            Some(CoIndex::Go1CommFlags) => {
-                // GO1 reads GO0's communication status
-                let flags = self.go_0.status.to_flags_byte();
-                self.go_1_comm_flags.value.as_mut()[0] = flags;
-            }
-            Some(CoIndex::Go2ConfigFlags) => {
-                // GO2 reads GO0's configuration flags from the COT
-                // GO0 is at ASAP 1 (index 1 in the COT)
-                if let Some(cot) = conformance_cot()
-                    && let Some(flags) = cot.borrow().object_flags(1)
-                {
-                    self.go_2_config_flags.value.as_mut()[0] = flags.to_byte();
-                }
-            }
-            Some(CoIndex::Go3Value) => {
-                // GO3 reads GO0's value
-                let go0_value = self.go_0.value.as_ref()[0];
-                self.go_3_value.value.as_mut()[0] = go0_value;
-            }
-            // BYTE3 shadow objects
-            Some(CoIndex::Go1Byte3CommFlags) => {
-                // GO1_BYTE3 reads GO0_BYTE3's communication status
-                let flags = self.go_0_byte3.status.to_flags_byte();
-                self.go_1_byte3_comm_flags.value.as_mut()[0] = flags;
-            }
-            Some(CoIndex::Go2Byte3ConfigFlags) => {
-                // GO2_BYTE3 reads GO0_BYTE3's configuration flags from the COT
-                // GO0_BYTE3 is at ASAP 5 (index 5 in the COT)
-                if let Some(cot) = conformance_cot()
-                    && let Some(flags) = cot.borrow().object_flags(5)
-                {
-                    self.go_2_byte3_config_flags.value.as_mut()[0] = flags.to_byte();
-                }
-            }
-            Some(CoIndex::Go3Byte3Value) => {
-                // GO3_BYTE3 reads GO0_BYTE3's value (3 bytes)
-                let go0_value = self.go_0_byte3.value.as_ref();
-                self.go_3_byte3_value.value.as_mut().copy_from_slice(go0_value);
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_write(&mut self, idx: u16) {
-        match CoIndex::from_index(idx) {
-            Some(CoIndex::Go1CommFlags) => {
-                // GO1 write sets GO0's communication flags directly
-                // The value written becomes GO0's new comm flags
-                let flags = self.go_1_comm_flags.value.as_ref()[0];
-                self.go_0.status = ComObjectStatus::from_flags_byte(flags);
-            }
-            Some(CoIndex::Go2ConfigFlags) => {
-                // GO2 write modifies GO0's configuration flags in the COT
-                // GO0 is at ASAP 1 (index 1 in the COT)
-                if let Some(cot) = conformance_cot() {
-                    let new_flags = ComObjectFlags::from_byte(self.go_2_config_flags.value.as_ref()[0]);
-                    cot.borrow_mut().set_object_flags(1, new_flags);
-                }
-            }
-            Some(CoIndex::Go3Value) => {
-                // GO3 write modifies GO0's value directly
-                let new_value = self.go_3_value.value.as_ref()[0];
-                self.go_0.value.as_mut()[0] = new_value;
-            }
-            // BYTE3 shadow objects
-            Some(CoIndex::Go1Byte3CommFlags) => {
-                // GO1_BYTE3 write sets GO0_BYTE3's communication flags directly
-                let flags = self.go_1_byte3_comm_flags.value.as_ref()[0];
-                self.go_0_byte3.status = ComObjectStatus::from_flags_byte(flags);
-            }
-            Some(CoIndex::Go2Byte3ConfigFlags) => {
-                // GO2_BYTE3 write modifies GO0_BYTE3's configuration flags in the COT
-                // GO0_BYTE3 is at ASAP 5 (index 5 in the COT)
-                if let Some(cot) = conformance_cot() {
-                    let new_flags = ComObjectFlags::from_byte(self.go_2_byte3_config_flags.value.as_ref()[0]);
-                    cot.borrow_mut().set_object_flags(5, new_flags);
-                }
-            }
-            Some(CoIndex::Go3Byte3Value) => {
-                // GO3_BYTE3 write modifies GO0_BYTE3's value directly (3 bytes)
-                let new_value = self.go_3_byte3_value.value.as_ref();
-                self.go_0_byte3.value.as_mut().copy_from_slice(new_value);
-            }
-            _ => {}
-        }
-    }
-}
+/// GO0 (logical 0) and GO0_BYTE3 (logical 4), each with its GO1–GO3
+/// shadows; see [`crate::dut::shadow_objects`].
+pub const SHADOW_SETS: &[ShadowSet] = &[ShadowSet { main: 0, comm_flags: 1, config_flags: 2, value: 3 }, ShadowSet {
+    main: 4,
+    comm_flags: 5,
+    config_flags: 6,
+    value: 7,
+}];
 
 // ============================================================================
 // Test Stack Configuration

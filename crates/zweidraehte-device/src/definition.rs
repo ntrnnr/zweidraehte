@@ -20,7 +20,7 @@ use crate::{
     layers::transport::TransportStyle,
     memory::MemoryMap,
     objects::{
-        comm::{ComObjectBusHook, ComObjects},
+        comm::ComObjects,
         interface::{HasDeviceObject, PropertyServiceHandler},
     },
     rng::{NoRng, Rng},
@@ -257,13 +257,10 @@ pub trait StackDefinition: Copy + 'static {
     /// See the `ApplicationImpl` documentation for the full contract.
     type P: crate::objects::tables::app::ApplicationParameters;
 
-    /// Communication-object container. Must also implement
-    /// [`ComObjectBusHook`](crate::objects::comm::ComObjectBusHook) —
-    /// most devices pick up an empty impl (either written by hand or
-    /// emitted by `#[derive(EtsComObjects)]`); harnesses that need
-    /// bus-inbound side effects (e.g. BCU1-style shadow objects)
-    /// override the trait's default no-op methods.
-    type CO: ComObjects + ComObjectBusHook;
+    /// Communication-object container. An application reacts to what
+    /// happens on the bus through the stack's object events
+    /// ([`Stack::events`](crate::Stack::events)), not inside it.
+    type CO: ComObjects;
 
     /// Link-layer builder and its pre-allocated resource type.
     ///

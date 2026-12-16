@@ -113,6 +113,17 @@ async fn run_association_application(stack: Stack<'static, IpcConformanceTestSta
 
 // ============================================================================
 // Entry point
+/// GO1–GO3 of the group-object sample application
+/// ([`zweidraehte_conformance::dut::shadow_objects`]).
+#[embassy_executor::task]
+async fn run_shadow_objects(stack: Stack<'static, IpcConformanceTestStack>) {
+    zweidraehte_conformance::dut::shadow_objects::run_shadow_objects(
+        stack,
+        zweidraehte_conformance::dut::systemb_stack::SHADOW_SETS,
+    )
+    .await
+}
+
 // ============================================================================
 
 #[embassy_executor::main]
@@ -155,15 +166,6 @@ async fn main(spawner: Spawner) {
         stack.flush_config().expect("the shared memory takes the conformance setup");
     }
 
-    // Publish the CoTab reference used by the conformance-specific
-    // shadow-object hook (`ComObjectBusHook` impl on
-    // `ConformanceComObjects`). The CoTab lives inside `StackResources`
-    // which is 'static, so the pointer remains valid for the process.
-    // SAFETY: the pointer outlives the stack (process-lifetime).
-    unsafe {
-        zweidraehte_conformance::dut::systemb_stack::set_conformance_cot(stack.communication_object_table());
-    }
-
     // Spawn the lifecycle → IPC bridge BEFORE the stack runner so its
     // subscriber is registered on the PubSubChannel before the AL's
     // first `poll()` publishes `ReadOnInitComplete`.
@@ -178,6 +180,9 @@ async fn main(spawner: Spawner) {
     // Register the application subscriber before the runner can publish a bus
     // update; otherwise the first association test could race task startup.
     spawner.spawn(run_association_application(stack)).expect("spawn association application");
+    // The shadow objects subscribe to the object events before the runner
+    // can publish one.
+    spawner.spawn(run_shadow_objects(stack)).expect("spawn shadow objects");
     spawner.spawn(run_stack(runner)).expect("spawn stack runner");
     spawner.spawn(handle_commands(stack, command_channel)).expect("spawn command handler");
     spawner.spawn(storage_task(stack)).expect("storage_task spawnable once");
