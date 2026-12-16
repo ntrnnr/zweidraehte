@@ -312,9 +312,8 @@ async fn main(spawner: Spawner) {
     // KNX stack
     // ========================================================================
 
-    let link_layer_builder = TpUartLinkLayerBuilder::new(uart_tx, uart_rx)
-        .with_busy_flag(&BUSY_FLAG)
-        .with_chip_busy_channel(CHIP_BUSY.dyn_receiver());
+    let link_layer_builder =
+        TpUartLinkLayerBuilder::new(uart_tx, uart_rx).with_busy_flag(&BUSY_FLAG).with_chip_busy_channel(&CHIP_BUSY);
 
     // Allocate stack resources in a static (embassy tasks need 'static).
     static KNX_RESOURCES: StaticCell<StackResources<PicoTp1LightSwitch>> = StaticCell::new();

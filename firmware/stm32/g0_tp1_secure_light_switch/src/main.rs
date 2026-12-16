@@ -442,9 +442,8 @@ async fn main(spawner: Spawner) {
     let state_init = SystemBStateInit { identity: identity_data, resources };
 
     // --- KNX secure stack ----------------------------------------------------
-    let link_layer_builder = TpUartLinkLayerBuilder::new(uart_tx, uart_rx)
-        .with_busy_flag(&BUSY_FLAG)
-        .with_chip_busy_channel(CHIP_BUSY.dyn_receiver());
+    let link_layer_builder =
+        TpUartLinkLayerBuilder::new(uart_tx, uart_rx).with_busy_flag(&BUSY_FLAG).with_chip_busy_channel(&CHIP_BUSY);
 
     static KNX_RESOURCES: StaticCell<StackResources<Stm32G0SecureLightSwitch>> = StaticCell::new();
 

@@ -28,10 +28,7 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::DynamicSender;
-use zweidraehte_device::actor::{ActorRequest, Request};
-use zweidraehte_device::layers::linklayers::tpuart::busy::ChipBusyRequest;
+use zweidraehte_device::layers::linklayers::tpuart::busy::{ChipBusyChannel, ChipBusyRequest};
 use zweidraehte_device::storage::SaveGuard;
 
 /// The storage task's handle on the link layer's busy protections.
@@ -43,7 +40,7 @@ pub struct BusyGate {
     /// Chip busy-mode rendezvous towards the TPUART task
     /// (`TpUartLinkLayerBuilder::with_chip_busy_channel`). `None` on
     /// devices whose saves do not stall the executor.
-    pub chip_busy: Option<DynamicSender<'static, Request<ChipBusyRequest, ()>>>,
+    pub chip_busy: Option<&'static ChipBusyChannel>,
 }
 
 impl SaveGuard for BusyGate {
@@ -52,8 +49,8 @@ impl SaveGuard for BusyGate {
         // mode and wait for the TPUART task to confirm the command reached
         // the UART. After that it is safe to stall the executor.
         self.flag.store(true, Ordering::Release);
-        if let Some(sender) = self.chip_busy {
-            ActorRequest::<CriticalSectionRawMutex, _, _>::request(&sender, ChipBusyRequest::Activate).await;
+        if let Some(channel) = self.chip_busy {
+            channel.request(ChipBusyRequest::Activate).await;
         }
 
         let result = work();
@@ -61,8 +58,8 @@ impl SaveGuard for BusyGate {
         // Lower: disarm the chip's busy mode, then clear the software flag.
         // Order matters — the flag drops last so every frame until full
         // normality still gets a BUSY instead of silence.
-        if let Some(sender) = self.chip_busy {
-            ActorRequest::<CriticalSectionRawMutex, _, _>::request(&sender, ChipBusyRequest::Deactivate).await;
+        if let Some(channel) = self.chip_busy {
+            channel.request(ChipBusyRequest::Deactivate).await;
         }
         self.flag.store(false, Ordering::Release);
 
@@ -82,7 +79,7 @@ impl SaveGuard for BusyGate {
 /// // …
 /// TpUartLinkLayerBuilder::new(tx, rx)
 ///     .with_busy_flag(&BUSY_FLAG)
-///     .with_chip_busy_channel(CHIP_BUSY.dyn_receiver());
+///     .with_chip_busy_channel(&CHIP_BUSY);
 /// // …
 /// zweidraehte_device::storage_task! {
 ///     device: PicoTp1LightSwitch,
@@ -94,21 +91,15 @@ impl SaveGuard for BusyGate {
 macro_rules! tp1_busy_gate {
     () => {
         static BUSY_FLAG: ::core::sync::atomic::AtomicBool = ::core::sync::atomic::AtomicBool::new(false);
-        static CHIP_BUSY: ::embassy_sync::channel::Channel<
-            ::embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
-            ::zweidraehte_device::actor::Request<
-                ::zweidraehte_device::layers::linklayers::tpuart::busy::ChipBusyRequest,
-                (),
-            >,
-            1,
-        > = ::embassy_sync::channel::Channel::new();
+        static CHIP_BUSY: ::zweidraehte_device::layers::linklayers::tpuart::busy::ChipBusyChannel =
+            ::zweidraehte_device::layers::linklayers::tpuart::busy::ChipBusyChannel::new();
 
         /// Build the [`BusyGate`](embedded_common::BusyGate) the storage task
         /// raises around each flash save: the software busy flag turns ACKs into
         /// BUSY acknowledges, and the rendezvous channel arms the transceiver's
         /// autonomous busy mode before the executor stalls.
         fn busy_gate() -> $crate::BusyGate {
-            $crate::BusyGate { flag: &BUSY_FLAG, chip_busy: Some(CHIP_BUSY.dyn_sender()) }
+            $crate::BusyGate { flag: &BUSY_FLAG, chip_busy: Some(&CHIP_BUSY) }
         }
     };
 }

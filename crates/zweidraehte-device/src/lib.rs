@@ -35,8 +35,6 @@ pub use state::{
     HasSecurityState, ReadObjectError, StackState, UpdateObjectError,
 };
 
-pub mod actor;
-
 mod definition;
 pub use definition::{NoParams, StackDefinition};
 

@@ -55,12 +55,11 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_futures::select::{Either, Either4, select, select4};
-use embassy_sync::channel::{DynamicReceiver, DynamicSender};
+use embassy_sync::channel::DynamicSender;
 use embassy_time::{Instant, Timer};
 use heapless::Deque;
 
-use crate::actor::Request;
-use busy::ChipBusyRequest;
+use busy::{ChipBusyChannel, ChipBusyRequest};
 
 use crate::buffers::Buffer;
 use crate::context::{AddressTableContext, IndividualAddressContext, LinkLayerBufferContext, MaxRetryCountContext};
@@ -174,7 +173,7 @@ pub struct TpUartLinkLayerBuilder<W, R, A = AutoAddressChecker> {
     uart_rx: R,
     address_checker: A,
     busy_flag: Option<&'static AtomicBool>,
-    chip_busy_rx: Option<DynamicReceiver<'static, Request<ChipBusyRequest, ()>>>,
+    chip_busy: Option<&'static ChipBusyChannel>,
 }
 
 impl<W, R> TpUartLinkLayerBuilder<W, R, AutoAddressChecker> {
@@ -185,14 +184,14 @@ impl<W, R> TpUartLinkLayerBuilder<W, R, AutoAddressChecker> {
     /// and broadcasts. The checker is constructed from the stack context
     /// at build time.
     pub fn new(uart_tx: W, uart_rx: R) -> Self {
-        Self { uart_tx, uart_rx, address_checker: AutoAddressChecker, busy_flag: None, chip_busy_rx: None }
+        Self { uart_tx, uart_rx, address_checker: AutoAddressChecker, busy_flag: None, chip_busy: None }
     }
 }
 
 impl<W, R, A: AddressChecker> TpUartLinkLayerBuilder<W, R, A> {
     /// Create a builder with a custom [`AddressChecker`].
     pub fn with_address_checker(uart_tx: W, uart_rx: R, address_checker: A) -> Self {
-        Self { uart_tx, uart_rx, address_checker, busy_flag: None, chip_busy_rx: None }
+        Self { uart_tx, uart_rx, address_checker, busy_flag: None, chip_busy: None }
     }
 }
 
@@ -205,11 +204,11 @@ impl<W, R, A> TpUartLinkLayerBuilder<W, R, A> {
         self
     }
 
-    /// Accept chip busy-mode rendezvous requests on `receiver` (see
+    /// Accept chip busy-mode rendezvous requests on `channel` (see
     /// [`busy::ChipBusyRequest`]). Required on platforms where a flash
     /// save stalls the executor — the chip then answers BUSY by itself.
-    pub fn with_chip_busy_channel(mut self, receiver: DynamicReceiver<'static, Request<ChipBusyRequest, ()>>) -> Self {
-        self.chip_busy_rx = Some(receiver);
+    pub fn with_chip_busy_channel(mut self, channel: &'static ChipBusyChannel) -> Self {
+        self.chip_busy = Some(channel);
         self
     }
 }
@@ -274,7 +273,7 @@ where
         let mrc = context.max_retry_count();
         ll.set_retry_config(RetryConfig::new(mrc & 0x07, (mrc >> 4) & 0x07));
         ll.set_busy_flag(self.busy_flag);
-        ll.set_chip_busy_receiver(self.chip_busy_rx);
+        ll.set_chip_busy_channel(self.chip_busy);
         async move { ll.run(req_rx).await }
     }
 }
@@ -324,7 +323,7 @@ where
         let mrc = context.max_retry_count();
         ll.set_retry_config(RetryConfig::new(mrc & 0x07, (mrc >> 4) & 0x07));
         ll.set_busy_flag(self.busy_flag);
-        ll.set_chip_busy_receiver(self.chip_busy_rx);
+        ll.set_chip_busy_channel(self.chip_busy);
         async move { ll.run(req_rx).await }
     }
 }
@@ -385,7 +384,7 @@ where
     // software flag turns ACKs into BUSY acknowledges, the rendezvous
     // channel arms the chip's autonomous busy mode for full stalls.
     busy_flag: Option<&'static AtomicBool>,
-    chip_busy_rx: Option<DynamicReceiver<'static, Request<ChipBusyRequest, ()>>>,
+    chip_busy: Option<&'static ChipBusyChannel>,
 }
 
 /// Pending transmission waiting for link layer to become idle
@@ -460,7 +459,7 @@ where
             send_timeout_deadline: None,
             prev_control_byte: 0xFF,
             busy_flag: None,
-            chip_busy_rx: None,
+            chip_busy: None,
         }
     }
 
@@ -474,23 +473,23 @@ where
         self.busy_flag = flag;
     }
 
-    /// Set the chip busy-mode rendezvous receiver (see [`busy`]).
-    pub fn set_chip_busy_receiver(&mut self, receiver: Option<DynamicReceiver<'static, Request<ChipBusyRequest, ()>>>) {
-        self.chip_busy_rx = receiver;
+    /// Set the chip busy-mode rendezvous channel (see [`busy`]).
+    pub fn set_chip_busy_channel(&mut self, channel: Option<&'static ChipBusyChannel>) {
+        self.chip_busy = channel;
     }
 
     /// Arm or disarm the chip's autonomous busy mode on behalf of the
-    /// storage task (see [`busy`]). The reply is the requester's
+    /// storage task (see [`busy`]). The confirmation is the requester's
     /// guarantee that the command byte was handed to the UART before
     /// it stalls the executor with a blocking flash operation.
-    async fn handle_chip_busy_request(&mut self, request: Request<ChipBusyRequest, ()>) {
+    async fn handle_chip_busy_request(&mut self, channel: &ChipBusyChannel, request: ChipBusyRequest) {
         match self.main_ctx.chip_type.busy_mode_commands() {
             Some((activate, deactivate)) => {
-                let command = match request.get() {
+                let command = match request {
                     ChipBusyRequest::Activate => activate,
                     ChipBusyRequest::Deactivate => deactivate,
                 };
-                debug!("TPUART: chip busy mode {:?} (0x{:02X})", request.get(), command);
+                debug!("TPUART: chip busy mode {:?} (0x{:02X})", request, command);
                 self.uart_write(&[command]).await;
             }
             None => {
@@ -500,7 +499,7 @@ where
                 warn!("TPUART: chip busy mode unsupported on {:?}, save proceeds unprotected", self.main_ctx.chip_type);
             }
         }
-        request.reply(()).await;
+        channel.confirm(request);
     }
 
     /// Write bytes to the UART, logging them at trace level.
@@ -1250,12 +1249,12 @@ where
             // Chip busy-mode rendezvous from the storage task: shares
             // the request arm of the select (both are rare external
             // commands). Pends forever when no channel is wired. The
-            // receiver is copied out so the future doesn't borrow
+            // channel is copied out so the future doesn't borrow
             // `self` alongside the mutable UART read.
-            let chip_busy_rx = self.chip_busy_rx;
+            let chip_busy = self.chip_busy;
             let chip_busy_future = async {
-                match chip_busy_rx {
-                    Some(rx) => rx.receive().await,
+                match chip_busy {
+                    Some(channel) => (channel, channel.next_request().await),
                     None => core::future::pending().await,
                 }
             };
@@ -1317,8 +1316,8 @@ where
                         }
                     }
                 }
-                Either4::Third(Either::Second(chip_busy_req)) => {
-                    self.handle_chip_busy_request(chip_busy_req).await;
+                Either4::Third(Either::Second((channel, request))) => {
+                    self.handle_chip_busy_request(channel, request).await;
                 }
                 Either4::Fourth(_) => {
                     // Send pump: transmit the next frame byte
