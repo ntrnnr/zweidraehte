@@ -949,6 +949,22 @@ pub trait HasRoutingCount {
     fn set_routing_count(&self, value: u8);
 }
 
+/// Trait for types that keep the device's hardware type (PID 78).
+///
+/// The hardware type names the product group the device's hardware belongs
+/// to (03/05/01 §4.3.28), so a management client loads only applications
+/// made for it. It starts as the descriptor's value and is writable at the
+/// manufacturer's level, so production can set it. A write must survive a
+/// restart, and no erase code clears it: it identifies the hardware, not
+/// its configuration.
+pub trait HasHardwareType {
+    /// The current hardware type.
+    fn hardware_type(&self) -> [u8; 6];
+
+    /// Replace the hardware type, persistently.
+    fn set_hardware_type(&self, value: [u8; 6]);
+}
+
 /// Trait for types that provide a max retry count.
 ///
 /// The max retry count (PID 52) encodes DLL retry parameters for TP1 devices:

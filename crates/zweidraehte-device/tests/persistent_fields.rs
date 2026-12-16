@@ -18,7 +18,7 @@ use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 use zweidraehte_device::DeviceDefinition;
 use zweidraehte_device::layers::linklayers::mock::MockLinkLayerBuilder;
 use zweidraehte_device::objects::comm::{ComObjects, NoComObjects};
-use zweidraehte_device::objects::interface::HasRoutingCount;
+use zweidraehte_device::objects::interface::{HasHardwareType, HasRoutingCount};
 use zweidraehte_device::objects::tables::{
     HasAddressTable, HasApplication, HasAssociationTable, HasCommunicationObjectTable, HasLoadStateMachine,
     HasPeiApplication, LoadControlPolicy, LoadEvent, LoadState, Table, TableMemory,
@@ -110,6 +110,15 @@ macro_rules! common_fields {
         #[test]
         fn routing_count() {
             assert_field_persists($fresh, |s| s.set_routing_count(s.routing_count() ^ 0x03), |s| s.routing_count());
+        }
+
+        #[test]
+        fn hardware_type() {
+            assert_field_persists(
+                $fresh,
+                |s| s.set_hardware_type([0x00, 0x12, 0x34, 0x56, 0x78, 0x9A]),
+                |s| s.hardware_type(),
+            );
         }
 
         #[test]

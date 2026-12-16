@@ -38,8 +38,8 @@ use zweidraehte_proto::dpt::{
 };
 
 use super::{
-    ArrayPropertyWithPrefixRead, ArrayPropertyWithPrefixWrite, InterfaceObject, PropertyAccess, PropertyDescriptor,
-    PropertyError, PropertyRead, WriteResponse, interface_object, pid,
+    ArrayPropertyWithPrefixRead, ArrayPropertyWithPrefixWrite, HasHardwareType, InterfaceObject, PropertyAccess,
+    PropertyDescriptor, PropertyError, PropertyRead, WriteResponse, interface_object, pid,
 };
 use zweidraehte_proto::access::AccessPolicy;
 
@@ -104,7 +104,7 @@ use zweidraehte_proto::access::AccessPolicy;
 // Every property must spell out `policy` explicitly — the macro has no
 // defaults.
 #[interface_object(object_type = InterfaceObjectType::Device)]
-pub struct DeviceObject<'a, S: StackState> {
+pub struct DeviceObject<'a, S: StackState + HasHardwareType> {
     /// Reference to the stack-state for properties that mirror runtime fields
     /// (programming mode, serial number, address). User-declared — the macro
     /// does not inject fields; closures reach `self.state` via the
@@ -123,10 +123,6 @@ pub struct DeviceObject<'a, S: StackState> {
          policy = AccessPolicy::READ_OPEN_WRITE_TOOL, rl = Runtime, wl = SystemManufacturer)]
     pub version: PDT_Version,
 
-    #[io(pid = pid::device::HARDWARE_TYPE, pdt = PDT_Generic06, access = RW,
-         policy = AccessPolicy::READ_OPEN_WRITE_TOOL, rl = Runtime, wl = ProductManufacturer)]
-    pub hardware_type: PDT_Generic06,
-
     #[io(pid = pid::device::DEVICE_DESCRIPTOR, pdt = PDT_UnsignedInt, access = RO,
          policy = AccessPolicy::READ_OPEN_WRITE_TOOL, rl = Runtime, wl = SystemManufacturer)]
     pub device_descriptor: PDT_UnsignedInt,
@@ -136,6 +132,18 @@ pub struct DeviceObject<'a, S: StackState> {
     pub routing_count: RoutingCount,
 
     // ----- Virtual properties (unit fields, erased; closures take `&Self`) -----
+
+    // The hardware type lives in the device state, which persists it; a
+    // field here would lose a write at the next restart.
+    #[io(pid = pid::device::HARDWARE_TYPE, pdt = PDT_Generic06, access = RW,
+         policy = AccessPolicy::READ_OPEN_WRITE_TOOL, rl = Runtime, wl = ProductManufacturer,
+         read = |this: &Self| this.state.hardware_type(),
+         write = |this: &mut Self, data: &[u8]| -> Result<WriteResponse, PropertyError> {
+             let Ok(value) = <[u8; 6]>::try_from(data) else { return Err(PropertyError::TypeMismatch) };
+             this.state.set_hardware_type(value);
+             Ok(WriteResponse::Echo)
+         })]
+    hardware_type: (),
 
     // Programming mode is backed by StackState so both the application
     // layer (via property read/write) and the link layer (for discovery
@@ -205,7 +213,7 @@ pub struct DeviceObject<'a, S: StackState> {
     device_address: (),
 }
 
-impl<'a, S: StackState> DeviceObject<'a, S> {
+impl<'a, S: StackState + HasHardwareType> DeviceObject<'a, S> {
     /// Create a fresh device object backed by the given `state`.
     ///
     /// Constructors are hand-written rather than macro-generated: each
@@ -217,7 +225,6 @@ impl<'a, S: StackState> DeviceObject<'a, S> {
             device_control: DeviceControl::default(),
             order_info: PDT_Generic10::default(),
             version: PDT_Version::default(),
-            hardware_type: PDT_Generic06::default(),
             device_descriptor: PDT_UnsignedInt::default(),
             routing_count: RoutingCount::default(),
         }
@@ -225,12 +232,11 @@ impl<'a, S: StackState> DeviceObject<'a, S> {
 
     /// Create a device object from a [`DeviceDescriptor`].
     ///
-    /// Populates hardware type, mask version, and other static properties
-    /// from the descriptor. Serial number, manufacturer ID, and max APDU
-    /// length are read dynamically from the `StackState`.
+    /// Populates the mask version and other static properties from the
+    /// descriptor. Serial number, manufacturer ID, max APDU length and the
+    /// hardware type are read dynamically from the state.
     pub fn from_descriptor(state: &'a S, desc: &DeviceDescriptor) -> Self {
         let mut obj = Self::new(state);
-        obj.hardware_type = PDT_Generic06::with_value(desc.hardware_type);
         obj.version = PDT_Version::with_value(KNXVersion::from_triplet(0, 0, 1));
         obj.device_descriptor = PDT_UnsignedInt::with_value(desc.mask_version.as_u16());
         obj

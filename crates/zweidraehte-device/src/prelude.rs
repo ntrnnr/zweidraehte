@@ -40,9 +40,9 @@ pub use crate::lifecycle::LifecycleEvent;
 
 // Interface objects (traits + response/error types)
 pub use crate::objects::interface::{
-    FullPropertyReadRequest, FullPropertyWriteRequest, HasDeviceObject, HasMaxRetryCount, HasRoutingCount,
-    InterfaceObject, PropertyDescriptionResponse, PropertyError, PropertyReadRequest, PropertyServiceHandler,
-    PropertyWriteRequest, WriteResponse,
+    FullPropertyReadRequest, FullPropertyWriteRequest, HasDeviceObject, HasHardwareType, HasMaxRetryCount,
+    HasRoutingCount, InterfaceObject, PropertyDescriptionResponse, PropertyError, PropertyReadRequest,
+    PropertyServiceHandler, PropertyWriteRequest, WriteResponse,
 };
 
 // Application-layer capabilities (augments and services call these)

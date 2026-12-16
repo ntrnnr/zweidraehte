@@ -14,11 +14,11 @@ use zweidraehte_proto::dpt::{
 use zweidraehte_proto::properties::PropertyError;
 
 use crate::StackState;
-use crate::objects::interface::{WriteResponse, interface_object, pid};
+use crate::objects::interface::{HasHardwareType, WriteResponse, interface_object, pid};
 use zweidraehte_proto::device::DeviceDescriptor;
 
 #[interface_object(object_type = InterfaceObjectType::Device, levels = 16, object_type_rl = Controller)]
-pub struct System7DeviceObject<'a, S: StackState> {
+pub struct System7DeviceObject<'a, S: StackState + HasHardwareType> {
     /// Stack state backing the virtual properties (programming mode,
     /// serial number, individual address, max APDU length).
     pub state: &'a S,
@@ -35,10 +35,6 @@ pub struct System7DeviceObject<'a, S: StackState> {
          policy = AccessPolicy::READ_OPEN_WRITE_TOOL, rl = Controller, wl = SystemManufacturer)]
     pub version: PDT_Version,
 
-    #[io(pid = pid::device::HARDWARE_TYPE, pdt = PDT_Generic06, access = RW,
-         policy = AccessPolicy::READ_OPEN_WRITE_TOOL, rl = Controller, wl = ProductManufacturer)]
-    pub hardware_type: PDT_Generic06,
-
     #[io(pid = pid::device::DEVICE_DESCRIPTOR, pdt = PDT_UnsignedInt, access = RO,
          policy = AccessPolicy::READ_OPEN_WRITE_TOOL, rl = Controller, wl = SystemManufacturer)]
     pub device_descriptor: PDT_UnsignedInt,
@@ -48,6 +44,18 @@ pub struct System7DeviceObject<'a, S: StackState> {
     pub routing_count: RoutingCount,
 
     // ----- Virtual properties -----
+
+    // The hardware type lives in the device state, which persists it; a
+    // field here would lose a write at the next restart.
+    #[io(pid = pid::device::HARDWARE_TYPE, pdt = PDT_Generic06, access = RW,
+         policy = AccessPolicy::READ_OPEN_WRITE_TOOL, rl = Controller, wl = ProductManufacturer,
+         read = |this: &Self| this.state.hardware_type(),
+         write = |this: &mut Self, data: &[u8]| -> Result<WriteResponse, PropertyError> {
+             let Ok(value) = <[u8; 6]>::try_from(data) else { return Err(PropertyError::TypeMismatch) };
+             this.state.set_hardware_type(value);
+             Ok(WriteResponse::Echo)
+         })]
+    hardware_type: (),
 
     // One flag with the memory byte at 0060h; both views go through
     // `StackState`, and both carry the same levels (see
@@ -99,7 +107,7 @@ pub struct System7DeviceObject<'a, S: StackState> {
     device_address: (),
 }
 
-impl<'a, S: StackState> System7DeviceObject<'a, S> {
+impl<'a, S: StackState + HasHardwareType> System7DeviceObject<'a, S> {
     /// Create a fresh device object backed by the given `state`.
     pub fn new(state: &'a S) -> Self {
         Self {
@@ -107,7 +115,6 @@ impl<'a, S: StackState> System7DeviceObject<'a, S> {
             device_control: DeviceControl::default(),
             order_info: PDT_Generic10::default(),
             version: PDT_Version::default(),
-            hardware_type: PDT_Generic06::default(),
             device_descriptor: PDT_UnsignedInt::default(),
             routing_count: RoutingCount::default(),
         }
@@ -116,7 +123,6 @@ impl<'a, S: StackState> System7DeviceObject<'a, S> {
     /// Create a device object from a [`DeviceDescriptor`].
     pub fn from_descriptor(state: &'a S, desc: &DeviceDescriptor) -> Self {
         let mut obj = Self::new(state);
-        obj.hardware_type = PDT_Generic06::with_value(desc.hardware_type);
         obj.version = PDT_Version::with_value(KNXVersion::from_triplet(0, 0, 1));
         obj.device_descriptor = PDT_UnsignedInt::with_value(desc.mask_version.as_u16());
         obj

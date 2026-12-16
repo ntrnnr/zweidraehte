@@ -330,6 +330,15 @@ macro_rules! forward_device_state_traits {
             }
         }
 
+        impl $crate::objects::interface::HasHardwareType for $outer {
+            fn hardware_type(&self) -> [u8; 6] {
+                self.$field.hardware_type()
+            }
+            fn set_hardware_type(&self, value: [u8; 6]) {
+                self.$field.set_hardware_type(value)
+            }
+        }
+
         impl $crate::__macro_support::access::HasConnectionAuth for $outer {
             fn connection_access(&self, slot: u8) -> $crate::__macro_support::access::AccessContext {
                 self.$field.connection_access(slot)

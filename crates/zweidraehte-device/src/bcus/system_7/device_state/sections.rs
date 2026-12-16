@@ -10,6 +10,7 @@
 //! | 02 | program version, PEI type, program-2 version | Record | 11 |
 //! | 03–07 | control of ADT, AST, COT, application, application 2 | Record | 14 each |
 //! | 08–0B | data of ADT (with the IA), AST, COT, application parameters | Image | table size |
+//! | 0C | hardware type (PID 78) | Record | 6 |
 //! | 20–7F | the extension state's sections, ids from [`ids`](crate::sections::ids) | | |
 //!
 //! Ids 03–0B are the family-neutral table sections
@@ -42,6 +43,12 @@ use super::System7DeviceState;
 pub const SECTION_DEVICE: SectionId = 0x01;
 /// Program version (5), PEI type (1), program-2 version (5).
 pub const SECTION_VERSIONS: SectionId = 0x02;
+/// Hardware type (6), PID 78 of the Device Object.
+///
+/// A section of its own rather than a field of the device record: the
+/// device record resets to constants, while the hardware type's factory
+/// value is the descriptor's, and no erase code touches it.
+pub const SECTION_HARDWARE_TYPE: SectionId = 0x0C;
 
 const DEVICE_LEN: usize = DeviceRecord::LEN;
 const VERSIONS_LEN: usize = ProgramVersions::LEN;
@@ -160,6 +167,7 @@ impl<
         f(record(SECTION_DEVICE, device_len));
         f(record(SECTION_VERSIONS, versions_len));
         self.tables().for_each_section(f);
+        f(record(SECTION_HARDWARE_TYPE, const { crate::sections::checked_section_len(<[u8; 6]>::LEN) }));
         self.extension_state.for_each_section(f);
     }
 
@@ -168,6 +176,7 @@ impl<
         match id {
             SECTION_DEVICE => ConfigRecord::read::<_, DEVICE_LEN>(&self.device_record(), offset, buf),
             SECTION_VERSIONS => ConfigRecord::read::<_, VERSIONS_LEN>(&self.versions(), offset, buf),
+            SECTION_HARDWARE_TYPE => ConfigRecord::read::<_, 6>(&self.hardware_type.get(), offset, buf),
             id if tables.contains(id) => tables.read_section(id, offset, buf),
             id if ES::owns(id) => self.extension_state.read_section(id, offset, buf),
             _ => panic!("System7DeviceState has no such section"),
@@ -179,6 +188,10 @@ impl<
         match id {
             SECTION_DEVICE => {
                 self.set_device_record(ConfigRecord::decode::<_, DEVICE_LEN>(offset, bytes)?);
+                Ok(())
+            }
+            SECTION_HARDWARE_TYPE => {
+                self.hardware_type.set(ConfigRecord::decode::<[u8; 6], 6>(offset, bytes)?);
                 Ok(())
             }
             SECTION_VERSIONS => {
@@ -212,6 +225,7 @@ impl<
         match id {
             SECTION_DEVICE => self.set_device_record(DeviceRecord::FACTORY),
             SECTION_VERSIONS => self.set_versions(ProgramVersions::built_in(D::DEVICE)),
+            SECTION_HARDWARE_TYPE => self.hardware_type.set(D::DEVICE.hardware_type),
             // The address table keeps its IA slot, as `reset_address_table`
             // does: a lost group-address list must not re-address the device.
             SECTION_ADT_DATA => {

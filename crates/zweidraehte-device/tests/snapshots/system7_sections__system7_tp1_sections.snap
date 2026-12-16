@@ -13,5 +13,6 @@ expression: table(&plain_state(false))
 0x09 Image 11
 0x0a Image 31
 0x0b Image 24
+0x0c Record 6
 0x20 Record 1
-fingerprint 0x0bb3a04a
+fingerprint 0xc1e37fbb

@@ -26,7 +26,7 @@ use crate::{
     extension::ExtensionState,
     objects::{
         comm::{ComObjects, HasCommObjects, HasGoSecurityView},
-        interface::{HasMaxRetryCount, HasRoutingCount},
+        interface::{HasHardwareType, HasMaxRetryCount, HasRoutingCount},
         tables::{
             AbsoluteAlloc, HasAddressTable, HasApplication, HasAssociationTable, HasCommunicationObjectTable,
             HasLoadStateMachine, HasPeiApplication, LoadState, Table, addr8::AddrTab8Impl, app::Application,
@@ -87,6 +87,10 @@ pub struct System7DeviceState<
 
     /// Routing count (hop count) for outgoing messages.
     routing_count: Cell<u8>,
+
+    /// Hardware type (PID 78): the descriptor's value until production
+    /// writes another. Persisted in its own section; no erase code clears it.
+    hardware_type: Cell<[u8; 6]>,
 
     /// Programming mode flag (volatile — does not survive restarts).
     ///
@@ -201,6 +205,7 @@ impl<
             identity,
             auth_keys: RefCell::new(device.auth_keys),
             routing_count: Cell::new(device.routing_count),
+            hardware_type: Cell::new(D::DEVICE.hardware_type),
             programming_mode: Cell::new(false),
             option_reg: Cell::new(device.option_reg),
             max_apdu_length: Cell::new(D::MAX_APDU_LENGTH),
@@ -659,6 +664,19 @@ impl<const ADT_SIZE: usize, const AST_SIZE: usize, const COT_SIZE: usize, D: Sta
 
     fn set_routing_count(&self, value: u8) {
         self.routing_count.set(value);
+        self.mark_dirty();
+    }
+}
+
+impl<const ADT_SIZE: usize, const AST_SIZE: usize, const COT_SIZE: usize, D: StackDefinition, ES: ExtensionState>
+    HasHardwareType for System7DeviceState<ADT_SIZE, AST_SIZE, COT_SIZE, D, ES>
+{
+    fn hardware_type(&self) -> [u8; 6] {
+        self.hardware_type.get()
+    }
+
+    fn set_hardware_type(&self, value: [u8; 6]) {
+        self.hardware_type.set(value);
         self.mark_dirty();
     }
 }

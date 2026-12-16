@@ -13,10 +13,11 @@ expression: table(&secure_state(false))
 0x09 Image 11
 0x0a Image 31
 0x0b Image 24
+0x0c Record 6
 0x20 Record 1
 0x28 Record 20
 0x29 Record 106
 0x2a Image 146
 0x2b Image 82
 0x2c Image 10
-fingerprint 0x025a8dea
+fingerprint 0x4076f1a3

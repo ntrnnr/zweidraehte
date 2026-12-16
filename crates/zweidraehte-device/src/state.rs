@@ -8,7 +8,7 @@ use crate::config::MAX_APDU_LENGTH_EXTENDED;
 use crate::device_model::DeviceModelNotifier;
 use crate::objects::{
     comm::{HasCommObjects, HasGoSecurityView},
-    interface::HasRoutingCount,
+    interface::{HasHardwareType, HasRoutingCount},
     tables::{HasAddressTable, HasApplication, HasAssociationTable, HasCommunicationObjectTable, LoadState},
 };
 use crate::storage::DeviceIdentity;
@@ -463,6 +463,7 @@ pub trait CoreDeviceState<CO>:
     + HasDiagnosticsContext
     + HasConnectionAuth
     + HasRoutingCount
+    + HasHardwareType
     + DeviceModelNotifier
     + 'static
 {
@@ -482,6 +483,7 @@ impl<T, CO> CoreDeviceState<CO> for T where
         + HasDiagnosticsContext
         + HasConnectionAuth
         + HasRoutingCount
+        + HasHardwareType
         + DeviceModelNotifier
         + 'static
 {
