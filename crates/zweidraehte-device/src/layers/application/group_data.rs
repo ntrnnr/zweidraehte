@@ -30,6 +30,7 @@ use zweidraehte_proto::messages::{
     builder::MessageBuilder,
     knx::*,
 };
+use zweidraehte_proto::security::{GoSecurityFlags, go_flags_accept};
 
 // ============================================================================
 // Types
@@ -43,6 +44,22 @@ pub(crate) enum GroupValue<'v> {
     Short(u8),
     /// The octets after the APCI.
     Full(&'v [u8]),
+}
+
+impl<'v> GroupValue<'v> {
+    /// The value a group telegram carries.
+    ///
+    /// A frame that ends with the APCI carries its value in the six low
+    /// bits of the APCI octet; a longer one carries it in the octets that
+    /// follow. The encoding must match the object it reaches, which
+    /// `deliver_write` checks per object.
+    pub(crate) fn of(msg: &'v KnxMessageBuffer<Buffer<'static>>) -> Self {
+        if msg.len() == offsets::MSG_APDU {
+            GroupValue::Short(msg.get_short_apci_data())
+        } else {
+            GroupValue::Full(&msg.buf()[offsets::MSG_APDU..])
+        }
+    }
 }
 
 /// Tracks a pending group value send for deferred CO status update.
@@ -200,18 +217,8 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             return;
         }
 
-        // A frame that ends with the APCI carries its value in the six low
-        // bits of the APCI octet; a longer one carries it in the octets that
-        // follow. The encoding must match the object it reaches, which
-        // `deliver_write` checks per object.
-        let value = if ind.len() == offsets::MSG_APDU {
-            GroupValue::Short(ind.get_short_apci_data())
-        } else {
-            GroupValue::Full(&ind.buf()[offsets::MSG_APDU..])
-        };
-
         trace!("AL incoming TSAP: {:?}", ind.get_connection_nr());
-        self.deliver_write(ind.get_connection_nr(), apci, value);
+        self.deliver_write(ind.get_connection_nr(), apci, GroupValue::of(ind), None);
     }
 
     /// Handle `A_GroupValue_Read.ind`
@@ -274,11 +281,49 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
     //
     // The Group Object Server's handling of an `A_GroupValue_Write.ind`,
     // `A_GroupValue_Response.ind` or `A_GroupValue_Read.ind` on one TSAP,
-    // wherever the indication comes from: a frame from the bus, or a
-    // telegram that Group Object Diagnostics sends and also indicates to
-    // this device's own application layer (03/05/01 §4.8.1.3.3 and
-    // §4.8.1.3.5). Both run the same configuration-flag checks, so a
-    // diagnostic command reaches no object the bus could not reach.
+    // wherever the indication comes from: a frame from the bus, a write
+    // or response one of this device's own objects transmits (03/03/07
+    // §3.1.1), or a telegram that Group Object Diagnostics sends and also
+    // indicates to this device's own application layer (03/05/01
+    // §4.8.1.3.3 and §4.8.1.3.5). All run the same configuration-flag
+    // checks, so a local indication reaches no object the bus could not
+    // reach.
+
+    /// Whether a local indication on `tsap` at `received` security reaches
+    /// the objects there.
+    ///
+    /// The indication inherits the security of the request it mirrors
+    /// (03/05/01 NOTE 37), so the objects take it on exactly the terms on
+    /// which they take the same telegram from the bus: every object on the
+    /// group address must accept that security, as the Secure Application
+    /// Layer requires of a received frame. A device without KNX Data Secure
+    /// has no flags, so everything passes.
+    pub(crate) fn accepts_local_indication(&self, tsap: u16, received: GoSecurityFlags) -> bool {
+        let ast = self.state.ast().borrow();
+        go_flags_accept(ast.asaps_for_tsap(tsap).map(|asap| self.state.go_security_flags(asap)), received)
+    }
+
+    /// Indicate a write or response that object `sender` transmits in
+    /// `msg` to this device's other objects on the same group address.
+    ///
+    /// The Application Layer "shall update all the ASAPs with the same
+    /// TSAP" when it sends a write or read response via one of them
+    /// (03/03/07 §3.1.1), and each of those indications carries the
+    /// security of the request (03/05/01 NOTE 37). The sender itself keeps
+    /// its value and the status of its own send.
+    fn indicate_to_siblings(&self, sender: u16, apci: ApciCode, msg: &KnxMessageBuffer<Buffer<'static>>) {
+        let tsap = msg.get_connection_nr();
+        let received = match msg.required_security() {
+            RequiredSecurity::AuthConf => GoSecurityFlags::AUTH_CONF,
+            RequiredSecurity::Auth => GoSecurityFlags::AUTH,
+            _ => GoSecurityFlags::PLAIN,
+        };
+        if !self.accepts_local_indication(tsap, received) {
+            debug!("AL local {:?} from ASAP {} not indicated (security flags differ on TSAP {})", apci, sender, tsap);
+            return;
+        }
+        self.deliver_write(tsap, apci, GroupValue::of(msg), Some(sender));
+    }
 
     /// Deliver a group value written or reported on `tsap` to every
     /// object associated with it.
@@ -287,8 +332,9 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
     /// must be operational. Each object then takes the value if its
     /// configuration flags admit the service and the value's encoding and
     /// size match the object; an object that does not is skipped and the
-    /// others still update.
-    pub(crate) fn deliver_write(&self, tsap: u16, apci: ApciCode, value: GroupValue<'_>) {
+    /// others still update. `sender` names the object that transmitted
+    /// the value itself, which this delivery passes over.
+    pub(crate) fn deliver_write(&self, tsap: u16, apci: ApciCode, value: GroupValue<'_>, sender: Option<u16>) {
         // Unload retains table bytes for incremental downloads. Their presence
         // is not validity: every resource must be loaded before using them.
         if !D::application_status(self.state).is_operational() {
@@ -298,6 +344,9 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
 
         for asap in self.state.ast().borrow().asaps_for_tsap(tsap) {
             trace!("AL processing ASAP: {}", asap);
+            if Some(asap) == sender {
+                continue;
+            }
 
             let Some(cot_info) = self.state.cot().borrow().object(asap) else {
                 error!("Invalid ASAP: {}", asap);
@@ -397,7 +446,23 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             }
 
             dst.copy_from_slice(value);
-            objs.set_status(logical, ComObjectStatus::Updated);
+
+            // A BCU keeps the update flag apart from the transmission
+            // status (03/05/01 §4.8.1 Table 33: bit 3 against bits 1–0), so
+            // a value that arrives does not cancel a transmission the
+            // object still owes. One status cannot hold both, so a pending
+            // request wins: the object sends what it now holds, and its
+            // confirmation settles the status as usual. This matters most
+            // for two objects on one group address that both have a request
+            // flagged: the first one's send updates the second, which must
+            // still go out.
+            let pending = matches!(
+                objs.status(logical),
+                Some(ComObjectStatus::WriteRequest | ComObjectStatus::ReadQueued | ComObjectStatus::Busy)
+            );
+            if !pending {
+                objs.set_status(logical, ComObjectStatus::Updated);
+            }
 
             // Call write hook
             objs.handle_write(logical);
@@ -540,6 +605,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
                 );
             });
 
+            self.indicate_to_siblings(asap, ApciCode::GroupValueResponse, &msg);
             self.lctx.push_outbox(msg.into_inner());
 
             trace!(
@@ -801,6 +867,12 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             // conf_rx) can update the CO status.
             let sent_at = embassy_time::Instant::now();
             self.lctx.group_data.pending_group_send.set(Some(PendingGroupSend { logical, read, sent_at }));
+
+            // A write also updates this device's other objects on the
+            // group address; a read asks only the other devices.
+            if !read {
+                self.indicate_to_siblings(asap, ApciCode::GroupValueWrite, &msg);
+            }
 
             // Send fire-and-forget to TL — confirmation handled in handle_tl_confirmation
             debug!("AL -> TL: GroupValue {} ASAP {} TSAP {}", if read { "Read" } else { "Write" }, asap, tsap);

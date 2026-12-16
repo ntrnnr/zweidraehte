@@ -23,6 +23,7 @@ use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::os::unix::io::RawFd;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
@@ -376,7 +377,12 @@ pub trait ConformanceStack: StackDefinition<Storage: DeviceStorage<Self::State>>
     /// Ordinary `TriggerWrite` calls transmit the current value. The
     /// Management association-table sample application instead asks the
     /// operator to toggle its local status inputs, so those fixture-only
-    /// objects change value immediately before transmission.
+    /// objects take the toggled input immediately before transmission.
+    ///
+    /// Each input keeps its own state, as a push button does: it does not
+    /// follow the object's value. The objects share a group address, so
+    /// one object's send updates the other (03/03/07 §3.1.1), and an input
+    /// that toggled the object's value would toggle the other's.
     const TOGGLE_WRITE_ASAPS: &'static [u16] = &[];
 }
 
@@ -424,14 +430,18 @@ pub async fn handle_ipc_command<S: ConformanceStack>(stack: Stack<'static, S>, c
         RunnerMessage::TriggerWrite { asap, .. } => {
             log::info!("CMD: TriggerWrite(ASAP {})", asap);
 
-            if S::TOGGLE_WRITE_ASAPS.contains(&asap) {
+            if let Some(input) = S::TOGGLE_WRITE_ASAPS.iter().position(|&toggle| toggle == asap) {
+                // One bit per input, cleared at every spawn like the
+                // object values.
+                static TOGGLE_INPUTS: AtomicU32 = AtomicU32::new(0);
+                let bit = 1u32 << input;
+                let pressed = TOGGLE_INPUTS.fetch_xor(bit, Ordering::Relaxed) & bit == 0;
+
                 let logical = asap.checked_sub(S::FIRST_ASAP).expect("toggle ASAP is in range");
                 let objects = stack.objects();
                 let mut objects = objects.borrow_mut();
                 let object = objects.info_mut(logical).expect("toggle ASAP names an object");
-                let value = object.value.first_mut().expect("toggle object has one byte");
-
-                *value ^= 1;
+                *object.value.first_mut().expect("toggle object has one byte") = u8::from(pressed);
             }
 
             if let Err(error) = stack.write_object_by_asap(asap) {

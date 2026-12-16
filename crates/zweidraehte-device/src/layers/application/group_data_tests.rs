@@ -197,12 +197,12 @@ fn a_delivered_value_must_match_the_objects_encoding_and_size() {
     let context = LayerContext::<Definition>::new(manager.dyn_buffer_manager(), &());
     let group = GroupDataProvider::new(state, &context);
 
-    group.deliver_write(1, ApciCode::GroupValueWrite, GroupValue::Short(5));
-    group.deliver_write(1, ApciCode::GroupValueWrite, GroupValue::Full(&[1, 2]));
+    group.deliver_write(1, ApciCode::GroupValueWrite, GroupValue::Short(5), None);
+    group.deliver_write(1, ApciCode::GroupValueWrite, GroupValue::Full(&[1, 2]), None);
     assert_eq!(u8::from(stack.objects().borrow().white.value), 0, "a mismatched value leaves the object alone");
     assert_ne!(stack.objects().borrow().white.status, ComObjectStatus::Updated);
 
-    group.deliver_write(1, ApciCode::GroupValueWrite, GroupValue::Full(&[42]));
+    group.deliver_write(1, ApciCode::GroupValueWrite, GroupValue::Full(&[42]), None);
     assert_eq!(u8::from(stack.objects().borrow().white.value), 42);
     assert_eq!(stack.objects().borrow().white.status, ComObjectStatus::Updated);
 }
@@ -234,10 +234,10 @@ fn a_stored_value_wakes_the_application_layer() {
     let context = LayerContext::<Definition>::new(manager.dyn_buffer_manager(), &());
     let group = GroupDataProvider::new(state, &context);
 
-    group.deliver_write(1, ApciCode::GroupValueWrite, GroupValue::Full(&[1, 2]));
+    group.deliver_write(1, ApciCode::GroupValueWrite, GroupValue::Full(&[1, 2]), None);
     assert!(!context.app_wake.signaled(), "a rejected value wakes nothing");
 
-    group.deliver_write(1, ApciCode::GroupValueWrite, GroupValue::Full(&[42]));
+    group.deliver_write(1, ApciCode::GroupValueWrite, GroupValue::Full(&[42]), None);
     assert!(context.app_wake.signaled(), "a stored value wakes the layer");
 }
 
@@ -273,6 +273,64 @@ fn a_group_read_gets_one_response_from_the_first_object_that_may_answer() {
         group.deliver_read(1, Priority::Low);
         assert_eq!(manager.dyn_buffer_manager().allocated_count(), responses, "flags {first:#04x}/{second:#04x}");
     }
+}
+
+/// A write or read response sent from one object updates the device's other
+/// objects on the same group address (03/03/07 §3.1.1), as the same telegram
+/// from the bus would. The sending object keeps the status of its own send.
+#[test]
+fn a_send_updates_the_other_objects_on_its_group_address() {
+    use crate::{
+        context::layer::LayerContext,
+        layers::application::group_data::GroupDataProvider,
+        objects::{
+            comm::{ComObjects, HasCommObjects},
+            tables::TableMemory,
+        },
+    };
+    use zweidraehte_proto::messages::knx::Priority;
+
+    let stack = stack();
+    let state = stack.state();
+    // One group address, linked to `white` (ASAP 1) and `enabled` (ASAP 2),
+    // both coded as one-octet objects that may write, answer and update.
+    state.adt().borrow_mut().write(0, &[0, 1, 0x10, 1]);
+    state.ast().borrow_mut().write(0, &[0, 2, 0, 1, 0, 1, 0, 1, 0, 2]);
+    state.cot().borrow_mut().write(0, &[0, 2, 0xdf, 7, 0xdf, 7]);
+    start_application(stack);
+    load_tables(stack);
+
+    let buffers = Box::leak(Box::new([[0u8; 128]; 4]));
+    // SAFETY: both manager and backing memory live for the whole test run.
+    let manager = Box::leak(Box::new(unsafe { BufferManager::new(buffers) }));
+    let context = LayerContext::<Definition>::new(manager.dyn_buffer_manager(), &());
+    let group = GroupDataProvider::new(state, &context);
+    let value = |logical| state.comm_objects().borrow().value(logical).expect("the object exists")[0];
+
+    // A flagged write from `white` reaches `enabled`.
+    state.comm_objects().borrow_mut().value_mut(0).expect("the object exists")[0] = 42;
+    stack.objects().borrow_mut().white.status = ComObjectStatus::WriteRequest;
+    group.send_next_flagged();
+    assert_eq!(value(1), 42);
+    assert_eq!(stack.objects().borrow().enabled.status, ComObjectStatus::Updated);
+    assert_eq!(stack.objects().borrow().white.status, ComObjectStatus::Busy);
+
+    // So does the response `white` gives to a read from the bus.
+    state.comm_objects().borrow_mut().value_mut(0).expect("the object exists")[0] = 7;
+    group.deliver_read(1, Priority::Low);
+    assert_eq!(value(1), 7);
+    assert_eq!(value(0), 7, "the responding object keeps its own value");
+
+    // An object that still owes a send keeps its request when the other
+    // object's send updates it, so both go out.
+    // The earlier write is still waiting for its confirmation; drop it.
+    context.group_data.pending_group_send.set(None);
+    stack.objects().borrow_mut().white.status = ComObjectStatus::WriteRequest;
+    stack.objects().borrow_mut().enabled.status = ComObjectStatus::WriteRequest;
+    state.comm_objects().borrow_mut().value_mut(0).expect("the object exists")[0] = 3;
+    group.send_next_flagged();
+    assert_eq!(value(1), 3);
+    assert_eq!(stack.objects().borrow().enabled.status, ComObjectStatus::WriteRequest);
 }
 
 /// A full write takes its length from the downloaded CO table, which may
