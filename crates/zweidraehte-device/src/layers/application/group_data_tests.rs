@@ -143,7 +143,7 @@ fn unloaded_retained_tables_block_group_input_output_and_read_on_init() {
         group.handle_write_or_response(&mut frame(37), ApciCode::GroupValueWrite);
         assert_eq!(u8::from(stack.objects().borrow().white.value), 99, "unloaded resource {unloaded}");
 
-        stack.objects().borrow_mut().white.status = ComObjectStatus::ReadRequest;
+        stack.objects().borrow_mut().white.status = ComObjectStatus::ReadQueued;
         group.send_group_value_request(0, true);
         assert_eq!(manager.dyn_buffer_manager().allocated_count(), 0, "unloaded resource {unloaded} must not send");
 
@@ -158,7 +158,7 @@ fn unloaded_retained_tables_block_group_input_output_and_read_on_init() {
         group.handle_write_or_response(&mut frame(37), ApciCode::GroupValueWrite);
         assert_eq!(u8::from(stack.objects().borrow().white.value), 37);
 
-        stack.objects().borrow_mut().white.status = ComObjectStatus::ReadRequest;
+        stack.objects().borrow_mut().white.status = ComObjectStatus::ReadQueued;
         group.send_group_value_request(0, true);
         assert_eq!(manager.dyn_buffer_manager().allocated_count(), 1, "loaded configuration can send");
     }
@@ -258,4 +258,135 @@ fn read_on_init_sends_one_read_per_interval_however_often_it_is_polled() {
     group.poll();
     assert_eq!(read(), (true, false));
     assert_eq!(group.next_deadline(), Some(due));
+}
+
+/// The application layer sends the flagged objects one at a time, in
+/// object order: the confirmation of one send wakes the layer for the
+/// next, and a confirmation of anything but a group send settles nothing.
+#[test]
+fn flagged_objects_go_out_one_at_a_time_in_object_order() {
+    use crate::{
+        context::layer::LayerContext, layers::application::group_data::GroupDataProvider, objects::tables::TableMemory,
+    };
+    use zweidraehte_proto::messages::knx::ServiceType;
+
+    let stack = stack();
+    let state = stack.state();
+    // One group address; `white` (ASAP 1) and `counter` (ASAP 3) are
+    // linked to it, and every object may transmit (flags `0xdf`).
+    state.adt().borrow_mut().write(0, &[0, 1, 0x10, 1]);
+    state.ast().borrow_mut().write(0, &[0, 2, 0, 1, 0, 1, 0, 1, 0, 3]);
+    state.cot().borrow_mut().write(0, &[0, 3, 0xdf, 7, 0xdf, 0, 0xdf, 10]);
+    start_application(stack);
+    load_tables(stack);
+
+    let buffers = Box::leak(Box::new([[0u8; 128]; 4]));
+    // SAFETY: both manager and backing memory live for the whole test run.
+    let manager = Box::leak(Box::new(unsafe { BufferManager::new(buffers) }));
+    let context = LayerContext::<Definition>::new(manager.dyn_buffer_manager(), &());
+    let group = GroupDataProvider::new(state, &context);
+
+    // Flag the higher object first: the order of flagging does not matter.
+    stack.objects().borrow_mut().counter.status = ComObjectStatus::WriteRequest;
+    stack.objects().borrow_mut().white.status = ComObjectStatus::ReadQueued;
+    let statuses = || {
+        let objects = stack.objects().borrow();
+        (objects.white.status, objects.counter.status)
+    };
+
+    group.send_next_flagged();
+    assert_eq!(statuses(), (ComObjectStatus::Busy, ComObjectStatus::WriteRequest));
+
+    // Another wake-up while the read waits for its confirmation sends
+    // nothing.
+    group.send_next_flagged();
+    assert_eq!(manager.dyn_buffer_manager().allocated_count(), 1);
+
+    let mut sent = context.outbox.borrow_mut().take_next().expect("the read went to the outbox");
+
+    // The confirmation of a response this device sent is not the read's.
+    sent.set_service_type(ServiceType::T_DataUnack_Con);
+    assert!(!group.handle_tl_confirmation(&sent));
+    assert_eq!(statuses(), (ComObjectStatus::Busy, ComObjectStatus::WriteRequest));
+
+    sent.set_service_type(ServiceType::T_GroupData_Con);
+    assert!(group.handle_tl_confirmation(&sent));
+    drop(sent);
+    assert_eq!(statuses(), (ComObjectStatus::ReadRequest, ComObjectStatus::WriteRequest));
+    assert!(context.app_wake.signaled(), "the confirmation wakes the layer for the next object");
+
+    group.send_next_flagged();
+    assert_eq!(statuses(), (ComObjectStatus::ReadRequest, ComObjectStatus::Busy));
+}
+
+/// A group send whose confirmation never comes fails after
+/// `PENDING_GROUP_SEND_TIMEOUT` instead of blocking every later send.
+#[test]
+fn an_unconfirmed_group_send_fails_after_the_timeout() {
+    use super::PENDING_GROUP_SEND_TIMEOUT;
+    use crate::{
+        context::layer::LayerContext, layers::application::group_data::GroupDataProvider, objects::tables::TableMemory,
+    };
+
+    let stack = stack();
+    let state = stack.state();
+    state.adt().borrow_mut().write(0, &[0, 1, 0x10, 1]);
+    state.ast().borrow_mut().write(0, &[0, 2, 0, 1, 0, 1, 0, 1, 0, 3]);
+    state.cot().borrow_mut().write(0, &[0, 3, 0xdf, 7, 0xdf, 0, 0xdf, 10]);
+    start_application(stack);
+    load_tables(stack);
+
+    let buffers = Box::leak(Box::new([[0u8; 128]; 4]));
+    // SAFETY: both manager and backing memory live for the whole test run.
+    let manager = Box::leak(Box::new(unsafe { BufferManager::new(buffers) }));
+    let context = LayerContext::<Definition>::new(manager.dyn_buffer_manager(), &());
+    let group = GroupDataProvider::new(state, &context);
+
+    stack.objects().borrow_mut().white.status = ComObjectStatus::WriteRequest;
+    stack.objects().borrow_mut().counter.status = ComObjectStatus::WriteRequest;
+    group.send_next_flagged();
+    let sent_at = context.group_data.pending_group_send.get().expect("the write is in flight").sent_at;
+    assert_eq!(group.next_deadline(), Some(sent_at + PENDING_GROUP_SEND_TIMEOUT));
+
+    // Just before the timeout nothing changes.
+    group.expire_pending_send(sent_at + PENDING_GROUP_SEND_TIMEOUT - embassy_time::Duration::from_ticks(1));
+    assert_eq!(stack.objects().borrow().white.status, ComObjectStatus::Busy);
+    assert!(!context.app_wake.signaled());
+
+    group.expire_pending_send(sent_at + PENDING_GROUP_SEND_TIMEOUT);
+    assert_eq!(stack.objects().borrow().white.status, ComObjectStatus::WriteRequestError);
+    assert!(context.group_data.pending_group_send.get().is_none());
+    assert!(context.app_wake.signaled(), "the timeout wakes the layer for the next object");
+
+    group.send_next_flagged();
+    assert_eq!(stack.objects().borrow().counter.status, ComObjectStatus::Busy);
+}
+
+/// The `Stack` methods only flag the request and wake the application
+/// layer. Updating an object again before its write went out keeps one
+/// request with the latest value; a sync request occupies its one slot
+/// until the layer takes it.
+#[test]
+fn stack_requests_are_flags_that_coalesce() {
+    use crate::{SyncError, SyncOptions};
+
+    let stack = stack();
+    start_application(stack);
+    let context = stack.inner.layer_context;
+
+    let white = Index::White;
+    stack.update_object(white, DPT_Scaling::from(10)).expect("an idle object accepts an update");
+    stack.update_object(white, DPT_Scaling::from(20)).expect("a queued write takes a newer value");
+    assert_eq!(stack.objects().borrow().white.status, ComObjectStatus::WriteRequest);
+    assert_eq!(u8::from(stack.objects().borrow().white.value), 20);
+    assert!(context.app_wake.signaled());
+
+    stack.objects().borrow_mut().white.status = ComObjectStatus::Busy;
+    assert!(stack.update_object(white, DPT_Scaling::from(30)).is_err(), "an object on the bus is busy");
+    assert!(stack.read_object(white).is_err(), "an object on the bus is busy");
+
+    let options = SyncOptions::default();
+    stack.initiate_sync(0x1101, options).expect("the slot is free");
+    assert_eq!(stack.initiate_sync(0x1102, options), Err(SyncError::Pending));
+    assert_eq!(context.sync_request.take().map(|request| request.peer_ia), Some(0x1101));
 }

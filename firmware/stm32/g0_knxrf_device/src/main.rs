@@ -197,7 +197,7 @@ async fn app_task(knx: Stack<'static, Stm32G0KnxRf>, btn_pin: ExtiInput<'static>
         let long_press = params.long_press_time.as_duration();
 
         let event = btn.wait_for_event(debounce, Some(long_press)).await;
-        app::handle_button_event(&knx, &params, event, ButtonId::Btn1, &mut button_state).await;
+        app::handle_button_event(&knx, &params, event, ButtonId::Btn1, &mut button_state);
     }
 }
 

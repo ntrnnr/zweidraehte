@@ -337,10 +337,10 @@ async fn app_task(knx: Stack<'static, PicoEthSecureLightSwitch>) -> ! {
 
         match button_id {
             ButtonId::Btn1 => {
-                app::handle_button_event(&knx, &params, event, ButtonId::Btn1, &mut btn1_state).await;
+                app::handle_button_event(&knx, &params, event, ButtonId::Btn1, &mut btn1_state);
             }
             ButtonId::Btn2 => {
-                app::handle_button_event(&knx, &params, event, ButtonId::Btn2, &mut btn2_state).await;
+                app::handle_button_event(&knx, &params, event, ButtonId::Btn2, &mut btn2_state);
             }
         }
     }

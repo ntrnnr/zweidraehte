@@ -13,7 +13,9 @@
 //! custom [`LayerStackBuilder`] and provide matching per-connection
 //! authorization storage in the device state.
 
-use embassy_sync::channel::{DynamicReceiver, DynamicSender};
+#[cfg(feature = "knxip")]
+use embassy_sync::channel::DynamicReceiver;
+use embassy_sync::channel::DynamicSender;
 
 #[cfg(feature = "knxip")]
 use crate::layers::transport::cemi::{
@@ -25,15 +27,11 @@ use crate::state::HasSecurityState;
 use crate::storage::SecureDeviceIdentity;
 use crate::{HasExtensionState, StackState};
 use crate::{
-    actor::Request,
-    context::StackContext,
+    context::{StackContext, layer::SignalReceiver},
     definition::StackDefinition,
     layers::{
         self, LinkLayerBuilder,
-        application::{
-            ApplicationLayer, ApplicationLayerService, ApplicationLayerServiceResponse, PlainEraseCodes,
-            SecureEraseCodes,
-        },
+        application::{ApplicationLayer, PlainEraseCodes, SecureEraseCodes},
         network::NetworkLayer,
         secure_application::{NoP2p, P2pFeature, SecureApplicationLayer},
         transport::TransportLayer,
@@ -191,24 +189,25 @@ where
 }
 
 // ============================================================================
-// HasAppRequest — trait for AL types that handle application service requests
+// HasAppRequest — trait for AL types that serve the application's requests
 // ============================================================================
 
-/// Application layer types that can handle service requests from user code.
+/// Application layer types that serve the requests the application flags
+/// through the [`Stack`](crate::Stack) handle.
 ///
 /// Both [`ApplicationLayer`] and [`SecureApplicationLayer`] implement this.
-/// Used as a bound on the `AL` parameter of layer stacks so that
-/// `handle_service_input` can dispatch to the correct layer.
+/// Used as a bound on the `AL` parameter of layer stacks so that the
+/// wake-up input can dispatch to the correct layer.
 /// Not intended to be implemented outside this crate — it exists only to
 /// bound the `AL` slot of the layer stacks. It stays `pub` because those
 /// stacks are public and name it in their bounds.
 pub trait HasAppRequest {
-    fn handle_app_request(&mut self, request: &Request<ApplicationLayerService, ApplicationLayerServiceResponse>);
+    fn serve_app_requests(&mut self);
 }
 
 impl<D: StackDefinition> HasAppRequest for ApplicationLayer<'_, D> {
-    fn handle_app_request(&mut self, request: &Request<ApplicationLayerService, ApplicationLayerServiceResponse>) {
-        self.handle_app_request(request);
+    fn serve_app_requests(&mut self) {
+        self.serve_app_requests();
     }
 }
 
@@ -219,10 +218,10 @@ where
     <D::State as StackState>::Identity: SecureDeviceIdentity,
     <D::State as HasExtensionState>::ES: HasSecurityState,
 {
-    fn handle_app_request(&mut self, request: &Request<ApplicationLayerService, ApplicationLayerServiceResponse>) {
+    fn serve_app_requests(&mut self) {
         // Call the inherent method explicitly so method resolution can't
         // fall back to this trait method and recurse infinitely.
-        SecureApplicationLayer::handle_app_request(self, request);
+        SecureApplicationLayer::serve_app_requests(self);
     }
 }
 
@@ -240,8 +239,9 @@ where
 /// participate in dispatch / init / poll / deadline aggregation;
 /// `device_model` is a `#[service(lifecycle)]` field whose
 /// `LifecycleHook<D>` impl drives `init_layers` and `drain_events`;
-/// `app_rx` is a `#[service(channel)]` field whose dispatch closure
-/// forwards `Request<...>` to `al.handle_app_request`.
+/// `app_wake` is a `#[service(channel)]` field: the application's
+/// wake-up signal, whose dispatch closure lets the AL serve the flagged
+/// requests.
 #[derive(crate::service::ServiceRegistry)]
 pub struct StandardLayerStack<'a, D, AL>
 where
@@ -262,10 +262,10 @@ where
     #[service(lifecycle)]
     device_model: D::DeviceModel<'a>,
 
-    #[service(channel(dispatch = |stack, req| {
-        stack.al.handle_app_request(&req);
+    #[service(channel(dispatch = |stack, ()| {
+        stack.al.serve_app_requests();
     }))]
-    app_rx: DynamicReceiver<'a, Request<ApplicationLayerService, ApplicationLayerServiceResponse>>,
+    app_wake: SignalReceiver<'a, D::Mutex, ()>,
 }
 
 /// Standard layer stack: `(NL, TL, AL)`.
@@ -287,7 +287,7 @@ impl<'a, D: StackDefinition, AL: Layer<D> + HasAppRequest> StandardLayerStack<'a
     /// Everything except the AL slot is identical between the plain and the
     /// Data Secure variants, so both public constructors build their `al`
     /// and delegate here. Keeping the wiring in one place means a change to
-    /// the NL/TL/device-model/`app_rx` plumbing cannot land in one variant
+    /// the NL/TL/device-model/`app_wake` plumbing cannot land in one variant
     /// and miss the other.
     fn from_al(ctx: &'a StackContext<'a, D>, al: AL) -> Self {
         let nl = NetworkLayer::new(ctx);
@@ -295,7 +295,7 @@ impl<'a, D: StackDefinition, AL: Layer<D> + HasAppRequest> StandardLayerStack<'a
 
         let device_model = D::create_device_model(ctx.state(), ctx.layer_context(), ctx.interface_objects());
 
-        Self { nl, tl, al, device_model, app_rx: ctx.layer_context().app_service_channel.receiver().into() }
+        Self { nl, tl, al, device_model, app_wake: SignalReceiver::new(&ctx.layer_context().app_wake) }
     }
 }
 
@@ -423,10 +423,10 @@ where
     #[service(lifecycle)]
     device_model: D::DeviceModel<'a>,
 
-    #[service(channel(dispatch = |stack, req| {
-        stack.al.handle_app_request(&req);
+    #[service(channel(dispatch = |stack, ()| {
+        stack.al.serve_app_requests();
     }))]
-    app_rx: DynamicReceiver<'a, Request<ApplicationLayerService, ApplicationLayerServiceResponse>>,
+    app_wake: SignalReceiver<'a, D::Mutex, ()>,
 
     #[service(channel(dispatch = |stack, evt| {
         stack.tl.handle_cemi_event(evt);
@@ -474,7 +474,7 @@ impl<'a, D: StackDefinition, AL: Layer<D> + HasAppRequest> IpLayerStack<'a, D, A
             tl,
             al,
             device_model,
-            app_rx: ctx.layer_context().app_service_channel.receiver().into(),
+            app_wake: SignalReceiver::new(&ctx.layer_context().app_wake),
             cemi_rx: channels.event.receiver().into(),
         }
     }

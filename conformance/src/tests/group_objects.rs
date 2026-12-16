@@ -91,18 +91,14 @@
 //!
 //! ### BCU1/BCU2 Compatibility - Explicit Triggering
 //!
-//! **Important**: Our stack does NOT automatically send GroupValue_Read/Write when
-//! the ReadRequest or WriteRequest flags are set on a communication object. In a
-//! real BCU1/BCU2, setting these flags would automatically trigger the bus operation.
+//! **Important**: The stack sends flagged objects only when it is woken. The
+//! `Stack` request methods set the flag and wake the application layer, which then
+//! sends every flagged object, one at a time. A flag written through the GO1
+//! shadow object wakes nothing, whereas a real BCU1/BCU2 would send it at once.
 //!
-//! Our stack architecture separates comm object state from bus operations. Automatic
-//! triggering would require either:
-//! - Background scanning of all comm objects for status changes
-//! - Event-driven status monitoring with async notification
-//!
-//! Neither approach fits our architecture cleanly. Instead, tests use explicit
-//! `trigger_read(asap)` and `trigger_write(asap)` steps after setting the request
-//! flags via GO1 to manually initiate the bus operations.
+//! The tests therefore use explicit `trigger_read(asap)` and `trigger_write(asap)`
+//! steps after setting the request flags via GO1. The trigger flags the object
+//! again and wakes the layer, so each trigger yields exactly one telegram.
 //!
 //! ## Tests Implemented
 //!

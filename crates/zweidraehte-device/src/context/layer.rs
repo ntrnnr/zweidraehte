@@ -8,6 +8,7 @@
 use core::cell::{Cell, RefCell};
 
 use embassy_sync::{
+    blocking_mutex::raw::RawMutex,
     channel::Channel,
     pubsub::{PubSubBehavior, PubSubChannel},
     signal::Signal,
@@ -15,9 +16,8 @@ use embassy_sync::{
 
 use crate::buffers::{Buffer, DynBufferManager};
 use crate::{
-    actor::Request,
     definition::StackDefinition,
-    layers::application::{ApplicationLayerService, ApplicationLayerServiceResponse, group_data::GroupDataState},
+    layers::application::{SyncRequest, group_data::GroupDataState},
     lifecycle::LifecycleEvent,
     objects::comm::{ComObjectEvent, ComObjects},
     restart,
@@ -55,8 +55,23 @@ pub struct LayerContext<D: StackDefinition> {
         PubSubChannel<D::Mutex, (<<D as StackDefinition>::CO as ComObjects>::Index, ComObjectEvent), 4, 4, 1>,
     pub(crate) lifecycle_channel: PubSubChannel<D::Mutex, LifecycleEvent, 4, 4, 1>,
     pub(crate) restart_channel: Channel<D::Mutex, restart::RestartRequest, 1>,
-    pub(crate) app_service_channel:
-        Channel<D::Mutex, Request<ApplicationLayerService, ApplicationLayerServiceResponse>, 1>,
+
+    /// Wakes the application layer after the application flagged a group
+    /// request on a communication object or queued a sync request.
+    ///
+    /// The request itself lives in the object's status (or in
+    /// `sync_request`), not in the signal: the signal only says "look
+    /// again". This keeps every `Stack` method synchronous and therefore
+    /// cancel-safe, and lets repeated updates of one object coalesce into
+    /// one transmission, as on a BCU.
+    pub(crate) app_wake: Signal<D::Mutex, ()>,
+
+    /// The `S-A_Sync_Req` that [`Stack::initiate_sync`](crate::Stack::initiate_sync)
+    /// queued and the application layer has not taken yet. One slot is
+    /// enough: a sync is a rare, operator-triggered exchange.
+    // TODO: compile this slot only into stacks with Data Secure P2P
+    // support; plain stacks carry it for nothing today.
+    pub(crate) sync_request: Cell<Option<SyncRequest>>,
 
     /// Bookkeeping shared between the application layer's built-in
     /// group-data handler and the
@@ -93,7 +108,8 @@ impl<D: StackDefinition> LayerContext<D> {
             event_channel: PubSubChannel::new(),
             lifecycle_channel: PubSubChannel::new(),
             restart_channel: Channel::new(),
-            app_service_channel: Channel::new(),
+            app_wake: Signal::new(),
+            sync_request: Cell::new(None),
             group_data: GroupDataState::new(),
             storage,
             status: embassy_sync::watch::Watch::new(),
@@ -129,6 +145,41 @@ impl<D: StackDefinition> LayerContext<D> {
     #[must_use = "a dropped restart request is silently lost; report or retry it"]
     pub fn try_send_restart_request(&self, request: restart::RestartRequest) -> bool {
         self.restart_channel.try_send(request).is_ok()
+    }
+
+    /// Ask the application layer to look at the flagged group requests
+    /// and the queued sync request again.
+    pub(crate) fn wake_application(&self) {
+        self.app_wake.signal(());
+    }
+}
+
+// ============================================================================
+// Signal input for the layer stacks
+// ============================================================================
+
+/// The receiving end of a [`Signal`], as an input of a layer stack.
+///
+/// The layer stacks' registry derive selects over fields that offer an
+/// async `receive()` and takes the payload type from the field type's
+/// last generic argument. A plain channel would carry the request itself;
+/// this wrapper lets a wake-up [`Signal`] take the same slot, which is
+/// what the application layer's flag model needs.
+pub struct SignalReceiver<'a, M: RawMutex, T: Send> {
+    signal: &'a Signal<M, T>,
+}
+
+impl<'a, M: RawMutex, T: Send> SignalReceiver<'a, M, T> {
+    pub(crate) fn new(signal: &'a Signal<M, T>) -> Self {
+        Self { signal }
+    }
+
+    /// Wait for the signal and take its value.
+    ///
+    /// Cancel-safe: the value stays in the signal until the wait
+    /// completes, so a `select` that drops this future loses nothing.
+    pub async fn receive(&self) -> T {
+        self.signal.wait().await
     }
 }
 

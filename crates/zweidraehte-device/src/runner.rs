@@ -6,7 +6,7 @@
 use embassy_futures::select::{Either, select, select3};
 use embassy_sync::{
     blocking_mutex::raw::NoopRawMutex,
-    channel::{Channel, DynamicReceiver, DynamicSender},
+    channel::{Channel, DynamicReceiver},
 };
 use embassy_time::Timer;
 
@@ -341,8 +341,6 @@ where
     // pairs for the Stack handle and the Runner.
     let lctx: &'static LayerContext<D> = inner.layer_context;
 
-    let app_request_sender: DynamicSender<'static, _> = lctx.app_service_channel.sender().into();
-
     // Only the receiver side is taken here — the sending side is managed
     // by `LayerContext::try_send_restart_request`.
     let restart_receiver: DynamicReceiver<'static, _> = lctx.restart_channel.receiver().into();
@@ -350,7 +348,7 @@ where
     // Initialize link layer resources using the builder
     let link_layer_resources = resources.link_layer_resources.write(link_layer_builder.create_resources());
 
-    let stack = Stack { inner, interface_objects, app_request_sender, restart_receiver };
+    let stack = Stack { inner, interface_objects, restart_receiver };
 
     // ================================================================
     // Step 5: Restore the durable configuration

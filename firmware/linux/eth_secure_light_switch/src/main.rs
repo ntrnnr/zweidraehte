@@ -162,10 +162,10 @@ async fn app_task(knx: Stack<'static, LinuxEthSecureLightSwitch>, mut btn1: Evde
             .await
         {
             Either::First(event) => {
-                app::handle_button_event(&knx, &params, event, ButtonId::Btn1, &mut btn1_state).await;
+                app::handle_button_event(&knx, &params, event, ButtonId::Btn1, &mut btn1_state);
             }
             Either::Second(event) => {
-                app::handle_button_event(&knx, &params, event, ButtonId::Btn2, &mut btn2_state).await;
+                app::handle_button_event(&knx, &params, event, ButtonId::Btn2, &mut btn2_state);
             }
         }
     }

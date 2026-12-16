@@ -15,12 +15,9 @@ use core::cell::{Cell, RefCell};
 use crate::buffers::Buffer;
 use crate::{
     HasExtensionState, StackState,
-    actor::Request,
     context::StackContext,
     definition::StackDefinition,
-    layers::application::{
-        ApplicationLayer, ApplicationLayerService, ApplicationLayerServiceResponse, SecureEraseCodes,
-    },
+    layers::application::{ApplicationLayer, SecureEraseCodes, SyncRequest},
     objects::tables::{AssociationTable, HasAssociationTable},
     prelude::HasAddressTable,
     state::{HasPersistence, HasSecurityState, SecurityFailureType},
@@ -737,31 +734,25 @@ where
     // Application request routing (intercepts SyncRequest before inner AL)
     // ========================================================================
 
-    /// Handle an application service request, intercepting sync requests.
+    /// Serve what the application asked for, taking a queued sync
+    /// request before the inner layer sees it.
     ///
-    /// `SyncRequest` is handled here by calling `initiate_sync`. All other
-    /// requests are forwarded to the inner [`ApplicationLayer`] inside an
-    /// outbox-swap window so any spontaneous outbound frames the inner AL
-    /// pushes (e.g. a `T_GroupData_Req` from
-    /// `ApplicationLayer::send_group_value_request`) flow through
-    /// `try_encrypt_outgoing` before they hit the shared outbox.
-    /// Without the swap the spontaneous send would bypass the S-AL entirely
-    /// and go out plaintext even when the originating GO's
-    /// `PID_GO_SECURITY_FLAGS` requires Auth/AuthConf.
-    pub fn handle_app_request(&mut self, request: &Request<ApplicationLayerService, ApplicationLayerServiceResponse>) {
-        match request.get() {
-            ApplicationLayerService::SyncRequest { peer_ia, tool_access, is_broadcast, serial_number } => {
-                if let Some(msg) = P2P::initiate_sync(self, *peer_ia, *tool_access, *is_broadcast, serial_number) {
-                    self.inner.lctx().push_outbox(msg);
-                    request.try_reply(ApplicationLayerServiceResponse::SyncInitiated).ok();
-                } else {
-                    request.try_reply(ApplicationLayerServiceResponse::SyncFailed).ok();
-                }
-            }
-            _ => {
-                self.with_outbox_swap(|this| this.inner.handle_app_request(request));
+    /// A queued `S-A_Sync_Req` is built here by `initiate_sync`. The
+    /// flagged group requests are sent by the inner [`ApplicationLayer`]
+    /// inside an outbox-swap window so the spontaneous `T_GroupData_Req`
+    /// frames it pushes flow through `try_encrypt_outgoing` before they
+    /// hit the shared outbox. Without the swap the spontaneous send would
+    /// bypass the S-AL entirely and go out plaintext even when the
+    /// originating GO's `PID_GO_SECURITY_FLAGS` requires Auth/AuthConf.
+    pub fn serve_app_requests(&mut self) {
+        if let Some(request) = self.inner.lctx().sync_request.take() {
+            let SyncRequest { peer_ia, tool_access, is_broadcast, serial_number } = request;
+            match P2P::initiate_sync(self, peer_ia, tool_access, is_broadcast, &serial_number) {
+                Some(msg) => self.inner.lctx().push_outbox(msg),
+                None => warn!("S-AL S-A_Sync_Req to {:#06X} not sent", peer_ia),
             }
         }
+        self.with_outbox_swap(|this| this.inner.serve_app_requests());
     }
 
     /// Run `f` against the inner AL with the shared outbox swapped for a
@@ -770,7 +761,7 @@ where
     ///
     /// This is the single chokepoint that lets the S-AL inspect every frame
     /// the inner AL emits, regardless of which entry point produced it
-    /// (incoming-frame `process`, user `handle_app_request`, lifecycle
+    /// (incoming-frame `process`, user `serve_app_requests`, lifecycle
     /// `poll` / `init`). Each entry point uses this helper so a future
     /// spontaneous-output surface added to the inner AL automatically gets
     /// the encryption pass without a new swap site.
@@ -1058,7 +1049,7 @@ where
             SecureResult::Forward(msg) => {
                 // Run the inner AL inside the same outbox-swap window
                 // the spontaneous-output sites (`init`, `poll`,
-                // `handle_app_request`) use. The indication has been
+                // `serve_app_requests`) use. The indication has been
                 // stamped with its incoming security context (level +
                 // tool-access flag); `MessageBuilder::respond_to`
                 // propagates these onto each response buffer, and

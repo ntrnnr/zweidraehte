@@ -3,15 +3,13 @@
 
 use core::cell::RefCell;
 
-use embassy_sync::channel::DynamicSender;
 use embassy_sync::pubsub::PubSubBehavior;
 use embassy_time::{Duration, TimeoutError, with_timeout};
 
 use crate::{
     ReadObjectError, StackState, UpdateObjectError,
-    actor::{ActorRequest, Request},
     definition::StackDefinition,
-    layers::application::{ApplicationLayerService, ApplicationLayerServiceResponse},
+    layers::application::SyncRequest,
     lifecycle::LifecycleEvent,
     objects::{
         comm::{
@@ -55,17 +53,15 @@ pub struct SyncOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SyncError {
-    /// The request was not sent. The application layer reports the
-    /// individual causes — missing P2P key, no free buffer, or a stack
-    /// built without Data Secure P2P support — only to the log, so they
-    /// are not distinguished here.
-    NotSent,
+    /// An earlier request is still queued: the application layer has not
+    /// taken it yet.
+    Pending,
 }
 
 impl core::fmt::Display for SyncError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            SyncError::NotSent => write!(f, "S-A_Sync_Req was not sent"),
+            SyncError::Pending => write!(f, "an earlier S-A_Sync_Req is still queued"),
         }
     }
 }
@@ -105,8 +101,8 @@ impl core::error::Error for SyncError {}
 /// embassy_executor::Spawner::spawn(async { runner.run().await }).unwrap();
 ///
 /// // Use the stack handle to interact with KNX
-/// stack.update_object(object_index, new_value).await;
-/// stack.read_object(object_index).await;
+/// stack.update_object(object_index, new_value);
+/// stack.read_object(object_index);
 /// ```
 ///
 /// For a complete working example with all the trait implementations,
@@ -114,8 +110,6 @@ impl core::error::Error for SyncError {}
 pub struct Stack<'d, D: StackDefinition> {
     pub(crate) inner: &'d StackCore<D>,
     pub(crate) interface_objects: &'d D::InterfaceObjects<'static>,
-    pub(crate) app_request_sender:
-        DynamicSender<'static, Request<ApplicationLayerService, ApplicationLayerServiceResponse>>,
     pub(crate) restart_receiver: DynamicReceiver<'static, restart::RestartRequest>,
 }
 
@@ -149,8 +143,14 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
 
     /// Update a communication object with a new value and send it to the KNX bus.
     ///
-    /// This method updates the local communication object value and sends a GroupValueWrite
-    /// request to the KNX bus to inform other devices of the change.
+    /// This method updates the local communication object value and flags a
+    /// GroupValueWrite request, which the stack sends to the KNX bus to
+    /// inform other devices of the change.
+    ///
+    /// The method is synchronous: the request is a flag on the object, as
+    /// on a BCU, and the stack sends the flagged objects one after another.
+    /// Updating an object again before its write went out sends only the
+    /// latest value.
     ///
     /// # Arguments
     /// * `asap` - The communication object index to update
@@ -160,7 +160,7 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
     /// 1. Sets the communication object status to `WriteRequest`
     /// 2. Updates the local object value with the provided data
     /// 3. Publishes a `LocallyUpdated` event to notify subscribers
-    /// 4. Sends a GroupValueWrite request to the KNX bus
+    /// 4. Wakes the stack, which sends the GroupValueWrite to the KNX bus
     ///
     /// # Returns
     /// * `Ok(())` - The update was accepted and will be transmitted
@@ -172,12 +172,12 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
     /// use zweidraehte_proto::dpt::DPT_Switch;
     ///
     /// // Update a boolean switch object
-    /// if stack.update_object(switch_index, DPT_Switch::from(true)).await.is_ok() {
+    /// if stack.update_object(switch_index, DPT_Switch::from(true)).is_ok() {
     ///     println!("Update accepted");
     /// }
     /// # }
     /// ```
-    pub async fn update_object<T: AsRef<[u8]>>(
+    pub fn update_object<T: AsRef<[u8]>>(
         &self,
         asap: <<D as StackDefinition>::CO as ComObjects>::Index,
         value: T,
@@ -200,11 +200,7 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
 
         self.inner.layer_context.event_channel.publish_immediate((asap.clone(), ComObjectEvent::LocallyUpdated));
 
-        ActorRequest::<D::Mutex, _, _>::request(
-            &self.app_request_sender,
-            ApplicationLayerService::GroupValueWriteRequest(asap.index()),
-        )
-        .await;
+        self.inner.layer_context.wake_application();
         Ok(())
     }
 
@@ -219,7 +215,8 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
     ///
     /// # Behavior
     /// 1. Sets the communication object status to `WriteRequest`
-    /// 2. Sends a GroupValueWrite request with the object's current value to the KNX bus
+    /// 2. Wakes the stack, which sends a GroupValueWrite with the object's
+    ///    current value to the KNX bus
     ///
     /// Note: This does NOT publish a `LocallyUpdated` event since the value is not being
     /// changed, only transmitted.
@@ -227,11 +224,11 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
     /// # Returns
     /// * `Ok(())` - The write request was accepted
     /// * `Err(UpdateObjectError::Busy)` - The object is already transmitting
-    pub async fn write_object(
+    pub fn write_object(
         &self,
         asap: <<D as StackDefinition>::CO as ComObjects>::Index,
     ) -> Result<(), UpdateObjectError> {
-        self.write_object_by_asap(asap.index()).await
+        self.write_object_by_asap(asap.index())
     }
 
     /// Send a write request for a communication object by wire ASAP.
@@ -245,7 +242,7 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
     /// # Returns
     /// * `Ok(())` - The write request was accepted
     /// * `Err(UpdateObjectError::Busy)` - The object is already transmitting
-    pub async fn write_object_by_asap(&self, asap: u16) -> Result<(), UpdateObjectError> {
+    pub fn write_object_by_asap(&self, asap: u16) -> Result<(), UpdateObjectError> {
         let Some(logical) = asap.checked_sub(D::FIRST_ASAP) else {
             return Err(UpdateObjectError::Busy);
         };
@@ -253,27 +250,21 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
             return Err(UpdateObjectError::Busy);
         }
 
-        ActorRequest::<D::Mutex, _, _>::request(
-            &self.app_request_sender,
-            ApplicationLayerService::GroupValueWriteRequest(logical),
-        )
-        .await;
+        self.inner.layer_context.wake_application();
         Ok(())
     }
 
     /// Send a read request for a communication object.
     ///
-    /// This method sends the read request and returns immediately without waiting for a response.
-    /// Use `read_object_with_timeout` if you need to wait for the response.
+    /// This method flags the read request for the stack to send and returns
+    /// without waiting for a response. Use `read_object_with_timeout` if you
+    /// need to wait for the response.
     ///
     /// # Returns
     /// * `Ok(())` - The read request was accepted
     /// * `Err(ReadObjectError::Busy)` - The object is already transmitting
-    pub async fn read_object(
-        &self,
-        asap: <<D as StackDefinition>::CO as ComObjects>::Index,
-    ) -> Result<(), ReadObjectError> {
-        self.read_object_by_asap(asap.index()).await
+    pub fn read_object(&self, asap: <<D as StackDefinition>::CO as ComObjects>::Index) -> Result<(), ReadObjectError> {
+        self.read_object_by_asap(asap.index())
     }
 
     /// Send a read request for a communication object by wire ASAP.
@@ -285,19 +276,15 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
     /// # Returns
     /// * `Ok(())` - The read request was accepted
     /// * `Err(ReadObjectError::Busy)` - The object is already transmitting
-    pub async fn read_object_by_asap(&self, asap: u16) -> Result<(), ReadObjectError> {
+    pub fn read_object_by_asap(&self, asap: u16) -> Result<(), ReadObjectError> {
         let Some(logical) = asap.checked_sub(D::FIRST_ASAP) else {
             return Err(ReadObjectError::Busy);
         };
-        if !self.try_claim_object(logical, ComObjectStatus::ReadRequest) {
+        if !self.try_claim_object(logical, ComObjectStatus::ReadQueued) {
             return Err(ReadObjectError::Busy);
         }
 
-        ActorRequest::<D::Mutex, _, _>::request(
-            &self.app_request_sender,
-            ApplicationLayerService::GroupValueReadRequest(logical),
-        )
-        .await;
+        self.inner.layer_context.wake_application();
         Ok(())
     }
 
@@ -319,7 +306,7 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
     /// # use embassy_time::Duration;
     /// # async fn example(stack: zweidraehte_device::Stack<'_, MyStackDef>, asap: MyComObjectIndex) {
     /// // Fire-and-forget read request
-    /// let _ = stack.read_object(asap).await;
+    /// let _ = stack.read_object(asap);
     ///
     /// // Read request with 1 second timeout
     /// match stack.read_object_with_timeout(asap, Some(Duration::from_secs(1))).await {
@@ -334,29 +321,15 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
         asap: <<D as StackDefinition>::CO as ComObjects>::Index,
         timeout: Option<Duration>,
     ) -> Result<(), ReadObjectError> {
-        if !self.try_claim_object(asap.index(), ComObjectStatus::ReadRequest) {
-            return Err(ReadObjectError::Busy);
-        }
-
-        // If no timeout is specified, just send the request and return immediately
+        // If no timeout is specified, just flag the request and return immediately
         let Some(timeout_duration) = timeout else {
-            ActorRequest::<D::Mutex, _, _>::request(
-                &self.app_request_sender,
-                ApplicationLayerService::GroupValueReadRequest(asap.index()),
-            )
-            .await;
-            return Ok(());
+            return self.read_object(asap);
         };
 
-        // Subscribe to events before sending the request to avoid race conditions
+        // Subscribe to events before flagging the request to avoid race conditions
         let mut event_subscriber = self.events();
 
-        // Send the read request
-        ActorRequest::<D::Mutex, _, _>::request(
-            &self.app_request_sender,
-            ApplicationLayerService::GroupValueReadRequest(asap.index()),
-        )
-        .await;
+        self.read_object(asap.clone())?;
 
         // Wait for ReadResponse event with timeout
         let wait_for_response = async {
@@ -468,31 +441,38 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
 
     /// Initiate an S-A_Sync_Req to a peer.
     ///
-    /// Sends a sync request to the specified individual address to
-    /// synchronize sequence numbers.
+    /// Queues a sync request to the specified individual address to
+    /// synchronize sequence numbers; the stack sends it on its next pass.
     ///
     /// The two flags are passed as a named-field [`SyncOptions`] rather than
     /// positional `bool`s: they are independent (one selects the key, the
     /// other sets an SCF bit) and adjacent booleans of the same type are
     /// trivially transposed at a call site without any compiler complaint.
     ///
+    /// The call only queues the request, so it is synchronous. Why a
+    /// queued request is not sent — no P2P key, no free buffer, or a stack
+    /// built without Data Secure P2P support — the stack reports only to
+    /// the log; the peer's `S-A_Sync_Res`, or its absence, is the outcome
+    /// that matters to the caller.
+    ///
     /// # Errors
-    /// Returns [`SyncError`] if the key lookup failed, no buffer was
-    /// available, or the stack was not built with KNX Data Secure P2P
-    /// support.
-    pub async fn initiate_sync(&self, peer_ia: u16, options: SyncOptions) -> Result<(), SyncError> {
-        let resp =
-            ActorRequest::<D::Mutex, _, _>::request(&self.app_request_sender, ApplicationLayerService::SyncRequest {
-                peer_ia,
-                tool_access: options.tool_access,
-                is_broadcast: options.system_broadcast,
-                serial_number: options.serial_number,
-            })
-            .await;
-        match resp {
-            ApplicationLayerServiceResponse::SyncInitiated => Ok(()),
-            _ => Err(SyncError::NotSent),
+    /// Returns [`SyncError::Pending`] if an earlier request is still
+    /// queued.
+    pub fn initiate_sync(&self, peer_ia: u16, options: SyncOptions) -> Result<(), SyncError> {
+        let slot = &self.inner.layer_context.sync_request;
+        let queued = slot.take();
+        if queued.is_some() {
+            slot.set(queued);
+            return Err(SyncError::Pending);
         }
+        slot.set(Some(SyncRequest {
+            peer_ia,
+            tool_access: options.tool_access,
+            is_broadcast: options.system_broadcast,
+            serial_number: options.serial_number,
+        }));
+        self.inner.layer_context.wake_application();
+        Ok(())
     }
 
     /// Subscribe to communication object events.

@@ -13,7 +13,7 @@
 //! // In your embassy task:
 //! let event = btn.wait_for_event(debounce, Some(long_press)).await;
 //! let mut state = ButtonState::new();
-//! handle_button_event(&knx, &params, event, ButtonId::Btn1, &mut state).await;
+//! handle_button_event(&knx, &params, event, ButtonId::Btn1, &mut state);
 //! ```
 
 pub use zweidraehte_util::input::ButtonEvent;
@@ -53,26 +53,26 @@ where
 }
 
 /// Translate a pure decision into the full stack's typed object API.
-async fn apply_decision<D>(knx: &Stack<'_, D>, decision: Decision)
+fn apply_decision<D>(knx: &Stack<'_, D>, decision: Decision)
 where
     D: StackDefinition<CO = LightSwitchComObjects>,
 {
     if let Some(write) = decision.publish {
         match write.kind {
             ValueKind::Switch => {
-                let _ = knx.update_object(write.object, DPT_Switch::from(write.value != 0)).await;
+                let _ = knx.update_object(write.object, DPT_Switch::from(write.value != 0));
             }
             ValueKind::RelativeDimming => {
-                let _ = knx.update_object(write.object, DPT_Control_Dimming::new(write.value.into())).await;
+                let _ = knx.update_object(write.object, DPT_Control_Dimming::new(write.value.into()));
             }
             ValueKind::BlindStep => {
-                let _ = knx.update_object(write.object, DPT_Step::from(write.value != 0)).await;
+                let _ = knx.update_object(write.object, DPT_Step::from(write.value != 0));
             }
             ValueKind::BlindMove => {
-                let _ = knx.update_object(write.object, DPT_UpDown::new(write.value.into())).await;
+                let _ = knx.update_object(write.object, DPT_UpDown::new(write.value.into()));
             }
             ValueKind::Scene => {
-                let _ = knx.update_object(write.object, DPT_SceneControl::new(write.value.into())).await;
+                let _ = knx.update_object(write.object, DPT_SceneControl::new(write.value.into()));
             }
         }
     }
@@ -89,7 +89,7 @@ where
 ///
 /// `state` tracks behavior across presses. Keep one instance per physical
 /// button.
-pub async fn handle_button_event<D>(
+pub fn handle_button_event<D>(
     knx: &Stack<'_, D>,
     params: &LightSwitchParams,
     event: ButtonEvent,
@@ -102,5 +102,5 @@ pub async fn handle_button_event<D>(
     let status = behavior.objects.status;
     let current_status = if event == ButtonEvent::ShortPress { read_status(knx, status) } else { false };
     let decision = behavior::reduce(behavior, event, current_status, state);
-    apply_decision(knx, decision).await;
+    apply_decision(knx, decision);
 }

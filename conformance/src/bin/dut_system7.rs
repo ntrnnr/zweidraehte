@@ -100,7 +100,7 @@ async fn run_association_application(stack: Stack<'static, IpcSystem7TestStack>)
                 .expect("association input has one byte")
         };
 
-        if let Err(error) = stack.update_object(status, DPT_Switch::from(value != 0)).await {
+        if let Err(error) = stack.update_object(status, DPT_Switch::from(value != 0)) {
             log::warn!("association status object update failed: {error:?}");
         }
     }

@@ -609,7 +609,7 @@ fn test_3_2_13() -> TestCase {
 // scripts the receive side) — this is our own coverage for the
 // transmit-side fix in the AL/S-AL layering rework. Without these, a
 // regression that drops the buffer's `RequiredSecurity` annotation or
-// reverts the outbox-swap around `handle_app_request` would slip past
+// reverts the outbox-swap around `serve_app_requests` would slip past
 // the upstream conformance tests.
 //
 // Suite preparation writes:

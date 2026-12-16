@@ -23,10 +23,20 @@ pub enum ComObjectStatus {
 
     /// Read request pending (0x44).
     ///
-    /// Set when a read request is issued and after successful L2 transmission.
-    /// The object stays in this state until a `GroupValue_Response` arrives
+    /// Set after the `A_GroupValue_Read` went out on the bus. The object
+    /// stays in this state until a `GroupValue_Response` arrives
     /// (transitioning to `Updated`) or until the application resets it.
     ReadRequest,
+
+    /// Read request waiting for the application layer to transmit it
+    /// (0x06: transmit request and read request).
+    ///
+    /// This is the read counterpart of [`WriteRequest`](Self::WriteRequest).
+    /// It is distinct from [`ReadRequest`](Self::ReadRequest) because the
+    /// application layer transmits every object it finds in a request
+    /// state: if a sent read also stayed in the queued state, the layer
+    /// would send it again on every pass.
+    ReadQueued,
 
     /// Read request failed (transmission error or disabled) (0x45)
     ReadRequestError,
@@ -66,6 +76,7 @@ impl ComObjectStatus {
     /// - 0x41: IdleError
     /// - 0x42: Busy/Transmitting (WriteRequest pending)
     /// - 0x44: ReadRequest pending (idle)
+    /// - 0x06: ReadQueued (read waiting for transmission)
     /// - 0x48: Updated
     pub fn to_flags_byte(&self) -> u8 {
         match self {
@@ -75,6 +86,7 @@ impl ComObjectStatus {
             ComObjectStatus::WriteRequest => 0x02,      // Transmitting (not idle)
             ComObjectStatus::WriteRequestError => 0x41, // Idle, Error (write failed)
             ComObjectStatus::ReadRequest => 0x44,       // Idle + Read request pending
+            ComObjectStatus::ReadQueued => 0x06,        // Transmit request + Read request (not idle)
             ComObjectStatus::ReadRequestError => 0x45,  // Idle + Read request pending + Error
             ComObjectStatus::Updated => 0x48,           // Idle + Updated
             ComObjectStatus::Uninitialized => 0x40,     // Treat as IdleOk
@@ -105,8 +117,16 @@ impl ComObjectStatus {
     pub fn from_flags_byte(flags: u8) -> Self {
         // Check special flags first (read request and update take priority)
         if flags & 0x04 != 0 {
-            // Read request pending; bit 0 distinguishes the error variant.
-            if flags & 0x01 != 0 { ComObjectStatus::ReadRequestError } else { ComObjectStatus::ReadRequest }
+            // Read request pending. A transmit request alongside it means
+            // the read still has to go out; otherwise bit 0
+            // distinguishes the error variant.
+            if flags & 0x02 != 0 {
+                ComObjectStatus::ReadQueued
+            } else if flags & 0x01 != 0 {
+                ComObjectStatus::ReadRequestError
+            } else {
+                ComObjectStatus::ReadRequest
+            }
         } else if flags & 0x08 != 0 {
             ComObjectStatus::Updated
         } else if flags & 0x02 != 0 {
@@ -300,7 +320,7 @@ impl<const SIZE: usize> ComObjectStorage<SIZE> {
 ///         output.set(DPT_Switch::from(!current));
 ///
 ///         // Use the index with stack methods
-///         stack.update_object(TypedComObj::<_, 1>::index(), output.get()).await;
+///         stack.update_object(TypedComObj::<_, 1>::index(), output.get());
 ///     },
 ///     // ...
 /// }
@@ -682,6 +702,7 @@ mod tests {
             (ComObjectStatus::IdleError, ComObjectStatus::IdleError),
             (ComObjectStatus::ReadRequest, ComObjectStatus::ReadRequest),
             (ComObjectStatus::ReadRequestError, ComObjectStatus::ReadRequestError),
+            (ComObjectStatus::ReadQueued, ComObjectStatus::ReadQueued),
             (ComObjectStatus::WriteRequest, ComObjectStatus::WriteRequest),
             (ComObjectStatus::Updated, ComObjectStatus::Updated),
             // Lossy by encoding: no distinct flag-bit pattern exists.

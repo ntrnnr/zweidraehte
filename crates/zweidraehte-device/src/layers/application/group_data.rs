@@ -43,7 +43,24 @@ pub struct PendingGroupSend {
     pub logical: u16,
     /// Whether this was a read request (vs write)
     pub read: bool,
+    /// When the request went to the transport layer, for
+    /// [`PENDING_GROUP_SEND_TIMEOUT`].
+    pub sent_at: embassy_time::Instant,
 }
+
+/// How long a group send may wait for its transport-layer confirmation.
+///
+/// Only one group send is in flight at a time, so a confirmation that
+/// never comes would block every later one. Every path below the
+/// application layer is meant to confirm, positively or negatively; this
+/// bound only guards against one that does not. A link layer confirms a
+/// frame well within it: on TP1 even four transmissions with bus-busy
+/// waits take far less than a second.
+///
+/// A confirmation that arrives after the timeout is attributed to the
+/// next send in flight, if there is one. That is the price of keeping no
+/// per-frame identity in the confirmation path.
+const PENDING_GROUP_SEND_TIMEOUT: embassy_time::Duration = embassy_time::Duration::from_secs(5);
 
 /// The pause between two reads of the read-on-init scan, so that the scan
 /// does not crowd out other traffic after a start-up.
@@ -457,12 +474,61 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
     // Outgoing Group Data
     // ========================================================================
 
+    /// Transmit the first communication object that carries a request
+    /// flag, unless a group send is still in flight.
+    ///
+    /// This is the BCU flag model: the application only sets
+    /// [`WriteRequest`](ComObjectStatus::WriteRequest) or
+    /// [`ReadQueued`](ComObjectStatus::ReadQueued) on an object and wakes
+    /// the application layer, which calls this. The confirmation of the
+    /// send wakes the layer again, so the flagged objects go out one after
+    /// another, in ascending object order. A request the configuration
+    /// refuses (communication or transmission disabled, no association)
+    /// turns into an error status and does not hold up the objects after
+    /// it.
+    ///
+    /// While the application is not running or its tables are not loaded,
+    /// the flags stay set and nothing is sent. Starting the application
+    /// resets every object, so a request flagged before a download does
+    /// not go out after it.
+    pub fn send_next_flagged(&self) {
+        if self.lctx.group_data.pending_group_send.get().is_some() {
+            return;
+        }
+        if !self.state.app().borrow().is_running() || !D::application_status(self.state).resources.all_loaded {
+            return;
+        }
+
+        // The COT is wire-indexed and its stored count does not say which
+        // ASAPs a table format covers (see `read_on_init_step`), so walk
+        // the widest range and let the lookups reject what is not there.
+        let entry_count = self.state.cot().borrow().entry_count();
+        for asap in D::FIRST_ASAP..=entry_count {
+            let logical = asap - D::FIRST_ASAP;
+            let read = match self.state.comm_objects().borrow().status(logical) {
+                Some(ComObjectStatus::WriteRequest) => false,
+                Some(ComObjectStatus::ReadQueued) => true,
+                _ => continue,
+            };
+            self.send_group_value_request(logical, read);
+            if self.lctx.group_data.pending_group_send.get().is_some() {
+                return;
+            }
+        }
+    }
+
     /// Send `A_GroupValue_Write.req` or `A_GroupValue_Read.req`
     ///
-    /// Called when the local application wants to send a group value to the
-    /// bus. `logical` is the object's 0-based DSL index (what
-    /// `ComObject::index()` returns); the wire ASAP used for the COT and
-    /// AST lookups is `logical + FIRST_ASAP`.
+    /// Sends the object at `logical` if it carries the matching request
+    /// flag ([`WriteRequest`](ComObjectStatus::WriteRequest) or
+    /// [`ReadQueued`](ComObjectStatus::ReadQueued)). `logical` is the
+    /// object's 0-based DSL index (what `ComObject::index()` returns); the
+    /// wire ASAP used for the COT and AST lookups is `logical + FIRST_ASAP`.
+    ///
+    /// While another group send waits for its confirmation, the flag stays
+    /// set and [`send_next_flagged`](Self::send_next_flagged) sends the
+    /// object later.
+    ///
     /// Returns `true` if the request was processed, `false` if rejected because
     /// the application is not running.
     pub fn send_group_value_request(&self, logical: u16, read: bool) -> bool {
@@ -479,6 +545,13 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             return true; // Not an "app not running" error, just a config issue
         }
 
+        // One group send at a time: its confirmation names no object, so
+        // a second one in flight could not be told apart from the first.
+        if self.lctx.group_data.pending_group_send.get().is_some() {
+            debug!("AL GroupValue request for ASAP {} deferred: another send is in flight", asap);
+            return true;
+        }
+
         let Some(cot_info) = self.state.cot().borrow().object(asap) else {
             error!("Invalid ASAP: {}", asap);
             return true; // Not an "app not running" error
@@ -493,7 +566,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             return true;
         }
 
-        if read && status != ComObjectStatus::ReadRequest {
+        if read && status != ComObjectStatus::ReadQueued {
             return true;
         }
 
@@ -594,8 +667,15 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
                 return true;
             }
 
+            // Without a buffer the request fails like any other send
+            // error. Leaving the object `Busy` would block it for good,
+            // and keeping the flag would retry it on every wake-up while
+            // the pool is exhausted.
             let Some(msg_buf) = self.buffer_manager().try_alloc_with_size(msg_len) else {
-                warn!("AL no buffer for response");
+                warn!("AL no buffer for GroupValue {} of ASAP {}", if read { "Read" } else { "Write" }, asap);
+                let new_status =
+                    if read { ComObjectStatus::ReadRequestError } else { ComObjectStatus::WriteRequestError };
+                self.state.comm_objects().borrow_mut().set_status(logical, new_status);
                 return true;
             };
 
@@ -630,7 +710,8 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
 
             // Store pending state so the TL confirmation (arriving later on
             // conf_rx) can update the CO status.
-            self.lctx.group_data.pending_group_send.set(Some(PendingGroupSend { logical, read }));
+            let sent_at = embassy_time::Instant::now();
+            self.lctx.group_data.pending_group_send.set(Some(PendingGroupSend { logical, read, sent_at }));
 
             // Send fire-and-forget to TL — confirmation handled in handle_tl_confirmation
             debug!("AL -> TL: GroupValue {} ASAP {} TSAP {}", if read { "Read" } else { "Write" }, asap, tsap);
@@ -652,9 +733,17 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
 
     /// Handle TL confirmation for a pending group send.
     ///
+    /// Only a `T_GroupData_Con` can complete a group send; the
+    /// confirmation of a response this device sent must not settle it.
+    /// Once settled, the application layer is woken to send the next
+    /// flagged object.
+    ///
     /// Returns `true` if a pending group send was found and processed,
     /// `false` if no group send was pending (confirmation is for something else).
     pub fn handle_tl_confirmation(&self, conf: &KnxMessageBuffer<Buffer<'static>>) -> bool {
+        if conf.service_type() != ServiceType::T_GroupData_Con {
+            return false;
+        }
         let Some(pending) = self.lctx.group_data.pending_group_send.take() else {
             return false;
         };
@@ -673,15 +762,52 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             self.state.comm_objects().borrow_mut().set_status(pending.logical, new_status);
         }
 
+        // Send the next flagged object from the wake-up dispatch rather
+        // than from here: a confirmation can arrive outside the Secure
+        // Application Layer's outbox window, and a send pushed from here
+        // would then skip its encryption.
+        self.lctx.wake_application();
+
         true
+    }
+
+    /// Give up on a group send whose confirmation is overdue.
+    ///
+    /// See [`PENDING_GROUP_SEND_TIMEOUT`]. The object gets the error
+    /// status a negative confirmation would give it.
+    fn expire_pending_send(&self, now: embassy_time::Instant) {
+        let Some(pending) = self.lctx.group_data.pending_group_send.get() else {
+            return;
+        };
+        if now < pending.sent_at + PENDING_GROUP_SEND_TIMEOUT {
+            return;
+        }
+        warn!("AL no confirmation for the group send of CO {}; marking it failed", pending.logical);
+        self.lctx.group_data.pending_group_send.set(None);
+        let new_status =
+            if pending.read { ComObjectStatus::ReadRequestError } else { ComObjectStatus::WriteRequestError };
+        self.state.comm_objects().borrow_mut().set_status(pending.logical, new_status);
+        self.lctx.wake_application();
     }
 
     // ========================================================================
     // Read-On-Init
     // ========================================================================
 
-    /// Returns the next deadline for the read-on-init cycle, if active.
+    /// Returns the next deadline of the read-on-init cycle or of the
+    /// pending send's confirmation timeout, whichever comes first.
     pub fn next_deadline(&self) -> Option<embassy_time::Instant> {
+        let send_timeout =
+            self.lctx.group_data.pending_group_send.get().map(|pending| pending.sent_at + PENDING_GROUP_SEND_TIMEOUT);
+        let read_on_init = self.read_on_init_deadline();
+        match (send_timeout, read_on_init) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Returns the next deadline for the read-on-init cycle, if active.
+    fn read_on_init_deadline(&self) -> Option<embassy_time::Instant> {
         match self.lctx.group_data.read_on_init.get() {
             ReadOnInitState::Scanning(_) => {
                 Some(self.lctx.group_data.read_on_init_due.get().unwrap_or_else(embassy_time::Instant::now))
@@ -709,6 +835,8 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
     /// Manages transitions between ROI states and processes one ROI step
     /// per call when scanning.
     pub fn poll(&self) {
+        self.expire_pending_send(embassy_time::Instant::now());
+
         // Reset Done → Idle when the app stops, so the next startup triggers
         // a fresh ROI scan. Same reset applies to the "settled" one-shot
         // flag so the next startup re-fires the conformance signal.
@@ -839,10 +967,12 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             }
 
             // Found an eligible object — send GroupValueRead.req.
-            // The CO status update (ReadRequest → IdleOk or error) happens
+            // The CO status update (ReadRequest or error) happens
             // asynchronously when the TL confirmation arrives on conf_rx.
+            // While another send is in flight the read stays queued and
+            // goes out with the next flagged object.
             info!("AL read-on-init: sending GroupValueRead for ASAP {}", asap);
-            self.state.comm_objects().borrow_mut().set_status(logical, ComObjectStatus::ReadRequest);
+            self.state.comm_objects().borrow_mut().set_status(logical, ComObjectStatus::ReadQueued);
             self.send_group_value_request(logical, true);
 
             // Save cursor for next call and return (one object per step)
@@ -865,15 +995,37 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
 // Capability impl — GroupValueSender
 // ============================================================================
 
+impl<D: StackDefinition> GroupDataProvider<'_, D> {
+    /// Flag a group request on the object at `logical` and wake the
+    /// application layer to send it; see
+    /// [`send_next_flagged`](Self::send_next_flagged).
+    ///
+    /// An object already in transmission keeps its status: the request
+    /// it carries is the one on the bus.
+    fn flag_request(&self, logical: u16, request: ComObjectStatus) -> bool {
+        if !self.state.app().borrow().is_running() {
+            return false;
+        }
+        {
+            let mut objects = self.state.comm_objects().borrow_mut();
+            if objects.status(logical) != Some(ComObjectStatus::Busy) {
+                objects.set_status(logical, request);
+            }
+        }
+        self.lctx.wake_application();
+        true
+    }
+}
+
 impl<D: StackDefinition> GroupValueSender for GroupDataProvider<'_, D> {
     #[inline]
     fn request_group_write(&self, logical: u16) -> bool {
-        self.send_group_value_request(logical, false)
+        self.flag_request(logical, ComObjectStatus::WriteRequest)
     }
 
     #[inline]
     fn request_group_read(&self, logical: u16) -> bool {
-        self.send_group_value_request(logical, true)
+        self.flag_request(logical, ComObjectStatus::ReadQueued)
     }
 }
 

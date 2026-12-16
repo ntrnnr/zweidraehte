@@ -22,21 +22,23 @@ use zweidraehte_proto::messages::knx::Priority;
 /// Ability to request outgoing group-value reads and writes by
 /// communication object.
 ///
-/// The provider is responsible for the full send pipeline: checking load
-/// and run state, resolving the TSAP via the association table, building
-/// the `T_GroupData_Req` telegram, pushing it to the outbox, and
-/// bookkeeping the pending send for the eventual transport-layer
-/// confirmation. Callers just name the communication object by its
-/// 0-based logical (DSL) index — what `ComObject::index()` returns; the
-/// provider derives the wire ASAP (`logical + FIRST_ASAP`) itself.
+/// A request is a flag on the object, as on a BCU: the provider sets the
+/// object's request status and wakes the application layer, which sends
+/// the flagged objects one at a time. Sending covers the full pipeline:
+/// checking load and run state, resolving the TSAP via the association
+/// table, building the `T_GroupData_Req` telegram, and bookkeeping the
+/// pending send for the eventual transport-layer confirmation. Callers
+/// just name the communication object by its 0-based logical (DSL) index —
+/// what `ComObject::index()` returns; the provider derives the wire ASAP
+/// (`logical + FIRST_ASAP`) itself.
 pub trait GroupValueSender {
     /// Request a group-value write for the communication object at
     /// logical index `logical`.
     ///
-    /// Returns `true` when the request was accepted (even if the send was
-    /// quietly suppressed by run/load state or a missing association);
-    /// `false` means the application is not running and the request must
-    /// be retried later.
+    /// Returns `true` when the request was flagged (the send may still be
+    /// suppressed by load state or a missing association); `false` means
+    /// the application is not running and the request must be retried
+    /// later.
     fn request_group_write(&self, logical: u16) -> bool;
 
     /// Request a group-value read for the communication object at

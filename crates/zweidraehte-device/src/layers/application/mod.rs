@@ -34,7 +34,6 @@ use crate::objects::interface::PropertyError;
 use crate::service::{AlCtx, ApciHandler as _, Layer, ServiceCtx};
 use crate::{
     HasAuthorization, HasSecurityMode, StackDefinition, StackState,
-    actor::Request,
     context::StackContext,
     objects::interface::{FullPropertyReadRequest, FullPropertyWriteRequest, HasDeviceObject, PropertyServiceHandler},
     restart::{RestartError, RestartRequest, RestartType},
@@ -48,34 +47,19 @@ use zweidraehte_proto::messages::knx::*;
 // Service Types
 // ============================================================================
 
-/// Service requests from the application to the application layer
-#[derive(Debug)]
+/// An `S-A_Sync_Req` the application queued through
+/// [`Stack::initiate_sync`](crate::Stack::initiate_sync).
+///
+/// The Secure Application Layer takes it from
+/// [`LayerContext`]'s one-slot queue; see
+/// [`SyncOptions`](crate::stack_handle::SyncOptions) for the fields.
+#[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub enum ApplicationLayerService {
-    /// Request to send a `A_GroupValue_Write.req` for the object at the
-    /// given logical (DSL) index
-    GroupValueWriteRequest(u16),
-    /// Request to send a `A_GroupValue_Read.req` for the object at the
-    /// given logical (DSL) index
-    GroupValueReadRequest(u16),
-    /// Request to initiate an S-A_Sync_Req to a peer, naming the peer's
-    /// (assumed) KNX Serial Number; see [`SyncOptions`](crate::stack_handle::SyncOptions).
-    SyncRequest { peer_ia: u16, tool_access: bool, is_broadcast: bool, serial_number: [u8; 6] },
-}
-
-/// Service responses from the application layer back to the application
-#[derive(Debug)]
-pub enum ApplicationLayerServiceResponse {
-    /// `A_GroupValue_Write.req` completed
-    GroupValueWriteResponse,
-    /// `A_GroupValue_Read.req` completed
-    GroupValueReadResponse,
-    /// Request rejected because the application is not running
-    ApplicationNotRunning,
-    /// S-A_Sync_Req was successfully sent.
-    SyncInitiated,
-    /// S-A_Sync_Req failed (no key, no buffer, non-secure stack).
-    SyncFailed,
+pub(crate) struct SyncRequest {
+    pub(crate) peer_ia: u16,
+    pub(crate) tool_access: bool,
+    pub(crate) is_broadcast: bool,
+    pub(crate) serial_number: [u8; 6],
 }
 
 // ============================================================================
@@ -349,39 +333,18 @@ impl<'a, D: StackDefinition> ApplicationLayer<'a, D> {
         }
     }
 
-    /// Handle an application service request from user code.
+    /// Serve what the application asked for since the last wake-up.
     ///
-    /// Called by the router when an app request arrives (not via the dispatch
-    /// table, since these aren't KnxMessageBuffer messages).
-    pub fn handle_app_request(&mut self, request: &Request<ApplicationLayerService, ApplicationLayerServiceResponse>) {
-        match request.get() {
-            r @ ApplicationLayerService::GroupValueWriteRequest(asap) => {
-                debug!("AL GroupValueWrite.req: {:?}", r);
-
-                let response = if self.group_data.send_group_value_request(*asap, false) {
-                    ApplicationLayerServiceResponse::GroupValueWriteResponse
-                } else {
-                    ApplicationLayerServiceResponse::ApplicationNotRunning
-                };
-                request.try_reply(response).ok();
-            }
-            r @ ApplicationLayerService::GroupValueReadRequest(asap) => {
-                debug!("AL GroupValueRead.req: {:?}", r);
-
-                let response = if self.group_data.send_group_value_request(*asap, true) {
-                    ApplicationLayerServiceResponse::GroupValueReadResponse
-                } else {
-                    ApplicationLayerServiceResponse::ApplicationNotRunning
-                };
-                request.try_reply(response).ok();
-            }
-            ApplicationLayerService::SyncRequest { .. } => {
-                // Sync requests are intercepted by the Secure Application
-                // Layer wrapper. If we reach here on a non-secure stack,
-                // reply with failure.
-                request.try_reply(ApplicationLayerServiceResponse::SyncFailed).ok();
-            }
+    /// Runs when the application raised the wake signal, after it flagged
+    /// a group request on a communication object or queued a sync
+    /// request. A plain stack cannot send `S-A_Sync_Req`, so a queued one
+    /// is dropped here; the Secure Application Layer takes it before the
+    /// call reaches this layer.
+    pub fn serve_app_requests(&mut self) {
+        if let Some(request) = self.lctx.sync_request.take() {
+            warn!("AL S-A_Sync_Req to {:#06X} dropped: the stack has no KNX Data Secure", request.peer_ia);
         }
+        self.group_data.send_next_flagged();
     }
 }
 

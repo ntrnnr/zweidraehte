@@ -419,7 +419,7 @@ pub async fn handle_ipc_command<S: ConformanceStack>(stack: Stack<'static, S>, c
         }
         RunnerMessage::TriggerRead { asap, .. } => {
             log::info!("CMD: TriggerRead(ASAP {})", asap);
-            let _ = stack.read_object_by_asap(asap).await;
+            let _ = stack.read_object_by_asap(asap);
         }
         RunnerMessage::TriggerWrite { asap, .. } => {
             log::info!("CMD: TriggerWrite(ASAP {})", asap);
@@ -434,7 +434,7 @@ pub async fn handle_ipc_command<S: ConformanceStack>(stack: Stack<'static, S>, c
                 *value ^= 1;
             }
 
-            if let Err(error) = stack.write_object_by_asap(asap).await {
+            if let Err(error) = stack.write_object_by_asap(asap) {
                 log::error!("TriggerWrite(ASAP {asap}) failed: {error:?}");
             }
         }
@@ -446,12 +446,14 @@ pub async fn handle_ipc_command<S: ConformanceStack>(stack: Stack<'static, S>, c
                 is_broadcast,
                 serial_number
             );
-            // Plain stacks reply `SyncFailed` synchronously (see
-            // `ApplicationLayer::handle_service`) rather than panicking, so
-            // we can dispatch unconditionally and rely on the app layer to
-            // fall through for non-secure builds.
+            // A plain stack drops a queued sync request with a warning
+            // (see `ApplicationLayer::serve_app_requests`), so we can
+            // queue unconditionally and rely on the app layer to fall
+            // through for non-secure builds.
             let options = SyncOptions { tool_access, system_broadcast: is_broadcast, serial_number };
-            let _ = stack.initiate_sync(peer_ia, options).await;
+            if let Err(error) = stack.initiate_sync(peer_ia, options) {
+                log::error!("TriggerSync(peer={peer_ia:#06X}) failed: {error}");
+            }
         }
         RunnerMessage::PowerCycle => {
             log::info!("CMD: PowerCycle — flush + exit");

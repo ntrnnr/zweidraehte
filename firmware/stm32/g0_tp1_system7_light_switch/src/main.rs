@@ -333,7 +333,7 @@ async fn app_task(knx: Stack<'static, Stm32G0System7LightSwitch>, btn_pin: ExtiI
             DIM_RAMP.store(0, Ordering::Relaxed);
         }
 
-        app::handle_button_event(&knx, &params, event, ButtonId::Btn1, &mut button_state).await;
+        app::handle_button_event(&knx, &params, event, ButtonId::Btn1, &mut button_state);
     }
 }
 
