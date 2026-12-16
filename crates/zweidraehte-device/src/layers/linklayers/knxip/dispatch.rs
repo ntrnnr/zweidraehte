@@ -252,7 +252,6 @@ where
         response_channel: &Channel<NoopRawMutex, PendingResponse, 16>,
     ) {
         let connections::TunnelFrame { channel_id, cemi } = frame;
-        let buffer_manager = self.context.buffer_manager();
         let cemi_msg: KnxMessageBuffer<Buffer<'static>, CemiFormat> = KnxMessageBuffer::from_cemi(cemi);
 
         let Ok(message) = cemi_msg.try_into_internal() else {
@@ -270,17 +269,34 @@ where
             return;
         }
 
-        // The device's own stack is on the line, too. It gets the frame
-        // when it is addressed to it, by the rule the routing receive path
-        // applies; reserved and LTE formats it does not interpret.
-        let local = (message.ctrl2_field().extended_frame_format() == 0
-            && DeviceAddressChecker::new(self.context).accepts_destination(message.get_dest_addr()))
-        .then(|| frame_copy(&message, ServiceType::L_Data_Ind, buffer_manager))
-        .flatten();
-
-        // Send first, so the client has its L_Data.con before any response
-        // of the local stack.
+        // The device's own stack is on the line, too. It gets the frame in
+        // `frame_sent`, once the frame is on the medium, like every other
+        // member of the line.
         self.send_on_medium(RequestMessage::request(message), FrameOrigin::Tunnel(channel_id), response_channel).await;
+    }
+
+    /// Show a frame a tunnelling client sent to the device's own stack, when
+    /// it is addressed to it, by the rule the routing receive path applies;
+    /// reserved and LTE formats it does not interpret.
+    ///
+    /// This runs when the frame left on the medium. A routing frame the rate limit holds back
+    /// waits in the retry queue, and a stack that got its copy at once could
+    /// answer before the frame is confirmed, or even sent.
+    ///
+    /// Only a standalone device delivers here: in composite mode the bridge
+    /// loop owns the line and delivers to the stack itself.
+    fn deliver_to_own_stack(&mut self, message: &KnxMessageBuffer<Buffer<'static>>, channel_id: u8) {
+        if self.subnet_link.frame_sender().is_some() {
+            return;
+        }
+
+        let buffer_manager = self.context.buffer_manager();
+        let Some(local) = (message.ctrl2_field().extended_frame_format() == 0
+            && DeviceAddressChecker::new(self.context).accepts_destination(message.get_dest_addr()))
+        .then(|| frame_copy(message, ServiceType::L_Data_Ind, buffer_manager))
+        .flatten() else {
+            return;
+        };
 
         // The local copy is queued, not sent: awaiting room in the network
         // layer's channel here would stop this task reading its sockets and
@@ -293,9 +309,7 @@ where
         // rather than waited for, for the same reason: a stalled task is
         // worse than a lost frame, which a connection-oriented sender
         // repeats.
-        if let Some(local) = local
-            && self.local_tunnel_frames.push_back(IndicationMessage::indication(local)).is_err()
-        {
+        if self.local_tunnel_frames.push_back(IndicationMessage::indication(local)).is_err() {
             warn!("Tunnel: local stack is not taking frames, dropping one (channel {})", channel_id);
         }
     }
@@ -426,6 +440,12 @@ where
         }
 
         let inner = message.into_inner();
+
+        // The stack's answer to this frame comes back through this task's
+        // request channel, so it cannot overtake the L_Data.con queued below.
+        if sent && let FrameOrigin::Tunnel(channel_id) = origin {
+            self.deliver_to_own_stack(&inner, channel_id);
+        }
 
         let confirmation = if sent { inner.confirm().build() } else { inner.error().build() };
 

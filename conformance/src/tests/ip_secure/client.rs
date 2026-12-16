@@ -207,13 +207,20 @@ fn tunnel_carries_frames(harness: &IpSecureHarness) -> Result<(), String> {
         }
 
         // A_DeviceDescriptor_Read to the DUT itself, 15.15.0: confirmed,
-        // then answered to 15.15.1 with mask version 07B0.
+        // then answered to 15.15.1 with mask version 07B0. A group write
+        // goes just before it, so the DUT's routing rate limit holds the
+        // read back for a few milliseconds. The DUT's stack is a member of
+        // the line and gets the read only when it is sent, so its answer
+        // still follows the read's L_Data.con.
+        connector.send_cemi(&request).await.map_err(|error| format!("send: {error}"))?;
         let read = [0x11, 0, 0xB0, 0x60, 0x00, 0x00, 0xFF, 0x00, 1, 0x03, 0x00];
         connector.send_cemi(&read).await.map_err(|error| format!("send: {error}"))?;
 
-        let confirmation = recv(&mut connector).await?.ok_or("no L_Data.con")?;
-        if confirmation.first() != Some(&0x2E) {
-            return Err(format!("expected L_Data.con, got {confirmation:02X?}"));
+        for expected in [[0x00, 0x01], [0xFF, 0x00]] {
+            let confirmation = recv(&mut connector).await?.ok_or("no L_Data.con")?;
+            if confirmation.first() != Some(&0x2E) || confirmation.get(6..8) != Some(&expected) {
+                return Err(format!("expected L_Data.con for {expected:02X?}, got {confirmation:02X?}"));
+            }
         }
 
         let response = recv(&mut connector).await?.ok_or("the DUT did not answer through the tunnel")?;
