@@ -21,9 +21,7 @@
 //!   (security version 1) so plain-frame rejection is testable without
 //!   a property-write bootstrap.
 
-use const_default::ConstDefault;
 use core::net::{Ipv4Addr, SocketAddrV4};
-use serde::{Deserialize, Serialize};
 
 use zweidraehte_device::bcus::system_b::{
     IpSecureInterfaceExtensionFor, IpSecureResources, SystemBDeviceState, SystemBStackDefinition,
@@ -36,7 +34,7 @@ use zweidraehte_device::objects::comm::{
     ComObjectBusHook, ComObjectIndex, ComObjectInfo, ComObjectInfoMut, ComObjects,
 };
 use zweidraehte_device::prelude::IpPlatform;
-use zweidraehte_device::{DEFAULT_MULTICAST_ADDR, PlainIpDeviceBuilder};
+use zweidraehte_device::{DEFAULT_MULTICAST_ADDR, NoParams, PlainIpDeviceBuilder};
 use zweidraehte_device::{IpStateView, StackState};
 use zweidraehte_platform::{IpConfig, LinuxIpTransport, NetworkConfig};
 use zweidraehte_proto::device::{DeviceDescriptor, MaskVersion};
@@ -83,28 +81,6 @@ pub const DEVICE_DESCRIPTOR: DeviceDescriptor = DeviceDescriptor {
 // ============================================================================
 // Empty parameters / communication objects (pure tunnelling bridge)
 // ============================================================================
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    Serialize,
-    Deserialize,
-    zerocopy::KnownLayout,
-    zerocopy::Immutable,
-    zerocopy::IntoBytes,
-    zerocopy::TryFromBytes,
-)]
-#[repr(C)]
-pub struct IpSecureDutParams {
-    // Intentionally empty — the DUT has no application parameters.
-    _private: (),
-}
-
-impl ConstDefault for IpSecureDutParams {
-    const DEFAULT: Self = Self { _private: () };
-}
 
 #[derive(Debug, Clone, Copy)]
 pub enum NoComObjectIndex {}
@@ -227,7 +203,7 @@ impl KnxNetIpDefinition for IpSecureDutStack {
 zweidraehte_device::system_b_standard_stack! {
     stack: IpSecureDutStack,
     device: &DEVICE_DESCRIPTOR,
-    params: IpSecureDutParams,
+    params: NoParams,
     com_objects: IpSecureDutComObjects,
     link_layer_builder: KnxNetIpBuilder<IpSecureDutStack>,
     platform: LoopbackIpPlatform,
