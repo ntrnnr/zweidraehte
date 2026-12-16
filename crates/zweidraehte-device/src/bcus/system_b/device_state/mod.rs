@@ -746,12 +746,12 @@ impl<
     ES: ExtensionState + HasGoSecurityView,
 > HasGoSecurityView for SystemBDeviceState<ADT_SIZE, AST_SIZE, COT_SIZE, D, ES>
 {
-    fn required_security_for_asap(&self, asap: u16) -> zweidraehte_proto::messages::knx::RequiredSecurity {
+    fn go_security_flags(&self, asap: u16) -> Option<u8> {
         // The GO security flags table is positional; the wire ASAP is
         // numbered from `FIRST_ASAP` (1 on System B, 0 on System 7).
         // This is the one place that translation happens — the extension
         // state below is family-blind and stores by slot.
-        self.extension_state.required_security_for_asap(asap.saturating_sub(D::FIRST_ASAP))
+        self.extension_state.go_security_flags(asap.checked_sub(D::FIRST_ASAP)?)
     }
 
     fn required_security_for_p2p(&self, peer_ia: u16) -> zweidraehte_proto::messages::knx::RequiredSecurity {

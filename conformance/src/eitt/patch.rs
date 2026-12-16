@@ -112,7 +112,11 @@ impl Patch {
         if found.next().is_some() {
             return Err(PatchError::MultipleAnchors(self.why.clone()));
         }
-        if matches!(first.1, Anchor::After | Anchor::Before | Anchor::Replace) && self.insert.is_empty() {
+        let empty_block =
+            self.insert.iter().any(|step| matches!(step, InsertStep::ExpectBlock { data, .. } if data.is_empty()));
+        if empty_block
+            || (matches!(first.1, Anchor::After | Anchor::Before | Anchor::Replace) && self.insert.is_empty())
+        {
             return Err(PatchError::EmptyInsert(self.why.clone()));
         }
         if matches!(first.1, Anchor::Skip | Anchor::SkipCase | Anchor::SkipRange) && !self.insert.is_empty() {
@@ -262,6 +266,13 @@ pub enum InsertStep {
     },
     /// Expect a raw telegram template.
     Expect { data: String, timeout_ms: u32 },
+    /// Expect raw telegram templates in any order within one window, as
+    /// EITT treats consecutive `OUT` telegrams (manual §11.2.3.6).
+    ///
+    /// A patch anchor closes the block the template was building, so a
+    /// patch that adds a frame to a block, or replaces one inside it,
+    /// rebuilds the whole block with this step.
+    ExpectBlock { data: Vec<String>, timeout_ms: u32 },
     /// Send a plaintext telegram wrapped tool-access under a named key
     /// (the runner's tool counter supplies the sequence number). A+C by
     /// default; `auth_only = true` for authentication without
@@ -311,6 +322,9 @@ impl InsertStep {
             Self::Comment(text) => helpers::comment(text),
             Self::Inject { data, delay_ms } => helpers::inject_delay(data, *delay_ms),
             Self::Expect { data, timeout_ms } => helpers::expect(data, *timeout_ms),
+            Self::ExpectBlock { data, timeout_ms } => {
+                helpers::expect_block(data.iter().map(|frame| helpers::block_plain(frame)).collect(), *timeout_ms)
+            }
             Self::InjectSecure { data, key, auth_only } => {
                 if *auth_only {
                     helpers::inject_secure_ao(data, key)
@@ -549,6 +563,12 @@ insert = [{ expect_none = 1000 }]
         )
         .expect("parse");
         assert!(matches!(both.patches[0].anchor(), Err(PatchError::SkipWithInsert(_))));
+
+        let empty_block = toml::from_str::<PatchSet>(
+            "template = \"t\"\n[[patch]]\nreplace = \"A\"\nwhy = \"x\"\ninsert = [{ expect_block = { data = [], timeout_ms = 1 } }]\n",
+        )
+        .expect("parse");
+        assert!(matches!(empty_block.patches[0].anchor(), Err(PatchError::EmptyInsert(_))));
     }
 
     #[test]

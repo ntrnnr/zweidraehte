@@ -16,7 +16,7 @@ use super::fixture_common::{
     CONFORMANCE_DD2, CONFORMANCE_USER_MANUFACTURER_INFO, CertificationObjectAugment, GetrandomRng, SECURE_FDSK,
     ShmSiatStore, TestParameters, install_security_config, sec_table_sizes,
 };
-use zweidraehte_device::bcus::system_b::{DiagnosticsAugment, WithSecureGoSend};
+use zweidraehte_device::bcus::system_b::DiagnosticsAugment;
 use zweidraehte_device::layers::application::services::{PropertyExtValueService, StandardAlServices};
 use zweidraehte_device::prelude::*;
 use zweidraehte_device::{
@@ -457,11 +457,8 @@ type SecAugment<'a> = SecureAugmentBundle<
 pub struct ConformanceExtras<'a> {
     #[service(augment)]
     pub cert: CertificationObjectAugment,
-    // This is a secure device, so diagnostics uses the `WithSecureGoSend`
-    // strategy — the secure GO-diagnostics send-paths are wired up. (A
-    // non-secure device would use the default `NoSecureGoSend`.)
     #[service(augment)]
-    pub diag: DiagnosticsAugment<'a, WithSecureGoSend>,
+    pub diag: DiagnosticsAugment<'a>,
 }
 
 /// Outer device augment chain: the secure-extension augment, plus the
@@ -550,7 +547,7 @@ impl StackDefinition for IpcSecureConformanceTestStack {
             sec: state.extension_state().create_secure_augment(platform, layer_ctx),
             extras: ConformanceExtras {
                 cert: CertificationObjectAugment::new(),
-                diag: DiagnosticsAugment::<WithSecureGoSend>::new(&state.inner.operation_mode),
+                diag: DiagnosticsAugment::new(&state.inner.operation_mode),
             },
         }
     }

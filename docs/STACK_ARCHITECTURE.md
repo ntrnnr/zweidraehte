@@ -1272,7 +1272,7 @@ that you don't want to hand-write.
 | `IpInterfaceExtension<N, CAPS>` | KNX/IP + tunneling server | `IpRecord`, additional IAs | `()` | `IpAugment<'a, P, CAPS>` | `knxip` |
 | `RfRetransmitterExtension` | KNX-RF retransmitter (wraps `RfExtensionState`) | retransmitter record, then the RF one | `()` | RF augment + PID 57/74 surface | — |
 | `SecureExtensionState<Inner, GRP, P2P, GO>` | wraps any inner | core record, failures log, three key/flag images, then the inner ones | `SecureResources<Inner>` (generic over the inner `ExtensionState`; carries the FDSK) | `SecureAugmentBundle { inner, security }` (a `#[derive(ServiceRegistry)]` struct) | — (seq store comes from `D::Storage`) |
-| `OperationModeState` (runtime-only) | any | — (not persisted) | — | `DiagnosticsAugment<'a, GS = NoSecureGoSend>` | — |
+| `OperationModeState` (runtime-only) | any | — (not persisted) | — | `DiagnosticsAugment<'a>` | — |
 
 #### Composing augments in a low-level stack
 

@@ -277,10 +277,6 @@ impl<Inner: ExtensionState, const GRP: usize, const P2P: usize, const GO: usize>
         self.security.group_key_for_index(ga_index)
     }
 
-    fn go_security_flags_for(&self, go_index: u16) -> Option<u8> {
-        self.security.go_security_flags_for(go_index)
-    }
-
     fn p2p_key_for_index(&self, ia_index: u16) -> Option<([u8; 16], u16)> {
         self.security.p2p_key_for_index(ia_index)
     }
@@ -328,7 +324,7 @@ impl<Inner: ExtensionState, const GRP: usize, const P2P: usize, const GO: usize>
 impl<Inner: ExtensionState, const GRP: usize, const P2P: usize, const GO: usize> HasGoSecurityView
     for SecureExtensionState<Inner, GRP, P2P, GO>
 {
-    fn required_security_for_asap(&self, go_slot: u16) -> RequiredSecurity {
+    fn go_security_flags(&self, go_slot: u16) -> Option<u8> {
         // At this level the argument is already the 0-based GO-flags table
         // slot. Which wire ASAP that corresponds to depends on the hosting
         // family's numbering base (`StackDefinition::FIRST_ASAP` — 1 for
@@ -338,26 +334,13 @@ impl<Inner: ExtensionState, const GRP: usize, const P2P: usize, const GO: usize>
         // reached. Keying the table positionally matches how
         // `secure_stack_config!` lays the flags down (element n for the
         // group object in table slot n, 03/05/01 §6.3.15).
-        let go_index = go_slot;
-
-        // Absent entries → no security required for this GO. Spec §6.3.15
-        // permits divergent flags across ASAPs sharing a GA — by indexing
-        // off the originating ASAP we get the correct level for *this*
-        // sending GO regardless of what ETS wrote for siblings.
-        let Some(flag) = self.security.go_security_flags_for(go_index) else {
-            return RequiredSecurity::Plain;
-        };
-
-        // Bits are: b0 = auth, b1 = conf (03/05/01 §6.3.15.3). The
-        // (auth=0, conf=1) combination is reserved/undefined — degrade to
-        // plaintext rather than silently mismatching the receiver, mirroring
-        // how `check_go_security_flags` treats absent entries.
-        match flag & 0b11 {
-            0b00 => RequiredSecurity::Plain,
-            0b01 => RequiredSecurity::Auth,
-            0b11 => RequiredSecurity::AuthConf,
-            _ => RequiredSecurity::Plain,
-        }
+        //
+        // Spec §6.3.15 permits divergent flags across ASAPs sharing a GA;
+        // indexing off the originating ASAP gives the level for *this*
+        // group object regardless of what was configured for its siblings.
+        // The bit-to-level mapping lives in the trait's provided
+        // `required_security_for_asap`, so sending and diagnostics share it.
+        self.security.go_security_flags_for(go_slot)
     }
 
     // `required_security_for_p2p` is deliberately left at the trait default

@@ -23,10 +23,7 @@ pub use ip::*;
 // that supports Group Objects"), so it lives at the crate root. Kept
 // re-exported here because every existing device names it through
 // `bcus::system_b`.
-pub use crate::diagnostics::{
-    DiagnosticsAugment, GroupObjectTableAugment, NoSecureGoSend, OperationModeState, SecureGoSender, SecureSendOutcome,
-    WithSecureGoSend,
-};
+pub use crate::diagnostics::{DiagnosticsAugment, GroupObjectTableAugment, OperationModeState};
 
 pub mod security;
 pub use security::{

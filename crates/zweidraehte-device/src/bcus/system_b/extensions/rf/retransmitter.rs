@@ -228,7 +228,7 @@ forward_to_field! {
 
 forward_to_field! {
     impl<[]> HasGoSecurityView for RfRetransmitterExtension {
-        get fn required_security_for_asap(&self, asap: u16) -> RequiredSecurity;
+        get fn go_security_flags(&self, asap: u16) -> Option<u8>;
         get fn required_security_for_p2p(&self, peer_ia: u16) -> RequiredSecurity;
         get fn required_security_for_broadcast(&self) -> RequiredSecurity;
         get fn required_security_for_tool_access(&self) -> RequiredSecurity;

@@ -271,11 +271,8 @@ macro_rules! forward_device_state_traits {
         }
 
         impl $crate::objects::comm::HasGoSecurityView for $outer {
-            fn required_security_for_asap(
-                &self,
-                asap: u16,
-            ) -> $crate::__macro_support::messages::knx::RequiredSecurity {
-                self.$field.required_security_for_asap(asap)
+            fn go_security_flags(&self, asap: u16) -> Option<u8> {
+                self.$field.go_security_flags(asap)
             }
             fn required_security_for_p2p(
                 &self,

@@ -213,7 +213,7 @@ impl<D: StackDefinition> Layer<D> for ApplicationLayer<'_, D> {
         ServiceType::T_DataUnack_Con,
     ];
 
-    fn process(&mut self, mut msg: KnxMessageBuffer<Buffer<'static>>) {
+    fn process(&mut self, msg: KnxMessageBuffer<Buffer<'static>>) {
         match msg.service_type() {
             // =================================================================
             // Session lifecycle — TL owns all connection state
@@ -254,7 +254,7 @@ impl<D: StackDefinition> Layer<D> for ApplicationLayer<'_, D> {
                 match apci {
                     // --- Group Communication ---
                     a @ (ApciCode::GroupValueWrite | ApciCode::GroupValueResponse) => {
-                        self.group_data.handle_write_or_response(&mut msg, a);
+                        self.group_data.handle_write_or_response(&msg, a);
                     }
                     ApciCode::GroupValueRead => {
                         self.group_data.handle_read(&msg);

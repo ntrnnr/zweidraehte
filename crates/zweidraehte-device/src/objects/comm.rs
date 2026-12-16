@@ -2,6 +2,7 @@ use core::cell::RefCell;
 
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 use zweidraehte_proto::dpt::DatapointType;
+use zweidraehte_proto::messages::knx::RequiredSecurity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -29,7 +30,7 @@ pub enum ComObjectStatus {
     ReadRequest,
 
     /// Read request waiting for the application layer to transmit it
-    /// (0x06: transmit request and read request).
+    /// (0x07: transmit request and read request).
     ///
     /// This is the read counterpart of [`WriteRequest`](Self::WriteRequest).
     /// It is distinct from [`ReadRequest`](Self::ReadRequest) because the
@@ -41,7 +42,8 @@ pub enum ComObjectStatus {
     /// Read request failed (transmission error or disabled) (0x45)
     ReadRequestError,
 
-    /// Write request was issued (0x02)
+    /// Write request waiting for the application layer to transmit it
+    /// (0x03: transmit request)
     WriteRequest,
 
     /// Write request failed (transmission error or disabled) (0x41)
@@ -68,25 +70,29 @@ impl ComObjectStatus {
     /// - Bit 6: Idle indicator (1 = idle, 0 = transmitting)
     /// - Bit 3: Update flag
     /// - Bit 2: Read request pending
-    /// - Bit 1: Write/Transmit request pending (BCU1 style)
-    /// - Bit 0: Error flag (1 = error, 0 = ok)
+    /// - Bits 1-0: Transmission status: `00` idle/OK, `01` idle/error,
+    ///   `10` transmitting, `11` transmit request
+    ///
+    /// The low nibble is the GO Status that Group Object Diagnostics
+    /// reports (03/05/01 §4.8.1.1.6, Table 33).
     ///
     /// Common values:
     /// - 0x40: IdleOk
     /// - 0x41: IdleError
-    /// - 0x42: Busy/Transmitting (WriteRequest pending)
+    /// - 0x02: Busy (transmitting)
+    /// - 0x03: WriteRequest (waiting for transmission)
     /// - 0x44: ReadRequest pending (idle)
-    /// - 0x06: ReadQueued (read waiting for transmission)
+    /// - 0x07: ReadQueued (read waiting for transmission)
     /// - 0x48: Updated
     pub fn to_flags_byte(&self) -> u8 {
         match self {
             ComObjectStatus::IdleOk => 0x40,            // Idle, OK
             ComObjectStatus::IdleError => 0x41,         // Idle, Error
             ComObjectStatus::Busy => 0x02,              // Transmitting (not idle)
-            ComObjectStatus::WriteRequest => 0x02,      // Transmitting (not idle)
+            ComObjectStatus::WriteRequest => 0x03,      // Transmit request (not idle)
             ComObjectStatus::WriteRequestError => 0x41, // Idle, Error (write failed)
             ComObjectStatus::ReadRequest => 0x44,       // Idle + Read request pending
-            ComObjectStatus::ReadQueued => 0x06,        // Transmit request + Read request (not idle)
+            ComObjectStatus::ReadQueued => 0x07,        // Transmit request + Read request (not idle)
             ComObjectStatus::ReadRequestError => 0x45,  // Idle + Read request pending + Error
             ComObjectStatus::Updated => 0x48,           // Idle + Updated
             ComObjectStatus::Uninitialized => 0x40,     // Treat as IdleOk
@@ -100,14 +106,14 @@ impl ComObjectStatus {
     /// - Bit 6: Idle indicator (ignored when parsing)
     /// - Bit 3: Update flag
     /// - Bit 2: Read request pending
-    /// - Bit 1: Write/Transmit request pending
-    /// - Bit 0: Error flag (1 = error, 0 = ok)
+    /// - Bits 1-0: Transmission status (bit 1 set: transmitting or
+    ///   transmit request, both read as a request)
     ///
     /// This is a **best-effort** inverse of [`to_flags_byte`](Self::to_flags_byte):
     /// the BCU1 byte cannot represent every
     /// status variant distinctly, so three variants do not round-trip:
     ///
-    /// - `Busy` parses back as `WriteRequest` (both encode `0x02`),
+    /// - `Busy` (`0x02`, transmitting) parses back as `WriteRequest`,
     /// - `WriteRequestError` parses back as `IdleError` (encodes `0x41`),
     /// - `Uninitialized` parses back as `IdleOk` (encodes `0x40`;
     ///   "uninitialized" is a device-local notion with no flag bit).
@@ -608,6 +614,19 @@ pub trait HasCommObjects {
 ///
 /// [`RequiredSecurity`]: zweidraehte_proto::messages::knx::RequiredSecurity
 pub trait HasGoSecurityView {
+    /// The `PID_GO_SECURITY_FLAGS` entry of the group object at wire
+    /// ASAP `asap`, or `None` when the table has no entry for it.
+    ///
+    /// Bit 0 is `auth`, bit 1 `conf` (03/05/01 §6.3.15). Devices without
+    /// KNX Data Secure have no table and keep the default. This is the
+    /// one primitive the per-object security decisions derive from:
+    /// [`required_security_for_asap`](Self::required_security_for_asap)
+    /// for sending, and the security floor and configuration report of
+    /// Group Object Diagnostics.
+    fn go_security_flags(&self, _asap: u16) -> Option<u8> {
+        None
+    }
+
     /// Required security for sending from this ASAP (originating GO).
     ///
     /// Per 03/05/01 §6.3.15.3 Table 108: the GO Server uses the GO's
@@ -616,8 +635,17 @@ pub trait HasGoSecurityView {
     /// `A_GroupValue_Read.res`. NOTE 111: the response uses the GO's
     /// own flags, *not* the flags of the initiating request — so callers
     /// pass the *responding* ASAP for read responses.
-    fn required_security_for_asap(&self, _asap: u16) -> zweidraehte_proto::messages::knx::RequiredSecurity {
-        zweidraehte_proto::messages::knx::RequiredSecurity::Plain
+    ///
+    /// An object without an entry needs no security. The reserved
+    /// combination (conf without auth) degrades to plaintext rather than
+    /// to a level the receivers do not expect, as the receive-side check
+    /// treats an absent entry.
+    fn required_security_for_asap(&self, asap: u16) -> RequiredSecurity {
+        match self.go_security_flags(asap).map(|flags| flags & 0b11) {
+            Some(0b01) => RequiredSecurity::Auth,
+            Some(0b11) => RequiredSecurity::AuthConf,
+            _ => RequiredSecurity::Plain,
+        }
     }
 
     /// Required security for a P2P-addressed send to `peer_ia`.

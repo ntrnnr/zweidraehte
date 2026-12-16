@@ -579,7 +579,7 @@ pub struct IpInterfaceExtension<const N: usize, const CAPS: u16> {
 // state if the forwarding were implicit. Making it explicit prevents that.
 forward_to_field! {
     impl<[const N: usize, const CAPS: u16]> HasGoSecurityView for IpInterfaceExtension<N, CAPS> {
-        get fn required_security_for_asap(&self, asap: u16) -> zweidraehte_proto::messages::knx::RequiredSecurity;
+        get fn go_security_flags(&self, asap: u16) -> Option<u8>;
         get fn required_security_for_p2p(&self, peer_ia: u16) -> zweidraehte_proto::messages::knx::RequiredSecurity;
         get fn required_security_for_broadcast(&self) -> zweidraehte_proto::messages::knx::RequiredSecurity;
         get fn required_security_for_tool_access(&self) -> zweidraehte_proto::messages::knx::RequiredSecurity;

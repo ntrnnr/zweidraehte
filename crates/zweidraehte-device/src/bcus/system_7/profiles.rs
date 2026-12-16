@@ -14,7 +14,6 @@ use crate::bcus::system_7::{
 };
 use crate::bcus::system_b::{
     DiagnosticsAugment, Extension, GroupObjectTableAugment, SecureAugmentBundle, SecureExtensionState, SecureResources,
-    WithSecureGoSend,
 };
 use crate::composition::{PlainDeviceBuilder, SecureDeviceBuilder};
 use crate::context::layer::LayerContext;
@@ -427,7 +426,7 @@ where
         >,
         AugmentChain<
             GroupObjectTableAugment,
-            AugmentChain<DiagnosticsAugment<'a, WithSecureGoSend>, <C::Hooks as DeviceHooks>::Augments<'a, Self>>,
+            AugmentChain<DiagnosticsAugment<'a>, <C::Hooks as DeviceHooks>::Augments<'a, Self>>,
         >,
     >
     where
@@ -444,7 +443,7 @@ where
         Self::Platform: 'a,
     {
         let secure = state.extension_state().create_secure_augment(platform, layer_ctx);
-        let diagnostics = DiagnosticsAugment::<WithSecureGoSend>::new(&state.operation_mode);
+        let diagnostics = DiagnosticsAugment::new(&state.operation_mode);
         let device = C::Hooks::create_augments::<Self>(state, platform, layer_ctx);
         AugmentChain::new(
             secure,

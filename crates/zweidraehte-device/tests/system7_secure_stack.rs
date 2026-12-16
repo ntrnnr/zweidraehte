@@ -23,7 +23,7 @@ use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 use zweidraehte_device::bcus::system_7::{
     SecureTp1StateFor7, System7StackDefinition, System7StateInit, Tp1Augment, Tp1ExtensionState,
 };
-use zweidraehte_device::bcus::system_b::{DiagnosticsAugment, GroupObjectTableAugment, WithSecureGoSend};
+use zweidraehte_device::bcus::system_b::{DiagnosticsAugment, GroupObjectTableAugment};
 use zweidraehte_device::context::layer::LayerContext;
 use zweidraehte_device::layers::application::SecureEraseCodes;
 use zweidraehte_device::layers::application::services::StandardSecureAlServices;
@@ -177,7 +177,7 @@ struct S7SecureAugments<'a> {
     #[service(augment)]
     go_table: GroupObjectTableAugment,
     #[service(augment)]
-    diag: DiagnosticsAugment<'a, WithSecureGoSend>,
+    diag: DiagnosticsAugment<'a>,
 }
 
 zweidraehte_device::system_7_standard_stack! {
@@ -206,7 +206,7 @@ zweidraehte_device::system_7_standard_stack! {
         create: |state, platform, layer_ctx| S7SecureAugments {
             sec: state.extension_state().create_secure_augment(platform, layer_ctx),
             go_table: GroupObjectTableAugment::new(),
-            diag: DiagnosticsAugment::<WithSecureGoSend>::new(&state.operation_mode),
+            diag: DiagnosticsAugment::new(&state.operation_mode),
         },
     },
     extra {

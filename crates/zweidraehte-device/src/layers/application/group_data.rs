@@ -35,6 +35,16 @@ use zweidraehte_proto::messages::{
 // Types
 // ============================================================================
 
+/// A group value as an `A_GroupValue_Write` or `A_GroupValue_Response`
+/// carries it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum GroupValue<'v> {
+    /// Up to six bits in the APCI octet itself.
+    Short(u8),
+    /// The octets after the APCI.
+    Full(&'v [u8]),
+}
+
 /// Tracks a pending group value send for deferred CO status update.
 #[derive(Debug, Clone, Copy)]
 pub struct PendingGroupSend {
@@ -171,15 +181,11 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
     /// Updates local communication objects with values received from the bus.
     /// Only valid for `T_GroupData_Ind` service type.
     ///
-    /// Both services require Communication Enable. Beyond that, a write is
-    /// subject to Write Enable and a response to Response Update Enable —
-    /// see the flag discussion at the gate below.
-    ///
-    /// A response is treated identically whether or not it answers a read
-    /// this device initiated: 03/04/01 §3.3.2 fig. 3 fn. b places the
-    /// Update Enable gate inside the *application-initiated* read flow, so
-    /// there is deliberately no solicited/unsolicited distinction here.
-    pub fn handle_write_or_response(&self, ind: &mut KnxMessageBuffer<Buffer<'static>>, apci: ApciCode) {
+    /// This checks what is particular to a frame from the bus — its service
+    /// type and the Diagnostic Mode source filter — and hands the value to
+    /// [`deliver_write`](Self::deliver_write), which Group Object Diagnostics
+    /// shares.
+    pub fn handle_write_or_response(&self, ind: &KnxMessageBuffer<Buffer<'static>>, apci: ApciCode) {
         // Validate service type
         if ind.service_type() != ServiceType::T_GroupData_Ind {
             warn!("AL {:?} with unexpected service type: {:?}", apci, ind.service_type());
@@ -188,6 +194,99 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
 
         debug!("AL received {:?}", apci);
 
+        if !self.accepts_source(ind, apci) {
+            return;
+        }
+
+        // A frame that ends with the APCI carries its value in the six low
+        // bits of the APCI octet; a longer one carries it in the octets that
+        // follow. The encoding must match the object it reaches, which
+        // `deliver_write` checks per object.
+        let value = if ind.len() == offsets::MSG_APDU {
+            GroupValue::Short(ind.get_short_apci_data())
+        } else {
+            GroupValue::Full(&ind.buf()[offsets::MSG_APDU..])
+        };
+
+        trace!("AL incoming TSAP: {:?}", ind.get_connection_nr());
+        self.deliver_write(ind.get_connection_nr(), apci, value);
+    }
+
+    /// Handle `A_GroupValue_Read.ind`
+    ///
+    /// Responds with the current value of the communication object.
+    /// Only valid for `T_GroupData_Ind` service type.
+    pub fn handle_read(&self, ind: &KnxMessageBuffer<Buffer<'static>>) {
+        // Validate service type
+        if ind.service_type() != ServiceType::T_GroupData_Ind {
+            warn!("AL GroupValueRead with unexpected service type: {:?}", ind.service_type());
+            return;
+        }
+
+        // Per KNX spec, GroupValue_Read should have a data field of 0x00
+        // Some implementations (test case 1.4.1.7) send non-zero values which should be ignored
+        let short_data = ind.get_short_apci_data();
+        if short_data != 0 {
+            debug!("AL GroupValueRead ignored: invalid data field 0x{:02X} (expected 0x00)", short_data);
+            return;
+        }
+
+        debug!("AL received GroupValueRead");
+
+        if !self.accepts_source(ind, ApciCode::GroupValueRead) {
+            return;
+        }
+
+        // Get the priority from the incoming request - response should mirror it
+        // This is BCU1/BCU2 compatible behavior as per EITT tests
+        let request_priority = ind.ctrl_field().priority();
+
+        let tsap = ind.get_connection_nr();
+        trace!("AL incoming TSAP: {:?}", tsap);
+        self.deliver_read(tsap, request_priority);
+    }
+
+    /// Whether the Diagnostic Mode source filter admits the group frame
+    /// `ind`.
+    ///
+    /// In Diagnostic Mode with a filter set, only group telegrams from the
+    /// filtered source reach the objects (03/05/01 §4.8.1.3.6). The filter
+    /// limits senders on the bus only: it must not limit Group Object
+    /// Diagnostics itself, whose local indications therefore enter below
+    /// this check.
+    fn accepts_source(&self, ind: &KnxMessageBuffer<Buffer<'static>>, apci: ApciCode) -> bool {
+        let Some(filter_ia) = self.state.diagnostics().diagnostic_source_filter() else {
+            return true;
+        };
+        let src = u16::from_be_bytes(ind.get_source_addr().0);
+        if src != filter_ia {
+            debug!("AL {:?} ignored: source 0x{:04X} doesn't match diagnostic filter 0x{:04X}", apci, src, filter_ia);
+            return false;
+        }
+        true
+    }
+
+    // ========================================================================
+    // Group Value Delivery
+    // ========================================================================
+    //
+    // The Group Object Server's handling of an `A_GroupValue_Write.ind`,
+    // `A_GroupValue_Response.ind` or `A_GroupValue_Read.ind` on one TSAP,
+    // wherever the indication comes from: a frame from the bus, or a
+    // telegram that Group Object Diagnostics sends and also indicates to
+    // this device's own application layer (03/05/01 §4.8.1.3.3 and
+    // §4.8.1.3.5). Both run the same configuration-flag checks, so a
+    // diagnostic command reaches no object the bus could not reach.
+
+    /// Deliver a group value written or reported on `tsap` to every
+    /// object associated with it.
+    ///
+    /// `apci` is `GroupValueWrite` or `GroupValueResponse`. The objects
+    /// must be operational. Each object then takes the value if its
+    /// configuration flags admit the service and the value's encoding and
+    /// size match the object; an object that does not is skipped and the
+    /// others still update.
+    pub(crate) fn deliver_write(&self, tsap: u16, apci: ApciCode, value: GroupValue<'_>) {
         // Unload retains table bytes for incremental downloads. Their presence
         // is not validity: every resource must be loaded before using them.
         if !D::application_status(self.state).is_operational() {
@@ -195,35 +294,8 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             return;
         }
 
-        // Check diagnostic source address filter: in diagnostic mode, if a
-        // filter is set, only accept group telegrams from the filtered source.
-        {
-            let diag = self.state.diagnostics();
-            if let Some(filter_ia) = diag.diagnostic_source_filter() {
-                let src = u16::from_be_bytes(ind.get_source_addr().0);
-                if src != filter_ia {
-                    debug!(
-                        "AL {:?} ignored: source 0x{:04X} doesn't match diagnostic filter 0x{:04X}",
-                        apci, src, filter_ia
-                    );
-                    return;
-                }
-            }
-        }
-
-        trace!("AL incoming TSAP: {:?}", ind.get_connection_nr());
-
-        for asap in self.state.ast().borrow().asaps_for_tsap(ind.get_connection_nr()) {
+        for asap in self.state.ast().borrow().asaps_for_tsap(tsap) {
             trace!("AL processing ASAP: {}", asap);
-
-            // The association table and the CO table are keyed by the wire
-            // ASAP; `ComObjects` and the event `Index` are keyed by the
-            // logical DSL index (wire = logical + FIRST_ASAP). A wire ASAP
-            // below the family base cannot name an object.
-            let Some(logical) = asap.checked_sub(D::FIRST_ASAP) else {
-                error!("Invalid ASAP: {}", asap);
-                continue;
-            };
 
             let Some(cot_info) = self.state.cot().borrow().object(asap) else {
                 error!("Invalid ASAP: {}", asap);
@@ -267,104 +339,100 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
                 continue;
             }
 
-            let (object_size, msg_offset) = get_object_size_and_offset(&cot_info);
-
-            // Check if incoming message is long enough to carry a comm object value
-            if ind.len() == object_size + msg_offset {
-                // Set the APCI to all zeros, because we don't need it anymore
-                // We do that so that we can just copy out the DPT even if the
-                // object type is one of the small ones with <= 6 bit. If the APCI
-                // wasn't all zeros in this case, we would copy the two lowermost
-                // bits of the "small" APCI code with the comm object value
-
-                ind.set_apci_code(ApciCode::Empty);
-
-                {
-                    let mut objs = self.state.comm_objects().borrow_mut();
-
-                    // The ASAP comes from the downloaded association table and the
-                    // size from the downloaded CO table — neither is trusted. An
-                    // out-of-range ASAP or a size that disagrees with the actual
-                    // storage must drop the write, not panic the device.
-                    let Some(dst) = objs.value_mut(logical) else {
-                        warn!("AL ASAP {} outside comm-object range, dropping group write", asap);
-                        continue;
-                    };
-                    if dst.len() != object_size {
-                        warn!("AL ASAP {} size mismatch: COT {} vs storage {}", asap, object_size, dst.len());
-                        continue;
-                    }
-
-                    dst.copy_from_slice(&ind.buf()[msg_offset..msg_offset + object_size]);
-                    objs.set_status(logical, ComObjectStatus::Updated);
-
-                    // Call write hook
-                    objs.handle_write(logical);
+            // An object of up to six bits takes only the short encoding,
+            // any other object only the full encoding of exactly its size.
+            // The NOTE 39 of 03/05/01 §4.8.1.3.3 makes a mismatch no error:
+            // the object just keeps its value.
+            let (object_size, is_short) = cot_info.object_type.size_in_bytes();
+            let short_value;
+            let bytes = match value {
+                GroupValue::Short(v) if is_short => {
+                    short_value = [v];
+                    &short_value[..]
                 }
-
-                // Publish event to the event channel
-                if let Some(index) = <<D as StackDefinition>::CO as ComObjects>::Index::from_index(logical) {
-                    match apci {
-                        ApciCode::GroupValueWrite => {
-                            self.lctx.publish_event(index, ComObjectEvent::Updated);
-                        }
-                        ApciCode::GroupValueResponse => {
-                            self.lctx.publish_event(index, ComObjectEvent::ReadResponse);
-                        }
-                        _ => unreachable!(),
-                    }
+                GroupValue::Full(bytes) if !is_short && bytes.len() == object_size => bytes,
+                _ => {
+                    debug!("AL {:?} for ASAP {} ignored (value does not match the object's size)", apci, asap);
+                    continue;
                 }
+            };
 
-                debug!(
-                    "AL ASAP {} updated via {:?}: {:?}",
-                    asap,
-                    apci,
-                    zweidraehte_util::fmt::Bytes(self.state.comm_objects().borrow().value(logical).unwrap_or(&[]))
-                );
-            } else {
-                error!("Length of telegram not enough to contain object value");
-            }
+            self.store_value(asap, apci, bytes);
         }
     }
 
-    /// Handle `A_GroupValue_Read.ind`
+    /// Store `value` into the object at wire ASAP `asap` as an accepted
+    /// `A_GroupValue_Write.ind` or `A_GroupValue_Response.ind`.
     ///
-    /// Responds with the current value of the communication object.
-    /// Only valid for `T_GroupData_Ind` service type.
-    pub fn handle_read(&self, ind: &KnxMessageBuffer<Buffer<'static>>) {
-        // Validate service type
-        if ind.service_type() != ServiceType::T_GroupData_Ind {
-            warn!("AL GroupValueRead with unexpected service type: {:?}", ind.service_type());
-            return;
+    /// Sets the update flag, runs the application's write hook and
+    /// publishes the event. The caller has checked the configuration flags
+    /// and that `value` has the object's size. Returns `false` when the
+    /// object's storage disagrees with that size or does not exist.
+    pub(crate) fn store_value(&self, asap: u16, apci: ApciCode, value: &[u8]) -> bool {
+        // The association table and the CO table are keyed by the wire
+        // ASAP; `ComObjects` and the event `Index` are keyed by the
+        // logical DSL index (wire = logical + FIRST_ASAP). A wire ASAP
+        // below the family base cannot name an object.
+        let Some(logical) = asap.checked_sub(D::FIRST_ASAP) else {
+            error!("Invalid ASAP: {}", asap);
+            return false;
+        };
+
+        {
+            let mut objs = self.state.comm_objects().borrow_mut();
+
+            // The ASAP comes from the downloaded association table and the
+            // size from the downloaded CO table — neither is trusted. An
+            // out-of-range ASAP or a size that disagrees with the actual
+            // storage must drop the write, not panic the device.
+            let Some(dst) = objs.value_mut(logical) else {
+                warn!("AL ASAP {} outside comm-object range, dropping group write", asap);
+                return false;
+            };
+            if dst.len() != value.len() {
+                warn!("AL ASAP {} size mismatch: COT {} vs storage {}", asap, value.len(), dst.len());
+                return false;
+            }
+
+            dst.copy_from_slice(value);
+            objs.set_status(logical, ComObjectStatus::Updated);
+
+            // Call write hook
+            objs.handle_write(logical);
         }
 
-        // Per KNX spec, GroupValue_Read should have a data field of 0x00
-        // Some implementations (test case 1.4.1.7) send non-zero values which should be ignored
-        let short_data = ind.get_short_apci_data();
-        if short_data != 0 {
-            debug!("AL GroupValueRead ignored: invalid data field 0x{:02X} (expected 0x00)", short_data);
-            return;
+        // Publish event to the event channel
+        if let Some(index) = <<D as StackDefinition>::CO as ComObjects>::Index::from_index(logical) {
+            let event = if apci == ApciCode::GroupValueResponse {
+                ComObjectEvent::ReadResponse
+            } else {
+                ComObjectEvent::Updated
+            };
+            self.lctx.publish_event(index, event);
         }
 
-        debug!("AL received GroupValueRead");
+        debug!(
+            "AL ASAP {} updated via {:?}: {:?}",
+            asap,
+            apci,
+            zweidraehte_util::fmt::Bytes(self.state.comm_objects().borrow().value(logical).unwrap_or(&[]))
+        );
+        true
+    }
 
+    /// Answer a group read on `tsap` from every associated object that may
+    /// respond, at `priority`.
+    pub(crate) fn deliver_read(&self, tsap: u16, priority: Priority) {
         if !D::application_status(self.state).is_operational() {
             debug!("AL GroupValueRead ignored: application configuration not operational");
             return;
         }
 
-        // Get the priority from the incoming request - response should mirror it
-        // This is BCU1/BCU2 compatible behavior as per EITT tests
-        let request_priority = ind.ctrl_field().priority();
-
-        let tsap = ind.get_connection_nr();
-        trace!("AL incoming TSAP: {:?}", tsap);
-
         for asap in self.state.ast().borrow().asaps_for_tsap(tsap) {
             trace!("AL processing GroupValueRead for ASAP: {}", asap);
 
             // Wire ASAP for COT/AST/security, logical index for
-            // `ComObjects` — see `handle_write_or_response`.
+            // `ComObjects` — see `store_value`.
             let Some(logical) = asap.checked_sub(D::FIRST_ASAP) else {
                 error!("Invalid ASAP: {}", asap);
                 continue;
@@ -444,7 +512,7 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             let msg = MessageBuilder::new_request(
                 msg_buf,
                 ServiceType::T_GroupData_Req,
-                request_priority,
+                priority,
                 DestinationAddress::ConnectionNr(response_tsap),
             )
             .with_required_security(response_security)
@@ -1030,18 +1098,27 @@ impl<D: StackDefinition> GroupValueSender for GroupDataProvider<'_, D> {
 }
 
 impl<D: StackDefinition> GroupValueAddressedSender for GroupDataProvider<'_, D> {
-    fn send_group_write_tsap(&self, tsap: u16, priority: Priority, encoding: GroupValueEncoding, data: &[u8]) {
+    fn send_group_write_tsap(
+        &self,
+        tsap: u16,
+        priority: Priority,
+        encoding: GroupValueEncoding,
+        data: &[u8],
+        security: RequiredSecurity,
+    ) {
         let msg_len = match encoding {
             GroupValueEncoding::Short => GroupValueWriteRequest::SHORT_MSG_LEN,
             GroupValueEncoding::Full => GroupValueWriteRequest::full_msg_len(data.len()),
         };
 
-        // Bounds-check against the device's current APDU ceiling. The
+        // Bounds-check against the device's current APDU ceiling, which a
+        // secure telegram shares with its Data Secure envelope. The
         // immediate caller (GO diagnostics direct-write) already caps
         // against `effective_apdu_budget`, but the trait is exposed to
         // any consumer — defend here so a future caller cannot push an
         // over-spec frame onto the bus.
-        let max_msg_len = max_outgoing_msg_len(self.state.max_apdu_length(), false);
+        let secure_envelope = matches!(security, RequiredSecurity::Auth | RequiredSecurity::AuthConf);
+        let max_msg_len = max_outgoing_msg_len(self.state.max_apdu_length(), secure_envelope);
         if msg_len > max_msg_len {
             warn!(
                 "GroupValueAddressedSender: write to TSAP {} ({} bytes) exceeds APDU ceiling ({})",
@@ -1055,20 +1132,17 @@ impl<D: StackDefinition> GroupValueAddressedSender for GroupDataProvider<'_, D> 
             return;
         };
 
-        // GO diagnostics direct-write 0x00 is unambiguously "send
-        // plaintext", and a secure variant exists on the dedicated
-        // `SecureGroupValueAddressedSender` trait. Stamping `Plain`
-        // explicitly is required because this primitive may be invoked
-        // from inside an outbox-swap window where the buffer would
-        // otherwise default to `Unspecified` and be left as-is —
-        // explicit `Plain` documents the intent.
+        // The stamp tells the Secure Application Layer what to do with the
+        // telegram when it leaves the outbox: `Plain` passes, `Auth` and
+        // `AuthConf` are wrapped with the group key of `tsap`, or refused
+        // when there is none.
         let msg = MessageBuilder::new_request(
             msg_buf,
             ServiceType::T_GroupData_Req,
             priority,
             DestinationAddress::ConnectionNr(tsap),
         )
-        .with_required_security(zweidraehte_proto::messages::knx::RequiredSecurity::Plain)
+        .with_required_security(security)
         .with_application(ApciCode::GroupValueWrite)
         .with_data(|buf| match encoding {
             GroupValueEncoding::Short => {
@@ -1088,20 +1162,20 @@ impl<D: StackDefinition> GroupValueAddressedSender for GroupDataProvider<'_, D> 
         self.lctx.push_outbox(msg.into_inner());
     }
 
-    fn send_group_read_tsap(&self, tsap: u16, priority: Priority) {
+    fn send_group_read_tsap(&self, tsap: u16, priority: Priority, security: RequiredSecurity) {
         let Some(msg_buf) = self.buffer_manager().try_alloc_with_size(GroupValueReadRequest::MSG_LEN) else {
             warn!("GroupValueAddressedSender: no buffer for GroupValue_Read to TSAP {}", tsap);
             return;
         };
 
-        // Same rationale as `send_group_write_tsap`: explicit plain.
+        // Same stamping as `send_group_write_tsap`.
         let msg = MessageBuilder::new_request(
             msg_buf,
             ServiceType::T_GroupData_Req,
             priority,
             DestinationAddress::ConnectionNr(tsap),
         )
-        .with_required_security(zweidraehte_proto::messages::knx::RequiredSecurity::Plain)
+        .with_required_security(security)
         .with_application(ApciCode::GroupValueRead)
         .build();
 

@@ -22,11 +22,9 @@ use core::cell::Cell;
 
 use embassy_time::Instant;
 
-use crate::HasExtensionState;
-use crate::layers::application::capabilities::{
-    GroupValueAddressedSender, GroupValueEncoding, RequestedSecurity, SecureGroupValueAddressedSender,
-};
-use crate::objects::comm::{ComObjects, HasCommObjects};
+use crate::layers::application::capabilities::{GroupValueAddressedSender, GroupValueEncoding, GroupValueSender};
+use crate::layers::application::group_data::GroupValue;
+use crate::objects::comm::{ComObjects, HasCommObjects, HasGoSecurityView};
 use crate::objects::interface::{
     FunctionPropertyRequest, FunctionPropertyResult, PropertyBuf, interface_object_augment, pid,
 };
@@ -35,8 +33,6 @@ use crate::objects::tables::{
     HasCommunicationObjectTable, HasRunStateMachine,
 };
 use crate::service::ServiceCtx;
-use crate::state::HasSecurityState;
-use crate::storage::HasSeqStore;
 use crate::timing::time_divisor;
 use crate::{DiagnosticsView, HasSecurityMode, StackDefinition, StackState};
 use zweidraehte_proto::access::AccessPolicy;
@@ -45,8 +41,8 @@ use zweidraehte_proto::messages::apdu::go_diagnostics::{
     GoConfigResponse, GoDiagReturnCode, GoStatusValueResponse, OperationModeResponse,
 };
 use zweidraehte_proto::messages::apdu::property_ext::PropertyReturnCode;
-use zweidraehte_proto::messages::knx::Priority;
-use zweidraehte_proto::security::go_diagnostics_accept;
+use zweidraehte_proto::messages::knx::{ApciCode, Priority, RequiredSecurity};
+use zweidraehte_proto::security::{go_diagnostics_accept, go_flags_accept};
 
 // ============================================================================
 // State
@@ -195,143 +191,6 @@ impl DiagnosticsView for OperationModeState {
 }
 
 // ============================================================================
-// Secure-send strategy
-// ============================================================================
-
-/// Outcome of a GO-diagnostics secure-send attempt, mapped to the
-/// spec-mandated Function Property return codes by the caller.
-pub enum SecureSendOutcome {
-    /// The secure telegram was built and queued — caller returns `E_SUCCESS` (0x00).
-    Queued,
-    /// No group key was available for the requested GA (or the device has no
-    /// secure capability at all) — caller returns `F8 E_DATA_VOID`, per
-    /// 03/05/01 §4.8.1.3.3 Table 37 ("Security is requested for GA for which
-    /// there is no GA Key").
-    NoKey,
-}
-
-/// Strategy for the *secure* half of GO diagnostics (PID 66): the secure
-/// `GroupValue_Write`/`Read` sends (WriteServiceID 0x01 / ReadServiceID 0x03)
-/// and the per-GO security-flags read used by the config report.
-///
-/// [`DiagnosticsAugment`] is generic over this strategy so a **non-secure**
-/// device carries no security concept at all — it composes the augment with
-/// [`NoSecureGoSend`], whose methods need no security state and report
-/// "no key" / "plain". A secure device composes it with
-/// [`SecureGoSender`], whose impl is the only place the Data Secure
-/// bounds (`HasSecurityState` + the storage-handle `HasSeqStore`) appear.
-///
-/// The trait is parameterised on `D` precisely so the two impls can differ in
-/// their `D`-bounds: `NoSecureGoSend` is unconditional, `WithSecureGoSend`
-/// requires the secure extension state. (A method-level `where` clause cannot
-/// express that, and the crate does not enable `specialization`, so a blanket
-/// no-op plus a bounded real impl is not an option — two distinct concrete
-/// implementor types are.)
-pub trait SecureGoSender<D: StackDefinition> {
-    /// Send a secure `A_GroupValue_Write` to `tsap`, or report `NoKey`.
-    fn send_write_secure(
-        ctx: &ServiceCtx<'_, D>,
-        tsap: u16,
-        priority: Priority,
-        encoding: GroupValueEncoding,
-        value: &[u8],
-        security: RequestedSecurity,
-    ) -> SecureSendOutcome;
-
-    /// Send a secure `A_GroupValue_Read` to `tsap`, or report `NoKey`.
-    fn send_read_secure(
-        ctx: &ServiceCtx<'_, D>,
-        tsap: u16,
-        priority: Priority,
-        security: RequestedSecurity,
-    ) -> SecureSendOutcome;
-
-    /// Per-GO security flags (`auth`/`conf` bits) for the GO config-read
-    /// response. Folds the read-side security touch into the same seam, so a
-    /// non-secure device never names `HasSecurityState` here either. Returns
-    /// `0` (plain) on a non-secure device.
-    fn go_security_flags(ctx: &ServiceCtx<'_, D>, go_idx: u16) -> u8;
-}
-
-/// Secure-send strategy for a **non-secure** device: there is no group-key
-/// table and no sequence-number storage, so every secure send reports
-/// [`SecureSendOutcome::NoKey`] (→ `F8`) and every GO reports plain (`0`)
-/// security flags. Carries no security bound — this is the default strategy.
-pub struct NoSecureGoSend;
-
-impl<D: StackDefinition> SecureGoSender<D> for NoSecureGoSend {
-    fn send_write_secure(
-        _ctx: &ServiceCtx<'_, D>,
-        _tsap: u16,
-        _priority: Priority,
-        _encoding: GroupValueEncoding,
-        _value: &[u8],
-        _security: RequestedSecurity,
-    ) -> SecureSendOutcome {
-        SecureSendOutcome::NoKey
-    }
-
-    fn send_read_secure(
-        _ctx: &ServiceCtx<'_, D>,
-        _tsap: u16,
-        _priority: Priority,
-        _security: RequestedSecurity,
-    ) -> SecureSendOutcome {
-        SecureSendOutcome::NoKey
-    }
-
-    fn go_security_flags(_ctx: &ServiceCtx<'_, D>, _go_idx: u16) -> u8 {
-        0
-    }
-}
-
-/// Secure-send strategy for a **secure** device: drives
-/// [`SecureGroupValueAddressedSender`] and reads the real per-GO security
-/// flags. This is the only place the Data Secure bounds appear, so a device
-/// only composes [`DiagnosticsAugment`] with this strategy when its extension
-/// state actually carries security.
-pub struct WithSecureGoSend;
-
-impl<D: StackDefinition> SecureGoSender<D> for WithSecureGoSend
-where
-    D::Storage: HasSeqStore,
-    D::State: StackState + HasExtensionState + HasAddressTable,
-    <D::State as HasExtensionState>::ES: HasSecurityState,
-{
-    fn send_write_secure(
-        ctx: &ServiceCtx<'_, D>,
-        tsap: u16,
-        priority: Priority,
-        encoding: GroupValueEncoding,
-        value: &[u8],
-        security: RequestedSecurity,
-    ) -> SecureSendOutcome {
-        ctx.secure_group_value_sender().send_group_write_tsap_secure(tsap, priority, encoding, value, security);
-        SecureSendOutcome::Queued
-    }
-
-    fn send_read_secure(
-        ctx: &ServiceCtx<'_, D>,
-        tsap: u16,
-        priority: Priority,
-        security: RequestedSecurity,
-    ) -> SecureSendOutcome {
-        ctx.secure_group_value_sender().send_group_read_tsap_secure(tsap, priority, security);
-        SecureSendOutcome::Queued
-    }
-
-    fn go_security_flags(ctx: &ServiceCtx<'_, D>, go_idx: u16) -> u8 {
-        // `go_idx` is the wire GO index from the AN170 request; the flags
-        // table is positional from `FIRST_ASAP`. Passing the wire index
-        // straight through was off by one against the send path (which
-        // subtracts the base) and against `secure_stack_config!`'s
-        // layout — invisible to TSS J only because its read-config cases
-        // never probe a flagged object.
-        ctx.state.extension_state().go_security_flags_for(go_idx.saturating_sub(D::FIRST_ASAP)).unwrap_or(0)
-    }
-}
-
-// ============================================================================
 // Augment
 // ============================================================================
 
@@ -355,11 +214,10 @@ where
 //
 // The `where_bounds(...)` argument adds the bounds on `D::State` that
 // the function-property handlers need (state lookups for application,
-// communication objects, tables). The *secure* GO-diagnostics services
-// (secure GroupValue send + the GO security-flags read) are not bounded
-// here: they go through the `GS: SecureGoSender<D>` strategy, so a
-// non-secure device composes this augment with `NoSecureGoSend` and
-// names no security trait at all.
+// communication objects, tables). Nothing here names KNX Data Secure:
+// the per-object security flags come from `HasGoSecurityView`, which
+// every device state provides (empty without Data Secure), and a secure
+// telegram is a stamped one that the Secure Application Layer wraps.
 #[interface_object_augment(
     target_objects = [
         InterfaceObjectType::ApplicationProgram,
@@ -372,15 +230,10 @@ where
             + HasCommObjects
             + HasAddressTable
             + HasAssociationTable,
-        GS: SecureGoSender<D>,
     ),
 )]
-pub struct DiagnosticsAugment<'a, GS = NoSecureGoSend> {
+pub struct DiagnosticsAugment<'a> {
     state: &'a OperationModeState,
-    /// Selects the secure-send strategy without storing any data — both
-    /// strategy types are zero-sized. A non-secure device uses the default
-    /// `NoSecureGoSend`; a secure device names `WithSecureGoSend`.
-    _sender: core::marker::PhantomData<GS>,
 
     // PID_OPERATION_MODE (52) on the ApplicationProgram object: Access
     // Policy 3FF/00C (AN193 v04 §2.2.4.6), access level 3/3 (03/05/01
@@ -523,10 +376,9 @@ fn go_diag_success(service_id: u8, go_idx: u16, status: u8, value: &[u8]) -> Fun
     FunctionPropertyResult::go_diag(GoDiagReturnCode::GoStatusValue, out)
 }
 
-impl<'a, GS> DiagnosticsAugment<'a, GS> {
+impl<'a> DiagnosticsAugment<'a> {
     pub fn new(state: &'a OperationModeState) -> Self {
-        // Both strategy types are zero-sized, so no `GS` value is needed.
-        Self { state, _sender: core::marker::PhantomData }
+        Self { state }
     }
 
     // ================================================================
@@ -628,7 +480,6 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
     ) -> FunctionPropertyResult
     where
         D::State: StackState + HasCommunicationObjectTable + HasCommObjects + HasAddressTable + HasAssociationTable,
-        GS: SecureGoSender<D>,
     {
         let service_id = match parse_go_diag_header(req.service_data) {
             Ok(id) => id,
@@ -641,7 +492,7 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
         // request names: TSS J 6.2.7 requests authenticated and A+C
         // telegrams through a plain command and expects them sent.
         let required = match service_id {
-            0x00 | 0x02 => go_index(req.service_data).map(|go_idx| GS::go_security_flags(ctx, go_idx)),
+            0x00 | 0x02 => go_index(req.service_data).and_then(|go_idx| ctx.state.go_security_flags(go_idx)),
             _ => None,
         };
         if let Some(denied) = security_floor(required, req, service_id) {
@@ -649,7 +500,7 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
         }
 
         match service_id {
-            0x00 => self.handle_go_diag_write_local(ctx.state, D::FIRST_ASAP, req),
+            0x00 => self.handle_go_diag_write_local(ctx, req),
             0x01 => self.handle_go_diag_direct_write(ctx, req),
             0x02 => self.handle_go_diag_transmit(ctx, req),
             0x03 => self.handle_go_diag_direct_read(ctx, req),
@@ -669,7 +520,6 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
     ) -> FunctionPropertyResult
     where
         D::State: StackState + HasCommunicationObjectTable + HasCommObjects + HasAddressTable + HasAssociationTable,
-        GS: SecureGoSender<D>,
     {
         let service_id = match parse_go_diag_header(req.service_data) {
             Ok(id) => id,
@@ -679,7 +529,7 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
         // Reading a value reaches the object; reading its configuration
         // does not, and reports the flags the floor would apply.
         let required = match service_id {
-            0x01 => go_index(req.service_data).map(|go_idx| GS::go_security_flags(ctx, go_idx)),
+            0x01 => go_index(req.service_data).and_then(|go_idx| ctx.state.go_security_flags(go_idx)),
             _ => None,
         };
         if let Some(denied) = security_floor(required, req, service_id) {
@@ -687,9 +537,7 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
         }
 
         match service_id {
-            // read-config needs the per-GO security flags via the strategy, so
-            // it takes the full `ctx`; read-value is security-free.
-            0x00 => self.handle_go_diag_read_config(ctx, req),
+            0x00 => self.handle_go_diag_read_config(ctx.state, req),
             0x01 => self.handle_go_diag_read_value(ctx.state, D::FIRST_ASAP, req),
             _ => {
                 // Invalid ReadServiceID → F2 (E_COMMAND_INVALID).
@@ -707,16 +555,20 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
     /// Request: [reserved, 0x00, GO_idx_hi, GO_idx_lo, value...]
     /// Success: rc=0x21, [service_id, GO_idx_hi, GO_idx_lo, status, value...]
     ///
-    /// The GO index on the wire is the family ASAP; `first_asap` (the
-    /// stack's `FIRST_ASAP`) converts it to the logical index that keys
-    /// `ComObjects` — passed in because this handler is generic over the
-    /// state alone.
-    fn handle_go_diag_write_local<S: StackState + HasCommunicationObjectTable + HasCommObjects>(
+    /// 03/05/01 §4.8.1.3.2 handles the command "as an accepted
+    /// A_GroupValue_Write-PDU for the GO", subject to its configuration
+    /// flags: the object updates as it would from the bus, with the update
+    /// flag, the application's write hook and the update event. NOTE 36
+    /// confines it to the one object; other objects on the same group
+    /// addresses keep their values.
+    fn handle_go_diag_write_local<D: StackDefinition>(
         &self,
-        state: &S,
-        first_asap: u16,
+        ctx: &ServiceCtx<'_, D>,
         req: &FunctionPropertyRequest<'_>,
-    ) -> FunctionPropertyResult {
+    ) -> FunctionPropertyResult
+    where
+        D::State: StackState + HasCommunicationObjectTable + HasCommObjects,
+    {
         let data = req.service_data;
         // Spec §4.8.1.3.2 splits the short-request cases:
         //   - `data.len() < 4` (no full GO index) — malformed; no
@@ -735,10 +587,7 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
         let go_idx = u16::from_be_bytes([data[2], data[3]]);
         let value_data = &data[4..];
 
-        let cot = state.cot().borrow();
-
-        // Validate GO exists.
-        let Some(entry) = cot.object(go_idx) else {
+        let Some(entry) = ctx.state.cot().borrow().object(go_idx) else {
             return FunctionPropertyResult::go_diag(GoDiagReturnCode::GoVoid, &[0x00]);
         };
 
@@ -753,35 +602,15 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
             return FunctionPropertyResult::go_diag(GoDiagReturnCode::GoSizeMismatch, &[0x00]);
         }
 
-        drop(cot); // Release borrow before accessing comm objects.
-
-        // `ComObjects` is keyed by the logical index (wire − FIRST_ASAP);
-        // an index below the family base cannot name an object.
-        let Some(logical) = go_idx.checked_sub(first_asap) else {
+        // The COT entry existing does not guarantee the comm-object
+        // container covers this index (both tables are downloaded
+        // independently), so a store that finds no storage of the
+        // object's size names a void GO.
+        if !ctx.group_value_sender().store_value(go_idx, ApciCode::GroupValueWrite, value_data) {
             return FunctionPropertyResult::go_diag(GoDiagReturnCode::GoVoid, &[0x00]);
-        };
-
-        // Write the value to the comm object. The COT entry existing does not
-        // guarantee the comm-object container covers this index (both tables
-        // are downloaded independently), so treat a miss as a void GO.
-        {
-            let mut co = state.comm_objects().borrow_mut();
-            let Some(dest) = co.value_mut(logical) else {
-                return FunctionPropertyResult::go_diag(GoDiagReturnCode::GoVoid, &[0x00]);
-            };
-            if dest.len() < value_data.len() {
-                return FunctionPropertyResult::go_diag(GoDiagReturnCode::GoSizeMismatch, &[0x00]);
-            }
-            dest[..value_data.len()].copy_from_slice(value_data);
         }
 
-        // Build success response with current value and status. The
-        // response echoes the wire GO index.
-        let co = state.comm_objects().borrow();
-        // GO diagnostics status uses only the low nibble of the flags byte
-        // (stripping the idle indicator in bit 6).
-        let status = co.status(logical).map(|s| s.to_flags_byte() & 0x0F).unwrap_or(0);
-        go_diag_success(0x00, go_idx, status, co.value(logical).unwrap_or(&[]))
+        go_status_value(ctx.state, D::FIRST_ASAP, 0x00, go_idx)
     }
 
     // ================================================================
@@ -793,8 +622,10 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
     /// Request: [reserved, 0x01, flags, GA_hi, GA_lo, value...]
     /// Success: rc=0x00, [service_id]
     ///
-    /// On success, builds and pushes a GroupValue_Write telegram to the
-    /// outbox before returning the response.
+    /// 03/05/01 §4.8.1.3.3: the telegram goes on the bus at the requested
+    /// security, and its `A_GroupValue_Write.ind` also reaches this
+    /// device's own objects on the group address (NOTE 37), as a frame
+    /// from the bus would. The return code does not depend on either.
     fn handle_go_diag_direct_write<D: StackDefinition>(
         &self,
         ctx: &ServiceCtx<'_, D>,
@@ -802,7 +633,6 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
     ) -> FunctionPropertyResult
     where
         D::State: StackState + HasCommunicationObjectTable + HasCommObjects + HasAddressTable,
-        GS: SecureGoSender<D>,
     {
         let data = req.service_data;
         // Need at least: reserved(1) + serviceID(1) + flags(1) + GA(2) + value(1).
@@ -822,22 +652,19 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
             return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x01]);
         }
 
-        // Security bits (0-1): 00=no security, 01=auth, 10=invalid, 11=auth+conf
-        let sec_bits = flags & 0x03;
-        if sec_bits == 0x02 {
-            return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x01]);
-        }
-
-        // Validate that the GA exists in the device's address table.
-        let ga = zweidraehte_proto::address::GroupAddress([data[3], data[4]]);
-        let tsap = ctx.state.adt().borrow().tsap(ga);
-
-        let Some(tsap) = tsap else {
+        let Some((sec_bits, security)) = requested_security(flags) else {
             return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x01]);
         };
 
-        // When security bits are non-zero, check that a group key is
-        // available for the GA's TSAP.
+        // Validate that the GA exists in the device's address table.
+        let ga = zweidraehte_proto::address::GroupAddress([data[3], data[4]]);
+        let Some(tsap) = ctx.state.adt().borrow().tsap(ga) else {
+            return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x01]);
+        };
+
+        // Security needs a group key for the GA (Table 37). A device
+        // without KNX Data Secure has none, and would otherwise send the
+        // stamped telegram plain.
         if sec_bits != 0 && !ctx.state.has_group_key(tsap) {
             return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x01]);
         }
@@ -864,51 +691,26 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
 
         // Bit 7 of flags: 1 = next full octet, 0 = 6 trailing bits after APCI.
         let full_octet = flags & 0x80 != 0;
-        let encoding = if !full_octet && value.len() == 1 && value[0] < 64 {
-            GroupValueEncoding::Short
+        let (encoding, local_value) = if !full_octet && value.len() == 1 && value[0] < 64 {
+            (GroupValueEncoding::Short, GroupValue::Short(value[0]))
         } else {
-            GroupValueEncoding::Full
+            (GroupValueEncoding::Full, GroupValue::Full(value))
         };
 
         debug!(
-            "GO diag: stashing GroupValue_Write to TSAP {} (GA 0x{:04X}) sec_bits={:#04X}",
+            "GO diag: GroupValue_Write to TSAP {} (GA 0x{:04X}) sec_bits={:#04X}",
             tsap,
             u16::from_be_bytes([data[3], data[4]]),
             sec_bits
         );
 
-        // ================================================================
-        // Dispatch via the right sender capability
-        //
-        // Plain (sec_bits == 0) goes through `GroupValueAddressedSender`
-        // exactly like before. Secure (auth-only / auth+conf) goes through
-        // the `GS: SecureGoSender<D>` strategy: on a secure device it builds
-        // a fully-wrapped KNX Data Secure frame using the TSAP's group key;
-        // on a non-secure device (`NoSecureGoSend`) it reports `NoKey`,
-        // which maps to `F8` per 03/05/01 §4.8.1.3.3 Table 37 ("Security is
-        // requested for GA for which there is no GA Key"). The `has_group_key`
-        // guard above already returns `F8` for non-secure devices before we
-        // get here, so the strategy `NoKey` arm is the belt-and-braces path.
-        // ================================================================
-        match sec_bits {
-            0x00 => {
-                ctx.group_value_sender().send_group_write_tsap(tsap, Priority::Low, encoding, value);
-                FunctionPropertyResult::with_code(PropertyReturnCode::Success, &[0x01])
-            }
-            0x01 | 0x03 => {
-                let security = if sec_bits == 0x01 { RequestedSecurity::AuthOnly } else { RequestedSecurity::AuthConf };
-                match GS::send_write_secure(ctx, tsap, Priority::Low, encoding, value, security) {
-                    SecureSendOutcome::Queued => {
-                        FunctionPropertyResult::with_code(PropertyReturnCode::Success, &[0x01])
-                    }
-                    SecureSendOutcome::NoKey => {
-                        FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x01])
-                    }
-                }
-            }
-            // sec_bits == 0x02 was rejected as invalid earlier.
-            _ => unreachable!("invalid sec_bits {:#04X} — should have been rejected", sec_bits),
+        let group = ctx.group_value_sender();
+        group.send_group_write_tsap(tsap, Priority::Low, encoding, value, security);
+        if local_indication_accepted(ctx.state, tsap, sec_bits) {
+            group.deliver_write(tsap, ApciCode::GroupValueWrite, local_value);
         }
+
+        FunctionPropertyResult::with_code(PropertyReturnCode::Success, &[0x01])
     }
 
     // ================================================================
@@ -920,15 +722,20 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
     /// Request: [reserved, 0x02, GO_idx_hi, GO_idx_lo]
     /// Success: rc=0x21, [service_id, GO_idx_hi, GO_idx_lo, status, value...]
     ///
-    /// On success, builds and pushes a GroupValue_Write telegram with the
-    /// GO's current value and configured priority.
+    /// 03/05/01 §4.8.1.3.4 initiates "the normal transmission of the GO":
+    /// the command flags a write request on the object exactly as the
+    /// application would, and the group object server sends it with the
+    /// object's priority and security flags. The response reports the
+    /// status right after flagging, a transmit request; the outcome shows
+    /// in a later "Get local GO value". That includes an object linked to
+    /// no group address, whose transmission fails (EXAMPLE 19).
     fn handle_go_diag_transmit<D: StackDefinition>(
         &self,
         ctx: &ServiceCtx<'_, D>,
         req: &FunctionPropertyRequest<'_>,
     ) -> FunctionPropertyResult
     where
-        D::State: StackState + HasCommunicationObjectTable + HasCommObjects + HasAssociationTable,
+        D::State: StackState + HasCommunicationObjectTable + HasCommObjects,
     {
         let data = req.service_data;
         // Need exactly: reserved(1) + serviceID(1) + GO_idx(2)
@@ -937,12 +744,8 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
         }
 
         let go_idx = u16::from_be_bytes([data[2], data[3]]);
-        let asap = go_idx;
 
-        let cot = ctx.state.cot().borrow();
-
-        // Validate GO exists.
-        let Some(entry) = cot.object(go_idx) else {
+        let Some(entry) = ctx.state.cot().borrow().object(go_idx) else {
             return FunctionPropertyResult::go_diag(GoDiagReturnCode::GoVoid, &[0x02]);
         };
 
@@ -951,57 +754,24 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
             return FunctionPropertyResult::go_diag(GoDiagReturnCode::ConfigFlags, &[0x02]);
         }
 
-        let (object_size, short_format) = entry.object_type.size_in_bytes();
-        let priority = entry.flags.priority();
-        drop(cot);
-
-        // Look up the sending TSAP for this ASAP.
-        let Some(tsap) = ctx.state.ast().borrow().sending_tsap(asap) else {
-            debug!("GO diag: no sending TSAP for ASAP {}", asap);
-            return FunctionPropertyResult::go_diag(GoDiagReturnCode::GoVoid, &[0x02]);
-        };
-
-        // The wire GO index is the family ASAP; `ComObjects` below is
-        // keyed by the logical index.
+        // The wire GO index is the family ASAP; `ComObjects` is keyed by
+        // the logical index. The COT entry existing does not guarantee the
+        // comm-object container covers this index — both tables are
+        // downloaded independently.
         let Some(logical) = go_idx.checked_sub(D::FIRST_ASAP) else {
             return FunctionPropertyResult::go_diag(GoDiagReturnCode::GoVoid, &[0x02]);
         };
-
-        // Build success response with current value (before building the
-        // telegram, since we need the borrow for the value data). The COT
-        // entry existing does not guarantee the comm-object container covers
-        // this index — both tables are downloaded independently.
-        let co = ctx.state.comm_objects().borrow();
-        let Some(value) = co.value(logical) else {
+        if ctx.state.comm_objects().borrow().status(logical).is_none() {
             return FunctionPropertyResult::go_diag(GoDiagReturnCode::GoVoid, &[0x02]);
-        };
-        if value.len() < object_size {
-            return FunctionPropertyResult::go_diag(GoDiagReturnCode::GoSizeMismatch, &[0x02]);
         }
-        let status = co.status(logical).map(|s| s.to_flags_byte() & 0x0F).unwrap_or(0);
-        let resp = go_diag_success(0x02, go_idx, status, value);
 
-        // ================================================================
-        // Send GroupValue_Write via the addressed-sender capability
-        //
-        // This transmits the current CO value bypassing the normal
-        // queueing / request-status flow — diagnostic behaviour, not a
-        // user-initiated send — so the `GroupValueSender` capability
-        // (which honours `ComObjectStatus::WriteRequest` gating) is
-        // intentionally not used here. Use `GroupValueAddressedSender`,
-        // which frames the telegram against the supplied TSAP.
-        // ================================================================
+        // A stopped application sends nothing, so the command cannot be
+        // carried out. None of the specific codes of Table 38 says that.
+        if !ctx.group_value_sender().request_group_write(logical) {
+            return FunctionPropertyResult::with_code(PropertyReturnCode::Error, &[0x02]);
+        }
 
-        let encoding = if short_format { GroupValueEncoding::Short } else { GroupValueEncoding::Full };
-
-        debug!("GO diag: stashing GroupValue_Write (transmit) ASAP {} TSAP {}", asap, tsap);
-        // The sender only touches `lctx` (buffer manager + outbox), so
-        // holding the CO borrow across this call is fine — `value` stays
-        // valid for the duration of the send.
-        ctx.group_value_sender().send_group_write_tsap(tsap, priority, encoding, &value[..object_size]);
-        drop(co);
-
-        resp
+        go_status_value(ctx.state, D::FIRST_ASAP, 0x02, go_idx)
     }
 
     // ================================================================
@@ -1013,8 +783,10 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
     /// Request: [reserved, 0x03, flags, GA_hi, GA_lo]
     /// Success: rc=0x00, [service_id]
     ///
-    /// On success, builds and pushes a GroupValue_Read telegram to the
-    /// outbox before returning the response.
+    /// 03/05/01 §4.8.1.3.5: like WriteServiceID 01h, the read goes on the
+    /// bus at the requested security and its `A_GroupValue_Read.ind` also
+    /// reaches this device's own objects on the group address, which answer
+    /// according to their configuration and security flags.
     fn handle_go_diag_direct_read<D: StackDefinition>(
         &self,
         ctx: &ServiceCtx<'_, D>,
@@ -1022,7 +794,6 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
     ) -> FunctionPropertyResult
     where
         D::State: StackState + HasCommunicationObjectTable + HasCommObjects + HasAddressTable,
-        GS: SecureGoSender<D>,
     {
         let data = req.service_data;
         // Spec §4.8.1.3.5 Figure 39: `[reserved, 0x03, flags, GA(2)]`.
@@ -1040,54 +811,35 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
             return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x03]);
         }
 
-        let sec_bits = flags & 0x03;
-        if sec_bits == 0x02 {
-            return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x03]);
-        }
-
-        // Validate that the GA exists in the device's address table.
-        let ga = zweidraehte_proto::address::GroupAddress([data[3], data[4]]);
-        let tsap = ctx.state.adt().borrow().tsap(ga);
-
-        let Some(tsap) = tsap else {
+        let Some((sec_bits, security)) = requested_security(flags) else {
             return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x03]);
         };
 
-        // When security bits are non-zero, check that a group key is
-        // available for the GA's TSAP.
+        // Validate that the GA exists in the device's address table.
+        let ga = zweidraehte_proto::address::GroupAddress([data[3], data[4]]);
+        let Some(tsap) = ctx.state.adt().borrow().tsap(ga) else {
+            return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x03]);
+        };
+
+        // Same group-key requirement as the direct write.
         if sec_bits != 0 && !ctx.state.has_group_key(tsap) {
             return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x03]);
         }
 
         debug!(
-            "GO diag: stashing GroupValue_Read to TSAP {} (GA 0x{:04X}) sec_bits={:#04X}",
+            "GO diag: GroupValue_Read to TSAP {} (GA 0x{:04X}) sec_bits={:#04X}",
             tsap,
             u16::from_be_bytes([data[3], data[4]]),
             sec_bits
         );
 
-        // Plain reads go through `GroupValueAddressedSender`; secure reads go
-        // through the `GS` strategy (real send on a secure device, `NoKey`→`F8`
-        // on a non-secure one — see `handle_go_diag_direct_write`).
-        match sec_bits {
-            0x00 => {
-                ctx.group_value_sender().send_group_read_tsap(tsap, Priority::Low);
-                FunctionPropertyResult::with_code(PropertyReturnCode::Success, &[0x03])
-            }
-            0x01 | 0x03 => {
-                let security = if sec_bits == 0x01 { RequestedSecurity::AuthOnly } else { RequestedSecurity::AuthConf };
-                match GS::send_read_secure(ctx, tsap, Priority::Low, security) {
-                    SecureSendOutcome::Queued => {
-                        FunctionPropertyResult::with_code(PropertyReturnCode::Success, &[0x03])
-                    }
-                    SecureSendOutcome::NoKey => {
-                        FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x03])
-                    }
-                }
-            }
-            // sec_bits == 0x02 was rejected as invalid earlier.
-            _ => unreachable!("invalid sec_bits {:#04X} — should have been rejected", sec_bits),
+        let group = ctx.group_value_sender();
+        group.send_group_read_tsap(tsap, Priority::Low, security);
+        if local_indication_accepted(ctx.state, tsap, sec_bits) {
+            group.deliver_read(tsap, Priority::Low);
         }
+
+        FunctionPropertyResult::with_code(PropertyReturnCode::Success, &[0x03])
     }
 
     // ================================================================
@@ -1099,7 +851,9 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
     /// Per spec §4.8.1.3.6 Figure 40 the command has no GO index — it
     /// limits **all** incoming group communication (A_GroupValue_Read /
     /// _Write) to a single sender IA. The filter is per-device and the
-    /// MaS clears it automatically when leaving Diagnostic Mode.
+    /// MaS clears it automatically when leaving Diagnostic Mode. It does
+    /// not limit the other GO diagnostics commands, whose local
+    /// indications bypass it.
     ///
     /// Request: `[reserved=0x00, 0x04, IA_hi, IA_lo]` (4 bytes total).
     /// Success: rc=0x00, `[service_id]`.
@@ -1139,22 +893,18 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
     /// Request: [reserved, 0x00, GO_idx_hi, GO_idx_lo]
     /// Success: rc=0x20, [service_id, GO_idx_hi, GO_idx_lo, linked, sec_flags,
     ///          config_flags, priority, size_hi, size_lo]
-    fn handle_go_diag_read_config<D: StackDefinition>(
+    fn handle_go_diag_read_config<S: HasCommunicationObjectTable + HasAssociationTable + HasGoSecurityView>(
         &self,
-        ctx: &ServiceCtx<'_, D>,
+        state: &S,
         req: &FunctionPropertyRequest<'_>,
-    ) -> FunctionPropertyResult
-    where
-        D::State: StackState + HasCommunicationObjectTable + HasCommObjects + HasAssociationTable,
-        GS: SecureGoSender<D>,
-    {
+    ) -> FunctionPropertyResult {
         let data = req.service_data;
         if data.len() != 4 {
             return FunctionPropertyResult::with_code(PropertyReturnCode::Error, &[]);
         }
 
         let go_idx = u16::from_be_bytes([data[2], data[3]]);
-        let cot = ctx.state.cot().borrow();
+        let cot = state.cot().borrow();
 
         let Some(entry) = cot.object(go_idx) else {
             return FunctionPropertyResult::go_diag(GoDiagReturnCode::GoVoid, &[0x00]);
@@ -1171,13 +921,12 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
         // Linked: spec §4.8.1.1.6 NOTE 31 — set iff at least one GA is
         // linked to this GO; calculated at query time from the
         // association table.
-        let linked = ctx.state.ast().borrow().tsaps_for_asap(go_idx).next().is_some();
+        let linked = state.ast().borrow().tsaps_for_asap(go_idx).next().is_some();
 
-        // Security flags: per-GO `auth` / `conf` bits from PID_GO_SECURITY_FLAGS,
-        // obtained through the secure-send strategy so a non-secure device
-        // reports 0 (plain) without naming any security trait. A missing entry
-        // is also reported as 0, matching devices without secure group objects.
-        let sec_raw = GS::go_security_flags(ctx, go_idx);
+        // Security flags: the per-GO `auth` / `conf` bits of
+        // PID_GO_SECURITY_FLAGS. A device without KNX Data Secure, or an
+        // object without an entry, reports 0 (plain).
+        let sec_raw = state.go_security_flags(go_idx).unwrap_or(0);
         let auth = sec_raw & 0x01 != 0;
         let conf = sec_raw & 0x02 != 0;
 
@@ -1228,28 +977,65 @@ impl<'a, GS> DiagnosticsAugment<'a, GS> {
         }
 
         let go_idx = u16::from_be_bytes([data[2], data[3]]);
-        let cot = state.cot().borrow();
 
         // Validate GO exists.
-        if cot.object(go_idx).is_none() {
+        if state.cot().borrow().object(go_idx).is_none() {
             return FunctionPropertyResult::go_diag(GoDiagReturnCode::GoVoid, &[0x01]);
         }
-        drop(cot);
 
-        let Some(logical) = go_idx.checked_sub(first_asap) else {
-            return FunctionPropertyResult::go_diag(GoDiagReturnCode::GoVoid, &[0x01]);
-        };
-
-        let co = state.comm_objects().borrow();
-        // The COT entry existing does not guarantee the comm-object container
-        // covers this index — both tables are downloaded independently.
-        let Some(value) = co.value(logical) else {
-            return FunctionPropertyResult::go_diag(GoDiagReturnCode::GoVoid, &[0x01]);
-        };
-        // GO diagnostics status uses only the low nibble (strip idle indicator).
-        let status = co.status(logical).map(|s| s.to_flags_byte() & 0x0F).unwrap_or(0);
-        go_diag_success(0x01, go_idx, status, value)
+        go_status_value(state, first_asap, 0x01, go_idx)
     }
+}
+
+/// The `E_GD_GO_STATUS_VALUE` response for the object at wire index
+/// `go_idx`: its GO Status and current value.
+///
+/// GO Status (03/05/01 §4.8.1.1.6 Figure 25) is the low nibble of the
+/// object's BCU flags byte — update flag, data request flag and the
+/// transmission status of Table 33 — without the idle indicator. An index
+/// with no comm-object storage behind it is a void GO: the COT entry
+/// existing does not guarantee the comm-object container covers it, as
+/// both tables are downloaded independently.
+fn go_status_value<S: HasCommObjects>(
+    state: &S,
+    first_asap: u16,
+    service_id: u8,
+    go_idx: u16,
+) -> FunctionPropertyResult {
+    let co = state.comm_objects().borrow();
+    let Some((status, value)) =
+        go_idx.checked_sub(first_asap).and_then(|logical| Some((co.status(logical)?, co.value(logical)?)))
+    else {
+        return FunctionPropertyResult::go_diag(GoDiagReturnCode::GoVoid, &[service_id]);
+    };
+    go_diag_success(service_id, go_idx, status.to_flags_byte() & 0x0F, value)
+}
+
+/// Decode the security bits of a direct GroupValue_Write/_Read flags
+/// octet (03/05/01 §4.8.1.3.3): `00b` plain, `01b` authenticated, `11b`
+/// authenticated and confidential. Returns the bits with the stamp the
+/// telegram needs, or `None` for the invalid `10b`.
+fn requested_security(flags: u8) -> Option<(u8, RequiredSecurity)> {
+    match flags & 0x03 {
+        0x00 => Some((0x00, RequiredSecurity::Plain)),
+        0x01 => Some((0x01, RequiredSecurity::Auth)),
+        0x03 => Some((0x03, RequiredSecurity::AuthConf)),
+        _ => None,
+    }
+}
+
+/// Whether the local indication of a diagnostic group telegram sent at
+/// `sec_bits` reaches the objects on `tsap`.
+///
+/// The indication inherits the security of the request (03/05/01 NOTE 37),
+/// so the objects take it on exactly the terms on which they take the same
+/// telegram from the bus: every object on the group address must accept
+/// that security, as the Secure Application Layer requires of a received
+/// frame. A device without KNX Data Secure has no flags, so everything
+/// passes.
+fn local_indication_accepted<S: HasAssociationTable + HasGoSecurityView>(state: &S, tsap: u16, sec_bits: u8) -> bool {
+    let ast = state.ast().borrow();
+    go_flags_accept(ast.asaps_for_tsap(tsap).map(|asap| state.go_security_flags(asap)), sec_bits)
 }
 
 // `Augment<D>` impl is generated by the

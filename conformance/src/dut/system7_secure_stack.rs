@@ -47,7 +47,7 @@ use zweidraehte_device::{
         System7DeviceModel, System7DeviceState, System7MemoryMap, System7ProductLayout, Tp1Augment, Tp1ExtensionState,
         create_system_7_objects,
     },
-    bcus::system_b::{DiagnosticsAugment, GroupObjectTableAugment, WithSecureGoSend},
+    bcus::system_b::{DiagnosticsAugment, GroupObjectTableAugment},
     context::layer::LayerContext,
     device_model::{DeviceModelEvent, DeviceModelNotifier, DmNotificationSlot},
     layers::application::SecureEraseCodes,
@@ -820,7 +820,7 @@ pub struct System7SecureAugments<'a> {
     #[service(augment)]
     pub cert: CertificationObjectAugment,
     #[service(augment)]
-    pub diag: DiagnosticsAugment<'a, WithSecureGoSend>,
+    pub diag: DiagnosticsAugment<'a>,
 }
 
 /// Stack definition for the System 7 secure conformance DUT child
@@ -904,7 +904,7 @@ impl StackDefinition for IpcSystem7SecureTestStack {
             sec: state.extension_state().create_secure_augment(platform, layer_ctx),
             go_table: GroupObjectTableAugment::new(),
             cert: CertificationObjectAugment::new(),
-            diag: DiagnosticsAugment::<WithSecureGoSend>::new(&state.inner().operation_mode),
+            diag: DiagnosticsAugment::new(&state.inner().operation_mode),
         }
     }
 

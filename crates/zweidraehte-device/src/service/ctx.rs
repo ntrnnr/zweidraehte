@@ -33,7 +33,6 @@ use crate::StackState;
 use crate::context::layer::{LayerContext, ResponseTarget};
 use crate::definition::StackDefinition;
 use crate::layers::application::group_data::GroupDataProvider;
-use crate::layers::secure_application::SecureGroupDataProvider;
 
 /// Lean per-call context handed to augments and any handler that
 /// only needs state / layer-context / access.
@@ -121,19 +120,6 @@ impl<'a, D: StackDefinition> ServiceCtx<'a, D> {
     #[inline]
     pub fn group_value_sender(&self) -> GroupDataProvider<'a, D> {
         GroupDataProvider::new(self.state, self.lctx)
-    }
-
-    /// Capability handle for outgoing *secure* group-value emissions
-    /// addressed by TSAP.
-    ///
-    /// The provider's [`SecureGroupValueAddressedSender`](crate::layers::application::capabilities::SecureGroupValueAddressedSender)
-    /// impl is gated on the device having the necessary secure-side
-    /// state (group-key table + sending-side seq-number storage); on
-    /// stacks without those bounds, the value here exists but its
-    /// sender methods aren't callable.
-    #[inline]
-    pub fn secure_group_value_sender(&self) -> SecureGroupDataProvider<'a, D> {
-        SecureGroupDataProvider::new(self.state, self.lctx)
     }
 }
 

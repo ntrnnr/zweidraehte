@@ -38,16 +38,15 @@ use zweidraehte_proto::messages::{
 use zweidraehte_proto::security::{self, SeqVerdict, policy};
 
 use crate::logging::{debug, warn};
+use crate::objects::comm::HasGoSecurityView;
 use crate::objects::tables::{AddressTable, LoadState};
 use crate::router::Outbox;
 use crate::service::Layer;
 
-pub mod group_data;
 pub(crate) mod outgoing;
 pub mod p2p_feature;
 mod p2p_security;
 
-pub use group_data::SecureGroupDataProvider;
 pub use p2p_feature::{NoP2p, P2pFeature, WithP2p};
 
 // ============================================================================
@@ -303,16 +302,17 @@ where
     /// be rejected. The check is **exact match**: the received bits must equal
     /// the GO's required security flag bits (bits 0-1).
     fn check_go_security_flags(&self, tsap: u16, received_security_bits: u8) -> bool {
-        let security_state = self.inner.state().extension_state();
-        let ast = self.inner.state().ast().borrow();
+        let state = self.inner.state();
+        let ast = state.ast().borrow();
 
-        // The association table yields wire communication-object numbers;
-        // `go_flag_slot` converts each to its position in the positional flag
+        // The association table yields wire communication-object numbers,
+        // which `go_security_flags` resolves against the positional flag
         // table, and `go_flags_accept` applies the exact-match rule to all of
         // them at once (an object the table does not cover has no requirement).
+        // Group Object Diagnostics applies the same rule to its local
+        // indications.
         policy::go_flags_accept(
-            ast.asaps_for_tsap(tsap)
-                .map(|asap| security_state.go_security_flags_for(asap.saturating_sub(D::FIRST_ASAP))),
+            ast.asaps_for_tsap(tsap).map(|asap| state.go_security_flags(asap)),
             received_security_bits,
         )
     }

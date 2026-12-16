@@ -39,8 +39,8 @@ use core::fmt::Write as _;
 use core::net::Ipv4Addr;
 
 use zweidraehte_device::bcus::system_b::{
-    DiagnosticsAugment, GroupObjectTableAugment, IpAugment, IpSecureAugment, NoSecureGoSend, RfAugment,
-    RfRetransmitterAugment, Tp1Augment, TunnellingAugment,
+    DiagnosticsAugment, GroupObjectTableAugment, IpAugment, IpSecureAugment, RfAugment, RfRetransmitterAugment,
+    Tp1Augment, TunnellingAugment,
 };
 use zweidraehte_platform::{IpConfig, NetworkConfig, NetworkInfo};
 use zweidraehte_proto::properties::PropertyDescriptorSpec;
@@ -92,7 +92,7 @@ fn tables() -> Vec<Table> {
         ("IpAugment", IpAugment::<'_, StubPlatform, 0>::DESCRIPTORS),
         ("TunnellingAugment", TunnellingAugment::<'_, 4>::DESCRIPTORS),
         ("IpSecureAugment", IpSecureAugment::<'_, 4, 4>::DESCRIPTORS),
-        ("DiagnosticsAugment", DiagnosticsAugment::<'_, NoSecureGoSend>::DESCRIPTORS),
+        ("DiagnosticsAugment", DiagnosticsAugment::<'_>::DESCRIPTORS),
         ("GroupObjectTableAugment", GroupObjectTableAugment::DESCRIPTORS),
     ]
 }

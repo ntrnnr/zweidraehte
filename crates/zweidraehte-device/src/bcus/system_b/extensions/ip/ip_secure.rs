@@ -785,7 +785,7 @@ forward_to_field! {
     impl<[const N: usize, const CAPS: u16, const MAX_PW: usize, const MAX_TU: usize]> HasGoSecurityView
         for IpSecureInterfaceExtension<N, CAPS, MAX_PW, MAX_TU>
     {
-        get fn required_security_for_asap(&self, asap: u16) -> zweidraehte_proto::messages::knx::RequiredSecurity;
+        get fn go_security_flags(&self, asap: u16) -> Option<u8>;
         get fn required_security_for_p2p(&self, peer_ia: u16) -> zweidraehte_proto::messages::knx::RequiredSecurity;
         get fn required_security_for_broadcast(&self) -> zweidraehte_proto::messages::knx::RequiredSecurity;
         get fn required_security_for_tool_access(&self) -> zweidraehte_proto::messages::knx::RequiredSecurity;

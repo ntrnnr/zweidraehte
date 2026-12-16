@@ -130,7 +130,7 @@ fn unloaded_retained_tables_block_group_input_output_and_read_on_init() {
             .into_inner()
         };
 
-        group.handle_write_or_response(&mut frame(99), ApciCode::GroupValueWrite);
+        group.handle_write_or_response(&frame(99), ApciCode::GroupValueWrite);
         assert_eq!(u8::from(stack.objects().borrow().white.value), 99);
 
         match unloaded {
@@ -140,7 +140,7 @@ fn unloaded_retained_tables_block_group_input_output_and_read_on_init() {
             _ => state.app().borrow_mut().write_lsm(&[LoadEvent::Unload.into()], None),
         };
 
-        group.handle_write_or_response(&mut frame(37), ApciCode::GroupValueWrite);
+        group.handle_write_or_response(&frame(37), ApciCode::GroupValueWrite);
         assert_eq!(u8::from(stack.objects().borrow().white.value), 99, "unloaded resource {unloaded}");
 
         stack.objects().borrow_mut().white.status = ComObjectStatus::ReadQueued;
@@ -155,13 +155,51 @@ fn unloaded_retained_tables_block_group_input_output_and_read_on_init() {
         start_application(stack);
         assert!(group.next_deadline().is_some());
 
-        group.handle_write_or_response(&mut frame(37), ApciCode::GroupValueWrite);
+        group.handle_write_or_response(&frame(37), ApciCode::GroupValueWrite);
         assert_eq!(u8::from(stack.objects().borrow().white.value), 37);
 
         stack.objects().borrow_mut().white.status = ComObjectStatus::ReadQueued;
         group.send_group_value_request(0, true);
         assert_eq!(manager.dyn_buffer_manager().allocated_count(), 1, "loaded configuration can send");
     }
+}
+
+/// A group value reaches an object only in the object's own encoding and
+/// size: a one-octet object ignores a six-bit value and a value of another
+/// length, and takes a full value of one octet as an update. Group Object
+/// Diagnostics hands its local indications to the same delivery, so this
+/// holds for them as for a frame from the bus.
+#[test]
+fn a_delivered_value_must_match_the_objects_encoding_and_size() {
+    use crate::{
+        context::layer::LayerContext,
+        layers::application::group_data::{GroupDataProvider, GroupValue},
+        objects::tables::TableMemory,
+    };
+    use zweidraehte_proto::messages::knx::ApciCode;
+
+    let stack = stack();
+    let state = stack.state();
+    state.adt().borrow_mut().write(0, &[0, 1, 0x10, 1]);
+    state.ast().borrow_mut().write(0, &[0, 1, 0, 1, 0, 1]);
+    state.cot().borrow_mut().write(0, &[0, 2, 0xdf, 7, 0xdf, 0]);
+    start_application(stack);
+    load_tables(stack);
+
+    let buffers = Box::leak(Box::new([[0u8; 128]; 4]));
+    // SAFETY: both manager and backing memory live for the whole test run.
+    let manager = Box::leak(Box::new(unsafe { BufferManager::new(buffers) }));
+    let context = LayerContext::<Definition>::new(manager.dyn_buffer_manager(), &());
+    let group = GroupDataProvider::new(state, &context);
+
+    group.deliver_write(1, ApciCode::GroupValueWrite, GroupValue::Short(5));
+    group.deliver_write(1, ApciCode::GroupValueWrite, GroupValue::Full(&[1, 2]));
+    assert_eq!(u8::from(stack.objects().borrow().white.value), 0, "a mismatched value leaves the object alone");
+    assert_ne!(stack.objects().borrow().white.status, ComObjectStatus::Updated);
+
+    group.deliver_write(1, ApciCode::GroupValueWrite, GroupValue::Full(&[42]));
+    assert_eq!(u8::from(stack.objects().borrow().white.value), 42);
+    assert_eq!(stack.objects().borrow().white.status, ComObjectStatus::Updated);
 }
 
 /// A full write takes its length from the downloaded CO table, which may

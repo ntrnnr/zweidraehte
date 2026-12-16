@@ -746,3 +746,38 @@ why = "Cleanup: the FDSK-authenticated tool-key write is the re-provision the bo
 [[patch]]
 skip = "F8EF2B30-B630-48A6-8B8C-0C43CC61A172"
 why = "Cleanup: response half of the skipped tool-key write"
+
+# ============================================================================
+# 6.2.15: the device answers its own diagnostic read
+# ============================================================================
+#
+# WriteServiceID 03h sends an A_GroupValue_Read and also passes the read
+# to the device's own application layer; every local group object on the
+# group address answers it according to its configuration and security
+# flags (03/05/01 §4.8.1.3.5 item 2; NOTE 41 names the response "from the
+# MaS itself"). Our fixture links GO 7, plain and C+R, to #GO_1, so the
+# plain sub-case puts a GroupValue_Response on the bus beside the read.
+# The template lists only the read and the management response, which
+# holds for a reference device without a readable object on that address
+# and not in general. The secure sub-cases are unchanged: no object on
+# #GO_2 answers them.
+#
+# A patch anchor ends the template's block, so the management response
+# is skipped and the read replaced by the whole block, still in any
+# order. GO 7's value is whatever 6.2.7 left in it.
+# TODO: raise this with KNX as a template defect.
+
+[[patch]]
+skip = "4E5A887D-DA86-4196-9F2E-6A676C397F85"
+why = "6.2.15: the management response moves into the rebuilt block below"
+
+[[patch]]
+replace = "0F0AB3E8-2442-4A5A-8D7D-2F580635074F"
+why = "6.2.15: GO 7 on #GO_1 answers the read that 03h also indicates locally (03/05/01 §4.8.1.3.5 item 2, NOTE 41)"
+insert = [
+  { expect_block = { data = [
+    "BC #BDUT_ADDR #EDI 68 01 D6 00 09 00 10 42 00 03",
+    "BC #BDUT_ADDR #GO_1 E1 00 00",
+    "BC #BDUT_ADDR #GO_1 E2 00 40 ??",
+  ], timeout_ms = 500 } },
+]

@@ -733,12 +733,19 @@ fn test_6_2_15() -> TestCase {
         // unordered block per EITT §11.2.3.6.
         //
         // Sub-case 1: no security, GA=#GO_1.
-        comment("No sec, GA=#GO_1 → GroupValue_Read on bus"),
+        //
+        // The DUT also passes the read to its own application layer
+        // (03/05/01 §4.8.1.3.5 item 2, NOTE 41), so GO 7, plain and
+        // C+R on #GO_1, answers it. TSS J lists only the read; it does not
+        // exclude the answer of the DUT itself. The value is whatever the
+        // direct writes of 6.2.7 left in GO 7.
+        comment("No sec, GA=#GO_1 → GroupValue_Read on bus, GO 7 answers it"),
         inject("BC #EDI #BDUT_ADDR 6B 01 D4 00 09 00 10 42 00 03 00 #GO_1"),
         expect_block(
             vec![
                 block_plain("BC #BDUT_ADDR #EDI 68 01 D6 00 09 00 10 42 00 03"),
                 block_plain("BC #BDUT_ADDR #GO_1 E1 00 00"),
+                block_plain("BC #BDUT_ADDR #GO_1 E2 00 40 ??"),
             ],
             BUS_TIMEOUT,
         ),

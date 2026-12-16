@@ -12,7 +12,7 @@ use crate::bcus::system_b::{
     DefaultSystemBInterfaceObjects, DiagnosticsAugment, Extension, MemoryLayout, RfExtensionState,
     RfRetransmitterExtension, SecureAugmentBundle, SecureExtensionState, SecureResources, SystemBDeviceModel,
     SystemBDeviceState, SystemBMemoryMap, SystemBStackDefinition, SystemBStateInit, Tp1ExtensionState,
-    WithSecureGoSend, create_system_b_objects,
+    create_system_b_objects,
 };
 use crate::composition::{PlainDeviceBuilder, SecureDeviceBuilder};
 use crate::context::layer::LayerContext;
@@ -672,7 +672,7 @@ where
             P2P_KEYS,
             COT_ENTRIES,
         >,
-        AugmentChain<DiagnosticsAugment<'a, WithSecureGoSend>, <C::Hooks as DeviceHooks>::Augments<'a, Self>>,
+        AugmentChain<DiagnosticsAugment<'a>, <C::Hooks as DeviceHooks>::Augments<'a, Self>>,
     >
     where
         Self::State: 'a,
@@ -688,7 +688,7 @@ where
         Self::Platform: 'a,
     {
         let secure = state.extension_state().create_secure_augment(platform, layer_ctx);
-        let diagnostics = DiagnosticsAugment::<WithSecureGoSend>::new(&state.operation_mode);
+        let diagnostics = DiagnosticsAugment::new(&state.operation_mode);
         let device = C::Hooks::create_augments::<Self>(state, platform, layer_ctx);
         AugmentChain::new(secure, AugmentChain::new(diagnostics, device))
     }
@@ -882,7 +882,7 @@ where
             P2P_KEYS,
             COT_ENTRIES,
         >,
-        AugmentChain<DiagnosticsAugment<'a, WithSecureGoSend>, <C::Hooks as DeviceHooks>::Augments<'a, Self>>,
+        AugmentChain<DiagnosticsAugment<'a>, <C::Hooks as DeviceHooks>::Augments<'a, Self>>,
     >
     where
         Self::State: 'a,
@@ -898,7 +898,7 @@ where
         Self::Platform: 'a,
     {
         let secure = state.extension_state().create_secure_augment(platform, layer_ctx);
-        let diagnostics = DiagnosticsAugment::<WithSecureGoSend>::new(&state.operation_mode);
+        let diagnostics = DiagnosticsAugment::new(&state.operation_mode);
         let device = C::Hooks::create_augments::<Self>(state, platform, layer_ctx);
         AugmentChain::new(secure, AugmentChain::new(diagnostics, device))
     }
@@ -1093,7 +1093,7 @@ where
             P2P_KEYS,
             COT_ENTRIES,
         >,
-        AugmentChain<DiagnosticsAugment<'a, WithSecureGoSend>, <C::Hooks as DeviceHooks>::Augments<'a, Self>>,
+        AugmentChain<DiagnosticsAugment<'a>, <C::Hooks as DeviceHooks>::Augments<'a, Self>>,
     >
     where
         Self::State: 'a,
@@ -1109,7 +1109,7 @@ where
         Self::Platform: 'a,
     {
         let secure = state.extension_state().create_secure_augment(platform, layer_ctx);
-        let diagnostics = DiagnosticsAugment::<WithSecureGoSend>::new(&state.operation_mode);
+        let diagnostics = DiagnosticsAugment::new(&state.operation_mode);
         let device = C::Hooks::create_augments::<Self>(state, platform, layer_ctx);
         AugmentChain::new(secure, AugmentChain::new(diagnostics, device))
     }
@@ -1470,7 +1470,7 @@ where
             P2P_KEYS,
             COT_ENTRIES,
         >,
-        AugmentChain<DiagnosticsAugment<'a, WithSecureGoSend>, <C::Hooks as DeviceHooks>::Augments<'a, Self>>,
+        AugmentChain<DiagnosticsAugment<'a>, <C::Hooks as DeviceHooks>::Augments<'a, Self>>,
     >
     where
         Self::State: 'a,
@@ -1486,7 +1486,7 @@ where
         Self::Platform: 'a,
     {
         let secure = state.extension_state().create_secure_augment(platform, layer_ctx);
-        let diagnostics = DiagnosticsAugment::<WithSecureGoSend>::new(&state.operation_mode);
+        let diagnostics = DiagnosticsAugment::new(&state.operation_mode);
         let device = C::Hooks::create_augments::<Self>(state, platform, layer_ctx);
         AugmentChain::new(secure, AugmentChain::new(diagnostics, device))
     }

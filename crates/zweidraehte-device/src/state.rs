@@ -531,9 +531,6 @@ pub trait HasSecurityState: HasSecurityMode {
     /// Look up a group key by 1-based group address table index.
     fn group_key_for_index(&self, ga_index: u16) -> Option<[u8; 16]>;
 
-    /// Look up GO security flags by 0-based group object index.
-    fn go_security_flags_for(&self, go_index: u16) -> Option<u8>;
-
     /// Look up a P2P key and role bitmask by 1-based Security Individual
     /// Address Table index.
     ///
