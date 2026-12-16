@@ -80,13 +80,15 @@ const READ_ON_INIT_INTERVAL: embassy_time::Duration = embassy_time::Duration::fr
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum ReadOnInitState {
-    /// No ROI cycle active — ready to start on next app startup.
+    /// The device has just been reset; the first poll decides whether this
+    /// reset has a scan.
     Idle,
     /// Scanning objects, sending reads. The `u16` is the next wire ASAP
     /// to check (the scan walks the wire-indexed COT).
     Scanning(u16),
-    /// Scan completed for this app run. Resets to `Idle` when the app stops
-    /// (so a restart triggers a fresh scan).
+    /// This reset has had its scan: it completed, it was cancelled, or the
+    /// application was not running on a usable configuration when the
+    /// device came up. Only the next device reset scans again.
     Done,
 }
 
@@ -100,8 +102,8 @@ pub enum ReadOnInitState {
 /// `pending_group_send` slot.
 #[derive(Debug)]
 pub struct GroupDataState {
-    /// Read-on-init scan cursor. Advanced by the AL poll loop; restarted
-    /// when the application transitions from stopped to running.
+    /// Read-on-init scan cursor. Advanced by the AL poll loop; it runs
+    /// once per device reset.
     pub(crate) read_on_init: core::cell::Cell<ReadOnInitState>,
 
     /// When the scan may send its next read. The router polls every layer
@@ -880,20 +882,9 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             ReadOnInitState::Scanning(_) => {
                 Some(self.lctx.group_data.read_on_init_due.get().unwrap_or_else(embassy_time::Instant::now))
             }
-            ReadOnInitState::Idle => {
-                // Self-detect: when the application is operational but
-                // comm objects are still Uninitialized (the DeviceModel resets
-                // them on app start), a ROI scan is needed. The device's first
-                // object stands in for "all of them" — the reset is global.
-                if D::application_status(self.state).is_operational()
-                    && self.state.comm_objects().borrow().status(<D::CO as ComObjects>::FIRST_INDEX)
-                        == Some(ComObjectStatus::Uninitialized)
-                {
-                    Some(embassy_time::Instant::now())
-                } else {
-                    None
-                }
-            }
+            // The first poll after a reset decides whether the reset has a
+            // scan; the router polls right after init in any case.
+            ReadOnInitState::Idle => Some(embassy_time::Instant::now()),
             ReadOnInitState::Done => None,
         }
     }
@@ -905,24 +896,26 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
     pub fn poll(&self) {
         self.expire_pending_send(embassy_time::Instant::now());
 
-        // Reset Done → Idle when the app stops, so the next startup triggers
-        // a fresh ROI scan. Same reset applies to the "settled" one-shot
-        // flag so the next startup re-fires the conformance signal.
-        if self.lctx.group_data.read_on_init.get() == ReadOnInitState::Done && !self.state.app().borrow().is_running() {
-            self.lctx.group_data.read_on_init.set(ReadOnInitState::Idle);
-            self.lctx.group_data.roi_settled_fired.set(false);
-        }
-
-        // Start ROI scan if the conditions are met (application operational,
-        // comm objects still uninitialized from DeviceModel reset).
-        if self.lctx.group_data.read_on_init.get() == ReadOnInitState::Idle
-            && D::application_status(self.state).is_operational()
-            && self.state.comm_objects().borrow().status(<D::CO as ComObjects>::FIRST_INDEX)
-                == Some(ComObjectStatus::Uninitialized)
-        {
-            info!("AL read-on-init: starting cycle (detected uninitialized objects)");
-            self.lctx.group_data.read_on_init.set(ReadOnInitState::Scanning(D::FIRST_ASAP));
-            self.lctx.group_data.read_on_init_due.set(None);
+        // The scan belongs to the device reset: the Resources specification
+        // (03/05/01 §4.18.6.2.4.1.3) issues the reads "after reset of the
+        // application", and the same document calls the device reset just
+        // "a reset" (§4.24.2.3.3 Figure 65 note d), apart from the Restart
+        // event of the run state machine. The first poll after a reset
+        // therefore decides: an application running on a usable
+        // configuration is scanned, anything else has no scan this time.
+        // Neither a later application start nor a table that is loaded
+        // later starts one; a download ends with a device restart, which
+        // does. `read_on_init_step` skips any object that has a value by
+        // the time the scan reaches it.
+        if self.lctx.group_data.read_on_init.get() == ReadOnInitState::Idle {
+            if D::application_status(self.state).is_operational() {
+                info!("AL read-on-init: starting cycle after the device reset");
+                self.lctx.group_data.read_on_init.set(ReadOnInitState::Scanning(D::FIRST_ASAP));
+                self.lctx.group_data.read_on_init_due.set(None);
+            } else {
+                debug!("AL read-on-init: no usable application after the device reset; no scan");
+                self.lctx.group_data.read_on_init.set(ReadOnInitState::Done);
+            }
         }
 
         // Step the scan only when its own time has come. Another layer's
@@ -935,17 +928,15 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             self.lctx.group_data.read_on_init_due.set(Some(now + READ_ON_INIT_INTERVAL));
         }
 
-        // Publish `LifecycleEvent::ReadOnInitComplete` once per AL
-        // startup — either the scan ran to `Done`, or preconditions
-        // weren't met on this startup (e.g. factory-reset state with
-        // no app loaded) and the state machine stayed `Idle`. The
-        // guard flag resets when the app transitions out of RUNNING,
-        // so the next startup re-fires.
+        // Publish `LifecycleEvent::ReadOnInitComplete` once per device
+        // reset, when the scan lands on `Done`: it ran to completion, or
+        // preconditions weren't met (e.g. factory-reset state with no
+        // app loaded).
         //
         // The conformance IPC harness subscribes to this from the
         // DUT side; user code rarely needs to.
         let state = self.lctx.group_data.read_on_init.get();
-        let settled = matches!(state, ReadOnInitState::Done | ReadOnInitState::Idle);
+        let settled = state == ReadOnInitState::Done;
         if settled && !self.lctx.group_data.roi_settled_fired.get() {
             self.lctx.group_data.roi_settled_fired.set(true);
             self.lctx.lifecycle_channel.publish_immediate(LifecycleEvent::ReadOnInitComplete);
@@ -974,10 +965,11 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
         };
 
         // Cancel if the application or its tables are no longer operational.
-        // Reset to Idle so completing a download can trigger a fresh scan.
+        // The scan is over for this reset: completing the load does not
+        // resume it, only the next device reset scans again.
         if !D::application_status(self.state).is_operational() {
             debug!("AL read-on-init: cancelled (application configuration not operational)");
-            self.lctx.group_data.read_on_init.set(ReadOnInitState::Idle);
+            self.lctx.group_data.read_on_init.set(ReadOnInitState::Done);
             return;
         }
 

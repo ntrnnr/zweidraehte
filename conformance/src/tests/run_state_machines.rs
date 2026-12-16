@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 
-use super::helpers::{comment, drain, expect, inject, inject_delay, wait};
+use super::helpers::{comment, expect, inject, inject_delay, wait};
 use crate::{TestCase, TestSuite, TestVariable};
 
 /// Create test variables for run state machine tests
@@ -308,10 +308,6 @@ pub fn create_running_state_suite() -> TestSuite {
         expect("B0 #BDUT #EDI 60 CE", 0),
         expect("BC #BDUT #EDI 66 4F D6 #TEST_OBJ_IDX 06 10 01 01", 400),
         inject_delay("B0 #EDI #BDUT 60 CE", 200),
-        comment(
-            "Starting the application resets the communication objects, which re-arms our read-on-init object (GO3) and puts an unsolicited A_GroupValue_Read on 2/0/1 on the bus. EITT's reference device has no such object configured.",
-        ),
-        drain(200),
         comment("Close connection with BDUT"),
         inject_delay("B0 #EDI #BDUT 60 81", 200),
         comment("================================================================================"),

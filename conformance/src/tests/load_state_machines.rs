@@ -16,8 +16,8 @@
 
 use std::collections::BTreeMap;
 
-use super::helpers::{comment, expect, full_reset, inject, inject_delay};
-use crate::{TestCase, TestStep, TestSuite, TestVariable};
+use super::helpers::{comment, expect, inject, inject_delay};
+use crate::{TestCase, TestSuite, TestVariable};
 
 /// Create test variables for load state machine tests
 ///
@@ -256,46 +256,44 @@ pub fn create_unloaded_state_suite() -> TestSuite {
         // ====================================================================
         // L-2.2.6 Event: DEVICE RESTART
         // ====================================================================
-        TestCase::new("L-2.2.6 Event: DEVICE RESTART")
-            .with_steps(vec![
-                comment("Testcase 2.2.6 Event: DEVICE RESTART"),
-                comment("Preparation: Unload test object (Association table)"),
-                comment("Connect to BDUT"),
-                inject_delay("B0 #EDI #BDUT 60 80", 200),
-                comment("Authorization with highest key to access load state machines"),
-                comment("Authorize response for level 0 is returned"),
-                inject("BC #EDI #BDUT 66 43 D1 00 #LEV_0_KEY"),
-                expect("B0 #BDUT #EDI 60 C2", 0),
-                expect("BC #BDUT #EDI 62 43 D2 00", 400),
-                inject_delay("B0 #EDI #BDUT 60 C2", 200),
-                comment("Send to association table object a LOAD_EVENT_UNLOAD"),
-                comment("BDUT returns load state LOAD_STATE_UNLOADED"),
-                inject("BC #EDI #BDUT 6F 47 D7 #TEST_OBJ_INDEX 05 10 01 04 00 00 00 00 00 00 00 00 00"),
-                expect("B0 #BDUT #EDI 60 C6", 0),
-                expect("BC #BDUT #EDI 66 47 D6 #TEST_OBJ_INDEX 05 10 01 00", 400),
-                inject_delay("B0 #EDI #BDUT 60 C6", 200),
-                comment("Now test object is unloaded"),
-                comment("Send a device restart to BDUT"),
-                // A_Restart - basic restart (seq 2)
-                inject("BC #EDI #BDUT 61 4B 80"),
-                // Stack ACKs the restart before processing it
-                expect("B0 #BDUT #EDI 60 CA", 0),
-                inject_delay("B0 #EDI #BDUT 60 CA", 200),
-                comment("Acceptance: Connection breaks down, load state remains UNLOADED"),
-                comment("Reconnect to BDUT"),
-                inject_delay("B0 #EDI #BDUT 60 80", 200),
-                comment("Read load state of association table"),
-                comment("BDUT returns load state LOAD_STATE_UNLOADED"),
-                // PropertyValue_Read for PID_LOAD_STATE_CONTROL
-                inject("BC #EDI #BDUT 65 43 D5 #TEST_OBJ_INDEX 05 10 01"),
-                expect("B0 #BDUT #EDI 60 C2", 0),
-                expect("BC #BDUT #EDI 66 43 D6 #TEST_OBJ_INDEX 05 10 01 00", 400),
-                inject_delay("B0 #EDI #BDUT 60 C2", 200),
-                comment("Close connection with BDUT"),
-                inject_delay("B0 #EDI #BDUT 60 81", 200),
-                comment("================================================================================"),
-            ])
-            .with_teardown(restore_after_restart_without_application()),
+        TestCase::new("L-2.2.6 Event: DEVICE RESTART").with_steps(vec![
+            comment("Testcase 2.2.6 Event: DEVICE RESTART"),
+            comment("Preparation: Unload test object (Association table)"),
+            comment("Connect to BDUT"),
+            inject_delay("B0 #EDI #BDUT 60 80", 200),
+            comment("Authorization with highest key to access load state machines"),
+            comment("Authorize response for level 0 is returned"),
+            inject("BC #EDI #BDUT 66 43 D1 00 #LEV_0_KEY"),
+            expect("B0 #BDUT #EDI 60 C2", 0),
+            expect("BC #BDUT #EDI 62 43 D2 00", 400),
+            inject_delay("B0 #EDI #BDUT 60 C2", 200),
+            comment("Send to association table object a LOAD_EVENT_UNLOAD"),
+            comment("BDUT returns load state LOAD_STATE_UNLOADED"),
+            inject("BC #EDI #BDUT 6F 47 D7 #TEST_OBJ_INDEX 05 10 01 04 00 00 00 00 00 00 00 00 00"),
+            expect("B0 #BDUT #EDI 60 C6", 0),
+            expect("BC #BDUT #EDI 66 47 D6 #TEST_OBJ_INDEX 05 10 01 00", 400),
+            inject_delay("B0 #EDI #BDUT 60 C6", 200),
+            comment("Now test object is unloaded"),
+            comment("Send a device restart to BDUT"),
+            // A_Restart - basic restart (seq 2)
+            inject("BC #EDI #BDUT 61 4B 80"),
+            // Stack ACKs the restart before processing it
+            expect("B0 #BDUT #EDI 60 CA", 0),
+            inject_delay("B0 #EDI #BDUT 60 CA", 200),
+            comment("Acceptance: Connection breaks down, load state remains UNLOADED"),
+            comment("Reconnect to BDUT"),
+            inject_delay("B0 #EDI #BDUT 60 80", 200),
+            comment("Read load state of association table"),
+            comment("BDUT returns load state LOAD_STATE_UNLOADED"),
+            // PropertyValue_Read for PID_LOAD_STATE_CONTROL
+            inject("BC #EDI #BDUT 65 43 D5 #TEST_OBJ_INDEX 05 10 01"),
+            expect("B0 #BDUT #EDI 60 C2", 0),
+            expect("BC #BDUT #EDI 66 43 D6 #TEST_OBJ_INDEX 05 10 01 00", 400),
+            inject_delay("B0 #EDI #BDUT 60 C2", 200),
+            comment("Close connection with BDUT"),
+            inject_delay("B0 #EDI #BDUT 60 81", 200),
+            comment("================================================================================"),
+        ]),
     ];
 
     TestSuite::new("L-2.2 Tests with initial state LOAD_STATE_UNLOADED", vars).with_cases(cases)
@@ -844,67 +842,51 @@ pub fn create_loading_state_suite() -> TestSuite {
         // ====================================================================
         // L-2.4.6 Event: DEVICE RESTART
         // ====================================================================
-        TestCase::new("L-2.4.6 Event: DEVICE RESTART")
-            .with_steps(vec![
-                comment("Testcase 2.4.6 Event: DEVICE RESTART"),
-                comment("Preparation: Unload test object (Association table)"),
-                comment("Connect to BDUT"),
-                inject_delay("B0 #EDI #BDUT 60 80", 200),
-                comment("Authorization with highest key to access load state machines"),
-                comment("Authorize response for level 0 is returned"),
-                inject("BC #EDI #BDUT 66 43 D1 00 #LEV_0_KEY"),
-                expect("B0 #BDUT #EDI 60 C2", 0),
-                expect("BC #BDUT #EDI 62 43 D2 00", 400),
-                inject_delay("B0 #EDI #BDUT 60 C2", 200),
-                comment("Send to association table object a LOAD_EVENT_UNLOAD"),
-                comment("BDUT returns load state LOAD_STATE_UNLOADED"),
-                inject("BC #EDI #BDUT 6F 47 D7 #TEST_OBJ_INDEX 05 10 01 04 00 00 00 00 00 00 00 00 00"),
-                expect("B0 #BDUT #EDI 60 C6", 0),
-                expect("BC #BDUT #EDI 66 47 D6 #TEST_OBJ_INDEX 05 10 01 00", 400),
-                inject_delay("B0 #EDI #BDUT 60 C6", 200),
-                comment("Send to association table object a LOAD_EVENT_START LOADING"),
-                comment("BDUT returns load state LOAD_STATE_LOADING"),
-                inject("BC #EDI #BDUT 6F 4B D7 #TEST_OBJ_INDEX 05 10 01 01 00 00 00 00 00 00 00 00 00"),
-                expect("B0 #BDUT #EDI 60 CA", 0),
-                expect("BC #BDUT #EDI 66 4B D6 #TEST_OBJ_INDEX 05 10 01 02", 400),
-                inject_delay("B0 #EDI #BDUT 60 CA", 200),
-                comment("Now test object is loading"),
-                comment("Send a device restart to BDUT"),
-                inject("BC #EDI #BDUT 61 4F 80"),
-                expect("B0 #BDUT #EDI 60 CE", 0),
-                inject_delay("B0 #EDI #BDUT 60 CE", 200),
-                comment("T-ACK is optional. It is depending on the device architecture."),
-                comment("Acceptance: Connection breaks down, load state remains in loading"),
-                comment("Reconnect to BDUT"),
-                inject_delay("B0 #EDI #BDUT 60 80", 5000),
-                comment("Read load state of association table"),
-                comment("BDUT returns load state LOAD_STATE_LOADING, optional ERROR"),
-                inject("BC #EDI #BDUT 65 43 D5 #TEST_OBJ_INDEX 05 10 01"),
-                expect("B0 #BDUT #EDI 60 C2", 0),
-                expect("BC #BDUT #EDI 66 43 D6 #TEST_OBJ_INDEX 05 10 01 02", 400),
-                inject_delay("B0 #EDI #BDUT 60 C2", 200),
-                comment("Close connection with BDUT"),
-                inject_delay("B0 #EDI #BDUT 60 81", 200),
-                comment("================================================================================"),
-            ])
-            .with_teardown(restore_after_restart_without_application()),
+        TestCase::new("L-2.4.6 Event: DEVICE RESTART").with_steps(vec![
+            comment("Testcase 2.4.6 Event: DEVICE RESTART"),
+            comment("Preparation: Unload test object (Association table)"),
+            comment("Connect to BDUT"),
+            inject_delay("B0 #EDI #BDUT 60 80", 200),
+            comment("Authorization with highest key to access load state machines"),
+            comment("Authorize response for level 0 is returned"),
+            inject("BC #EDI #BDUT 66 43 D1 00 #LEV_0_KEY"),
+            expect("B0 #BDUT #EDI 60 C2", 0),
+            expect("BC #BDUT #EDI 62 43 D2 00", 400),
+            inject_delay("B0 #EDI #BDUT 60 C2", 200),
+            comment("Send to association table object a LOAD_EVENT_UNLOAD"),
+            comment("BDUT returns load state LOAD_STATE_UNLOADED"),
+            inject("BC #EDI #BDUT 6F 47 D7 #TEST_OBJ_INDEX 05 10 01 04 00 00 00 00 00 00 00 00 00"),
+            expect("B0 #BDUT #EDI 60 C6", 0),
+            expect("BC #BDUT #EDI 66 47 D6 #TEST_OBJ_INDEX 05 10 01 00", 400),
+            inject_delay("B0 #EDI #BDUT 60 C6", 200),
+            comment("Send to association table object a LOAD_EVENT_START LOADING"),
+            comment("BDUT returns load state LOAD_STATE_LOADING"),
+            inject("BC #EDI #BDUT 6F 4B D7 #TEST_OBJ_INDEX 05 10 01 01 00 00 00 00 00 00 00 00 00"),
+            expect("B0 #BDUT #EDI 60 CA", 0),
+            expect("BC #BDUT #EDI 66 4B D6 #TEST_OBJ_INDEX 05 10 01 02", 400),
+            inject_delay("B0 #EDI #BDUT 60 CA", 200),
+            comment("Now test object is loading"),
+            comment("Send a device restart to BDUT"),
+            inject("BC #EDI #BDUT 61 4F 80"),
+            expect("B0 #BDUT #EDI 60 CE", 0),
+            inject_delay("B0 #EDI #BDUT 60 CE", 200),
+            comment("T-ACK is optional. It is depending on the device architecture."),
+            comment("Acceptance: Connection breaks down, load state remains in loading"),
+            comment("Reconnect to BDUT"),
+            inject_delay("B0 #EDI #BDUT 60 80", 5000),
+            comment("Read load state of association table"),
+            comment("BDUT returns load state LOAD_STATE_LOADING, optional ERROR"),
+            inject("BC #EDI #BDUT 65 43 D5 #TEST_OBJ_INDEX 05 10 01"),
+            expect("B0 #BDUT #EDI 60 C2", 0),
+            expect("BC #BDUT #EDI 66 43 D6 #TEST_OBJ_INDEX 05 10 01 02", 400),
+            inject_delay("B0 #EDI #BDUT 60 C2", 200),
+            comment("Close connection with BDUT"),
+            inject_delay("B0 #EDI #BDUT 60 81", 200),
+            comment("================================================================================"),
+        ]),
     ];
 
     TestSuite::new("L-2.4 Tests with initial state LOAD_STATE_LOADING", vars).with_cases(cases)
-}
-
-/// Teardown for the DEVICE RESTART cases that restart with the association
-/// table not loaded.
-///
-/// The restart resets every group object to uninitialised, but read-on-init
-/// cannot run while the application is not operational. The next case to
-/// complete the association table load would therefore start the scan, and
-/// its `A_GroupValue_Read` on 2/0/1 (the read-on-init object) would arrive
-/// where that unrelated case expects its T_ACK. A full reset returns the DUT
-/// to its conformance boot state, whose read-on-init scan the harness drains,
-/// so the next case starts exactly as it would when run alone.
-fn restore_after_restart_without_application() -> Vec<TestStep> {
-    vec![full_reset(2000)]
 }
 
 // ============================================================================

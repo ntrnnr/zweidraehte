@@ -147,13 +147,18 @@ fn unloaded_retained_tables_block_group_input_output_and_read_on_init() {
         group.send_group_value_request(0, true);
         assert_eq!(manager.dyn_buffer_manager().allocated_count(), 0, "unloaded resource {unloaded} must not send");
 
+        // The first poll after the reset finds the configuration unusable,
+        // so this reset has no read-on-init scan.
         stack.objects().borrow_mut().white.status = ComObjectStatus::Uninitialized;
+        group.poll();
         assert!(group.next_deadline().is_none(), "unloaded resource {unloaded} must not start ROI");
 
-        // Completing loading reuses the retained configuration without a rewrite.
+        // Completing loading reuses the retained configuration without a
+        // rewrite. Loading is no device reset, so it does not scan either.
         load_tables(stack);
         start_application(stack);
-        assert!(group.next_deadline().is_some());
+        group.poll();
+        assert!(group.next_deadline().is_none(), "reloading resource {unloaded} must not start ROI");
 
         group.handle_write_or_response(&frame(37), ApciCode::GroupValueWrite);
         assert_eq!(u8::from(stack.objects().borrow().white.value), 37);
@@ -379,6 +384,10 @@ fn an_unconfirmed_group_send_fails_after_the_timeout() {
     let manager = Box::leak(Box::new(unsafe { BufferManager::new(buffers) }));
     let context = LayerContext::<Definition>::new(manager.dyn_buffer_manager(), &());
     let group = GroupDataProvider::new(state, &context);
+
+    // Settle the read-on-init scan the application start owes, so that its
+    // deadline does not stand in for the send's. No object has the flag.
+    group.poll();
 
     stack.objects().borrow_mut().white.status = ComObjectStatus::WriteRequest;
     stack.objects().borrow_mut().counter.status = ComObjectStatus::WriteRequest;
