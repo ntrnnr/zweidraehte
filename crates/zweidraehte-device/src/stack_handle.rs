@@ -302,6 +302,8 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
     /// * `Ok(())` - The read request was sent successfully and (if timeout was specified) a response was received
     /// * `Err(ReadObjectError::Timeout)` - A timeout was specified but no response was received within the timeout period
     /// * `Err(ReadObjectError::Busy)` - The object is already transmitting
+    /// * `Err(ReadObjectError::TransmitFailed)` - A timeout was specified and the read request
+    ///   could not be sent
     ///
     /// # Example
     /// ```rust,ignore
@@ -315,6 +317,7 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
     ///     Ok(()) => println!("Response received!"),
     ///     Err(zweidraehte_device::ReadObjectError::Timeout) => println!("No response within timeout"),
     ///     Err(zweidraehte_device::ReadObjectError::Busy) => println!("Object is busy"),
+    ///     Err(zweidraehte_device::ReadObjectError::TransmitFailed) => println!("Read not sent"),
     /// }
     /// # }
     /// ```
@@ -341,15 +344,18 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
                 if event_asap.index() == asap.index() {
                     match event_type {
                         ComObjectEvent::ReadResponse => {
-                            return;
+                            return Ok(());
                         }
-                        // TODO: a `TransmitFailed` read can never be answered;
-                        // ending the wait there needs a `ReadObjectError` for it.
+                        // A read that never reached the bus cannot be
+                        // answered; waiting out the timeout would only
+                        // report the failure later and as the wrong error.
+                        ComObjectEvent::TransmitFailed => {
+                            return Err(ReadObjectError::TransmitFailed);
+                        }
                         ComObjectEvent::Updated
                         | ComObjectEvent::LocallyUpdated
                         | ComObjectEvent::Read
-                        | ComObjectEvent::Transmitted
-                        | ComObjectEvent::TransmitFailed => {
+                        | ComObjectEvent::Transmitted => {
                             // Continue waiting - these are not read responses
                             continue;
                         }
@@ -360,7 +366,7 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
         };
 
         match with_timeout(timeout_duration, wait_for_response).await {
-            Ok(()) => Ok(()),
+            Ok(result) => result,
             Err(TimeoutError) => Err(ReadObjectError::Timeout),
         }
     }

@@ -24,6 +24,8 @@ pub enum ReadObjectError {
     Timeout,
     /// The object is busy (already transmitting)
     Busy,
+    /// The read request could not be sent, so no response can arrive
+    TransmitFailed,
 }
 
 /// Error type for update/write object operations

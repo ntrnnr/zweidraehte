@@ -582,3 +582,32 @@ fn stack_requests_are_flags_that_coalesce() {
     assert_eq!(stack.initiate_sync(0x1102, options), Err(SyncError::Pending));
     assert_eq!(context.sync_request.take().map(|request| request.peer_ia), Some(0x1101));
 }
+
+/// A waiting read ends with the response to it, or at once with an error
+/// when the read request could not be sent: no response can follow then,
+/// and the timeout would report the failure late and as the wrong error.
+#[test]
+fn a_waiting_read_ends_on_its_response_or_its_failed_send() {
+    use crate::{ReadObjectError, objects::comm::ComObjectEvent};
+    use embassy_futures::{block_on, join::join};
+    use embassy_time::Duration;
+
+    let stack = stack();
+    start_application(stack);
+    let context = stack.inner.layer_context;
+    let timeout = Some(Duration::from_secs(60));
+
+    // The read subscribes and claims the object before its first await,
+    // and `join` polls it first, so the events below reach its wait.
+    let (answered, ()) = block_on(join(stack.read_object_with_timeout(Index::White, timeout), async {
+        context.publish_event(Index::White, ComObjectEvent::Transmitted);
+        context.publish_event(Index::White, ComObjectEvent::ReadResponse);
+    }));
+    assert_eq!(answered, Ok(()), "a sent read waits on for its response");
+
+    stack.objects().borrow_mut().white.status = ComObjectStatus::IdleOk;
+    let (failed, ()) = block_on(join(stack.read_object_with_timeout(Index::White, timeout), async {
+        context.publish_event(Index::White, ComObjectEvent::TransmitFailed);
+    }));
+    assert_eq!(failed, Err(ReadObjectError::TransmitFailed));
+}
