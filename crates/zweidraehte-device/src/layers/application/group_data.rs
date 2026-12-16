@@ -403,6 +403,14 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             objs.handle_write(logical);
         }
 
+        // The hook is application code, and an application reacts to a
+        // value by flagging requests: a BCU application that sets an
+        // object's transmit request expects its Group Object Server to send
+        // it (03/04/01 §3.3.2). Wake this layer so that a request the hook
+        // flagged goes out as one flagged through the `Stack` would. With
+        // nothing flagged, the wake-up costs one walk over the objects.
+        self.lctx.wake_application();
+
         // Publish event to the event channel
         if let Some(index) = <<D as StackDefinition>::CO as ComObjects>::Index::from_index(logical) {
             let event = if apci == ApciCode::GroupValueResponse {

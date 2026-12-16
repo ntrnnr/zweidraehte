@@ -43,7 +43,6 @@ pause = "ignore"
 [[template]]
 file = "KnxConformanceTestTemplate-GroupObjects.xml"
 collections = ["UINT1"]
-patches = ["conformance/patches/full/common/group-objects.toml"]
 
 [[template.skipped_collection]]
 name = "UINT8"

@@ -207,6 +207,40 @@ fn a_delivered_value_must_match_the_objects_encoding_and_size() {
     assert_eq!(stack.objects().borrow().white.status, ComObjectStatus::Updated);
 }
 
+/// A stored value wakes the application layer. The object's write hook is
+/// application code that may flag requests on other objects, and those go
+/// out as promptly as requests flagged through the `Stack`; a rejected
+/// value runs no hook and wakes nothing.
+#[test]
+fn a_stored_value_wakes_the_application_layer() {
+    use crate::{
+        context::layer::LayerContext,
+        layers::application::group_data::{GroupDataProvider, GroupValue},
+        objects::tables::TableMemory,
+    };
+    use zweidraehte_proto::messages::knx::ApciCode;
+
+    let stack = stack();
+    let state = stack.state();
+    state.adt().borrow_mut().write(0, &[0, 1, 0x10, 1]);
+    state.ast().borrow_mut().write(0, &[0, 1, 0, 1, 0, 1]);
+    state.cot().borrow_mut().write(0, &[0, 2, 0xdf, 7, 0xdf, 0]);
+    start_application(stack);
+    load_tables(stack);
+
+    let buffers = Box::leak(Box::new([[0u8; 128]; 4]));
+    // SAFETY: both manager and backing memory live for the whole test run.
+    let manager = Box::leak(Box::new(unsafe { BufferManager::new(buffers) }));
+    let context = LayerContext::<Definition>::new(manager.dyn_buffer_manager(), &());
+    let group = GroupDataProvider::new(state, &context);
+
+    group.deliver_write(1, ApciCode::GroupValueWrite, GroupValue::Full(&[1, 2]));
+    assert!(!context.app_wake.signaled(), "a rejected value wakes nothing");
+
+    group.deliver_write(1, ApciCode::GroupValueWrite, GroupValue::Full(&[42]));
+    assert!(context.app_wake.signaled(), "a stored value wakes the layer");
+}
+
 /// A full write takes its length from the downloaded CO table, which may
 /// disagree with what the object stores. Neither a longer nor a shorter
 /// coded size may reach the wire: the send fails on the object instead.

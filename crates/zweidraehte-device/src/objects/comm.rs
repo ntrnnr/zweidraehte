@@ -570,6 +570,10 @@ pub trait ComObjectBusHook {
     /// into `self` and the status set to `Updated`. Typical use:
     /// propagate the write elsewhere (side-effect another object,
     /// mutate a live CoTab entry, …).
+    ///
+    /// A request the hook flags on an object (status `WriteRequest` or
+    /// `ReadQueued`) goes out as one flagged through the `Stack` does: the
+    /// application layer serves the flagged objects after every hook.
     #[inline]
     fn handle_write(&mut self, _idx: u16) {}
 }

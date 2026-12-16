@@ -89,16 +89,9 @@
 //! implemented via the `handle_write` and `prepare_read` hooks in the conformance
 //! harness's `ConformanceComObjects` implementation.
 //!
-//! ### BCU1/BCU2 Compatibility - Explicit Triggering
-//!
-//! **Important**: The stack sends flagged objects only when it is woken. The
-//! `Stack` request methods set the flag and wake the application layer, which then
-//! sends every flagged object, one at a time. A flag written through the GO1
-//! shadow object wakes nothing, whereas a real BCU1/BCU2 would send it at once.
-//!
-//! The tests therefore use explicit `trigger_read(asap)` and `trigger_write(asap)`
-//! steps after setting the request flags via GO1. The trigger flags the object
-//! again and wakes the layer, so each trigger yields exactly one telegram.
+//! A request flag written through GO1 goes out at once, as on a BCU1/BCU2: the
+//! application layer serves the flagged objects after every write hook, just as
+//! it does after a `Stack` request.
 //!
 //! ## Tests Implemented
 //!
@@ -113,7 +106,6 @@
 //!
 //! ## Deliberate Deviations From the Template
 //!
-//! - `trigger_read` / `trigger_write` steps, as described above.
 //! - `expect_none` is inserted wherever the template's acceptance criterion is
 //!   "no response generated". EITT leaves that to the operator watching the
 //!   trace; our runner needs the assertion spelled out.
@@ -122,9 +114,7 @@
 
 use std::collections::BTreeMap;
 
-use super::helpers::{
-    comment, expect, expect_none, inject, inject_delay, trigger_read, trigger_write, wait_for_restart,
-};
+use super::helpers::{comment, expect, expect_none, inject, inject_delay, wait_for_restart};
 use crate::{TestCase, TestSuite, TestVariable};
 
 /// Create test variables for group object tests
@@ -186,8 +176,6 @@ pub fn create_group_objects_uint1_suite() -> TestSuite {
                 comment("Low priority"),
                 // Set read request in communication flags
                 inject("BC #EDI #GO_1_ADDR E1 00 87"),
-                // NOTE: Explicit trigger required - our stack doesn't auto-send on flag change
-                trigger_read(1), // GO0 = ASAP 1
                 comment(
                     "Acceptance: BDUT sends A_GroupValue_Read with low priority and Comm. flags are set accordingly.",
                 ),
@@ -207,7 +195,6 @@ pub fn create_group_objects_uint1_suite() -> TestSuite {
                 inject_delay("BC #EDI #GO_1_ADDR E1 00 80", 200),
                 // Set read request
                 inject("BC #EDI #GO_1_ADDR E1 00 87"),
-                trigger_read(1),
                 comment("Acceptance: BDUT sends A_GroupValue_Read with normal priority."),
                 // BDUT sends Value Read request (normal priority = B4)
                 expect("B4 #BDUT #GO_0_ADDR E1 00 00", 200),
@@ -217,7 +204,6 @@ pub fn create_group_objects_uint1_suite() -> TestSuite {
                 inject_delay("BC #EDI #GO_2_ADDR E2 00 80 DE", 200),
                 // Set read request
                 inject("BC #EDI #GO_1_ADDR E1 00 87"),
-                trigger_read(1),
                 comment("Acceptance: BDUT sends A_GroupValue_Read with urgent priority."),
                 // BDUT sends Value Read request (urgent priority = B8)
                 expect("B8 #BDUT #GO_0_ADDR E1 00 00", 200),
@@ -227,7 +213,6 @@ pub fn create_group_objects_uint1_suite() -> TestSuite {
                 inject_delay("BC #EDI #GO_2_ADDR E2 00 80 DC", 200),
                 // Set read request
                 inject("BC #EDI #GO_1_ADDR E1 00 87"),
-                trigger_read(1),
                 comment("Acceptance: BDUT sends A_GroupValue_Read with system priority."),
                 // BDUT sends Value Read request (system priority = B0)
                 expect("B0 #BDUT #GO_0_ADDR E1 00 00", 200),
@@ -240,7 +225,6 @@ pub fn create_group_objects_uint1_suite() -> TestSuite {
                 inject_delay("BC #EDI #GO_1_ADDR E1 00 80", 200),
                 // Set read request in communication flags
                 inject_delay("BC #EDI #GO_1_ADDR E1 00 87", 200),
-                trigger_read(1), // Should fail due to disabled comm flag
                 comment("Acceptance: BDUT does not send A_GroupValue_Read."),
                 comment("Error flag not necessarily set due to disabled communication flag."),
                 // Read communication flags
@@ -257,7 +241,6 @@ pub fn create_group_objects_uint1_suite() -> TestSuite {
                 inject_delay("BC #EDI #GO_1_ADDR E1 00 80", 200),
                 // Set read request
                 inject("BC #EDI #GO_1_ADDR E1 00 87"),
-                trigger_read(1),
                 comment("Acceptance: BDUT sends A_GroupValue_Read and Comm. flags are set accordingly."),
                 // BDUT sends Value Read request
                 expect("BC #BDUT #GO_0_ADDR E1 00 00", 200),
@@ -273,7 +256,6 @@ pub fn create_group_objects_uint1_suite() -> TestSuite {
                 inject_delay("BC #EDI #GO_1_ADDR E1 00 80", 200),
                 // Set read request in communication flags
                 inject("BC #EDI #GO_1_ADDR E1 00 87"),
-                trigger_read(1),
                 comment("Acceptance: BDUT sends A_GroupValue_Read and Comm. flags are set accordingly."),
                 // BDUT sends Value Read request
                 expect("BC #BDUT #GO_0_ADDR E1 00 00", 200),
@@ -289,7 +271,6 @@ pub fn create_group_objects_uint1_suite() -> TestSuite {
                 inject_delay("BC #EDI #GO_1_ADDR E1 00 80", 200),
                 // Set read request
                 inject_delay("BC #EDI #GO_1_ADDR E1 00 87", 200),
-                trigger_read(1), // Should fail due to disabled transmission flag
                 comment("Acceptance: BDUT does not send A_GroupValue_Read."),
                 // Read communication flags
                 inject("BC #EDI #GO_1_ADDR E1 00 00"),
@@ -302,7 +283,6 @@ pub fn create_group_objects_uint1_suite() -> TestSuite {
                 inject_delay("BC #EDI #GO_2_ADDR E2 00 80 5F", 200),
                 // Set read request
                 inject("BC #EDI #GO_1_ADDR E1 00 87"),
-                trigger_read(1),
                 comment("Acceptance: BDUT sends A_GroupValue_Read and Comm. flags are set accordingly."),
                 // BDUT sends Value Read request
                 expect("BC #BDUT #GO_0_ADDR E1 00 00", 200),
@@ -412,8 +392,6 @@ pub fn create_group_objects_uint1_suite() -> TestSuite {
                 // --------------------------------------------------------
                 comment("Low priority"),
                 inject("BC #EDI #GO_1_ADDR E1 00 83"), // set transmit request in communication flags
-                // NOTE: Explicit trigger required - our stack doesn't auto-send on flag change
-                trigger_write(1), // GO0 = ASAP 1
                 comment("Acceptance: BDUT sends message with correct data and Comm. flags are set accordingly."),
                 expect("BC #BDUT #GO_0_ADDR E1 00 81", 200), // generated valueWrite
                 inject("BC #EDI #GO_1_ADDR E1 00 00"),       // read communication-flags
@@ -422,27 +400,23 @@ pub fn create_group_objects_uint1_suite() -> TestSuite {
                 comment("Normal priority"),
                 inject_delay("BC #EDI #GO_2_ADDR E2 00 80 DD", 200), // set priority to normal
                 inject("BC #EDI #GO_1_ADDR E1 00 83"),               // set transmit request
-                trigger_write(1),
-                expect("B4 #BDUT #GO_0_ADDR E1 00 81", 200), // generated valueWrite
+                expect("B4 #BDUT #GO_0_ADDR E1 00 81", 200),         // generated valueWrite
                 // --------------------------------------------------------
                 comment("Urgent priority"),
                 inject_delay("BC #EDI #GO_2_ADDR E2 00 80 DE", 200), // set priority to urgent
                 inject("BC #EDI #GO_1_ADDR E1 00 83"),               // set transmit request
-                trigger_write(1),
-                expect("B8 #BDUT #GO_0_ADDR E1 00 81", 200), // generated valueWrite
+                expect("B8 #BDUT #GO_0_ADDR E1 00 81", 200),         // generated valueWrite
                 // --------------------------------------------------------
                 comment("System priority"),
                 inject_delay("BC #EDI #GO_2_ADDR E2 00 80 DC", 200), // set priority to system
                 inject("BC #EDI #GO_1_ADDR E1 00 83"),               // set transmit request
-                trigger_write(1),
-                expect("B0 #BDUT #GO_0_ADDR E1 00 81", 200), // generated valueWrite
+                expect("B0 #BDUT #GO_0_ADDR E1 00 81", 200),         // generated valueWrite
                 // --------------------------------------------------------
                 comment("Check function of Configuration flags"),
                 comment("Disable 'communication'"),
                 comment("Acceptance: No telegram generated, check Communication flags."),
                 inject_delay("BC #EDI #GO_2_ADDR E2 00 80 DB", 200), // disable communication
                 inject_delay("BC #EDI #GO_1_ADDR E1 00 83", 200),    // set transmit request
-                trigger_write(1),                                    // Should fail due to disabled comm flag
                 comment("Error flag not necessarily set due to disabled communication flag."),
                 inject("BC #EDI #GO_1_ADDR E1 00 00"), // read communication-flags
                 // Comm.-flags = idle/error (BCU 2), transmit request (BCU1);
@@ -454,25 +428,22 @@ pub fn create_group_objects_uint1_suite() -> TestSuite {
                 comment("Acceptance: generate telegram, check Comm. flags."),
                 inject_delay("BC #EDI #GO_2_ADDR E2 00 80 D7", 200), // disable read
                 inject("BC #EDI #GO_1_ADDR E1 00 83"),               // set transmit request
-                trigger_write(1),
-                expect("BC #BDUT #GO_0_ADDR E1 00 81", 200), // generated valueWrite
-                inject("BC #EDI #GO_1_ADDR E1 00 00"),       // read communication-flags
-                expect("BC #BDUT #GO_1_ADDR E1 00 40", 200), // Comm.-flags = idle/OK
+                expect("BC #BDUT #GO_0_ADDR E1 00 81", 200),         // generated valueWrite
+                inject("BC #EDI #GO_1_ADDR E1 00 00"),               // read communication-flags
+                expect("BC #BDUT #GO_1_ADDR E1 00 40", 200),         // Comm.-flags = idle/OK
                 // --------------------------------------------------------
                 comment("Disable 'write'"),
                 comment("Acceptance: generate telegram, check Comm. flags."),
                 inject_delay("BC #EDI #GO_2_ADDR E2 00 80 CF", 200), // disable write
                 inject("BC #EDI #GO_1_ADDR E1 00 83"),               // set transmit request
-                trigger_write(1),
-                expect("BC #BDUT #GO_0_ADDR E1 00 81", 200), // generated valueWrite
-                inject("BC #EDI #GO_1_ADDR E1 00 00"),       // read communication-flags
-                expect("BC #BDUT #GO_1_ADDR E1 00 40", 200), // Comm.-flags = idle/OK
+                expect("BC #BDUT #GO_0_ADDR E1 00 81", 200),         // generated valueWrite
+                inject("BC #EDI #GO_1_ADDR E1 00 00"),               // read communication-flags
+                expect("BC #BDUT #GO_1_ADDR E1 00 40", 200),         // Comm.-flags = idle/OK
                 // --------------------------------------------------------
                 comment("Disable 'transmission'"),
                 comment("Acceptance: no telegram generated, check Comm. flags."),
                 inject_delay("BC #EDI #GO_2_ADDR E2 00 80 9F", 200), // disable transmission
                 inject_delay("BC #EDI #GO_1_ADDR E1 00 83", 200),    // set transmit request
-                trigger_write(1),                                    // Should fail due to disabled transmission flag
                 inject("BC #EDI #GO_1_ADDR E1 00 00"),               // read communication-flags
                 expect("BC #BDUT #GO_1_ADDR E1 00 41", 200),         // Comm.-flags = idle/error
                 inject_delay("BC #EDI #GO_1_ADDR E1 00 80", 200),    // reset Comm. flags
@@ -481,10 +452,9 @@ pub fn create_group_objects_uint1_suite() -> TestSuite {
                 comment("Acceptance: generate telegram, check Comm. flags."),
                 inject_delay("BC #EDI #GO_2_ADDR E2 00 80 5F", 200), // disable read response update
                 inject("BC #EDI #GO_1_ADDR E1 00 83"),               // set transmit request
-                trigger_write(1),
-                expect("BC #BDUT #GO_0_ADDR E1 00 81", 200), // generated valueWrite
-                inject("BC #EDI #GO_1_ADDR E1 00 00"),       // read communication-flags
-                expect("BC #BDUT #GO_1_ADDR E1 00 40", 200), // Comm.-flags = idle/OK
+                expect("BC #BDUT #GO_0_ADDR E1 00 81", 200),         // generated valueWrite
+                inject("BC #EDI #GO_1_ADDR E1 00 00"),               // read communication-flags
+                expect("BC #BDUT #GO_1_ADDR E1 00 40", 200),         // Comm.-flags = idle/OK
             ],
             ..Default::default()
         },
