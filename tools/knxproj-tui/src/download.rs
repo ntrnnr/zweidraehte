@@ -313,7 +313,7 @@ impl JobTarget {
         let store = ProjectStore::open(project_path).map_err(|error| format!("opening project: {error}"))?;
         let keyring = match security.keyring_path() {
             Some(_) => security.load_keyring().map_err(|error| format!("loading the ETS keyring: {error}"))?,
-            None => zweidraehte_commissioning::project_keyring(&store).ok(),
+            None => zweidraehte_project::project_keyring(&store).ok(),
         };
 
         let choice = zweidraehte_commissioning::interface::choose_batch_interface(

@@ -25,7 +25,7 @@ simplelog = "0.12"
 # resolver as knx-loader. It reads the versioned cache before any download.
 zweidraehte-client = { version = "0.1.0", path = "../../crates/zweidraehte-client", features = ["cli", "javascript", "master-data-download"] }
 tokio = { version = "1.53.1", features = ["rt", "macros", "sync"] }
-zweidraehte-project = { version = "0.1.0", path = "../../crates/zweidraehte-project" }
+zweidraehte-project = { version = "0.1.0", path = "../../crates/zweidraehte-project", features = ["keyring"] }
 zweidraehte-proto = { version = "0.1.0", path = "../../crates/zweidraehte-proto" }
 dialoguer = { version = "0.12", default-features = false }
 toml_edit = "=0.25.11"

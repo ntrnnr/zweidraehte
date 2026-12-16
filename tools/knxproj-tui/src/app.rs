@@ -2904,7 +2904,7 @@ impl App {
             None => {
                 let path = self.project_path().ok_or("no project is open")?;
                 let store = zweidraehte_project::ProjectStore::open(path).map_err(|error| error.to_string())?;
-                Some(zweidraehte_commissioning::project_keyring(&store).map_err(|error| error.to_string())?)
+                Some(zweidraehte_project::project_keyring(&store).map_err(|error| error.to_string())?)
             }
         };
         let keyring = keyring.ok_or("no keyring holds its password")?;

@@ -8,11 +8,12 @@ use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use zweidraehte_commissioning::{
-    BatchSelection, Error as ClientError, KeyringExport, ManagementSources, MemoryReadOptions, ProgrammingObserver,
-    ProgrammingPolicy, ProjectCommissioningSession, ProjectInputRequest, ProjectOperation, ProjectOperationInputs,
-    ProjectProduct, ProjectProgramming, ProjectSetupRequirement, ProjectStatusCache, ProjectStatusInputs,
-    ProjectStatusRequest, ProjectSynchronization, ProjectTask, build_project_keyring,
+    BatchSelection, Error as ClientError, ManagementSources, MemoryReadOptions, ProgrammingObserver, ProgrammingPolicy,
+    ProjectCommissioningSession, ProjectInputRequest, ProjectOperation, ProjectOperationInputs, ProjectProduct,
+    ProjectProgramming, ProjectSetupRequirement, ProjectStatusCache, ProjectStatusInputs, ProjectStatusRequest,
+    ProjectSynchronization, ProjectTask,
 };
+use zweidraehte_project::{KeyringExport, build_project_keyring};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
@@ -1331,7 +1332,7 @@ fn project_tunnel_keyring(
         return Ok(None);
     }
 
-    zweidraehte_commissioning::project_keyring(store)
+    zweidraehte_project::project_keyring(store)
         .context("while attempting to take the secure tunnel's keys from the project")
         .map(Some)
 }

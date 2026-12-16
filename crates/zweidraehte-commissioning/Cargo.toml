@@ -11,7 +11,6 @@ serde = { workspace = true, features = ["std"] }
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-time = { version = "0.3.47", features = ["formatting"] }
 tokio = { version = "1", features = ["sync"] }
 zweidraehte-client = { version = "0.1.0", path = "../zweidraehte-client", features = ["download", "keyring"] }
 zweidraehte-download = { version = "0.1.0", path = "../zweidraehte-download", features = ["topology"] }
@@ -27,5 +26,8 @@ cli = ["zweidraehte-client/cli"]
 
 [dev-dependencies]
 tempfile = "=3.25.0"
+time = "0.3.47"
 tokio = { version = "1", features = ["test-util", "macros", "rt"] }
 zweidraehte-ets-files = { path = "../zweidraehte-ets-files", default-features = false, features = ["test-fixtures"] }
+# The keyring round-trip tests export what an import stored.
+zweidraehte-project = { path = "../zweidraehte-project", features = ["keyring"] }

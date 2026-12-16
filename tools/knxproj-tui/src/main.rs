@@ -230,7 +230,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tunnel_keyring = match (args.target.wants_keyring(), args.security.keyring_path()) {
         (false, _) => None,
         (true, Some(_)) => args.security.load_keyring()?,
-        (true, None) => Some(zweidraehte_commissioning::project_keyring(&ProjectStore::open(&args.file)?)?),
+        (true, None) => Some(zweidraehte_project::project_keyring(&ProjectStore::open(&args.file)?)?),
     };
 
     app.set_download_context(app::DownloadContext {

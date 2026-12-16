@@ -11,6 +11,9 @@ license.workspace = true
 default = ["storage"]
 syntax = ["dep:pest", "dep:pest_derive"]
 storage = ["syntax", "dep:fs4", "dep:getrandom", "dep:toml_edit", "dep:zweidraehte-fdsk-label"]
+# The project's credentials as an ETS keyring, for a tool to export them or
+# to open a secure tunnel with them without a `.knxkeys` file.
+keyring = ["storage", "dep:time", "dep:zweidraehte-ets-files", "zweidraehte-ets-files/knxkeys"]
 
 [dependencies]
 fs4 = { version = "1.1.0", optional = true }
@@ -21,7 +24,9 @@ serde = { workspace = true, features = ["derive", "std"] }
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+time = { version = "0.3.47", features = ["formatting"], optional = true }
 toml_edit = { version = "=0.25.11", features = ["serde"], optional = true }
+zweidraehte-ets-files = { version = "0.1.0", path = "../zweidraehte-ets-files", default-features = false, optional = true }
 zweidraehte-fdsk-label = { version = "0.1.0", path = "../zweidraehte-fdsk-label", default-features = false, optional = true }
 zweidraehte-proto = { path = "../zweidraehte-proto", features = ["std", "ip-secure-passwords"] }
 zweidraehte-util = { version = "0.1.0", path = "../zweidraehte-util", default-features = false, features = ["secrets"] }

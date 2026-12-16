@@ -42,10 +42,6 @@ pub enum Error {
     #[error("cannot import the keyring: {0}")]
     KeyringImport(ErrorDetail),
 
-    /// The project cannot be expressed in the ETS keyring format.
-    #[error("cannot export the keyring: {0}")]
-    KeyringExport(ErrorDetail),
-
     /// Recorded project state is insufficient for the requested operation.
     #[error("project state: {0}")]
     StateEvidence(ErrorDetail),

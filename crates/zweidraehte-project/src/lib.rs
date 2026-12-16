@@ -27,11 +27,15 @@ mod model;
 mod state;
 mod topology_input;
 
+#[cfg(feature = "keyring")]
+mod keyring;
 #[cfg(feature = "storage")]
 mod storage;
 #[cfg(feature = "syntax")]
 mod syntax;
 
+#[cfg(feature = "keyring")]
+pub use keyring::{KeyringExport, ProjectKeyringError, build_project_keyring, project_keyring};
 pub use keys::{
     KeyEncoding, KeyEpoch, KeyId, KeyKind, KeyMetadata, KeyOrigin, KeyRecord, KeyScope, KeyState, format_serial,
 };
