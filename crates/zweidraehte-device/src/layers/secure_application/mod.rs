@@ -23,7 +23,7 @@ use crate::{
     },
     objects::tables::{AssociationTable, HasAssociationTable},
     prelude::HasAddressTable,
-    state::{HasSecurityState, SecurityFailureType},
+    state::{HasPersistence, HasSecurityState, SecurityFailureType},
     storage::{SecureDeviceIdentity, SequenceNumberStorage, SiatAccess},
 };
 use zweidraehte_proto::access::{AccessContext, AccessSource, ClientRole, SecurityMode};
@@ -198,6 +198,36 @@ pub struct SecureApplicationLayer<
     /// `conformance` feature). Held here so both the tool-key and P2P
     /// sync-request handlers read from one place.
     pub(super) sync_rate_limit: embassy_time::Duration,
+    /// When a security failure last asked the router to flush the
+    /// failures log and the security report; see
+    /// [`FAILURE_LOG_FLUSH_HOLDOFF`].
+    pub(super) last_failure_log_flush: Cell<Option<embassy_time::Instant>>,
+}
+
+/// Minimum time between two flushes that security failures ask for.
+///
+/// 03/05/01 §6.3.9.2 lets the Security Failures Log live in volatile memory
+/// as long as it is saved at power-down and restored at power-up. No device
+/// here detects a power-down, so the log is persisted when it changes
+/// instead. Each flush appends to the configuration store, and anyone on the
+/// bus can provoke a failure with every frame they send, so a flush per
+/// failure would let a flood wear out the flash.
+///
+/// The first failure after a quiet period therefore flushes at once, which
+/// makes the Security Failure bit of the Security Report and the first
+/// logged frame durable. Later failures inside the hold-off only change the
+/// state; they reach the store with the next flush, whether a later failure
+/// or any other configuration change asks for it. A power cut can lose the
+/// failures of at most one hold-off window. One minute bounds a flood to one
+/// append per minute.
+// TODO: save the log on a power-down warning where a board can detect one;
+// the hold-off could then grow, or the per-change flush go away.
+pub(super) const FAILURE_LOG_FLUSH_HOLDOFF: embassy_time::Duration = embassy_time::Duration::from_secs(60);
+
+/// Whether a security failure at `now` asks for a flush, given when the last
+/// one did: the first ever does, and later ones once the hold-off passed.
+fn failure_log_flush_due(last: Option<embassy_time::Instant>, now: embassy_time::Instant) -> bool {
+    last.is_none_or(|last| now - last >= FAILURE_LOG_FLUSH_HOLDOFF)
 }
 
 impl<'a, D: StackDefinition, SEQ: SequenceNumberStorage + SiatAccess, P2P: P2pFeature>
@@ -231,6 +261,7 @@ impl<'a, D: StackDefinition, SEQ: SequenceNumberStorage + SiatAccess, P2P: P2pFe
             p2p_state: P2P::State::default(),
             last_sync_response: Cell::new(None),
             sync_rate_limit: p2p_feature::default_sync_rate_limit(),
+            last_failure_log_flush: Cell::new(None),
         }
     }
 
@@ -319,6 +350,15 @@ where
     fn log_security_failure_and_maybe_report(&self, failure_type: SecurityFailureType, source_addr: u16, frame: &[u8]) {
         let security_state = self.inner.state().extension_state();
         security_state.log_security_failure(failure_type, source_addr, frame);
+
+        // Both the log and the report's Security Failure bit must survive a
+        // power cycle; ask for a flush, at most once per hold-off.
+        let now = embassy_time::Instant::now();
+        if failure_log_flush_due(self.last_failure_log_flush.get(), now) {
+            self.last_failure_log_flush.set(Some(now));
+            self.inner.state().mark_dirty();
+        }
+
         if security_state.security_report_enabled() {
             let report = security_state.security_report();
             self.emit_security_report(report);
@@ -1118,6 +1158,23 @@ mod tests {
         store.fail_save = false;
         assert_eq!(save_receiving_sequence(&mut store, false, 0x1101, &sequence), Ok(()));
         assert_eq!(store.receiving, Some(sequence));
+    }
+
+    #[test]
+    fn security_failures_flush_at_most_once_per_holdoff() {
+        use embassy_time::{Duration, Instant};
+
+        let first = Instant::from_secs(1000);
+        assert!(failure_log_flush_due(None, first), "the first failure is persisted at once");
+        assert!(!failure_log_flush_due(Some(first), first + Duration::from_secs(1)), "a flood is held off");
+        assert!(
+            !failure_log_flush_due(Some(first), first + FAILURE_LOG_FLUSH_HOLDOFF - Duration::from_millis(1)),
+            "the whole window is held off"
+        );
+        assert!(
+            failure_log_flush_due(Some(first), first + FAILURE_LOG_FLUSH_HOLDOFF),
+            "the first failure after the window flushes again"
+        );
     }
 
     #[test]
