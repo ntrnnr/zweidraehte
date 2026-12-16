@@ -241,6 +241,40 @@ fn a_stored_value_wakes_the_application_layer() {
     assert!(context.app_wake.signaled(), "a stored value wakes the layer");
 }
 
+/// A group read gets one response, from the first object in association
+/// table order that may answer (03/03/07 §3.1.1). An object whose read flag
+/// is clear passes the read on to the next one.
+#[test]
+fn a_group_read_gets_one_response_from_the_first_object_that_may_answer() {
+    use crate::{
+        context::layer::LayerContext, layers::application::group_data::GroupDataProvider, objects::tables::TableMemory,
+    };
+    use zweidraehte_proto::messages::knx::Priority;
+
+    // Flags `0xdf` allow a read, `0xd7` clear the read flag (0x08).
+    // (flags of ASAP 1, flags of ASAP 2, responses)
+    for (first, second, responses) in [(0xdf, 0xdf, 1), (0xd7, 0xdf, 1), (0xd7, 0xd7, 0)] {
+        let stack = stack();
+        let state = stack.state();
+        // One group address, linked to `white` (ASAP 1) and `enabled`
+        // (ASAP 2).
+        state.adt().borrow_mut().write(0, &[0, 1, 0x10, 1]);
+        state.ast().borrow_mut().write(0, &[0, 2, 0, 1, 0, 1, 0, 1, 0, 2]);
+        state.cot().borrow_mut().write(0, &[0, 2, first, 7, second, 0]);
+        start_application(stack);
+        load_tables(stack);
+
+        let buffers = Box::leak(Box::new([[0u8; 128]; 4]));
+        // SAFETY: both manager and backing memory live for the whole test run.
+        let manager = Box::leak(Box::new(unsafe { BufferManager::new(buffers) }));
+        let context = LayerContext::<Definition>::new(manager.dyn_buffer_manager(), &());
+        let group = GroupDataProvider::new(state, &context);
+
+        group.deliver_read(1, Priority::Low);
+        assert_eq!(manager.dyn_buffer_manager().allocated_count(), responses, "flags {first:#04x}/{second:#04x}");
+    }
+}
+
 /// A full write takes its length from the downloaded CO table, which may
 /// disagree with what the object stores. Neither a longer nor a shorter
 /// coded size may reach the wire: the send fails on the object instead.

@@ -430,8 +430,15 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
         true
     }
 
-    /// Answer a group read on `tsap` from every associated object that may
-    /// respond, at `priority`.
+    /// Answer a group read on `tsap` at `priority`, from the first
+    /// associated object that may respond.
+    ///
+    /// The Application Layer specification (03/03/07 §3.1.1) informs the
+    /// associated objects in the order of the association table and allows
+    /// one read response only: an object after the one that answered "is
+    /// not informed if a read response is already obtained". An object
+    /// that may not answer (C or R clear, or a value that does not fit)
+    /// passes the read on to the next.
     pub(crate) fn deliver_read(&self, tsap: u16, priority: Priority) {
         if !D::application_status(self.state).is_operational() {
             debug!("AL GroupValueRead ignored: application configuration not operational");
@@ -545,6 +552,10 @@ impl<'a, D: StackDefinition> GroupDataProvider<'a, D> {
             if let Some(index) = <<D as StackDefinition>::CO as ComObjects>::Index::from_index(logical) {
                 self.lctx.publish_event(index, ComObjectEvent::Read);
             }
+
+            // One response per read: the objects after this one are not
+            // informed.
+            return;
         }
     }
 
