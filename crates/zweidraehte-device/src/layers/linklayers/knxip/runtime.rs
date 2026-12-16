@@ -68,8 +68,9 @@ pub struct KnxNetIp<
     pub(super) ind_tx: DynamicSender<'res, IndicationMessage<Buffer<'static>>>,
     /// Channel to send confirmations (transmission results) up to the network layer.
     pub(super) conf_tx: DynamicSender<'res, ConfirmationMessage<Buffer<'static>>>,
-    /// Queue of messages waiting to be retried after rate limiting.
-    pub(super) retry_queue: Vec<PendingRequest, MAX_RETRY_QUEUE_SIZE>,
+    /// Frames waiting for the routing rate limit, oldest first. Only the
+    /// oldest is retried; see `send_on_medium`.
+    pub(super) retry_queue: heapless::Deque<PendingRequest, MAX_RETRY_QUEUE_SIZE>,
     /// Tunnelled frames addressed to the device's own stack, waiting for
     /// room in `ind_tx`; see `deliver_tunnel_frame`.
     pub(super) local_tunnel_frames: <F::Tunneling as features::TunnelingFeature>::LocalFrames,

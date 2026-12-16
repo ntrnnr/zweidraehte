@@ -394,7 +394,7 @@ impl<
             remote_config_socket_indices,
             ind_tx,
             conf_tx,
-            retry_queue: Vec::new(),
+            retry_queue: heapless::Deque::new(),
             local_tunnel_frames: Default::default(),
             connection_manager,
             context,

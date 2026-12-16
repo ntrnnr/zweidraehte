@@ -150,7 +150,11 @@ where
         }
     }
 
-    /// Process expired retry requests.
+    /// Retry the frames the routing rate limit held back, oldest first.
+    ///
+    /// The medium keeps the order frames were sent in: only the oldest
+    /// waiting frame is retried, and the ones behind it wait until it is
+    /// sent or given up.
     ///
     /// Only the routing server supports outgoing requests (`on_request`).
     /// When routing is disabled (`NoRouting`), `supports_requests()` returns
@@ -166,61 +170,60 @@ where
         }
 
         let now = Instant::now();
-        let mut i = 0;
 
-        while i < self.retry_queue.len() {
-            if now >= self.retry_queue[i].retry_after {
-                let mut pending = self.retry_queue.swap_remove(i);
+        while self.retry_queue.front().is_some_and(|pending| now >= pending.retry_after) {
+            let mut pending = self.retry_queue.pop_front().expect("the queue has a front");
 
-                debug!("Retrying message (attempt {}/{})", pending.retry_count + 1, MAX_RETRY_ATTEMPTS);
+            debug!("Retrying message (attempt {}/{})", pending.retry_count + 1, MAX_RETRY_ATTEMPTS);
 
-                let (addr_buf, addr_count, tunnel_slots) = self.address_and_tunnel_snapshot();
-                let tunnel_ref = tunnel_slots.as_ref().map(|(len, v)| (*len, v.as_slice()));
+            let (addr_buf, addr_count, tunnel_slots) = self.address_and_tunnel_snapshot();
+            let tunnel_ref = tunnel_slots.as_ref().map(|(len, v)| (*len, v.as_slice()));
 
-                // Retries are outgoing routing frames, not replies to an
-                // incoming UDP packet, so no source socket is meaningful here.
-                let context = ServerContext::new(self.context, &addr_buf[..addr_count], tunnel_ref, 0);
+            // Retries are outgoing routing frames, not replies to an
+            // incoming UDP packet, so no source socket is meaningful here.
+            let context = ServerContext::new(self.context, &addr_buf[..addr_count], tunnel_ref, 0);
 
-                match F::Routing::on_request(&mut self.routing, &pending.message, &context).await {
-                    Ok(responses) => {
-                        for response in responses {
-                            response_channel.send(response).await;
-                        }
-
-                        self.frame_sent(pending.message, pending.origin, true, response_channel).await;
+            match F::Routing::on_request(&mut self.routing, &pending.message, &context).await {
+                Ok(responses) => {
+                    for response in responses {
+                        response_channel.send(response).await;
                     }
-                    Err(ServerError::Busy(wait_time)) => {
-                        pending.retry_count += 1;
 
-                        if pending.retry_count < MAX_RETRY_ATTEMPTS {
-                            pending.retry_after = Instant::now() + Duration::from_millis(wait_time as u64);
-                            debug!(
-                                "Still busy, requeuing (attempt {}/{}, wait {}ms)",
-                                pending.retry_count, MAX_RETRY_ATTEMPTS, wait_time
-                            );
-
-                            if self.retry_queue.push(pending).is_err() {
-                                error!("Retry queue full after swap_remove, dropping message");
-                            }
-                        } else {
-                            warn!("Max retry attempts reached, giving up on message");
-                            self.frame_sent(pending.message, pending.origin, false, response_channel).await;
-                        }
-                    }
-                    Err(e) => {
-                        error!("Server error during retry: {:?}", e);
-                        self.frame_sent(pending.message, pending.origin, false, response_channel).await;
-                    }
+                    self.frame_sent(pending.message, pending.origin, true, response_channel).await;
                 }
-            } else {
-                i += 1;
+                Err(ServerError::Busy(wait_time)) => {
+                    pending.retry_count += 1;
+
+                    if pending.retry_count < MAX_RETRY_ATTEMPTS {
+                        pending.retry_after = Instant::now() + Duration::from_millis(wait_time as u64);
+                        debug!(
+                            "Still busy, requeuing (attempt {}/{}, wait {}ms)",
+                            pending.retry_count, MAX_RETRY_ATTEMPTS, wait_time
+                        );
+
+                        // It goes back to the front, keeping its place, and
+                        // everything behind it keeps waiting.
+                        if self.retry_queue.push_front(pending).is_err() {
+                            error!("Retry queue full after pop_front, dropping message");
+                        }
+
+                        return;
+                    }
+
+                    warn!("Max retry attempts reached, giving up on message");
+                    self.frame_sent(pending.message, pending.origin, false, response_channel).await;
+                }
+                Err(e) => {
+                    error!("Server error during retry: {:?}", e);
+                    self.frame_sent(pending.message, pending.origin, false, response_channel).await;
+                }
             }
         }
     }
 
     /// Get the next retry time, if any messages are queued.
     pub(super) fn get_next_retry_time(&self) -> Option<Instant> {
-        self.retry_queue.iter().map(|r| r.retry_after).min()
+        self.retry_queue.front().map(|pending| pending.retry_after)
     }
 
     // ========================================================================
@@ -348,6 +351,15 @@ where
             return;
         }
 
+        // A frame may not overtake the ones the rate limit holds back: it
+        // waits behind them, and `process_retry_queue` sends it in turn.
+        if !self.retry_queue.is_empty() {
+            let pending = PendingRequest { message, origin, retry_after: Instant::now(), retry_count: 0 };
+            self.queue_for_retry(pending, response_channel).await;
+
+            return;
+        }
+
         let (addr_buf, addr_count, tunnel_slots) = self.address_and_tunnel_snapshot();
         let tunnel_ref = tunnel_slots.as_ref().map(|(len, v)| (*len, v.as_slice()));
 
@@ -366,21 +378,26 @@ where
             Err(ServerError::Busy(wait_time)) => {
                 let retry_after = Instant::now() + Duration::from_millis(wait_time as u64);
                 let pending = PendingRequest { message, origin, retry_after, retry_count: 0 };
-
-                match self.retry_queue.push(pending) {
-                    Ok(()) => {
-                        debug!("Queued message for retry in {}ms (queue size: {})", wait_time, self.retry_queue.len());
-                    }
-                    Err(pending) => {
-                        warn!("Retry queue full ({} messages), cannot queue message", MAX_RETRY_QUEUE_SIZE);
-                        self.frame_sent(pending.message, origin, false, response_channel).await;
-                    }
-                }
+                debug!("Queueing message for retry in {}ms", wait_time);
+                self.queue_for_retry(pending, response_channel).await;
             }
             Err(e) => {
                 error!("Server error sending request: {:?}", e);
                 self.frame_sent(message, origin, false, response_channel).await;
             }
+        }
+    }
+
+    /// Put a frame at the back of the retry queue, or give it up when the
+    /// queue is full.
+    async fn queue_for_retry(
+        &mut self,
+        pending: PendingRequest,
+        response_channel: &Channel<NoopRawMutex, PendingResponse, 16>,
+    ) {
+        if let Err(pending) = self.retry_queue.push_back(pending) {
+            warn!("Retry queue full ({} messages), cannot queue message", MAX_RETRY_QUEUE_SIZE);
+            self.frame_sent(pending.message, pending.origin, false, response_channel).await;
         }
     }
 
