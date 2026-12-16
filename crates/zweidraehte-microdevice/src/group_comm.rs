@@ -15,6 +15,7 @@
 //! halted or unloaded device neither updates objects nor answers
 //! reads, which is exactly the state ETS relies on during a download.
 
+use zweidraehte_proto::access::SecurityMode;
 use zweidraehte_proto::com_object::{ComObjectFlags, ComObjectType};
 use zweidraehte_proto::security::{GoSecurityFlags, go_flags_accept};
 
@@ -154,7 +155,7 @@ impl<F: MicroDeviceFamily, const FRAME_CAP: usize, SEC: SecurityModule> Microdev
             if let Some(required) = SEC::group_security_flags(&self.sec, go_index)
                 && !go_flags_accept([Some(required)], received_security)
             {
-                if request.access.security != zweidraehte_proto::access::SecurityMode::Plain {
+                if request.access.security != SecurityMode::Plain {
                     SEC::log_access_failure(&self.sec, request.access.source_addr, view.frame);
                 }
                 return;

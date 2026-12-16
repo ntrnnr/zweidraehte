@@ -595,7 +595,7 @@ pub trait HasCommObjects {
 /// Layer reads the stamp at outbox drain and applies the §5.5.3.x decision
 /// tree (03/03/07) — encrypt with the appropriate key, or send plaintext.
 ///
-/// All methods default to [`RequiredSecurity::Plain`](zweidraehte_proto::messages::knx::RequiredSecurity::Plain). Insecure device
+/// All methods default to [`RequiredSecurity::Plain`](RequiredSecurity::Plain). Insecure device
 /// states satisfy the trait with an empty `impl` block:
 ///
 /// ```ignore
@@ -613,7 +613,7 @@ pub trait HasCommObjects {
 /// The trait deliberately exposes no Security IO types so the plain
 /// Application Layer compiles without any `HasSecurityState` bound.
 ///
-/// [`RequiredSecurity`]: zweidraehte_proto::messages::knx::RequiredSecurity
+/// [`RequiredSecurity`]: RequiredSecurity
 pub trait HasGoSecurityView {
     /// The `PID_GO_SECURITY_FLAGS` entry of the group object at wire
     /// ASAP `asap`, or `None` when the table has no entry for it.
@@ -654,8 +654,8 @@ pub trait HasGoSecurityView {
     /// Per 03/03/07 §5.5.3.x: if the peer has an entry in the P2P Key
     /// Table, the spec mandates Auth+Conf (the table holds a single key
     /// without auth/conf granularity). Absent → plaintext.
-    fn required_security_for_p2p(&self, _peer_ia: u16) -> zweidraehte_proto::messages::knx::RequiredSecurity {
-        zweidraehte_proto::messages::knx::RequiredSecurity::Plain
+    fn required_security_for_p2p(&self, _peer_ia: u16) -> RequiredSecurity {
+        RequiredSecurity::Plain
     }
 
     /// Required security for a broadcast / system-broadcast send.
@@ -669,9 +669,9 @@ pub trait HasGoSecurityView {
     /// `.with_required_security(ind.required_security())` when the
     /// destination is broadcast (which precludes `respond_to`).
     ///
-    /// [`RequiredSecurity::Plain`]: zweidraehte_proto::messages::knx::RequiredSecurity::Plain
-    fn required_security_for_broadcast(&self) -> zweidraehte_proto::messages::knx::RequiredSecurity {
-        zweidraehte_proto::messages::knx::RequiredSecurity::Plain
+    /// [`RequiredSecurity::Plain`]: RequiredSecurity::Plain
+    fn required_security_for_broadcast(&self) -> RequiredSecurity {
+        RequiredSecurity::Plain
     }
 
     /// Required security for spontaneous tool-key-encrypted send.
@@ -679,8 +679,8 @@ pub trait HasGoSecurityView {
     /// Tool access uses the configured Tool Key. When security mode is
     /// enabled the spec mandates Auth+Conf for tool-channel traffic; in
     /// factory state the tool key is zero and traffic is plain.
-    fn required_security_for_tool_access(&self) -> zweidraehte_proto::messages::knx::RequiredSecurity {
-        zweidraehte_proto::messages::knx::RequiredSecurity::Plain
+    fn required_security_for_tool_access(&self) -> RequiredSecurity {
+        RequiredSecurity::Plain
     }
 }
 

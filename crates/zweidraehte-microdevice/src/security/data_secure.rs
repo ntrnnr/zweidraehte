@@ -19,11 +19,13 @@ use zweidraehte_proto::messages::apdu::load_control::{LoadAction, LoadState, loa
 use zweidraehte_proto::messages::apdu::property_ext::PropertyReturnCode;
 use zweidraehte_proto::messages::apdu::restart::EraseCode;
 use zweidraehte_proto::messages::apdu::secure::{self, SecureApduMut, SecureApduRef, SyncReqRef};
-use zweidraehte_proto::messages::knx::{AddressType, KnxMessageBuffer};
+use zweidraehte_proto::messages::knx::{AddressType, ApciCode, KnxMessageBuffer};
 use zweidraehte_proto::pid;
 use zweidraehte_proto::properties::{PropertyAccess, PropertyDescriptor};
 use zweidraehte_proto::security::{
-    FunctionPropertyAnswer, GoSecurityFlags, SecurityConfig, SecurityFailureType, SecurityState, SecurityTable,
+    FunctionPropertyAnswer, GoSecurityFlags, SEQ6_MAX, SecurityConfig, SecurityFailureType, SecurityState,
+    SecurityTable, SeqVerdict, check_receiving_seq, erase_seq_on_factory_reset, reserve_next_seq_nr, seq6_to_u64,
+    u64_to_seq6,
 };
 
 use crate::family::{PropertyBacking, PropertySpec};
@@ -457,22 +459,20 @@ fn process_sync_request<S: MicroSecurityResources, const GRP: usize, const GO: u
     let Ok(stored) = state.seq.load_tool_receiving_seq() else {
         return SalResult::Dropped;
     };
-    let stored_value = stored.map(|seq| zweidraehte_proto::security::seq6_to_u64(&seq)).unwrap_or(0);
-    let received_value = zweidraehte_proto::security::seq6_to_u64(&seq_nr_local_received);
+    let stored_value = stored.map(|seq| seq6_to_u64(&seq)).unwrap_or(0);
+    let received_value = seq6_to_u64(&seq_nr_local_received);
     let received_predecessor = received_value.saturating_sub(1);
     let new_stored = stored_value.max(received_predecessor);
-    if new_stored != stored_value
-        && state.seq.save_tool_receiving_seq(&zweidraehte_proto::security::u64_to_seq6(new_stored)).is_err()
-    {
+    if new_stored != stored_value && state.seq.save_tool_receiving_seq(&u64_to_seq6(new_stored)).is_err() {
         return SalResult::Dropped;
     }
     let Some(response_local_value) = new_stored.checked_add(1) else {
         return SalResult::Dropped;
     };
-    if response_local_value > zweidraehte_proto::security::SEQ6_MAX {
+    if response_local_value > SEQ6_MAX {
         return SalResult::Dropped;
     }
-    let response_local = zweidraehte_proto::security::u64_to_seq6(response_local_value);
+    let response_local = u64_to_seq6(response_local_value);
     let Ok(response_remote) = state.seq.load_sending_seq() else {
         return SalResult::Dropped;
     };
@@ -709,9 +709,7 @@ impl<S: MicroSecurityResources + 'static, const GRP: usize, const GO: usize, P: 
             return SalResult::Passthrough;
         }
         let apci10 = (((buf[6] & 0x03) as u16) << 8) | buf[7] as u16;
-        if zweidraehte_proto::messages::knx::ApciCode::from_wire10(apci10)
-            != zweidraehte_proto::messages::knx::ApciCode::SecureService
-        {
+        if ApciCode::from_wire10(apci10) != ApciCode::SecureService {
             return SalResult::Passthrough;
         }
 
@@ -808,10 +806,10 @@ impl<S: MicroSecurityResources + 'static, const GRP: usize, const GO: usize, P: 
                 Err(_) => return SalResult::Dropped,
             }
         };
-        match zweidraehte_proto::security::check_receiving_seq(&seq_nr, stored) {
-            zweidraehte_proto::security::SeqVerdict::Accept => {}
-            zweidraehte_proto::security::SeqVerdict::Retransmission => return SalResult::Dropped,
-            zweidraehte_proto::security::SeqVerdict::Replay | zweidraehte_proto::security::SeqVerdict::Invalid => {
+        match check_receiving_seq(&seq_nr, stored) {
+            SeqVerdict::Accept => {}
+            SeqVerdict::Retransmission => return SalResult::Dropped,
+            SeqVerdict::Replay | SeqVerdict::Invalid => {
                 log_failure(state, SecurityFailureType::SeqNrError, src, &buf[..*len]);
                 return SalResult::Dropped;
             }
@@ -876,7 +874,7 @@ impl<S: MicroSecurityResources + 'static, const GRP: usize, const GO: usize, P: 
         }
         let (key, seq_nr) = match reply.key {
             ReplyKey::Live => {
-                let Some(sequence) = zweidraehte_proto::security::reserve_next_seq_nr(&mut state.seq) else {
+                let Some(sequence) = reserve_next_seq_nr(&mut state.seq) else {
                     return false;
                 };
                 let tool_key = state.security.tool_key();
@@ -938,7 +936,7 @@ impl<S: MicroSecurityResources + 'static, const GRP: usize, const GO: usize, P: 
         let Some(key) = state.security.group_key_for_index(group_key_index) else {
             return false;
         };
-        let Some(seq_nr) = zweidraehte_proto::security::reserve_next_seq_nr(&mut state.seq) else {
+        let Some(seq_nr) = reserve_next_seq_nr(&mut state.seq) else {
             return false;
         };
         let scf_byte = SecurityControlField {
@@ -977,7 +975,7 @@ impl<S: MicroSecurityResources + 'static, const GRP: usize, const GO: usize, P: 
                 let tool_key = state.security.tool_key();
                 if tool_key == [0; 16] { state.fdsk } else { tool_key }
             };
-            let Some(sequence) = zweidraehte_proto::security::reserve_next_seq_nr(&mut state.seq) else {
+            let Some(sequence) = reserve_next_seq_nr(&mut state.seq) else {
                 return false;
             };
             // A secured response is the last telegram in the old security
@@ -988,9 +986,7 @@ impl<S: MicroSecurityResources + 'static, const GRP: usize, const GO: usize, P: 
             // reservation and therefore legitimately has no reply context.
             reply.key = ReplyKey::Prepared { key, sequence };
         }
-        if state.seq.siat_clear().is_err()
-            || !zweidraehte_proto::security::erase_seq_on_factory_reset(&mut state.seq, code)
-        {
+        if state.seq.siat_clear().is_err() || !erase_seq_on_factory_reset(&mut state.seq, code) {
             return false;
         }
 

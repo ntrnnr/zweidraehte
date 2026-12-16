@@ -36,12 +36,13 @@ use crate::service::ServiceCtx;
 use crate::timing::time_divisor;
 use crate::{DiagnosticsView, HasSecurityMode, StackDefinition, StackState};
 use zweidraehte_proto::access::AccessPolicy;
+use zweidraehte_proto::address::GroupAddress;
 use zweidraehte_proto::dpt::{InterfaceObjectType, PDT_Function, PDT_UnsignedChar, PDT_UnsignedInt};
 use zweidraehte_proto::messages::apdu::go_diagnostics::{
     GoConfigResponse, GoDiagReturnCode, GoStatusValueResponse, OperationModeResponse,
 };
 use zweidraehte_proto::messages::apdu::property_ext::PropertyReturnCode;
-use zweidraehte_proto::messages::knx::{ApciCode, Priority, RequiredSecurity};
+use zweidraehte_proto::messages::knx::{ApciCode, Priority, RequiredSecurity, offsets};
 use zweidraehte_proto::security::{GoSecurityFlags, go_diagnostics_accept, go_flags_accept};
 
 // ============================================================================
@@ -657,7 +658,7 @@ impl<'a> DiagnosticsAugment<'a> {
         };
 
         // Validate that the GA exists in the device's address table.
-        let ga = zweidraehte_proto::address::GroupAddress([data[3], data[4]]);
+        let ga = GroupAddress([data[3], data[4]]);
         let Some(tsap) = ctx.state.adt().borrow().tsap(ga) else {
             return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x01]);
         };
@@ -679,7 +680,7 @@ impl<'a> DiagnosticsAugment<'a> {
         // at offset `MSG_APDU`, so the largest permissible length is
         // `budget - MSG_APDU`.
         let budget = ctx.effective_apdu_budget();
-        let max_value_len = budget.saturating_sub(zweidraehte_proto::messages::knx::offsets::MSG_APDU);
+        let max_value_len = budget.saturating_sub(offsets::MSG_APDU);
         if value.len() > max_value_len {
             warn!(
                 "GO diag: direct-write value too large for APDU budget (value_len={}, max={})",
@@ -816,7 +817,7 @@ impl<'a> DiagnosticsAugment<'a> {
         };
 
         // Validate that the GA exists in the device's address table.
-        let ga = zweidraehte_proto::address::GroupAddress([data[3], data[4]]);
+        let ga = GroupAddress([data[3], data[4]]);
         let Some(tsap) = ctx.state.adt().borrow().tsap(ga) else {
             return FunctionPropertyResult::with_code(PropertyReturnCode::DataVoid, &[0x03]);
         };

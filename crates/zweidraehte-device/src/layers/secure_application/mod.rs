@@ -33,7 +33,7 @@ use zweidraehte_proto::messages::{
     },
     buffers::MessageBuffer,
     builder::{ConfirmationExt, MessageBuilder},
-    knx::{ApciCode, DestinationAddress, KnxMessageBuffer, Priority, ServiceType, offsets},
+    knx::{ApciCode, DestinationAddress, KnxMessageBuffer, Priority, RequiredSecurity, ServiceType, offsets},
 };
 use zweidraehte_proto::security::{self, GoSecurityFlags, SeqVerdict, policy};
 
@@ -398,7 +398,7 @@ where
             Priority::Alarm,
             DestinationAddress::Group(GroupAddress::from_bytes(&[0x00, 0x00])),
         )
-        .with_required_security(zweidraehte_proto::messages::knx::RequiredSecurity::Plain)
+        .with_required_security(RequiredSecurity::Plain)
         .with_application(ApciCode::NetworkParameterInfoReport)
         .with_data(|buf| {
             NetworkParameterInfoReport::write(buf, SECURITY_IO_TYPE, PID_SECURITY_REPORT, &payload);
@@ -686,11 +686,7 @@ where
         // tool-key rotation handled implicitly because the read of
         // `tool_key()` is post-`set_tool_key`. `outgoing_tl_seq` is
         // already set on `msg` by the TL for connected indications.
-        let stamp_level = if scf.confidentiality {
-            zweidraehte_proto::messages::knx::RequiredSecurity::AuthConf
-        } else {
-            zweidraehte_proto::messages::knx::RequiredSecurity::Auth
-        };
+        let stamp_level = if scf.confidentiality { RequiredSecurity::AuthConf } else { RequiredSecurity::Auth };
         msg.set_required_security(stamp_level);
         msg.set_tool_access_required(scf.tool_access);
         // `key` / `scf_byte` / `outgoing_tl_seq` are now reconstructed at
@@ -813,8 +809,6 @@ where
     /// Confirmations and frames the secure layer never wraps return
     /// unchanged.
     fn try_encrypt_outgoing(&self, msg: KnxMessageBuffer<Buffer<'static>>) -> OutgoingSecurityResult {
-        use zweidraehte_proto::messages::knx::RequiredSecurity;
-
         // Only ever encrypt downward indications. Confirmations come back
         // up the stack as plaintext metadata; never touch them.
         let st = msg.service_type();
@@ -869,7 +863,6 @@ where
     /// unchanged plaintext would be a security downgrade.
     fn encrypt_spontaneous(&self, mut msg: KnxMessageBuffer<Buffer<'static>>) -> OutgoingSecurityResult {
         use zweidraehte_proto::crypto::scf::{SecureServiceType, SecurityControlField};
-        use zweidraehte_proto::messages::knx::RequiredSecurity;
 
         let st = msg.service_type();
         let level = msg.required_security();

@@ -53,8 +53,12 @@ pub use augment::SecurityAugment;
 // (PIDs 93/97 use the same SecurityTable count semantics). That augment
 // lives under `bcus::system_b::extensions::ip`, so the visibility is
 // crate-wide rather than scoped to one module subtree.
+#[cfg(feature = "knxip")]
+use crate::ip::HasAdditionalIas;
 #[cfg(feature = "ip-secure")]
 pub(crate) use augment::{read_table_with_count_probe, write_security_table};
+#[cfg(feature = "knxip")]
+use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::messages::knx::RequiredSecurity;
 use zweidraehte_proto::security::GoSecurityFlags;
 
@@ -240,14 +244,14 @@ forward_to_field! {
 }
 
 #[cfg(feature = "knxip")]
-impl<Inner: ExtensionState + crate::ip::HasAdditionalIas, const GRP: usize, const P2P: usize, const GO: usize>
-    crate::ip::HasAdditionalIas for SecureExtensionState<Inner, GRP, P2P, GO>
+impl<Inner: ExtensionState + HasAdditionalIas, const GRP: usize, const P2P: usize, const GO: usize> HasAdditionalIas
+    for SecureExtensionState<Inner, GRP, P2P, GO>
 {
-    fn write_additional_ias_into(&self, buf: &mut [zweidraehte_proto::address::IndividualAddress]) -> usize {
+    fn write_additional_ias_into(&self, buf: &mut [IndividualAddress]) -> usize {
         self.inner.write_additional_ias_into(buf)
     }
 
-    fn additional_ia_is_assigned(&self, addr: zweidraehte_proto::address::IndividualAddress) -> bool {
+    fn additional_ia_is_assigned(&self, addr: IndividualAddress) -> bool {
         self.inner.additional_ia_is_assigned(addr)
     }
 }

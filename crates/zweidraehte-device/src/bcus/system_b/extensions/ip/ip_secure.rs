@@ -34,7 +34,9 @@ use zweidraehte_proto::dpt::{
     InterfaceObjectType, PDT_Function, PDT_Generic02, PDT_Generic16, PDT_Scaling, PDT_UnsignedInt,
 };
 use zweidraehte_proto::messages::apdu::property_ext::PropertyReturnCode;
+use zweidraehte_proto::messages::knx::RequiredSecurity;
 use zweidraehte_proto::messages::knxip::substructs::ServiceFamily;
+use zweidraehte_proto::properties::PropertyDescriptor;
 use zweidraehte_proto::security::GoSecurityFlags;
 
 /// PBKDF2 hash of the empty password (§2.3.1.4.3) — the ex-factory
@@ -607,7 +609,7 @@ impl<'a, const MAX_PW: usize, const MAX_TU: usize> IpSecureAugment<'a, MAX_PW, M
         &self,
         _object_type: InterfaceObjectType,
         _prop_id: u16,
-    ) -> Option<zweidraehte_proto::properties::PropertyDescriptor> {
+    ) -> Option<PropertyDescriptor> {
         None
     }
 
@@ -787,9 +789,9 @@ forward_to_field! {
         for IpSecureInterfaceExtension<N, CAPS, MAX_PW, MAX_TU>
     {
         get fn go_security_flags(&self, asap: u16) -> Option<GoSecurityFlags>;
-        get fn required_security_for_p2p(&self, peer_ia: u16) -> zweidraehte_proto::messages::knx::RequiredSecurity;
-        get fn required_security_for_broadcast(&self) -> zweidraehte_proto::messages::knx::RequiredSecurity;
-        get fn required_security_for_tool_access(&self) -> zweidraehte_proto::messages::knx::RequiredSecurity;
+        get fn required_security_for_p2p(&self, peer_ia: u16) -> RequiredSecurity;
+        get fn required_security_for_broadcast(&self) -> RequiredSecurity;
+        get fn required_security_for_tool_access(&self) -> RequiredSecurity;
     } => self.ip
 }
 

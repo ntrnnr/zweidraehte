@@ -34,6 +34,7 @@ use crate::{
     restart::EraseCode,
 };
 use zweidraehte_proto::address::IndividualAddress;
+use zweidraehte_proto::messages::knx::RequiredSecurity;
 use zweidraehte_proto::security::GoSecurityFlags;
 use zweidraehte_proto::{AccessContext, HasConnectionAuth};
 
@@ -755,15 +756,15 @@ impl<
         self.extension_state.go_security_flags(asap.checked_sub(D::FIRST_ASAP)?)
     }
 
-    fn required_security_for_p2p(&self, peer_ia: u16) -> zweidraehte_proto::messages::knx::RequiredSecurity {
+    fn required_security_for_p2p(&self, peer_ia: u16) -> RequiredSecurity {
         self.extension_state.required_security_for_p2p(peer_ia)
     }
 
-    fn required_security_for_broadcast(&self) -> zweidraehte_proto::messages::knx::RequiredSecurity {
+    fn required_security_for_broadcast(&self) -> RequiredSecurity {
         self.extension_state.required_security_for_broadcast()
     }
 
-    fn required_security_for_tool_access(&self) -> zweidraehte_proto::messages::knx::RequiredSecurity {
+    fn required_security_for_tool_access(&self) -> RequiredSecurity {
         self.extension_state.required_security_for_tool_access()
     }
 }
