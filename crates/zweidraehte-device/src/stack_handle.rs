@@ -228,7 +228,8 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
         &self,
         asap: <<D as StackDefinition>::CO as ComObjects>::Index,
     ) -> Result<(), UpdateObjectError> {
-        self.write_object_by_asap(asap.index())
+        // The typed index is logical; the `_by_asap` form takes the wire ASAP.
+        self.write_object_by_asap(asap.index() + D::FIRST_ASAP)
     }
 
     /// Send a write request for a communication object by wire ASAP.
@@ -264,7 +265,8 @@ impl<'d, D: StackDefinition> Stack<'d, D> {
     /// * `Ok(())` - The read request was accepted
     /// * `Err(ReadObjectError::Busy)` - The object is already transmitting
     pub fn read_object(&self, asap: <<D as StackDefinition>::CO as ComObjects>::Index) -> Result<(), ReadObjectError> {
-        self.read_object_by_asap(asap.index())
+        // The typed index is logical; the `_by_asap` form takes the wire ASAP.
+        self.read_object_by_asap(asap.index() + D::FIRST_ASAP)
     }
 
     /// Send a read request for a communication object by wire ASAP.

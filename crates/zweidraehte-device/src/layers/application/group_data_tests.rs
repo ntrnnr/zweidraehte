@@ -568,6 +568,15 @@ fn stack_requests_are_flags_that_coalesce() {
     assert!(stack.update_object(white, DPT_Scaling::from(30)).is_err(), "an object on the bus is busy");
     assert!(stack.read_object(white).is_err(), "an object on the bus is busy");
 
+    // The typed requests reach the object they name, here on System B
+    // where the first wire ASAP is 1 and the typed index 0.
+    stack.objects().borrow_mut().white.status = ComObjectStatus::IdleOk;
+    stack.read_object(white).expect("an idle object accepts a read");
+    assert_eq!(stack.objects().borrow().white.status, ComObjectStatus::ReadQueued);
+    stack.objects().borrow_mut().white.status = ComObjectStatus::IdleOk;
+    stack.write_object(white).expect("an idle object accepts a write");
+    assert_eq!(stack.objects().borrow().white.status, ComObjectStatus::WriteRequest);
+
     let options = SyncOptions::default();
     stack.initiate_sync(0x1101, options).expect("the slot is free");
     assert_eq!(stack.initiate_sync(0x1102, options), Err(SyncError::Pending));
