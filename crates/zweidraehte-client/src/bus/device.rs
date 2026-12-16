@@ -417,8 +417,8 @@ impl DeviceConnection {
 
     /// Read a property's description by property ID.
     ///
-    /// A negative response zeroes the type, element count and access levels;
-    /// see [`PropertyDescription::is_absent`].
+    /// A negative response zeroes the type and element count; see
+    /// [`PropertyDescription::is_absent`].
     ///
     /// There is deliberately no corresponding write API: 03/03/07 defines
     /// only `A_PropertyDescription_Read/Response`. Load-control descriptor

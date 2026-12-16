@@ -124,9 +124,16 @@ pub struct PropertyDescription {
 
 impl PropertyDescription {
     /// A negative response: the device does not describe this property.
-    /// Both services zero the type, element count and access levels.
+    ///
+    /// 03/03/07 has both description services zero the write enable, type,
+    /// element count and access fields. Devices in the field fill the access
+    /// octet anyway: an MDT TAL5502 (mask 0705h) answers access `FF`, a
+    /// Merten device with mask 0020h `30`. The decision therefore rests on
+    /// the type and the element count alone. Type 0 is `PDT_CONTROL`, but a
+    /// property that exists has room for at least one element, so a zero
+    /// count with it marks the negative response.
     pub fn is_absent(&self) -> bool {
-        self.pdt == 0 && self.max_elements == 0 && self.read_access == 0 && self.write_access == 0
+        self.pdt == 0 && self.max_elements == 0
     }
 
     pub(super) fn from_extended(description: PropertyExtDescription) -> Self {
@@ -293,4 +300,24 @@ fn management_wire_length_retains_the_final_representable_octet() {
         validate_apdu_length(boundary, secure).expect("final representable NPDU length");
         assert!(validate_apdu_length(boundary + 1, secure).is_err());
     }
+}
+
+/// A negative description response is recognised by its zero type and
+/// element count, whatever the device puts in the access octet; a
+/// `PDT_CONTROL` property with room for an element is not negative.
+#[cfg(test)]
+#[test]
+fn a_negative_description_ignores_the_access_octet() {
+    // obj_idx, prop_id, prop_idx, type, max_elems (2), access after the APCI.
+    let response = |type_byte: u8, max_elements: u16, access: u8| {
+        let mut buf = vec![0u8; offsets::MSG_APCI];
+        let [high, low] = max_elements.to_be_bytes();
+        buf.extend_from_slice(&[0x03, 0xD9, 0, 5, 0, type_byte, high, low, access]);
+        PropertyDescription::parse(&buf).expect("the response is long enough")
+    };
+
+    for access in [0x00, 0xFF, 0x30] {
+        assert!(response(0x00, 0, access).is_absent(), "access {access:02X}");
+    }
+    assert!(!response(0x80, 1, 0x32).is_absent(), "a writable PDT_CONTROL property exists");
 }
