@@ -391,6 +391,10 @@ impl<const MASK: u16, P: MemoryAccessPolicy> MicroDeviceFamily for Bcu2Family<MA
     fn special_byte_write(addr: u16, value: u8, eeprom: &mut [u8], _mgmt: &mut ManagementState) -> bool {
         crate::families::option_reg_write(addr, value, Self::EEPROM_BASE, offsets::OPTION_REG, eeprom)
     }
+    fn memory_write_protected(addr: u16, len: usize, eeprom: &[u8]) -> bool {
+        // EEPROT: 09/04/01 §5.1.2.12.5, Figure 21.
+        crate::families::option_reg_protects(addr, len, 0x0300..=0x04DF, offsets::OPTION_REG, eeprom)
+    }
 
     fn property_read_hook(
         obj: u8,

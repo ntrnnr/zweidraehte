@@ -26,6 +26,38 @@ pub struct CoDescriptor {
     pub value_type: u8,
 }
 
+/// Whether the option register's write protection refuses a write of
+/// `len` octets at `addr`.
+///
+/// Bit 1 of the option register guards a block of EEPROM: BCU1's EE1P
+/// 0120h–01FFh (09/04/01 §3.1.10.3.2), BCU2's EEPROT 0300h–04DFh
+/// (§5.1.2.12.5, Figure 21), each writable while the bit is 1. The bit is
+/// read as a tool sees the register, after the inversion: both clauses ask
+/// for the register to be FFh, a BCU2 that has been through initialisation
+/// mode is set to FFh (§4.1.10.3.3), and a BCU2 on the bench presents FFh
+/// while accepting downloads into the guarded block. Read before the
+/// inversion, FFh would leave that block protected on every device.
+///
+/// A write that only partly reaches into the block is refused whole, as
+/// the access-level check refuses a write that crosses a region boundary.
+pub(crate) fn option_reg_protects(
+    addr: u16,
+    len: usize,
+    guarded: core::ops::RangeInclusive<u16>,
+    offset: usize,
+    eeprom: &[u8],
+) -> bool {
+    const PROTECTION_BIT: u8 = 0x02;
+
+    let visible = !eeprom[offset];
+    if visible & PROTECTION_BIT != 0 || len == 0 {
+        return false;
+    }
+    let first = u32::from(addr);
+    let last = first + len as u32 - 1;
+    first <= u32::from(*guarded.end()) && last >= u32::from(*guarded.start())
+}
+
 /// Read the option register through the BCU's bit inversion: the
 /// hardware stores the complement of what the bus sees, so a
 /// factory-erased cell reads FFh. Shared by the BCU1 and BCU2

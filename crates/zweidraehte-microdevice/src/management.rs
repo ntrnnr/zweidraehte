@@ -491,7 +491,8 @@ impl<F: MicroDeviceFamily, const FRAME_CAP: usize, SEC: SecurityModule> Microdev
             operation,
             access.access_level,
             F::AUTH_LEVELS as u8,
-        ) {
+        ) || F::memory_write_protected(addr, data.len(), self.eeprom.as_ref())
+        {
             return if self.mgmt.verify_mode() {
                 Self::memory_response(&payload[..2], 0, &[])
             } else {
@@ -558,7 +559,7 @@ impl<F: MicroDeviceFamily, const FRAME_CAP: usize, SEC: SecurityModule> Microdev
             MemoryOperation::Write,
             access.access_level,
             F::AUTH_LEVELS as u8,
-        );
+        ) && !F::memory_write_protected(request.address, count, self.eeprom.as_ref());
         let secure_allowed = SEC::memory_access_allowed(
             &self.sec,
             access,
@@ -692,6 +693,7 @@ impl<F: MicroDeviceFamily, const FRAME_CAP: usize, SEC: SecurityModule> Microdev
                 access.access_level,
                 F::AUTH_LEVELS as u8,
             )
+            || F::memory_write_protected(request.address_low, request.data.len(), self.eeprom.as_ref())
         {
             return self.user_memory_write_error(request.addr_ext, request.address_low);
         }

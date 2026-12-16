@@ -105,6 +105,11 @@ impl MicroDeviceFamily for Bcu1Family {
         crate::families::option_reg_read(addr, Self::EEPROM_BASE, offsets::OPTION_REG, eeprom)
     }
 
+    fn memory_write_protected(addr: u16, len: usize, eeprom: &[u8]) -> bool {
+        // EE1P: 09/04/01 §3.1.10.3.2.
+        crate::families::option_reg_protects(addr, len, 0x0120..=0x01FF, offsets::OPTION_REG, eeprom)
+    }
+
     /// Beyond the option-register inversion, this is where the BCU's
     /// checksum duty lives: 09_04_01 §3.1.10.3.7 — "each time a value
     /// is written to this area the checksum shall be automatically

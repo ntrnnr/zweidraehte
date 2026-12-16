@@ -140,6 +140,26 @@ fn option_reg_reads_inverted() {
     assert_eq!(apdu(&rsp)[4], 0xFF);
 }
 
+/// EE1P, bit 1 of the option register as the bus sees it, guards
+/// 0120h–01FFh while it is 0 (09/04/01 §3.1.10.3.2). BCU1 has no Verify
+/// Mode, so a refused write shows only in the read-back.
+#[test]
+fn ee1p_guards_the_checked_eeprom() {
+    let mut dev = device();
+    connect(&mut dev);
+
+    exchange(&mut dev, 0, ApciCode::MemoryWrite, 1, &[0x01, 0x00, 0xFD], 0);
+    exchange(&mut dev, 1, ApciCode::MemoryWrite, 1, &[0x01, 0x80, 0x42], 0);
+    exchange(&mut dev, 2, ApciCode::UserMemoryWrite, 0, &[1, 0x01, 0x81, 0x42], 0);
+    let rsp = exchange(&mut dev, 3, ApciCode::MemoryRead, 2, &[0x01, 0x80], 0).expect("answered");
+    assert_eq!(&apdu(&rsp)[4..], &[0x00, 0x00], "both write services are refused");
+
+    exchange(&mut dev, 4, ApciCode::MemoryWrite, 1, &[0x01, 0x00, 0xFF], 0);
+    exchange(&mut dev, 5, ApciCode::MemoryWrite, 1, &[0x01, 0x80, 0x42], 0);
+    let rsp = exchange(&mut dev, 6, ApciCode::MemoryRead, 1, &[0x01, 0x80], 0).expect("answered");
+    assert_eq!(apdu(&rsp)[4], 0x42, "setting EE1P again lifts the protection");
+}
+
 #[test]
 fn memory_write_lands_and_the_device_maintains_ee_exor() {
     let mut dev = device();

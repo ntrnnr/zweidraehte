@@ -10,9 +10,22 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 
 use super::bcu1_stack;
 
+/// The EEPROM image as a tool writes it over the bus.
+///
+/// The device stores the option register (the first octet, 0100h) as the
+/// complement of what the bus sees. A product carries the bus view, which
+/// 09/04/01 §3.1.10.3.2 asks to be FFh; the stored octet written as is
+/// would clear EE1P and protect 0120h–01FFh before the rest of the image
+/// arrives.
+fn tool_image(stored: &[u8]) -> Vec<u8> {
+    let mut image = stored.to_vec();
+    image[0] = !image[0];
+    image
+}
+
 pub fn generate_mtxml() -> String {
     let definition = bcu1_stack::definition();
-    let data = BASE64.encode(definition.build_eeprom());
+    let data = BASE64.encode(tool_image(&definition.build_eeprom()));
     // EE_EXOR is recomputed by the device after EEPROM changes. It is not
     // application-owned data, and the native procedure deliberately omits it.
     let mut owned = [0xff; 256];
@@ -55,7 +68,9 @@ mod tests {
         assert_eq!(product.address_table_offset(), definition.addr_table_offset() as u32);
         assert_eq!(product.association_table_offset(), definition.assoc_table_offset() as u32);
         assert_eq!(product.com_object_table_offset(), definition.cot_offset() as u32);
-        assert_eq!(product.segments()[0].data, definition.build_eeprom());
+        let stored = definition.build_eeprom();
+        assert_eq!(product.segments()[0].data[0], 0xFF, "the option register as a tool sees it");
+        assert_eq!(product.segments()[0].data[1..], stored[1..]);
         assert_eq!(product.segments()[0].mask.as_ref().expect("device checksum excluded")[255], 0);
     }
 }

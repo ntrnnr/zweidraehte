@@ -116,6 +116,37 @@ fn option_reg_reads_inverted() {
     assert_eq!(apdu(&rsp)[4], 0xFF);
 }
 
+/// EEPROT, bit 1 of the option register as the bus sees it, guards
+/// 0300h–04DFh while it is 0 (09/04/01 §5.1.2.12.5, Figure 21). The
+/// register itself, at 0100h, stays writable, so a tool can lift it again.
+#[test]
+fn eeprot_guards_the_upper_eeprom() {
+    let mut dev = device();
+    connect(&mut dev);
+    // Verify Mode makes every write answer, accepted or refused.
+    exchange(&mut dev, 0, ApciCode::PropertyValueWrite, 0, &[0, 14, 0x10, 0x01, 0x04], 0).expect("answered");
+    let mut seq = 1;
+    let write = |dev: &mut Microdevice<Bcu2Family>, seq: &mut u8, data: &[u8]| {
+        let rsp = exchange(dev, *seq, ApciCode::MemoryWrite, data.len() as u8 - 2, data, 0).expect("answered");
+        *seq += 1;
+        apdu(&rsp)[1] & 0x0F
+    };
+
+    assert_eq!(write(&mut dev, &mut seq, &[0x03, 0x00, 0x12]), 1, "a factory register leaves the block writable");
+
+    assert_eq!(write(&mut dev, &mut seq, &[0x01, 0x00, 0xFD]), 1, "clearing EEPROT is itself a write");
+    assert_eq!(write(&mut dev, &mut seq, &[0x03, 0x00, 0x34]), 0, "the first guarded octet is refused");
+    assert_eq!(write(&mut dev, &mut seq, &[0x04, 0xDF, 0x34]), 0, "the last guarded octet is refused");
+    assert_eq!(write(&mut dev, &mut seq, &[0x02, 0xFF, 0x34, 0x34]), 0, "a write reaching into the block is refused");
+    assert_eq!(write(&mut dev, &mut seq, &[0x02, 0xFF, 0x56]), 1, "the octet below the block stays writable");
+    let rsp = exchange(&mut dev, seq, ApciCode::MemoryRead, 1, &[0x03, 0x00], 0).expect("answered");
+    seq += 1;
+    assert_eq!(apdu(&rsp)[4], 0x12, "the refused writes left the block unchanged");
+
+    assert_eq!(write(&mut dev, &mut seq, &[0x01, 0x00, 0xFF]), 1, "setting EEPROT again");
+    assert_eq!(write(&mut dev, &mut seq, &[0x03, 0x00, 0x78]), 1, "lifts the protection");
+}
+
 #[test]
 fn lsm_cycle_via_property_path() {
     let mut dev = device();

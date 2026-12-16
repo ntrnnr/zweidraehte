@@ -398,6 +398,15 @@ pub trait MicroDeviceFamily: 'static {
     fn special_byte_write(_addr: u16, _value: u8, _eeprom: &mut [u8], _mgmt: &mut ManagementState) -> bool {
         false
     }
+    /// Whether the device's own write protection refuses a write of `len`
+    /// octets at `addr` right now, beyond the fixed access levels of
+    /// [`MEMORY_REGIONS`](Self::MEMORY_REGIONS): BCU1 and BCU2 guard part of
+    /// their EEPROM with a bit of the option register. Every memory write
+    /// service asks, and refuses the whole request as it would for an access
+    /// level that does not suffice.
+    fn memory_write_protected(_addr: u16, _len: usize, _eeprom: &[u8]) -> bool {
+        false
+    }
     /// Record-level intercept of a whole `A_Memory_Write`, for windows
     /// whose semantics need the complete record rather than a byte
     /// stream (System 7's load-control window). `true` when consumed.
