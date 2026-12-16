@@ -3,7 +3,9 @@
 //! The [`Runner`] drives the stack's async event loop. The [`new()`] factory
 //! creates both a [`Stack`] handle and a `Runner` from pre-allocated resources.
 
-use embassy_futures::select::{Either, select, select3};
+use core::future::poll_fn;
+
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_sync::{
     blocking_mutex::raw::NoopRawMutex,
     channel::{Channel, DynamicReceiver},
@@ -204,7 +206,31 @@ where
                         // connection, and the failure shows in the
                         // persistence status.
                         let _ = self.stack.flush_pending_config();
-                        ll_req.send(RequestMessage::request(msg)).await;
+
+                        // Wait for room in the one-slot request channel, and
+                        // take what the link layer reports meanwhile. A link
+                        // layer may wait for room in the indication or the
+                        // confirmation channel before it takes the next
+                        // request; were the router to wait on the request
+                        // channel alone, each would wait for the other. What
+                        // arrives goes to the back of the outbox and is
+                        // dispatched in this pass.
+                        loop {
+                            match select3(
+                                poll_fn(|cx| ll_req.poll_ready_to_send(cx)),
+                                ll_ind.receive(),
+                                ll_conf.receive(),
+                            )
+                            .await
+                            {
+                                Either3::First(()) => break,
+                                Either3::Second(ind) => outbox.borrow_mut().push(ind.into_inner()),
+                                Either3::Third(conf) => outbox.borrow_mut().push(conf.into_inner()),
+                            }
+                        }
+                        ll_req
+                            .try_send(RequestMessage::request(msg))
+                            .expect("the router is the only sender and found room");
                         embassy_futures::yield_now().await;
                     } else if let Some(layer_idx) = Layers::<'_, D>::DISPATCH_TABLE.get(st) {
                         layers.dispatch_wire(layer_idx, msg);
@@ -495,6 +521,102 @@ mod write_through_tests {
     }
 }
 
+#[cfg(test)]
+mod drain_tests {
+    extern crate std;
+
+    use embassy_futures::select::{Either, select};
+    use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+    use embassy_sync::channel::Channel;
+    use embassy_time::{Duration, with_timeout};
+    use std::boxed::Box;
+    use zweidraehte_proto::device::{DeviceDescriptor, MaskVersion};
+    use zweidraehte_proto::encoding::tp1;
+    use zweidraehte_proto::messages::buffers::MessageBuffer;
+    use zweidraehte_proto::messages::knx::{KnxMessageBuffer, ServiceType};
+
+    use crate::bcus::system_b::{SystemBStateInit, Tp1};
+    use crate::buffers::BufferManager;
+    use crate::layers::linklayers::mock::{CapturedLinkLayerMessage, InjectedFrame, MockLinkLayerBuilder};
+    use crate::objects::comm::NoComObjects;
+    use crate::storage::StaticIdentity;
+    use crate::{DeviceDefinition, NoParams, StackResources};
+
+    const DEVICE: DeviceDescriptor =
+        DeviceDescriptor::new(MaskVersion::SystemBTp1, 0x00FA, [0; 6], 0xF001, 0x01, 1, 1, 1, 0);
+
+    type Capture = Channel<NoopRawMutex, CapturedLinkLayerMessage, 4>;
+
+    #[derive(Clone, Copy)]
+    struct TestDefinition;
+
+    impl DeviceDefinition for TestDefinition {
+        type Buffers = BufferManager<12>;
+        const DEVICE: &'static DeviceDescriptor = &DEVICE;
+
+        type Params = NoParams;
+        type ComObjects = NoComObjects;
+        type LinkLayer = MockLinkLayerBuilder<1, 4>;
+    }
+
+    type TestStack = Tp1<TestDefinition>;
+
+    /// A_GroupValue_Write to 0/0/9, which no association names: a TP1
+    /// frame without checksum.
+    const GROUP_WRITE: [u8; 8] = [0xBC, 0x11, 0x01, 0x00, 0x09, 0xE1, 0x00, 0x81];
+
+    /// One drain pass can hand the link layer more frames than the one-slot
+    /// request channel holds while the link layer confirms the earlier ones.
+    /// The link layer waits for room in the one-slot confirmation channel
+    /// before it takes the next request, and the router, which empties that
+    /// channel, must not wait for room in the request channel meanwhile.
+    #[test]
+    fn a_drain_of_many_frames_does_not_wedge_the_link_layer() {
+        let resources = Box::leak(Box::new(StackResources::<TestStack>::new()));
+        let injection = Box::leak(Box::new(Channel::<NoopRawMutex, InjectedFrame, 1>::new()));
+        let capture: &'static Capture = Box::leak(Box::new(Channel::new()));
+        let (link, handle) = MockLinkLayerBuilder::with_capture(injection, capture);
+        let (stack, runner) = crate::new(
+            resources,
+            link,
+            SystemBStateInit::new(StaticIdentity::new([0; 6])),
+            (),
+            TestStack::memory_map(),
+            &(),
+        )
+        .expect("the test storage loads");
+
+        // Four frames for the link layer, waiting for the next drain.
+        const FRAMES: usize = 4;
+        let context = stack.inner.layer_context;
+        for _ in 0..FRAMES {
+            let mut buffer = context.buffer_manager.try_alloc().expect("the pool has room");
+            buffer.push_slice(&GROUP_WRITE);
+            let frame = tp1::tp1_to_knx_message_no_checksum(buffer);
+            context.push_outbox(KnxMessageBuffer::new(frame, ServiceType::L_Data_Req));
+        }
+
+        let sent = embassy_futures::block_on(async {
+            let driver = async {
+                // Any frame from the bus starts a drain.
+                handle.inject_bytes(&GROUP_WRITE).await;
+
+                let mut sent = 0;
+                while sent < FRAMES {
+                    let message = handle.receive_captured().await.expect("capture enabled");
+                    if message.service_type == ServiceType::L_Data_Req {
+                        sent += 1;
+                    }
+                }
+            };
+            match select(runner.run(), with_timeout(Duration::from_secs(2), driver)).await {
+                Either::Second(result) => result.is_ok(),
+            }
+        });
+
+        assert!(sent, "the router and the link layer wait on each other");
+    }
+}
 #[cfg(test)]
 mod boot_load_tests {
     extern crate std;
