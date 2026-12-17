@@ -1,10 +1,9 @@
 use std::path::Path;
 
-use crate::product::ManufacturerContent;
 use crate::schema::{CatalogKnx, HardwareKnx, Knx, ProjectKnx};
 use crate::xml;
 
-use super::knxprod::{KnxprodArchive, application_program_id};
+use super::knxprod::application_program_id;
 use super::{ArchiveError, RawArchive};
 
 /// Typed, preservation-safe view over a `.knxproj` archive.
@@ -102,11 +101,6 @@ impl KnxprojArchive {
         self.replace_xml(path, document)
     }
 
-    /// Lower every manufacturer directory to package-neutral content.
-    pub fn manufacturer_contents(&self) -> Result<Vec<ManufacturerContent>, ArchiveError> {
-        KnxprodArchive::from_raw_archive(self.raw.clone())?.manufacturer_contents()
-    }
-
     pub fn parse_project_document(&self, path: &str) -> Result<ProjectKnx, ArchiveError> {
         let entry = self.raw.entry(path).ok_or_else(|| ArchiveError::MissingEntry(path.to_owned()))?;
         let source = std::str::from_utf8(entry.bytes())
@@ -198,7 +192,6 @@ mod tests {
         assert_eq!(archive.hardware_document_paths().collect::<Vec<_>>(), ["M-00FA/Hardware.xml"]);
         assert_eq!(archive.catalogue_document_paths().collect::<Vec<_>>(), ["M-00FA/Catalog.xml"]);
         archive.parse_application_program_document("M-00FA/M-00FA_A-0001-01-0000.xml").expect("application parses");
-        assert_eq!(archive.manufacturer_contents().expect("manufacturer lowers").len(), 1);
         let mut project = archive.parse_project_document("P-0001/project.xml").expect("metadata parses");
         project.project.project_information.as_mut().expect("metadata exists").name = "After".to_owned();
         archive.replace_project_document("P-0001/project.xml", &project).expect("metadata replaces");

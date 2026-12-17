@@ -94,7 +94,7 @@ impl KnxprodArchive {
         Self::from_raw_archive(raw)
     }
 
-    pub(super) fn from_raw_archive(raw: RawArchive) -> Result<Self, ArchiveError> {
+    fn from_raw_archive(raw: RawArchive) -> Result<Self, ArchiveError> {
         let master_data = super::master_data_path(
             raw.entries().iter().filter(|entry| !entry.is_directory()).map(|entry| entry.path()),
         )?
