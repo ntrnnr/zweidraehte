@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use zweidraehte_ets_files::schema::{
-    ApplicationProgram, ColorSpace, ComObject, EnableFlag, ParameterItem, ParameterType, ParameterTypeDef,
+    ApplicationProgram, Code, ColorSpace, ComObject, EnableFlag, ParameterItem, ParameterType, ParameterTypeDef,
 };
 
 use super::visibility::{CanonicalVisibilityMap, RefKey, VisibilityMap};
@@ -36,6 +36,8 @@ use super::visibility::{CanonicalVisibilityMap, RefKey, VisibilityMap};
 pub enum ParameterKey {
     /// Backed by device memory, keyed by where it lives.
     Memory {
+        /// The code segment the offset counts from.
+        segment: SegmentKey,
         /// Memory offset in bytes from segment start.
         memory_offset: u32,
         /// Bit offset within the byte (0-7).
@@ -62,10 +64,53 @@ pub enum ParameterKey {
     },
 }
 
+/// Which code segment a memory-backed parameter lives in.
+///
+/// The two programs under comparison name their segments independently, so
+/// the segment ID cannot pair them. What a device loads is the same in both:
+/// an absolute segment by its address, a relative one by the load state
+/// machine it is loaded through and its offset there.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SegmentKey {
+    /// An absolute segment (System 7 and earlier), at its address.
+    Absolute { address: u32 },
+    /// A relative segment (System B), in its load state machine.
+    Relative { load_state_machine: u8, offset: u32 },
+    /// A `CodeSegment` reference that names no declared segment. Keyed by the
+    /// reference itself, so such parameters stay apart, but pair with nothing
+    /// in the other program unless it names the same.
+    Undeclared { id: String },
+}
+
+impl SegmentKey {
+    /// The identity of every segment `code` declares, by segment ID.
+    pub fn of_code(code: &Code) -> HashMap<&str, (SegmentKey, u32)> {
+        let absolute = code
+            .absolute_segments
+            .iter()
+            .map(|segment| (segment.id.as_str(), (Self::Absolute { address: segment.address }, segment.size)));
+        let relative = code.relative_segments.iter().map(|segment| {
+            let key = Self::Relative { load_state_machine: segment.load_state_machine, offset: segment.offset };
+            (segment.id.as_str(), (key, segment.size))
+        });
+        absolute.chain(relative).collect()
+    }
+}
+
+impl std::fmt::Display for SegmentKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absolute { address } => write!(f, "abs[0x{address:04X}]"),
+            Self::Relative { load_state_machine, offset } => write!(f, "rel[lsm{load_state_machine}+0x{offset:X}]"),
+            Self::Undeclared { id } => write!(f, "undeclared[{id}]"),
+        }
+    }
+}
+
 impl ParameterKey {
     /// Create a key for a memory-backed parameter.
-    pub fn new(memory_offset: u32, bit_offset: u8, size_bits: u32) -> Self {
-        Self::Memory { memory_offset, bit_offset, size_bits }
+    pub fn new(segment: SegmentKey, memory_offset: u32, bit_offset: u8, size_bits: u32) -> Self {
+        Self::Memory { segment, memory_offset, bit_offset, size_bits }
     }
 
     /// Create a key for a tool-only parameter.
@@ -91,7 +136,7 @@ impl ParameterKey {
     /// building or comparing a memory image use this to skip them.
     pub fn memory_location(&self) -> Option<(u32, u8, u32)> {
         match *self {
-            Self::Memory { memory_offset, bit_offset, size_bits } => Some((memory_offset, bit_offset, size_bits)),
+            Self::Memory { memory_offset, bit_offset, size_bits, .. } => Some((memory_offset, bit_offset, size_bits)),
             Self::Property { .. } | Self::ToolOnly { .. } => None,
         }
     }
@@ -100,8 +145,8 @@ impl ParameterKey {
 impl std::fmt::Display for ParameterKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Memory { memory_offset, bit_offset, size_bits } => {
-                write!(f, "0x{:X}:{}:{}", memory_offset, bit_offset, size_bits)
+            Self::Memory { segment, memory_offset, bit_offset, size_bits } => {
+                write!(f, "{segment}0x{:X}:{}:{}", memory_offset, bit_offset, size_bits)
             }
             Self::Property { property_id, offset, bit_offset, size_bits, .. } => {
                 write!(f, "property[{property_id}]@{offset}:{bit_offset}:{size_bits}")
@@ -479,19 +524,13 @@ impl CanonicalProgram {
             }
         }
 
-        // Declared sizes of every code segment, keyed by segment ID. System 7
-        // programs use absolute segments and System B ones relative segments;
-        // for sizing a memory image only the declared size matters, not where
-        // the segment lives, so both kinds go into the same lookup.
-        let mut segment_sizes: HashMap<&str, u32> = HashMap::new();
-        if let Some(ref code) = program.static_section.code {
-            for segment in &code.absolute_segments {
-                segment_sizes.insert(&segment.id, segment.size);
-            }
-            for segment in &code.relative_segments {
-                segment_sizes.insert(&segment.id, segment.size);
-            }
-        }
+        // The identity and declared size of every code segment, keyed by
+        // segment ID. System 7 programs use absolute segments and System B
+        // ones relative segments; both kinds go into the same lookup.
+        let segments = program.static_section.code.as_ref().map(SegmentKey::of_code).unwrap_or_default();
+        let segment_key = |id: &str| {
+            segments.get(id).map_or_else(|| SegmentKey::Undeclared { id: id.to_owned() }, |(key, _)| key.clone())
+        };
 
         // Process parameters
         //
@@ -517,10 +556,15 @@ impl CanonicalProgram {
                         // comparable.
                         let key = match (&p.memory, &p.property) {
                             (Some(mem), None) => {
-                                if let Some(&size) = segment_sizes.get(mem.code_segment.as_str()) {
+                                if let Some(&(_, size)) = segments.get(mem.code_segment.as_str()) {
                                     canonical.param_segments.insert(mem.code_segment.clone(), size);
                                 }
-                                ParameterKey::new(mem.offset, mem.bit_offset, type_sig.size_bits())
+                                ParameterKey::new(
+                                    segment_key(&mem.code_segment),
+                                    mem.offset,
+                                    mem.bit_offset,
+                                    type_sig.size_bits(),
+                                )
                             }
                             (None, Some(property)) => ParameterKey::property(property, type_sig.size_bits()),
                             (None, None) => {
@@ -549,7 +593,7 @@ impl CanonicalProgram {
                     }
                     ParameterItem::Union(u) => {
                         if let Some(memory) = &u.memory
-                            && let Some(&size) = segment_sizes.get(memory.code_segment.as_str())
+                            && let Some(&(_, size)) = segments.get(memory.code_segment.as_str())
                         {
                             canonical.param_segments.insert(memory.code_segment.clone(), size);
                         }
@@ -562,6 +606,7 @@ impl CanonicalProgram {
                                 .unwrap_or(TypeSignature::None { size_bits: 0 });
                             let key = if let Some(memory) = &u.memory {
                                 ParameterKey::new(
+                                    segment_key(&memory.code_segment),
                                     memory.offset + up.offset as u32,
                                     memory.bit_offset + up.bit_offset,
                                     type_sig.size_bits(),
@@ -759,8 +804,46 @@ mod tests {
 
     #[test]
     fn test_parameter_key_display() {
-        let key = ParameterKey::new(0x100, 3, 8);
-        assert_eq!(format!("{}", key), "0x100:3:8");
+        let key = ParameterKey::new(SegmentKey::Absolute { address: 0x4000 }, 0x100, 3, 8);
+        assert_eq!(format!("{}", key), "abs[0x4000]0x100:3:8");
+    }
+
+    /// Two programs name their segments as they like; a parameter pairs by
+    /// what the device loads, and the same offset in two segments is two
+    /// parameters.
+    #[test]
+    fn segments_pair_by_what_is_loaded_not_by_name() {
+        use zweidraehte_ets_files::schema::{AbsoluteSegment, RelativeSegment};
+
+        let code = |absolute_id: &str, relative_id: &str| Code {
+            absolute_segments: vec![AbsoluteSegment {
+                id: absolute_id.to_owned(),
+                address: 0x4000,
+                size: 0x100,
+                memory_type: None,
+                user_memory: None,
+                data: None,
+                mask: None,
+            }],
+            relative_segments: vec![RelativeSegment {
+                id: relative_id.to_owned(),
+                size: 0x80,
+                load_state_machine: 4,
+                offset: 0,
+                data: None,
+                mask: None,
+            }],
+        };
+        let reference = code("M-0083_A-0001-01-ABCD_AS-4000", "M-0083_A-0001-01-ABCD_RS-04-00000");
+        let generated = code("params", "params-rel");
+        let reference = SegmentKey::of_code(&reference);
+        let generated = SegmentKey::of_code(&generated);
+
+        assert_eq!(reference["M-0083_A-0001-01-ABCD_AS-4000"], generated["params"]);
+        assert_eq!(reference["M-0083_A-0001-01-ABCD_RS-04-00000"], generated["params-rel"]);
+        let (absolute, _) = &generated["params"];
+        let (relative, _) = &generated["params-rel"];
+        assert_ne!(ParameterKey::new(absolute.clone(), 0x10, 0, 8), ParameterKey::new(relative.clone(), 0x10, 0, 8));
     }
 
     /// Tool-only keys must be visibly distinct from memory-backed ones, or a
@@ -775,7 +858,8 @@ mod tests {
     /// contribute bytes to a memory image.
     #[test]
     fn tool_only_key_has_no_memory_location() {
-        assert_eq!(ParameterKey::new(0x10, 2, 4).memory_location(), Some((0x10, 2, 4)));
+        let segment = SegmentKey::Relative { load_state_machine: 4, offset: 0 };
+        assert_eq!(ParameterKey::new(segment, 0x10, 2, 4).memory_location(), Some((0x10, 2, 4)));
         assert_eq!(ParameterKey::tool_only("Subfunction", 3).memory_location(), None);
     }
 

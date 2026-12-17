@@ -880,12 +880,13 @@ impl EquivalenceChecker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::equivalence::canonical::CanonicalParameter;
+    use crate::equivalence::canonical::{CanonicalParameter, SegmentKey};
 
     fn program_with_memory_field(offset: u32, bit_offset: u8, size_bits: u32) -> CanonicalProgram {
         let mut program = CanonicalProgram::from_parsed(&Default::default());
         program.param_segments.insert("parameters".into(), 16);
-        program.parameters.insert(ParameterKey::new(offset, bit_offset, size_bits), CanonicalParameter {
+        let segment = SegmentKey::Relative { load_state_machine: 4, offset: 0 };
+        program.parameters.insert(ParameterKey::new(segment, offset, bit_offset, size_bits), CanonicalParameter {
             original_id: "delay".into(),
             name: "Delay".into(),
             text: "Delay".into(),

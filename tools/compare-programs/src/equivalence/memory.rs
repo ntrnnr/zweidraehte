@@ -340,6 +340,7 @@ impl fmt::Display for MemoryComparisonReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::equivalence::canonical::SegmentKey;
 
     #[test]
     fn test_memory_image_write_read_byte() {
@@ -397,7 +398,7 @@ mod tests {
 
     #[test]
     fn test_test_config() {
-        let key = ParameterKey::new(0x100, 0, 8);
+        let key = ParameterKey::new(SegmentKey::Absolute { address: 0x4000 }, 0x100, 0, 8);
         let config = TestConfig::new().with_value(key.clone(), 42);
         assert_eq!(config.get(&key), Some(42));
     }
