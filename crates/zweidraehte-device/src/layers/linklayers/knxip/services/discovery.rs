@@ -30,7 +30,11 @@ const MAX_RESPONSE_DIBS: usize = 8;
 pub struct DiscoveryServer<RC: RemoteConfigFeature> {
     control_endpoint: HPAI,
     _remote_config: PhantomData<RC>,
+    /// Every supported family, those a Core v1 response may list first.
     supported_services: Vec<SupportedService, MAX_SUPPORTED_SERVICES>,
+    /// How many leading entries of `supported_services` a SEARCH_RESPONSE or
+    /// DESCRIPTION_RESPONSE may list (03/08/02 Table 3).
+    core_v1_services: usize,
 }
 
 impl<RC: RemoteConfigFeature> DiscoveryServer<RC> {
@@ -45,7 +49,14 @@ impl<RC: RemoteConfigFeature> DiscoveryServer<RC> {
     /// [`KnxNetIpBuilder`](super::super::KnxNetIpBuilder) from the
     /// enabled features.
     pub fn new(control_endpoint: HPAI, supported_services: Vec<SupportedService, MAX_SUPPORTED_SERVICES>) -> Self {
-        DiscoveryServer { control_endpoint, supported_services, _remote_config: PhantomData }
+        let (supported_services, core_v1_services) = core_v1_first(supported_services);
+        DiscoveryServer { control_endpoint, supported_services, core_v1_services, _remote_config: PhantomData }
+    }
+
+    /// The families a Core v1 response (SEARCH_RESPONSE, DESCRIPTION_RESPONSE)
+    /// lists. A SEARCH_RESPONSE_EXTENDED lists all of `supported_services`.
+    fn core_v1_services(&self) -> &[SupportedService] {
+        &self.supported_services[..self.core_v1_services]
     }
 
     /// Handle a SearchRequest message
@@ -85,7 +96,7 @@ impl<RC: RemoteConfigFeature> DiscoveryServer<RC> {
 
         // Build and serialize the SearchResponse
         let response_builder =
-            SearchResponseBuilder::new(self.control_endpoint, device_information, &self.supported_services);
+            SearchResponseBuilder::new(self.control_endpoint, device_information, self.core_v1_services());
 
         // Serialize directly into the buffer (automatically sets length)
         response_buffer.serialize(&response_builder);
@@ -394,7 +405,7 @@ impl<RC: RemoteConfigFeature> DiscoveryServer<RC> {
         // Build and serialize the DescriptionResponse
         let response_builder = DescriptionResponseBuilder::with_additional_dibs(
             device_information,
-            &self.supported_services,
+            self.core_v1_services(),
             &additional_dibs,
         );
 
@@ -449,5 +460,49 @@ impl<RC: RemoteConfigFeature> KnxNetIpServer for DiscoveryServer<RC> {
     ) -> Result<Vec<PendingResponse, 4>, ServerError> {
         // Discovery server doesn't handle outgoing requests
         Err(ServerError::Unsupported)
+    }
+}
+
+/// Put the families a Core v1 response may list (03/08/02 Table 3) ahead of
+/// the others, each group in its original order, and count them. One list
+/// then serves both kinds of response, the Core v1 ones taking its front.
+fn core_v1_first(
+    services: Vec<SupportedService, MAX_SUPPORTED_SERVICES>,
+) -> (Vec<SupportedService, MAX_SUPPORTED_SERVICES>, usize) {
+    let allowed = |service: &&SupportedService| service.family.allowed_in_core_v1_responses();
+    let mut ordered: Vec<SupportedService, MAX_SUPPORTED_SERVICES> = services.iter().filter(allowed).copied().collect();
+    let count = ordered.len();
+    for service in services.iter().filter(|service| !allowed(service)) {
+        let _ = ordered.push(*service);
+    }
+    (ordered, count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zweidraehte_proto::messages::knxip::substructs::ServiceFamily;
+
+    /// The Security family is announced only in a SEARCH_RESPONSE_EXTENDED;
+    /// the Core v1 responses list the others, in the order given.
+    #[test]
+    fn core_v1_responses_leave_out_the_security_family() {
+        let service = |family, version| SupportedService { family, version };
+        let services = Vec::from_slice(&[
+            service(ServiceFamily::Core, 2),
+            service(ServiceFamily::Security, 1),
+            service(ServiceFamily::DeviceManagement, 2),
+            service(ServiceFamily::Tunneling, 2),
+        ])
+        .expect("four services fit");
+
+        let (ordered, count) = core_v1_first(services);
+
+        assert_eq!(&ordered[..count], &[
+            service(ServiceFamily::Core, 2),
+            service(ServiceFamily::DeviceManagement, 2),
+            service(ServiceFamily::Tunneling, 2),
+        ]);
+        assert_eq!(&ordered[count..], &[service(ServiceFamily::Security, 1)]);
     }
 }

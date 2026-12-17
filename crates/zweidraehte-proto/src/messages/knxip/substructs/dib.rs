@@ -169,6 +169,25 @@ create_protocol_enum!(
     }
 );
 
+impl ServiceFamily {
+    /// Whether a SEARCH_RESPONSE or DESCRIPTION_RESPONSE, the Core v1
+    /// responses, may list this family (03/08/02 Table 3). Security and any
+    /// family that table does not name appear only in a
+    /// SEARCH_RESPONSE_EXTENDED; 03/08/09 §2.6.2.1 says the same of Security.
+    pub fn allowed_in_core_v1_responses(self) -> bool {
+        matches!(
+            self,
+            Self::Core
+                | Self::DeviceManagement
+                | Self::Tunneling
+                | Self::Routing
+                | Self::RemoteLogging
+                | Self::RemoteConfigAndDiag
+                | Self::ObjectServer
+        )
+    }
+}
+
 // ============================================================================
 // PUBLIC API - OWNED/BORROWED TYPES
 // ============================================================================

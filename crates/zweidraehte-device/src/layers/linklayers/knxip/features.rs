@@ -619,7 +619,10 @@ impl<const N: usize> TunnelingFeature for WithTunneling<N> {
     type LocalFrames = heapless::Deque<LocalTunnelFrame, MAX_LOCAL_TUNNEL_FRAMES>;
 
     fn supported_service() -> Option<SupportedService> {
-        Some(SupportedService { family: substructs::ServiceFamily::Tunneling, version: 1 })
+        // Tunnelling v2 (03/08/04, from AN185): the Extended CRI, the
+        // Tunnelling Feature services and the Tunnelling Info DIB, all of
+        // which the tunnel server implements.
+        Some(SupportedService { family: substructs::ServiceFamily::Tunneling, version: 2 })
     }
 
     fn build_handlers<'a, CTX>(
