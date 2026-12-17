@@ -23,7 +23,9 @@
 //!   slot free.
 
 use core::cell::{Cell, RefCell};
+use core::future::{Future, poll_fn};
 use core::net::{Ipv4Addr, SocketAddrV4};
+use core::pin::pin;
 
 use embassy_net::tcp::{AcceptError, TcpSocket};
 use embassy_net::udp::{self, UdpSocket};
@@ -305,8 +307,9 @@ pub enum UdpError {
 ///
 /// Uses `RefCell` for interior mutability because embassy-net's
 /// `recv_from_with` requires `&mut self`, but our [`AsyncUdpSocket`]
-/// trait uses `&self`. The KNX/IP stack never calls recv and send
-/// concurrently on the same socket, so this is safe.
+/// trait uses `&self`. Each receive and send borrows the cell only for the
+/// length of one poll, never across an await, so a send may run while a
+/// receive on the same socket is pending.
 struct UdpInner {
     socket: RefCell<UdpSocket<'static>>,
     stack: Stack<'static>,
@@ -338,14 +341,16 @@ impl UdpInner {
         SocketAddrV4::new(ip, self.local_port)
     }
 
-    // The mutable borrow is held for as long as the receive waits. That is
-    // sound only because the KNX/IP stack never sends on a socket while a
-    // receive on it is pending, as the documentation of `UdpInner` explains.
-    #[allow(clippy::await_holding_refcell_ref)]
     async fn recv_from_v4(&self, buf: &mut [u8]) -> Result<(usize, SocketAddrV4, Option<Ipv4Addr>), UdpError> {
-        let mut socket = self.socket.borrow_mut();
-        let result = socket
-            .recv_from_with(|data, meta| {
+        // `recv_from_with` is the only receive that cuts a datagram longer
+        // than `buf` instead of failing on it, and it needs the socket
+        // mutably. Its future is therefore made and polled afresh inside
+        // each poll, so that the borrow ends before the task waits. Dropping
+        // it after `Pending` loses nothing: the copy closure has not run, and
+        // the waker it registered stays with the socket.
+        let result = poll_fn(|cx| {
+            let mut socket = self.socket.borrow_mut();
+            let receive = socket.recv_from_with(|data, meta| {
                 let len = data.len().min(buf.len());
                 buf[..len].copy_from_slice(&data[..len]);
                 let addr = match meta.endpoint.addr {
@@ -362,17 +367,17 @@ impl UdpInner {
                     _ => None,
                 });
                 (len, SocketAddrV4::new(addr, meta.endpoint.port), local_addr)
-            })
-            .await;
+            });
+            pin!(receive).poll(cx)
+        })
+        .await;
         Ok(result)
     }
 
-    // The shared borrow is held while the send waits; it relies on the same
-    // invariant as the receive in `recv_from_v4`.
-    #[allow(clippy::await_holding_refcell_ref)]
     async fn send_to_v4(&self, buf: &[u8], addr: SocketAddrV4) -> Result<usize, UdpError> {
         let ep = IpEndpoint::new(embassy_net::IpAddress::Ipv4(*addr.ip()), addr.port());
-        self.socket.borrow().send_to(buf, ep).await.map_err(UdpError::SendError)?;
+        // Borrowed per poll, like the receive in `recv_from_v4`.
+        poll_fn(|cx| self.socket.borrow().poll_send_to(buf, ep, cx)).await.map_err(UdpError::SendError)?;
         Ok(buf.len())
     }
 }
