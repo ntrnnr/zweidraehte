@@ -14,7 +14,7 @@ use core::cell::RefCell;
 use zweidraehte_nv::{FlashLog, Flusher, Loaded, NvError, NvStore};
 
 use crate::sections::PersistentSections;
-use crate::storage::definition::{DeviceStorage, FlushError};
+use crate::storage::definition::{DeviceStorage, FlushError, NoMcTimer};
 
 /// The longest padded record of a [`ConfigLog`].
 ///
@@ -63,6 +63,10 @@ where
 {
     const WRITE_THROUGH: bool = true;
     type Error = NvError<N::Error>;
+
+    fn mc_timer(&self) -> &NoMcTimer {
+        &NoMcTimer
+    }
 
     /// Boot: apply the durable sections to `state`, which must be
     /// factory-fresh, or format the medium with it (see [`NvStore::load`]).

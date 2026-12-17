@@ -23,7 +23,7 @@ use crate::{
     service::LayerRegistry,
     stack_core::StackCore,
     stack_handle::Stack,
-    storage::{DeviceStorage, Loaded},
+    storage::{DeviceStorage, Loaded, McTimerSlot},
 };
 use zweidraehte_proto::messages::builder::{ConfirmationMessage, IndicationMessage, RequestMessage};
 use zweidraehte_proto::messages::knx::ServiceType;
@@ -265,7 +265,7 @@ struct McTimerRequirement<L, S, St>(core::marker::PhantomData<(L, S, St)>);
 
 impl<L: crate::layers::LinkLayerBuilderBase, S: DeviceStorage<St>, St> McTimerRequirement<L, S, St> {
     const CHECK: () = core::assert!(
-        !L::REQUIRES_MC_TIMER || S::HAS_MC_TIMER,
+        !L::REQUIRES_MC_TIMER || <S::McTimer as McTimerSlot>::PRESENT,
         "IP Secure routing requires an independent mc_timer store"
     );
 }
@@ -425,7 +425,7 @@ mod write_through_tests {
     use crate::bcus::system_b::{SystemBStateInit, Tp1};
     use crate::layers::linklayers::mock::{CapturedLinkLayerMessage, InjectedFrame, MockLinkLayerBuilder};
     use crate::objects::comm::NoComObjects;
-    use crate::storage::{DeviceStorage, FlushError, StaticIdentity};
+    use crate::storage::{DeviceStorage, FlushError, NoMcTimer, StaticIdentity};
     use crate::{DeviceDefinition, NoParams, StackResources};
 
     const DEVICE: DeviceDescriptor =
@@ -442,6 +442,10 @@ mod write_through_tests {
 
     impl<S> DeviceStorage<S> for FlushProbe {
         const WRITE_THROUGH: bool = true;
+
+        fn mc_timer(&self) -> &NoMcTimer {
+            &NoMcTimer
+        }
 
         fn flush(&self, _state: &S) -> Result<(), FlushError> {
             if self.captured_at_first_flush.get().is_none() {
@@ -629,7 +633,7 @@ mod boot_load_tests {
     use crate::bcus::system_b::{SystemBStateInit, Tp1};
     use crate::layers::linklayers::mock::{InjectedFrame, MockLinkLayerBuilder};
     use crate::objects::comm::NoComObjects;
-    use crate::storage::{DeviceStorage, Loaded, StaticIdentity};
+    use crate::storage::{DeviceStorage, Loaded, NoMcTimer, StaticIdentity};
     use crate::{DeviceDefinition, HasPersistence, NoParams, Stack, StackResources};
 
     const DEVICE: DeviceDescriptor =
@@ -644,6 +648,10 @@ mod boot_load_tests {
     impl<S: HasPersistence> DeviceStorage<S> for LoadProbe {
         const WRITE_THROUGH: bool = true;
         type Error = ();
+
+        fn mc_timer(&self) -> &NoMcTimer {
+            &NoMcTimer
+        }
 
         fn load(&self, state: &S) -> Result<Loaded, ()> {
             state.mark_dirty();

@@ -24,6 +24,8 @@ use core::cell::RefCell;
 
 use crate::buffers::DynBufferManager;
 use crate::objects::interface::{HasMaxRetryCount, HasRfDomainAddress, HasRfRetransmitter};
+#[cfg(feature = "ip-secure")]
+use crate::storage::McTimerSlot;
 #[cfg(feature = "knxip")]
 use crate::{
     HasAdditionalIas, HasExtensionState, HasIpExtensionState, HasPersistence, HasRoutingMulticastRebind, IpPlatform,
@@ -305,12 +307,12 @@ where
 
     #[cfg(feature = "ip-secure")]
     fn load_mc_timer(&self) -> u64 {
-        self.inner.layer_context.storage.load_mc_timer()
+        self.inner.layer_context.storage.mc_timer().load()
     }
 
     #[cfg(feature = "ip-secure")]
     fn save_mc_timer(&self, value: u64) {
-        self.inner.layer_context.storage.save_mc_timer(value);
+        self.inner.layer_context.storage.mc_timer().save(value);
     }
 }
 

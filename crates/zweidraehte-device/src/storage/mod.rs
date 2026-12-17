@@ -30,7 +30,8 @@ pub mod seq;
 pub mod task;
 
 pub use definition::{
-    ConfigStorage, DeviceStorage, FlushError, NoMcTimer, NoSeq, SecureRoutingStorage, SecureStorage, SeqSlot, Storage,
+    ConfigStorage, DeviceStorage, FlushError, McTimerSlot, NoMcTimer, NoSeq, SecureRoutingStorage, SecureStorage,
+    SeqSlot, Storage,
 };
 pub use identity::{DeviceIdentity, SecureDeviceIdentity, StaticIdentity, StaticSecureIdentity};
 pub use nv_config::{CONFIG_LOG_REC, ConfigLog, NvConfig};

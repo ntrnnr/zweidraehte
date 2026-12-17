@@ -352,7 +352,7 @@ mod tests {
     use crate::layers::linklayers::mock::{InjectedFrame, MockLinkLayerBuilder};
     use crate::objects::comm::NoComObjects;
     use crate::restart::{EraseCode, RestartRequest, RestartType};
-    use crate::storage::{DeviceStorage, FlushError, StaticIdentity};
+    use crate::storage::{DeviceStorage, FlushError, NoMcTimer, StaticIdentity};
     use crate::{DeviceDefinition, NoParams, StackDefinition, StackResources, StackState};
 
     use super::{NoRestartHook, NoSaveGuard, SaveGuard, restart, storage_task};
@@ -398,6 +398,10 @@ mod tests {
 
     impl DeviceStorage<TestState> for ProbeStorage {
         const WRITE_THROUGH: bool = true;
+
+        fn mc_timer(&self) -> &NoMcTimer {
+            &NoMcTimer
+        }
 
         fn flush(&self, state: &TestState) -> Result<(), FlushError> {
             if let Some(error) = self.fail.get() {

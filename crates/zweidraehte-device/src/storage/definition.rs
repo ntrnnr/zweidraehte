@@ -62,8 +62,12 @@ pub trait DeviceStorage<State> {
     /// never cleared, and their flush code compiles away.
     const WRITE_THROUGH: bool = false;
 
-    /// Whether this storage has a separate multicast-timer slot.
-    const HAS_MC_TIMER: bool = false;
+    /// The IP Secure multicast-timer slot: [`NoMcTimer`] when the device
+    /// keeps no watermark. Whether IP Secure routing may be built over this
+    /// storage is read from the slot's type, and the slot is also what loads
+    /// and saves the watermark, so a storage cannot claim a watermark it
+    /// does not keep.
+    type McTimer: McTimerSlot = NoMcTimer;
 
     /// Why [`load`](Self::load) could not use the medium.
     type Error: Debug = Infallible;
@@ -101,18 +105,18 @@ pub trait DeviceStorage<State> {
     /// that.
     fn erase(&self, _code: EraseCode) {}
 
-    /// The persisted IP Secure multicast-timer watermark (0 if absent).
-    fn load_mc_timer(&self) -> u64 {
-        0
-    }
-
-    /// Persist a watermark. A backend failure is logged and swallowed for now.
-    fn save_mc_timer(&self, _value: u64) {}
+    /// The multicast-timer slot. A storage without one returns
+    /// `&NoMcTimer`.
+    fn mc_timer(&self) -> &Self::McTimer;
 }
 
 // A device with no persistent storage at all (demo stacks, the IP Secure
 // conformance DUT): every default stands.
-impl<State> DeviceStorage<State> for () {}
+impl<State> DeviceStorage<State> for () {
+    fn mc_timer(&self) -> &NoMcTimer {
+        &NoMcTimer
+    }
+}
 
 // ============================================================================
 // Slots
@@ -139,11 +143,27 @@ impl<S: SequenceNumberStorage + SiatAccess> SeqSlot for RefCell<S> {
 /// A zero-sized watermark slot for devices without IP Secure routing.
 pub struct NoMcTimer;
 
+mod sealed {
+    /// Keeps [`McTimerSlot`](super::McTimerSlot) to the two slots below: a
+    /// slot of its own could report `PRESENT` and save nothing.
+    pub trait Sealed {}
+    impl Sealed for super::NoMcTimer {}
+    impl<W: super::McTimerStore> Sealed for core::cell::RefCell<W> {}
+}
+
 /// The watermark slot's access and factory-reset behavior.
-trait McTimerSlot {
+///
+/// Sealed: [`NoMcTimer`] is the absent slot, and a `RefCell` around a
+/// [`McTimerStore`] the present one. A device with its own medium provides a
+/// [`McTimerStore`] instead.
+pub trait McTimerSlot: sealed::Sealed {
+    /// Whether the slot persists the watermark.
     const PRESENT: bool;
+    /// The persisted watermark (0 if absent or unreadable).
     fn load(&self) -> u64;
+    /// Persist a watermark. A backend failure is logged and swallowed for now.
     fn save(&self, value: u64);
+    /// Forget the watermark.
     fn clear(&self);
 }
 
@@ -251,7 +271,7 @@ where
     W: McTimerSlot,
 {
     const WRITE_THROUGH: bool = C::WRITE_THROUGH;
-    const HAS_MC_TIMER: bool = W::PRESENT;
+    type McTimer = W;
     type Error = C::Error;
 
     fn load(&self, state: &State) -> Result<Loaded, Self::Error> {
@@ -278,12 +298,8 @@ where
         }
     }
 
-    fn load_mc_timer(&self) -> u64 {
-        self.mc_timer.load()
-    }
-
-    fn save_mc_timer(&self, value: u64) {
-        self.mc_timer.save(value);
+    fn mc_timer(&self) -> &W {
+        &self.mc_timer
     }
 }
 
@@ -304,6 +320,27 @@ where
 #[allow(dead_code)]
 struct ConfigOnlyHandleHasNoSeqStore;
 
+/// Compile-fail proof that the watermark gate is structural: a slot of a
+/// device's own cannot implement [`McTimerSlot`], which is sealed, so it
+/// cannot claim `PRESENT` while it saves nothing. Such a device implements
+/// [`McTimerStore`] and puts it in a `RefCell`.
+///
+/// ```compile_fail
+/// use zweidraehte_device::storage::McTimerSlot;
+///
+/// struct ForgetfulSlot;
+///
+/// // The sealing supertrait is private, so this impl is refused.
+/// impl McTimerSlot for ForgetfulSlot {
+///     const PRESENT: bool = true;
+///     fn load(&self) -> u64 { 0 }
+///     fn save(&self, _value: u64) {}
+///     fn clear(&self) {}
+/// }
+/// ```
+#[allow(dead_code)]
+struct McTimerSlotIsSealed;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,7 +353,8 @@ mod tests {
 
         let storage = ConfigStorage::new(());
         assert!(!<ConfigStorage<()> as DeviceStorage<()>>::WRITE_THROUGH);
-        assert_eq!(DeviceStorage::<()>::load_mc_timer(&storage), 0);
+        assert!(!<<ConfigStorage<()> as DeviceStorage<()>>::McTimer as McTimerSlot>::PRESENT);
+        assert_eq!(DeviceStorage::<()>::mc_timer(&storage).load(), 0);
         DeviceStorage::<()>::erase(&storage, EraseCode::FactoryReset);
     }
 
@@ -335,11 +373,12 @@ mod tests {
             PackedSeqStore::<_, 4>::new(backing.open_bytes(), 0, sequence::MAGIC),
             ByteMcTimer::new(backing.open_bytes(), seq_len as u32),
         );
-        assert!(<SecureRoutingStorage<(), PackedSeqStore<MockBytes, 4>, ByteMcTimer<MockBytes>> as DeviceStorage<()>>::HAS_MC_TIMER);
+        type Routing = SecureRoutingStorage<(), PackedSeqStore<MockBytes, 4>, ByteMcTimer<MockBytes>>;
+        assert!(<<Routing as DeviceStorage<()>>::McTimer as McTimerSlot>::PRESENT);
 
-        let load = || DeviceStorage::<()>::load_mc_timer(&storage);
+        let load = || DeviceStorage::<()>::mc_timer(&storage).load();
         assert_eq!(load(), 0);
-        DeviceStorage::<()>::save_mc_timer(&storage, 7_200_000);
+        DeviceStorage::<()>::mc_timer(&storage).save(7_200_000);
         assert_eq!(load(), 7_200_000);
 
         DeviceStorage::<()>::erase(&storage, EraseCode::ResetLinks);
