@@ -55,6 +55,7 @@ pub const KEY_GROUPS: &[KeyGroup] = &[
             ("↑ / ↓", "select a page or parameter"),
             ("Enter", "expand a page; edit a parameter"),
             ("h", "highlight parameters that differ from their defaults"),
+            ("D", "reset the selected parameter to its default"),
         ],
     },
     KeyGroup {

@@ -3211,9 +3211,11 @@ impl App {
         Ok(())
     }
 
-    fn enter_edit_mode(&mut self) {
+    /// The parameter under the cursor on the Parameters tab, as a row of its
+    /// own or as the selected cell of a table, with its widget.
+    fn selected_parameter(&mut self) -> Option<(String, WidgetType)> {
         self.normalize_selected_table_cell();
-        let target = match self.product.view().content_items.get(self.navigation.selected_content_idx) {
+        match self.product.view().content_items.get(self.navigation.selected_content_idx) {
             Some(ContentItem::Parameter { param_id, widget, .. }) => Some((param_id.clone(), widget.clone())),
             Some(ContentItem::Table(table)) => self
                 .navigation
@@ -3224,8 +3226,50 @@ impl App {
                     ParameterTableCell::Text(_) => None,
                 }),
             _ => None,
+        }
+    }
+
+    /// Give the parameter under the cursor its default value back.
+    ///
+    /// The default is the one the parameter's visible reference declares,
+    /// the same one the non-default highlight compares against. The value
+    /// goes through the ordinary edit path, so visibility, the derived views
+    /// and the programming status follow as after typing it; a device saved
+    /// afterwards leaves the parameter out, because only values that differ
+    /// from their default are stored.
+    pub fn reset_selected_parameter_to_default(&mut self) {
+        // Only a parameter the cursor is on in the content pane; with the
+        // page tree focused, the content selection is not what the user sees.
+        if self.navigation.focus != Focus::Content {
+            return;
+        }
+        let Some((param_id, widget)) = self.selected_parameter() else { return };
+        let Some(description) = self.product.view().device.parameter_description(&param_id) else { return };
+        let text = description.text.to_owned();
+        let default = description.default.clone();
+
+        if !description.writable || matches!(widget, WidgetType::ReadOnly { .. }) {
+            self.navigation.status_message = Some(format!("{text} is read-only"));
+            return;
+        }
+        let Some(default) = default else {
+            self.navigation.status_message = Some(format!("{text} has no default value"));
+            return;
         };
-        let Some((param_id, widget)) = target else { return };
+
+        let changed = self.product.set_parameter(&mut self.navigation, &param_id, default);
+        self.navigation.status_message = Some(if changed {
+            format!("{text} reset to its default")
+        } else {
+            format!("{text} already has its default value")
+        });
+        if changed && let Err(error) = self.refresh_programming_statuses_after_edit() {
+            self.navigation.status_message = Some(format!("Cannot recalculate programming status: {error}"));
+        }
+    }
+
+    fn enter_edit_mode(&mut self) {
+        let Some((param_id, widget)) = self.selected_parameter() else { return };
 
         match widget {
             WidgetType::Dropdown { options, current_idx } => {
@@ -5158,6 +5202,40 @@ mod project_editor_tests {
             };
             assert_eq!(value, "Switch");
         }
+    }
+
+    /// Resetting puts the visible reference's default back, and the device
+    /// configuration then no longer carries the parameter, as if it had
+    /// never been edited.
+    #[test]
+    fn a_reset_parameter_takes_its_default_and_leaves_the_configuration() {
+        use zweidraehte_ets_files::runtime::configuration_from_device;
+
+        let mut app = parameter_ref_default_app();
+        app.rebuild_content();
+        let (index, param_id) = app
+            .product
+            .view()
+            .content_items
+            .iter()
+            .enumerate()
+            .find_map(|(index, item)| match item {
+                ContentItem::Parameter { param_id, .. } => Some((index, param_id.clone())),
+                _ => None,
+            })
+            .expect("the fixture shows a parameter");
+        app.navigation.focus = Focus::Content;
+        app.navigation.selected_content_idx = index;
+        app.product.set_parameter(&mut app.navigation, &param_id, ParameterValue::Integer(50));
+        assert!(app.product.view().device.parameter_description(&param_id).expect("parameter").modified);
+        assert!(!configuration_from_device(&app.product.view().device).parameters.is_empty());
+
+        app.reset_selected_parameter_to_default();
+
+        let description = app.product.view().device.parameter_description(&param_id).expect("parameter");
+        assert_eq!(description.value.as_deref(), Some(&ParameterValue::Integer(60)));
+        assert!(!description.modified);
+        assert!(configuration_from_device(&app.product.view().device).parameters.is_empty());
     }
 
     #[test]

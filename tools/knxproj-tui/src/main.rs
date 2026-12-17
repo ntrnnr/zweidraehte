@@ -1141,6 +1141,9 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         KeyCode::Char('h') if !in_edit_mode && app.navigation().current_tab == app::MainTab::Parameters => {
             app.toggle_non_default_highlight();
         }
+        KeyCode::Char('D') if !in_edit_mode && app.navigation().current_tab == app::MainTab::Parameters => {
+            app.reset_selected_parameter_to_default();
+        }
         KeyCode::Char('r') if !in_edit_mode => {
             app.enter_selected_net_name_edit_mode();
         }
