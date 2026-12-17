@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Seek, Write};
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -28,7 +28,6 @@ pub fn sign_hardware_xml(
 ) -> Result<String, SigningError> {
     use super::hashes::{compute_hardware2program_hash_bytes_for_schema, compute_product_hash_bytes_for_schema};
     use super::signatures::create_registration_signature;
-    use quick_xml::events::BytesEnd;
 
     // Packages may start with a UTF-8 byte order mark, which the reader
     // would reject in front of the declaration. Keep it on the output.
@@ -49,6 +48,12 @@ pub fn sign_hardware_xml(
     let mut current_app_refs: Vec<String> = Vec::new();
     let mut pending_product_registration: Option<(String, String)> = None; // (hash, signature)
     let mut in_h2p_element = false;
+    // The layout inside the Hardware2Program being rebuilt: the whitespace
+    // in front of its first child, which every rebuilt child gets, and the
+    // whitespace seen since the last child, which ends up in front of the
+    // closing tag. A one-line source has neither and stays one line.
+    let mut h2p_child_indent: Option<String> = None;
+    let mut h2p_trailing_text: Option<String> = None;
 
     loop {
         match reader.read_event() {
@@ -111,6 +116,8 @@ pub fn sign_hardware_xml(
                         // the source attribute order; a map would shuffle it.
                         current_h2p_start = Some(e.to_owned());
                         current_app_refs.clear();
+                        h2p_child_indent = None;
+                        h2p_trailing_text = None;
                         in_h2p_element = true;
                         // Don't write the element yet - we'll write it at the end with Hash added
                     }
@@ -157,6 +164,10 @@ pub fn sign_hardware_xml(
                     }
                     "ApplicationProgramRef" if in_h2p_element => {
                         // Collect ApplicationProgramRef - we reconstruct these when writing H2P
+                        if h2p_child_indent.is_none() {
+                            h2p_child_indent = h2p_trailing_text.take();
+                        }
+                        h2p_trailing_text = None;
                         let attrs = extract_attrs_from_event(&e);
                         if let Some(ref_id) = attrs.get("RefId") {
                             current_app_refs.push(ref_id.clone());
@@ -165,6 +176,10 @@ pub fn sign_hardware_xml(
                     }
                     "RegistrationInfo" if in_h2p_element => {
                         // Skip existing RegistrationInfo inside H2P - we'll add our own
+                        if h2p_child_indent.is_none() {
+                            h2p_child_indent = h2p_trailing_text.take();
+                        }
+                        h2p_trailing_text = None;
                     }
                     "RegistrationInfo" => {
                         // Skip existing RegistrationInfo elements outside H2P too
@@ -230,18 +245,26 @@ pub fn sign_hardware_xml(
                             new_elem.push_attribute(("Hash", hash.as_str()));
                             writer.write_event(Event::Start(new_elem))?;
 
+                            // Each rebuilt child takes the source's child
+                            // indentation, and the closing tag its own.
+                            let indent = h2p_child_indent.as_deref().unwrap_or("");
+
                             // Write ApplicationProgramRef elements
                             for ref_id in &current_app_refs {
+                                writer.write_event(Event::Text(BytesText::from_escaped(indent)))?;
                                 let mut ref_elem = BytesStart::new("ApplicationProgramRef");
                                 ref_elem.push_attribute(("RefId", ref_id.as_str()));
                                 writer.write_event(Event::Empty(ref_elem))?;
                             }
 
                             // Add RegistrationInfo before closing
+                            writer.write_event(Event::Text(BytesText::from_escaped(indent)))?;
                             let mut reg_elem = BytesStart::new("RegistrationInfo");
                             reg_elem.push_attribute(("RegistrationStatus", "Registered"));
                             reg_elem.push_attribute(("RegistrationSignature", signature.as_str()));
                             writer.write_event(Event::Empty(reg_elem))?;
+                            let closing = h2p_trailing_text.as_deref().unwrap_or("");
+                            writer.write_event(Event::Text(BytesText::from_escaped(closing)))?;
                         }
 
                         in_h2p_element = false;
@@ -261,8 +284,12 @@ pub fn sign_hardware_xml(
             Ok(Event::Text(e)) => {
                 if !in_h2p_element {
                     writer.write_event(Event::Text(e))?;
+                } else if e.iter().all(u8::is_ascii_whitespace) {
+                    // Hardware2Program holds elements only; its whitespace is
+                    // layout, kept to lay out the rebuilt element the same way.
+                    let text = std::str::from_utf8(&e).expect("ASCII whitespace is UTF-8");
+                    h2p_trailing_text.get_or_insert_with(String::new).push_str(text);
                 }
-                // Skip text inside H2P - Hardware2Program should only contain ApplicationProgramRef elements
             }
             Ok(Event::Comment(e)) => {
                 if !in_h2p_element {
@@ -699,6 +726,35 @@ pub(super) mod tests {
         let verification =
             verify_hardware_xml(twice.trim_start_matches('\u{feff}'), &program_hashes()).expect("verifies");
         assert!(verification.all_valid(), "{verification:?}");
+    }
+
+    /// The rebuilt Hardware2Program keeps the source's layout: each child
+    /// on its own line at the child indentation, the closing tag at its own.
+    /// A one-line source stays one line.
+    #[test]
+    fn signing_keeps_the_layout_inside_hardware2program() {
+        let one_line = exported_hardware();
+        let indented = one_line
+            .replace("<ApplicationProgramRef ", "\n            <ApplicationProgramRef ")
+            .replace("</Hardware2Program>", "\n          </Hardware2Program>");
+        assert_ne!(indented, one_line, "the fixture relation is laid out");
+
+        let signed = sign_hardware_xml(&indented, &program_hashes(), &converter_key()).expect("hardware signs");
+        let relation = &signed[signed.find("<Hardware2Program ").expect("relation is kept")..];
+        let relation = &relation[..relation.find("</Hardware2Program>").expect("relation closes") + 19];
+        let lines: Vec<&str> = relation.lines().collect();
+        assert_eq!(lines.len(), 4, "{relation}");
+        assert_eq!(lines[1], format!("            <ApplicationProgramRef RefId=\"{PROGRAM_ID}\"/>"));
+        assert!(lines[2].starts_with("            <RegistrationInfo "), "{relation}");
+        assert_eq!(lines[3], "          </Hardware2Program>");
+        let verification =
+            verify_hardware_xml(signed.trim_start_matches('\u{feff}'), &program_hashes()).expect("verifies");
+        assert!(verification.all_valid(), "{verification:?}");
+
+        let compact = sign_hardware_xml(&one_line, &program_hashes(), &converter_key()).expect("hardware signs");
+        let relation = &compact[compact.find("<Hardware2Program ").expect("relation is kept")..];
+        let relation = &relation[..relation.find("</Hardware2Program>").expect("relation closes")];
+        assert!(!relation.contains('\n'), "{relation}");
     }
 
     /// Signer and verifier share their attribute reader, so a round trip
