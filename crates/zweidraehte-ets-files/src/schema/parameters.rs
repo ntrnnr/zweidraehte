@@ -277,7 +277,7 @@ pub struct TypeIpAddress {
 }
 
 /// Address family declared by an ETS IP-address parameter; omission means IPv4.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum IpAddressVersion {
     #[default]
     #[serde(rename = "IPv4")]

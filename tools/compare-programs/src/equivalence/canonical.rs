@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use zweidraehte_ets_files::schema::{
-    ApplicationProgram, Code, ColorSpace, ComObject, EnableFlag, ParameterItem, ParameterType, ParameterTypeDef,
+    ApplicationProgram, Code, ColorSpace, ComObject, EnableFlag, IpAddressVersion, ParameterItem, ParameterType,
+    ParameterTypeDef,
 };
 
 use super::visibility::{CanonicalVisibilityMap, RefKey, VisibilityMap};
@@ -181,6 +182,9 @@ pub enum TypeSignature {
     /// Time or duration field. The unit is encoding-relevant for Packed*
     /// variants, so it is part of semantic equality.
     Time { unit: String, min: i64, max: i64, size_bits: u32 },
+    /// IP address field. The family sets the width: 4 octets for IPv4, 16
+    /// for IPv6.
+    IpAddress { version: IpAddressVersion },
     /// Raw bytes (no type).
     None { size_bits: u32 },
 }
@@ -222,7 +226,7 @@ impl TypeSignature {
             },
             ParameterTypeDef::TypeNone(_) => TypeSignature::None { size_bits: 0 },
             ParameterTypeDef::TypePicture(_) => TypeSignature::None { size_bits: 0 },
-            ParameterTypeDef::TypeIpAddress(_) => TypeSignature::None { size_bits: 32 },
+            ParameterTypeDef::TypeIpAddress(address) => TypeSignature::IpAddress { version: address.version },
             ParameterTypeDef::TypeDate(date) => TypeSignature::None { size_bits: u32::from(date.size_bits()) },
             ParameterTypeDef::TypeRawData(raw) => TypeSignature::None { size_bits: raw.max_size.saturating_mul(8) },
         }
@@ -235,6 +239,7 @@ impl TypeSignature {
             TypeSignature::Enum { size_bits, .. } => *size_bits,
             TypeSignature::Text { max_chars, .. } => (*max_chars * 8) as u32,
             TypeSignature::Color { space } => u32::from(space.size_bits()),
+            TypeSignature::IpAddress { version } => u32::from(version.size_bits()),
             TypeSignature::Time { size_bits, .. } => *size_bits,
             TypeSignature::None { size_bits } => *size_bits,
         }
@@ -844,6 +849,32 @@ mod tests {
         let (absolute, _) = &generated["params"];
         let (relative, _) = &generated["params-rel"];
         assert_ne!(ParameterKey::new(absolute.clone(), 0x10, 0, 8), ParameterKey::new(relative.clone(), 0x10, 0, 8));
+    }
+
+    /// An IPv6 address parameter is 16 octets and must not compare equal to
+    /// an IPv4 one, nor to raw bytes of the same width.
+    #[test]
+    fn ip_address_signatures_follow_the_address_family() {
+        use zweidraehte_ets_files::schema::TypeIpAddress;
+
+        let signature = |version| {
+            TypeSignature::from_param_type(&ParameterType {
+                id: "M-00FA_A-0001-01-0000_PT-Address".to_owned(),
+                name: "Address".to_owned(),
+                internal_description: None,
+                type_def: ParameterTypeDef::TypeIpAddress(TypeIpAddress {
+                    address_type: "HostAddress".to_owned(),
+                    version,
+                }),
+            })
+        };
+        let ipv4 = signature(IpAddressVersion::Ipv4);
+        let ipv6 = signature(IpAddressVersion::Ipv6);
+
+        assert_eq!(ipv4.size_bits(), 32);
+        assert_eq!(ipv6.size_bits(), 128);
+        assert_ne!(ipv4, ipv6);
+        assert_ne!(ipv4, TypeSignature::None { size_bits: 32 });
     }
 
     /// Tool-only keys must be visibly distinct from memory-backed ones, or a
