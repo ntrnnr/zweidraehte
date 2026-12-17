@@ -184,7 +184,7 @@ impl<W: McTimerStore> McTimerSlot for RefCell<W> {
         match self.borrow().load() {
             Ok(value) => value.unwrap_or(0),
             Err(_) => {
-                crate::logging::warn!("mc_timer load failed — starting from 0");
+                warn!("mc_timer load failed — starting from 0");
                 0
             }
         }
@@ -192,13 +192,13 @@ impl<W: McTimerStore> McTimerSlot for RefCell<W> {
 
     fn save(&self, value: u64) {
         if self.borrow_mut().save(value).is_err() {
-            crate::logging::warn!("mc_timer save failed — watermark not persisted");
+            warn!("mc_timer save failed — watermark not persisted");
         }
     }
 
     fn clear(&self) {
         if self.borrow_mut().clear().is_err() {
-            crate::logging::warn!("mc_timer clear failed");
+            warn!("mc_timer clear failed");
         }
     }
 }

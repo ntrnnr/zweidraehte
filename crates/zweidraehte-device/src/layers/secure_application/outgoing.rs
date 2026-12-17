@@ -25,7 +25,6 @@ use zweidraehte_proto::messages::{
 
 use zweidraehte_proto::security::{self, SequenceNumberStorage};
 
-use crate::logging::warn;
 use crate::objects::tables::AddressTable;
 
 // ============================================================================

@@ -17,8 +17,6 @@ use crate::{
 };
 use zweidraehte_proto::messages::knx::{ApciCode, KnxMessageBuffer, ServiceType, offsets};
 
-use crate::logging::{debug, warn};
-
 /// AL service extension for user manufacturer info.
 ///
 /// Returns the 3-byte `USER_MANUFACTURER_INFO` from the `StackDefinition`.

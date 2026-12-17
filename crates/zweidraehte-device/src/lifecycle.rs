@@ -95,10 +95,10 @@ pub async fn lifecycle_event_logger<D: crate::definition::StackDefinition>(knx: 
     let mut events = knx.lifecycle_events();
     loop {
         match events.next_message_pure().await {
-            LifecycleEvent::ApplicationStarted => crate::logging::info!("Application STARTED"),
-            LifecycleEvent::ApplicationStopped => crate::logging::info!("Application STOPPED"),
-            LifecycleEvent::PeiStarted => crate::logging::info!("PEI STARTED"),
-            LifecycleEvent::PeiStopped => crate::logging::info!("PEI STOPPED"),
+            LifecycleEvent::ApplicationStarted => info!("Application STARTED"),
+            LifecycleEvent::ApplicationStopped => info!("Application STOPPED"),
+            LifecycleEvent::PeiStarted => info!("PEI STARTED"),
+            LifecycleEvent::PeiStopped => info!("PEI STOPPED"),
             _ => {}
         }
     }

@@ -25,8 +25,6 @@ use zweidraehte_proto::messages::{
     knx::{ApciCode, KnxMessageBuffer, ServiceType},
 };
 
-use crate::logging::{debug, error, trace, warn};
-
 /// AL service extension for serial-number-based individual address services.
 ///
 /// Handles:

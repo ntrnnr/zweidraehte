@@ -41,8 +41,6 @@ use zweidraehte_proto::messages::{
     knx::{Ctrl2Field, KnxMessageBuffer, ServiceType, Tpci, offsets},
 };
 
-use crate::logging::{debug, warn};
-
 use super::p2p_feature::{P2pFeature, WithP2p};
 use zweidraehte_proto::security::SEQ6_MAX;
 

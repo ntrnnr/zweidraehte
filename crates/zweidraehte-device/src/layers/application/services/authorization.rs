@@ -24,8 +24,6 @@ use zweidraehte_proto::messages::{
     knx::{ApciCode, KnxMessageBuffer, ServiceType},
 };
 
-use crate::logging::{debug, error, warn};
-
 // ============================================================================
 // Extension Type
 // ============================================================================

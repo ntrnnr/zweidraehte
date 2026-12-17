@@ -21,8 +21,6 @@ use zweidraehte_proto::messages::{
     knx::{ApciCode, KnxMessageBuffer, ServiceType},
 };
 
-use crate::logging::{debug, error};
-
 /// AL service extension for legacy ADC read service.
 ///
 /// Returns dummy sum (0x0000) for channels 0-5, count 0 for others.

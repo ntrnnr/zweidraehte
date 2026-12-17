@@ -36,8 +36,6 @@ use zweidraehte_proto::messages::{
 
 use zweidraehte_proto::pdt::PropertyDataType;
 
-use crate::logging::{debug, error, warn};
-
 // ============================================================================
 // Extension Type
 // ============================================================================

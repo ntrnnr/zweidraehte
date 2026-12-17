@@ -218,7 +218,7 @@ where
         // Another task may mark the state dirty as the guard lowers.
         knx.state().clear_dirty();
     } else {
-        crate::logging::warn!("config compaction failed; the next flush retries");
+        warn!("config compaction failed; the next flush retries");
     }
 }
 

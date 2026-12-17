@@ -45,8 +45,6 @@ use crate::StackState;
 use crate::definition::StackDefinition;
 use crate::state::HasSecurityState;
 // `info!` is only invoked from the conformance-gated time-scaling path.
-#[cfg(feature = "conformance")]
-use crate::logging::info;
 use crate::objects::tables::HasAssociationTable;
 use crate::prelude::HasAddressTable;
 use crate::storage::SecureDeviceIdentity;

@@ -75,9 +75,6 @@ mod stack_handle;
 mod timing;
 pub use stack_handle::{Stack, SyncError, SyncOptions};
 
-#[doc(hidden)]
-pub mod logging;
-
 /// Macro-support re-exports for `#[derive(...)]` users.
 ///
 /// Proc macros emitted by this crate's sibling

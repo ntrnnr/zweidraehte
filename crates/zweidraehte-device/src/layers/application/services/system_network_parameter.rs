@@ -37,8 +37,6 @@ use zweidraehte_proto::messages::{
     knx::{ApciCode, DestinationAddress, KnxMessageBuffer, Priority, RequiredSecurity, ServiceType},
 };
 
-use crate::logging::{debug, error, trace, warn};
-
 // TODO: Implement more modes (PowerReset and ExFactoryState) - spec 03/05/02 §2.20.1.5 & .6
 
 /// A serial-number response waiting out its random delay.

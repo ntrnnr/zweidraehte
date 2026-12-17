@@ -17,7 +17,6 @@ use core::cell::{Cell, RefCell};
 use crate::StackDefinition;
 use crate::bcus::system_b::{Extension, ExtensionState};
 use crate::ip::{HasIpSecureView, IpSecureStateView};
-use crate::logging::warn;
 use crate::objects::interface::{
     FullPropertyReadRequest, FullPropertyWriteRequest, FunctionPropertyRequest, FunctionPropertyResult, PropertyError,
     WriteResponse, interface_object_augment, pid,

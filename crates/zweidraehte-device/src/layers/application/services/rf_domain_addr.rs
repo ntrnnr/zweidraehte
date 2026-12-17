@@ -34,8 +34,6 @@ use zweidraehte_proto::messages::{
     knx::{ApciCode, KnxMessageBuffer, ServiceType},
 };
 
-use crate::logging::{debug, trace, warn};
-
 /// Length of an RF Domain Address.
 const RF_DOA_LEN: usize = 6;
 

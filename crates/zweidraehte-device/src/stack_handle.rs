@@ -874,7 +874,7 @@ where
             Err(FlushError::Failed) => {
                 let failures = &self.inner.layer_context.save_failures;
                 failures.set(failures.get().wrapping_add(1));
-                crate::logging::warn!("config flush failed; changes remain pending");
+                warn!("config flush failed; changes remain pending");
             }
         }
 

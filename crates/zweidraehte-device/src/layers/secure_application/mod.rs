@@ -37,7 +37,6 @@ use zweidraehte_proto::messages::{
 };
 use zweidraehte_proto::security::{self, GoSecurityFlags, SeqVerdict, policy};
 
-use crate::logging::{debug, warn};
 use crate::objects::comm::HasGoSecurityView;
 use crate::objects::tables::{AddressTable, LoadState};
 use crate::router::Outbox;
