@@ -16,6 +16,7 @@ use crate::schema::{ComObject, ComObjectPriority, ComObjectRef, EnableFlag, Para
 
 use super::device::Device;
 use super::model::ParameterValue;
+use super::text_pattern::TextPattern;
 
 // ============================================================================
 // Format-neutral product settings
@@ -306,6 +307,15 @@ fn validate_value(device: &Device, param_id: &str, value: &ParameterValue) -> Re
             let capacity = (t.size_in_bit / 8) as usize;
             if s.len() > capacity {
                 return Err(invalid(format!("{} bytes of text exceed the field's {capacity}", s.len())));
+            }
+
+            // A pattern the editor cannot check refuses every value rather
+            // than letting one through unchecked.
+            if let Some(pattern) = &t.pattern {
+                let compiled = TextPattern::new(pattern).map_err(|error| invalid(error.to_string()))?;
+                if !compiled.matches(s) {
+                    return Err(invalid(format!("{s:?} does not match the pattern `{pattern}`")));
+                }
             }
         }
         (ParameterTypeDef::TypeColor(color), ParameterValue::Text(value)) => {
@@ -951,6 +961,45 @@ mod tests {
             assert_eq!(device.get_parameter_value("M-00FA_A-1_P-6_R-6"), Some(&ParameterValue::Text(valid.into())));
             device.evaluate(&[]).expect("address remains valid under checked evaluation");
         }
+    }
+
+    #[test]
+    fn a_text_pattern_must_match_the_whole_value() {
+        let product = |pattern: &str| {
+            let xml = FIXTURE.replace(
+                r#"<TypeText SizeInBit="240" />"#,
+                &format!(r#"<TypeText SizeInBit="240" Pattern="{pattern}" />"#),
+            );
+            let selected = crate::product::SelectedProduct::from_document(
+                parse_application_program(&xml).expect("pattern fixture document"),
+                None,
+                None,
+            )
+            .expect("pattern product");
+            Device::from_product(std::sync::Arc::new(selected), None, None)
+        };
+        let apply = |device: &mut Device, text: &str| {
+            let settings = ProductConfiguration {
+                parameters: vec![ParameterSetting {
+                    id: "M-00FA_A-1_P-6_R-6".into(),
+                    value: ParameterValue::Text(text.into()),
+                }],
+                objects: Vec::new(),
+            };
+            apply_configuration(device, &settings)
+        };
+
+        let mut device = product("[A-Z][a-z]+");
+        apply(&mut device, "Kitchen").expect("the value matches");
+        for text in ["kitchen", "Kitchen 2", ""] {
+            let error = apply(&mut device, text).expect_err("the value does not match");
+            assert!(error.to_string().contains("does not match the pattern"), "{error}");
+        }
+
+        // A pattern that cannot be checked lets nothing through.
+        let mut device = product(r"\p{IsBasicLatin}*");
+        let error = apply(&mut device, "Kitchen").expect_err("the pattern is unsupported");
+        assert!(error.to_string().contains("block escape"), "{error}");
     }
 
     #[test]

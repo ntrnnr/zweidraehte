@@ -21,6 +21,7 @@ pub mod model;
 pub mod parser;
 pub mod presentation;
 pub(crate) mod scripting;
+pub(crate) mod text_pattern;
 pub mod translations;
 
 // Re-export key types for convenience
