@@ -30,6 +30,7 @@ pub const KEY_GROUPS: &[KeyGroup] = &[
             ("o", "project overview"),
             ("K", "key editor"),
             ("L", "display language"),
+            ("M", "the status messages shown so far, in full"),
             ("?", "this help"),
             ("q", "quit"),
         ],

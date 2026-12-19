@@ -1082,6 +1082,22 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         return;
     }
 
+    // So does the status message view.
+    if app.messages_scroll().is_some() {
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('M') => app.close_messages(),
+            KeyCode::Up => app.scroll_messages(-1),
+            KeyCode::Down => app.scroll_messages(1),
+            KeyCode::PageUp => app.scroll_messages(-10),
+            KeyCode::PageDown => app.scroll_messages(10),
+            KeyCode::Home => app.scroll_messages(i32::from(u16::MIN) - i32::from(u16::MAX)),
+            KeyCode::End => app.scroll_messages(i32::from(u16::MAX)),
+            _ => {}
+        }
+
+        return;
+    }
+
     if app.key_editor_active() {
         match code {
             KeyCode::Esc => app.key_editor_cancel(),
@@ -1128,6 +1144,9 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         }
         KeyCode::Char('?') if !in_edit_mode => {
             app.open_help();
+        }
+        KeyCode::Char('M') if !in_edit_mode => {
+            app.open_messages();
         }
         KeyCode::Char('e') if !in_edit_mode => {
             app.export_project();

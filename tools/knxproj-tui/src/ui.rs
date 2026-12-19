@@ -115,6 +115,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_help(frame, scroll);
     }
 
+    if let Some(scroll) = app.messages_scroll() {
+        render_messages(frame, app, scroll);
+    }
+
     // The download popup outranks everything.
     if app.operations().download().is_some() {
         render_download_popup(frame, app);
@@ -719,6 +723,40 @@ fn render_help(frame: &mut Frame, scroll: u16) {
                 .style(Style::default().bg(Color::Black)),
         )
         .scroll((scroll, 0));
+    frame.render_widget(paragraph, area);
+}
+
+/// The status messages shown so far, newest first, each wrapped to the
+/// popup's width, with a blank line between them.
+fn render_messages(frame: &mut Frame, app: &App, scroll: u16) {
+    let area = centered_rect(80, 86, frame.area());
+    frame.render_widget(Clear, area);
+
+    // Wrapped here rather than by the paragraph, so the number of lines,
+    // and with it the furthest useful scroll, is known.
+    let width = usize::from(area.width.saturating_sub(2)).max(1);
+    let mut lines: Vec<Line> = Vec::new();
+    for (index, message) in app.status_history().enumerate() {
+        if index > 0 {
+            lines.push(Line::from(""));
+        }
+        let style = if index == 0 { Style::default().fg(Color::Yellow) } else { Style::default().fg(Color::White) };
+        lines.extend(wrap_result_text(message, width).into_iter().map(|line| Line::from(Span::styled(line, style))));
+    }
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled("No status message yet", Style::default().fg(Color::DarkGray))));
+    }
+
+    let last = u16::try_from(lines.len().saturating_sub(1)).unwrap_or(u16::MAX);
+    let paragraph = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title(" Status messages, newest first  [↑/↓ PgUp/PgDn: scroll | M/Esc: close] ")
+                .style(Style::default().bg(Color::Black)),
+        )
+        .scroll((scroll.min(last), 0));
     frame.render_widget(paragraph, area);
 }
 
@@ -2228,6 +2266,32 @@ fn render_dropdown_popup(
     frame.render_widget(list, inner);
 }
 
+/// A status message on a line `width` cells wide. One that does not fit,
+/// or has more than one line, is cut and says where to read the rest.
+fn status_line_text(message: &str, width: usize) -> String {
+    const HINT: &str = " … M: full message";
+
+    let text = format!(" {message}");
+    if UnicodeWidthStr::width(text.as_str()) <= width && !text.contains('\n') {
+        return text;
+    }
+
+    let first = text.lines().next().unwrap_or_default();
+    let room = width.saturating_sub(UnicodeWidthStr::width(HINT));
+    let mut shown = String::new();
+    let mut used = 0;
+    for character in first.chars() {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if used + character_width > room {
+            break;
+        }
+        shown.push(character);
+        used += character_width;
+    }
+
+    format!("{shown}{HINT}")
+}
+
 fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     // Cached on App: counting means hashing every visible ref id,
     // far too expensive per frame on large products.
@@ -2237,7 +2301,8 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     // Feedback (export result, input error) displaces the key hints
     // until the next message replaces it.
     if let Some(message) = app.navigation().status_message.as_deref() {
-        let status = Paragraph::new(format!(" {message}")).style(Style::default().fg(Color::Black).bg(Color::Yellow));
+        let text = status_line_text(message, usize::from(area.width));
+        let status = Paragraph::new(text).style(Style::default().fg(Color::Black).bg(Color::Yellow));
         frame.render_widget(status, area);
 
         return;
@@ -3048,6 +3113,20 @@ mod layout_tests {
         CatalogLeafView, CatalogManufacturerView, CatalogProjectDefaults, CatalogRegistrationKind,
         CatalogRegistrationView, CatalogSectionView, PackageCatalogView,
     };
+
+    #[test]
+    fn a_status_message_that_does_not_fit_points_to_the_message_view() {
+        assert_eq!(status_line_text("Saved", 40), " Saved");
+
+        let long = "Cannot change the topology: line 1.1 still holds devices";
+        let cut = status_line_text(long, 40);
+        assert_eq!(UnicodeWidthStr::width(cut.as_str()), 40, "{cut}");
+        assert!(cut.starts_with(" Cannot change the"), "{cut}");
+        assert!(cut.ends_with(" … M: full message"), "{cut}");
+
+        let two_lines = status_line_text("Program failed\nthe device did not answer", 80);
+        assert_eq!(two_lines, " Program failed … M: full message");
+    }
 
     fn rendered_text(terminal: &Terminal<TestBackend>) -> String {
         let buffer = terminal.backend().buffer();

@@ -2,7 +2,7 @@
 
 use crate::catalog_view::{CatalogAddRequest, CatalogProjectDefaults, PackageCatalogView, ProjectCatalogDialog};
 use crate::project_view::{ProjectKeyEditor, ProjectNavigation, ProjectNavigationTarget, ProjectOverview};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -483,6 +483,12 @@ pub struct App {
     pending_topology_action: Option<crate::topology_form::TopologyAction>,
     /// The key help (`?`), while it is open: how far it is scrolled.
     help_scroll: Option<u16>,
+    /// The status messages shown so far, newest first, at most
+    /// `STATUS_HISTORY_LENGTH` of them.
+    status_history: VecDeque<String>,
+    /// The status message view (`M`), while it is open: how far it is
+    /// scrolled.
+    messages_scroll: Option<u16>,
     /// The dialog that chooses the networks the interface search goes out
     /// on, while it is open.
     network_dialog: Option<crate::search_networks::NetworkDialog>,
@@ -490,6 +496,8 @@ pub struct App {
 
 impl App {
     const STATUS_MESSAGE_DURATION: std::time::Duration = std::time::Duration::from_secs(4);
+    /// How many past status messages the message view keeps.
+    const STATUS_HISTORY_LENGTH: usize = 50;
 
     /// Create an editor from a fully prepared product and its metadata.
     pub fn new(product: PreparedEditorProduct) -> Self {
@@ -532,6 +540,8 @@ impl App {
             topology_deletion: None,
             pending_topology_action: None,
             help_scroll: None,
+            status_history: VecDeque::new(),
+            messages_scroll: None,
             network_dialog: None,
         };
 
@@ -849,9 +859,44 @@ impl App {
                     return true;
                 }
             }
-            _ => self.navigation.status_message_timer = Some((message.clone(), now)),
+            // A message seen for the first time. Every message on the
+            // status line passes here once, so this is where the history
+            // is kept; one replaced before the next poll was never shown.
+            _ => {
+                if self.status_history.len() == Self::STATUS_HISTORY_LENGTH {
+                    self.status_history.pop_back();
+                }
+                self.status_history.push_front(message.clone());
+                self.navigation.status_message_timer = Some((message.clone(), now));
+            }
         }
         false
+    }
+
+    /// `M`: the status messages shown so far, in full.
+    pub fn open_messages(&mut self) {
+        self.messages_scroll = Some(0);
+    }
+
+    pub fn close_messages(&mut self) {
+        self.messages_scroll = None;
+    }
+
+    /// How far the open message view is scrolled, `None` while it is
+    /// closed. The view limits it to what it has to show.
+    pub fn messages_scroll(&self) -> Option<u16> {
+        self.messages_scroll
+    }
+
+    pub fn scroll_messages(&mut self, lines: i32) {
+        if let Some(scroll) = &mut self.messages_scroll {
+            *scroll = u16::try_from((i32::from(*scroll) + lines).clamp(0, i32::from(u16::MAX))).unwrap_or(0);
+        }
+    }
+
+    /// The status messages shown so far, newest first.
+    pub fn status_history(&self) -> impl Iterator<Item = &str> {
+        self.status_history.iter().map(String::as_str)
     }
 
     /// Move the splitter nearest the focused pane. Horizontal arrows move
@@ -4583,6 +4628,34 @@ mod project_editor_tests {
             app.poll_startup_status();
             assert_eq!(app.project_device_secured(&button), !secured.is_empty());
         }
+    }
+
+    #[test]
+    fn every_shown_status_message_is_kept_newest_first_up_to_a_limit() {
+        let mut app = parameter_ref_default_app();
+        app.navigation.status_message = None;
+        app.poll_status_message();
+        assert_eq!(app.status_history().count(), 0);
+
+        for number in 0..App::STATUS_HISTORY_LENGTH + 2 {
+            app.set_status_message(format!("message {number}"));
+            app.poll_status_message();
+            // Polling again does not record the same showing twice.
+            app.poll_status_message();
+        }
+
+        let history: Vec<_> = app.status_history().collect();
+        assert_eq!(history.len(), App::STATUS_HISTORY_LENGTH);
+        assert_eq!(history.first(), Some(&format!("message {}", App::STATUS_HISTORY_LENGTH + 1).as_str()));
+        assert_eq!(history.last(), Some(&"message 2"));
+
+        app.open_messages();
+        app.scroll_messages(-5);
+        assert_eq!(app.messages_scroll(), Some(0));
+        app.scroll_messages(3);
+        assert_eq!(app.messages_scroll(), Some(3));
+        app.close_messages();
+        assert_eq!(app.messages_scroll(), None);
     }
 
     #[test]
