@@ -340,6 +340,9 @@ pub enum EditMode {
     },
     /// Editing a number parameter
     NumberInput { param_id: String, buffer: String, select_all: bool, min: Option<i64>, max: Option<i64> },
+    /// Editing a floating-point parameter as decimal text, with a cursor
+    /// as in a text parameter; the commit parses and clamps it.
+    FloatInput { param_id: String, buffer: String, cursor: usize, min: f64, max: f64 },
     /// Editing a text parameter
     TextInput { param_id: String, buffer: String, cursor: usize },
     /// Selecting the display language from a popup list.
@@ -1644,15 +1647,22 @@ impl App {
                     self.navigation.status_message = Some(format!("Cannot recalculate programming status: {error}"));
                 }
             }
+            EditMode::FloatInput { param_id, buffer, min, max, .. } => {
+                // Commit the number, clamped to the type's bounds as an
+                // integer is. Text that is no number keeps the editor open
+                // with the reason, so it can be corrected.
+                let Ok(value) = buffer.trim().parse::<f64>() else {
+                    self.navigation.status_message = Some(format!("{:?} is not a number", buffer.trim()));
+                    return;
+                };
+                let value = if value.is_nan() { value } else { value.clamp(*min, *max) };
+                let param_id = param_id.clone();
+                self.commit_checked_edit(&param_id, ParameterValue::Float(value));
+            }
             EditMode::TextInput { param_id, buffer, .. } => {
-                // Commit the text
                 let param_id = param_id.clone();
                 let text = buffer.clone();
-                let changed = self.product.set_parameter(&mut self.navigation, &param_id, ParameterValue::Text(text));
-                self.navigation.edit_mode = EditMode::None;
-                if changed && let Err(error) = self.refresh_programming_statuses_after_edit() {
-                    self.navigation.status_message = Some(format!("Cannot recalculate programming status: {error}"));
-                }
+                self.commit_checked_edit(&param_id, ParameterValue::Text(text));
             }
             EditMode::NetNameInput { net, buffer, .. } => {
                 let net = net.clone();
@@ -3275,6 +3285,22 @@ impl App {
         }
     }
 
+    /// Commit a typed value once the product's type accepts it: its
+    /// length, format, address family or range. A refused value keeps the
+    /// editor open, with the reason in the status line.
+    fn commit_checked_edit(&mut self, param_id: &str, value: ParameterValue) {
+        if let Err(error) = self.product.view().device.check_parameter_value(param_id, &value) {
+            self.navigation.status_message = Some(error.to_string());
+            return;
+        }
+
+        let changed = self.product.set_parameter(&mut self.navigation, param_id, value);
+        self.navigation.edit_mode = EditMode::None;
+        if changed && let Err(error) = self.refresh_programming_statuses_after_edit() {
+            self.navigation.status_message = Some(format!("Cannot recalculate programming status: {error}"));
+        }
+    }
+
     fn enter_edit_mode(&mut self) {
         let Some((param_id, widget)) = self.selected_parameter() else { return };
 
@@ -3295,6 +3321,11 @@ impl App {
             WidgetType::Number { value, min, max } => {
                 self.navigation.edit_mode =
                     EditMode::NumberInput { param_id, buffer: value.to_string(), select_all: true, min, max };
+            }
+            WidgetType::Float { value, min, max } => {
+                let buffer = value.to_string();
+                let cursor = buffer.len();
+                self.navigation.edit_mode = EditMode::FloatInput { param_id, buffer, cursor, min, max };
             }
             WidgetType::Text { value } => {
                 let len = value.len();
@@ -3332,6 +3363,14 @@ impl App {
                 buffer.insert(*cursor, c);
                 *cursor += c.len_utf8();
             }
+            // What a decimal number can be written with; whether it is one
+            // is decided on commit.
+            EditMode::FloatInput { buffer, cursor, .. }
+                if c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E') =>
+            {
+                buffer.insert(*cursor, c);
+                *cursor += c.len_utf8();
+            }
             EditMode::NetNameInput { buffer, cursor, .. } if !c.is_control() => {
                 buffer.insert(*cursor, c);
                 *cursor += c.len_utf8();
@@ -3360,7 +3399,7 @@ impl App {
             EditMode::GroupAddressInput { buffer, .. } | EditMode::ObjectFlagsInput { buffer, .. } => {
                 buffer.pop();
             }
-            EditMode::TextInput { buffer, cursor, .. } if *cursor > 0 => {
+            EditMode::TextInput { buffer, cursor, .. } | EditMode::FloatInput { buffer, cursor, .. } if *cursor > 0 => {
                 let previous = buffer[..*cursor].char_indices().next_back().map_or(0, |(index, _)| index);
                 buffer.drain(previous..*cursor);
                 *cursor = previous;
@@ -5189,14 +5228,80 @@ mod project_editor_tests {
             }
             let app = App::new(prepared_fixture(&xml, EMPTY_MASTER));
             for id in ["M-00FA_A-2_P-INLINE_R-1", "M-00FA_A-2_MD-PAGE_M-1::M-00FA_A-2_MD-PAGE_P-1_R-1"] {
-                let WidgetType::ReadOnly { value } = FormPresentation::parameter_widget(
+                let WidgetType::Float { value, min, max } = FormPresentation::parameter_widget(
                     &app.product.view().device.parameter_description(id).expect("parameter"),
                 ) else {
-                    panic!("float editing is intentionally unsupported: {encoding} {id}");
+                    panic!("a writable float parameter has a float widget: {encoding} {id}");
                 };
-                assert_eq!(value, "2.75", "{encoding} {id}");
+                assert_eq!((value, min, max), (2.75, 0.0, 100.0), "{encoding} {id}");
             }
         }
+    }
+
+    /// `TABLE_FIXTURE` with its restriction type replaced by `type_xml`
+    /// and both parameters given `value`.
+    fn retyped_table_fixture(type_xml: &str, value: &str) -> App {
+        let start = TABLE_FIXTURE.find("<TypeRestriction").expect("fixture restriction");
+        let end =
+            TABLE_FIXTURE.find("</TypeRestriction>").expect("fixture restriction end") + "</TypeRestriction>".len();
+        let mut xml = TABLE_FIXTURE.to_owned();
+        xml.replace_range(start..end, type_xml);
+        for id in ["M-00FA_A-2_P-INLINE", "M-00FA_A-2_MD-PAGE_P-1"] {
+            xml = xml.replace(&format!("RefId=\"{id}\"/>"), &format!("RefId=\"{id}\" Value=\"{value}\"/>"));
+        }
+        App::new(prepared_fixture(&xml, EMPTY_MASTER))
+    }
+
+    #[test]
+    fn a_float_edit_is_clamped_and_text_that_is_no_number_stays_open() {
+        let mut app =
+            retyped_table_fixture(r#"<TypeFloat Encoding="DPT 9" minInclusive="0" maxInclusive="100"/>"#, "2.75");
+        let id = "M-00FA_A-2_P-INLINE_R-1";
+        let float_input = |buffer: &str| EditMode::FloatInput {
+            param_id: id.into(),
+            buffer: buffer.into(),
+            cursor: buffer.len(),
+            min: 0.0,
+            max: 100.0,
+        };
+
+        app.navigation.edit_mode = float_input("250.5");
+        app.activate();
+        assert!(matches!(app.navigation.edit_mode, EditMode::None));
+        assert_eq!(app.product.view().device.get_parameter_value(id), Some(&ParameterValue::Float(100.0)));
+
+        app.navigation.edit_mode = float_input("12,5");
+        app.activate();
+        assert!(matches!(app.navigation.edit_mode, EditMode::FloatInput { .. }));
+        assert_eq!(app.navigation.status_message.as_deref(), Some("\"12,5\" is not a number"));
+        assert_eq!(app.product.view().device.get_parameter_value(id), Some(&ParameterValue::Float(100.0)));
+    }
+
+    #[test]
+    fn an_ip_address_is_edited_as_text_and_checked_against_its_version() {
+        let mut app =
+            retyped_table_fixture(r#"<TypeIPAddress AddressType="HostAddress" Version="IPv4"/>"#, "192.168.1.10");
+        let id = "M-00FA_A-2_P-INLINE_R-1";
+        let description = app.product.view().device.parameter_description(id).expect("parameter");
+        let WidgetType::Text { value } = FormPresentation::parameter_widget(&description) else {
+            panic!("an IP address is edited as text");
+        };
+        assert_eq!(value, "192.168.1.10");
+
+        let text_input =
+            |buffer: &str| EditMode::TextInput { param_id: id.into(), buffer: buffer.into(), cursor: buffer.len() };
+
+        // An IPv6 address does not fit an IPv4 parameter.
+        app.navigation.edit_mode = text_input("fe80::1");
+        app.activate();
+        assert!(matches!(app.navigation.edit_mode, EditMode::TextInput { .. }));
+        let refusal = app.navigation.status_message.clone().expect("the refusal is shown");
+        assert!(refusal.contains("IPv4"), "{refusal}");
+
+        app.navigation.edit_mode = text_input("10.0.0.7");
+        app.activate();
+        assert!(matches!(app.navigation.edit_mode, EditMode::None));
+        assert_eq!(app.product.view().device.get_parameter_value(id), Some(&ParameterValue::Text("10.0.0.7".into())));
     }
 
     #[test]

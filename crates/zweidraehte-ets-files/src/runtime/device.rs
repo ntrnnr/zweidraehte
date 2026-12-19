@@ -442,6 +442,17 @@ impl Device {
         }
     }
 
+    /// Check a value an editor is about to commit against the parameter's
+    /// declared type, range and access, without storing it and without
+    /// running product scripts.
+    ///
+    /// # Errors
+    /// Rejects unknown, read-only, ill-typed and out-of-range values, as
+    /// [`Self::try_set_parameter_value`] does before its scripts run.
+    pub fn check_parameter_value(&self, id: &str, value: &ParameterValue) -> Result<(), ConfigurationError> {
+        validate_setting(self, id, value)
+    }
+
     /// Edit one currently visible parameter, retaining inactive draft values.
     ///
     /// Unlike applying a programming configuration, hiding a previously edited

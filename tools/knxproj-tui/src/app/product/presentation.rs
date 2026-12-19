@@ -47,6 +47,7 @@ impl TerminalWidgetWidth for WidgetType {
                 options.iter().map(|(_, text)| UnicodeWidthStr::width(text.as_str())).max().unwrap_or(1) + 4
             }
             WidgetType::Number { value, .. } => value.to_string().len() + UnicodeWidthStr::width(suffix) + 3,
+            WidgetType::Float { value, .. } => value.to_string().len() + UnicodeWidthStr::width(suffix) + 3,
             WidgetType::Text { value } => UnicodeWidthStr::width(value.as_str()) + 2,
             WidgetType::ReadOnly { value } => {
                 UnicodeWidthStr::width(value.as_str()) + UnicodeWidthStr::width(suffix) + 1

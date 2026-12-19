@@ -4,8 +4,8 @@
 //! pages and controls without terminal sizes, cursor state, HTML, or Master Data.
 //! Borrow a new projection after an edit; never treat an old page as validation.
 //!
-//! This preserves the current TUI's supported controls. TODO: editable floats,
-//! IP addresses and product button actions need shared runtime support.
+//! This preserves the current TUI's supported controls. TODO: product button
+//! actions need shared runtime support.
 
 use std::{fmt, mem};
 
@@ -44,7 +44,7 @@ impl FormNode {
 ///
 /// The complete tree lets each frontend own its navigation. Page controls are
 /// loaded on demand rather than serializing every page after every edit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormSnapshot {
     pub version: u32,
     pub program_id: String,
@@ -101,7 +101,7 @@ impl fmt::Debug for FormPresentation<'_> {
 }
 
 /// Widget type for rendering.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum WidgetType {
     /// Dropdown/enum selector
@@ -117,7 +117,13 @@ pub enum WidgetType {
         #[serde(with = "optional_decimal_integer")]
         max: Option<i64>,
     },
-    /// Text input field
+    /// Decimal input for a floating-point parameter, within the type's
+    /// inclusive bounds. The stored encoding (DPT 9, IEEE 754) may round
+    /// the value when it is written to the device.
+    Float { value: f64, min: f64, max: f64 },
+    /// Text input field. IP-address parameters use it too: their value is
+    /// the address as text, checked against the declared version when it is
+    /// committed.
     Text { value: String },
     /// Read-only display
     ReadOnly { value: String },
@@ -483,7 +489,7 @@ fn module_definition_is_inline(module_def: &ModuleDef) -> bool {
 }
 
 /// Item in the parameter content area.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum ContentItem {
     /// A parameter with its widget
@@ -523,7 +529,7 @@ pub enum ContentItem {
 }
 
 /// An editable ETS parameter table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParameterTable {
     /// Heading for the row-label column (often `#`).
     pub corner_label: String,
@@ -538,13 +544,13 @@ pub struct ParameterTableColumn {
     pub weight: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParameterTableRow {
     pub text: String,
     pub cells: Vec<Option<ParameterTableCell>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum ParameterTableCell {
     Parameter {
@@ -1688,15 +1694,25 @@ impl<'device> FormPresentation<'device> {
                     WidgetType::Number { value, min: Some(time.min_inclusive), max: Some(time.max_inclusive) }
                 }
             }
-            Some(ParameterTypeDef::TypeFloat(_)) => {
-                let val = match value {
-                    Some(ParameterValue::Float(v)) => v.to_string(),
-                    Some(ParameterValue::Integer(v)) => v.to_string(),
-                    _ => "0".to_string(),
+            Some(ParameterTypeDef::TypeFloat(float)) => {
+                let value = match value {
+                    Some(ParameterValue::Float(value)) => *value,
+                    Some(ParameterValue::Integer(value)) => *value as f64,
+                    _ => 0.0,
                 };
-                WidgetType::ReadOnly { value: val }
+
+                if read_only {
+                    WidgetType::ReadOnly { value: value.to_string() }
+                } else {
+                    WidgetType::Float { value, min: float.min_inclusive, max: float.max_inclusive }
+                }
             }
-            Some(ParameterTypeDef::TypeText(_) | ParameterTypeDef::TypeColor(_) | ParameterTypeDef::TypeDate(_)) => {
+            Some(
+                ParameterTypeDef::TypeText(_)
+                | ParameterTypeDef::TypeColor(_)
+                | ParameterTypeDef::TypeDate(_)
+                | ParameterTypeDef::TypeIpAddress(_),
+            ) => {
                 let val = match value {
                     Some(ParameterValue::Text(s)) => s.clone(),
                     _ => String::new(),
@@ -1709,9 +1725,7 @@ impl<'device> FormPresentation<'device> {
                     _ => "—".to_string(),
                 },
             },
-            Some(ParameterTypeDef::TypeNone(_)) | Some(ParameterTypeDef::TypeIpAddress(_)) | None => {
-                WidgetType::ReadOnly { value: "—".to_string() }
-            }
+            Some(ParameterTypeDef::TypeNone(_)) | None => WidgetType::ReadOnly { value: "—".to_string() },
             // TypePicture should be handled separately - shouldn't reach here
             Some(ParameterTypeDef::TypePicture(_)) => WidgetType::ReadOnly { value: "[picture]".to_string() },
         }

@@ -1133,6 +1133,7 @@ fn create_content_lines<'a>(
             let editing = match &app.navigation().edit_mode {
                 EditMode::NumberInput { param_id: edit_id, .. } => edit_id == param_id,
                 EditMode::TextInput { param_id: edit_id, .. } => edit_id == param_id,
+                EditMode::FloatInput { param_id: edit_id, .. } => edit_id == param_id,
                 EditMode::EnumDropdown { param_id: edit_id, .. } => edit_id == param_id,
                 EditMode::GroupAddressInput { .. }
                 | EditMode::ObjectFlagsInput { .. }
@@ -1229,6 +1230,7 @@ fn render_parameter_table(frame: &mut Frame, area: Rect, app: &App, table: &Para
                     let editing = match &app.navigation().edit_mode {
                         EditMode::NumberInput { param_id: edited, .. }
                         | EditMode::TextInput { param_id: edited, .. }
+                        | EditMode::FloatInput { param_id: edited, .. }
                         | EditMode::EnumDropdown { param_id: edited, .. } => edited == param_id,
                         _ => false,
                     };
@@ -1525,6 +1527,33 @@ fn render_widget<'a>(widget: &WidgetType, editing: bool, app: &App, suffix: &str
                     Span::styled(value_str, Style::default().fg(Color::Cyan)),
                     Span::styled("]", Style::default().fg(Color::DarkGray)),
                     Span::styled(format!(" {}", suffix), Style::default().fg(Color::DarkGray)),
+                ]
+            }
+        }
+        WidgetType::Float { value, min, max } => {
+            let value_str = match &app.navigation().edit_mode {
+                EditMode::FloatInput { buffer, cursor, .. } if editing => {
+                    let mut text = buffer.clone();
+                    text.insert(*cursor, '▏');
+                    text
+                }
+                _ => value.to_string(),
+            };
+
+            if editing {
+                vec![
+                    Span::styled("[", Style::default().fg(Color::Yellow)),
+                    Span::styled(value_str, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                    Span::styled("]", Style::default().fg(Color::Yellow)),
+                    Span::styled(format!(" {suffix}"), Style::default().fg(Color::DarkGray)),
+                    Span::styled(format!(" ({min}..{max})"), Style::default().fg(Color::DarkGray)),
+                ]
+            } else {
+                vec![
+                    Span::styled("[", Style::default().fg(Color::DarkGray)),
+                    Span::styled(value_str, Style::default().fg(Color::Cyan)),
+                    Span::styled("]", Style::default().fg(Color::DarkGray)),
+                    Span::styled(format!(" {suffix}"), Style::default().fg(Color::DarkGray)),
                 ]
             }
         }
@@ -2217,6 +2246,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     let help = match (&app.navigation().edit_mode, app.navigation().current_tab, app.navigation().focus) {
         (EditMode::EnumDropdown { .. }, _, _) => "↑/↓: Select | Enter: Confirm | Esc: Cancel",
         (EditMode::NumberInput { .. }, _, _) => "Type number | Enter: Confirm | Esc: Cancel",
+        (EditMode::FloatInput { .. }, _, _) => "Type number | Enter: Confirm | Esc: Cancel",
         (EditMode::TextInput { .. }, _, _) => "Type text | Enter: Confirm | Esc: Cancel",
         (EditMode::NetNameInput { .. }, _, _) => "Type group-address name | Enter: Confirm | Esc: Cancel",
         (EditMode::LanguageSelect { .. }, _, _) => "↑/↓: Select language | Enter: Apply | Esc: Cancel",
