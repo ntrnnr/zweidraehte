@@ -170,7 +170,7 @@ impl AuthoredProject {
         }
 
         let mut source = self.source.clone();
-        remove_declaration(&mut source, area.span);
+        remove_topology_declaration(&mut source, area.span);
 
         Ok(source)
     }
@@ -255,7 +255,7 @@ impl AuthoredProject {
         }
 
         let mut source = self.source.clone();
-        remove_declaration(&mut source, authored.span);
+        remove_topology_declaration(&mut source, authored.span);
 
         Ok(source)
     }
@@ -358,7 +358,7 @@ impl AuthoredProject {
         }
 
         let mut source = self.source.clone();
-        remove_declaration(&mut source, authored.span);
+        remove_topology_declaration(&mut source, authored.span);
 
         Ok(source)
     }
@@ -371,8 +371,10 @@ impl AuthoredProject {
     /// line or on its sub-segment `segment`.
     ///
     /// Within its container only the address changes. Into another
-    /// container the declaration moves as written, comments inside it
-    /// included, re-indented to its new place. A segment's coupler does not
+    /// container the declaration moves as written, the comments inside it
+    /// and directly above it included, re-indented to its new place; the
+    /// blank line that set it apart stays behind only where it still
+    /// separates two declarations. A segment's coupler does not
     /// move (it is the segment's), and a device moves to address zero of a
     /// line only with a `routing` policy, as a coupler, and away from it
     /// only without one.
@@ -413,11 +415,13 @@ impl AuthoredProject {
             return Ok(apply(&self.source, vec![(device.address_decl_span, new_address)]));
         }
 
-        // The declaration as written, with the address replaced, then
-        // re-indented line by line to the indentation of its new place.
-        let mut declaration = self.source[device.span.start..device.span.end].to_owned();
-        let address_at = device.address_decl_span.start - device.span.start;
-        let address_end = device.address_decl_span.end - device.span.start;
+        // The declaration as written, with the comments that describe it
+        // and the address replaced, then re-indented line by line to the
+        // indentation of its new place.
+        let moved = with_leading_comments(&self.source, device.span);
+        let mut declaration = self.source[moved.start..moved.end].to_owned();
+        let address_at = device.address_decl_span.start - moved.start;
+        let address_end = device.address_decl_span.end - moved.start;
         declaration.replace_range(address_at..address_end, &new_address);
 
         let old_prefix = declaration_indent(&self.source, device.span).map_or("", |(_, prefix)| prefix);
@@ -436,19 +440,23 @@ impl AuthoredProject {
         let (insert_at, inserted) = last_child(&self.source, container, &block);
         let mut source = self.source.clone();
 
-        if insert_at >= device.span.end {
+        // Edit the later place first, so the earlier one's offsets stay
+        // valid. The removal takes the comments and a blank line above the
+        // declaration, all of which lie after a container that ends
+        // before it.
+        if insert_at >= moved.end {
             source.insert_str(insert_at, &inserted);
-            remove_declaration(&mut source, device.span);
+            remove_topology_declaration(&mut source, device.span);
         } else {
-            remove_declaration(&mut source, device.span);
+            remove_topology_declaration(&mut source, device.span);
             source.insert_str(insert_at, &inserted);
         }
 
         Ok(source)
     }
 
-    /// Delete a device's declaration. A segment's coupler goes with its
-    /// segment only.
+    /// Delete a device's declaration and the comments directly above it.
+    /// A segment's coupler goes with its segment only.
     pub fn render_device_remove(&self, id: &ProjectDeviceId) -> Result<String, RenderError> {
         let device = self.devices.get(id).ok_or_else(|| RenderError::UnknownDevice(id.clone()))?;
 
@@ -457,7 +465,7 @@ impl AuthoredProject {
         }
 
         let mut source = self.source.clone();
-        remove_declaration(&mut source, device.span);
+        remove_topology_declaration(&mut source, device.span);
 
         Ok(source)
     }
@@ -588,6 +596,58 @@ fn line_start(source: &str, at: usize) -> usize {
 /// The start of the line after the one `at` is on.
 fn line_end(source: &str, at: usize) -> usize {
     source[at..].find('\n').map_or(source.len(), |offset| at + offset + 1)
+}
+
+/// The declaration at `span` together with the comment lines directly
+/// above it, which describe it: from the first such comment (after its
+/// indentation) to the end of the declaration. A blank line ends the
+/// comments, and a declaration that shares its line owns none.
+fn with_leading_comments(source: &str, span: SourceSpan) -> SourceSpan {
+    if !starts_own_line(source, span) {
+        return span;
+    }
+
+    let mut start = span.start;
+    let mut line = line_start(source, span.start);
+
+    while line > 0 {
+        let previous = line_start(source, line - 1);
+        let text = &source[previous..line - 1];
+        let comment = text.trim_start();
+
+        if !(comment.starts_with('#') || comment.starts_with("//")) {
+            break;
+        }
+
+        start = previous + (text.len() - comment.len());
+        line = previous;
+    }
+
+    SourceSpan { start, end: span.end }
+}
+
+/// Delete a topology declaration with the comments that describe it, and
+/// the blank line that separated it from what came before where nothing
+/// follows it to separate: a blank line or the container's closing brace.
+/// A declaration's own lines are all it leaves behind.
+fn remove_topology_declaration(source: &mut String, span: SourceSpan) {
+    let span = with_leading_comments(source, span);
+    let first_line = line_start(source, span.start);
+    let own_lines = starts_own_line(source, span) && source[span.end..line_end(source, span.end)].trim().is_empty();
+
+    remove_declaration(source, span);
+
+    if !own_lines || first_line == 0 {
+        return;
+    }
+
+    let previous = line_start(source, first_line - 1);
+    let following = source[first_line..line_end(source, first_line)].trim();
+    let separated = following.is_empty() || following.starts_with('}');
+
+    if separated && source[previous..first_line].trim().is_empty() {
+        source.replace_range(previous..first_line, "");
+    }
 }
 
 /// Where `block` (whole, indented lines) goes as the last child of the
@@ -756,7 +816,7 @@ area 1 bench {
         let project = reparsed(bench().render_line_remove(1, 2).expect("the empty line goes"));
 
         assert!(!project.source().contains("attic"));
-        assert!(project.source().ends_with("        }\n    }\n\n}\n"));
+        assert!(project.source().ends_with("        }\n    }\n}\n"));
         assert!(matches!(bench().render_line_remove(1, 1), Err(RenderError::NotEmpty(_))));
     }
 
@@ -820,6 +880,69 @@ area 1 bench {
 
         assert_eq!(project.segment_of_device(&id("switch")).map(|at| at.segment), Some(1));
         assert!(project.source().contains("            device switch {\n                # the switch by the door\n"));
+    }
+
+    /// A line whose devices each have a comment above them and a blank
+    /// line between them.
+    const SPACED: &str = r#"area 1 bench {
+    line 1 lighting {
+        medium tp1
+
+        # by the door
+        device door {
+            product package:"sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            catalog_item "M-00FA_H-1_P-1_CI-1"
+            address 1.1.10
+        }
+
+        # by the window
+        device window {
+            product package:"sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            catalog_item "M-00FA_H-1_P-1_CI-1"
+            address 1.1.11
+        }
+    }
+
+    line 2 attic {
+        medium tp1
+    }
+}
+"#;
+
+    #[test]
+    fn a_moved_device_takes_its_comment_and_leaves_no_blank_line_behind() {
+        let project = AuthoredProject::parse(SPACED).expect("the source parses");
+
+        // The last device: the blank line above it separates nothing once
+        // it is gone.
+        let source = project.render_device_move(&id("window"), IndividualAddress::new(1, 2, 1), 0).expect("it moves");
+        assert!(source.contains("            address 1.1.10\n        }\n    }\n\n    line 2 attic {"), "{source}");
+        assert!(
+            source
+                .contains("    line 2 attic {\n        medium tp1\n        # by the window\n        device window {\n")
+        );
+        reparsed(source);
+
+        // The first device: one blank line still separates the line's
+        // medium from the device after it.
+        let source = project.render_device_move(&id("door"), IndividualAddress::new(1, 2, 1), 0).expect("it moves");
+        assert!(source.contains("        medium tp1\n\n        # by the window\n        device window {"), "{source}");
+        assert!(!source.contains("\n\n\n"), "{source}");
+        assert!(source.contains("        # by the door\n        device door {"));
+        reparsed(source);
+    }
+
+    #[test]
+    fn a_removed_device_takes_its_comment_and_leaves_no_blank_line_behind() {
+        let project = AuthoredProject::parse(SPACED).expect("the source parses");
+
+        let source = project.render_device_remove(&id("window")).expect("it goes");
+        assert!(!source.contains("by the window"));
+        assert!(source.contains("            address 1.1.10\n        }\n    }\n"), "{source}");
+
+        let source = project.render_device_remove(&id("door")).expect("it goes");
+        assert!(!source.contains("by the door"));
+        assert!(source.contains("        medium tp1\n\n        # by the window\n"), "{source}");
     }
 
     #[test]
