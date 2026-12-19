@@ -575,7 +575,14 @@ impl App {
     }
     pub fn poll_startup_status(&mut self) -> bool {
         let (changed, message) = self.project.poll_status();
-        if let Some(message) = message {
+
+        // The calculation's summary is news only where nothing else is
+        // shown. A message the operator's own action produced, such as an
+        // edit's result or its refusal, started the calculation in the
+        // first place; it stays until it times out.
+        if let Some(message) = message
+            && self.navigation.status_message.is_none()
+        {
             self.navigation.status_message = Some(message);
         }
 
@@ -4537,6 +4544,23 @@ mod project_editor_tests {
             app.poll_startup_status();
             assert_eq!(app.project_device_secured(&button), !secured.is_empty());
         }
+    }
+
+    #[test]
+    fn a_status_summary_leaves_an_edits_message_up() {
+        let (_directory, mut app, button) = app_with_project();
+        app.set_status_message("Moved relay to 2.1.5");
+
+        let snapshot = status_snapshot(&app, BTreeSet::from([button.clone()]));
+        install_snapshot(&mut app, snapshot);
+        assert_eq!(app.navigation.status_message.as_deref(), Some("Moved relay to 2.1.5"));
+
+        // With nothing shown, the summary appears.
+        app.navigation.status_message = None;
+        let snapshot = status_snapshot(&app, BTreeSet::from([button]));
+        install_snapshot(&mut app, snapshot);
+        let message = app.navigation.status_message.as_deref().expect("the summary is shown");
+        assert!(message.starts_with("Calculated programming status"), "{message}");
     }
 
     #[test]
