@@ -360,11 +360,13 @@ impl ParameterView {
         let nodes = std::mem::take(&mut self.nodes);
         let mut tree = std::mem::take(&mut self.tree);
 
-        let chosen = tree.show_with_menu(ui, &nodes, page, |ui, node| {
-            let ids = self.changed_below(product, node);
-            if reset_button(ui, (texts().reset_page)(ids.len()), !ids.is_empty()) {
-                actions.push(self.reset(ids, &node.label));
-            }
+        let chosen = tree.show_with(ui, &nodes, page, |response, node| {
+            response.context_menu(|ui| {
+                let ids = self.changed_below(product, node);
+                if reset_button(ui, (texts().reset_page)(ids.len()), !ids.is_empty()) {
+                    actions.push(self.reset(ids, &node.label));
+                }
+            });
         });
         self.nodes = nodes;
         self.tree = tree;

@@ -259,10 +259,14 @@ pub struct Texts {
     pub is_gone: &'static str,
     pub no_group: &'static str,
 
-    // Data types
+    // Data types and dragging
     pub search_data_type: &'static str,
     pub of_linked_objects: &'static str,
     pub no_data_types: &'static str,
+    pub is_linked: &'static str,
+    pub object_switched_off: &'static str,
+    pub data_type_does_not_fit: &'static str,
+    pub device_not_open: &'static str,
 
     // The expert mode
     pub expert_mode: &'static str,

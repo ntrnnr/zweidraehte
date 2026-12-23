@@ -677,11 +677,9 @@ fn validate_data_secure_capability(project_device: &ProjectDevice, product: &Pro
     Ok(())
 }
 
-pub(super) fn check_dpt(
-    net: &str,
-    product: Option<&str>,
-    object_type: ComObjectType,
-) -> core::result::Result<(), String> {
+/// Check that a net of data type `net` can be linked with an object: one of
+/// `object_type`, for which the product says `product`, if anything.
+pub fn check_dpt(net: &str, product: Option<&str>, object_type: ComObjectType) -> core::result::Result<(), String> {
     let net = canonical_dpt(net).ok_or_else(|| format!("invalid net DPT `{net}`"))?;
 
     if let Some(product) = product {

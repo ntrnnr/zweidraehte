@@ -10,14 +10,15 @@ use std::time::Duration;
 use eframe::egui::containers::menu::MenuButton;
 use eframe::egui::{
     Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Id, Key, Label, Layout as Arrangement,
-    Margin, Modal, Modifiers, Panel, PointerButton, Popup, Rect, RichText, Sense, TextStyle, Ui, UiBuilder, Vec2,
-    WidgetInfo, accesskit, pos2, vec2,
+    Margin, Modal, Modifiers, Panel, PointerButton, Popup, Rect, Response, RichText, Sense, TextStyle, Ui, UiBuilder,
+    Vec2, WidgetInfo, accesskit, pos2, vec2,
 };
 use zweidraehte_editor::{DeviceLoad, ProjectEditor, Session, error_message};
 use zweidraehte_project::ProjectDeviceId;
 
 use crate::connection::Interfaces;
 use crate::contents::{self, Content, Entry, Tab, linked_nets};
+use crate::drag;
 use crate::expert::{self, PlanView, ShowOctets};
 use crate::icons::{self, Icon};
 use crate::language::{Language, language, texts};
@@ -198,6 +199,8 @@ enum PaneAction {
     ShowOctets(ShowOctets),
     /// Add something, or delete it.
     Change(Action),
+    /// What was dropped onto something asks for this.
+    Edit(Item, Change),
     Split(Direction),
     Close,
 }
@@ -529,7 +532,7 @@ impl Workspace {
                     return;
                 }
 
-                match structure::deletion_question(project, &item, &self.label_of(&item)) {
+                match structure::deletion_question(project, &item, &contents::label_of(&self.session, &item).1) {
                     Some(question) => self.dialog = Some(Dialog::Delete { item, question }),
                     None => self.delete(&item),
                 }
@@ -537,16 +540,8 @@ impl Workspace {
         }
     }
 
-    /// What the trees call `item`.
-    fn label_of(&self, item: &Item) -> String {
-        let project = self.session.editor().project();
-        let label = |view| Some(path_to(&contents::tree(project, view), item)?.last()?.label.clone());
-
-        View::ALL.into_iter().find_map(label).unwrap_or_default()
-    }
-
     fn delete(&mut self, item: &Item) {
-        let label = self.label_of(item);
+        let (_, label) = contents::label_of(&self.session, item);
 
         self.message = Some(match structure::delete(&mut self.session, item, &label) {
             Ok(done) => Message::Notice(done),
@@ -779,6 +774,7 @@ impl Workspace {
             self.handle_shortcuts(ui);
         }
         self.plan_downloads(ui);
+        drag::show_dragged(ui.ctx());
 
         // The panes show an edit or a product in the next frame.
         if self.session.editor().revision() != self.shown_revision || self.session.is_loading_products() {
@@ -1166,6 +1162,10 @@ impl Workspace {
                 }
             }
             Some((pane, PaneAction::Change(action))) => self.change(pane, action),
+            Some((_, PaneAction::Edit(item, change))) => {
+                self.finish_typing();
+                self.edit(&item, change);
+            }
             Some((pane, PaneAction::Split(direction))) => self.split(pane, direction),
             Some((pane, PaneAction::Close)) => self.close(pane),
             None => {}
@@ -1183,15 +1183,18 @@ impl Workspace {
 
         let from_tree = within(ui, ("tree", id), tree_area, |ui| {
             let switched = show_view_selector(ui, pane.place.view);
-            let project = self.session.editor().project();
+            let view = pane.place.view;
             let mut asked = None;
 
-            let selected = pane.tree.show_with_menu(ui, &pane.nodes, &pane.place.item, |ui, node| {
-                let path = items_to(&pane.nodes, &node.key);
-                asked = asked.take().or(structure::show_menu(ui, project, pane.place.view, &path));
+            let selected = pane.tree.show_with(ui, &pane.nodes, &pane.place.item, |response, node| {
+                let label = || (node.icon, node.label.clone());
+                let dropped = drag::handle_row(response, &self.session, view, &node.key, label);
+                let from_menu = row_menu(response, &self.session, view, &pane.nodes, &node.key);
+
+                asked = asked.take().or(dropped.map(|(item, change)| PaneAction::Edit(item, change))).or(from_menu);
             });
 
-            asked.map(PaneAction::Change).or(selected.map(PaneAction::Select)).or(switched.map(PaneAction::Switch))
+            asked.or(selected.map(PaneAction::Select)).or(switched.map(PaneAction::Switch))
         });
         let from_table =
             within(ui, ("table", id), table_area, |ui| show_tabs(ui, &self.session, pane, area.size(), has_others));
@@ -1285,6 +1288,23 @@ fn show_view_selector(ui: &mut Ui, view: View) -> Option<View> {
     chosen
 }
 
+/// The menu of a row on the other mouse button, with what there is to do with
+/// `item`.
+fn row_menu(
+    response: &Response,
+    session: &Session,
+    view: View,
+    nodes: &[Node<Item>],
+    item: &Item,
+) -> Option<PaneAction> {
+    let mut asked = None;
+    response.context_menu(|ui| {
+        asked = structure::show_menu(ui, session.editor().project(), view, &items_to(nodes, item));
+    });
+
+    asked.map(PaneAction::Change)
+}
+
 fn open_row(action: RowAction<'_, Entry>) -> Option<PaneAction> {
     match action {
         RowAction::Open(entry) => Some(PaneAction::Open(entry.item.clone())),
@@ -1363,22 +1383,28 @@ fn show_tabs(ui: &mut Ui, session: &Session, pane: &mut Pane, size: Vec2, has_ot
             };
             bar(ui, palette.panel, |ui| table.show_bar(ui, &title));
 
-            // A row that stands for a group object has nothing in the menu.
-            // TODO: Unlink the object there.
-            if table.has_objects() {
-                return table.show(ui).and_then(open_row);
-            }
-
+            let view = pane.place.view;
             let mut asked = None;
             let opened = table
-                .show_with_menu(ui, |ui, entry| {
-                    let path = items_to(&pane.nodes, &entry.item);
-                    asked =
-                        asked.take().or(structure::show_menu(ui, session.editor().project(), pane.place.view, &path));
+                .show_with(ui, |response, entry| {
+                    let item = entry.stands_for();
+                    let dropped =
+                        drag::handle_row(response, session, view, &item, || contents::label_of(session, &item));
+
+                    // A row that stands for a group object has nothing in the
+                    // menu.
+                    // TODO: Unlink the object there.
+                    let from_menu = if entry.object.is_some() {
+                        None
+                    } else {
+                        row_menu(response, session, view, &pane.nodes, &item)
+                    };
+
+                    asked = asked.take().or(dropped.map(|(item, change)| PaneAction::Edit(item, change))).or(from_menu);
                 })
                 .and_then(open_row);
 
-            asked.map(PaneAction::Change).or(opened)
+            asked.or(opened)
         })
         .inner;
 

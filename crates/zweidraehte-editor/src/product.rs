@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use zweidraehte_commissioning::product_object_flags;
+use zweidraehte_commissioning::{check_dpt, product_object_flags};
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_ets_files::runtime::Translations;
 use zweidraehte_ets_files::runtime::configuration::{
@@ -21,6 +21,7 @@ use zweidraehte_ets_files::schema::{RfReception, RfTransmission};
 use zweidraehte_ets_files::{Device, MasterData};
 use zweidraehte_project::{DataSecureMode, ObjectFlagOverrides, ObjectPriority, ProjectDeviceRf};
 use zweidraehte_proto::address::GroupAddress;
+use zweidraehte_proto::com_object::ComObjectType;
 
 use crate::Result;
 use crate::document::{DeviceSettings, PreparedProduct, available};
@@ -315,6 +316,19 @@ impl ProductEditor {
         effective_com_objects(&self.view.device, &ProductConfiguration::default())
             .into_iter()
             .find(|object| object.number == number)
+    }
+
+    /// Whether a visible object can be linked with a net of data type `dpt`,
+    /// spelled as in a project.
+    pub fn accepts_dpt(&self, number: u16, dpt: &str) -> bool {
+        let object = self.view.com_object_rows.iter().find(|object| object.number == number);
+
+        object.is_some_and(|object| {
+            let product = (!object.dpt.is_empty()).then_some(object.dpt.as_str());
+
+            ComObjectType::from_ets_size_string(&object.size)
+                .is_some_and(|object_type| check_dpt(dpt, product, object_type).is_ok())
+        })
     }
 
     /// Link an object to `addresses` and to nothing else. It sends to the

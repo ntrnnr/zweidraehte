@@ -187,10 +187,14 @@ pub const TEXTS: Texts = Texts {
     is_gone: "Das ist nicht mehr im Projekt.",
     no_group: "Hauptgruppen gehen von 0 bis 31, Mittelgruppen von 0 bis 7.",
 
-    // Data types
+    // Data types and dragging
     search_data_type: "Suchen, oder eine Nummer wie 1.001 eingeben",
     of_linked_objects: "Von den verknüpften Objekten",
     no_data_types: "Es gibt keine Stammdaten mit einer Liste der Typen. Gib eine Nummer wie 1.001 ein.",
+    is_linked: "Sie sind schon verknüpft.",
+    object_switched_off: "Das Objekt ist ausgeschaltet.",
+    data_type_does_not_fit: "Das Objekt hat einen anderen Datentyp.",
+    device_not_open: "Das Produkt des Geräts ist nicht geladen. Öffne zuerst das Gerät.",
 
     // The expert mode
     expert_mode: "Expertenmodus",

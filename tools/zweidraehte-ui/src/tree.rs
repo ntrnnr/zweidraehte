@@ -7,14 +7,14 @@ use std::collections::HashSet;
 use std::hash::Hash;
 
 use eframe::egui::{
-    Align2, EventFilter, FontId, Id, Key, Rect, ScrollArea, Sense, TextStyle, TextWrapMode, Ui, WidgetInfo, WidgetText,
-    accesskit, pos2, vec2,
+    Align2, DragAndDrop, EventFilter, FontId, Id, Key, Rect, Response, ScrollArea, Sense, TextStyle, TextWrapMode, Ui,
+    WidgetInfo, WidgetText, accesskit, pos2, vec2,
 };
 
 use crate::icons::{self, Icon};
 use crate::language::texts;
 use crate::theme::Palette;
-use crate::widgets::{badge, scroll_to_row};
+use crate::widgets::{badge, scroll_to_row, scroll_while_dragging};
 
 #[derive(Debug, Clone)]
 pub struct Node<K> {
@@ -52,15 +52,17 @@ pub struct TreeState<K> {
     reveal: bool,
     /// The node that was clicked when the tree was last drawn.
     clicked: Option<K>,
+    /// The node that something is held over, and since when.
+    held_over: Option<(K, f64)>,
 }
 
 impl<K> Default for TreeState<K> {
     fn default() -> Self {
-        Self { open: HashSet::new(), reveal: false, clicked: None }
+        Self { open: HashSet::new(), reveal: false, clicked: None, held_over: None }
     }
 }
 
-type Menu<'a, K> = &'a mut dyn FnMut(&mut Ui, &Node<K>);
+type OnRow<'a, K> = &'a mut dyn FnMut(&Response, &Node<K>);
 
 /// One row as it is drawn: a node, how deep it is, and its parent's row.
 struct Row<'a, K> {
@@ -72,6 +74,9 @@ struct Row<'a, K> {
 const ROW_HEIGHT: f32 = 24.0;
 const INDENT: f32 = 16.0;
 const ICON_WIDTH: f32 = 22.0;
+
+/// How many seconds something is held over a closed node until it opens.
+const OPENS_AFTER: f64 = 0.7;
 
 impl<K: Clone + Eq + Hash> TreeState<K> {
     pub fn set_open(&mut self, key: K, open: bool) {
@@ -101,19 +106,25 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
         self.show_nodes(ui, nodes, selected, None)
     }
 
-    /// [`Self::show`] with a menu on the other mouse button. `menu` fills in
-    /// the one of the node it is given.
-    pub fn show_with_menu(
+    /// [`Self::show`], and hand each row that is drawn to `on_row`, to give it
+    /// a menu or to let it be dragged.
+    pub fn show_with(
         &mut self,
         ui: &mut Ui,
         nodes: &[Node<K>],
         selected: &K,
-        mut menu: impl FnMut(&mut Ui, &Node<K>),
+        mut on_row: impl FnMut(&Response, &Node<K>),
     ) -> Option<K> {
-        self.show_nodes(ui, nodes, selected, Some(&mut menu))
+        self.show_nodes(ui, nodes, selected, Some(&mut on_row))
     }
 
-    fn show_nodes(&mut self, ui: &mut Ui, nodes: &[Node<K>], selected: &K, mut menu: Option<Menu<'_, K>>) -> Option<K> {
+    fn show_nodes(
+        &mut self,
+        ui: &mut Ui,
+        nodes: &[Node<K>],
+        selected: &K,
+        mut on_row: Option<OnRow<'_, K>>,
+    ) -> Option<K> {
         let mut rows = Vec::new();
         self.collect_rows(nodes, 0, None, &mut rows);
 
@@ -128,16 +139,27 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
 
         ui.spacing_mut().item_spacing.y = 0.0;
         let mut toggled = None;
+        let mut held_over = None;
 
         ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_HEIGHT, rows.len(), |ui, in_sight| {
             if let Some(row) = to_reveal {
                 scroll_to_row(ui, in_sight.start, row, ROW_HEIGHT);
             }
 
+            scroll_while_dragging(ui);
+
             for index in in_sight {
                 let row = &rows[index];
+                let (response, click) = self.show_row(ui, row, Some(index) == selected_row);
 
-                match self.show_row(ui, row, Some(index) == selected_row, &mut menu) {
+                if let Some(on_row) = &mut on_row {
+                    on_row(&response, row.node);
+                }
+                if response.contains_pointer() {
+                    held_over = Some(row.node);
+                }
+
+                match click {
                     Some(Click::Select) => {
                         ui.memory_mut(|memory| memory.request_focus(focus));
                         self.clicked = Some(row.node.key.clone());
@@ -153,8 +175,32 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
             let open = !self.open.contains(&key);
             self.set_open(key, open);
         }
+        self.open_held_over(ui, held_over);
 
         chosen.filter(|key| key != selected)
+    }
+
+    /// Open a node that something is held over for a while, since what it is
+    /// to be dropped onto may be in there.
+    fn open_held_over(&mut self, ui: &Ui, node: Option<&Node<K>>) {
+        let node = node.filter(|node| {
+            DragAndDrop::has_any_payload(ui.ctx()) && !node.children.is_empty() && !self.open.contains(&node.key)
+        });
+        let Some(node) = node else {
+            self.held_over = None;
+            return;
+        };
+
+        let now = ui.input(|input| input.time);
+        let since = self.held_over.take().filter(|(key, _)| *key == node.key).map_or(now, |(_, since)| since);
+
+        if now - since >= OPENS_AFTER {
+            self.set_open(node.key.clone(), true);
+        } else {
+            self.held_over = Some((node.key.clone(), since));
+        }
+        // The pointer may well stand still.
+        ui.ctx().request_repaint();
     }
 
     fn collect_rows<'a>(&self, nodes: &'a [Node<K>], depth: usize, parent: Option<usize>, rows: &mut Vec<Row<'a, K>>) {
@@ -207,27 +253,17 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
         Some(target.node.key.clone())
     }
 
-    fn show_row(
-        &self,
-        ui: &mut Ui,
-        row: &Row<'_, K>,
-        is_selected: bool,
-        menu: &mut Option<Menu<'_, K>>,
-    ) -> Option<Click> {
+    fn show_row(&self, ui: &mut Ui, row: &Row<'_, K>, is_selected: bool) -> (Response, Option<Click>) {
         let Row { node, depth, .. } = row;
         let palette = Palette::from_ui(ui);
         let is_open = self.open.contains(&node.key);
 
-        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click_and_drag());
         response.widget_info(|| WidgetInfo::selected(accesskit::Role::TreeItem, true, is_selected, &node.label));
 
         // ----------------------------------------------------------------
         // Background, then from left to right: arrow, icon, label, count
         // ----------------------------------------------------------------
-
-        if let Some(menu) = menu {
-            response.context_menu(|ui| menu(ui, node));
-        }
 
         if is_selected {
             ui.painter().rect_filled(rect, 0.0, palette.selected);
@@ -289,13 +325,15 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
         let has_children = !node.children.is_empty();
         let on_arrow = response.interact_pointer_pos().is_some_and(|at| at.x <= arrow.right());
 
-        if has_children && (response.double_clicked() || (response.clicked() && on_arrow)) {
+        let click = if has_children && (response.double_clicked() || (response.clicked() && on_arrow)) {
             Some(Click::Toggle)
         } else if response.clicked() {
             Some(Click::Select)
         } else {
             None
-        }
+        };
+
+        (response, click)
     }
 }
 

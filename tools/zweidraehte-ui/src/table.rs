@@ -8,7 +8,8 @@ use std::cmp::Ordering;
 use eframe::egui::containers::menu::menu_style;
 use eframe::egui::{
     Align, Button, Checkbox, Color32, EventFilter, Id, Key, Label, Layout, Popup, PopupAnchor, PopupCloseBehavior,
-    PopupKind, RichText, ScrollArea, Sense, SetOpenCommand, TextEdit, TextStyle, Ui, WidgetInfo, accesskit, vec2,
+    PopupKind, Response, RichText, ScrollArea, Sense, SetOpenCommand, TextEdit, TextStyle, Ui, WidgetInfo, accesskit,
+    vec2,
 };
 use egui_extras::{Column as TableColumn, TableBuilder};
 
@@ -17,6 +18,7 @@ use crate::highlight::{highlights_changes, show_switch};
 use crate::icons::{self, Icon};
 use crate::language::texts;
 use crate::theme::{Palette, strong};
+use crate::widgets::scroll_while_dragging;
 
 #[derive(Debug, Clone)]
 pub struct Cell {
@@ -170,10 +172,6 @@ impl<K: Clone + PartialEq> Table<K> {
         self.reveal = true;
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &K> {
-        self.rows.iter().map(|row| &row.key)
-    }
-
     pub fn selected(&self) -> Option<&K> {
         self.selected.as_ref()
     }
@@ -262,13 +260,13 @@ impl<K: Clone + PartialEq> Table<K> {
         self.show_rows(ui, None)
     }
 
-    /// [`Self::show`] with a menu on the other mouse button. `menu` fills in
-    /// the one of the row it is given.
-    pub fn show_with_menu(&mut self, ui: &mut Ui, mut menu: impl FnMut(&mut Ui, &K)) -> Option<RowAction<'_, K>> {
-        self.show_rows(ui, Some(&mut menu))
+    /// [`Self::show`], and hand each row that is drawn to `on_row`, to give it
+    /// a menu or to let it be dragged.
+    pub fn show_with(&mut self, ui: &mut Ui, mut on_row: impl FnMut(&Response, &K)) -> Option<RowAction<'_, K>> {
+        self.show_rows(ui, Some(&mut on_row))
     }
 
-    fn show_rows(&mut self, ui: &mut Ui, menu: Option<Menu<'_, K>>) -> Option<RowAction<'_, K>> {
+    fn show_rows(&mut self, ui: &mut Ui, on_row: Option<OnRow<'_, K>>) -> Option<RowAction<'_, K>> {
         let shown = self.shown.take().unwrap_or_else(|| self.filtered_and_sorted());
 
         if shown.is_empty() {
@@ -291,7 +289,7 @@ impl<K: Clone + PartialEq> Table<K> {
 
         let clicked = ScrollArea::horizontal()
             .auto_shrink(false)
-            .show(ui, |ui| self.show_grid(ui, &shown, &mut choices, menu))
+            .show(ui, |ui| self.show_grid(ui, &shown, &mut choices, on_row))
             .inner;
 
         // The panes that show the same columns follow with the next frame.
@@ -377,7 +375,7 @@ impl<K: Clone + PartialEq> Table<K> {
         ui: &mut Ui,
         shown: &[usize],
         choices: &mut ColumnChoices,
-        mut menu: Option<Menu<'_, K>>,
+        mut on_row: Option<OnRow<'_, K>>,
     ) -> Option<Click> {
         let palette = Palette::from_ui(ui);
         let mut clicked = None;
@@ -389,7 +387,7 @@ impl<K: Clone + PartialEq> Table<K> {
             .id_salt(("grid", self.laid_out))
             .striped(true)
             .resizable(true)
-            .sense(Sense::click())
+            .sense(Sense::click_and_drag())
             .auto_shrink(false)
             .cell_layout(Layout::left_to_right(Align::Center));
 
@@ -437,7 +435,9 @@ impl<K: Clone + PartialEq> Table<K> {
             }
         });
 
-        table.body(|body| {
+        table.body(|mut body| {
+            scroll_while_dragging(body.ui_mut());
+
             // A width that differs was dragged. The last column only takes
             // the room that is left, which is nobody's choice.
             let resizable = visible.iter().zip(body.widths()).take(visible.len() - 1);
@@ -484,8 +484,8 @@ impl<K: Clone + PartialEq> Table<K> {
                     clicked = Some(Click::Row(index));
                 }
 
-                if let Some(menu) = &mut menu {
-                    response.context_menu(|ui| menu(ui, &row.key));
+                if let Some(on_row) = &mut on_row {
+                    on_row(&response, &row.key);
                 }
             });
         });
@@ -563,7 +563,7 @@ impl<K: Clone + PartialEq> Table<K> {
     }
 }
 
-type Menu<'a, K> = &'a mut dyn FnMut(&mut Ui, &K);
+type OnRow<'a, K> = &'a mut dyn FnMut(&Response, &K);
 
 /// What was clicked: a column by its place in `columns`, or a row by its place in `rows`.
 enum Click {

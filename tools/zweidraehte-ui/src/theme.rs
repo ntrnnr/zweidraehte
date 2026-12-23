@@ -239,6 +239,13 @@ impl Palette {
         if ui.visuals().dark_mode { palettes.dark } else { palettes.light }
     }
 
+    /// The palette of the window, for what is drawn over it.
+    pub fn from_context(context: &Context) -> Self {
+        let palettes: Palettes = context.data(|data| data.get_temp(palettes_id())).unwrap_or_default();
+
+        if context.global_style().visuals.dark_mode { palettes.dark } else { palettes.light }
+    }
+
     pub fn border_stroke(&self) -> Stroke {
         Stroke::new(1.0, self.border)
     }

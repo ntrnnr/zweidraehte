@@ -1156,7 +1156,7 @@ pub use rf_domain::{allocate_rf_ack_slots, allocate_rf_ack_slots_in_source};
 mod sequence;
 mod session;
 
-pub use product::{EvaluatedProjectDevice, PlacedDevice, ProjectProduct, dpt_bits};
+pub use product::{EvaluatedProjectDevice, PlacedDevice, ProjectProduct, check_dpt, dpt_bits};
 pub use sequence::ProjectSeqStore;
 pub(crate) use session::ProjectProgrammingInputs;
 pub use session::{

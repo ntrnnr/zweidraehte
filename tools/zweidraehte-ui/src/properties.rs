@@ -69,6 +69,10 @@ pub enum Change {
     Text(TextField, String),
     SpaceKind(SpaceKind),
     Room(Option<SpaceId>),
+    /// Put a space into another one, or at the top of the building.
+    Parent(Option<SpaceId>),
+    /// Link an object with one more group address.
+    Link(GroupAddress),
     DataType(Option<String>),
     Security(NetSecurityPolicy),
     DataSecure(bool),
@@ -454,6 +458,25 @@ pub fn apply(session: &mut Session, item: &Item, change: Change) -> core::result
             Item::Device(id) => editor.edit_project((texts().moved_named)(id.as_str()), |project| {
                 project.render_device_location_update(std::slice::from_ref(id), room.as_ref())
             }),
+            _ => Ok(()),
+        },
+
+        Change::Parent(parent) => match item {
+            Item::Space(id) => editor.edit_project((texts().moved_named)(id.as_str()), |project| {
+                project.render_space_move(id, parent.as_ref())
+            }),
+            _ => Ok(()),
+        },
+
+        Change::Link(address) => match item {
+            Item::Object(id, number) => {
+                let project = editor.project();
+                let linked = project.devices.get(id).map(|device| linked_nets(project, device, *number));
+                let mut addresses: Vec<_> = linked.into_iter().flatten().map(|net| net.address).collect();
+                addresses.push(address);
+
+                edit_object(editor, id, *number, |product| product.set_group_addresses(*number, &addresses))
+            }
             _ => Ok(()),
         },
 

@@ -1202,6 +1202,17 @@ node or a table row offers both.
 - Devices, and segments with their couplers, cannot be added here yet. Use
   `knxproj-tui` for that.
 
+Some things can be dragged onto others, in the trees and in the tables, also
+from one pane to another. `Escape` ends it without a change.
+
+- A group address and a group object are linked by dragging either onto the
+  other. The object sends to its first address and only listens to the others.
+  The product of the device has to be loaded, and the data types have to fit.
+- A device goes into a room, or into none on "In no room".
+- A space goes into another one, or on the root to the top of the building.
+
+Something held over a closed node of a tree opens it.
+
 The data type of a group address is chosen from a list, which can be searched
 by number, text, name or main type. The types come from the newest Master Data
 at hand: that of the project's products, or one that was downloaded before.

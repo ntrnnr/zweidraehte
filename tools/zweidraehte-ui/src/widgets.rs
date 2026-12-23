@@ -2,8 +2,9 @@
 
 use eframe::egui::style::ScrollAnimation;
 use eframe::egui::{
-    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Label, Layout, Panel, Pos2, Rect, Response, RichText,
-    Sense, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2, WidgetInfo, WidgetText, accesskit, pos2, vec2,
+    Align, Align2, Button, Color32, CornerRadius, DragAndDrop, FontId, Frame, Label, Layout, Panel, Pos2, Rect,
+    Response, RichText, Sense, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2, WidgetInfo, WidgetText,
+    accesskit, pos2, vec2,
 };
 
 use crate::icons::{self, Icon};
@@ -158,6 +159,30 @@ pub fn scroll_to_row(ui: &Ui, first: usize, row: usize, height: f32) {
     let is_near = in_sight.expand2(vec2(0.0, height + 1.0)).contains_rect(area);
     let align = if is_near { None } else { Some(Align::Center) };
     ui.scroll_to_rect_animation(area, align, ScrollAnimation::none());
+}
+
+/// Scroll from inside a scroll area while something is dragged along its
+/// upper or lower edge, to get to a row that is not in sight.
+pub fn scroll_while_dragging(ui: &Ui) {
+    const EDGE: f32 = 26.0;
+    /// Points in a second.
+    const SPEED: f32 = 420.0;
+
+    let in_sight = ui.clip_rect();
+    let pointer = ui.ctx().pointer_latest_pos().filter(|at| in_sight.contains(*at));
+    let Some(pointer) = pointer.filter(|_| DragAndDrop::has_any_payload(ui.ctx())) else { return };
+
+    let direction = if pointer.y < in_sight.top() + EDGE {
+        1.0
+    } else if pointer.y > in_sight.bottom() - EDGE {
+        -1.0
+    } else {
+        return;
+    };
+
+    let distance = direction * SPEED * ui.input(|input| input.stable_dt.min(0.1));
+    ui.scroll_with_delta_animation(vec2(0.0, distance), ScrollAnimation::none());
+    ui.ctx().request_repaint();
 }
 
 #[cfg(test)]

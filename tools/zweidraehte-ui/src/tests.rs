@@ -1263,6 +1263,145 @@ fn a_data_type_can_be_one_that_nobody_knows() {
     assert_eq!(data_type_of(&mut harness, "blind").as_deref(), Some("60001.012"));
 }
 
+// ================================================================================
+// Dragging
+// ================================================================================
+
+fn start_of(harness: &Harness<'_, App>, role: Role, label: &str) -> egui::Pos2 {
+    let row = harness.get_all_by_role_and_label(role, label).next().expect("the row is drawn");
+
+    row.rect().left_center() + egui::vec2(60.0, 0.0)
+}
+
+/// Press on one row, go to the other and stay there.
+fn drag(harness: &mut Harness<'_, App>, from: (Role, &str), to: (Role, &str)) -> egui::Pos2 {
+    let (start, end) = (start_of(harness, from.0, from.1), start_of(harness, to.0, to.1));
+    harness.drag_at(start);
+    harness.step();
+
+    // A pointer that hardly moves means a click.
+    for step in 1..=8 {
+        harness.hover_at(start + (end - start) * (step as f32 / 8.0));
+        harness.step();
+    }
+    harness.run_steps(2);
+
+    end
+}
+
+fn drag_and_drop(harness: &mut Harness<'_, App>, from: (Role, &str), to: (Role, &str)) {
+    let end = drag(harness, from, to);
+    harness.drop_at(end);
+    harness.run();
+}
+
+/// The addresses that an object of the actuator is linked with.
+fn links(harness: &mut Harness<'_, App>, number: u16) -> Vec<String> {
+    let project = harness.state_mut().editor_mut().project().clone();
+    let nets = crate::contents::linked_nets(&project, &project.devices["actuator"], number);
+
+    nets.into_iter().map(|net| net.address.to_string()).collect()
+}
+
+const FIRST_OBJECT: (Role, &str) = (Role::Row, "0 Channel A Switch Kitchen light 1/0/1 1 Bit 1.001 Low");
+
+#[test]
+fn a_group_address_is_linked_by_dropping_it_onto_an_object() {
+    let project = house(0);
+    let mut harness = dimmer(&project);
+
+    drag_and_drop(&mut harness, (Role::Row, "1/0/2 Hall light 1.001 1 bit 2"), FIRST_OBJECT);
+    assert_eq!(links(&mut harness, 0), ["1/0/1", "1/0/2"], "it goes on sending to the first");
+
+    // Once more changes nothing, and is no step to undo.
+    let object = (Role::Row, "0 Channel A Switch Kitchen light, Hall light 1/0/1, 1/0/2 1 Bit 1.001 Low");
+    drag_and_drop(&mut harness, (Role::Row, "1/0/2 Hall light 1.001 1 bit 3"), object);
+    assert_eq!(links(&mut harness, 0), ["1/0/1", "1/0/2"]);
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run();
+    assert_eq!(links(&mut harness, 0), ["1/0/1"]);
+
+    // The other way round it does the same.
+    drag_and_drop(&mut harness, FIRST_OBJECT, (Role::Row, "2/1/10 Blind 0"));
+    assert_eq!(links(&mut harness, 0), ["1/0/1", "2/1/10"]);
+}
+
+#[test]
+fn an_object_does_not_take_a_group_address_of_another_type() {
+    let project = house(0);
+    let source = fs::read_to_string(&project.path).expect("the project was written");
+    fs::write(&project.path, source.replace("net blind {", "net blind : 9.001 {")).expect("it can be written again");
+    let mut harness = dimmer(&project);
+
+    let end = drag(&mut harness, (Role::Row, "2/1/10 Blind 9.001 2 byte 0"), FIRST_OBJECT);
+    harness.get_by_label("The object has another data type.");
+    harness.drop_at(end);
+    harness.run();
+
+    assert_eq!(links(&mut harness, 0), ["1/0/1"]);
+}
+
+fn room_of(harness: &mut Harness<'_, App>, device: &str) -> Option<String> {
+    let project = harness.state_mut().editor_mut().project();
+
+    project.devices[device].location.as_ref().map(ToString::to_string)
+}
+
+fn parent_of(harness: &mut Harness<'_, App>, space: &str) -> Option<String> {
+    let project = harness.state_mut().editor_mut().project();
+
+    project.spaces[space].parent.as_ref().map(ToString::to_string)
+}
+
+#[test]
+fn devices_and_rooms_are_moved_by_dropping_them() {
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+    let node = |label| (Role::TreeItem, label);
+
+    // The floor is closed at first. Holding something over it opens it.
+    harness.get_by_role_and_label(Role::TreeItem, "In no room").click();
+    harness.run();
+    assert!(harness.query_by_role_and_label(Role::TreeItem, "Kitchen").is_none());
+    let floor = drag(&mut harness, (Role::Row, "1.1.100 Actuator"), node("Ground floor"));
+    harness.run_steps(60);
+    let kitchen = start_of(&harness, Role::TreeItem, "Kitchen");
+    harness.hover_at(floor + (kitchen - floor) * 0.5);
+    harness.step();
+    harness.hover_at(kitchen);
+    harness.run_steps(2);
+    harness.drop_at(kitchen);
+    harness.run();
+    assert_eq!(room_of(&mut harness, "actuator").as_deref(), Some("kitchen"));
+
+    drag_and_drop(&mut harness, node("Hall"), node("Kitchen"));
+    assert_eq!(parent_of(&mut harness, "hall").as_deref(), Some("kitchen"));
+
+    // A room does not go into one that is in it.
+    drag_and_drop(&mut harness, node("Ground floor"), node("Kitchen"));
+    assert_eq!(parent_of(&mut harness, "ground_floor").as_deref(), Some("house"));
+
+    drag_and_drop(&mut harness, node("Kitchen"), node("house"));
+    assert_eq!(parent_of(&mut harness, "kitchen"), None);
+}
+
+#[test]
+fn escape_ends_a_drag_without_a_change() {
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+    harness.get_by_role_and_label(Role::TreeItem, "In no room").click();
+    harness.run();
+
+    let end = drag(&mut harness, (Role::Row, "1.1.100 Actuator"), (Role::TreeItem, "Ground floor"));
+    harness.key_press(Key::Escape);
+    harness.step();
+    harness.drop_at(end);
+    harness.run();
+
+    assert_eq!(room_of(&mut harness, "actuator"), None);
+}
+
 /// Draws real pictures, and leaves them in the directory named by
 /// `ZWEIDRAEHTE_UI_PICTURES` for a look at them. `ZWEIDRAEHTE_UI_PROJECT`
 /// names a project to draw in place of the made-up house.

@@ -12,6 +12,7 @@ mod columns;
 mod connection;
 mod contents;
 mod data_types;
+mod drag;
 mod expert;
 mod hex;
 mod highlight;

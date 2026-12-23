@@ -187,10 +187,14 @@ pub const TEXTS: Texts = Texts {
     is_gone: "This is no longer in the project.",
     no_group: "Main groups go from 0 to 31, middle groups from 0 to 7.",
 
-    // Data types
+    // Data types and dragging
     search_data_type: "Search, or type a number such as 1.001",
     of_linked_objects: "Of the linked objects",
     no_data_types: "There is no Master Data to list the types. Type a number such as 1.001.",
+    is_linked: "They are linked already.",
+    object_switched_off: "The object is switched off.",
+    data_type_does_not_fit: "The object has another data type.",
+    device_not_open: "The product of the device is not loaded. Open the device first.",
 
     // The expert mode
     expert_mode: "Expert mode",

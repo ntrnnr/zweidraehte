@@ -24,7 +24,7 @@ use crate::navigation::{Item, View};
 use crate::parameters::ParameterView;
 use crate::settings::expert_mode;
 use crate::table::{Cell, Row, Table};
-use crate::tree::Node;
+use crate::tree::{Node, path_to};
 
 // ================================================================================
 // Names
@@ -173,6 +173,26 @@ fn device_nodes(project: &AuthoredProject, ids: Vec<ProjectDeviceId>) -> impl It
     devices(project, ids).map(device_node)
 }
 
+/// What the trees call `item`, and what stands for a group object, which is
+/// in none of them.
+pub fn label_of(session: &Session, item: &Item) -> (Icon, String) {
+    let project = session.editor().project();
+
+    if let Item::Object(id, number) = item {
+        let object = session
+            .editor()
+            .device(id)
+            .and_then(|product| product.view().com_object_rows.iter().find(|object| object.number == *number));
+        let name = object.map(|object| object.name.as_str()).unwrap_or_default();
+
+        return (icons::OBJECT, format!("{number} {name}"));
+    }
+
+    let node_in = |view| path_to(&tree(project, view), item)?.last().map(|node| (node.icon, node.label.clone()));
+
+    View::ALL.into_iter().find_map(node_in).unwrap_or((icons::OBJECT, String::new()))
+}
+
 fn building_nodes(project: &AuthoredProject) -> Vec<Node<Item>> {
     fn space_node(project: &AuthoredProject, space: BuildingSpace) -> Node<Item> {
         let label = name_or(&space.labels, space.id.as_str()).to_owned();
@@ -259,17 +279,19 @@ pub struct Entry {
     pub object: Option<u16>,
 }
 
-impl From<Item> for Entry {
-    fn from(item: Item) -> Self {
-        Self { item, object: None }
+impl Entry {
+    /// What the row stands for: the group object, where it is about one.
+    pub fn stands_for(&self) -> Item {
+        match (&self.item, self.object) {
+            (Item::Device(id), Some(number)) => Item::Object(id.clone(), number),
+            (item, _) => item.clone(),
+        }
     }
 }
 
-impl Table<Entry> {
-    /// Whether the rows stand for group objects, by themselves or as what a
-    /// net is linked with.
-    pub fn has_objects(&self) -> bool {
-        self.keys().any(|entry| entry.object.is_some())
+impl From<Item> for Entry {
+    fn from(item: Item) -> Self {
+        Self { item, object: None }
     }
 }
 
