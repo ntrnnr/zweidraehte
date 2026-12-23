@@ -38,6 +38,9 @@ pub struct SessionSettings {
     pub networks: Option<Vec<String>>,
     /// Master Data for products that bring none.
     pub master_data: Option<PathBuf>,
+    /// Master Data to look up datapoint types in, besides that of the
+    /// project's packages. The newest document counts.
+    pub datapoint_types: Vec<PathBuf>,
     /// The language to show products in where the project names none, as in
     /// `de-DE`.
     pub language: Option<String>,

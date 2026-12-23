@@ -22,6 +22,7 @@
 //! `zweidraehte-project` syntax is a separate commissioning format, not the
 //! [`project`] module's ETS `.knxproj` model.
 
+pub mod datapoint_types;
 pub mod runtime;
 pub mod schema;
 pub mod xml;

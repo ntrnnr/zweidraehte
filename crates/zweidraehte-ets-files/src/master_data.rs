@@ -414,6 +414,33 @@ fn publish_cache_file(cache_dir: &Path, cache_filename: &str, content: &str) -> 
     Ok(cache_path)
 }
 
+/// The Master Data documents in the shared cache, without a download. Empty
+/// where nothing was ever downloaded.
+///
+/// This is for whoever wants to look something up in any document there is.
+/// A product compiles against the one that [`MasterDataInstallation`] selects.
+#[cfg(feature = "master-data-download")]
+pub fn cached_documents() -> Vec<PathBuf> {
+    get_cache_dir().map(|directory| documents_in(&directory)).unwrap_or_default()
+}
+
+#[cfg(feature = "master-data-download")]
+fn documents_in(cache_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(cache_dir) else { return Vec::new() };
+    let paths = entries.filter_map(|entry| Some(entry.ok()?.path()));
+
+    // A temporary file of `publish_cache_file` has a dot in front.
+    let is_document = |path: &PathBuf| {
+        path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+            name.strip_prefix("knx_master_v")
+                .and_then(|name| name.strip_suffix(".xml"))
+                .is_some_and(|version| version.parse::<u16>().is_ok())
+        })
+    };
+
+    paths.filter(is_document).collect()
+}
+
 /// Get the cache directory for KNX data.
 #[cfg(feature = "master-data-download")]
 fn get_cache_dir() -> Option<PathBuf> {
@@ -699,6 +726,18 @@ mod tests {
     /// The cache directory is platform-dependent and may legitimately
     /// be unavailable (no HOME); the contract is only that resolving
     /// it never panics.
+    #[cfg(feature = "master-data-download")]
+    #[test]
+    fn only_whole_documents_of_the_cache_are_listed() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        for name in ["knx_master_v23.xml", ".knx_master_v23.xml.1.0.tmp", "knx_master.xml", "notes.txt"] {
+            fs::write(directory.path().join(name), XML).expect("fixture writes");
+        }
+
+        assert_eq!(documents_in(directory.path()), [directory.path().join("knx_master_v23.xml")]);
+        assert!(documents_in(&directory.path().join("absent")).is_empty());
+    }
+
     #[cfg(feature = "master-data-download")]
     #[test]
     fn cache_dir_resolves_without_panicking() {

@@ -4,13 +4,15 @@
 //! it a document of which every reference is resolved. Neither may hold up a
 //! window. There are two things to read: what the packages say of all the
 //! devices, for a list of them, and the whole product of one device, to
-//! edit it.
+//! edit it. The packages also bring the names of the datapoint types.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 
 use zweidraehte_ets_files::archive::{PackageDigest, PackageStore, PackageStoreError, StoredPackage};
+use zweidraehte_ets_files::datapoint_types::DatapointTypes;
 use zweidraehte_project::{ProductReference, ProjectDevice, ProjectDeviceId, ProjectPackageId};
 
 use super::Session;
@@ -48,7 +50,10 @@ pub enum DeviceLoad<'a> {
 type Labels = BTreeMap<String, ProductLabel>;
 
 /// One answer of a thread that reads packages.
-type LabelMessage = (ProjectPackageId, core::result::Result<Labels, String>);
+enum Answer {
+    Labels(ProjectPackageId, core::result::Result<Labels, String>),
+    Types(DatapointTypes),
+}
 
 struct Load {
     product: ProductReference,
@@ -60,7 +65,11 @@ pub(super) struct Products {
     /// The packages read so far, a failed one with its reason.
     packages: BTreeMap<ProjectPackageId, core::result::Result<Labels, String>>,
     reading: BTreeSet<ProjectPackageId>,
-    answers: Vec<Receiver<LabelMessage>>,
+    answers: Vec<Receiver<Answer>>,
+    /// The newest ones read so far.
+    types: Option<DatapointTypes>,
+    /// Whether the documents named in the settings were read.
+    has_read_documents: bool,
     loads: BTreeMap<ProjectDeviceId, Load>,
     failed: BTreeMap<ProjectDeviceId, String>,
 }
@@ -129,14 +138,50 @@ impl Session {
         thread::spawn(move || {
             for package in wanted {
                 let opened = store.open(PackageDigest::from_bytes(*package.as_bytes()));
-                let result = opened.and_then(|package| labels(&package)).map_err(|error| error_message(&error));
+                let labels = opened
+                    .as_ref()
+                    .map_err(|error| error_message(error))
+                    .and_then(|package| labels(package).map_err(|error| error_message(&error)));
 
                 // Without a receiver the project is closed.
-                if sender.send((package, result)).is_err() {
+                if sender.send(Answer::Labels(package, labels)).is_err() {
                     return;
+                }
+
+                // Master Data without types is no fault of the package.
+                let document = opened.ok().and_then(|package| package.master_data_xml().ok().flatten());
+                if let Some(types) = document.and_then(|xml| xml.parse().ok()) {
+                    let _ = sender.send(Answer::Types(types));
                 }
             }
         });
+    }
+
+    /// Read the documents that the settings name for datapoint types, once
+    /// and on another thread. One that cannot be read is left out: there may
+    /// be others, and a project can be edited without any.
+    pub fn load_datapoint_types(&mut self) {
+        let documents = self.settings.datapoint_types.clone();
+        if documents.is_empty() || std::mem::replace(&mut self.products.has_read_documents, true) {
+            return;
+        }
+
+        let (sender, receiver) = channel();
+        self.products.answers.push(receiver);
+
+        thread::spawn(move || {
+            let read = |path| fs::read_to_string(path).ok()?.parse().ok();
+
+            for types in documents.into_iter().filter_map(read) {
+                let _ = sender.send(Answer::Types(types));
+            }
+        });
+    }
+
+    /// The datapoint types there are, by the newest Master Data at hand;
+    /// `None` while none was read.
+    pub fn datapoint_types(&self) -> Option<&DatapointTypes> {
+        self.products.types.as_ref()
     }
 
     /// What the packages say of the product of `device`; `None` while its
@@ -199,23 +244,29 @@ impl Session {
 
     /// Take what the threads have read. Returns whether there was anything.
     pub fn poll_products(&mut self) -> bool {
-        let labels = self.poll_labels();
+        let answers = self.poll_answers();
         let devices = self.poll_devices();
 
-        labels || devices
+        answers || devices
     }
 
-    fn poll_labels(&mut self) -> bool {
-        let Products { packages, reading, answers, .. } = &mut self.products;
+    fn poll_answers(&mut self) -> bool {
+        let Products { packages, reading, answers, types, .. } = &mut self.products;
         let mut has_news = false;
 
         answers.retain(|answer| {
             loop {
                 match answer.try_recv() {
-                    Ok((package, result)) => {
+                    Ok(Answer::Labels(package, result)) => {
                         reading.remove(&package);
                         packages.insert(package, result);
                         has_news = true;
+                    }
+                    Ok(Answer::Types(found)) => {
+                        if types.as_ref().is_none_or(|known| found.is_newer_than(known)) {
+                            *types = Some(found);
+                            has_news = true;
+                        }
                     }
                     Err(TryRecvError::Empty) => return true,
                     Err(TryRecvError::Disconnected) => return false,
@@ -287,6 +338,7 @@ const STOPPED: &str = "the thread reading the product stopped without a result";
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::mpsc::channel;
     use std::thread;
     use std::time::Duration;
@@ -330,6 +382,34 @@ mod tests {
 
         session.load_product_labels();
         assert!(!session.is_loading_products());
+    }
+
+    #[test]
+    fn the_newest_of_the_documents_names_the_datapoint_types() {
+        let (directory, mut session) = session();
+        assert_eq!(session.datapoint_types(), None);
+
+        let documents = [(20, 9, "old"), (23, 1, "new"), (20, 8, "older")].map(|(schema, version, name)| {
+            let path = directory.path().join(name);
+            let xml = format!(
+                "<KNX xmlns=\"http://knx.org/xml/project/{schema}\"><MasterData Version=\"{version}\"><DatapointTypes>\
+                 <DatapointType Id=\"DPT-1\" Number=\"1\"><DatapointSubtypes>\
+                 <DatapointSubtype Id=\"DPST-1-1\" Number=\"1\" Text=\"{name}\"/></DatapointSubtypes></DatapointType>\
+                 </DatapointTypes></MasterData></KNX>"
+            );
+            fs::write(&path, xml).expect("the directory can be written to");
+
+            path
+        });
+        session.settings_mut().datapoint_types = documents.into_iter().chain([directory.path().join("none")]).collect();
+
+        session.load_datapoint_types();
+        wait(&mut session);
+        let types = session.datapoint_types().expect("there are three documents");
+        assert_eq!(types.find("1.001").expect("the type is defined").text.in_language("en-US"), "new");
+
+        session.load_datapoint_types();
+        assert!(!session.is_loading_products(), "once is enough");
     }
 
     #[test]
