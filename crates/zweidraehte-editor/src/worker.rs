@@ -1,27 +1,36 @@
-//! Project programming worker for the synchronous terminal UI.
+//! The operations that reach the bus, each on a thread of its own.
+//!
+//! A worker opens the saved project itself and reports over a channel, so
+//! a front end that redraws in its own rhythm never waits for the bus. The
+//! operator's answers go back over a second channel.
 
-use std::path::PathBuf;
-use std::sync::mpsc::Sender;
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
+
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use zweidraehte_client::cli::SecurityArgs;
+use zweidraehte_client::{BusTarget, IndividualAddress, IpSearch, KnxBus, search_ip_on};
+use zweidraehte_commissioning::interface::choose_batch_interface;
+use zweidraehte_commissioning::report::{comparison_lines, info_lines, read_lines};
 use zweidraehte_commissioning::{
     BatchSelection, ProgrammingObserver, ProgrammingPolicy, ProjectBatchReport, ProjectInputRequest,
-    ProjectOperationInputs, ProjectSetupRequirement, ProjectTask, Result as ProjectResult,
+    ProjectOperationInputs, ProjectProgramming, ProjectSetupRequirement, ProjectTask, Result as ProjectResult,
 };
-
-use tokio::sync::mpsc::UnboundedReceiver;
+use zweidraehte_download::{AddressLoad, DownloadOptions, LoadStage, ProgrammingModeWait};
+use zweidraehte_project::{ProjectDeviceId, ProjectStore, format_serial, project_keyring};
 
 use crate::error_message;
-use zweidraehte_client::cli::SecurityArgs;
-use zweidraehte_client::{BusTarget, IndividualAddress, KnxBus};
-use zweidraehte_download::{DownloadOptions, LoadStage, ProgrammingModeWait};
-use zweidraehte_project::{ProjectDeviceId, ProjectStore};
 
 /// How long a load waits for the programming button.
 const PROGRAMMING_MODE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// The five programming operations exposed by ETS. Keeping this vocabulary
-/// at the UI/worker boundary prevents shortcut names from acquiring subtly
-/// different meanings than the operation the worker actually performs.
+/// The programming operations a device can be given. One vocabulary for
+/// every front end keeps a menu entry from acquiring a subtly different
+/// meaning than the operation the worker performs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgrammingOperation {
     All,
@@ -74,7 +83,7 @@ impl ProgrammingOperation {
     }
 }
 
-/// The two useful ETS-style device unload scopes.
+/// How much of a device an unload takes away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnloadScope {
     Application,
@@ -144,9 +153,61 @@ impl DeviceTask {
     }
 }
 
+/// Which devices a programming operation is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgrammingScope {
+    Device(ProjectDeviceId),
+    /// Every active device whose programming no longer matches the project.
+    Affected,
+}
+
+/// One operation on the bus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OperationRequest {
+    Program {
+        operation: ProgrammingOperation,
+        scope: ProgrammingScope,
+        /// The address the device has now, which
+        /// [`ProgrammingOperation::OverwriteIndividualAddress`] needs and no
+        /// other operation reads. The project's history cannot tell it
+        /// safely, so the operator names it.
+        current_address: Option<IndividualAddress>,
+    },
+    Unload {
+        device: ProjectDeviceId,
+        scope: UnloadScope,
+    },
+    /// A task that loads nothing.
+    Task {
+        device: ProjectDeviceId,
+        task: DeviceTask,
+    },
+}
+
+impl OperationRequest {
+    /// The device the operation is for; `None` where the planner chooses
+    /// the devices.
+    pub fn device(&self) -> Option<&ProjectDeviceId> {
+        match self {
+            Self::Program { scope: ProgrammingScope::Device(device), .. }
+            | Self::Unload { device, .. }
+            | Self::Task { device, .. } => Some(device),
+            Self::Program { scope: ProgrammingScope::Affected, .. } => None,
+        }
+    }
+}
+
+/// What a worker reports.
+///
+/// Exhaustive by design: a worker waits for the answer to what it asks, so
+/// whoever reads its messages has to know every one of them.
 #[derive(Debug)]
-pub enum DownloadMsg {
+pub enum WorkerMessage {
+    /// What is being done, and of a load procedure how many controls are
+    /// done out of how many; `0` of `0` while there is no procedure yet.
     Task(String, usize, usize),
+    /// Octets done and in total within the current step.
     Data(u64, u64),
     AwaitingProgrammingMode {
         serial_number: Option<[u8; 6]>,
@@ -155,29 +216,31 @@ pub enum DownloadMsg {
         interface: bool,
     },
     /// The load asks for `device`'s access key: without one the device
-    /// grants only `level`. Answer with [`DownloadControl::AccessKey`].
+    /// grants only `level`. Answer with [`Answer::AccessKey`].
     AccessKeyRequest {
         device: ProjectDeviceId,
         level: u8,
     },
     /// The load asks for the certificate of `device`, whose serial number
     /// is `serial`: it answers none of the project's keys, and the project
-    /// has no FDSK for it. Answer with [`DownloadControl::Certificate`].
+    /// has no FDSK for it. Answer with [`Answer::Certificate`].
     CertificateRequest {
         device: ProjectDeviceId,
         serial: [u8; 6],
     },
     /// The load asks `question` about `device` and waits. Answer with
-    /// [`DownloadControl::Answer`].
+    /// [`Answer::Answer`].
     Question {
         device: ProjectDeviceId,
         question: LoadQuestion,
     },
-    Done(Result<DownloadOutcome, String>),
+    Done(Result<WorkerOutcome, String>),
 }
 
+/// What the operator tells a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DownloadControl {
+#[non_exhaustive]
+pub enum Answer {
     UseSerialNumber,
     /// Put the USB interface into programming mode, for an interface
     /// without a programming button.
@@ -195,6 +258,7 @@ pub enum DownloadControl {
 /// A yes-or-no decision a load leaves to the operator. Declining stops the
 /// device's load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LoadQuestion {
     /// The device does not hold the configured program, so the partial
     /// download its product prefers would become a full one.
@@ -222,11 +286,9 @@ impl LoadQuestion {
     pub fn finding(self, device: &ProjectDeviceId) -> String {
         match self {
             Self::FullDownload => format!("{device} does not hold the configured program."),
-            Self::Replacement { previous, current } => format!(
-                "{device} was {}; {} answers in its place.",
-                zweidraehte_project::format_serial(&previous),
-                zweidraehte_project::format_serial(&current)
-            ),
+            Self::Replacement { previous, current } => {
+                format!("{device} was {}; {} answers in its place.", format_serial(&previous), format_serial(&current))
+            }
             Self::UnexpectedKey => {
                 format!("{device} answers under another key than the one last loaded (factory reset?).")
             }
@@ -249,11 +311,17 @@ impl LoadQuestion {
             Self::Replacement { .. } => "Program the answering device as its replacement?",
             Self::UnexpectedKey => "Write the project's tool key and load it completely?",
             Self::ConflictingDevice { .. } => "Take the address from the other device?",
-            Self::AbsentDevice { answers_at: Some(_), .. } => {
-                "Load its address? y: by its programming button, s: by its serial number."
-            }
+            // Two ways lead on, so the question names neither.
+            Self::AbsentDevice { answers_at: Some(_), .. } => "Load its address?",
             Self::AbsentDevice { answers_at: None, .. } => "Load its address by its programming button?",
         }
+    }
+
+    /// Whether [`Answer::UseSerialNumber`] answers the question too: the
+    /// device was found by its serial number, so its address can be loaded
+    /// by that instead of by the programming button.
+    pub fn takes_serial_number(self) -> bool {
+        matches!(self, Self::AbsentDevice { answers_at: Some(_), .. })
     }
 
     /// The progress line once the operator agreed.
@@ -268,14 +336,15 @@ impl LoadQuestion {
     }
 }
 
+/// How an operation ended that got as far as the bus.
 #[derive(Debug)]
-pub struct DownloadOutcome {
+pub struct WorkerOutcome {
     pub project_path: PathBuf,
     pub summary: String,
     pub execution: ProjectResult<ProjectBatchReport>,
     /// Exact product/dependency closure whose persisted evidence may have
     /// changed during this operation.
-    pub status_scope: std::collections::BTreeSet<ProjectDeviceId>,
+    pub status_scope: BTreeSet<ProjectDeviceId>,
 }
 
 /// What a job reaches the bus through.
@@ -285,16 +354,16 @@ pub enum JobTarget {
     Fixed(BusTarget),
     /// The interface the project's topology and a search on `networks`
     /// choose for the job's devices, once they are planned.
-    Automatic { networks: Vec<std::net::Ipv4Addr> },
+    Automatic { networks: Vec<Ipv4Addr> },
 }
 
 impl JobTarget {
     /// The interface that reaches `devices`, searched for where it is
-    /// automatic. A secured tunnel takes its credentials from the ETS
-    /// keyring of `security`, or else from the project's own keys.
+    /// automatic. A secured tunnel takes its credentials from the keyring
+    /// of `security`, or else from the project's own keys.
     async fn resolve(
         &self,
-        project_path: &std::path::Path,
+        project_path: &Path,
         security: &SecurityArgs,
         devices: &[ProjectDeviceId],
         stage: impl Fn(&str),
@@ -306,23 +375,18 @@ impl JobTarget {
 
         stage("Searching for an interface");
 
-        let found = zweidraehte_client::search_ip_on(zweidraehte_client::IpSearch::new(), networks)
+        let found = search_ip_on(IpSearch::new(), networks)
             .await
             .map_err(|error| format!("searching for interfaces: {error}"))?;
 
         let store = ProjectStore::open(project_path).map_err(|error| format!("opening project: {error}"))?;
         let keyring = match security.keyring_path() {
-            Some(_) => security.load_keyring().map_err(|error| format!("loading the ETS keyring: {error}"))?,
-            None => zweidraehte_project::project_keyring(&store).ok(),
+            Some(_) => security.load_keyring().map_err(|error| format!("loading the keyring: {error}"))?,
+            None => project_keyring(&store).ok(),
         };
 
-        let choice = zweidraehte_commissioning::interface::choose_batch_interface(
-            store.authored(),
-            devices,
-            &found,
-            keyring.as_ref(),
-        )
-        .map_err(|error| error.to_string())?;
+        let choice = choose_batch_interface(store.authored(), devices, &found, keyring.as_ref())
+            .map_err(|error| error.to_string())?;
 
         stage(&format!("Interface: {}", choice.interface));
 
@@ -330,109 +394,132 @@ impl JobTarget {
     }
 }
 
-pub struct DownloadJob {
-    pub target: JobTarget,
+/// One operation with everything a worker needs for it.
+pub struct Job {
+    pub request: OperationRequest,
     pub project_path: PathBuf,
-    pub device: Option<ProjectDeviceId>,
-    /// Select every device whose desired deployment fingerprint changed.
-    pub affected_only: bool,
+    pub target: JobTarget,
     pub master_data: Option<PathBuf>,
     pub security: SecurityArgs,
-    pub operation: ProgrammingOperation,
-    pub overwrite_current_address: Option<IndividualAddress>,
-    pub control: UnboundedReceiver<DownloadControl>,
 }
 
-pub struct UnloadJob {
-    pub target: JobTarget,
-    pub project_path: PathBuf,
-    pub device: ProjectDeviceId,
-    pub master_data: Option<PathBuf>,
-    pub security: SecurityArgs,
-    pub scope: UnloadScope,
-    pub control: UnboundedReceiver<DownloadControl>,
+/// The two channels to a running worker.
+pub struct Worker {
+    /// What it reports. [`WorkerMessage::Done`] is the last message.
+    pub messages: Receiver<WorkerMessage>,
+    pub answers: UnboundedSender<Answer>,
 }
 
-pub struct DeviceTaskJob {
-    pub target: JobTarget,
-    pub project_path: PathBuf,
-    pub device: ProjectDeviceId,
-    pub master_data: Option<PathBuf>,
-    pub security: SecurityArgs,
-    pub task: DeviceTask,
-    pub control: UnboundedReceiver<DownloadControl>,
-}
+/// Start `job`. The project file has to hold what the operation is to work
+/// with: the worker reads it from disk.
+pub fn spawn(job: Job) -> Worker {
+    let (tx, messages) = channel();
+    let (answers, mut control) = unbounded_channel();
 
-pub fn spawn_device_task(job: DeviceTaskJob, tx: Sender<DownloadMsg>) {
     std::thread::spawn(move || {
         let outcome = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(run_device_task(job, &tx)),
+            Ok(runtime) => runtime.block_on(run(&job, &tx, &mut control)),
             Err(error) => Err(format!("starting the async runtime: {error}")),
         };
 
-        let _ = tx.send(DownloadMsg::Done(outcome));
+        let _ = tx.send(WorkerMessage::Done(outcome));
     });
+
+    Worker { messages, answers }
+}
+
+async fn run(
+    job: &Job,
+    tx: &Sender<WorkerMessage>,
+    control: &mut UnboundedReceiver<Answer>,
+) -> Result<WorkerOutcome, String> {
+    match &job.request {
+        OperationRequest::Program { operation, scope, current_address } => {
+            program(job, *operation, scope, *current_address, tx, control).await
+        }
+        OperationRequest::Unload { device, scope } => unload(job, device, *scope, tx, control).await,
+        OperationRequest::Task { device, task } => run_task(job, device, *task, tx, control).await,
+    }
+}
+
+impl Job {
+    fn load(
+        &self,
+        selected: &[ProjectDeviceId],
+        selection: BatchSelection,
+        task: ProjectTask,
+    ) -> Result<ProjectOperationInputs, String> {
+        let store = ProjectStore::open(&self.project_path).map_err(|error| format!("opening project: {error}"))?;
+
+        let mut request = ProjectInputRequest::new(selected, selection, task);
+        request.sources.master_data = self.master_data.as_deref();
+        request.sources.keyring_path = self.security.keyring_path();
+
+        ProjectOperationInputs::load(store, request, || self.security.load_keyring().map_err(Into::into))
+            .map_err(|error| format!("loading project inputs: {}", error_message(&error)))
+    }
+
+    /// The interface that reaches every device of `programming`.
+    async fn interface(&self, programming: &ProjectProgramming, stage: impl Fn(&str)) -> Result<BusTarget, String> {
+        let devices: Vec<_> = programming.plan().devices().iter().map(|device| device.id().clone()).collect();
+
+        self.target.resolve(&self.project_path, &self.security, &devices, stage).await
+    }
+}
+
+fn stage(tx: &Sender<WorkerMessage>, text: &str) {
+    let _ = tx.send(WorkerMessage::Task(text.to_owned(), 0, 0));
 }
 
 /// Run one task that loads nothing, and word what it found for the result
 /// view. A device that differs from the project is a result, not a
 /// failure: the task did what it was asked.
-async fn run_device_task(mut job: DeviceTaskJob, tx: &Sender<DownloadMsg>) -> Result<DownloadOutcome, String> {
-    let stage = |text: &str| {
-        let _ = tx.send(DownloadMsg::Task(text.to_string(), 0, 0));
-    };
+async fn run_task(
+    job: &Job,
+    device: &ProjectDeviceId,
+    task: DeviceTask,
+    tx: &Sender<WorkerMessage>,
+    control: &mut UnboundedReceiver<Answer>,
+) -> Result<WorkerOutcome, String> {
+    stage(tx, "Opening project");
 
-    stage("Opening project");
-
-    let store = ProjectStore::open(&job.project_path).map_err(|error| format!("opening project: {error}"))?;
-
-    let selected = [job.device.clone()];
-    let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, job.task.task());
-    request.sources.master_data = job.master_data.as_deref();
-    request.sources.keyring_path = job.security.keyring_path();
-
-    let inputs = ProjectOperationInputs::load(store, request, || job.security.load_keyring().map_err(Into::into))
-        .map_err(|error| format!("loading project inputs: {}", error_message(&error)))?;
-
+    let inputs = job.load(std::slice::from_ref(device), BatchSelection::Selected, task.task())?;
     let programming =
         inputs.into_programming().map_err(|error| format!("resolving project device: {}", error_message(&error)))?;
     if programming.plan().devices().len() != 1 {
         return Err("the task did not resolve exactly one device".into());
     }
 
-    let devices: Vec<_> = programming.plan().devices().iter().map(|device| device.id().clone()).collect();
-    let target = job.target.resolve(&job.project_path, &job.security, &devices, stage).await?;
+    let target = job.interface(&programming, |text| stage(tx, text)).await?;
 
-    stage("Connecting to the bus");
+    stage(tx, "Connecting to the bus");
 
     let execution = programming
         .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut WorkerProgress {
             tx,
-            control: Some(&mut job.control),
+            control: Some(control),
             serial_number: None,
             interface: false,
         })
         .await;
 
     let summary = match &execution {
-        Ok(report) => device_task_summary(job.task, &job.device, report),
+        Ok(report) => device_task_summary(task, device, report),
         // The failure is shown in its place.
         Err(_) => String::new(),
     };
 
-    Ok(DownloadOutcome {
-        project_path: job.project_path,
+    Ok(WorkerOutcome {
+        project_path: job.project_path.clone(),
         summary,
         execution,
         // Nothing was written, to the device or to its record.
-        status_scope: std::collections::BTreeSet::new(),
+        status_scope: BTreeSet::new(),
     })
 }
 
 /// What `task` found on `device`, as the lines the result view shows.
 fn device_task_summary(task: DeviceTask, device: &ProjectDeviceId, report: &ProjectBatchReport) -> String {
-    use zweidraehte_commissioning::report::{comparison_lines, info_lines, read_lines};
-
     let found = report.devices.first();
 
     let mut lines = Vec::new();
@@ -472,173 +559,48 @@ fn device_task_summary(task: DeviceTask, device: &ProjectDeviceId, report: &Proj
     lines.join("\n")
 }
 
-// ================================================================================
-// Interface search
-// ================================================================================
+async fn program(
+    job: &Job,
+    operation: ProgrammingOperation,
+    scope: &ProgrammingScope,
+    current_address: Option<IndividualAddress>,
+    tx: &Sender<WorkerMessage>,
+    control: &mut UnboundedReceiver<Answer>,
+) -> Result<WorkerOutcome, String> {
+    stage(tx, "Opening project");
 
-/// What a search for interfaces came back with: the interfaces found, and
-/// what kept either search from running. A search that failed leaves the
-/// other's findings standing.
-#[derive(Debug, Default)]
-pub struct InterfaceSearch {
-    pub found: Vec<zweidraehte_client::FoundInterface>,
-    pub errors: Vec<String>,
-}
-
-/// Search for interfaces on a thread of its own and send what was found.
-/// Nothing is opened: the search asks the KNXnet/IP servers on `networks`
-/// (local addresses) who is there and lists the machine's USB devices.
-/// `notes` go to the chooser with what was found.
-pub fn spawn_interface_search(tx: Sender<InterfaceSearch>, networks: Vec<std::net::Ipv4Addr>, notes: Vec<String>) {
-    std::thread::spawn(move || {
-        let search = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(async {
-                use zweidraehte_client::{IpSearch, search_ip_on, search_usb};
-
-                // Neither search waits for the other.
-                let (ip, usb) = tokio::join!(search_ip_on(IpSearch::new(), &networks), search_usb());
-
-                let mut search = InterfaceSearch { errors: notes, ..Default::default() };
-                for (medium, result) in [("KNXnet/IP", ip), ("USB", usb)] {
-                    match result {
-                        Ok(found) => search.found.extend(found),
-                        Err(error) => search.errors.push(format!("{medium}: {error}")),
-                    }
-                }
-
-                search
-            }),
-            Err(error) => {
-                InterfaceSearch { found: Vec::new(), errors: vec![format!("starting the async runtime: {error}")] }
-            }
-        };
-
-        let _ = tx.send(search);
-    });
-}
-
-/// One found interface as a line of the chooser: its name, its address
-/// and medium where it says them, and how it is reached.
-pub fn interface_label(interface: &zweidraehte_client::FoundInterface) -> String {
-    use zweidraehte_client::InterfaceAccess;
-
-    let access = match &interface.access {
-        InterfaceAccess::Ip { control, tunnelling, routing, device_management, secured } => {
-            // A secured service takes credentials, so it is named as such:
-            // a plain connection to it goes unanswered.
-            let secure = |is_secured: bool| if is_secured { "secure " } else { "" };
-            let access = match (tunnelling, routing) {
-                (true, _) => format!("KNX/IP {}tunnel {control}", secure(secured.tunnelling)),
-                (false, Some(group)) => {
-                    format!("KNX/IP {}router {control}, routes on {group}", secure(secured.routing))
-                }
-                (false, None) => format!("KNX/IP {control}, no bus access"),
-            };
-
-            // A device a load can run over directly (`d` in the chooser).
-            if device_management.is_some_and(|version| version >= 2) {
-                format!("{access}, {}device management", secure(secured.device_management))
-            } else {
-                access
-            }
-        }
-        InterfaceAccess::Usb { vendor_id, product_id } => format!("USB {vendor_id:04X}:{product_id:04X}"),
-        _ => "unknown".to_owned(),
-    };
-
-    let name = if interface.name.is_empty() { "(unnamed)" } else { interface.name.as_str() };
-
-    let address = interface.individual_address.map(|address| format!(" {address}")).unwrap_or_default();
-    let medium = interface.medium.map(|medium| format!(" {medium:?}")).unwrap_or_default();
-    format!("{name}{address}{medium} — {access}")
-}
-
-/// The interface in use, as the chooser names it. Written out and not
-/// printed from the target: a secure tunnel's target holds its password.
-pub fn target_label(target: &BusTarget) -> String {
-    match target {
-        BusTarget::Ip(server) => format!("KNX/IP tunnel {server}"),
-        BusTarget::IpRouting(routing) => format!("KNX/IP routing on {} as {}", routing.group, routing.address),
-        BusTarget::IpSecureTunnel(tunnel) => format!("secure KNX/IP tunnel {}", tunnel.server),
-        BusTarget::IpDeviceManagement(zweidraehte_client::DeviceManagementTarget::Secure(target)) => {
-            format!("secure KNX/IP device management {}", target.server)
-        }
-        BusTarget::IpDeviceManagement(target) => format!("KNX/IP device management {}", target.server()),
-        BusTarget::Usb(_) => "USB interface".to_owned(),
-        _ => "interface".to_owned(),
-    }
-}
-
-pub fn spawn(job: DownloadJob, tx: Sender<DownloadMsg>) {
-    std::thread::spawn(move || {
-        let outcome = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(run(job, &tx)),
-            Err(error) => Err(format!("starting the async runtime: {error}")),
-        };
-        let _ = tx.send(DownloadMsg::Done(outcome));
-    });
-}
-
-pub fn spawn_unload(job: UnloadJob, tx: Sender<DownloadMsg>) {
-    std::thread::spawn(move || {
-        let outcome = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(run_unload(job, &tx)),
-            Err(error) => Err(format!("starting the async runtime: {error}")),
-        };
-        let _ = tx.send(DownloadMsg::Done(outcome));
-    });
-}
-
-async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadOutcome, String> {
-    let stage = |text: &str| {
-        let _ = tx.send(DownloadMsg::Task(text.to_string(), 0, 0));
-    };
-
-    stage("Opening project");
-
-    let store = ProjectStore::open(&job.project_path).map_err(|error| format!("opening project: {error}"))?;
-
-    let selected: Vec<_> = job.device.iter().cloned().collect();
-    let task = job.operation.task();
-
-    if job.operation == ProgrammingOperation::OverwriteIndividualAddress && job.affected_only {
+    let affected_only = *scope == ProgrammingScope::Affected;
+    if operation == ProgrammingOperation::OverwriteIndividualAddress && affected_only {
         return Err("overwrite IA requires one selected device".into());
     }
 
-    let selection = programming_batch_selection(job.affected_only);
-    let mut request = ProjectInputRequest::new(&selected, selection, task);
-    request.sources.master_data = job.master_data.as_deref();
-    request.sources.keyring_path = job.security.keyring_path();
+    // An operation with nothing to do ends well, and names no device whose
+    // record it could have changed.
+    let nothing_to_do = |summary: &str| WorkerOutcome {
+        project_path: job.project_path.clone(),
+        summary: summary.to_owned(),
+        execution: Ok(Default::default()),
+        status_scope: BTreeSet::new(),
+    };
 
-    let inputs = ProjectOperationInputs::load(store, request, || job.security.load_keyring().map_err(Into::into))
-        .map_err(|error| format!("loading project programming inputs: {}", error_message(&error)))?;
+    let inputs = job.load(selected(scope), programming_batch_selection(scope), operation.task())?;
     let product_scope = inputs.product_scope().clone();
 
     let mut programming =
         inputs.into_programming().map_err(|error| format!("planning project download: {}", error_message(&error)))?;
-    if job.operation == ProgrammingOperation::Partial
-        && !job.affected_only
+    if operation == ProgrammingOperation::Partial
+        && !affected_only
         && programming.plan().devices().iter().all(|device| device.status().is_complete())
     {
-        return Ok(DownloadOutcome {
-            project_path: job.project_path,
-            summary: "Selected device has no stale project data".into(),
-            execution: Ok(Default::default()),
-            status_scope: std::collections::BTreeSet::new(),
-        });
+        return Ok(nothing_to_do("Selected device has no stale project data"));
     }
 
     if programming.plan().devices().is_empty() {
-        return Ok(DownloadOutcome {
-            project_path: job.project_path,
-            summary: "No affected devices".into(),
-            execution: Ok(Default::default()),
-            status_scope: std::collections::BTreeSet::new(),
-        });
+        return Ok(nothing_to_do("No affected devices"));
     }
 
     let requirements = programming.requirements();
-    if job.operation == ProgrammingOperation::Application
+    if operation == ProgrammingOperation::Application
         && let Some(ProjectSetupRequirement::GenerateToolKey { device }) = requirements
             .iter()
             .find(|requirement| matches!(requirement, ProjectSetupRequirement::GenerateToolKey { .. }))
@@ -653,7 +615,7 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
     let mut policy = ProgrammingPolicy::default();
 
     // Overwriting a known IA retains the device's Security Mode and Tool Key.
-    policy.generate_missing_tool_keys = job.operation != ProgrammingOperation::OverwriteIndividualAddress;
+    policy.generate_missing_tool_keys = operation != ProgrammingOperation::OverwriteIndividualAddress;
     programming.set_policy(policy);
 
     let plan = programming.plan();
@@ -666,25 +628,26 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
     let needs_programming_button =
         address_targets.iter().any(|device| plan.device(device).expect("planned device").serial_target().is_none());
 
-    let target_label = if job.affected_only { "Affected devices" } else { "Selected device" };
+    let target_label = if affected_only { "Affected devices" } else { "Selected device" };
 
-    stage(&format!(
-        "{target_label}: {}",
-        plan.devices().iter().map(|device| device.id().to_string()).collect::<Vec<_>>().join(", ")
-    ));
+    stage(
+        tx,
+        &format!(
+            "{target_label}: {}",
+            plan.devices().iter().map(|device| device.id().to_string()).collect::<Vec<_>>().join(", ")
+        ),
+    );
 
-    let interactive_assignment = !job.affected_only
-        && job.operation != ProgrammingOperation::OverwriteIndividualAddress
-        && address_targets.len() == 1;
+    let interactive_assignment =
+        !affected_only && operation != ProgrammingOperation::OverwriteIndividualAddress && address_targets.len() == 1;
 
     // The serial number the operator may switch to while the load waits for
     // the button.
     let mut assignment_serial = None;
 
-    match job.operation {
+    match operation {
         ProgrammingOperation::OverwriteIndividualAddress => {
-            let current =
-                job.overwrite_current_address.ok_or_else(|| "overwrite IA requires the current address".to_string())?;
+            let current = current_address.ok_or_else(|| "overwrite IA requires the current address".to_string())?;
             let device =
                 address_targets.first().ok_or_else(|| "overwrite IA requires one address target".to_string())?;
             programming.set_current_address(device, Some(current)).map_err(|error| error.to_string())?;
@@ -697,7 +660,7 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
             assignment_serial = planned.serial_target();
             programming.use_programming_button(device, true).map_err(|error| error.to_string())?;
         }
-        _ if needs_programming_button && (job.affected_only || address_targets.len() != 1) => {
+        _ if needs_programming_button && (affected_only || address_targets.len() != 1) => {
             return Err(
                 "multiple selected devices require physical programming mode; commission them one at a time".into()
             );
@@ -709,17 +672,15 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
         programming.initialize().map_err(|error| format!("initializing project state: {error}"))?;
     }
 
-    let devices: Vec<_> = programming.plan().devices().iter().map(|device| device.id().clone()).collect();
-    let target = job.target.resolve(&job.project_path, &job.security, &devices, stage).await?;
+    let target = job.interface(&programming, |text| stage(tx, text)).await?;
 
-    stage("Connecting to the bus");
+    stage(tx, "Connecting to the bus");
 
     // Only a USB interface is reached through local management while the
     // load runs over the bus behind it; a device management connection
     // loads its device without a wait.
     let interface = matches!(target, BusTarget::Usb(_));
-    let mut progress =
-        WorkerProgress { tx, control: Some(&mut job.control), serial_number: assignment_serial, interface };
+    let mut progress = WorkerProgress { tx, control: Some(control), serial_number: assignment_serial, interface };
     let execution =
         programming.execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut progress).await;
     let completed = execution
@@ -727,14 +688,14 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
         .map(|report| report.devices.iter().map(|device| device.id.to_string()).collect::<Vec<_>>().join(", "))
         .unwrap_or_default();
 
-    let verb = match job.operation {
+    let verb = match operation {
         ProgrammingOperation::IndividualAddress | ProgrammingOperation::OverwriteIndividualAddress => "Addressed",
         ProgrammingOperation::Application => "Loaded",
         ProgrammingOperation::All | ProgrammingOperation::Partial => "Programmed",
     };
 
-    Ok(DownloadOutcome {
-        project_path: job.project_path,
+    Ok(WorkerOutcome {
+        project_path: job.project_path.clone(),
         summary: format!("{verb} {completed}"),
         execution,
         status_scope: product_scope,
@@ -745,29 +706,29 @@ async fn run(mut job: DownloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadO
 /// operator's commands so far. A cancellation is never lost behind a serial
 /// shortcut that is not available.
 fn programming_mode_decision(
-    control: &mut UnboundedReceiver<DownloadControl>,
+    control: &mut UnboundedReceiver<Answer>,
     serial_number: Option<[u8; 6]>,
     interface: bool,
     waited: Duration,
 ) -> ProgrammingModeWait {
     loop {
         match control.try_recv() {
-            Ok(DownloadControl::UseSerialNumber) if serial_number.is_some() => {
+            Ok(Answer::UseSerialNumber) if serial_number.is_some() => {
                 return ProgrammingModeWait::UseSerialNumber;
             }
-            Ok(DownloadControl::SwitchInterface) if interface => return ProgrammingModeWait::SwitchInterface,
+            Ok(Answer::SwitchInterface) if interface => return ProgrammingModeWait::SwitchInterface,
             // Answers left over from an earlier prompt.
             Ok(
-                DownloadControl::UseSerialNumber
-                | DownloadControl::SwitchInterface
-                | DownloadControl::AccessKey(_)
-                | DownloadControl::Certificate(_)
-                | DownloadControl::Answer(_),
+                Answer::UseSerialNumber
+                | Answer::SwitchInterface
+                | Answer::AccessKey(_)
+                | Answer::Certificate(_)
+                | Answer::Answer(_),
             ) => {}
-            Ok(DownloadControl::Cancel) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+            Ok(Answer::Cancel) | Err(TryRecvError::Disconnected) => {
                 return ProgrammingModeWait::Cancel;
             }
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+            Err(TryRecvError::Empty) => {
                 return ProgrammingModeWait::until(waited, PROGRAMMING_MODE_TIMEOUT);
             }
         }
@@ -775,55 +736,47 @@ fn programming_mode_decision(
 }
 
 /// The operator's answer to a [`LoadQuestion`]. A cancellation or a closed
-/// UI declines.
-async fn question_decision(control: &mut UnboundedReceiver<DownloadControl>) -> bool {
+/// front end declines.
+async fn question_decision(control: &mut UnboundedReceiver<Answer>) -> bool {
     loop {
         match control.recv().await {
-            Some(DownloadControl::Answer(accepted)) => return accepted,
-            Some(DownloadControl::Cancel) | None => return false,
+            Some(Answer::Answer(accepted)) => return accepted,
+            Some(Answer::Cancel) | None => return false,
             // A serial-number shortcut or an access key left over from an
             // earlier prompt.
-            Some(
-                DownloadControl::UseSerialNumber
-                | DownloadControl::SwitchInterface
-                | DownloadControl::AccessKey(_)
-                | DownloadControl::Certificate(_),
-            ) => {}
+            Some(Answer::UseSerialNumber | Answer::SwitchInterface | Answer::AccessKey(_) | Answer::Certificate(_)) => {
+            }
         }
     }
 }
 
-fn programming_batch_selection(affected_only: bool) -> BatchSelection {
-    if affected_only {
-        return BatchSelection::AllStale;
+fn selected(scope: &ProgrammingScope) -> &[ProjectDeviceId] {
+    match scope {
+        ProgrammingScope::Device(device) => std::slice::from_ref(device),
+        ProgrammingScope::Affected => &[],
     }
-
-    // Programming the selected device is deliberately independent from
-    // repairing its dependency closure. Any consumers made stale by an IA or
-    // security change retain that status for the explicit "affected" action.
-    BatchSelection::Selected
 }
 
-pub(crate) fn parse_individual_address(value: &str) -> Option<IndividualAddress> {
-    value.parse().ok()
+fn programming_batch_selection(scope: &ProgrammingScope) -> BatchSelection {
+    match scope {
+        ProgrammingScope::Affected => BatchSelection::AllStale,
+        // Programming the selected device is deliberately independent from
+        // repairing its dependency closure. Any consumers made stale by an IA or
+        // security change retain that status for the explicit "affected" action.
+        ProgrammingScope::Device(_) => BatchSelection::Selected,
+    }
 }
 
-async fn run_unload(mut job: UnloadJob, tx: &Sender<DownloadMsg>) -> Result<DownloadOutcome, String> {
-    let stage = |text: &str| {
-        let _ = tx.send(DownloadMsg::Task(text.to_string(), 0, 0));
-    };
+async fn unload(
+    job: &Job,
+    device: &ProjectDeviceId,
+    scope: UnloadScope,
+    tx: &Sender<WorkerMessage>,
+    control: &mut UnboundedReceiver<Answer>,
+) -> Result<WorkerOutcome, String> {
+    stage(tx, "Opening project");
 
-    stage("Opening project");
-
-    let store = ProjectStore::open(&job.project_path).map_err(|error| format!("opening project: {error}"))?;
-
-    let selected = [job.device.clone()];
-    let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, job.scope.task());
-    request.sources.master_data = job.master_data.as_deref();
-    request.sources.keyring_path = job.security.keyring_path();
-
-    let inputs = ProjectOperationInputs::load(store, request, || job.security.load_keyring().map_err(Into::into))
-        .map_err(|error| format!("loading project unload inputs: {}", error_message(&error)))?;
+    let inputs = job.load(std::slice::from_ref(device), BatchSelection::Selected, scope.task())?;
     let product_scope = inputs.product_scope().clone();
 
     let mut programming =
@@ -833,34 +786,34 @@ async fn run_unload(mut job: UnloadJob, tx: &Sender<DownloadMsg>) -> Result<Down
     }
 
     programming.set_policy(ProgrammingPolicy::default());
-    let devices: Vec<_> = programming.plan().devices().iter().map(|device| device.id().clone()).collect();
-    let target = job.target.resolve(&job.project_path, &job.security, &devices, stage).await?;
 
-    stage("Connecting to the bus");
+    let target = job.interface(&programming, |text| stage(tx, text)).await?;
+
+    stage(tx, "Connecting to the bus");
 
     let execution = programming
         .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut WorkerProgress {
             tx,
-            control: Some(&mut job.control),
+            control: Some(control),
             serial_number: None,
             interface: false,
         })
         .await;
 
-    Ok(DownloadOutcome {
-        project_path: job.project_path,
-        summary: format!("Unloaded {} from {}", job.scope.label().to_lowercase(), job.device),
+    Ok(WorkerOutcome {
+        project_path: job.project_path.clone(),
+        summary: format!("Unloaded {} from {device}", scope.label().to_lowercase()),
         execution,
         status_scope: product_scope,
     })
 }
 
-/// Forwards progress to the UI thread, and the operator's commands to a
+/// Forwards progress to the front end, and the operator's commands to a
 /// load waiting for a programming button.
 struct WorkerProgress<'a> {
-    tx: &'a Sender<DownloadMsg>,
+    tx: &'a Sender<WorkerMessage>,
     /// The operator's commands; `None` where nobody can answer.
-    control: Option<&'a mut UnboundedReceiver<DownloadControl>>,
+    control: Option<&'a mut UnboundedReceiver<Answer>>,
     /// The serial number the operator may switch to.
     serial_number: Option<[u8; 6]>,
     /// Whether the operator may put the bus's USB interface into
@@ -874,22 +827,22 @@ impl WorkerProgress<'_> {
     async fn ask(&mut self, device: &ProjectDeviceId, question: LoadQuestion) -> bool {
         let Some(control) = self.control.as_deref_mut() else { return false };
 
-        let _ = self.tx.send(DownloadMsg::Question { device: device.clone(), question });
+        let _ = self.tx.send(WorkerMessage::Question { device: device.clone(), question });
         question_decision(control).await
     }
 }
 
 impl ProgrammingObserver for WorkerProgress<'_> {
     fn started(&mut self, device: &ProjectDeviceId, options: DownloadOptions) {
-        let _ = self.tx.send(DownloadMsg::Task(format!("{device}: {}", options_label(options)), 0, 0));
+        let _ = self.tx.send(WorkerMessage::Task(format!("{device}: {}", options_label(options)), 0, 0));
     }
 
     fn progress(&mut self, device: &ProjectDeviceId, stage: LoadStage) {
         // The worker reports the number of fully completed preceding steps,
-        // so the TUI can blend the current step's progress into the gauge.
+        // so a front end can add the current step's progress to them.
         let message = match stage {
-            LoadStage::Executing { control, of, step } => DownloadMsg::Task(format!("{device}: {step}"), control, of),
-            stage => DownloadMsg::Task(format!("{device}: {}", stage_label(stage)), 0, 0),
+            LoadStage::Executing { control, of, step } => WorkerMessage::Task(format!("{device}: {step}"), control, of),
+            stage => WorkerMessage::Task(format!("{device}: {}", stage_label(stage)), 0, 0),
         };
 
         let _ = self.tx.send(message);
@@ -897,41 +850,34 @@ impl ProgrammingObserver for WorkerProgress<'_> {
 
     async fn access_key(&mut self, device: &ProjectDeviceId, level: u8) -> Option<u32> {
         let control = self.control.as_deref_mut()?;
-        let _ = self.tx.send(DownloadMsg::AccessKeyRequest { device: device.clone(), level });
+        let _ = self.tx.send(WorkerMessage::AccessKeyRequest { device: device.clone(), level });
 
         // The project session stores a key that grants access as the
         // device's own, so the operator is asked once per locked device.
         loop {
             match control.recv().await {
-                Some(DownloadControl::AccessKey(key)) => return key,
-                Some(DownloadControl::Certificate(_)) => {}
-                Some(DownloadControl::Cancel) | None => return None,
+                Some(Answer::AccessKey(key)) => return key,
+                Some(Answer::Certificate(_)) => {}
+                Some(Answer::Cancel) | None => return None,
                 // A serial-number shortcut or an answer left over from an
                 // earlier prompt.
-                Some(
-                    DownloadControl::UseSerialNumber | DownloadControl::SwitchInterface | DownloadControl::Answer(_),
-                ) => {}
+                Some(Answer::UseSerialNumber | Answer::SwitchInterface | Answer::Answer(_)) => {}
             }
         }
     }
 
     async fn device_certificate(&mut self, device: &ProjectDeviceId, serial: [u8; 6]) -> Option<[u8; 16]> {
         let control = self.control.as_deref_mut()?;
-        let _ = self.tx.send(DownloadMsg::CertificateRequest { device: device.clone(), serial });
+        let _ = self.tx.send(WorkerMessage::CertificateRequest { device: device.clone(), serial });
 
         // The project session stores an FDSK that opened the device, so
         // the operator is asked once per device.
         loop {
             match control.recv().await {
-                Some(DownloadControl::Certificate(fdsk)) => return fdsk,
-                Some(DownloadControl::Cancel) | None => return None,
+                Some(Answer::Certificate(fdsk)) => return fdsk,
+                Some(Answer::Cancel) | None => return None,
                 // Answers left over from an earlier prompt.
-                Some(
-                    DownloadControl::UseSerialNumber
-                    | DownloadControl::SwitchInterface
-                    | DownloadControl::AccessKey(_)
-                    | DownloadControl::Answer(_),
-                ) => {}
+                Some(Answer::UseSerialNumber | Answer::SwitchInterface | Answer::AccessKey(_) | Answer::Answer(_)) => {}
             }
         }
     }
@@ -957,21 +903,19 @@ impl ProgrammingObserver for WorkerProgress<'_> {
         device: &ProjectDeviceId,
         address: IndividualAddress,
         answers_at: Option<IndividualAddress>,
-    ) -> zweidraehte_download::AddressLoad {
-        use zweidraehte_download::AddressLoad;
-
+    ) -> AddressLoad {
         let Some(control) = self.control.as_deref_mut() else { return AddressLoad::Declined };
 
         let question = LoadQuestion::AbsentDevice { address, answers_at };
-        let _ = self.tx.send(DownloadMsg::Question { device: device.clone(), question });
+        let _ = self.tx.send(WorkerMessage::Question { device: device.clone(), question });
 
-        // `y` waits for the programming button; `s` takes the serial number,
-        // which is offered only where it answers.
+        // A yes waits for the programming button. The serial number is taken
+        // instead only where it answers.
         loop {
             match control.recv().await {
-                Some(DownloadControl::Answer(true)) => return AddressLoad::ProgrammingButton,
-                Some(DownloadControl::UseSerialNumber) if answers_at.is_some() => return AddressLoad::SerialNumber,
-                Some(DownloadControl::Answer(false) | DownloadControl::Cancel) | None => return AddressLoad::Declined,
+                Some(Answer::Answer(true)) => return AddressLoad::ProgrammingButton,
+                Some(Answer::UseSerialNumber) if answers_at.is_some() => return AddressLoad::SerialNumber,
+                Some(Answer::Answer(false) | Answer::Cancel) | None => return AddressLoad::Declined,
                 Some(_) => {}
             }
         }
@@ -986,14 +930,14 @@ impl ProgrammingObserver for WorkerProgress<'_> {
         let Some(control) = self.control.as_deref_mut() else {
             if waited.is_zero() {
                 let message = format!("{device}: press the programming button to give it {address}");
-                let _ = self.tx.send(DownloadMsg::Task(message, 0, 0));
+                let _ = self.tx.send(WorkerMessage::Task(message, 0, 0));
             }
 
             return ProgrammingModeWait::until(waited, PROGRAMMING_MODE_TIMEOUT);
         };
 
         if waited.is_zero() {
-            let _ = self.tx.send(DownloadMsg::AwaitingProgrammingMode {
+            let _ = self.tx.send(WorkerMessage::AwaitingProgrammingMode {
                 serial_number: self.serial_number,
                 interface: self.interface,
             });
@@ -1047,17 +991,18 @@ mod tests {
     use zweidraehte_commissioning::{BatchSelection, ProjectTask};
 
     use super::{
-        DownloadControl, PROGRAMMING_MODE_TIMEOUT, ProgrammingOperation, UnloadScope, parse_individual_address,
-        programming_batch_selection, programming_mode_decision, question_decision,
+        Answer, PROGRAMMING_MODE_TIMEOUT, ProgrammingOperation, ProgrammingScope, UnloadScope,
+        programming_batch_selection, programming_mode_decision, question_decision, selected,
     };
     use std::time::Duration;
+    use tokio::sync::mpsc::unbounded_channel;
     use zweidraehte_download::ProgrammingModeWait;
+    use zweidraehte_project::ProjectDeviceId;
 
     #[test]
     fn a_task_that_loads_nothing_is_worded_by_what_it_found() {
         use super::{DeviceTask, device_task_summary};
         use zweidraehte_commissioning::ProjectBatchReport;
-        use zweidraehte_project::ProjectDeviceId;
 
         assert_eq!(DeviceTask::Compare.task(), ProjectTask::Compare);
         assert_eq!(DeviceTask::Info.task(), ProjectTask::Info);
@@ -1076,59 +1021,6 @@ mod tests {
     }
 
     #[test]
-    fn an_interface_is_named_by_what_the_search_told() {
-        use super::{interface_label, target_label};
-        use std::net::{Ipv4Addr, SocketAddrV4};
-        use zweidraehte_client::{BusMedium, BusTarget, FoundInterface, IndividualAddress, InterfaceAccess};
-
-        let control = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
-        assert_eq!(target_label(&BusTarget::Ip(control)), "KNX/IP tunnel 192.168.1.20:3671");
-
-        // A server says its address and medium; a USB interface says
-        // neither before it is opened.
-        let mut tunnel = FoundInterface::new("Line 1", InterfaceAccess::Ip {
-            control,
-            tunnelling: true,
-            routing: None,
-            device_management: None,
-            secured: Default::default(),
-        });
-        tunnel.individual_address = Some(IndividualAddress::new(1, 1, 0));
-        tunnel.medium = Some(BusMedium::Tp1);
-
-        assert_eq!(interface_label(&tunnel), "Line 1 1.1.0 Tp1 — KNX/IP tunnel 192.168.1.20:3671");
-
-        let usb = FoundInterface::new("", InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120 });
-        assert_eq!(interface_label(&usb), "(unnamed) — USB 147B:5120");
-
-        let router = FoundInterface::new("Router", InterfaceAccess::Ip {
-            control,
-            tunnelling: false,
-            routing: Some(Ipv4Addr::new(224, 0, 23, 12)),
-            device_management: None,
-            secured: Default::default(),
-        });
-
-        assert_eq!(interface_label(&router), "Router — KNX/IP router 192.168.1.20:3671, routes on 224.0.23.12");
-        assert!(router.target().is_none());
-
-        // A device a load can run over directly says so, and is named as
-        // such once chosen.
-        let managed = FoundInterface::new("IP router", InterfaceAccess::Ip {
-            control,
-            tunnelling: true,
-            routing: None,
-            device_management: Some(2),
-            secured: Default::default(),
-        });
-
-        assert_eq!(interface_label(&managed), "IP router — KNX/IP tunnel 192.168.1.20:3671, device management");
-
-        let direct = managed.device_management_target().expect("a device management target");
-        assert_eq!(target_label(&direct), "KNX/IP device management 192.168.1.20:3671");
-    }
-
-    #[test]
     fn unload_scopes_select_the_corresponding_unload() {
         use zweidraehte_download::DownloadOptions;
 
@@ -1143,7 +1035,6 @@ mod tests {
     fn an_occupied_address_is_asked_about_by_its_address() {
         use super::LoadQuestion;
         use zweidraehte_client::IndividualAddress;
-        use zweidraehte_project::ProjectDeviceId;
 
         let device = ProjectDeviceId::new("button").expect("literal is an identifier");
         let question = LoadQuestion::ConflictingDevice { address: IndividualAddress::new(1, 1, 5) };
@@ -1154,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn programming_operations_keep_the_ets_order() {
+    fn programming_operations_keep_their_order() {
         assert_eq!(ProgrammingOperation::ALL[0], ProgrammingOperation::All);
         assert_eq!(ProgrammingOperation::ALL[1], ProgrammingOperation::Partial);
         assert_eq!(ProgrammingOperation::ALL[2], ProgrammingOperation::IndividualAddress);
@@ -1167,25 +1058,18 @@ mod tests {
     }
 
     #[test]
-    fn entered_individual_addresses_are_parsed_strictly() {
-        assert_eq!(parse_individual_address("1.2.3"), Some(zweidraehte_client::IndividualAddress::new(1, 2, 3)));
-        assert_eq!(parse_individual_address("16.2.3"), None);
-        assert_eq!(parse_individual_address("1.2.3.4"), None);
-    }
-
-    #[test]
     fn cancellation_is_not_lost_behind_an_unavailable_serial_shortcut() {
-        let (control, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (control, mut receiver) = unbounded_channel();
 
-        control.send(DownloadControl::UseSerialNumber).expect("control receiver remains alive");
-        control.send(DownloadControl::Cancel).expect("control receiver remains alive");
+        control.send(Answer::UseSerialNumber).expect("control receiver remains alive");
+        control.send(Answer::Cancel).expect("control receiver remains alive");
 
         assert_eq!(programming_mode_decision(&mut receiver, None, false, Duration::ZERO), ProgrammingModeWait::Cancel);
     }
 
     #[test]
     fn the_wait_switches_to_a_known_serial_number_or_times_out() {
-        let (control, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (control, mut receiver) = unbounded_channel();
         let serial = Some([0, 0xFA, 0, 0, 0, 1]);
 
         assert_eq!(
@@ -1197,7 +1081,7 @@ mod tests {
             ProgrammingModeWait::Stop
         );
 
-        control.send(DownloadControl::UseSerialNumber).expect("control receiver remains alive");
+        control.send(Answer::UseSerialNumber).expect("control receiver remains alive");
 
         assert_eq!(
             programming_mode_decision(&mut receiver, serial, false, Duration::from_secs(3)),
@@ -1207,10 +1091,10 @@ mod tests {
 
     #[test]
     fn the_wait_switches_the_interface_only_where_it_offers_it() {
-        let (control, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (control, mut receiver) = unbounded_channel();
 
         // Through a tunnel the key does nothing.
-        control.send(DownloadControl::SwitchInterface).expect("control receiver remains alive");
+        control.send(Answer::SwitchInterface).expect("control receiver remains alive");
 
         assert_eq!(
             programming_mode_decision(&mut receiver, None, false, Duration::ZERO),
@@ -1218,7 +1102,7 @@ mod tests {
         );
 
         // Through a USB interface it switches the interface.
-        control.send(DownloadControl::SwitchInterface).expect("control receiver remains alive");
+        control.send(Answer::SwitchInterface).expect("control receiver remains alive");
 
         assert_eq!(
             programming_mode_decision(&mut receiver, None, true, Duration::from_secs(1)),
@@ -1228,20 +1112,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_question_is_accepted_only_by_its_own_answer() {
-        let (control, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (control, mut receiver) = unbounded_channel();
 
         // Leftovers of earlier prompts do not answer the question.
-        control.send(DownloadControl::UseSerialNumber).expect("control receiver remains alive");
-        control.send(DownloadControl::AccessKey(Some(0x1234_5678))).expect("control receiver remains alive");
-        control.send(DownloadControl::Answer(true)).expect("control receiver remains alive");
+        control.send(Answer::UseSerialNumber).expect("control receiver remains alive");
+        control.send(Answer::AccessKey(Some(0x1234_5678))).expect("control receiver remains alive");
+        control.send(Answer::Answer(true)).expect("control receiver remains alive");
 
         assert!(question_decision(&mut receiver).await);
 
-        control.send(DownloadControl::Answer(false)).expect("control receiver remains alive");
+        control.send(Answer::Answer(false)).expect("control receiver remains alive");
 
         assert!(!question_decision(&mut receiver).await);
 
-        control.send(DownloadControl::Cancel).expect("control receiver remains alive");
+        control.send(Answer::Cancel).expect("control receiver remains alive");
 
         assert!(!question_decision(&mut receiver).await);
 
@@ -1252,7 +1136,13 @@ mod tests {
 
     #[test]
     fn selected_programming_never_expands_to_affected_devices() {
-        assert_eq!(programming_batch_selection(false), BatchSelection::Selected);
-        assert_eq!(programming_batch_selection(true), BatchSelection::AllStale);
+        let device = ProjectDeviceId::new("button").expect("literal is an identifier");
+        let one = ProgrammingScope::Device(device.clone());
+
+        assert_eq!(programming_batch_selection(&one), BatchSelection::Selected);
+        assert_eq!(selected(&one), [device]);
+
+        assert_eq!(programming_batch_selection(&ProgrammingScope::Affected), BatchSelection::AllStale);
+        assert!(selected(&ProgrammingScope::Affected).is_empty());
     }
 }

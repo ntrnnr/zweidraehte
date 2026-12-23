@@ -15,43 +15,6 @@ use std::net::Ipv4Addr;
 
 use zweidraehte_client::LocalNetwork;
 
-/// The networks to search and what the operator should know about the
-/// choice.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchPlan {
-    pub addresses: Vec<Ipv4Addr>,
-    /// Lines for the chooser: networks named but not there, and why
-    /// nothing is searched where that is so.
-    pub notes: Vec<String>,
-}
-
-/// The networks to search: those of `saved` that are present and up, or
-/// every network that is up where nothing is saved.
-pub fn plan(present: &[LocalNetwork], saved: Option<&[String]>) -> SearchPlan {
-    let Some(saved) = saved else {
-        let addresses = present.iter().filter(|network| network.up).map(|network| network.address).collect();
-
-        return SearchPlan { addresses, notes: Vec::new() };
-    };
-
-    let mut addresses = Vec::new();
-    let mut notes = Vec::new();
-
-    for name in saved {
-        match present.iter().find(|network| &network.name == name) {
-            Some(network) if network.up => addresses.push(network.address),
-            Some(_) => notes.push(format!("{name}: down, not searched")),
-            None => notes.push(format!("{name}: not present, not searched (kept in the list)")),
-        }
-    }
-
-    if addresses.is_empty() {
-        notes.push("No chosen network is there to search: n chooses the networks".into());
-    }
-
-    SearchPlan { addresses, notes }
-}
-
 /// One line of the network dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkRow {
@@ -128,25 +91,8 @@ mod tests {
     }
 
     #[test]
-    fn without_a_saved_list_every_network_that_is_up_is_searched() {
-        let plan = plan(&present(), None);
-
-        assert_eq!(plan.addresses, [Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(192, 168, 105, 2)]);
-        assert!(plan.notes.is_empty());
-    }
-
-    #[test]
-    fn a_saved_network_that_is_gone_is_kept_and_not_searched() {
+    fn a_saved_network_that_is_gone_stays_in_the_dialog() {
         let saved = vec!["eth0".to_owned(), "wlan0".to_owned()];
-        let plan = plan(&present(), Some(&saved));
-        assert_eq!(plan.addresses, [Ipv4Addr::new(192, 168, 105, 2)]);
-        assert_eq!(plan.notes, ["wlan0: not present, not searched (kept in the list)"]);
-
-        let gone = vec!["wlan0".to_owned()];
-        let plan = super::plan(&present(), Some(&gone));
-        assert!(plan.addresses.is_empty(), "nothing is searched while no chosen network is there");
-        assert_eq!(plan.notes.len(), 2);
-
         let dialog = NetworkDialog::new(&present(), Some(&saved));
         let names: Vec<_> = dialog.rows.iter().map(|row| (row.name.as_str(), row.chosen)).collect();
 

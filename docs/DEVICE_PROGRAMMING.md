@@ -1164,8 +1164,9 @@ writes, after reading the live device.
 
 ## TUI
 
-`knxproj-tui` reuses the same product/object editors in both modes; only
-project mode exposes the programming worker:
+`knxproj-tui` is a terminal front end of the `zweidraehte-editor` crate. It uses
+the same product and object editors in both modes; only project mode exposes the
+programming worker:
 
 ```bash
 cargo run -p knxproj-tui -- project.knx --device button --usb
@@ -1182,7 +1183,7 @@ Project mode keeps a navigator on the left. Its upper tree groups every
 device by area and line; its lower list shows the project's group-address
 nets, DPTs, security policies, and membership counts. Use `Tab` to focus it,
 the arrow keys to select an entry, and `Enter` to open a device or inspect a
-net. Device changes are staged in the in-memory lossless project source, so
+net. Every edit goes into the in-memory lossless project source at once, so
 switching devices does not discard edits; `e` remains the explicit file-save
 operation. Confirming a programming or unload operation also runs that same
 save first and aborts before bus access if it fails. Status feedback clears
@@ -1199,14 +1200,11 @@ the project displays a read-only progress dialog while a worker loads each
 unique selected product once and compiles exact status for every active
 device. The complete view is installed atomically after comparing each part's
 build digest with the device's programming record; startup never touches the bus.
-Opening another device, opening the programming selector, programming, and
-saving refresh the exact product- and key-aware comparison for the required
-dependency closure. Parameter, group-link, object-flag, net-security, and Data
-Secure edits regenerate the union of the dependency closure before and after
-the edit. Every part in that closure is built and compared with the device's
-record, so only actually changed parts become gray; unrelated device rows
-retain their existing exact status. If regeneration fails, only that closure
-becomes unknown and the full error is reported.
+Every edit of the project, opening another device, saving, and programming
+calculate the exact product- and key-aware status of all active devices again.
+Every part is built and compared with the device's record, so only parts that
+actually differ become gray. An edit makes every status unknown until the
+calculation is through. A calculation that fails shows the full error.
 
 Some builds need a device fact which the product archive does not declare,
 such as the System B association-row width (the type of the device's

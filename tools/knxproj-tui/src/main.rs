@@ -3,7 +3,6 @@
 //! A terminal user interface for editing a KNX project and programming its
 //! devices, and for inspecting product files (`.knxprod`, MTXML) on their own.
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,26 +18,17 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use simplelog::{Config, WriteLogger};
 
-use knxproj_tui::app::{self, App, EditorDocument, LoadedProjectDevice, ProjectContext};
-use knxproj_tui::catalog_view::CatalogAddRequest;
-use knxproj_tui::error_message;
-use knxproj_tui::topology_form::TopologyAction;
+use knxproj_tui::app::{self, App};
 use knxproj_tui::ui;
-use zweidraehte_commissioning::{ProjectProduct, product_configuration as project_product_configuration};
-use zweidraehte_ets_files::MasterData;
-use zweidraehte_ets_files::archive::{
-    KnxprodDevice, PackageArchive, PackageCatalogIndex, PackageCatalogLeaf, PackageCatalogSelector, PackageDigest,
-    PackageStore, ProgramSelection,
-};
+use zweidraehte_editor::catalog::override_manufacturer_names;
+use zweidraehte_editor::interface::InterfaceSelection;
+use zweidraehte_editor::topology::TopologyAction;
+use zweidraehte_editor::{DeviceSettings, ProductDocument, ProjectEditor};
+use zweidraehte_ets_files::archive::{KnxprodDevice, PackageArchive, PackageStore, ProgramSelection};
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_ets_files::runtime::baggage::BaggageIndex;
-use zweidraehte_ets_files::runtime::configuration::ProductConfiguration;
 use zweidraehte_ets_files::runtime::parser::ProgramSummary;
-use zweidraehte_project::{
-    AuthoredProject, DataSecureMode, Medium, MembershipRole, ProductReference, ProjectDeviceDraft, ProjectDeviceId,
-    ProjectPackageId, ProjectStore,
-};
-use zweidraehte_proto::address::GroupAddress;
+use zweidraehte_project::{ProjectDeviceId, ProjectStore};
 
 /// KNX ApplicationProgram TUI Viewer
 #[derive(Parser)]
@@ -94,83 +84,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let is_project = args.file.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("knx"));
     // Standalone baggage is a temporary view, owned for the full editor session.
     let standalone_resources = (!is_project).then(tempfile::tempdir).transpose()?;
-    let (
-        editor,
-        project_context,
-        product_configuration,
-        bindings,
-        project_flags,
-        project_language,
-        mut package_catalog,
-    ) = if is_project {
+
+    let project = if is_project {
         if args.application.is_some() || args.catalog_item.is_some() {
             return Err(
-                    "--application/--catalog-item apply to standalone product files; project.knx stores an exact package/CatalogItem selector"
-                        .into(),
-                );
+                "--application/--catalog-item apply to standalone product files; project.knx stores an exact package/CatalogItem selector"
+                    .into(),
+            );
         }
 
-        let store = ProjectStore::open(&args.file)?;
-        let authored = store.authored().clone();
-        let device_id = args
+        let editor = ProjectEditor::open(&args.file)?;
+        let device = args
             .device
             .as_ref()
             .map(|id| ProjectDeviceId::new(id.as_str()))
             .transpose()?
-            .or_else(|| authored.devices.keys().next().cloned())
+            .or_else(|| editor.project().devices.keys().next().cloned())
             .ok_or("the project contains no devices")?;
-        let authored_device =
-            authored.devices.get(&device_id).ok_or_else(|| format!("project has no device `{device_id}`"))?;
-        let editor = load_project_document(&authored, authored_device)?;
-        let configuration = project_product_configuration(authored_device);
-        let bindings = project_object_bindings(&authored, authored_device);
-        let flags = authored_device.objects.values().map(|object| (object.com_object, object.flags)).collect();
-        let project_language = authored.language.clone();
-        let source = authored.source().to_string();
-        let packages = PackageStore::new(
-            authored.package_store_directory().ok_or("project source has no package-store directory")?,
-        );
-        let catalog = (!args.summary).then(|| packages.catalog_index()).transpose()?;
-        (
-            editor,
-            ProjectContext {
-                path: args.file.clone(),
-                device: device_id,
-                authored: Some(authored),
-                original_source: Some(source),
-            },
-            configuration,
-            bindings,
-            flags,
-            project_language,
-            catalog,
-        )
+
+        Some((editor, device))
     } else {
-        let editor = load_standalone_document(
-            &args.file,
-            args.catalog_item.as_deref(),
-            args.application.as_deref(),
-            standalone_resources.as_ref().expect("standalone input owns its resources").path(),
-        )?;
-        (
-            editor,
-            ProjectContext {
-                path: args.file.clone(),
-                device: ProjectDeviceId::new("standalone-product").expect("literal is an identifier"),
-                authored: None,
-                original_source: None,
-            },
-            ProductConfiguration::default(),
-            Vec::new(),
-            BTreeMap::new(),
-            None,
-            None,
-        )
+        None
+    };
+
+    let (document, settings, project_language) = match &project {
+        Some((editor, id)) => {
+            let project = editor.project();
+            let device = project.devices.get(id).ok_or_else(|| format!("project has no device `{id}`"))?;
+
+            (
+                ProductDocument::from_project(project, device)?,
+                DeviceSettings::from_project(project, device),
+                project.language.clone(),
+            )
+        }
+        None => {
+            let document = load_standalone_document(
+                &args.file,
+                args.catalog_item.as_deref(),
+                args.application.as_deref(),
+                standalone_resources.as_ref().expect("standalone input owns its resources").path(),
+            )?;
+
+            (document, DeviceSettings::default(), None)
+        }
     };
 
     // Print summary if requested
     if args.summary {
-        if let Some(summary) = ProgramSummary::from_knx(editor.document()) {
+        if let Some(summary) = ProgramSummary::from_knx(document.document()) {
             println!("Application Program: {}", summary.name);
             println!("  ID: {}", summary.id);
             println!("  Mask Version: {}", summary.mask_version);
@@ -195,9 +157,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let explicit_master_data = args.master_data.as_deref().filter(|_| editor.product().master_data().is_none());
+    let explicit_master_data = args.master_data.as_deref().filter(|_| document.product().master_data().is_none());
     let requested_language = args.language.as_deref().or(project_language.as_deref());
-    let product = editor.prepare(&product_configuration, bindings, requested_language, args.master_data.as_deref())?;
+    let product = document.prepare(settings, requested_language, args.master_data.as_deref())?;
+    let mut package_catalog = project
+        .as_ref()
+        .map(|(editor, _)| {
+            let directory =
+                editor.project().package_store_directory().ok_or("project source has no package-store directory")?;
+
+            PackageStore::new(directory).catalog_index().map_err(Box::<dyn std::error::Error>::from)
+        })
+        .transpose()?;
 
     // Reuse the prepared document for catalogue labels and diagnostics.
     if let Some(path) = explicit_master_data {
@@ -205,7 +176,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Loaded {} mask versions from {:?}", master.mask_version_count(), path);
 
         if let Some(catalog) = &mut package_catalog {
-            override_catalog_manufacturer_names(catalog, master);
+            override_manufacturer_names(catalog, master);
         }
     }
 
@@ -217,8 +188,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let mut app = App::new(product);
-    app.set_project_context(project_context, project_flags);
+    let mut app = match project {
+        Some((mut editor, device)) => {
+            editor.open_device(&device, product)?;
+
+            App::for_project(editor, device)
+        }
+        None => App::new(product),
+    };
 
     if let Some(catalog) = package_catalog {
         app.set_package_catalog(catalog);
@@ -236,8 +213,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_download_context(app::DownloadContext {
         // Without an interface on the command line, each task chooses one.
         target: match args.target.to_target(tunnel_keyring.as_ref())? {
-            Some(target) => app::InterfaceSelection::Fixed(target),
-            None => app::InterfaceSelection::Automatic,
+            Some(target) => InterfaceSelection::Fixed(target),
+            None => InterfaceSelection::Automatic,
         },
         master_data: args.master_data.clone(),
         security: args.security,
@@ -249,25 +226,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// An explicitly selected Master Data document is authoritative for this TUI
-/// session. Unknown IDs deliberately clear an older store-derived label so the
-/// catalogue falls back to the stable `M-xxxx` identity instead of mixing two
-/// manufacturer-directory generations.
-fn override_catalog_manufacturer_names(catalog: &mut PackageCatalogIndex, master_data: &MasterData) {
-    for manufacturer in &mut catalog.manufacturers {
-        manufacturer.name = master_data.manufacturer_name(&manufacturer.id).map(str::to_owned);
-        manufacturer.name_source_schema_version = manufacturer.name.as_ref().and_then(|_| master_data.schema_version());
-        manufacturer.name_source_version =
-            manufacturer.name.as_ref().and_then(|_| master_data.document_version().parse::<u64>().ok());
-    }
-}
-
 fn load_standalone_document(
     path: &Path,
     catalog_item: Option<&str>,
     application_program: Option<&str>,
     baggage_cache: &Path,
-) -> Result<EditorDocument, Box<dyn std::error::Error>> {
+) -> Result<ProductDocument, Box<dyn std::error::Error>> {
     if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("knxprod")) {
         let archive = PackageArchive::open(path)?;
         let choice = select_archive_device(&archive, path, catalog_item, application_program)?;
@@ -282,7 +246,7 @@ fn load_standalone_document(
             .map(|root| BaggageIndex::from_directory(&root))
             .transpose()?;
 
-        return Ok(EditorDocument::new(selected, baggage));
+        return Ok(ProductDocument::new(selected, baggage));
     }
 
     if catalog_item.is_some() {
@@ -296,40 +260,7 @@ fn load_standalone_document(
     let selected = SelectedProduct::from_document(loaded.document, None, None)?;
     let baggage = path.parent().and_then(|directory| BaggageIndex::from_directory(directory).ok());
 
-    Ok(EditorDocument::new(selected, baggage))
-}
-
-fn project_package_selector(device: &zweidraehte_project::ProjectDevice) -> PackageCatalogSelector {
-    let ProductReference::Package { package, catalog_item } = &device.product;
-    PackageCatalogSelector {
-        package: PackageDigest::from_bytes(*package.as_bytes()),
-        catalog_item_id: catalog_item.clone(),
-    }
-}
-
-/// Resolve the exact package and CatalogItem authored for one project device.
-/// Product, H2P, AP1, and optional AP2 identities are derived from this leaf;
-/// no independently authored selector is allowed to drift from the package.
-fn load_project_document(
-    project: &AuthoredProject,
-    device: &zweidraehte_project::ProjectDevice,
-) -> Result<EditorDocument, Box<dyn std::error::Error>> {
-    let selector = project_package_selector(device);
-    let packages = PackageStore::new(
-        project.package_store_directory().ok_or("project source has no filesystem path for its package store")?,
-    );
-    let package = packages.open(selector.package)?;
-    let leaf = package
-        .leaves()
-        .find(|leaf| leaf.selector == selector)
-        .cloned()
-        .ok_or_else(|| zweidraehte_ets_files::archive::PackageStoreError::UnknownCatalogItem(selector.clone()))?;
-    let selected = package.load_product(&selector)?;
-    let baggage = package
-        .materialize_baggages_from_document(&leaf, selected.document())?
-        .map(|root| BaggageIndex::from_directory(&root))
-        .transpose()?;
-    Ok(EditorDocument::new(selected, baggage))
+    Ok(ProductDocument::new(selected, baggage))
 }
 
 fn select_archive_device(
@@ -406,292 +337,21 @@ fn archive_device_label(device: &KnxprodDevice) -> String {
     )
 }
 
-fn load_project_editor(
-    context: ProjectContext,
-    device_id: &ProjectDeviceId,
-    preferred_language: Option<&str>,
-    master_data: Option<&Path>,
-) -> Result<LoadedProjectDevice, Box<dyn std::error::Error>> {
-    let authored = context.authored.as_ref().ok_or("project context has no authored project")?;
-    let authored_device =
-        authored.devices.get(device_id).ok_or_else(|| format!("project has no device `{device_id}`"))?;
-    let product = load_project_document(authored, authored_device)?.prepare(
-        &project_product_configuration(authored_device),
-        project_object_bindings(authored, authored_device),
-        preferred_language.or(authored.language.as_deref()),
-        master_data,
-    )?;
-    let flags = authored_device.objects.values().map(|object| (object.com_object, object.flags)).collect();
-    Ok(LoadedProjectDevice {
-        product,
-        context: ProjectContext {
-            path: context.path,
-            device: device_id.clone(),
-            authored: context.authored,
-            original_source: context.original_source,
-        },
-        flags,
-    })
-}
-
-fn project_object_bindings(
-    project: &zweidraehte_project::AuthoredProject,
-    device: &zweidraehte_project::ProjectDevice,
-) -> Vec<(u16, Vec<GroupAddress>)> {
-    device
-        .objects
-        .values()
-        .map(|object| {
-            let mut memberships = object.memberships.clone();
-            memberships.sort_by_key(|membership| membership.role != MembershipRole::Primary);
-            let addresses = memberships.iter().map(|membership| project.nets[&membership.net].address).collect();
-            (object.com_object, addresses)
-        })
-        .collect()
-}
-
-fn validate_catalog_medium(leaf: &PackageCatalogLeaf, medium: Medium) -> Result<(), String> {
-    let required = match medium {
-        Medium::Tp1 => "MT-0",
-        Medium::Pl110 => "MT-1",
-        Medium::Rf => "MT-2",
-        Medium::Ip => "MT-5",
-    };
-    if leaf.medium_types.split_whitespace().any(|candidate| candidate == required) {
-        return Ok(());
-    }
-
-    Err(format!(
-        "CatalogItem {:?} declares H2P MediumTypes={:?}, which is incompatible with the authored {:?} line ({required})",
-        leaf.selector.catalog_item_id, leaf.medium_types, medium
-    ))
-}
-
-/// Stage one exact catalogue leaf into the lossless authored source. The
-/// package store is read-only here; the project remains staged until `e` or a
-/// programming/unload operation invokes the normal save path.
-///
-/// The device goes onto its address's line, or where the catalogue was
-/// opened for: onto a sub-segment, or as the coupler of a new segment. A
-/// failed add keeps that placement for the next try in the same form.
-fn add_catalog_device(
-    app: &mut App,
-    request: CatalogAddRequest<PackageCatalogSelector>,
-) -> Result<ProjectDeviceId, String> {
-    let placement = app.take_catalog_placement();
-    let added = add_placed_catalog_device(app, request, placement.as_ref());
-
-    if added.is_err()
-        && let Some(placement) = placement
-    {
-        app.restore_catalog_placement(placement);
-    }
-
-    added
-}
-
-fn add_placed_catalog_device(
-    app: &mut App,
-    request: CatalogAddRequest<PackageCatalogSelector>,
-    placement: Option<&app::CatalogPlacement>,
-) -> Result<ProjectDeviceId, String> {
-    let mut context = app.stage_current_project_device()?;
-    let project = context.authored.as_ref().ok_or_else(|| {
-        "standalone product files are editor-only; open a project before adding a catalogue device".to_string()
-    })?;
-    let packages = PackageStore::new(
-        project
-            .package_store_directory()
-            .ok_or_else(|| "project source has no filesystem path for its package store".to_string())?,
-    );
-
-    let leaf = packages.resolve_catalog_item(&request.selector).map_err(|error| error.to_string())?;
-    if !leaf.instantiable {
-        return Err(format!(
-            "CatalogItem {:?} is not instantiable: registration {}",
-            leaf.selector.catalog_item_id, leaf.effective_registration.status,
-        ));
-    }
-
-    ProjectProduct::load(&packages, &request.selector)
-        .map_err(|error| format!("loading the selected package relation: {error}"))?;
-
-    let line = project.line_topology(request.address.area(), request.address.line()).ok_or_else(|| {
-        format!("project has no unique area {}, line {}", request.address.area(), request.address.line())
-    })?;
-
-    // The medium the device is on: its segment's where it goes onto one.
-    let segment_medium = match placement {
-        Some(app::CatalogPlacement::NewSegment { draft, .. }) => draft.medium,
-        Some(app::CatalogPlacement::Segment(at)) => {
-            project.segment(*at).map(|segment| segment.medium).ok_or_else(|| format!("project has no segment {at}"))?
-        }
-        None => line.medium,
-    };
-
-    validate_catalog_medium(&leaf, segment_medium)?;
-
-    let device_id = request.device_id;
-    let mut draft = ProjectDeviceDraft {
-        id: device_id.clone(),
-        labels: Default::default(),
-        location: None,
-        active: true,
-        product: ProductReference::Package {
-            package: ProjectPackageId::from_bytes(*request.selector.package.as_bytes()),
-            catalog_item: request.selector.catalog_item_id,
-        },
-        address: request.address,
-        medium: line.medium,
-        domain: line.domain,
-        ip_line: line.ip,
-        ip: None,
-        // A coupler at device address 0 filters until its settings (`T`)
-        // say otherwise; the project requires a policy there.
-        routing: (request.address.device() == 0).then_some(zweidraehte_project::CouplerRoutingPolicy::Filter),
-        serial: None,
-        max_apdu: None,
-        data_secure: DataSecureMode::Disabled,
-        rf: Default::default(),
-        parameters: Vec::new(),
-        objects: BTreeMap::new(),
-        nets: BTreeMap::new(),
-    };
-
-    let source = match placement {
-        Some(app::CatalogPlacement::NewSegment { area, line, draft: segment }) => {
-            draft.medium = segment.medium;
-            draft.domain = segment.domain;
-            draft.ip_line = None;
-            draft.routing = None;
-            project.render_segment_add(*area, *line, segment, &draft).map_err(|error| error.to_string())?
-        }
-        Some(app::CatalogPlacement::Segment(at)) => {
-            // Onto the line first, then onto its segment.
-            let source = project.render_device_add(&draft).map_err(|error| error.to_string())?;
-            let added = project.reparse(source).map_err(|error| error.to_string())?;
-
-            added.render_device_move(&device_id, request.address, at.segment).map_err(|error| error.to_string())?
-        }
-        None => project.render_device_add(&draft).map_err(|error| error.to_string())?,
-    };
-
-    let authored = project.reparse(source).map_err(|error| error.to_string())?;
-    authored.validate_download().map_err(|error| {
-        error.diagnostics().iter().map(|diagnostic| diagnostic.message.as_str()).collect::<Vec<_>>().join("; ")
-    })?;
-    context.device = device_id.clone();
-    context.authored = Some(authored);
-
-    let loaded = load_project_editor(context, &device_id, None, app.master_data_override())
-        .map_err(|error| error_message(&*error))?;
-    app.finish_catalog_add();
-    app.open_project_device(loaded);
-    app.set_status_message(format!("Added project device {device_id}; press e to save"));
-
-    Ok(device_id)
-}
-
-/// Refuse an edit that would put a device on a medium its product's
-/// hardware does not declare (its H2P `MediumTypes`): a device moved onto
-/// another medium, or a line whose devices stay while its medium changes.
-/// The project file cannot tell; the product package can.
-fn check_topology_media(app: &App, action: &TopologyAction) -> Result<(), String> {
-    let Some(project) = app.authored_project() else { return Ok(()) };
-
-    let affected: Vec<(&zweidraehte_project::ProjectDevice, Medium)> = match action {
-        TopologyAction::MoveDevice { device, address, segment } => {
-            let at = zweidraehte_project::SegmentRef { area: address.area(), line: address.line(), segment: *segment };
-
-            match (project.devices.get(device), project.segment(at)) {
-                (Some(moved), Some(target)) => vec![(moved, target.medium)],
-                _ => Vec::new(),
-            }
-        }
-        TopologyAction::UpdateLine { area, line, draft } => project
-            .devices
-            .values()
-            .filter(|device| (device.area, device.line, device.segment) == (*area, *line, 0))
-            .map(|device| (device, draft.medium))
-            .collect(),
-        _ => Vec::new(),
-    };
-
-    let Some(directory) = project.package_store_directory() else { return Ok(()) };
-
-    let packages = PackageStore::new(directory);
-
-    for (device, medium) in affected {
-        let leaf =
-            packages.resolve_catalog_item(&project_package_selector(device)).map_err(|error| error.to_string())?;
-        validate_catalog_medium(&leaf, medium).map_err(|error| format!("{}: {error}", device.id))?;
-    }
-
-    Ok(())
-}
-
-/// Apply a confirmed topology edit. A device's settings are part of its
-/// draft, which only the open device has, so that device is opened first;
-/// a device that is deleted cannot stay open, so another one is.
+/// Apply a confirmed topology edit. A device that is deleted cannot stay on
+/// screen, so another one is shown first.
 fn apply_topology_action(app: &mut App, action: TopologyAction) -> Result<String, String> {
-    check_topology_media(app, &action)?;
+    app.check_topology_media(&action)?;
 
-    let current = app.current_project_device().cloned();
-
-    if let TopologyAction::DeviceSettings { device, .. } = &action
-        && current.as_ref() != Some(device)
-    {
-        switch_project_device(app, device.clone())?;
-    }
-
-    let removed = match &action {
-        TopologyAction::RemoveDevice(device) => Some(device.clone()),
-        TopologyAction::RemoveSegment { coupler, .. } => Some(coupler.clone()),
-        _ => None,
-    };
-
-    if let Some(removed) = removed
-        && current.as_ref() == Some(&removed)
+    if let Some(removed) = action.removed_device()
+        && app.current_project_device() == Some(removed)
     {
         let other = app
-            .other_project_device(&removed)
-            .ok_or_else(|| "the project's only device cannot be deleted; add another first".to_string())?;
-        switch_project_device(app, other)?;
+            .other_project_device(removed)
+            .ok_or("the project's only device cannot be deleted; add another first")?;
+        app.switch_project_device(&other)?;
     }
 
     app.apply_topology_action(action)
-}
-
-fn switch_project_device(app: &mut App, device: ProjectDeviceId) -> Result<(), String> {
-    let context = app.stage_current_project_device()?;
-    let loaded = load_project_editor(context, &device, None, app.master_data_override())
-        .map_err(|error| error_message(&*error))?;
-    app.open_project_device(loaded);
-    Ok(())
-}
-
-/// Read the saved project again and reopen the open device from it, or the
-/// project's first device when the saved project no longer has it.
-fn reload_project(app: &mut App) -> Result<String, String> {
-    let path = app.project_path().ok_or("no project is open")?.to_path_buf();
-    let open = app.current_project_device().cloned();
-    let store = zweidraehte_project::ProjectStore::open(&path).map_err(|error| error.to_string())?;
-    let authored = store.authored().clone();
-    let device = open
-        .filter(|device| authored.devices.contains_key(device))
-        .or_else(|| authored.devices.keys().next().cloned())
-        .ok_or("the saved project has no device")?;
-    let context = ProjectContext {
-        path: path.clone(),
-        device: device.clone(),
-        original_source: Some(authored.source().to_owned()),
-        authored: Some(authored),
-    };
-    let loaded = load_project_editor(context, &device, None, app.master_data_override())
-        .map_err(|error| error_message(&*error))?;
-    app.reload_project_device(loaded);
-
-    Ok(format!("Reloaded {}", path.display()))
 }
 
 /// Carry out a reload the editor asked for, by a key or by itself.
@@ -700,7 +360,7 @@ fn apply_pending_reload(app: &mut App) {
         return;
     }
 
-    match reload_project(app) {
+    match app.reload_project() {
         Ok(done) => app.set_status_message(done),
         Err(error) => app.set_status_message(format!("Cannot reload the project: {error}")),
     }
@@ -774,13 +434,13 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
                     apply_pending_reload(app);
 
                     if let Some(device) = app.take_pending_project_device()
-                        && let Err(error) = switch_project_device(app, device)
+                        && let Err(error) = app.switch_project_device(&device)
                     {
                         app.set_status_message(format!("Cannot open project device: {error}"));
                     }
 
                     if let Some(request) = app.take_pending_catalog_add()
-                        && let Err(error) = add_catalog_device(app, request)
+                        && let Err(error) = app.add_catalog_device(request)
                     {
                         app.reject_catalog_add(error);
                     }
@@ -1269,35 +929,8 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use zweidraehte_ets_files::MasterData;
-    use zweidraehte_ets_files::archive::{PackageCatalogIndex, PackageCatalogManufacturer};
-    use zweidraehte_proto::address::GroupAddress;
 
-    use super::{Args, load_standalone_document, override_catalog_manufacturer_names, project_object_bindings};
-
-    #[test]
-    fn project_bindings_put_primary_first_without_reencoding_addresses() {
-        use zweidraehte_project::AuthoredProject;
-
-        let project = AuthoredProject::parse(r#"
-          ga secondary = 0/0/1
-          ga primary = 31/7/255
-          net secondary : 1.001 { security plain }
-          net primary : 1.001 { security plain }
-          area 1 bench { line 1 main { medium tp1
-            device relay {
-              product package:"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" catalog_item "relay"
-              address 1.1.1
-              object 0 { also on secondary on primary }
-            }
-          } }
-        "#).expect("project with primary written last");
-        let relay = &project.devices["relay"];
-        assert_eq!(project_object_bindings(&project, relay), [(0, vec![
-            GroupAddress([255, 255]),
-            GroupAddress([0, 1])
-        ]),]);
-    }
+    use super::{Args, load_standalone_document};
 
     #[test]
     fn standalone_loading_keeps_the_selected_leaf_and_bundled_baggage() {
@@ -1356,45 +989,5 @@ mod tests {
             ])
             .is_err()
         );
-    }
-
-    #[test]
-    fn explicit_master_data_replaces_store_names_and_clears_unknown_ids() {
-        let mut catalog = PackageCatalogIndex {
-            manufacturers: vec![
-                PackageCatalogManufacturer {
-                    id: "M-0083".into(),
-                    name: Some("Stale MDT name".into()),
-                    name_source_schema_version: Some(20),
-                    name_source_version: Some(1),
-                    sections: Vec::new(),
-                },
-                PackageCatalogManufacturer {
-                    id: "M-FFFF".into(),
-                    name: Some("Stale unknown name".into()),
-                    name_source_schema_version: Some(20),
-                    name_source_version: Some(1),
-                    sections: Vec::new(),
-                },
-            ],
-        };
-        let master: MasterData = r#"<KNX xmlns="http://knx.org/xml/project/23">
-  <MasterData Id="MD-1" Version="278">
-    <Manufacturers>
-      <Manufacturer Id="M-0083" Name="MDT technologies" KnxManufacturerId="131" />
-    </Manufacturers>
-  </MasterData>
-</KNX>"#
-            .parse()
-            .expect("explicit Master Data parses");
-
-        override_catalog_manufacturer_names(&mut catalog, &master);
-
-        assert_eq!(catalog.manufacturers[0].name.as_deref(), Some("MDT technologies"));
-        assert_eq!(catalog.manufacturers[0].name_source_schema_version, Some(23));
-        assert_eq!(catalog.manufacturers[0].name_source_version, Some(278));
-        assert_eq!(catalog.manufacturers[1].name, None);
-        assert_eq!(catalog.manufacturers[1].name_source_schema_version, None);
-        assert_eq!(catalog.manufacturers[1].name_source_version, None);
     }
 }

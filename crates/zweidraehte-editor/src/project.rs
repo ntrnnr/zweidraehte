@@ -1,0 +1,494 @@
+//! A project being edited: its draft, the open devices and the saved file.
+//!
+//! The draft is always the source text of the whole project. An edit of an
+//! open device is rendered into it at once, and an edit of the project
+//! reaches the open devices it concerns. What is shown, what is compared
+//! for the programming status and what a save writes are therefore the same
+//! text, and undo is no more than going back to an older one.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use zweidraehte_client::cli::SecurityArgs;
+use zweidraehte_commissioning::{
+    ProgrammingSnapshot, ProjectStatusCache, allocate_rf_ack_slots_in_source, generate_missing_keys,
+};
+use zweidraehte_project::{
+    AuthoredProject, DeviceProgrammingStatus, NetId, NetSecurityPolicy, ProjectDeviceId, ProjectStore, RenderError,
+};
+
+use crate::document::{DeviceSettings, PreparedProduct};
+use crate::product::{PreviewContext, ProcedureView, ProductEditor};
+use crate::status::StatusCalculation;
+use crate::{Error, Result};
+
+mod history;
+mod render;
+mod status;
+#[cfg(test)]
+mod tests;
+
+use history::History;
+pub(crate) use render::draft_device;
+pub use status::{StatusInputs, StatusPoll};
+
+/// The serial numbers an operation stored in the project, or cleared.
+pub type SerialUpdates = BTreeMap<ProjectDeviceId, Option<[u8; 6]>>;
+
+/// A project with its open devices, unsaved edits and programming status.
+///
+/// An open device is lent for reading only. A change made past
+/// [`ProjectEditor::edit_device`] would not reach the draft:
+/// ```compile_fail,E0596
+/// use zweidraehte_editor::ProjectEditor;
+/// use zweidraehte_project::ProjectDeviceId;
+/// fn edit_without_draft(editor: &mut ProjectEditor, device: &ProjectDeviceId) {
+///     editor.device(device).expect("the device is open").toggle_data_secure();
+/// }
+/// ```
+pub struct ProjectEditor {
+    path: PathBuf,
+    /// The source on disk that the draft started from. A save refuses to
+    /// overwrite any other.
+    saved: String,
+    draft: AuthoredProject,
+    devices: BTreeMap<ProjectDeviceId, ProductEditor>,
+    /// Devices a save has taken out of the project, but whose keys and
+    /// records it could not delete. The next save tries again.
+    forget: BTreeSet<ProjectDeviceId>,
+    history: History,
+    /// What the last save did beyond saving, or could not do.
+    notice: Option<String>,
+    status: Option<StatusCalculation>,
+    cache: ProjectStatusCache,
+    snapshot: Option<ProgrammingSnapshot>,
+    procedure: Option<ProcedureView>,
+    secured: BTreeSet<ProjectDeviceId>,
+}
+
+/// How [`ProjectEditor::replace_draft`] carries an edit to the open devices.
+#[derive(Default)]
+struct Follow<'a> {
+    /// The device the edit was made on, which shows it already.
+    edited: Option<&'a ProjectDeviceId>,
+    /// Show every open device in the draft's language, also one that was
+    /// opened in another.
+    switch_language: bool,
+}
+
+impl ProjectEditor {
+    /// Edit `project`, which was just read from `path`.
+    pub fn new(path: impl Into<PathBuf>, project: AuthoredProject) -> Self {
+        Self {
+            path: path.into(),
+            saved: project.source().to_owned(),
+            draft: project,
+            devices: BTreeMap::new(),
+            forget: BTreeSet::new(),
+            history: History::default(),
+            notice: None,
+            status: None,
+            cache: ProjectStatusCache::default(),
+            snapshot: None,
+            procedure: None,
+            secured: BTreeSet::new(),
+        }
+    }
+
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        let project = ProjectStore::open(&path)?.authored().clone();
+
+        Ok(Self::new(path, project))
+    }
+
+    /// Read the project from disk again. Every device is closed, and the
+    /// draft and its history are gone.
+    pub fn reload(&mut self) -> Result<()> {
+        let mut fresh = Self::open(&self.path)?;
+
+        // Products do not change with the project, so what the last
+        // calculations loaded of them stays good.
+        fresh.cache = std::mem::take(&mut self.cache);
+        *self = fresh;
+
+        Ok(())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The project with its unsaved edits.
+    pub fn project(&self) -> &AuthoredProject {
+        &self.draft
+    }
+
+    /// The source on disk the draft started from.
+    pub fn saved_source(&self) -> &str {
+        &self.saved
+    }
+
+    pub fn has_unsaved_edits(&self) -> bool {
+        self.draft.source() != self.saved
+    }
+
+    /// Whether the project on disk is no longer the one the draft started
+    /// from: it was edited outside this editor. A file that cannot be read
+    /// says nothing here; the next save or status calculation reports it.
+    pub fn saved_source_changed(&self) -> bool {
+        std::fs::read_to_string(&self.path).is_ok_and(|source| source != self.saved)
+    }
+
+    // ================================================================================
+    // Open devices
+    // ================================================================================
+
+    /// Open `id` as `product`, which [`PreparedProduct::from_project`]
+    /// made. The two are separate because loading a product takes long
+    /// enough to do it on another thread; an edit made in the meantime is
+    /// caught up with here.
+    pub fn open_device(&mut self, id: &ProjectDeviceId, product: PreparedProduct) -> Result<()> {
+        let device = self.draft.devices.get(id).ok_or_else(|| Error::UnknownDevice(id.clone()))?;
+        let settings = DeviceSettings::from_project(&self.draft, device);
+        let prepared = product.settings.clone();
+        let language = product.language.clone();
+        let mut editor = ProductEditor::new(product);
+
+        if prepared != settings {
+            editor.install(editor.follow(&prepared, settings, language.as_deref())?);
+        }
+
+        self.devices.insert(id.clone(), editor);
+
+        Ok(())
+    }
+
+    /// Close a device. Its edits are in the draft and stay there.
+    pub fn close_device(&mut self, id: &ProjectDeviceId) {
+        self.devices.remove(id);
+    }
+
+    pub fn device(&self, id: &ProjectDeviceId) -> Option<&ProductEditor> {
+        self.devices.get(id)
+    }
+
+    pub fn open_devices(&self) -> impl Iterator<Item = (&ProjectDeviceId, &ProductEditor)> {
+        self.devices.iter()
+    }
+
+    /// Bring the object table of an open device up to date. Returns
+    /// whether it was stale.
+    pub fn ensure_com_objects(&mut self, id: &ProjectDeviceId) -> bool {
+        self.devices.get_mut(id).is_some_and(ProductEditor::ensure_com_objects)
+    }
+
+    /// Bring the memory preview of an open device up to date. Returns
+    /// whether it was stale.
+    pub fn ensure_memory(&mut self, id: &ProjectDeviceId) -> bool {
+        let Some(editor) = self.devices.get_mut(id) else { return false };
+        let context = self.draft.devices.get(id).map(|device| PreviewContext { project_path: &self.path, device });
+
+        editor.ensure_memory(context)
+    }
+
+    /// What the project has on record of its devices changed, which every
+    /// memory preview is compared with.
+    pub fn invalidate_memory(&mut self) {
+        self.devices.values_mut().for_each(ProductEditor::invalidate_memory);
+    }
+
+    // ================================================================================
+    // Edits
+    // ================================================================================
+
+    /// Edit an open device. `edit` does it with the commands of
+    /// [`ProductEditor`]; `label` says what was done, as in "Renamed lights",
+    /// and is what undo is offered as.
+    ///
+    /// The draft follows at once. If the project cannot take the edit, the
+    /// device is put back to what the draft holds.
+    pub fn edit_device<T>(
+        &mut self,
+        id: &ProjectDeviceId,
+        label: impl Into<String>,
+        edit: impl FnOnce(&mut ProductEditor) -> T,
+    ) -> Result<T> {
+        let editor = self.devices.get_mut(id).ok_or_else(|| Error::DeviceNotOpen(id.clone()))?;
+        let before = editor.revision();
+        let result = edit(editor);
+
+        if editor.revision() == before {
+            return Ok(result);
+        }
+
+        let staged = self
+            .render_device(id)
+            .and_then(|source| Ok(self.draft.reparse(source)?))
+            .and_then(|next| self.commit(label, next, Follow { edited: Some(id), ..Follow::default() }));
+
+        match staged {
+            Ok(()) => Ok(result),
+            Err(error) => {
+                let device = &self.draft.devices[id];
+                let settings = DeviceSettings::from_project(&self.draft, device);
+
+                if let Some(editor) = self.devices.get_mut(id) {
+                    editor.reset(settings)?;
+                }
+
+                Err(error)
+            }
+        }
+    }
+
+    /// Edit the project by one of [`AuthoredProject`]'s `render_*`
+    /// functions, which return the edited source. `label` is that of
+    /// [`Self::edit_device`].
+    pub fn edit_project(
+        &mut self,
+        label: impl Into<String>,
+        edit: impl FnOnce(&AuthoredProject) -> core::result::Result<String, RenderError>,
+    ) -> Result<()> {
+        let next = self.draft.reparse(edit(&self.draft)?)?;
+
+        self.commit(label, next, Follow::default())
+    }
+
+    pub fn rename_net(&mut self, net: &NetId, name: &str) -> Result<()> {
+        self.edit_project(format!("Renamed {net}"), |project| project.render_net_name_update(net, name))
+    }
+
+    pub fn set_net_security(&mut self, net: &NetId, security: NetSecurityPolicy) -> Result<()> {
+        let mut draft =
+            self.draft.nets.get(net).map(render::draft_net).ok_or_else(|| RenderError::UnknownNet(net.clone()))?;
+        draft.security = security;
+
+        self.edit_project(format!("Changed the security of {net}"), |project| project.render_net_update(&draft))
+    }
+
+    /// Show the project's products in `language`, or in the default
+    /// language of each, and store that as the project's preference.
+    pub fn set_language(&mut self, language: Option<&str>) -> Result<()> {
+        let next = self.draft.reparse(self.draft.render_language_update(language)?)?;
+
+        self.commit("Changed the language", next, Follow { switch_language: true, ..Follow::default() })
+    }
+
+    /// Make `next` the draft as one step of the history.
+    fn commit(&mut self, label: impl Into<String>, next: AuthoredProject, follow: Follow<'_>) -> Result<()> {
+        let step = self.step(label.into());
+        let changed = next.source() != self.draft.source();
+
+        self.replace_draft(next, follow)?;
+
+        if changed {
+            self.history.record(step);
+        }
+
+        Ok(())
+    }
+
+    /// Make `next` the draft after an edit of the topology.
+    pub(crate) fn commit_topology(&mut self, label: String, next: AuthoredProject) -> Result<()> {
+        self.commit(label, next, Follow::default())
+    }
+
+    /// Make `next` the draft and bring the open devices along, or change
+    /// nothing.
+    fn replace_draft(&mut self, next: AuthoredProject, follow: Follow<'_>) -> Result<()> {
+        let language_changed = follow.switch_language || next.language != self.draft.language;
+        let mut followed = Vec::new();
+        let mut closed = Vec::new();
+
+        for (id, editor) in &self.devices {
+            // A device that is gone, or another product under the same
+            // name, is not the one that was opened.
+            let (Some(old), Some(new)) = (self.draft.devices.get(id), next.devices.get(id)) else {
+                closed.push(id.clone());
+
+                continue;
+            };
+            if old.product != new.product {
+                closed.push(id.clone());
+
+                continue;
+            }
+
+            if follow.edited == Some(id) {
+                continue;
+            }
+
+            let current = DeviceSettings::from_project(&self.draft, old);
+            let settings = DeviceSettings::from_project(&next, new);
+            let language = if language_changed { next.language.as_deref() } else { editor.view().language.as_deref() };
+
+            if current != settings || language_changed {
+                followed.push((id.clone(), editor.follow(&current, settings, language)?));
+            }
+        }
+
+        // Nothing fails from here on.
+        for id in closed {
+            self.devices.remove(&id);
+        }
+
+        for (id, followed) in followed {
+            if let Some(editor) = self.devices.get_mut(&id) {
+                editor.install(followed);
+            }
+        }
+
+        if next.source() != self.draft.source() {
+            self.invalidate_status();
+        }
+
+        self.draft = next;
+
+        // A device's preview also shows its address and its nets.
+        self.invalidate_memory();
+
+        Ok(())
+    }
+
+    // ================================================================================
+    // Saving
+    // ================================================================================
+
+    /// What the last save did beyond saving, once.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
+
+    /// Write the draft to disk, with keys for whatever needs one and has
+    /// none. The keyring of `security` counts as having them.
+    ///
+    /// Nothing is written if the project on disk is not the one the draft
+    /// started from, or is being written by someone else.
+    pub fn save(&mut self, security: Option<&SecurityArgs>) -> Result<()> {
+        self.notice = None;
+
+        let mut next = self.draft.clone();
+
+        // A changed link or flag may change who receives a net in RF
+        // Multi: the acknowledge slots follow. A slot that cannot be given
+        // does not keep the project unsaved; it is said, and the project
+        // check keeps saying it.
+        match allocate_rf_ack_slots_in_source(&next) {
+            Ok(None) => {}
+            Ok(Some(allocated)) => {
+                next = self.draft.reparse(allocated)?;
+                self.notice = Some("acknowledge slots allocated".into());
+            }
+            Err(error) => self.notice = Some(format!("acknowledge slots not allocated: {error}")),
+        }
+
+        next.validate_download()?;
+
+        // The two sources say which devices go, whichever edits, undone or
+        // made again, led from one to the other.
+        let removed: Vec<_> = self
+            .draft
+            .reparse(self.saved.clone())?
+            .devices
+            .into_keys()
+            .filter(|device| !next.devices.contains_key(device))
+            .collect();
+
+        let keyring = security.map(SecurityArgs::load_keyring).transpose()?.flatten();
+
+        // Keep exclusion across credentials and source. Check the saved
+        // base before initializing or generating any keys.
+        let mut writer = ProjectStore::open(&self.path)?.into_writer()?;
+        writer.check_authored(&self.saved)?;
+
+        if writer.keys().is_none() && writer.state().is_none() {
+            writer.initialize()?;
+        }
+
+        writer.update_authored_with_keys(&self.saved, next.source().to_owned(), |keys| {
+            generate_missing_keys(keys, &next, keyring.as_ref())
+        })?;
+
+        next.source().clone_into(&mut self.saved);
+        self.replace_draft(next, Follow::default())?;
+        self.invalidate_status();
+
+        // With the source saved, the keys and records of the devices it no
+        // longer has go. A device deleted and added again under its name
+        // keeps what is recorded for the name.
+        self.forget.extend(removed);
+        let forget: Vec<_> =
+            self.forget.iter().filter(|device| !self.draft.devices.contains_key(*device)).cloned().collect();
+        writer.forget_devices(&forget).map_err(Error::Forget)?;
+        self.forget.clear();
+
+        Ok(())
+    }
+
+    /// Take over serial numbers an operation has already stored on disk,
+    /// into the saved base and the draft alike, so that neither the next
+    /// save nor an undo puts the old ones back.
+    pub fn apply_persisted_serial_updates(&mut self, updates: &SerialUpdates) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+
+        let saved = history::with_serials(&self.draft.reparse(self.saved.clone())?, updates)?;
+        let draft = history::with_serials(&self.draft, updates)?;
+
+        self.replace_draft(draft, Follow::default())?;
+        saved.source().clone_into(&mut self.saved);
+        self.history.learn(updates.clone());
+
+        Ok(())
+    }
+
+    /// Let the offline builds of `id` assume the other width of its
+    /// association table rows, and return it in octets. `None` for a device
+    /// whose rows have one width only, or that has said which it uses.
+    ///
+    /// The choice is not part of the project's source, so it is stored at
+    /// once and there is nothing to save or undo.
+    pub fn toggle_assumed_entry_width(&mut self, id: &ProjectDeviceId) -> Result<Option<u8>> {
+        let Some(current) = self.assumed_entry_width(id) else { return Ok(None) };
+        let size = if current == 4 { 2 } else { 4 };
+
+        ProjectStore::open(&self.path)?.into_writer()?.choose_association_entry_size(id, size)?;
+        self.invalidate_memory();
+        self.invalidate_status();
+
+        Ok(Some(size))
+    }
+
+    // ================================================================================
+    // Programming status
+    // ================================================================================
+
+    pub fn programming_status(&self, id: &ProjectDeviceId) -> Option<DeviceProgrammingStatus> {
+        self.snapshot.as_ref()?.view().statuses.get(id).copied()
+    }
+
+    /// Why the device's offline build failed, usually a fact only the
+    /// device reports.
+    pub fn unbuildable_reason(&self, id: &ProjectDeviceId) -> Option<&str> {
+        self.snapshot.as_ref()?.view().unbuildable.get(id).map(String::as_str)
+    }
+
+    /// The association row width the device's offline builds assumed, where
+    /// its rows may be two or four octets wide and it has not said which.
+    pub fn assumed_entry_width(&self, id: &ProjectDeviceId) -> Option<u8> {
+        self.snapshot.as_ref()?.view().assumed_association_entry_sizes.get(id).copied()
+    }
+
+    /// Whether the device's last programming established Data Secure.
+    pub fn is_secured(&self, id: &ProjectDeviceId) -> bool {
+        self.secured.contains(id)
+    }
+
+    /// The download procedure of the device the last calculation was asked
+    /// for.
+    pub fn procedure(&self) -> Option<&ProcedureView> {
+        self.procedure.as_ref()
+    }
+}

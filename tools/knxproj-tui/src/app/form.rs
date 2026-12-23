@@ -1,14 +1,17 @@
-//! Terminal navigation and sizing around the shared product-form projection.
+//! The parameter pages of the shown product as rows of the terminal: which
+//! pages the sidebar lists, and what the selected one holds.
 
-use super::ProductEditor;
-use crate::app::NavigationState;
 use std::collections::HashSet;
+
 use unicode_width::UnicodeWidthStr;
+use zweidraehte_ets_files::Device;
 pub use zweidraehte_ets_files::runtime::presentation::{
     ContentItem, NodeType, ParameterTable, ParameterTableCell, ParameterTableColumn, ParameterTableRow,
     TreeBuilderVisitor, VisibleNodeType, VisibleTreeNode, WidgetType,
 };
 use zweidraehte_ets_files::runtime::presentation::{FormNode, FormPresentation};
+
+use super::NavigationState;
 
 /// A node in the sidebar tree (for Parameters tab).
 #[derive(Debug, Clone)]
@@ -28,7 +31,7 @@ pub struct TreeNode {
 }
 
 impl TreeNode {
-    /// Group headers — the ETS-style main groups (channels, the
+    /// Group headers — the main groups (channels, the
     /// device-settings block): never selectable, never a page of
     /// their own; only the sub-pages below them carry settings.
     pub fn is_group(&self) -> bool {
@@ -88,11 +91,27 @@ impl TerminalContentWidth for ContentItem {
     }
 }
 
-impl ProductEditor {
-    pub(in crate::app) fn rebuild_tree(&mut self, navigation: &mut NavigationState) {
-        self.content_page = None;
-        self.view.tree_nodes.clear();
-        let nodes = FormPresentation::new(&self.view.device).tree();
+/// The page tree and the selected page. Both are derived from the product
+/// and built again after an edit of it.
+#[derive(Default)]
+pub struct FormView {
+    pub tree_nodes: Vec<TreeNode>,
+    pub content_items: Vec<ContentItem>,
+    /// Natural terminal-cell width of the widest label on the current page.
+    pub content_label_width: usize,
+    /// Natural terminal-cell width of the widest value on the current page.
+    pub content_value_width: usize,
+    /// The tree row [`Self::content_items`] belongs to; `None` where they
+    /// are stale.
+    page: Option<usize>,
+}
+
+impl FormView {
+    pub(super) fn rebuild_tree(&mut self, device: &Device, navigation: &mut NavigationState) {
+        self.page = None;
+        self.tree_nodes.clear();
+
+        let nodes = FormPresentation::new(device).tree();
         self.flatten_form_nodes(&nodes, 0, &navigation.expanded_nodes);
         self.snap_selection_to_page(navigation);
     }
@@ -102,7 +121,7 @@ impl ProductEditor {
             // Top-level groups are permanent headers. Nested pages keep the
             // same expansion and cursor behavior as before the shared projection.
             let is_expanded = depth == 0 || expanded.contains(&node.id);
-            self.view.tree_nodes.push(TreeNode {
+            self.tree_nodes.push(TreeNode {
                 id: node.id.clone(),
                 name: node.name.clone(),
                 depth,
@@ -120,32 +139,30 @@ impl ProductEditor {
     /// forward first, then backward; a tree of nothing but headers
     /// leaves it at 0 with no content.
     fn snap_selection_to_page(&self, navigation: &mut NavigationState) {
-        if self.view.tree_nodes.get(navigation.selected_tree_idx).is_some_and(|n| !n.is_group()) {
+        if self.tree_nodes.get(navigation.selected_tree_idx).is_some_and(|n| !n.is_group()) {
             return;
         }
-        let forward = self.view.tree_nodes.iter().skip(navigation.selected_tree_idx).position(|n| !n.is_group());
+        let forward = self.tree_nodes.iter().skip(navigation.selected_tree_idx).position(|n| !n.is_group());
         let index = match forward {
             Some(offset) => Some(navigation.selected_tree_idx + offset),
-            None => self.view.tree_nodes.iter().rposition(|n| !n.is_group()),
+            None => self.tree_nodes.iter().rposition(|n| !n.is_group()),
         };
         navigation.selected_tree_idx = index.unwrap_or(0);
     }
 
-    pub(in crate::app) fn ensure_content(&mut self, selected_tree_idx: usize) {
-        if self.content_page != Some(selected_tree_idx) {
-            self.rebuild_content(selected_tree_idx);
+    pub(super) fn ensure_content(&mut self, device: &Device, selected_tree_idx: usize) {
+        if self.page != Some(selected_tree_idx) {
+            self.rebuild_content(device, selected_tree_idx);
         }
     }
 
-    pub(in crate::app) fn rebuild_content(&mut self, selected_tree_idx: usize) {
-        self.content_page = Some(selected_tree_idx);
-        self.view.content_items = match self.view.tree_nodes.get(selected_tree_idx) {
-            Some(node) => FormPresentation::new(&self.view.device).page(&node.node_type),
+    pub(super) fn rebuild_content(&mut self, device: &Device, selected_tree_idx: usize) {
+        self.page = Some(selected_tree_idx);
+        self.content_items = match self.tree_nodes.get(selected_tree_idx) {
+            Some(node) => FormPresentation::new(device).page(&node.node_type),
             None => Vec::new(),
         };
-        self.view.content_label_width =
-            self.view.content_items.iter().filter_map(ContentItem::label_width).max().unwrap_or(0);
-        self.view.content_value_width =
-            self.view.content_items.iter().filter_map(ContentItem::value_width).max().unwrap_or(0);
+        self.content_label_width = self.content_items.iter().filter_map(ContentItem::label_width).max().unwrap_or(0);
+        self.content_value_width = self.content_items.iter().filter_map(ContentItem::value_width).max().unwrap_or(0);
     }
 }

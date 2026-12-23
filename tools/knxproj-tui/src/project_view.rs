@@ -1,11 +1,11 @@
 //! Read-only project dashboard model shared by the terminal renderer and
 //! future frontends. Secret values never enter this component.
 
-use std::collections::BTreeMap;
-
+use zweidraehte_editor::ProjectEditor;
+use zweidraehte_editor::keys::{EditableKey, KeyEditorEntry};
 use zweidraehte_project::{
-    AuthoredProject, DomainAddress, KeyEpoch, KeyId, KeyKind, KeyMaterialSource, KeyScope, Medium, MembershipRole,
-    NetId, ProjectDeviceId, ProjectStore, SegmentRef,
+    AuthoredProject, DomainAddress, KeyMaterialSource, Medium, MembershipRole, NetId, ProjectDeviceId, ProjectStore,
+    SegmentRef,
 };
 
 /// One selectable entry in the permanent project navigator.
@@ -192,29 +192,6 @@ pub struct ProjectOverview {
     pub state: Vec<String>,
 }
 
-/// Writable key slots shown by the project key editor. The model identifies
-/// the destination only; secret bytes live solely in the transient input and
-/// are passed directly to [`zweidraehte_project::ProjectKeyStore`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EditableKey {
-    DeviceFdsk(ProjectDeviceId),
-    DeviceToolKey(ProjectDeviceId),
-    /// A device's access key; `None` is the key every device without its
-    /// own shares.
-    AccessKey(Option<ProjectDeviceId>),
-    GroupKey {
-        net: NetId,
-        epoch: KeyEpoch,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyEditorEntry {
-    pub target: EditableKey,
-    pub label: String,
-    pub status: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectKeyEditor {
     pub entries: Vec<KeyEditorEntry>,
@@ -223,51 +200,8 @@ pub struct ProjectKeyEditor {
 }
 
 impl ProjectKeyEditor {
-    pub fn load(store: &ProjectStore) -> Result<Self, String> {
-        let keys = store.keys().ok_or_else(|| "project keys are not initialized".to_string())?;
-        let metadata = keys.list().map_err(|error| error.to_string())?;
-
-        let mut by_id = BTreeMap::new();
-        for key in metadata {
-            by_id.insert((key.id.clone(), key.epoch), key);
-        }
-
-        let mut entries = Vec::new();
-        let project_access_key = KeyId { scope: KeyScope::Project, kind: KeyKind::AccessKey };
-        entries.push(KeyEditorEntry {
-            target: EditableKey::AccessKey(None),
-            label: "project access key".into(),
-            status: masked_status(by_id.get(&(project_access_key, None))),
-        });
-
-        for device in store.authored().devices.keys() {
-            for (kind, suffix) in
-                [(KeyKind::Fdsk, "FDSK"), (KeyKind::ToolKey, "tool key"), (KeyKind::AccessKey, "access key")]
-            {
-                let id = KeyId { scope: KeyScope::Device(device.to_string()), kind };
-                let key = by_id.get(&(id, None));
-                entries.push(KeyEditorEntry {
-                    target: match kind {
-                        KeyKind::Fdsk => EditableKey::DeviceFdsk(device.clone()),
-                        KeyKind::ToolKey => EditableKey::DeviceToolKey(device.clone()),
-                        _ => EditableKey::AccessKey(Some(device.clone())),
-                    },
-                    label: format!("device {device} {suffix}"),
-                    status: masked_status(key),
-                });
-            }
-        }
-
-        for net in store.authored().nets.keys() {
-            let id = KeyId { scope: KeyScope::Group(net.to_string()), kind: KeyKind::GroupKey };
-            let active = keys.read(&id, None).map_err(|error| error.to_string())?;
-            let epoch = active.as_ref().and_then(|record| record.metadata.epoch).unwrap_or(KeyEpoch(1));
-            entries.push(KeyEditorEntry {
-                target: EditableKey::GroupKey { net: net.clone(), epoch },
-                label: format!("net {net} group key epoch {}", epoch.0),
-                status: active.as_ref().map_or_else(|| "unset".into(), |record| masked_record(&record.metadata)),
-            });
-        }
+    pub fn load(project: &ProjectEditor) -> Result<Self, String> {
+        let entries = project.key_entries().map_err(|error| error.to_string())?;
 
         Ok(Self { entries, selected: 0, input: None })
     }
@@ -283,18 +217,6 @@ impl ProjectKeyEditor {
     pub fn move_down(&mut self) {
         self.selected = (self.selected + 1).min(self.entries.len().saturating_sub(1));
     }
-}
-
-fn masked_status(metadata: Option<&zweidraehte_project::KeyMetadata>) -> String {
-    metadata.map_or_else(|| "unset".into(), masked_record)
-}
-
-fn masked_record(metadata: &zweidraehte_project::KeyMetadata) -> String {
-    format!(
-        "set ({}…, {:?})",
-        metadata.fingerprint[..4].iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
-        metadata.origin
-    )
 }
 
 impl ProjectOverview {
@@ -538,8 +460,9 @@ mod tests {
             .put_device_tool_key("d", "00112233445566778899AABBCCDDEEFF", zweidraehte_project::KeyOrigin::Manual)
             .expect("tool key persists");
 
-        let store = writer.into_store();
-        let editor = ProjectKeyEditor::load(&store).expect("key editor loads");
+        drop(writer);
+        let project = ProjectEditor::open(&path).expect("project opens in the editor");
+        let editor = ProjectKeyEditor::load(&project).expect("key editor loads");
 
         // The project access key, three device keys and the net's group key.
         assert_eq!(editor.entries.len(), 5);

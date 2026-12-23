@@ -145,11 +145,12 @@ Resolvers now return `MasterDataError`; packaging wraps it in
 `SigningError::MasterData`, preserving the error source chain. Local resolution
 requires neither signing nor download features.
 
-The TUI uses `EditorDocument::prepare` for both startup and device switching.
-It binds the programming catalog, applies translations and project settings,
-and produces one `PreparedEditorProduct`. `App::new` and `open_project_device`
-install that complete product together, sharing its Master Data document across
-editing and compilation and retaining baggage for later language changes.
+`zweidraehte_editor::ProductDocument::prepare` readies every product that is
+shown for editing. It binds the programming catalog, applies translations and
+project settings, and produces one `PreparedProduct`. `ProductEditor::new` and
+`ProjectEditor::open_device` install that complete product together, sharing its
+Master Data document across editing and compilation and retaining baggage for
+later language changes.
 
 ## Cargo features
 

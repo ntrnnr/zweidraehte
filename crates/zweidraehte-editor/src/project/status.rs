@@ -1,0 +1,147 @@
+//! Asking for the programming status of the draft and taking the answer.
+
+use std::path::Path;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+use zweidraehte_client::cli::SecurityArgs;
+use zweidraehte_project::ProjectDeviceId;
+
+use super::ProjectEditor;
+use crate::error_message;
+use crate::status::{StatusCalculation, StatusJob, StatusMessage, spawn};
+
+/// What a calculation needs besides the project.
+#[derive(Clone, Copy, Default)]
+pub struct StatusInputs<'a> {
+    pub security: Option<&'a SecurityArgs>,
+    /// Master Data for products that bring none.
+    pub master_data: Option<&'a Path>,
+}
+
+/// What [`ProjectEditor::poll_status`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StatusPoll {
+    Unchanged,
+    Progress,
+    /// The status of `devices` devices is there, of which `unbuildable`
+    /// could not be built offline.
+    Calculated {
+        devices: usize,
+        unbuildable: usize,
+    },
+    /// [`StatusCalculation::error`] says why.
+    Failed,
+}
+
+impl ProjectEditor {
+    /// The running calculation, or the one that failed last.
+    pub fn status(&self) -> Option<&StatusCalculation> {
+        self.status.as_ref()
+    }
+
+    /// Calculate the status of the draft on another thread, and the
+    /// download procedure of `procedure_of` with it. An answer to an
+    /// earlier request is not waited for any more.
+    pub fn refresh_status(&mut self, inputs: StatusInputs<'_>, procedure_of: Option<&ProjectDeviceId>) {
+        let total = self.draft.devices.values().filter(|device| device.active).count() + 1;
+        let messages = spawn(StatusJob {
+            project_path: self.path.clone(),
+            security: inputs.security.cloned(),
+            master_data: inputs.master_data.map(Path::to_owned),
+            draft: (self.draft.clone(), self.saved.clone()),
+            cache: self.cache.clone(),
+            procedure_device: procedure_of.cloned(),
+        });
+
+        self.await_status(messages, total);
+    }
+
+    /// Wait for the answer of a calculation in `total` steps.
+    ///
+    /// The receiver belongs to this one request: what a calculation of an
+    /// older draft still sends has nowhere to arrive.
+    pub(super) fn await_status(&mut self, messages: Receiver<StatusMessage>, total: usize) {
+        self.invalidate_status();
+        self.status = Some(StatusCalculation {
+            current: "Opening project status inputs".into(),
+            completed: 0,
+            total,
+            error: None,
+            messages,
+        });
+    }
+
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn await_fixture_status(&mut self, messages: Receiver<StatusMessage>, total: usize) {
+        self.await_status(messages, total);
+    }
+
+    /// Forget the status and any calculation of it.
+    pub fn invalidate_status(&mut self) {
+        self.snapshot = None;
+        self.procedure = None;
+        self.status = None;
+    }
+
+    /// Put away a calculation that failed.
+    pub fn dismiss_status(&mut self) {
+        if self.status.as_ref().is_some_and(|status| status.error.is_some()) {
+            self.status = None;
+        }
+    }
+
+    /// Take what the calculation has sent since the last call.
+    pub fn poll_status(&mut self) -> StatusPoll {
+        let Some(status) = &mut self.status else { return StatusPoll::Unchanged };
+
+        if status.error.is_some() {
+            return StatusPoll::Unchanged;
+        }
+
+        let mut poll = StatusPoll::Unchanged;
+
+        let result = loop {
+            match status.messages.try_recv() {
+                Ok(StatusMessage::Progress { label, completed, total }) => {
+                    status.current = label;
+                    status.completed = completed;
+                    status.total = total;
+                    poll = StatusPoll::Progress;
+                }
+                Ok(StatusMessage::Done(result)) => break result,
+                Err(TryRecvError::Empty) => return poll,
+                Err(TryRecvError::Disconnected) => {
+                    break Err("programming-status worker stopped without returning a result".into());
+                }
+            }
+        };
+
+        // The files may have changed while their status was calculated.
+        let result = result.and_then(|outcome| {
+            outcome.snapshot.verify_current().map_err(|error| error_message(&error))?;
+
+            Ok(outcome)
+        });
+
+        match result {
+            Ok(outcome) => {
+                let view = outcome.snapshot.view();
+                let poll = StatusPoll::Calculated { devices: view.statuses.len(), unbuildable: view.unbuildable.len() };
+
+                self.cache = outcome.cache;
+                self.snapshot = Some(outcome.snapshot);
+                self.procedure = outcome.procedure;
+                self.secured = outcome.secured;
+                self.status = None;
+
+                poll
+            }
+            Err(error) => {
+                status.error = Some(error);
+
+                StatusPoll::Failed
+            }
+        }
+    }
+}

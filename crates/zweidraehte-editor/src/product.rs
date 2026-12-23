@@ -1,13 +1,16 @@
-//! Product edits own invalidation of every derived presentation.
+//! One open product: its runtime device and the views derived from it.
+//!
+//! Every change goes through a command of [`ProductEditor`], which marks
+//! the derived views stale and counts up a revision. A front end borrows
+//! the [`ProductView`] to draw and compares the revision to know whether
+//! what it derived itself, such as a form page, is still current.
 
-use super::{NavigationState, PreparedEditorProduct, ProjectContext};
-#[cfg(feature = "images")]
-use ratatui_image::{picker::Picker, protocol::StatefulProtocol};
 use std::collections::BTreeMap;
-#[cfg(feature = "images")]
-use std::collections::HashMap;
 use std::sync::Arc;
+
 use zweidraehte_commissioning::product_object_flags;
+use zweidraehte_ets_files::product::SelectedProduct;
+use zweidraehte_ets_files::runtime::Translations;
 use zweidraehte_ets_files::runtime::configuration::{
     EffectiveValueSource, ObjectSetting, ProductConfiguration, effective_com_objects,
 };
@@ -17,41 +20,53 @@ use zweidraehte_ets_files::schema::{RfReception, RfTransmission};
 use zweidraehte_ets_files::{Device, MasterData};
 use zweidraehte_project::{DataSecureMode, ObjectFlagOverrides, ProjectDeviceRf};
 use zweidraehte_proto::address::GroupAddress;
-mod memory;
-mod presentation;
-mod procedure;
-pub use memory::{MemoryAnnotation, MemorySegment, Recorded};
-pub use presentation::*;
-pub use procedure::{DetailField, ProcedureView};
 
-/// Runtime product and derived rows borrowed together from the editor.
-/// Only editor commands can mutate the instance held by `App`.
+use crate::Result;
+use crate::document::{DeviceSettings, PreparedProduct, available};
+
+mod memory;
+mod procedure;
+
+pub use memory::{MemoryAnnotation, MemorySegment, PreviewContext, Recorded};
+pub use procedure::{DetailField, ProcedureRow, ProcedureView};
+
+/// The runtime product and the views derived from it, borrowed together.
+///
+/// Only the commands of [`ProductEditor`] change it. Editing through this
+/// view would bypass invalidation, so even a mutable editor lends only
+/// shared access:
+/// ```compile_fail,E0596
+/// use zweidraehte_editor::ProductEditor;
+/// use zweidraehte_ets_files::runtime::model::ParameterValue;
+/// fn edit_without_invalidation(editor: &mut ProductEditor) {
+///     editor.view().device.set_parameter_value("P-1", ParameterValue::Integer(1));
+/// }
+/// ```
 pub struct ProductView {
     pub device: Device,
     /// Selected Master Data shared by display views and image compilation.
     pub master_data: Arc<MasterData>,
-    pub tree_nodes: Vec<TreeNode>,
-    pub content_items: Vec<ContentItem>,
-    /// Natural terminal-cell width of the widest label on the current page.
-    pub content_label_width: usize,
-    /// Natural terminal-cell width of the widest value on the current page.
-    pub content_value_width: usize,
-    /// Visible parameter-ref count shown in the status bar. Cached
-    /// because counting means hashing every visible ref id (~100k on
-    /// large products), far too much to redo every frame. Product commands
-    /// refresh these counts when visibility can change.
+    /// How many parameter references are visible. Kept rather than counted
+    /// on demand because counting means hashing every visible reference id
+    /// (~100k on large products), far too much to redo every frame.
     pub visible_param_count: usize,
-    /// Visible com-object-ref count for the status bar; same caching.
+    /// How many communication objects are visible; kept for the same reason.
     pub visible_obj_count: usize,
+    /// Current after [`ProductEditor::ensure_com_objects`].
     pub com_object_rows: Vec<ComObjectRow>,
+    /// Current after [`ProductEditor::ensure_memory`].
     pub memory_segments: Vec<MemorySegment>,
     /// Why the builder made no image to show, if it failed.
     pub memory_message: Option<String>,
     /// Whether the project has an image on record for the device, which
     /// the memory segments are compared with.
     pub memory_recorded: bool,
-    pub language_context: Option<LanguageContext>,
-    pub current_language: Option<String>,
+    /// The document's translations. The device rebuilds itself from the
+    /// product it holds, so that each language starts from the
+    /// untranslated document.
+    pub translations: Translations,
+    /// The display language; `None` is the product's default.
+    pub language: Option<String>,
     pub object_flag_overrides: BTreeMap<u16, ObjectFlagOverrides>,
     pub data_secure: DataSecureMode,
     /// The device's RF switches and acknowledge slots as the project holds
@@ -63,61 +78,133 @@ impl std::fmt::Debug for ProductView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProductView")
             .field("product", &self.device.program().id)
-            .field("language", &self.current_language)
+            .field("language", &self.language)
             .finish_non_exhaustive()
     }
 }
 
-pub(super) struct ProductEditor {
+/// A picture that belongs to a product, as its file holds it.
+///
+/// Decoding is left to the front end, which knows what it can draw. Some
+/// products name a picture against its content, so look at the bytes
+/// before the name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picture {
+    pub file_name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// What [`ProductEditor::follow`] prepared.
+pub(crate) struct Followed {
+    /// `None` where the runtime device stays as it is.
+    device: Option<Device>,
+    settings: DeviceSettings,
+    language: Option<String>,
+}
+
+/// One product being edited.
+pub struct ProductEditor {
     view: ProductView,
-    content_page: Option<usize>,
-    com_objects_dirty: bool,
-    memory_dirty: bool,
-    #[cfg(feature = "images")]
-    image_picker: Option<Picker>,
-    #[cfg(feature = "images")]
-    image_cache: HashMap<String, (StatefulProtocol, (u32, u32))>,
+    selected: Arc<SelectedProduct>,
+    revision: u64,
+    com_objects_stale: bool,
+    memory_stale: bool,
 }
 
 impl ProductEditor {
-    pub(super) fn new(product: PreparedEditorProduct) -> Self {
-        let PreparedEditorProduct { device, master_data, language_context, current_language } = product;
-        Self {
+    pub fn new(product: PreparedProduct) -> Self {
+        let PreparedProduct { device, selected, master_data, translations, language, settings } = product;
+
+        let mut editor = Self {
             view: ProductView {
                 device,
                 master_data,
-                language_context,
-                current_language,
-                tree_nodes: Vec::new(),
-                content_items: Vec::new(),
-                content_label_width: 0,
-                content_value_width: 0,
                 visible_param_count: 0,
                 visible_obj_count: 0,
                 com_object_rows: Vec::new(),
                 memory_segments: Vec::new(),
                 memory_message: None,
                 memory_recorded: false,
-                object_flag_overrides: BTreeMap::new(),
-                data_secure: DataSecureMode::Disabled,
-                rf: ProjectDeviceRf::default(),
+                translations,
+                language,
+                object_flag_overrides: settings.flags,
+                data_secure: settings.data_secure,
+                rf: settings.rf,
             },
-            content_page: None,
-            com_objects_dirty: true,
-            memory_dirty: true,
-            #[cfg(feature = "images")]
-            image_picker: Some(Picker::halfblocks()),
-            #[cfg(feature = "images")]
-            image_cache: HashMap::new(),
-        }
+            selected,
+            revision: 0,
+            com_objects_stale: true,
+            memory_stale: true,
+        };
+        editor.changed();
+
+        editor
     }
 
-    pub(super) fn switch_language(&mut self, next: Option<String>) -> Result<bool, String> {
-        if self.view.language_context.is_none() {
-            return Ok(false);
+    pub fn view(&self) -> &ProductView {
+        &self.view
+    }
+
+    /// Counts up with every change of the product, its settings or its
+    /// language.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The product as a project edit leaves it, without changing it yet: an
+    /// edit has to be possible for every open device or for none. `current`
+    /// are the settings this editor shows and `next` the edited ones.
+    ///
+    /// The device is rebuilt only where the edit is about its parameters or
+    /// links, because that drops the values the user gave to parameters
+    /// which are switched off now.
+    pub(crate) fn follow(
+        &self,
+        current: &DeviceSettings,
+        next: DeviceSettings,
+        language: Option<&str>,
+    ) -> Result<Followed> {
+        let language = available(&self.view.translations, language);
+        let baggage = self.view.device.baggage_index().cloned();
+
+        let device = if (&current.parameters, &current.links) != (&next.parameters, &next.links) {
+            Some(next.configure(&self.selected, baggage, language.as_deref())?)
+        } else if language != self.view.language {
+            Some(self.view.device.with_language(language.as_deref())?)
+        } else {
+            None
+        };
+
+        Ok(Followed { device, settings: next, language })
+    }
+
+    /// Show `settings` as they are, whatever was edited.
+    pub(crate) fn reset(&mut self, settings: DeviceSettings) -> Result<()> {
+        let language = self.view.language.clone();
+        let baggage = self.view.device.baggage_index().cloned();
+        let device = Some(settings.configure(&self.selected, baggage, language.as_deref())?);
+        self.install(Followed { device, settings, language });
+
+        Ok(())
+    }
+
+    pub(crate) fn install(&mut self, followed: Followed) {
+        if let Some(device) = followed.device {
+            self.view.device = device;
         }
 
-        if next == self.view.current_language {
+        self.view.language = followed.language;
+        self.view.object_flag_overrides = followed.settings.flags;
+        self.view.data_secure = followed.settings.data_secure;
+        self.view.rf = followed.settings.rf;
+        self.changed();
+    }
+
+    /// Show the product in `next`, or in its default language where it is
+    /// not translated into that. Returns whether the language changed.
+    pub fn switch_language(&mut self, next: Option<&str>) -> Result<bool> {
+        let next = available(&self.view.translations, next);
+        if next == self.view.language {
             return Ok(false);
         }
 
@@ -125,58 +212,39 @@ impl ProductEditor {
         // user touched crosses over, hidden parameters and inactive module
         // instances included, and so do its group address bindings. The
         // project's object flag overrides live in the view and stay.
-        let device = self
-            .view
-            .device
-            .with_language(next.as_deref())
-            .map_err(|error| format!("Language switch failed: {error}"))?;
-
-        self.view.device = device;
-        self.view.current_language = next;
-
-        self.content_page = None;
-        self.mark_derived_views_dirty();
+        self.view.device = self.view.device.with_language(next.as_deref())?;
+        self.view.language = next;
+        self.changed();
 
         Ok(true)
     }
 
-    pub(super) fn set_project_configuration(
-        &mut self,
-        flags: BTreeMap<u16, ObjectFlagOverrides>,
-        secure: DataSecureMode,
-        rf: ProjectDeviceRf,
-    ) {
-        self.view.object_flag_overrides = flags;
-        self.view.data_secure = secure;
-        self.view.rf = rf;
-        self.mark_derived_views_dirty();
-    }
-
     /// Switch whether the device retransmits RF frames, where its hardware
     /// can; `false` where it cannot.
-    pub(super) fn toggle_rf_retransmitter(&mut self) -> bool {
+    pub fn toggle_rf_retransmitter(&mut self) -> bool {
         if !self.view.can_retransmit_rf() {
             return false;
         }
 
         self.view.rf.retransmitter = !self.view.rf.retransmitter;
-        self.mark_derived_views_dirty();
+        self.changed();
         true
     }
 
     /// Switch whether the device is its RF domain's slow resender, where
     /// its hardware can be one; `false` where it cannot.
-    pub(super) fn toggle_rf_slow_resender(&mut self) -> bool {
+    pub fn toggle_rf_slow_resender(&mut self) -> bool {
         if !self.view.can_resend_rf_slowly() {
             return false;
         }
 
         self.view.rf.slow_resender = !self.view.rf.slow_resender;
-        self.mark_derived_views_dirty();
+        self.changed();
         true
     }
 
-    pub(super) fn set_object_flags(&mut self, number: u16, flags: ObjectFlagOverrides) -> bool {
+    /// Override the flags of an object. Returns whether that changed any.
+    pub fn set_object_flags(&mut self, number: u16, flags: ObjectFlagOverrides) -> bool {
         let changed = self.view.object_flag_overrides.get(&number).copied().unwrap_or_default() != flags;
 
         if flags == ObjectFlagOverrides::default() {
@@ -186,22 +254,40 @@ impl ProductEditor {
         }
 
         if changed {
-            self.mark_derived_views_dirty();
+            self.changed();
         }
 
         changed
     }
 
-    pub(super) fn set_group_addresses(&mut self, number: u16, addresses: Vec<GroupAddress>) {
+    /// Link an object to `addresses` and to nothing else. It sends to the
+    /// first one. Returns whether that changed the links.
+    pub fn set_group_addresses(&mut self, number: u16, addresses: &[GroupAddress]) -> bool {
+        let linked = |device: &Device| -> Vec<GroupAddress> {
+            device.get_group_addresses(number).iter().map(|binding| binding.group_address).collect()
+        };
+        let before = linked(&self.view.device);
+
         self.view.device.clear_group_addresses(number);
-        for address in addresses {
+
+        for &address in addresses {
             self.view.device.assign_group_address(number, address);
         }
-        self.mark_derived_views_dirty();
+
+        // An address given twice is linked once, so the result is compared
+        // and not the input.
+        let changed = linked(&self.view.device) != before;
+        if changed {
+            self.changed();
+        }
+
+        changed
     }
 
-    pub(super) fn toggle_data_secure(&mut self) -> bool {
-        if !self.view.device.program().is_secure_enabled.unwrap_or(false) {
+    /// Switch whether the project uses the product's Data Secure; `false`
+    /// where the product has none.
+    pub fn toggle_data_secure(&mut self) -> bool {
+        if !self.view.product_supports_data_secure() {
             return false;
         }
 
@@ -209,12 +295,14 @@ impl ProductEditor {
             DataSecureMode::Disabled => DataSecureMode::Enabled,
             DataSecureMode::Enabled => DataSecureMode::Disabled,
         };
-        self.mark_derived_views_dirty();
+        self.changed();
         true
     }
 
-    pub(super) fn ensure_com_objects(&mut self) -> bool {
-        if !self.com_objects_dirty {
+    /// Bring [`ProductView::com_object_rows`] up to date. Returns whether
+    /// they were stale.
+    pub fn ensure_com_objects(&mut self) -> bool {
+        if !self.com_objects_stale {
             return false;
         }
 
@@ -222,30 +310,23 @@ impl ProductEditor {
         true
     }
 
-    pub(super) fn ensure_memory(&mut self, context: Option<&ProjectContext>) -> Option<String> {
-        if !self.memory_dirty {
-            return None;
+    /// Bring [`ProductView::memory_segments`] up to date. `context` is the
+    /// project device the product belongs to; without one the image is that
+    /// of a product no project holds. Returns whether they were stale; a
+    /// build that failed says why in [`ProductView::memory_message`].
+    pub fn ensure_memory(&mut self, context: Option<PreviewContext<'_>>) -> bool {
+        if !self.memory_stale {
+            return false;
         }
-        self.rebuild_memory_segments(context)
+
+        self.rebuild_memory_segments(context);
+        true
     }
 
     /// Durable deployment evidence changed, so the preview may now resolve
     /// facts it previously had to request from the target.
-    pub(super) fn invalidate_memory(&mut self) {
-        self.memory_dirty = true;
-    }
-
-    pub(super) fn replace(&mut self, product: PreparedEditorProduct) {
-        let mut replacement = Self::new(product);
-        #[cfg(feature = "images")]
-        {
-            replacement.image_picker = self.image_picker.take();
-        }
-        std::mem::swap(self, &mut replacement);
-    }
-
-    pub(super) fn view(&self) -> &ProductView {
-        &self.view
+    pub fn invalidate_memory(&mut self) {
+        self.memory_stale = true;
     }
 
     /// The visible references that show the stored parameter `stored`, by
@@ -257,7 +338,7 @@ impl ProductEditor {
     /// has switched off takes none: it is not what the device was read
     /// for. A parameter of a module instance is `instance::parameter`,
     /// and so are its references.
-    pub(super) fn visible_references_of(&self, stored: &str) -> Vec<String> {
+    pub fn visible_references_of(&self, stored: &str) -> Vec<String> {
         let device = &self.view.device;
 
         match stored.split_once("::") {
@@ -276,12 +357,11 @@ impl ProductEditor {
     }
 
     /// Set a parameter value, handling both regular and module parameters.
-    pub(super) fn set_parameter(
-        &mut self,
-        navigation: &mut NavigationState,
-        param_id: &str,
-        value: ParameterValue,
-    ) -> bool {
+    /// Returns whether that changed the value.
+    ///
+    /// The value is taken as it is. Input that may be out of the type's
+    /// bounds is checked with [`Device::check_parameter_value`] first.
+    pub fn set_parameter(&mut self, param_id: &str, value: ParameterValue) -> bool {
         let is_module = self.view.device.is_module_parameter(param_id);
 
         let changed = if is_module {
@@ -297,23 +377,23 @@ impl ProductEditor {
         }
 
         if changed {
-            self.rebuild_tree(navigation);
-            self.rebuild_content(navigation.selected_tree_idx);
-            self.mark_derived_views_dirty();
+            self.changed();
         }
 
         changed
     }
-    /// Keep expensive projections lazy while status-bar counts stay current.
-    fn mark_derived_views_dirty(&mut self) {
+
+    /// Keep expensive projections lazy while the counts stay current.
+    fn changed(&mut self) {
+        self.revision += 1;
         self.view.visible_param_count = self.view.device.visible_param_refs().count();
         self.view.visible_obj_count = effective_com_objects(&self.view.device, &ProductConfiguration::default()).len();
-        self.com_objects_dirty = true;
-        self.memory_dirty = true;
+        self.com_objects_stale = true;
+        self.memory_stale = true;
     }
 
-    pub(super) fn rebuild_com_objects(&mut self) {
-        self.com_objects_dirty = false;
+    fn rebuild_com_objects(&mut self) {
+        self.com_objects_stale = false;
         self.view.com_object_rows.clear();
         self.view.visible_param_count = self.view.device.visible_param_refs().count();
 
@@ -371,7 +451,7 @@ impl ProductEditor {
     ///
     /// Returns the primary sending address, or multiple addresses separated by ", ".
     /// If no address is assigned, returns an empty string.
-    pub(super) fn format_group_address(&self, object_number: u16) -> String {
+    pub fn format_group_address(&self, object_number: u16) -> String {
         self.view
             .device
             .get_group_addresses(object_number)
@@ -381,88 +461,24 @@ impl ProductEditor {
             .join(", ")
     }
 
-    /// Detect the terminal's image protocol after terminal setup and before
-    /// crossterm starts reading events.
-    #[cfg(feature = "images")]
-    pub(super) fn initialize_image_picker(&mut self) {
-        // A timed-out ratatui-image query leaves its stdin worker blocked.
-        // tmux and screen can swallow the response, after which that worker
-        // consumes the application's key events.
-        // See https://github.com/ratatui/ratatui-image/issues/87.
-        self.image_picker = Some(if terminal_multiplexer_active() {
-            Picker::halfblocks()
-        } else {
-            Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks())
-        });
-        self.image_cache.clear();
-    }
+    /// The picture `ref_id` of the product, where it has one and its file
+    /// can be read.
+    pub fn picture(&self, ref_id: &str) -> Option<Picture> {
+        let entry = self.view.device.baggage_index()?.get(ref_id)?;
+        let bytes = std::fs::read(entry.file_path()).ok()?;
 
-    /// Load an image from the baggage index and cache it.
-    ///
-    /// Returns a reference to the cached StatefulProtocol if the image
-    /// was loaded successfully.
-    #[cfg(feature = "images")]
-    pub(super) fn load_image(&mut self, ref_id: &str) -> Option<&mut StatefulProtocol> {
-        self.load_image_entry(ref_id).map(|(protocol, _)| protocol)
-    }
-
-    #[cfg(feature = "images")]
-    pub(super) fn load_image_entry(&mut self, ref_id: &str) -> Option<&mut (StatefulProtocol, (u32, u32))> {
-        // Check if already cached
-        if self.image_cache.contains_key(ref_id) {
-            return self.image_cache.get_mut(ref_id);
-        }
-
-        // Try to load from baggage (baggage_index is now in device)
-        let baggage_path = self.view.device.baggage_index()?.get(ref_id)?.file_path().to_owned();
-        let picker = self.image_picker.as_mut()?;
-        if !baggage_path.exists() {
-            return None;
-        }
-
-        // Load the image
-        let dyn_img = image::open(baggage_path).ok()?;
-        let dims = (dyn_img.width(), dyn_img.height());
-
-        // Create the protocol for rendering
-        let protocol = picker.new_resize_protocol(dyn_img);
-
-        // Cache it
-        self.image_cache.insert(ref_id.to_string(), (protocol, dims));
-        self.image_cache.get_mut(ref_id)
-    }
-
-    /// The image's display extent in terminal cells, downscaled to fit
-    /// `max_cols` columns (aspect preserved).
-    ///
-    /// The extent is computed against a fixed logical cell of 8×16 px —
-    /// the classic 96-dpi terminal cell — rather than the terminal's
-    /// actual font size. ETS sizes pictures in logical pixels, so their
-    /// size tracks the text around them; using device pixels instead
-    /// made images shrink to half on a HiDPI terminal. The renderer
-    /// pairs this with `Resize::Scale`, which fills the resulting area
-    /// on any backend.
-    #[cfg(feature = "images")]
-    pub(super) fn picture_cell_size(&mut self, ref_id: &str, max_cols: u16) -> Option<(u16, u16)> {
-        const CELL_W: f64 = 8.0;
-        const CELL_H: f64 = 16.0;
-
-        let (_, (img_w, img_h)) = *self.load_image_entry(ref_id)?;
-        if img_w == 0 || img_h == 0 || max_cols == 0 {
-            return None;
-        }
-
-        let max_px = f64::from(max_cols) * CELL_W;
-        let scale = (max_px / f64::from(img_w)).min(1.0);
-        let cols = (f64::from(img_w) * scale / CELL_W).ceil().max(1.0) as u16;
-        let rows = (f64::from(img_h) * scale / CELL_H).ceil().max(1.0) as u16;
-        Some((cols, rows))
+        Some(Picture { file_name: entry.name.clone(), bytes })
     }
 }
 
 impl ProductView {
     pub fn master_data(&self) -> &MasterData {
         &self.master_data
+    }
+
+    /// The languages the product is translated into, besides its default.
+    pub fn languages(&self) -> Vec<&str> {
+        self.translations.languages()
     }
 
     pub fn product_supports_data_secure(&self) -> bool {
@@ -553,7 +569,7 @@ pub struct ComObjectRow {
     pub name: String,
     /// Function text
     pub function: String,
-    /// Group address (empty for now)
+    /// The linked group addresses, the sending one first.
     pub group_address: String,
     /// Object size (e.g., "1 Bit", "1 Byte")
     pub size: String,
@@ -578,23 +594,10 @@ pub struct ComObjectRow {
     pub provenance: String,
 }
 
-/// Everything a language switch needs to rebuild the device.
-pub struct LanguageContext {
-    /// The document's `<Languages>` translations. The device rebuilds
-    /// itself from the product it holds (`Device::with_language`), so
-    /// that each language starts from the untranslated document.
-    pub translations: zweidraehte_ets_files::runtime::Translations,
-}
-
 fn source_letter(source: EffectiveValueSource) -> char {
     match source {
         EffectiveValueSource::Product => 'P',
         EffectiveValueSource::VisibleReference => 'R',
         EffectiveValueSource::Project => 'J',
     }
-}
-
-#[cfg(feature = "images")]
-fn terminal_multiplexer_active() -> bool {
-    std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some()
 }

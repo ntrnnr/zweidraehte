@@ -33,6 +33,7 @@ ordering must not be replaced by a universal sort.
 | `zweidraehte-download` | Provider normalization, profiles, offline builds, refusals, the procedure interpreter and the load and unload tasks over abstract device management |
 | Client `bus` (`download` feature) | `BusDeviceManagement` and `BusNetworkConfiguration`: the load task's services over a `KnxBus` |
 | `zweidraehte-commissioning` | Product acquisition, key resolution, planning, status, batch execution and persisted programming records, over the client's bus |
+| `zweidraehte-editor` | Editing a project with open devices, undo, status calculation and operation workers, for any front end |
 | CLI / TUI | Commands, interaction and presentation over the shared project operations |
 
 The boundaries follow ownership and lifetime. Editable product data belongs to
@@ -331,39 +332,55 @@ evidence or a persisted fingerprint format. Partial views can merge only under
 the same revision; another revision replaces the whole view. Missing rows are
 unknown. Borrowed `ProjectPlanner` inputs can produce snapshots without file I/O.
 
-The TUI evaluates drafts on a worker thread, invalidates the complete view on
-edits, and rejects superseded request generations. Before displaying a queued
-result it checks the captured files again, without reparsing products. Operations
-trigger a whole refresh from their original affected scope on failure and success.
-There is deliberately no reuse of unrelated rows across different revisions.
+`zweidraehte-editor` is what a front end edits a project with. It knows no
+terminal and no window: a front end draws what it lends and calls its commands.
 
-The TUI composes four sibling owners. `ProductEditor` owns the runtime product,
-language resources, derived rows and lazy preview caches. Its commands invalidate
-those caches; rendering borrows an immutable `ProductView`. Parameter presentation
-and memory projection live below that owner. `ProjectEditor` owns the optional
-authored context, saved base, draft commands, status cache and worker generation.
-Keeping this controller alive in standalone mode prevents a context replacement
-from accepting an old worker result. Draft DPT inference uses evaluated product
-objects independently of which tabs have rendered.
+`ProjectEditor` owns the project being edited. Its draft is always the source
+text of the whole project, unsaved edits included. An edit of an open device is
+rendered into the draft at once, and an edit of the project is carried to every
+open device it concerns, or refused as a whole. The preview, the programming
+status and a save therefore read the same text, and undo returns to an older
+one. Serial numbers that an operation has stored since are kept through an undo.
+Several devices can be open; each is a `ProductEditor`, which owns the runtime
+product, its language resources, derived rows and lazy preview caches, and lends
+them as an immutable `ProductView`.
 
-`NavigationState` holds cursors, focus and presentation preferences. `OperationUi`
-holds dialogs and worker progress; the library operation still owns bus execution.
-`App` coordinates their commands and cross-component effects, including status
-refresh after an edit and serial reconciliation after an operation. There is no
+The programming status is calculated on a worker thread. The channel it answers
+on belongs to one request: an edit or a newer request drops the receiver, so
+an outdated answer has nowhere to arrive. Before a result is taken over, the
+captured files are checked again, without reparsing products. There is
+deliberately no reuse of unrelated rows across different revisions. An operation
+triggers a whole refresh from its original affected scope, on failure and on
+success.
+
+`zweidraehte_editor::worker` runs one operation on the bus on a thread of its
+own and exchanges typed messages and answers with the front end; the library
+operation owns the bus execution.
+
+In the TUI, `Workspace` is either a product file on its own or an open project
+showing one device. `FormView` holds the parameter pages laid out for the
+terminal, `NavigationState` cursors, focus and presentation preferences, and
+`OperationUi` dialogs and worker progress. `App` coordinates their commands and
+effects across them, such as merging serials after an operation. There is no
 `Deref` chain or mutable product view.
 
 ```mermaid
 flowchart TD
-    App --> ProductEditor
-    App --> ProjectEditor
+    App --> Workspace
+    App --> FormView
     App --> NavigationState
     App --> OperationUi
-    ProductEditor --> Presentation[Parameter pages and memory preview]
-    ProjectEditor --> Status[Client status acquisition and evaluation]
-    OperationUi --> Worker[Worker progress and control]
-    Worker --> Session[Client project operation]
-    UI[Renderer] -. borrowed views .-> ProductEditor
-    UI -. borrowed views .-> NavigationState
+    subgraph editor[zweidraehte-editor]
+        ProjectEditor --> ProductEditor
+        ProjectEditor --> Status[Status calculation]
+        Worker[Operation worker]
+    end
+    Workspace --> ProjectEditor
+    Workspace -. product file .-> ProductEditor
+    OperationUi --> Worker
+    Worker --> Session[Commissioning operation]
+    Status --> Session2[Commissioning status]
+    UI[Renderer] -. borrowed views .-> App
 ```
 
 `ProjectProgramming::execute(connect, &mut observer)` is the only public way to
@@ -580,7 +597,7 @@ cargo test -p zweidraehte-client --no-default-features
 cargo test -p zweidraehte-client --no-default-features --features download
 cargo test -p zweidraehte-client --features cli,download,javascript
 cargo test -p zweidraehte-commissioning --all-features
-cargo test -p zweidraehte-client -p zweidraehte-project -p knx-config -p knxproj-tui
+cargo test -p zweidraehte-client -p zweidraehte-project -p zweidraehte-editor -p knx-config -p knxproj-tui
 cargo test --workspace --no-run
 cargo xtask conformance configuration
 ```

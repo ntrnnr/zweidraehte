@@ -5,7 +5,6 @@
 //! vocabulary. An interpreter resolves them against the device while
 //! executing, so the management traffic of a download is not visible here.
 
-use crate::status::DownloadPreview;
 use zweidraehte_commissioning::DownloadBuild;
 use zweidraehte_download::procedure::{Control, InternalAction};
 
@@ -41,9 +40,9 @@ pub struct DetailField {
 
 impl ProcedureView {
     /// Present the status worker's build of the edited device.
-    pub(crate) fn from_preview(preview: Result<DownloadPreview, String>) -> Self {
-        match preview {
-            Ok(DownloadPreview { build }) => procedure_view(&build),
+    pub(crate) fn from_build(build: Result<DownloadBuild, String>) -> Self {
+        match build {
+            Ok(build) => procedure_view(&build),
             Err(error) => Self { message: Some(error), ..Self::default() },
         }
     }

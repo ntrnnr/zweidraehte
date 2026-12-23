@@ -1,0 +1,207 @@
+//! An open device as the project's source writes it.
+
+use std::collections::BTreeMap;
+
+use zweidraehte_ets_files::runtime::configuration::{
+    ProductConfiguration, ProductDptReferences, configuration_from_device, effective_com_objects,
+};
+use zweidraehte_ets_files::runtime::model::ParameterValue;
+use zweidraehte_project::{
+    AuthoredProject, DraftNet, MembershipRole, Net, NetId, NetSecurityPolicy, ObjectMembership, ParamValue,
+    ParameterAssignment, ProjectDevice, ProjectDeviceDraft, ProjectDeviceId, ProjectDeviceRf,
+    ProjectObjectConfiguration, SourceSpan,
+};
+
+use super::ProjectEditor;
+use crate::product::ProductView;
+use crate::{Error, Result};
+
+/// The renderer writes new text for a draft and reads no spans of it.
+const NO_SPAN: SourceSpan = SourceSpan { start: 0, end: 0 };
+
+pub(super) fn draft_net(net: &Net) -> DraftNet {
+    DraftNet {
+        id: net.id.clone(),
+        labels: net.labels.clone(),
+        address: net.address,
+        dpt: net.dpt.clone(),
+        security: net.security,
+    }
+}
+
+/// `device` as the project has it, to be changed and rendered again.
+pub(crate) fn draft_device(project: &AuthoredProject, device: &ProjectDevice) -> ProjectDeviceDraft {
+    // The domain and KNX/IP values of the segment the device is on: its
+    // line's main segment, or the sub-segment below it.
+    let segment = project.segment(device.segment_ref());
+
+    ProjectDeviceDraft {
+        id: device.id.clone(),
+        labels: device.labels.clone(),
+        location: device.location.clone(),
+        active: device.active,
+        product: device.product.clone(),
+        address: device.address,
+        medium: device.medium,
+        domain: segment.as_ref().and_then(|segment| segment.domain),
+        ip_line: segment.as_ref().and_then(|segment| segment.ip),
+        ip: device.ip.clone(),
+        routing: device.routing,
+        serial: device.serial,
+        max_apdu: device.max_apdu,
+        data_secure: device.data_secure,
+        rf: ProjectDeviceRf { ack_slots_span: None, ..device.rf.clone() },
+        parameters: device.parameters.clone(),
+        objects: device.objects.clone(),
+        nets: project.nets.values().map(|net| (net.id.clone(), draft_net(net))).collect(),
+    }
+}
+
+impl ProjectEditor {
+    /// The draft with the open device `id` as its editor shows it.
+    pub(super) fn render_device(&self, id: &ProjectDeviceId) -> Result<String> {
+        let existing = self.draft.devices.get(id).ok_or_else(|| Error::UnknownDevice(id.clone()))?;
+        let editor = self.devices.get(id).ok_or_else(|| Error::DeviceNotOpen(id.clone()))?;
+        let product = editor.view();
+
+        let mut draft = draft_device(&self.draft, existing);
+        draft.parameters = parameters(product)?;
+        draft.objects = objects(product, &mut draft.nets);
+        draft.data_secure = product.data_secure;
+
+        // The editor switches these two. The slots are the project's, and
+        // an allocation may have changed them since the device was opened.
+        draft.rf.retransmitter = product.rf.retransmitter;
+        draft.rf.slow_resender = product.rf.slow_resender;
+
+        Ok(self.draft.render_device_update(&draft)?)
+    }
+}
+
+/// The values that differ from their defaults. Each is checked here once
+/// more: a source with a value the product refuses would not open again.
+fn parameters(product: &ProductView) -> Result<Vec<ParameterAssignment>> {
+    configuration_from_device(&product.device)
+        .parameters
+        .into_iter()
+        .map(|parameter| {
+            product.device.check_parameter_value(&parameter.id, &parameter.value)?;
+
+            let value = match parameter.value {
+                ParameterValue::Integer(value) => ParamValue::Integer(value),
+                ParameterValue::Float(value) => ParamValue::Float(value),
+                ParameterValue::Text(value) => ParamValue::Text(value),
+                ParameterValue::Bytes(_) => return Err(Error::RawBytes(parameter.id)),
+            };
+
+            Ok(ParameterAssignment { id: parameter.id, value, span: NO_SPAN })
+        })
+        .collect()
+}
+
+/// The objects with a link or a flag of their own. An address no net has
+/// yet becomes a new one in `nets`.
+fn objects(product: &ProductView, nets: &mut BTreeMap<NetId, DraftNet>) -> BTreeMap<u16, ProjectObjectConfiguration> {
+    let mut by_address: BTreeMap<_, _> = nets.values().map(|net| (net.address, net.id.clone())).collect();
+
+    // Evaluated here and not taken from the object table, which may be
+    // stale.
+    let shown: BTreeMap<_, _> = effective_com_objects(&product.device, &ProductConfiguration::default())
+        .into_iter()
+        .map(|object| (object.number, object))
+        .collect();
+
+    let mut objects = BTreeMap::new();
+
+    for (number, bindings) in product.device.all_bindings() {
+        let memberships = bindings
+            .iter()
+            .map(|binding| {
+                let address = binding.group_address;
+                let net = by_address.entry(address).or_insert_with(|| {
+                    let id = NetId::new(format!(
+                        "ga_{}_{}_{}",
+                        address.main_group(),
+                        address.middle_group(),
+                        address.sub_group8()
+                    ))
+                    .expect("`ga_` and digits form an identifier");
+
+                    nets.entry(id.clone()).or_insert_with(|| DraftNet {
+                        id: id.clone(),
+                        labels: Default::default(),
+                        address,
+                        dpt: Some(shown.get(&number).map_or_else(
+                            || "1.001".into(),
+                            |object| net_dpt(object.datapoint_type.as_deref().unwrap_or_default(), &object.object_size),
+                        )),
+                        security: NetSecurityPolicy::Automatic,
+                    });
+
+                    id
+                });
+
+                ObjectMembership {
+                    net: net.clone(),
+                    role: if binding.is_sending { MembershipRole::Primary } else { MembershipRole::Additional },
+                    span: NO_SPAN,
+                }
+            })
+            .collect();
+
+        objects.insert(number, ProjectObjectConfiguration {
+            com_object: number,
+            memberships,
+            flags: product.object_flag_overrides.get(&number).copied().unwrap_or_default(),
+            span: NO_SPAN,
+        });
+    }
+
+    // An object can have flags of its own without a link.
+    for (&number, &flags) in &product.object_flag_overrides {
+        objects.entry(number).or_insert(ProjectObjectConfiguration {
+            com_object: number,
+            memberships: Vec::new(),
+            flags,
+            span: NO_SPAN,
+        });
+    }
+
+    objects
+}
+
+/// The datapoint type of a net first linked to an object: the one the
+/// object prefers, or else a common one of its size.
+fn net_dpt(references: &str, size: &str) -> String {
+    if let Some(references) = ProductDptReferences::parse(references) {
+        let preferred = references.preferred();
+
+        return format!("{}.{:03}", preferred.main, preferred.subtype.unwrap_or(1));
+    }
+
+    match size {
+        "1 Bit" => "1.001",
+        "2 Bit" => "2.001",
+        "4 Bit" => "3.007",
+        "1 Byte" => "5.001",
+        "2 Bytes" => "7.001",
+        "3 Bytes" => "10.001",
+        "4 Bytes" => "12.001",
+        "6 Bytes" => "234.001",
+        "8 Bytes" => "29.001",
+        "14 Bytes" => "16.001",
+        _ => "1.001",
+    }
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::net_dpt;
+
+    #[test]
+    fn a_new_net_takes_the_specific_type_the_object_names() {
+        assert_eq!(net_dpt("DPT-1 DPST-1-1", "1 Bit"), "1.001");
+        assert_eq!(net_dpt("", "2 Bytes"), "7.001");
+    }
+}

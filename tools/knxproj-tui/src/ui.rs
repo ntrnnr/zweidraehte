@@ -19,6 +19,8 @@ use crate::app::{
 };
 use crate::catalog_view::{CatalogAddField, CatalogDialogMode, ProjectCatalogDialog};
 use crate::project_view::ProjectNavigationTarget;
+use zweidraehte_editor::interface::interface_label;
+use zweidraehte_editor::worker::{DeviceTask, ProgrammingOperation, UnloadScope};
 
 const NON_DEFAULT_BACKGROUND: Color = Color::Rgb(165, 155, 105);
 const SELECTED_NON_DEFAULT_BACKGROUND: Color = Color::Rgb(190, 178, 120);
@@ -927,14 +929,14 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if app.product_view().tree_nodes.is_empty() {
+    if app.form().tree_nodes.is_empty() {
         let empty = Paragraph::new("No pages").style(Style::default().fg(Color::DarkGray));
         frame.render_widget(empty, inner);
         return;
     }
 
     let items: Vec<ListItem> = app
-        .product_view()
+        .form()
         .tree_nodes
         .iter()
         .enumerate()
@@ -988,7 +990,7 @@ fn render_param_content(frame: &mut Frame, area: Rect, app: &mut App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if app.product_view().content_items.is_empty() {
+    if app.form().content_items.is_empty() {
         let empty = Paragraph::new("No parameters").style(Style::default().fg(Color::DarkGray));
         frame.render_widget(empty, inner);
 
@@ -997,12 +999,9 @@ fn render_param_content(frame: &mut Frame, area: Rect, app: &mut App) {
 
     // Render manually because pictures, separators, and authored multi-line
     // parameter labels may occupy more than one terminal row.
-    let label_width = parameter_label_width(
-        app.product_view().content_label_width,
-        app.product_view().content_value_width,
-        inner.width as usize,
-    );
-    let content = app.product_view().content_items.clone();
+    let label_width =
+        parameter_label_width(app.form().content_label_width, app.form().content_value_width, inner.width as usize);
+    let content = app.form().content_items.clone();
     let has_other_content = content.len() > 1;
     let item_heights = content
         .iter()
@@ -1026,7 +1025,7 @@ fn render_param_content(frame: &mut Frame, area: Rect, app: &mut App) {
     // for everything below the scroll offset on every frame, which large
     // pages cannot afford.
     let items_to_render: Vec<_> = app
-        .product_view()
+        .form()
         .content_items
         .iter()
         .enumerate()
@@ -2427,7 +2426,7 @@ fn render_programming_dialog(frame: &mut Frame, app: &App) {
     );
 
     let selected_background = Color::Rgb(88, 78, 48);
-    let items = crate::download::ProgrammingOperation::ALL
+    let items = ProgrammingOperation::ALL
         .into_iter()
         .enumerate()
         .map(|(index, operation)| {
@@ -2449,7 +2448,7 @@ fn render_programming_dialog(frame: &mut Frame, app: &App) {
         chunks[2],
     );
 
-    let address_note = if dialog.operation == crate::download::ProgrammingOperation::OverwriteIndividualAddress {
+    let address_note = if dialog.operation == ProgrammingOperation::OverwriteIndividualAddress {
         match &dialog.overwrite_address_input {
             Some(input) => format!("Current IA: [{input}█]  →  Project IA: {}", dialog.desired_address),
             None => "Current IA: press Enter to specify it".into(),
@@ -2503,14 +2502,14 @@ fn render_device_task_menu(frame: &mut Frame, app: &App) {
     frame.render_widget(block, area);
 
     let chunks = Layout::vertical([
-        Constraint::Length(crate::download::DeviceTask::ALL.len() as u16),
+        Constraint::Length(DeviceTask::ALL.len() as u16),
         Constraint::Length(1),
         Constraint::Min(2),
         Constraint::Length(1),
     ])
     .split(inner);
 
-    let items: Vec<ListItem> = crate::download::DeviceTask::ALL
+    let items: Vec<ListItem> = DeviceTask::ALL
         .into_iter()
         .enumerate()
         .map(|(index, task)| {
@@ -2580,12 +2579,7 @@ fn render_interface_menu(frame: &mut Frame, menu: &crate::app::InterfaceMenu, in
     };
     let mut items: Vec<ListItem> =
         vec![row(0, "automatic — the device itself, or the project interface nearest to it".to_owned())];
-    items.extend(
-        menu.found()
-            .iter()
-            .enumerate()
-            .map(|(index, interface)| row(index + 1, crate::download::interface_label(interface))),
-    );
+    items.extend(menu.found().iter().enumerate().map(|(index, interface)| row(index + 1, interface_label(interface))));
 
     if menu.searching() {
         items.push(ListItem::new("  Searching the networks and USB…").style(Style::default().fg(Color::Yellow)));
@@ -2636,7 +2630,7 @@ fn render_unload_confirmation(frame: &mut Frame, app: &App) {
         chunks[0],
     );
 
-    let items: Vec<ListItem> = crate::download::UnloadScope::ALL
+    let items: Vec<ListItem> = UnloadScope::ALL
         .into_iter()
         .map(|scope| {
             let active = scope == selected;
@@ -2653,10 +2647,8 @@ fn render_unload_confirmation(frame: &mut Frame, app: &App) {
     frame.render_widget(List::new(items), chunks[1]);
 
     let effect = match selected {
-        crate::download::UnloadScope::Application => {
-            "Removes application configuration. IA, Security Mode and Tool Key are retained."
-        }
-        crate::download::UnloadScope::All => {
+        UnloadScope::Application => "Removes application configuration. IA, Security Mode and Tool Key are retained.",
+        UnloadScope::All => {
             "Factory reset: IA becomes 15.15.255, Security Mode is disabled, and the commissioned Tool Key is removed (FDSK becomes active)."
         }
     };
@@ -2681,8 +2673,6 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
     // otherwise-empty parts of the modal.
     frame.render_widget(Clear, popup);
     frame.render_widget(Block::default().style(Style::default().bg(Color::Black)), popup);
-
-    use crate::download::DeviceTask;
 
     let operation = match download.operation {
         DeviceOperation::Programming => "Programming",
@@ -2795,7 +2785,15 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
 
         if let Some((device, question)) = &download.question_prompt {
             say(&mut prompt, &question.finding(device), yellow);
-            say(&mut prompt, question.text(), bold);
+
+            // Two ways lead on where the device was found by its serial
+            // number, so the question says which key takes which.
+            let keys = if question.takes_serial_number() {
+                " y: by its programming button, s: by its serial number."
+            } else {
+                ""
+            };
+            say(&mut prompt, &format!("{}{keys}", question.text()), bold);
         }
 
         let history = task_rows.saturating_sub(1 + prompt.len());
@@ -2944,7 +2942,10 @@ fn render_startup_status_popup(frame: &mut Frame, app: &App) {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(format!("{} ", SPINNER[status.spinner % SPINNER.len()]), Style::default().fg(Color::Cyan)),
+            Span::styled(
+                format!("{} ", SPINNER[app.status_spinner() % SPINNER.len()]),
+                Style::default().fg(Color::Cyan),
+            ),
             Span::styled(status.current.clone(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
         ]))
         .alignment(Alignment::Center),
@@ -3221,9 +3222,9 @@ mod layout_tests {
     #[test]
     fn the_interface_chooser_shows_the_search_and_then_what_it_found() {
         use crate::app::InterfaceMenu;
-        use crate::download::InterfaceSearch;
         use std::net::{Ipv4Addr, SocketAddrV4};
         use zweidraehte_client::{FoundInterface, InterfaceAccess};
+        use zweidraehte_editor::interface::InterfaceSearch;
 
         let (tx, rx) = std::sync::mpsc::channel();
 
@@ -3336,7 +3337,7 @@ mod layout_tests {
         assert!(text.contains("RF needs its domain address"));
 
         let deletion = crate::app::TopologyDeletion {
-            action: crate::topology_form::TopologyAction::RemoveArea(2),
+            action: zweidraehte_editor::topology::TopologyAction::RemoveArea(2),
             question: "Delete area 2 and its empty lines?".into(),
         };
         terminal.draw(|frame| render_topology_deletion(frame, &deletion)).expect("the question renders");

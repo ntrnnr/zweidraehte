@@ -11,6 +11,7 @@
 //! Text fields are edited at their end only. The values are short, and a
 //! cursor would buy little for its keys.
 
+use zweidraehte_editor::topology::{TopologyAction, TopologyDefaults};
 use zweidraehte_project::{
     CouplerRoutingPolicy, DomainAddress, IpAssignmentKind, IpDeviceConfiguration, IpDeviceInput, IpLineConfiguration,
     IpServiceSecurity, LineDraft, Medium, ProjectDeviceId, SegmentDraft, SegmentRef, TopologyArea, TopologyLine,
@@ -18,58 +19,15 @@ use zweidraehte_project::{
 };
 use zweidraehte_proto::address::IndividualAddress;
 
-/// One edit of the topology, ready to apply to the source.
+/// What a confirmed form asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TopologyAction {
-    AddArea {
-        number: u8,
-        name: String,
-    },
-    UpdateArea {
-        number: u8,
-        new_number: u8,
-        name: String,
-    },
-    RemoveArea(u8),
-    AddLine {
-        area: u8,
-        draft: LineDraft,
-    },
-    UpdateLine {
-        area: u8,
-        line: u8,
-        draft: LineDraft,
-    },
-    RemoveLine {
-        area: u8,
-        line: u8,
-    },
+pub enum FormEdit {
+    Topology(TopologyAction),
     /// A new sub-segment; its coupler is chosen from the catalogue next.
-    AddSegment {
+    NewSegment {
         area: u8,
         line: u8,
         draft: SegmentDraft,
-    },
-    UpdateSegment {
-        at: SegmentRef,
-        draft: SegmentDraft,
-    },
-    /// Delete a sub-segment and its coupler, which goes with it.
-    RemoveSegment {
-        at: SegmentRef,
-        coupler: ProjectDeviceId,
-    },
-    MoveDevice {
-        device: ProjectDeviceId,
-        address: IndividualAddress,
-        segment: u8,
-    },
-    RemoveDevice(ProjectDeviceId),
-    /// A device's coupler routing and KNX/IP values.
-    DeviceSettings {
-        device: ProjectDeviceId,
-        routing: Option<CouplerRoutingPolicy>,
-        ip: Option<IpDeviceConfiguration>,
     },
 }
 
@@ -186,26 +144,6 @@ fn joined<T: std::fmt::Display>(values: impl IntoIterator<Item = T>) -> String {
 
 fn ipv4(value: Option<[u8; 4]>) -> String {
     value.map_or_else(String::new, |octets| std::net::Ipv4Addr::from(octets).to_string())
-}
-
-/// What a form proposes where the operator does not care to choose, as a
-/// KNX tool does: a domain address for each medium that has one, and the
-/// KNX/IP line values. Every proposal can be changed in the form.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TopologyDefaults {
-    pub domains: Vec<(Medium, DomainAddress)>,
-    /// The project and installation of a new KNX/IP line: another KNX/IP
-    /// line's, or the specification's default 0.0.
-    pub ip: Option<IpLineConfiguration>,
-}
-
-impl TopologyDefaults {
-    fn domain(&self, medium: Medium) -> String {
-        self.domains
-            .iter()
-            .find(|(candidate, _)| *candidate == medium)
-            .map_or_else(String::new, |(_, domain)| domain.to_string())
-    }
 }
 
 /// An open topology form.
@@ -472,19 +410,19 @@ impl TopologyForm {
     }
 
     /// The edit the form asks for, or why its values are not one.
-    pub fn confirm(&self) -> Result<TopologyAction, String> {
+    pub fn confirm(&self) -> Result<FormEdit, String> {
         let number = |label: &str| -> Result<u8, String> {
             self.text(FieldKey::Number).parse::<u8>().map_err(|_| format!("the {label} number is a number 0..255"))
         };
         let name = self.text(FieldKey::Name).to_owned();
 
-        match &self.kind {
+        let action = match &self.kind {
             FormKind::Area { existing } => {
                 let number = number("area")?;
-                Ok(match existing {
+                match existing {
                     None => TopologyAction::AddArea { number, name },
                     Some(existing) => TopologyAction::UpdateArea { number: *existing, new_number: number, name },
-                })
+                }
             }
             FormKind::Line { area, existing } => {
                 let medium = self.medium();
@@ -522,32 +460,34 @@ impl TopologyForm {
 
                 let draft = LineDraft { number: number("line")?, name, medium, domain: self.domain(medium)?, ip };
 
-                Ok(match existing {
+                match existing {
                     None => TopologyAction::AddLine { area: *area, draft },
                     Some(line) => TopologyAction::UpdateLine { area: *area, line: *line, draft },
-                })
+                }
             }
             FormKind::Segment { area, line, existing } => {
                 let medium = self.medium();
                 let draft = SegmentDraft { number: number("segment")?, name, medium, domain: self.domain(medium)? };
 
-                Ok(match existing {
-                    None => TopologyAction::AddSegment { area: *area, line: *line, draft },
+                match existing {
+                    None => return Ok(FormEdit::NewSegment { area: *area, line: *line, draft }),
                     Some(segment) => TopologyAction::UpdateSegment {
                         at: SegmentRef { area: *area, line: *line, segment: *segment },
                         draft,
                     },
-                })
+                }
             }
             FormKind::Move { device } => {
-                let address = crate::download::parse_individual_address(self.text(FieldKey::Address))
-                    .ok_or_else(|| "the address is written area.line.device".to_owned())?;
+                let address = self
+                    .text(FieldKey::Address)
+                    .parse::<IndividualAddress>()
+                    .map_err(|_| "the address is written area.line.device".to_owned())?;
                 let segment = self
                     .text(FieldKey::Segment)
                     .parse::<u8>()
                     .map_err(|_| "the segment is a number 0..255".to_owned())?;
 
-                Ok(TopologyAction::MoveDevice { device: device.clone(), address, segment })
+                TopologyAction::MoveDevice { device: device.clone(), address, segment }
             }
             FormKind::DeviceSettings { device, address, ip_line } => {
                 let routing = (address.device() == 0).then(|| match self.chosen(FieldKey::Routing) {
@@ -561,12 +501,14 @@ impl TopologyForm {
                     None => None,
                 };
 
-                Ok(TopologyAction::DeviceSettings { device: device.clone(), routing, ip })
+                TopologyAction::DeviceSettings { device: device.clone(), routing, ip }
             }
-        }
+        };
+
+        Ok(FormEdit::Topology(action))
     }
 
-    fn domain(&self, medium: Medium) -> Result<Option<zweidraehte_project::DomainAddress>, String> {
+    fn domain(&self, medium: Medium) -> Result<Option<DomainAddress>, String> {
         let value = (medium != Medium::Tp1).then(|| self.text(FieldKey::Domain));
         zweidraehte_project::parse_domain(medium, value).map_err(|error| error.to_string())
     }
@@ -607,10 +549,7 @@ impl TopologyForm {
             friendly_name: (!friendly_name.is_empty()).then(|| friendly_name.to_owned()),
             additional_addresses: list(FieldKey::AdditionalAddresses)
                 .into_iter()
-                .map(|item| {
-                    crate::download::parse_individual_address(item)
-                        .ok_or_else(|| format!("`{item}` is no individual address"))
-                })
+                .map(|item| item.parse::<IndividualAddress>().map_err(|_| format!("`{item}` is no individual address")))
                 .collect::<Result<_, _>>()?,
             device_management: security(FieldKey::IpDeviceManagement),
             tunnelling: security(FieldKey::IpTunnelling),
@@ -737,7 +676,7 @@ mod tests {
 
         assert_eq!(
             form.confirm(),
-            Ok(TopologyAction::AddLine {
+            Ok(FormEdit::Topology(TopologyAction::AddLine {
                 area: 1,
                 draft: LineDraft {
                     number: 3,
@@ -746,7 +685,7 @@ mod tests {
                     domain: Some(DomainAddress::Rf([0, 0xFA, 1, 2, 3, 4])),
                     ip: None,
                 },
-            })
+            }))
         );
 
         focus(&mut form, FieldKey::Medium);
@@ -757,7 +696,9 @@ mod tests {
 
         set(&mut form, FieldKey::Domain, "224.0.23.12");
 
-        let Ok(TopologyAction::AddLine { draft, .. }) = form.confirm() else { panic!("an IP line with the proposals") };
+        let Ok(FormEdit::Topology(TopologyAction::AddLine { draft, .. })) = form.confirm() else {
+            panic!("an IP line with the proposals")
+        };
 
         assert_eq!(draft.ip.map(|ip| ip.project_installation_id), ProjectInstallationId::new(0, 0));
 
@@ -768,7 +709,9 @@ mod tests {
 
         set(&mut form, FieldKey::ProjectInstallation, "42.3");
 
-        let Ok(TopologyAction::AddLine { draft, .. }) = form.confirm() else { panic!("an IP line") };
+        let Ok(FormEdit::Topology(TopologyAction::AddLine { draft, .. })) = form.confirm() else {
+            panic!("an IP line")
+        };
 
         assert_eq!(draft.ip.map(|ip| ip.project_installation_id), ProjectInstallationId::new(42, 3));
     }
@@ -812,11 +755,11 @@ mod tests {
 
         assert_eq!(
             form.confirm(),
-            Ok(TopologyAction::DeviceSettings {
+            Ok(FormEdit::Topology(TopologyAction::DeviceSettings {
                 device: device.clone(),
                 routing: Some(CouplerRoutingPolicy::Filter),
                 ip: None
-            })
+            }))
         );
 
         focus(&mut form, FieldKey::IpAssignment);
@@ -831,7 +774,9 @@ mod tests {
         set(&mut form, FieldKey::FriendlyName, "Bench router");
         set(&mut form, FieldKey::AdditionalAddresses, "1.1.250, 1.1.251");
 
-        let Ok(TopologyAction::DeviceSettings { ip: Some(ip), .. }) = form.confirm() else { panic!("IP values") };
+        let Ok(FormEdit::Topology(TopologyAction::DeviceSettings { ip: Some(ip), .. })) = form.confirm() else {
+            panic!("IP values")
+        };
 
         assert_eq!(ip.additional_individual_addresses.len(), 2);
         assert_eq!(ip.multicast_ttl, 16);
@@ -848,7 +793,11 @@ mod tests {
 
         assert_eq!(
             form.confirm(),
-            Ok(TopologyAction::MoveDevice { device, address: IndividualAddress::new(1, 2, 3), segment: 0 })
+            Ok(FormEdit::Topology(TopologyAction::MoveDevice {
+                device,
+                address: IndividualAddress::new(1, 2, 3),
+                segment: 0
+            }))
         );
 
         set(&mut form, FieldKey::Address, "1.2");

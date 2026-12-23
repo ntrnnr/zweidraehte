@@ -1,8 +1,7 @@
 target/
 out/
 .claude/
-project/
-!crates/zweidraehte-client/src/project/
+/project/
 
 *.log
 .DS_Store

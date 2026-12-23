@@ -2894,13 +2894,11 @@ dependencies = [
 name = "knxproj-tui"
 version = "0.1.0"
 dependencies = [
- "base64",
  "clap",
  "crossterm 0.28.1",
  "dialoguer",
  "image",
  "log",
- "quick-xml",
  "ratatui",
  "ratatui-image",
  "simplelog",
@@ -2911,6 +2909,7 @@ dependencies = [
  "zweidraehte-client",
  "zweidraehte-commissioning",
  "zweidraehte-download",
+ "zweidraehte-editor",
  "zweidraehte-ets-files",
  "zweidraehte-project",
  "zweidraehte-proto",
@@ -7096,6 +7095,22 @@ dependencies = [
  "zweidraehte-project",
  "zweidraehte-proto",
  "zweidraehte-util",
+]
+
+[[package]]
+name = "zweidraehte-editor"
+version = "0.1.0"
+dependencies = [
+ "quick-xml",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "zweidraehte-client",
+ "zweidraehte-commissioning",
+ "zweidraehte-download",
+ "zweidraehte-ets-files",
+ "zweidraehte-project",
+ "zweidraehte-proto",
 ]
 
 [[package]]

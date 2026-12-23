@@ -1,14 +1,17 @@
 //! Show the download builder's image of the edited device, with parameter
-//! labels projected onto it. The editor owns labels and clipping; ETS
-//! evaluation owns parameter geometry, and the builder owns placement.
+//! labels projected onto it. The editor owns labels and clipping;
+//! the product's evaluation owns parameter geometry, and the builder owns
+//! placement.
 //!
 //! Beside the image the device should hold, the view shows the one the
 //! project has on record from the device's last download, where it has
 //! one: each byte's recorded value, and whether a download would change
 //! it. That is what a partial download writes.
 
+use std::path::Path;
+
 use super::ProductEditor;
-use crate::app::ProjectContext;
+use crate::error_message;
 use zweidraehte_commissioning::{DownloadBuild, MaterializedDevice, product_object_flags};
 use zweidraehte_download::provider::ProgramSegment;
 use zweidraehte_download::provider::{
@@ -20,21 +23,28 @@ use zweidraehte_download::{AddressSpace, Image, ResourceLocation};
 use zweidraehte_ets_files::product::ParameterLocation;
 use zweidraehte_ets_files::runtime::configuration::ObjectSetting;
 use zweidraehte_ets_files::schema::ModuleDef;
-use zweidraehte_project::{MutableProjectState, ProjectDeviceId};
+use zweidraehte_project::{MutableProjectState, ProjectDevice, ProjectDeviceId, ProjectStore};
+
+/// The project device a product's previews belong to.
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewContext<'a> {
+    pub project_path: &'a Path,
+    pub device: &'a ProjectDevice,
+}
 
 /// The editor's device and the project facts its previews consult.
-pub(in crate::app) struct PreviewTarget {
-    pub(in crate::app) device: MaterializedDevice,
-    pub(in crate::app) id: ProjectDeviceId,
-    pub(in crate::app) state: Option<MutableProjectState>,
+pub(super) struct PreviewTarget {
+    pub(super) device: MaterializedDevice,
+    pub(super) id: ProjectDeviceId,
+    pub(super) state: Option<MutableProjectState>,
     /// The image the project has on record from the device's last
     /// download; `None` without a record, or where its files are not the
     /// ones the record names.
-    pub(in crate::app) recorded: Option<Image>,
+    pub(super) recorded: Option<Image>,
 }
 
 #[derive(Debug)]
-pub(in crate::app) struct ConfigurationPreview {
+pub(super) struct ConfigurationPreview {
     build: DownloadBuild,
     annotations: ParameterAnnotations,
     recorded: Option<Image>,
@@ -112,7 +122,7 @@ impl MemorySegment {
     }
 
     /// Lay what `image` records over this segment's bytes.
-    pub(in crate::app) fn record(&mut self, image: &Image) {
+    pub(super) fn record(&mut self, image: &Image) {
         self.recorded = vec![0; self.data.len()];
         self.recorded_mask = vec![0; self.data.len()];
 
@@ -144,7 +154,7 @@ impl MemorySegment {
 }
 
 /// Human-readable name of the address space `location` lies in.
-pub(in crate::app) fn image_space_label(location: &ResourceLocation) -> String {
+pub(super) fn image_space_label(location: &ResourceLocation) -> String {
     let object = location.object();
     let property = location.property_id();
 
@@ -171,7 +181,6 @@ pub(in crate::app) fn image_space_label(location: &ResourceLocation) -> String {
 
 /// Annotation for a memory region occupied by a parameter.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Fields reserved for future use (click-to-navigate)
 pub struct MemoryAnnotation {
     /// Byte offset within the segment
     pub offset: u32,
@@ -189,7 +198,7 @@ pub struct MemoryAnnotation {
 pub(super) struct ParameterAnnotations(Vec<(ResourceLocation, MemoryAnnotation)>);
 
 impl ParameterAnnotations {
-    pub(in crate::app) fn new(parameters: &[(ParameterLocation, String)], segments: &[ProgramSegment]) -> Self {
+    pub(super) fn new(parameters: &[(ParameterLocation, String)], segments: &[ProgramSegment]) -> Self {
         Self(
             parameters
                 .iter()
@@ -215,7 +224,7 @@ impl ParameterAnnotations {
         )
     }
 
-    pub(in crate::app) fn for_region(&self, location: &ResourceLocation, length: u32) -> Vec<MemoryAnnotation> {
+    pub(super) fn for_region(&self, location: &ResourceLocation, length: u32) -> Vec<MemoryAnnotation> {
         let start = u64::from(location.start()) * 8;
         let end = start + u64::from(length) * 8;
         let mut annotations: Vec<_> = self
@@ -252,7 +261,7 @@ impl ParameterAnnotations {
 }
 
 impl MemorySegment {
-    pub(in crate::app) fn rebuild_annotation_index(&mut self) {
+    pub(super) fn rebuild_annotation_index(&mut self) {
         self.annotation_index = vec![u32::MAX; self.data.len()];
         for (index, annotation) in self.annotations.iter().enumerate() {
             let start = annotation.offset as usize;
@@ -269,8 +278,8 @@ impl MemorySegment {
 
 impl ProductEditor {
     /// Rebuild memory segments from the builder's full-download image.
-    pub(in crate::app) fn rebuild_memory_segments(&mut self, context: Option<&ProjectContext>) -> Option<String> {
-        self.memory_dirty = false;
+    pub(super) fn rebuild_memory_segments(&mut self, context: Option<PreviewContext<'_>>) {
+        self.memory_stale = false;
         self.view.memory_segments.clear();
         self.view.memory_message = None;
         self.view.memory_recorded = false;
@@ -278,10 +287,9 @@ impl ProductEditor {
         let preview = match self.configuration_preview(context) {
             Ok(preview) => preview,
             Err(error) => {
-                let message = format!("Cannot build configuration preview: {error}");
-                self.view.memory_message = Some(message.clone());
+                self.view.memory_message = Some(format!("Cannot build configuration preview: {error}"));
 
-                return Some(message);
+                return;
             }
         };
 
@@ -328,13 +336,11 @@ impl ProductEditor {
         for segment in &mut self.view.memory_segments {
             segment.rebuild_annotation_index();
         }
-
-        None
     }
 
     /// Materialize the editor's device as a download from its project would,
     /// with the project identity and durable state every preview consults.
-    pub(in crate::app) fn preview_target(&self, context: Option<&ProjectContext>) -> Result<PreviewTarget, String> {
+    pub(super) fn preview_target(&self, context: Option<PreviewContext<'_>>) -> Result<PreviewTarget, String> {
         let object_settings: Vec<_> = self
             .view
             .object_flag_overrides
@@ -342,8 +348,7 @@ impl ProductEditor {
             .map(|(&com_object, &flags)| ObjectSetting { com_object, flags: product_object_flags(flags) })
             .collect();
 
-        let authored_device = context
-            .and_then(|context| context.authored.as_ref().and_then(|project| project.devices.get(&context.device)));
+        let authored_device = context.map(|context| context.device);
         let address = authored_device
             .map_or_else(|| zweidraehte_proto::address::IndividualAddress::new(1, 1, 1), |device| device.address);
         let serial_number = authored_device.and_then(|device| device.serial);
@@ -390,12 +395,12 @@ impl ProductEditor {
         // product has no project, hence no deployment evidence to consult.
         let id = context.map_or_else(
             || ProjectDeviceId::new("standalone-product").expect("literal is an identifier"),
-            |context| context.device.clone(),
+            |context| context.device.id.clone(),
         );
 
-        let (state, recorded) = match context.filter(|context| context.authored.is_some()) {
+        let (state, recorded) = match context {
             Some(context) => {
-                let store = zweidraehte_project::ProjectStore::open(&context.path)
+                let store = ProjectStore::open(context.project_path)
                     .map_err(|error| format!("opening project state: {error}"))?;
                 let state = store.state().cloned();
 
@@ -422,9 +427,9 @@ impl ProductEditor {
         Ok(PreviewTarget { device, id, state, recorded })
     }
 
-    pub(in crate::app) fn configuration_preview(
+    pub(super) fn configuration_preview(
         &self,
-        context: Option<&ProjectContext>,
+        context: Option<PreviewContext<'_>>,
     ) -> Result<ConfigurationPreview, String> {
         let PreviewTarget { device, id, state, recorded } = self.preview_target(context)?;
         let parameters = device
@@ -452,7 +457,7 @@ impl ProductEditor {
                 (location.clone(), name)
             })
             .collect::<Vec<(ParameterLocation, String)>>();
-        let build = device.download_build(&id, state.as_ref()).map_err(|error| crate::error_message(&error))?;
+        let build = device.download_build(&id, state.as_ref()).map_err(|error| error_message(&error))?;
         let segments: Vec<ProgramSegment> =
             build.device.applications.iter().flat_map(|application| application.segments.clone()).collect();
 
@@ -464,7 +469,7 @@ impl ProductEditor {
     /// Build a display label for a module instance.
     /// Tries to find a channel number or similar identifier from the module arguments.
     /// Falls back to the module definition name if no identifier is found.
-    pub(in crate::app) fn build_module_instance_label(
+    pub(super) fn build_module_instance_label(
         &self,
         expanded: &zweidraehte_ets_files::runtime::model::ExpandedModule,
         module_def: &ModuleDef,

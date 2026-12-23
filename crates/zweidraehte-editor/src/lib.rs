@@ -1,0 +1,27 @@
+//! Edit and program an authored KNX project, for any front end.
+//!
+//! This crate holds what every editor of a project needs and no front end
+//! should have to write again: the draft with undo and redo, the products of
+//! the open devices with their derived views, the calculation of the programming status, and the
+//! operations that reach the bus. A front end keeps what belongs to its
+//! screen: selection, scrolling, dialogs and half-typed input.
+//!
+//! Nothing here depends on a terminal or on a graphical toolkit. Pictures
+//! are handed out as the bytes of their files, and an operation that needs
+//! an answer from the operator says so in a typed question.
+
+pub mod catalog;
+pub mod document;
+mod error;
+pub mod interface;
+pub mod keys;
+pub mod product;
+pub mod project;
+pub mod status;
+pub mod topology;
+pub mod worker;
+
+pub use document::{DeviceSettings, PreparedProduct, ProductDocument};
+pub use error::{Error, Result, error_message};
+pub use product::{ProductEditor, ProductView};
+pub use project::ProjectEditor;

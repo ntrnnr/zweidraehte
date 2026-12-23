@@ -18,13 +18,11 @@ ratatui-image = { version = "10.0", default-features = false, features = ["cross
 image = { version = "0.25", optional = true }
 
 clap = { workspace = true }
-base64 = { workspace = true }
 log = { workspace = true }
 simplelog = "0.12"
 # Status generation and programming use the same cached current Master Data
 # resolver as knx-loader. It reads the versioned cache before any download.
 zweidraehte-client = { version = "0.1.0", path = "../../crates/zweidraehte-client", features = ["cli", "javascript", "master-data-download"] }
-tokio = { version = "1.53.1", features = ["rt", "macros", "sync"] }
 zweidraehte-project = { version = "0.1.0", path = "../../crates/zweidraehte-project", features = ["keyring"] }
 zweidraehte-proto = { version = "0.1.0", path = "../../crates/zweidraehte-proto" }
 dialoguer = { version = "0.12", default-features = false }
@@ -32,6 +30,10 @@ toml_edit = "=0.25.11"
 zweidraehte-ets-files = { version = "0.1.0", path = "../../crates/zweidraehte-ets-files", features = ["signing"] }
 unicode-width = "0.2.2"
 tempfile = "=3.25.0"
-zweidraehte-download = { version = "0.1.0", path = "../../crates/zweidraehte-download" }
-quick-xml.workspace = true
 zweidraehte-commissioning = { version = "0.1.0", path = "../../crates/zweidraehte-commissioning", features = ["cli"] }
+zweidraehte-editor = { version = "0.1.0", path = "../../crates/zweidraehte-editor" }
+
+[dev-dependencies]
+tokio = { version = "1.53.1", features = ["sync"] }
+zweidraehte-download = { path = "../../crates/zweidraehte-download" }
+zweidraehte-editor = { path = "../../crates/zweidraehte-editor", features = ["test-fixtures"] }
