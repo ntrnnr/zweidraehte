@@ -6,7 +6,7 @@ declaration = _{ language_decl | group_range_decl | ga_decl | net_decl | space_d
 
 group_range_decl = { kw_group_range ~ group_range ~ quoted_string }
 ga_decl = { kw_ga ~ identifier ~ "=" ~ group_address }
-net_decl = { kw_net ~ identifier ~ ":" ~ dpt ~ "{" ~ name_decl? ~ description_decl? ~ comment_decl? ~ security_decl ~ "}" }
+net_decl = { kw_net ~ identifier ~ (":" ~ dpt)? ~ "{" ~ name_decl? ~ description_decl? ~ comment_decl? ~ security_decl ~ "}" }
 name_decl = { kw_name ~ quoted_string }
 description_decl = { kw_description ~ quoted_string }
 comment_decl = { kw_comment ~ quoted_string }

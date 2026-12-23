@@ -794,8 +794,12 @@ pub struct Net {
     /// material or rewrite memberships.
     pub labels: Labels,
     pub address: GroupAddress,
-    /// Canonical main/sub DPT spelling, for example `1.001`.
-    pub dpt: String,
+    /// Canonical main/sub DPT spelling, for example `1.001`. `None` where
+    /// the project does not say: nothing on the bus needs it, it only lets
+    /// a check compare the net with the objects on it.
+    pub dpt: Option<String>,
+    pub(crate) id_span: SourceSpan,
+    pub(crate) dpt_span: Option<SourceSpan>,
     pub security: NetSecurityPolicy,
     /// Exact policy token, retained so an editor can change security without
     /// normalising the declaration or discarding its comments.
@@ -803,6 +807,7 @@ pub struct Net {
     pub(crate) attributes: AttributeSpans,
     /// The net's `ga` declaration.
     pub(crate) address_decl_span: SourceSpan,
+    pub(crate) address_span: SourceSpan,
     pub span: SourceSpan,
 }
 

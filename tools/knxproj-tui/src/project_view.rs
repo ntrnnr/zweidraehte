@@ -148,7 +148,12 @@ impl ProjectNavigation {
 
                 ProjectNetRow {
                     id: net.id.clone(),
-                    label: format!("{}  {identity}  {}  {:?}  ({member_count})", net.address, net.dpt, net.security),
+                    label: format!(
+                        "{}  {identity}  {}  {:?}  ({member_count})",
+                        net.address,
+                        net.dpt.as_deref().unwrap_or("no DPT"),
+                        net.security
+                    ),
                 }
             })
             .collect();
@@ -363,7 +368,13 @@ impl ProjectOverview {
 
                 let identity =
                     net.labels.name.as_ref().map_or_else(|| net.id.to_string(), |name| format!("{name} [{}]", net.id));
-                format!("{identity}  {}  {}  {:?}  [{}]", net.address, net.dpt, net.security, members.join(", "))
+                format!(
+                    "{identity}  {}  {}  {:?}  [{}]",
+                    net.address,
+                    net.dpt.as_deref().unwrap_or("no DPT"),
+                    net.security,
+                    members.join(", ")
+                )
             })
             .collect();
 

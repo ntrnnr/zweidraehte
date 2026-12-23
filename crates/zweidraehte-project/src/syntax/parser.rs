@@ -42,7 +42,7 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
     let mut parsed = ProjectParser::parse(Rule::project, &source).map_err(pest_error)?;
     let project = parsed.next().expect("successful parse yields the project rule");
 
-    let mut group_addresses = BTreeMap::<NetId, (GroupAddress, SourceSpan)>::new();
+    let mut group_addresses = BTreeMap::<NetId, GroupAddressDeclaration>::new();
     let mut raw_nets = BTreeMap::<NetId, RawNet>::new();
     let mut devices = BTreeMap::new();
     let mut external_senders = BTreeMap::new();
@@ -87,8 +87,10 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
             }
             Rule::space_decl => parse_space(declaration, None, &mut spaces, &source)?,
             Rule::ga_decl => {
-                let (id, address, declaration_span) = parse_group_address_declaration(declaration, &source)?;
-                if group_addresses.insert(id.clone(), (address, declaration_span)).is_some() {
+                let (id, declared) = parse_group_address_declaration(declaration, &source)?;
+                let declaration_span = declared.span;
+
+                if group_addresses.insert(id.clone(), declared).is_some() {
                     return Err(error_at(
                         &source,
                         declaration_span,
@@ -130,27 +132,30 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
 
     let mut nets = BTreeMap::new();
     for (id, raw) in raw_nets {
-        let Some((address, address_decl_span)) = group_addresses.remove(&id) else {
+        let Some(declared) = group_addresses.remove(&id) else {
             return Err(error_at(&source, raw.span, format!("net `{id}` has no matching `ga` declaration")));
         };
 
         nets.insert(id.clone(), Net {
             id,
             labels: raw.labels,
-            address,
+            address: declared.address,
             dpt: raw.dpt,
+            id_span: raw.id_span,
+            dpt_span: raw.dpt_span,
             security: raw.security,
             security_span: raw.security_span,
             attributes: raw.attributes,
-            address_decl_span,
+            address_decl_span: declared.span,
+            address_span: declared.address_span,
             span: raw.span,
         });
     }
 
-    if let Some((id, (_, declaration_span))) = group_addresses.into_iter().next() {
+    if let Some((id, declared)) = group_addresses.into_iter().next() {
         return Err(error_at(
             &source,
-            declaration_span,
+            declared.span,
             format!("group address `{id}` has no matching `net` declaration"),
         ));
     }
@@ -174,32 +179,47 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
 struct RawNet {
     id: NetId,
     labels: Labels,
-    dpt: String,
+    dpt: Option<String>,
+    id_span: SourceSpan,
+    dpt_span: Option<SourceSpan>,
     security: NetSecurityPolicy,
     security_span: SourceSpan,
     attributes: AttributeSpans,
     span: SourceSpan,
 }
 
+/// One `ga` declaration: the address of the net it names.
+struct GroupAddressDeclaration {
+    address: GroupAddress,
+    address_span: SourceSpan,
+    span: SourceSpan,
+}
+
 fn parse_group_address_declaration(
     pair: Pair<'_, Rule>,
     source: &str,
-) -> Result<(NetId, GroupAddress, SourceSpan), ParseError> {
+) -> Result<(NetId, GroupAddressDeclaration), ParseError> {
     let declaration_span = span(&pair);
     let mut fields = meaningful(pair);
     let id = NetId::new(required_text(fields.next(), Rule::identifier))
         .expect("the grammar's identifier rule is the net-id rule");
-    let address = parse_group_address(fields.next().expect("grammar supplies group address"), source)?;
-    Ok((id, address, declaration_span))
+    let address = fields.next().expect("grammar supplies group address");
+    let address_span = span(&address);
+    let address = parse_group_address(address, source)?;
+
+    Ok((id, GroupAddressDeclaration { address, address_span, span: declaration_span }))
 }
 
 fn parse_net(pair: Pair<'_, Rule>, source: &str) -> Result<RawNet, ParseError> {
     let declaration_span = span(&pair);
-    let mut fields = meaningful(pair);
-    let id = NetId::new(required_text(fields.next(), Rule::identifier))
-        .expect("the grammar's identifier rule is the net-id rule");
-    let dpt_pair = fields.next().expect("grammar supplies DPT");
-    let dpt = canonical_dpt(dpt_pair.as_str(), span(&dpt_pair), source)?;
+    let mut fields = meaningful(pair).peekable();
+    let id_pair = fields.next().expect("grammar supplies the net's identifier");
+    let id_span = span(&id_pair);
+    let id = NetId::new(id_pair.as_str()).expect("the grammar's identifier rule is the net-id rule");
+
+    let dpt_pair = fields.next_if(|field| field.as_rule() == Rule::dpt);
+    let dpt_span = dpt_pair.as_ref().map(span);
+    let dpt = dpt_pair.map(|pair| canonical_dpt(pair.as_str(), span(&pair), source)).transpose()?;
 
     let mut body = Attributes::default();
     let security = loop {
@@ -223,7 +243,7 @@ fn parse_net(pair: Pair<'_, Rule>, source: &str) -> Result<RawNet, ParseError> {
         other => return Err(error_at(source, span(&policy_pair), format!("unknown security policy `{other}`"))),
     };
     let Attributes { labels, spans: attributes, .. } = body;
-    Ok(RawNet { id, labels, dpt, security, security_span, attributes, span: declaration_span })
+    Ok(RawNet { id, labels, dpt, id_span, dpt_span, security, security_span, attributes, span: declaration_span })
 }
 
 // ================================================================================

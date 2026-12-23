@@ -482,6 +482,7 @@ impl ProjectEditor {
                 address_to_id.insert(net.address, net.id.clone());
                 nets.insert(net.id.clone(), DraftNet {
                     id: net.id.clone(),
+                    labels: net.labels.clone(),
                     address: net.address,
                     dpt: net.dpt.clone(),
                     security: net.security,
@@ -519,11 +520,12 @@ impl ProjectEditor {
                 address_to_id.insert(address, id.clone());
                 nets.entry(id.clone()).or_insert_with(|| DraftNet {
                     id: id.clone(),
+                    labels: Default::default(),
                     address,
-                    dpt: rows.get(&number).map_or_else(
+                    dpt: Some(rows.get(&number).map_or_else(
                         || "1.001".into(),
                         |object| project_dpt(object.datapoint_type.as_deref().unwrap_or_default(), &object.object_size),
-                    ),
+                    )),
                     security: NetSecurityPolicy::Automatic,
                 });
                 memberships.push(ObjectMembership {

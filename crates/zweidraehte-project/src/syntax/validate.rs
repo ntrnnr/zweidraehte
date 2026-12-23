@@ -527,6 +527,19 @@ impl AuthoredProject {
             }
         }
 
+        // A group address is one group on the bus, whatever nets the project
+        // makes of it. Two would hold two keys and two policies for it.
+        let mut group_addresses = BTreeMap::new();
+        for net in self.nets.values() {
+            if let Some(previous) = group_addresses.insert(net.address, &net.id) {
+                error(
+                    &mut diagnostics,
+                    net.address_span,
+                    format!("nets `{previous}` and `{}` both use {}", net.id, net.address),
+                );
+            }
+        }
+
         for sender in self.external_senders.values() {
             if sender.nets.is_empty() {
                 warning(

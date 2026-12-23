@@ -1782,11 +1782,11 @@ impl App {
                                 && let Some(entry) = project.nets.get(&net)
                             {
                                 self.navigation.status_message = Some(format!(
-                                    "Net {}{}: {}, DPT {}, {:?}",
+                                    "Net {}{}: {}, {}, {:?}",
                                     entry.id,
                                     entry.labels.name.as_ref().map_or_else(String::new, |name| format!(" ({name})")),
                                     entry.address,
-                                    entry.dpt,
+                                    entry.dpt.as_ref().map_or_else(|| "no DPT".to_owned(), |dpt| format!("DPT {dpt}")),
                                     entry.security
                                 ));
                             }
@@ -4817,7 +4817,10 @@ mod project_editor_tests {
 
         app.product.set_parameter(&mut app.navigation, "M-00FA_A-1_P-1_R-1", ParameterValue::Integer(42));
         let draft = app.project.draft(app.product_view()).expect("draft uses evaluated product");
-        assert_eq!(draft.nets[&NetId::new("ga_7_1_1").expect("literal is an identifier")].dpt, "5.010");
+        assert_eq!(
+            draft.nets[&NetId::new("ga_7_1_1").expect("literal is an identifier")].dpt.as_deref(),
+            Some("5.010")
+        );
 
         app.navigation.current_tab = MainTab::CommObjects;
         app.ensure_tab_data();

@@ -731,8 +731,9 @@ field is optional: `communication`, `read`, `write`, `transmit`, `update`,
 An object with memberships needs exactly one primary. Effective `T`, `R`, or
 `I` without one is rejected. `I` without `U`, and traffic flags with `C =
 false`, are warnings. All memberships of one object must resolve to one Data
-Secure protection mode because PID 61 is per object. Net DPTs are checked
-against the effective product DPT and payload width.
+Secure protection mode because PID 61 is per object. A net's DPT is
+checked against the effective product DPT and payload width. A net may leave
+it out (`net kitchen_switch { security automatic }`), and is not checked then.
 
 Security policies are `plain`, `automatic`, `authentication`, and
 `authentication_confidentiality`. `automatic` becomes authentication plus

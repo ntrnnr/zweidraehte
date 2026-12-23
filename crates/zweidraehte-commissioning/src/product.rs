@@ -309,7 +309,12 @@ impl ProjectProduct {
 
             for membership in &authored.memberships {
                 let net = &project.nets[&membership.net];
-                check_dpt(&net.dpt, object.datapoint_type.as_deref(), object.object_type).map_err(|reason| {
+
+                // TODO: objects of different sizes on a net without a DPT go
+                // unnoticed, as each object is checked against the net only.
+                let Some(dpt) = &net.dpt else { continue };
+
+                check_dpt(dpt, object.datapoint_type.as_deref(), object.object_type).map_err(|reason| {
                     Error::InvalidProject(ErrorDetail::new(format!(
                         "device `{}`, object {}, net `{}`: {reason}",
                         project_device.id, object.number, net.id

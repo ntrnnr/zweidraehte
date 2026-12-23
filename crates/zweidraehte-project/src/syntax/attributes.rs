@@ -92,7 +92,7 @@ impl AttributeEdit {
                     let declaration = format!("{keyword} {value}");
 
                     match (preceding, self.first_item) {
-                        (Some(preceding), _) => replacements.push(insert_after(source, preceding, &declaration)),
+                        (Some(preceding), _) => replacements.push(insert_after(source, preceding, &[declaration])),
                         (None, Some(first)) => replacements.push(insert_before(source, first, &declaration)),
                         (None, None) => added_to_empty_body.push_str(&format!("{prefix}{declaration}\n")),
                     }
@@ -132,15 +132,22 @@ pub(super) fn label_declarations(labels: &Labels) -> Vec<String> {
         .collect()
 }
 
-/// On a line of its own under `item` where `item` is alone on its line,
+/// Each on a line of its own under `item` where `item` is alone on its line,
 /// behind it where the two share the line with something else.
-fn insert_after(source: &str, item: SourceSpan, declaration: &str) -> (SourceSpan, String) {
+pub(super) fn insert_after(source: &str, item: SourceSpan, declarations: &[String]) -> (SourceSpan, String) {
     let rest = source[item.end..line_end(source, item.end)].trim();
     let alone = rest.is_empty() || rest.starts_with('#') || rest.starts_with("//");
 
     let (at, text) = match declaration_indent(source, item) {
-        Some((_, prefix)) if alone => (line_end(source, item.end), format!("{prefix}{declaration}\n")),
-        _ => (item.end, format!(" {declaration}")),
+        Some((_, prefix)) if alone => {
+            let at = line_end(source, item.end);
+            // The last line of a source need not end in a line break.
+            let newline = if source[..at].ends_with('\n') { "" } else { "\n" };
+            let lines: String = declarations.iter().map(|declaration| format!("{prefix}{declaration}\n")).collect();
+
+            (at, format!("{newline}{lines}"))
+        }
+        _ => (item.end, declarations.iter().map(|declaration| format!(" {declaration}")).collect()),
     };
 
     (SourceSpan { start: at, end: at }, text)

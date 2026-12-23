@@ -4,6 +4,7 @@ mod attributes;
 mod parser;
 mod render;
 mod render_building;
+mod render_net;
 mod render_topology;
 mod validate;
 

@@ -19,9 +19,10 @@
 use zweidraehte_proto::address::IndividualAddress;
 
 use super::render::{
-    DeviceKeyword, ProjectDeviceDraft, RenderError, append_block, declaration_indent, header_declarations,
-    insert_new_nets, quote, remove_declaration, render_declaration, validate_domain, validate_draft,
+    DeviceKeyword, ProjectDeviceDraft, RenderError, append_block, declaration_indent, header_declarations, quote,
+    remove_declaration, render_declaration, validate_domain, validate_draft,
 };
+use super::render_net::added_nets;
 use super::{AuthoredArea, AuthoredLine, AuthoredProject, AuthoredSegment};
 use crate::{DomainAddress, IpLineConfiguration, Medium, ProjectDevice, ProjectDeviceId, SourceSpan};
 
@@ -316,12 +317,11 @@ impl AuthoredProject {
         block.push_str(&render_declaration(coupler, &format!("{prefix}{step}"), DeviceKeyword::Coupler));
         block.push_str(&format!("{prefix}}}\n"));
 
-        let mut source = self.source.clone();
-        let (at, text) = last_child(&source, authored.span, &block);
-        source.insert_str(at, &text);
-        insert_new_nets(self, coupler, &mut source);
+        let (at, text) = last_child(&self.source, authored.span, &block);
+        let mut replacements = added_nets(self, coupler.nets.values());
+        replacements.push((SourceSpan { start: at, end: at }, text));
 
-        Ok(source)
+        Ok(apply(&self.source, replacements))
     }
 
     /// Change a sub-segment's name, header, or number. Devices carry no

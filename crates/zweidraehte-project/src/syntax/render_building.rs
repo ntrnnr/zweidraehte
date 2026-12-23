@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use super::AuthoredProject;
 use super::attributes::{AttributeEdit, label_declarations};
-use super::render::{RenderError, append_block, quote};
+use super::render::{RenderError, append_block, appended, quote};
 use super::render_topology::{
     apply, insert_before_declaration, last_child, line_end, relocate, remove_topology_declaration,
 };
@@ -138,10 +138,7 @@ impl AuthoredProject {
             return Ok(insert_before_declaration(&self.source, first, &format!("{block}\n")));
         }
 
-        let mut source = self.source.clone();
-        append_block(&mut source, block);
-
-        Ok((self.source.len(), source.split_off(self.source.len())))
+        Ok(appended(&self.source, block))
     }
 
     // ========================================================================

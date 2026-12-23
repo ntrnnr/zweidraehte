@@ -3,13 +3,15 @@
 //! device declaration and inserting only newly referenced nets; unrelated
 //! source, comments, and formatting remain byte-for-byte intact.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use thiserror::Error;
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use super::attributes::label_declarations;
+use super::render_net::{added_nets, net_declaration};
+use super::render_topology::apply;
 use super::{AuthoredLine, AuthoredProject};
 use crate::{
     CouplerRoutingPolicy, DataSecureMode, DomainAddress, IpAssignment, IpDeviceConfiguration, IpLineConfiguration,
@@ -21,8 +23,9 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftNet {
     pub id: NetId,
+    pub labels: Labels,
     pub address: GroupAddress,
-    pub dpt: String,
+    pub dpt: Option<String>,
     pub security: NetSecurityPolicy,
 }
 
@@ -74,6 +77,12 @@ pub enum RenderError {
     NetConflict(NetId),
     #[error("the project has no net `{0}`")]
     UnknownNet(NetId),
+    #[error("net `{0}` still has objects or senders on it; unlink them first")]
+    NetInUse(NetId),
+    #[error("group address {0} is already in use")]
+    GroupAddressInUse(GroupAddress),
+    #[error("`{0}` is not a DPT of the form main.sub")]
+    InvalidDpt(String),
     #[error("a name cannot be empty")]
     EmptyName,
     #[error("the project has no space `{0}`")]
@@ -278,9 +287,7 @@ impl AuthoredProject {
             return Err(RenderError::AmbiguousTopology { area: area_number, line: line_number });
         }
 
-        let mut source = self.source.clone();
-
-        if let Some(area) = matching_areas.first() {
+        let (at, text) = if let Some(area) = matching_areas.first() {
             let matching_lines: Vec<_> = area.lines.iter().filter(|line| line.number == line_number).collect();
 
             if matching_lines.len() > 1 {
@@ -290,19 +297,18 @@ impl AuthoredProject {
             if let Some(line) = matching_lines.first() {
                 ensure_line_matches(line, area_number, draft)?;
 
-                let at = closing_line_start(&source, line.span);
-                source.insert_str(at, &format!("\n{}", render_device(draft, 8)));
+                (closing_line_start(&self.source, line.span), format!("\n{}", render_device(draft, 8)))
             } else {
-                let at = closing_line_start(&source, area.span);
-                source.insert_str(at, &render_line(draft));
+                (closing_line_start(&self.source, area.span), render_line(draft))
             }
         } else {
-            append_block(&mut source, &render_area(draft));
-        }
+            appended(&self.source, &render_area(draft))
+        };
 
-        insert_new_nets(self, draft, &mut source);
+        let mut replacements = added_nets(self, draft.nets.values());
+        replacements.push((crate::SourceSpan { start: at, end: at }, text));
 
-        Ok(source)
+        Ok(apply(&self.source, replacements))
     }
 
     /// Return source with one device configuration replaced and newly used
@@ -355,11 +361,6 @@ impl AuthoredProject {
             _ => ensure_line_matches(line[0], current.area, draft)?,
         }
 
-        // Locate the enclosing top-level declarations before replacing the
-        // device. Device spans refer to the authored source, while rendering a
-        // changed device may alter every byte offset after its start.
-        let area_start = self.areas.iter().map(|area| area.span.start).min().unwrap_or(self.source.len());
-
         // Pest's device span begins at the `device` keyword, after silent
         // whitespace has already been consumed. Replacing that span with a
         // string that also carries indentation leaves the old prefix behind,
@@ -368,7 +369,8 @@ impl AuthoredProject {
         // child indentation from the enclosing area/line. Besides making saves
         // idempotent, this pulls files affected by the old bug back into place.
         let (device_span, rendered_device) = self.device_replacement(current, draft);
-        let mut replacements = vec![(device_span, rendered_device.trim_end().to_string())];
+        let mut replacements = added_nets(self, draft.nets.values());
+        replacements.push((device_span, rendered_device.trim_end().to_string()));
 
         for (id, net) in &draft.nets {
             if let Some(existing) = self.nets.get(id)
@@ -378,30 +380,7 @@ impl AuthoredProject {
             }
         }
 
-        let area_shift: isize = replacements
-            .iter()
-            .filter(|(span, _)| span.end <= area_start)
-            .map(|(span, replacement)| replacement.len() as isize - (span.end - span.start) as isize)
-            .sum();
-        replacements.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
-
-        let mut source = self.source.clone();
-
-        for (span, replacement) in replacements {
-            source.replace_range(span.start..span.end, &replacement);
-        }
-
-        let new_ids: BTreeSet<_> = draft.nets.keys().filter(|id| !self.nets.contains_key(*id)).cloned().collect();
-
-        if !new_ids.is_empty() {
-            let mut added = String::new();
-            render_nets(&mut added, new_ids.iter().map(|id| &draft.nets[id]));
-
-            let adjusted_area = usize::try_from(area_start as isize + area_shift).expect("area remains in source");
-            source.insert_str(adjusted_area, &added);
-        }
-
-        Ok(source)
+        Ok(apply(&self.source, replacements))
     }
 
     fn device_replacement(
@@ -569,20 +548,6 @@ fn ensure_line_matches(line: &AuthoredLine, area: u8, draft: &ProjectDeviceDraft
     Ok(())
 }
 
-pub(super) fn insert_new_nets(project: &AuthoredProject, draft: &ProjectDeviceDraft, source: &mut String) {
-    let new_ids: BTreeSet<_> = draft.nets.keys().filter(|id| !project.nets.contains_key(*id)).cloned().collect();
-
-    if new_ids.is_empty() {
-        return;
-    }
-
-    let mut added = String::new();
-    render_nets(&mut added, new_ids.iter().map(|id| &draft.nets[id]));
-
-    let at = project.areas.iter().map(|area| area.span.start).min().unwrap_or(0);
-    source.insert_str(at, &added);
-}
-
 pub(super) fn closing_line_start(source: &str, span: crate::SourceSpan) -> usize {
     let closing_brace = span.end.saturating_sub(1);
     source[..closing_brace].rfind('\n').map_or(closing_brace, |newline| newline + 1)
@@ -633,6 +598,14 @@ pub(super) fn removal_span(source: &str, declaration: crate::SourceSpan) -> crat
     } else {
         declaration
     }
+}
+
+/// Where `block` goes at the end of `source`, and the text to insert there.
+pub(super) fn appended(source: &str, block: &str) -> (usize, String) {
+    let mut extended = source.to_owned();
+    append_block(&mut extended, block);
+
+    (source.len(), extended.split_off(source.len()))
 }
 
 pub(super) fn append_block(source: &mut String, block: &str) {
@@ -704,7 +677,7 @@ pub(super) fn header_declarations(
     declarations
 }
 
-fn render_nets<'a>(output: &mut String, nets: impl IntoIterator<Item = &'a DraftNet>) {
+pub(super) fn render_nets<'a>(output: &mut String, nets: impl IntoIterator<Item = &'a DraftNet>) {
     let nets: Vec<_> = nets.into_iter().collect();
     for net in &nets {
         writeln!(output, "ga {} = {}", net.id, net.address).expect("String writes cannot fail");
@@ -713,8 +686,7 @@ fn render_nets<'a>(output: &mut String, nets: impl IntoIterator<Item = &'a Draft
         output.push('\n');
     }
     for net in &nets {
-        writeln!(output, "net {} : {} {{ security {} }}", net.id, net.dpt, policy_name(net.security))
-            .expect("String writes cannot fail");
+        writeln!(output, "{}", net_declaration(net)).expect("String writes cannot fail");
     }
     if !nets.is_empty() {
         output.push('\n');
@@ -915,7 +887,7 @@ fn render_value(value: &ParamValue) -> String {
     }
 }
 
-fn policy_name(policy: NetSecurityPolicy) -> &'static str {
+pub(super) fn policy_name(policy: NetSecurityPolicy) -> &'static str {
     match policy {
         NetSecurityPolicy::Plain => "plain",
         NetSecurityPolicy::Automatic => "automatic",
@@ -971,7 +943,8 @@ pub(super) mod tests {
         let net = DraftNet {
             id: NetId::new("switch").expect("literal is an identifier"),
             address: GroupAddress::from_three_level(1, 0, 1),
-            dpt: "1.001".into(),
+            labels: Labels::default(),
+            dpt: Some("1.001".into()),
             security: NetSecurityPolicy::Automatic,
         };
 
