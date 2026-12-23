@@ -8,13 +8,16 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod columns;
 mod connection;
 mod contents;
 mod home;
 mod icons;
+mod language;
 mod layout;
 mod navigation;
 mod properties;
+mod settings;
 mod table;
 mod theme;
 mod tree;
@@ -29,8 +32,10 @@ use std::path::PathBuf;
 use clap::Parser;
 use eframe::egui::{Ui, ViewportBuilder};
 use eframe::{NativeOptions, Renderer, Storage};
+use sys_locale::get_locale;
 
 use app::App;
+use language::Language;
 
 /// Desktop editor for KNX projects
 #[derive(Parser)]
@@ -55,6 +60,8 @@ impl eframe::App for Window {
 fn main() -> eframe::Result {
     let arguments = Arguments::parse();
 
+    let language = get_locale().map_or(Language::English, |locale| Language::for_locale(&locale));
+
     let options = NativeOptions {
         viewport: ViewportBuilder::default()
             .with_app_id("zweidraehte-ui")
@@ -71,7 +78,7 @@ fn main() -> eframe::Result {
         "zweidraehte-ui",
         options,
         Box::new(move |context| {
-            let mut app = App::new(&context.egui_ctx, context.storage);
+            let mut app = App::new(&context.egui_ctx, context.storage, language);
             for path in &arguments.projects {
                 app.open(path);
             }

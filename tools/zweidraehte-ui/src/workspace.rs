@@ -18,6 +18,7 @@ use zweidraehte_editor::{ProjectEditor, Session, error_message};
 use crate::connection::Interfaces;
 use crate::contents::{self, Tab};
 use crate::icons::{self, Icon};
+use crate::language::{Language, language, texts};
 use crate::layout::{Direction, Layout, PaneId, SPLITTER};
 use crate::navigation::{History, Item, Place, View};
 use crate::properties::{self, Change, Form, Section};
@@ -67,9 +68,9 @@ impl Pane {
         }
 
         // From one line to the next, stay on the tab for the devices.
-        let title = self.tabs.get(self.active_tab).map(|tab| tab.title);
+        let id = self.tabs.get(self.active_tab).map(|tab| tab.table.id());
         self.tabs = contents::tabs(session, place.view, &place.item);
-        self.active_tab = self.tabs.iter().position(|tab| Some(tab.title) == title).unwrap_or(0);
+        self.active_tab = self.tabs.iter().position(|tab| Some(tab.table.id()) == id).unwrap_or(0);
 
         self.tree.reveal(&self.nodes, &place.item);
         self.place = place;
@@ -84,15 +85,15 @@ impl Pane {
             return self.go_to(session, Place::start(self.place.view));
         }
 
-        let title = self.tabs.get(self.active_tab).map(|tab| tab.title);
+        let id = self.tabs.get(self.active_tab).map(|tab| tab.table.id());
         let before = std::mem::replace(&mut self.tabs, contents::tabs(session, self.place.view, &self.place.item));
 
         for old in before {
-            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.title == old.title) {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.table.id() == old.table.id()) {
                 tab.table.look_like(old.table);
             }
         }
-        self.active_tab = self.tabs.iter().position(|tab| Some(tab.title) == title).unwrap_or(0);
+        self.active_tab = self.tabs.iter().position(|tab| Some(tab.table.id()) == id).unwrap_or(0);
     }
 
     /// What the properties are about: the row selected in the table, or
@@ -135,6 +136,8 @@ pub struct Workspace {
     session: Session,
     /// The revision of the project that the panes show.
     shown_revision: u64,
+    /// The language of the texts in the panes.
+    shown_language: Language,
     panes: BTreeMap<PaneId, Pane>,
     layout: Layout,
     /// The pane last clicked. The toolbar and the properties are about it.
@@ -184,6 +187,7 @@ impl Workspace {
 
         Self {
             shown_revision: session.editor().revision(),
+            shown_language: language(),
             session,
             next_pane: panes.len(),
             panes: panes.into_iter().enumerate().collect(),
@@ -223,7 +227,8 @@ impl Workspace {
         }
 
         let revision = self.session.editor().revision();
-        if revision == self.shown_revision && !has_news {
+        let is_translated = std::mem::replace(&mut self.shown_language, language()) != language();
+        if revision == self.shown_revision && !has_news && !is_translated {
             return;
         }
 
@@ -269,7 +274,7 @@ impl Workspace {
                 true
             }
             Err(error) => {
-                self.message = Some(Message::Problem(format!("Not saved: {}", error_message(&error))));
+                self.message = Some(Message::Problem((texts().not_saved)(&error_message(&error))));
                 false
             }
         }
@@ -314,11 +319,11 @@ impl Workspace {
             Ok(fresh) => {
                 self.session.editor_mut().replace(fresh);
                 self.is_changed_outside = false;
-                self.message = Some(Message::Notice("The project was changed on disk and is read again.".into()));
+                self.message = Some(Message::Notice(texts().was_read_again.into()));
             }
             Err(error) => {
                 let reason = error_message(&error);
-                self.message = Some(Message::Problem(format!("The project on disk cannot be read: {reason}")));
+                self.message = Some(Message::Problem((texts().cannot_read_again)(&reason)));
             }
         }
     }
@@ -492,7 +497,7 @@ impl Workspace {
 
     fn show_toolbar(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) {
         ui.with_layout(Arrangement::right_to_left(Align::Center), |ui| {
-            if tool_button(ui, self.shows_properties, icons::PROPERTIES, "Properties").clicked() {
+            if tool_button(ui, self.shows_properties, icons::PROPERTIES, texts().properties).clicked() {
                 self.finish_typing();
                 self.shows_properties = !self.shows_properties;
             }
@@ -505,11 +510,11 @@ impl Workspace {
             // The way to the item gets what the buttons leave, and is cut
             // off there.
             ui.with_layout(Arrangement::left_to_right(Align::Center), |ui| {
-                if icon_button(ui, self.history.can_go_back(), icons::BACK, "Back").clicked() {
+                if icon_button(ui, self.history.can_go_back(), icons::BACK, texts().back).clicked() {
                     self.go_back();
                 }
 
-                if icon_button(ui, self.history.can_go_forward(), icons::FORWARD, "Forward").clicked() {
+                if icon_button(ui, self.history.can_go_forward(), icons::FORWARD, texts().forward).clicked() {
                     self.go_forward();
                 }
 
@@ -520,19 +525,19 @@ impl Workspace {
 
     /// Save, redo and undo, from the right.
     fn show_edit_buttons(&mut self, ui: &mut Ui) {
-        if icon_button(ui, self.has_unsaved_edits(), icons::SAVE, "Save").clicked() {
+        if icon_button(ui, self.has_unsaved_edits(), icons::SAVE, texts().save).clicked() {
             self.save();
         }
 
         let editor = self.session.editor();
-        let redo = editor.redo_label().map(|label| format!("Redo: {label}"));
-        let undo = editor.undo_label().map(|label| format!("Undo: {label}"));
+        let redo = editor.redo_label().map(texts().redo_named);
+        let undo = editor.undo_label().map(texts().undo_named);
 
-        if icon_button(ui, redo.is_some(), icons::REDO, redo.as_deref().unwrap_or("Redo")).clicked() {
+        if icon_button(ui, redo.is_some(), icons::REDO, redo.as_deref().unwrap_or(texts().redo)).clicked() {
             self.redo();
         }
 
-        if icon_button(ui, undo.is_some(), icons::UNDO, undo.as_deref().unwrap_or("Undo")).clicked() {
+        if icon_button(ui, undo.is_some(), icons::UNDO, undo.as_deref().unwrap_or(texts().undo)).clicked() {
             self.undo();
         }
     }
@@ -545,14 +550,14 @@ impl Workspace {
             Panel::top("changed outside").frame(frame).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.colored_label(palette.warning, icons::PROBLEM);
-                    ui.label("The project was changed on disk, and has unsaved edits here.");
+                    ui.label(texts().changed_outside);
 
-                    if ui.button(format!("{}  Read it again and drop the edits", icons::RELOAD)).clicked() {
+                    if ui.button(format!("{}  {}", icons::RELOAD, texts().read_again)).clicked() {
                         self.reload();
                     }
 
                     // A save still refuses to overwrite what is on disk.
-                    if ui.button("Keep the edits").clicked() {
+                    if ui.button(texts().keep_edits).clicked() {
                         self.is_changed_outside = false;
                     }
                 });
@@ -574,7 +579,7 @@ impl Workspace {
     fn show_split_menu(&mut self, ui: &mut Ui) {
         let is_split = self.layout.panes().len() > 1;
 
-        let label = format!("{}  Split view  {}", icons::SPLIT_BELOW, icons::COLLAPSE);
+        let label = format!("{}  {}  {}", icons::SPLIT_BELOW, texts().split_view, icons::COLLAPSE);
         let button = MenuButton::from_button(Button::new(label).selected(is_split));
 
         button.ui(ui, |ui| {
@@ -588,19 +593,19 @@ impl Workspace {
                 is_clicked
             };
 
-            if entry(true, icons::SPLIT_BELOW, "Split below") {
+            if entry(true, icons::SPLIT_BELOW, texts().split_below) {
                 self.split(self.focused, Direction::Below);
             }
 
-            if entry(true, icons::SPLIT_BESIDE, "Split to the right") {
+            if entry(true, icons::SPLIT_BESIDE, texts().split_beside) {
                 self.split(self.focused, Direction::Beside);
             }
 
-            if entry(is_split, icons::CLOSE, "Close this pane") {
+            if entry(is_split, icons::CLOSE, texts().close_this_pane) {
                 self.close(self.focused);
             }
 
-            if entry(is_split, icons::SINGLE_PANE, "Keep only this pane") {
+            if entry(is_split, icons::SINGLE_PANE, texts().keep_only_this_pane) {
                 self.close_others();
             }
         });
@@ -642,7 +647,7 @@ impl Workspace {
         ui.spacing_mut().item_spacing.y = 0.0;
         bar(ui, palette.panel, |ui| {
             ui.label(RichText::new(icons::PROPERTIES).size(16.0).color(palette.accent));
-            ui.label(strong("Properties"));
+            ui.label(strong(texts().properties));
         });
         self.show_sections(ui);
 
@@ -668,9 +673,9 @@ impl Workspace {
 
             for section in Section::ALL {
                 let (icon, name) = match section {
-                    Section::Settings => (icons::SETTINGS, "Settings"),
-                    Section::Comment => (icons::COMMENT, "Comment"),
-                    Section::Information => (icons::INFORMATION, "Info"),
+                    Section::Settings => (icons::SETTINGS, texts().settings),
+                    Section::Comment => (icons::COMMENT, texts().comment),
+                    Section::Information => (icons::INFORMATION, texts().information),
                 };
                 let is_active = self.section == section;
 
@@ -818,7 +823,7 @@ fn bar<R>(ui: &mut Ui, fill: Color32, contents: impl FnOnce(&mut Ui) -> R) -> R 
 fn show_view_selector(ui: &mut Ui, view: View) -> Option<View> {
     let palette = Palette::from_ui(ui);
     let (area, response) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_HEIGHT), Sense::click());
-    let name = format!("View: {}", view.label());
+    let name = (texts().view_named)(view.label());
     response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, true, &name));
 
     let fill = if response.hovered() { palette.hovered } else { palette.panel };
@@ -866,17 +871,17 @@ fn show_tabs(ui: &mut Ui, pane: &mut Pane, size: Vec2, has_others: bool) -> Opti
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.spacing_mut().button_padding.x = 4.0;
 
-            if has_others && icon_button(ui, true, icons::CLOSE, "Close pane").clicked() {
+            if has_others && icon_button(ui, true, icons::CLOSE, texts().close_pane).clicked() {
                 action = Some(PaneAction::Close);
             }
 
             let is_wide = size.x >= 2.0 * MIN_PANE.x;
-            if icon_button(ui, is_wide, icons::SPLIT_BESIDE, "Split pane to the right").clicked() {
+            if icon_button(ui, is_wide, icons::SPLIT_BESIDE, texts().split_pane_beside).clicked() {
                 action = Some(PaneAction::Split(Direction::Beside));
             }
 
             let is_high = size.y >= 2.0 * MIN_PANE.y;
-            if icon_button(ui, is_high, icons::SPLIT_BELOW, "Split pane below").clicked() {
+            if icon_button(ui, is_high, icons::SPLIT_BELOW, texts().split_pane_below).clicked() {
                 action = Some(PaneAction::Split(Direction::Below));
             }
 
@@ -898,7 +903,7 @@ fn show_tabs(ui: &mut Ui, pane: &mut Pane, size: Vec2, has_others: bool) -> Opti
 
     // A tab has a filter, a scroll position and column widths of its own.
     let opened = ui
-        .push_id((tab.title, pane.place.view), |ui| {
+        .push_id((tab.table.id(), pane.place.view), |ui| {
             bar(ui, palette.panel, |ui| tab.table.show_bar(ui, &title));
 
             match tab.table.show(ui)? {

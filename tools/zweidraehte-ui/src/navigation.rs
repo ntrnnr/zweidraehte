@@ -3,6 +3,7 @@
 use zweidraehte_project::{GroupRange, NetId, ProjectDeviceId, SegmentRef, SpaceId};
 
 use crate::icons::{self, Icon};
+use crate::language::texts;
 
 /// The ways to look at a project. Each arranges it as a tree of its own.
 ///
@@ -17,11 +18,11 @@ pub enum View {
 impl View {
     pub const ALL: [Self; 3] = [Self::Buildings, Self::Topology, Self::GroupAddresses];
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Buildings => "Buildings",
-            Self::Topology => "Topology",
-            Self::GroupAddresses => "Group addresses",
+            Self::Buildings => texts().buildings,
+            Self::Topology => texts().topology,
+            Self::GroupAddresses => texts().group_addresses,
         }
     }
 

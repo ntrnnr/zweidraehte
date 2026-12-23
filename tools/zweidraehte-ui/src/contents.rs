@@ -13,10 +13,12 @@ use zweidraehte_project::{
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
+use crate::columns::Column;
 use crate::home::project_name;
 use crate::icons::{self, Icon};
+use crate::language::texts;
 use crate::navigation::{Item, View};
-use crate::table::{Cell, Column, Row, Table};
+use crate::table::{Cell, Row, Table};
 use crate::tree::Node;
 
 // ================================================================================
@@ -39,25 +41,25 @@ pub fn medium_label(medium: Medium) -> &'static str {
 
 pub fn security_label(security: NetSecurityPolicy) -> &'static str {
     match security {
-        NetSecurityPolicy::Automatic => "Automatic",
-        NetSecurityPolicy::Plain => "Off",
-        NetSecurityPolicy::Authentication => "Authentication",
-        NetSecurityPolicy::AuthenticationConfidentiality => "Authentication and confidentiality",
+        NetSecurityPolicy::Automatic => texts().automatic,
+        NetSecurityPolicy::Plain => texts().off,
+        NetSecurityPolicy::Authentication => texts().authentication,
+        NetSecurityPolicy::AuthenticationConfidentiality => texts().authentication_confidentiality,
     }
 }
 
 pub fn space_kind_label(kind: SpaceKind) -> &'static str {
     match kind {
-        SpaceKind::Building => "Building",
-        SpaceKind::BuildingPart => "Building part",
-        SpaceKind::Floor => "Floor",
-        SpaceKind::Room => "Room",
-        SpaceKind::DistributionBoard => "Distribution board",
-        SpaceKind::Stairway => "Stairway",
-        SpaceKind::Corridor => "Corridor",
-        SpaceKind::Area => "Area",
-        SpaceKind::Ground => "Ground",
-        SpaceKind::Segment => "Segment",
+        SpaceKind::Building => texts().building,
+        SpaceKind::BuildingPart => texts().building_part,
+        SpaceKind::Floor => texts().floor,
+        SpaceKind::Room => texts().room,
+        SpaceKind::DistributionBoard => texts().distribution_board,
+        SpaceKind::Stairway => texts().stairway,
+        SpaceKind::Corridor => texts().corridor,
+        SpaceKind::Area => texts().space_area,
+        SpaceKind::Ground => texts().ground,
+        SpaceKind::Segment => texts().segment,
     }
 }
 
@@ -119,7 +121,7 @@ pub fn tree(project: &AuthoredProject, view: View) -> Vec<Node<Item>> {
         return vec![root];
     }
 
-    vec![Node::new(Item::SearchFolders, icons::SEARCH_FOLDER, "Search folders").with_children(folders), root]
+    vec![Node::new(Item::SearchFolders, icons::SEARCH_FOLDER, texts().search_folders).with_children(folders), root]
 }
 
 /// TODO: One with the devices that need programming, once the programming
@@ -133,12 +135,14 @@ fn search_folders(project: &AuthoredProject, view: View) -> Vec<Node<Item>> {
             let count = unplaced.len();
             let devices = device_nodes(project, unplaced).collect();
 
-            vec![folder(Item::NoSpace, "In no room", count).with_children(devices)]
+            vec![folder(Item::NoSpace, texts().in_no_room, count).with_children(devices)]
         }
         View::Topology => Vec::new(),
         // The nets are in the tree already, each below its middle group, and
         // a second node for the same one would be selected along with it.
-        View::GroupAddresses => vec![folder(Item::Unlinked, "Linked with nothing", unlinked_nets(project).count())],
+        View::GroupAddresses => {
+            vec![folder(Item::Unlinked, texts().linked_with_nothing, unlinked_nets(project).count())]
+        }
     }
 }
 
@@ -335,17 +339,17 @@ pub fn place_of(project: &AuthoredProject, device: &ProjectDevice) -> String {
 ///
 /// TODO: The programming status belongs here as well.
 fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) -> Tab {
-    const COLUMNS: &[Column] = &[
-        Column { title: "", width: 24.0 },
-        Column { title: "", width: 24.0 },
-        Column { title: "Address", width: 80.0 },
-        Column { title: "Name", width: 220.0 },
-        Column { title: "Room", width: 150.0 },
-        Column { title: "Product", width: 260.0 },
-        Column { title: "Manufacturer", width: 150.0 },
-        Column { title: "Order number", width: 120.0 },
-        Column { title: "Serial number", width: 120.0 },
-        Column { title: "Description", width: 160.0 },
+    let columns = vec![
+        Column::of_icons(),
+        Column::headed_by("security", texts().data_secure, icons::SECURITY),
+        Column::new("address", texts().address, 80.0),
+        Column::new("name", texts().name, 220.0),
+        Column::new("room", texts().room, 150.0),
+        Column::new("product", texts().product, 260.0),
+        Column::new("manufacturer", texts().manufacturer, 150.0),
+        Column::new("order_number", texts().order_number, 120.0),
+        Column::new("serial_number", texts().serial_number, 120.0),
+        Column::new("description", texts().description, 160.0),
     ];
 
     let project = session.editor().project();
@@ -372,14 +376,12 @@ fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) -> T
         })
         .collect();
 
-    Tab { title: "Devices", icon: icons::DEVICE, table: Table::new(COLUMNS, rows).sorted_by(2) }
+    Tab { title: texts().devices, icon: icons::DEVICE, table: Table::new("devices", columns, rows).sorted_by(2) }
 }
 
 fn search_folder_tab(project: &AuthoredProject, view: View) -> Tab {
-    const COLUMNS: &[Column] = &[Column { title: "", width: 24.0 }, Column { title: "Name", width: 240.0 }, Column {
-        title: "Found",
-        width: 80.0,
-    }];
+    let columns =
+        vec![Column::of_icons(), Column::new("name", texts().name, 240.0), Column::new("found", texts().found, 80.0)];
 
     let rows = search_folders(project, view)
         .into_iter()
@@ -397,16 +399,20 @@ fn search_folder_tab(project: &AuthoredProject, view: View) -> Tab {
         })
         .collect();
 
-    Tab { title: "Search folders", icon: icons::SEARCH_FOLDER, table: Table::new(COLUMNS, rows).sorted_by(1) }
+    Tab {
+        title: texts().search_folders,
+        icon: icons::SEARCH_FOLDER,
+        table: Table::new("search folders", columns, rows).sorted_by(1),
+    }
 }
 
 fn space_tab(spaces: Vec<BuildingSpace>) -> Tab {
-    const COLUMNS: &[Column] = &[
-        Column { title: "", width: 24.0 },
-        Column { title: "Name", width: 240.0 },
-        Column { title: "Kind", width: 140.0 },
-        Column { title: "Devices", width: 80.0 },
-        Column { title: "Description", width: 160.0 },
+    let columns = vec![
+        Column::of_icons(),
+        Column::new("name", texts().name, 240.0),
+        Column::new("kind", texts().kind, 140.0),
+        Column::new("devices", texts().devices, 80.0),
+        Column::new("description", texts().description, 160.0),
     ];
 
     let rows = spaces
@@ -428,16 +434,16 @@ fn space_tab(spaces: Vec<BuildingSpace>) -> Tab {
         })
         .collect();
 
-    Tab { title: "Spaces", icon: icons::BUILDINGS, table: Table::new(COLUMNS, rows).sorted_by(1) }
+    Tab { title: texts().spaces, icon: icons::BUILDINGS, table: Table::new("spaces", columns, rows).sorted_by(1) }
 }
 
 fn line_tab(project: &AuthoredProject, is_shown: impl Fn(&TopologyLine) -> bool) -> Tab {
-    const COLUMNS: &[Column] = &[
-        Column { title: "", width: 24.0 },
-        Column { title: "Line", width: 80.0 },
-        Column { title: "Name", width: 240.0 },
-        Column { title: "Medium", width: 80.0 },
-        Column { title: "Devices", width: 80.0 },
+    let columns = vec![
+        Column::of_icons(),
+        Column::new("line", texts().line, 80.0),
+        Column::new("name", texts().name, 240.0),
+        Column::new("medium", texts().medium, 80.0),
+        Column::new("devices", texts().devices, 80.0),
     ];
 
     let rows = project
@@ -468,16 +474,16 @@ fn line_tab(project: &AuthoredProject, is_shown: impl Fn(&TopologyLine) -> bool)
         })
         .collect();
 
-    Tab { title: "Lines", icon: icons::LINE, table: Table::new(COLUMNS, rows).sorted_by(1) }
+    Tab { title: texts().lines, icon: icons::LINE, table: Table::new("lines", columns, rows).sorted_by(1) }
 }
 
 fn segment_tab(project: &AuthoredProject, line: SegmentRef) -> Tab {
-    const COLUMNS: &[Column] = &[
-        Column { title: "", width: 24.0 },
-        Column { title: "Segment", width: 80.0 },
-        Column { title: "Name", width: 240.0 },
-        Column { title: "Medium", width: 80.0 },
-        Column { title: "Coupler", width: 200.0 },
+    let columns = vec![
+        Column::of_icons(),
+        Column::new("segment", texts().segment, 80.0),
+        Column::new("name", texts().name, 240.0),
+        Column::new("medium", texts().medium, 80.0),
+        Column::new("coupler", texts().coupler, 200.0),
     ];
 
     let rows = project
@@ -502,18 +508,18 @@ fn segment_tab(project: &AuthoredProject, line: SegmentRef) -> Tab {
         })
         .collect();
 
-    Tab { title: "Segments", icon: icons::SEGMENT, table: Table::new(COLUMNS, rows).sorted_by(1) }
+    Tab { title: texts().segments, icon: icons::SEGMENT, table: Table::new("segments", columns, rows).sorted_by(1) }
 }
 
 fn net_tab(project: &AuthoredProject, is_shown: impl Fn(&Net) -> bool) -> Tab {
-    const COLUMNS: &[Column] = &[
-        Column { title: "", width: 24.0 },
-        Column { title: "", width: 24.0 },
-        Column { title: "Address", width: 80.0 },
-        Column { title: "Name", width: 280.0 },
-        Column { title: "Data type", width: 90.0 },
-        Column { title: "Objects", width: 70.0 },
-        Column { title: "Description", width: 160.0 },
+    let columns = vec![
+        Column::of_icons(),
+        Column::headed_by("security", texts().data_secure, icons::SECURITY),
+        Column::new("address", texts().address, 80.0),
+        Column::new("name", texts().name, 280.0),
+        Column::new("data_type", texts().data_type, 90.0),
+        Column::new("objects", texts().objects, 70.0),
+        Column::new("description", texts().description, 160.0),
     ];
 
     // Counted once for all nets: asking every device for every net would
@@ -545,7 +551,11 @@ fn net_tab(project: &AuthoredProject, is_shown: impl Fn(&Net) -> bool) -> Tab {
         })
         .collect();
 
-    Tab { title: "Group addresses", icon: icons::GROUP_ADDRESSES, table: Table::new(COLUMNS, rows).sorted_by(2) }
+    Tab {
+        title: texts().group_addresses,
+        icon: icons::GROUP_ADDRESSES,
+        table: Table::new("nets", columns, rows).sorted_by(2),
+    }
 }
 
 /// Whether the project itself says that the net is secured. What an automatic
@@ -559,8 +569,8 @@ fn is_secured(project: &AuthoredProject, net: &Net) -> bool {
 
 fn role_label(role: MembershipRole) -> &'static str {
     match role {
-        MembershipRole::Primary => "Sending",
-        MembershipRole::Additional => "Listening",
+        MembershipRole::Primary => texts().sending,
+        MembershipRole::Additional => texts().listening,
     }
 }
 
@@ -569,12 +579,12 @@ fn role_label(role: MembershipRole) -> &'static str {
 /// TODO: The names of the objects come from the product, as do the objects
 /// without a link.
 fn linked_nets_tab(project: &AuthoredProject, device: &ProjectDevice) -> Tab {
-    const COLUMNS: &[Column] = &[
-        Column { title: "", width: 24.0 },
-        Column { title: "Object", width: 70.0 },
-        Column { title: "Address", width: 80.0 },
-        Column { title: "Group address", width: 280.0 },
-        Column { title: "Role", width: 90.0 },
+    let columns = vec![
+        Column::of_icons(),
+        Column::new("object", texts().object, 70.0),
+        Column::new("address", texts().address, 80.0),
+        Column::new("group_address", texts().group_address, 280.0),
+        Column::new("role", texts().role, 90.0),
     ];
 
     let links = device.objects.values().flat_map(|object| {
@@ -597,16 +607,16 @@ fn linked_nets_tab(project: &AuthoredProject, device: &ProjectDevice) -> Tab {
         })
         .collect();
 
-    Tab { title: "Linked objects", icon: icons::LINK, table: Table::new(COLUMNS, rows).sorted_by(1) }
+    Tab { title: texts().linked_objects, icon: icons::LINK, table: Table::new("linked", columns, rows).sorted_by(1) }
 }
 
 fn linked_devices_tab(project: &AuthoredProject, net: &NetId) -> Tab {
-    const COLUMNS: &[Column] = &[
-        Column { title: "", width: 24.0 },
-        Column { title: "Address", width: 80.0 },
-        Column { title: "Device", width: 280.0 },
-        Column { title: "Object", width: 70.0 },
-        Column { title: "Role", width: 90.0 },
+    let columns = vec![
+        Column::of_icons(),
+        Column::new("address", texts().address, 80.0),
+        Column::new("device", texts().device, 280.0),
+        Column::new("object", texts().object, 70.0),
+        Column::new("role", texts().role, 90.0),
     ];
 
     let links = project.devices.values().flat_map(|device| {
@@ -632,5 +642,5 @@ fn linked_devices_tab(project: &AuthoredProject, net: &NetId) -> Tab {
         })
         .collect();
 
-    Tab { title: "Linked objects", icon: icons::LINK, table: Table::new(COLUMNS, rows).sorted_by(1) }
+    Tab { title: texts().linked_objects, icon: icons::LINK, table: Table::new("linked", columns, rows).sorted_by(1) }
 }

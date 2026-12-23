@@ -1170,24 +1170,36 @@ writes, after reading the live device.
 cargo run -p zweidraehte-ui -- project.knx
 ```
 
-It shows the project and changes nothing: editing and programming are not
-there yet. Each project is a tab with one or more panes. A pane shows the
-buildings, the topology or the group addresses as a tree, and beside it a
-table of what is in the selected item. A double click on a row, or `Enter`,
-goes to what the row stands for. `Alt+Left` and `Alt+Right` go back and
-forward, as do the side buttons of a mouse.
+It shows the project and edits names, descriptions, addresses, rooms and the
+like in the properties at the right. Parameters, group objects and links
+cannot be edited yet, and nothing can be programmed. `Ctrl+S` saves, `Ctrl+Z`
+and `Ctrl+Shift+Z` undo and redo.
+
+Each project is a tab with one or more panes. A pane shows the buildings, the
+topology or the group addresses as a tree, and beside it a table of what is in
+the selected item. A double click on a row, or `Enter`, goes to what the row
+stands for. `Alt+Left` and `Alt+Right` go back and forward, as do the side
+buttons of a mouse.
 
 The buttons at the top right of a pane split it below or to the right, or
 close it. Every pane can be split again as long as there is room, and the
 bars between panes can be dragged. How the panes are arranged is not kept
 between runs.
 
-The menu at the top right of the window chooses the light or the dark theme,
-or follows the system, and it chooses a colour. The title bar, the selection
-and links take their colour from it in both themes, darker or lighter where
-the text would be hard to read otherwise. Icons keep their colours, which say
-what they stand for. The theme, the colour, the window size and the projects
-last opened are kept between runs.
+A click on the header of a table sorts by that column. The other mouse button
+opens a menu there, which hides and shows columns and fits their widths to the
+contents. Hidden columns and widths are kept for each kind of table, and are
+the same in all panes and projects.
+
+The settings at the top right of the window choose the language, English or
+German, and the light or the dark theme. Both can follow the system. The
+reasons of errors and some names of edits are in English only.
+
+The settings also choose a colour. The title bar, the selection and links take
+their colour from it in both themes, darker or lighter where the text would be
+hard to read otherwise. Icons keep their colours, which say what they stand
+for. The settings, the window size and the projects last opened are kept
+between runs.
 
 The selector in the toolbar names the interface that operations will use. It
 searches the network only when asked to.

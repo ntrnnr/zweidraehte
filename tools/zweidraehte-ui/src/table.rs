@@ -5,20 +5,17 @@
 
 use std::cmp::Ordering;
 
+use eframe::egui::containers::menu::menu_style;
 use eframe::egui::{
-    Align, EventFilter, Id, Key, Label, Layout, RichText, ScrollArea, Sense, TextEdit, Ui, WidgetInfo, accesskit,
+    Align, Button, Checkbox, Color32, EventFilter, Id, Key, Label, Layout, Popup, PopupAnchor, PopupCloseBehavior,
+    PopupKind, RichText, ScrollArea, Sense, SetOpenCommand, TextEdit, TextStyle, Ui, WidgetInfo, accesskit,
 };
 use egui_extras::{Column as TableColumn, TableBuilder};
 
+use crate::columns::{Column, ColumnChoices, MIN_WIDTH};
 use crate::icons::{self, Icon};
+use crate::language::texts;
 use crate::theme::{Palette, strong};
-
-#[derive(Debug, Clone, Copy)]
-pub struct Column {
-    pub title: &'static str,
-    /// The width to start with; the user can drag it.
-    pub width: f32,
-}
 
 #[derive(Debug, Clone)]
 pub struct Cell {
@@ -67,7 +64,10 @@ pub struct Row<K> {
 
 #[derive(Debug)]
 pub struct Table<K> {
-    columns: &'static [Column],
+    /// Tells what the table lists. Tables of one ID share the choices the
+    /// user made about their columns.
+    id: &'static str,
+    columns: Vec<Column>,
     rows: Vec<Row<K>>,
 
     filter: String,
@@ -79,6 +79,14 @@ pub struct Table<K> {
 
     selected: Option<K>,
     reveal: bool,
+
+    /// The revision of the choices that are drawn, and the one the grid was
+    /// last laid out anew for. They part when the user drags a column here,
+    /// since a grid laid out anew would end the drag.
+    followed: u64,
+    laid_out: u64,
+    /// The column the menu of the header was opened on.
+    menu_column: usize,
 }
 
 /// What the user did with a row.
@@ -94,10 +102,11 @@ const FILTER_WIDTH: f32 = 200.0;
 
 impl<K: Clone + PartialEq> Table<K> {
     /// A table sorted by its first column.
-    pub fn new(columns: &'static [Column], rows: Vec<Row<K>>) -> Self {
+    pub fn new(id: &'static str, columns: Vec<Column>, rows: Vec<Row<K>>) -> Self {
         debug_assert!(rows.iter().all(|row| row.cells.len() == columns.len()), "a cell for each column");
 
         Self {
+            id,
             columns,
             rows,
             filter: String::new(),
@@ -106,6 +115,9 @@ impl<K: Clone + PartialEq> Table<K> {
             shown: None,
             selected: None,
             reveal: false,
+            followed: 0,
+            laid_out: 0,
+            menu_column: 0,
         }
     }
 
@@ -121,8 +133,14 @@ impl<K: Clone + PartialEq> Table<K> {
         self.filter = other.filter;
         self.sort_column = other.sort_column;
         self.descending = other.descending;
+        self.followed = other.followed;
+        self.laid_out = other.laid_out;
         self.selected = other.selected.filter(|key| self.rows.iter().any(|row| row.key == *key));
         self.shown = None;
+    }
+
+    pub fn id(&self) -> &'static str {
+        self.id
     }
 
     pub fn len(&self) -> usize {
@@ -133,7 +151,8 @@ impl<K: Clone + PartialEq> Table<K> {
         self.selected.as_ref()
     }
 
-    /// Show the rows that contain every word of `filter`, in any column.
+    /// Show the rows that contain every word of `filter`, in any column. A
+    /// hidden one counts as well: a serial number is still worth finding.
     pub fn set_filter(&mut self, filter: impl Into<String>) {
         self.filter = filter.into();
         self.shown = None;
@@ -141,7 +160,11 @@ impl<K: Clone + PartialEq> Table<K> {
 
     /// Sort by `column`; the other way round where it is that already.
     pub fn sort_by(&mut self, column: usize) {
-        self.descending = self.sort_column == column && !self.descending;
+        self.sort_in(column, self.sort_column == column && !self.descending);
+    }
+
+    fn sort_in(&mut self, column: usize, descending: bool) {
+        self.descending = descending;
         self.sort_column = column;
         self.shown = None;
     }
@@ -181,11 +204,11 @@ impl<K: Clone + PartialEq> Table<K> {
         let palette = Palette::from_ui(ui);
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if !self.filter.is_empty() && ui.button(icons::CLOSE).on_hover_text("Show all rows").clicked() {
+            if !self.filter.is_empty() && ui.button(icons::CLOSE).on_hover_text(texts().show_all_rows).clicked() {
                 self.set_filter("");
             }
 
-            let hint = format!("{} Filter", icons::SEARCH);
+            let hint = format!("{} {}", icons::SEARCH, texts().filter);
             let field = ui.add(TextEdit::singleline(&mut self.filter).hint_text(hint).desired_width(FILTER_WIDTH));
 
             if field.changed() {
@@ -193,7 +216,7 @@ impl<K: Clone + PartialEq> Table<K> {
             }
 
             if let Some(shown) = self.shown.as_ref().filter(|_| !self.filter.is_empty()) {
-                let of_all = format!("{} of {}", shown.len(), self.rows.len());
+                let of_all = (texts().shown_of_all)(shown.len(), self.rows.len());
                 ui.label(RichText::new(of_all).small().color(palette.text_weak));
             }
 
@@ -208,17 +231,35 @@ impl<K: Clone + PartialEq> Table<K> {
         let shown = self.shown.take().unwrap_or_else(|| self.filtered_and_sorted());
 
         if shown.is_empty() {
-            let text = if self.rows.is_empty() { "Nothing here." } else { "No row matches the filter." };
+            let text = if self.rows.is_empty() { texts().nothing_here } else { texts().no_row_matches };
             ui.centered_and_justified(|ui| ui.weak(text));
 
             self.shown = Some(shown);
             return None;
         }
 
+        let mut choices = ColumnChoices::load(ui, self.id);
+        let before = choices.revision();
+        if choices.revision() != self.followed {
+            self.followed = choices.revision();
+            self.laid_out = self.followed;
+        }
+
         let focus = ui.scope_id().with("table");
         let from_keys = self.handle_keys(ui, focus, &shown);
 
-        let clicked = ScrollArea::horizontal().auto_shrink(false).show(ui, |ui| self.show_grid(ui, &shown)).inner;
+        let clicked =
+            ScrollArea::horizontal().auto_shrink(false).show(ui, |ui| self.show_grid(ui, &shown, &mut choices)).inner;
+
+        // The panes that show the same columns follow with the next frame.
+        self.followed = choices.revision();
+        let opens_menu = matches!(clicked, Some(Click::Menu(_)));
+        self.show_header_menu(ui, &mut choices, opens_menu.then_some(SetOpenCommand::Bool(true)));
+
+        if choices.revision() != before {
+            choices.store(ui, self.id);
+            ui.ctx().request_repaint();
+        }
         self.shown = Some(shown);
 
         if clicked.is_some() {
@@ -228,6 +269,10 @@ impl<K: Clone + PartialEq> Table<K> {
         let action = match clicked {
             Some(Click::Header(column)) => {
                 self.sort_by(column);
+                None
+            }
+            Some(Click::Menu(column)) => {
+                self.menu_column = column;
                 None
             }
             Some(Click::Row(row)) => Some((row, false)),
@@ -284,11 +329,14 @@ impl<K: Clone + PartialEq> Table<K> {
         shown.iter().position(|&row| self.rows[row].key == *selected)
     }
 
-    fn show_grid(&mut self, ui: &mut Ui, shown: &[usize]) -> Option<Click> {
+    fn show_grid(&mut self, ui: &mut Ui, shown: &[usize], choices: &mut ColumnChoices) -> Option<Click> {
         let palette = Palette::from_ui(ui);
         let mut clicked = None;
+        let visible: Vec<usize> =
+            (0..self.columns.len()).filter(|&index| choices.is_shown(&self.columns[index])).collect();
 
         let mut builder = TableBuilder::new(ui)
+            .id_salt(("grid", self.laid_out))
             .striped(true)
             .resizable(true)
             .sense(Sense::click())
@@ -297,11 +345,12 @@ impl<K: Clone + PartialEq> Table<K> {
 
         // The last column takes the room that is left, so the rows reach the
         // edge of the pane.
-        for (index, column) in self.columns.iter().enumerate() {
-            let width = if index + 1 == self.columns.len() {
-                TableColumn::remainder().at_least(column.width)
+        for &index in &visible {
+            let width = choices.width(&self.columns[index]);
+            let width = if Some(&index) == visible.last() {
+                TableColumn::remainder().at_least(width)
             } else {
-                TableColumn::initial(column.width).at_least(24.0)
+                TableColumn::initial(width).at_least(MIN_WIDTH)
             };
 
             builder = builder.column(width.clip(true));
@@ -314,11 +363,12 @@ impl<K: Clone + PartialEq> Table<K> {
         }
 
         let table = builder.header(ROW_HEIGHT, |mut header| {
-            for (index, column) in self.columns.iter().enumerate() {
+            for &index in &visible {
+                let column = &self.columns[index];
                 let is_sorted = index == self.sort_column;
 
                 let (_, response) = header.col(|ui| {
-                    ui.add(Label::new(strong(column.title)).truncate());
+                    ui.add(Label::new(strong(column.icon.unwrap_or(column.title))).truncate());
 
                     if is_sorted {
                         let arrow = if self.descending { icons::DESCENDING } else { icons::ASCENDING };
@@ -331,11 +381,23 @@ impl<K: Clone + PartialEq> Table<K> {
 
                 if response.clicked() {
                     clicked = Some(Click::Header(index));
+                } else if response.secondary_clicked() {
+                    clicked = Some(Click::Menu(index));
                 }
             }
         });
 
         table.body(|body| {
+            // A width that differs was dragged. The last column only takes
+            // the room that is left, which is nobody's choice.
+            let resizable = visible.iter().zip(body.widths()).take(visible.len() - 1);
+            for (&index, &width) in resizable {
+                let column = &self.columns[index];
+                if (width - choices.width(column)).abs() > 0.5 {
+                    choices.set_width(column, width);
+                }
+            }
+
             // Only the rows in sight get here.
             body.rows(ROW_HEIGHT, shown.len(), |mut drawn| {
                 let index = shown[drawn.index()];
@@ -343,7 +405,7 @@ impl<K: Clone + PartialEq> Table<K> {
                 let is_selected = self.selected.as_ref() == Some(&row.key);
                 drawn.set_selected(is_selected);
 
-                for cell in &row.cells {
+                for cell in visible.iter().map(|&index| &row.cells[index]) {
                     drawn.col(|ui| {
                         let text = match cell.icon {
                             Some(icon) => icon.text(&palette, 15.0),
@@ -371,11 +433,82 @@ impl<K: Clone + PartialEq> Table<K> {
 
         clicked
     }
+
+    /// The menu of the header: how to sort by the column it was opened on,
+    /// and which columns there are. It stays open while columns are ticked,
+    /// even where the one it was opened on goes.
+    fn show_header_menu(&mut self, ui: &mut Ui, choices: &mut ColumnChoices, open: Option<SetOpenCommand>) {
+        let id = ui.scope_id().with("header menu");
+
+        Popup::new(id, ui.ctx().clone(), PopupAnchor::PointerFixed, ui.layer_id())
+            .kind(PopupKind::Menu)
+            .layout(Layout::top_down_justified(Align::Min))
+            .style(menu_style)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .open_memory(open)
+            .show(|ui| self.show_header_choices(ui, choices));
+    }
+
+    fn show_header_choices(&mut self, ui: &mut Ui, choices: &mut ColumnChoices) {
+        let column = self.columns[self.menu_column];
+        let is_sorted = self.sort_column == self.menu_column;
+
+        for (descending, label) in [(false, texts().sort_ascending), (true, texts().sort_descending)] {
+            if ui.selectable_label(is_sorted && self.descending == descending, label).clicked() {
+                self.sort_in(self.menu_column, descending);
+                ui.close();
+            }
+        }
+        if column.can_be_hidden() && ui.button(texts().reset_width).clicked() {
+            choices.reset_width(&column);
+            ui.close();
+        }
+        ui.separator();
+
+        for column in self.columns.iter().filter(|column| column.can_be_hidden()) {
+            let mut is_shown = choices.is_shown(column);
+            let can_change = !is_shown || choices.can_hide_one(&self.columns);
+
+            if ui.add_enabled(can_change, Checkbox::new(&mut is_shown, column.title)).changed() {
+                choices.toggle(&self.columns, column);
+            }
+        }
+        ui.separator();
+
+        if ui.button(texts().fit_widths).clicked() {
+            self.fit_widths(ui, choices);
+            ui.close();
+        }
+        if ui.add_enabled(!choices.is_default(), Button::new(texts().default_columns)).clicked() {
+            choices.reset();
+            ui.close();
+        }
+    }
+
+    fn fit_widths(&self, ui: &Ui, choices: &mut ColumnChoices) {
+        /// Room for the arrow of the column that is sorted by.
+        const ARROW: f32 = 20.0;
+
+        let width_of = |text: &str, style: TextStyle| {
+            let font = style.resolve(ui.style());
+            ui.painter().layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER).size().x
+        };
+
+        // A column of icons has the width of an icon.
+        for (index, column) in self.columns.iter().enumerate().filter(|(_, column)| column.is_of_texts()) {
+            let title = width_of(column.title, TextStyle::Button) + ARROW;
+            let texts = self.rows.iter().map(|row| width_of(&row.cells[index].text, TextStyle::Body));
+
+            choices.fit(column, texts.fold(title, f32::max));
+        }
+    }
 }
 
-/// What was clicked: a column by its number, or a row by its place in `rows`.
+/// What was clicked: a column by its place in `columns`, or a row by its place in `rows`.
 enum Click {
     Header(usize),
+    /// The other mouse button on a header.
+    Menu(usize),
     Row(usize),
     RowTwice(usize),
 }
@@ -389,7 +522,7 @@ mod tests {
     use super::*;
     use crate::theme::{DEFAULT_COLOUR, install};
 
-    const COLUMNS: &[Column] = &[Column { title: "Address", width: 80.0 }, Column { title: "Name", width: 120.0 }];
+    const COLUMNS: [Column; 2] = [Column::new("address", "Address", 80.0), Column::new("name", "Name", 120.0)];
 
     fn devices(names: &[(u16, &str)]) -> Table<u16> {
         let rows = names
@@ -400,7 +533,7 @@ mod tests {
             })
             .collect();
 
-        Table::new(COLUMNS, rows)
+        Table::new("devices", COLUMNS.to_vec(), rows)
     }
 
     fn shown_keys(table: &Table<u16>) -> Vec<u16> {
@@ -486,5 +619,75 @@ mod tests {
         harness.key_press(Key::ArrowDown);
         harness.run();
         assert_eq!(harness.state().selected(), Some(&1));
+    }
+
+    #[test]
+    fn the_menu_of_the_header_hides_columns_and_sorts() {
+        let mut harness = harness(devices(&[(1, "Relay"), (2, "Dimmer")]));
+        harness.run();
+
+        harness.get_by_role_and_label(accesskit::Role::ColumnHeader, "Name").click_secondary();
+        harness.run();
+        harness.get_by_label("Sort descending").click();
+        harness.run();
+        assert_eq!(shown_keys(harness.state()), [1, 2]);
+        assert!(harness.query_by_label("Sort descending").is_none(), "the menu is closed");
+
+        // The column the menu was opened on goes, the menu does not.
+        harness.get_by_role_and_label(accesskit::Role::ColumnHeader, "Name").click_secondary();
+        harness.run();
+        harness.get_by_role_and_label(accesskit::Role::CheckBox, "Name").click();
+        harness.run();
+        assert!(harness.query_by_role_and_label(accesskit::Role::ColumnHeader, "Name").is_none());
+
+        harness.get_by_label("Default columns").click();
+        harness.run();
+        harness.get_by_role_and_label(accesskit::Role::ColumnHeader, "Name");
+    }
+
+    #[test]
+    fn a_dragged_width_is_kept_by_the_column_and_followed_by_other_panes() {
+        let table = || devices(&[(1, "Relay"), (2, "Dimmer")]);
+        let mut harness = Harness::builder()
+            .with_size([400.0, 400.0])
+            .with_context_setup(|context| install(context, DEFAULT_COLOUR))
+            .build_ui_state(
+                |ui: &mut egui::Ui, tables: &mut [Table<u16>; 2]| {
+                    for (index, table) in tables.iter_mut().enumerate() {
+                        ui.push_id(index, |ui| {
+                            ui.allocate_ui(egui::vec2(400.0, 150.0), |ui| table.show(ui));
+                        });
+                    }
+                },
+                [table(), table()],
+            );
+        harness.run();
+
+        let name_starts = |harness: &Harness<'_, [Table<u16>; 2]>| -> Vec<f32> {
+            harness
+                .query_all_by_role_and_label(accesskit::Role::ColumnHeader, "Name")
+                .map(|header| header.rect().left())
+                .collect()
+        };
+        let before = name_starts(&harness);
+        let header = harness
+            .query_all_by_role_and_label(accesskit::Role::ColumnHeader, "Name")
+            .next()
+            .expect("there are two tables")
+            .rect();
+
+        let line = egui::pos2(header.left() - 1.0, header.center().y);
+        harness.drag_at(line);
+        harness.run();
+        harness.hover_at(line + egui::vec2(30.0, 0.0));
+        harness.run();
+        harness.hover_at(line + egui::vec2(60.0, 0.0));
+        harness.run();
+        harness.drop_at(line + egui::vec2(60.0, 0.0));
+        harness.run();
+
+        let after = name_starts(&harness);
+        assert!(after[0] > before[0] + 50.0, "{before:?} {after:?}");
+        assert!((after[0] - after[1]).abs() < 1.0, "{after:?}");
     }
 }

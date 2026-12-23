@@ -15,6 +15,7 @@ egui_extras = { version = "0.38.1", default-features = false }
 pollster = "1.0.3"
 rfd = "0.18.0"
 serde = { workspace = true, features = ["derive"] }
+sys-locale = "0.3.2"
 zweidraehte-client = { version = "0.1.0", path = "../../crates/zweidraehte-client" }
 zweidraehte-editor = { version = "0.1.0", path = "../../crates/zweidraehte-editor" }
 zweidraehte-project = { version = "0.1.0", path = "../../crates/zweidraehte-project" }

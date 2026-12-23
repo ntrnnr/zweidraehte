@@ -12,6 +12,7 @@ use zweidraehte_editor::interface::{
 };
 
 use crate::icons;
+use crate::language::texts;
 
 /// The interfaces the last search found. One list serves every open project;
 /// which of them a project uses is part of its session.
@@ -46,7 +47,7 @@ impl Interfaces {
             }
             Err(TryRecvError::Empty) => ui.ctx().request_repaint_after(SEARCH_POLL),
             Err(TryRecvError::Disconnected) => {
-                self.notes.push("The search ended without a result.".into());
+                self.notes.push(texts().search_ended.into());
                 self.search = None;
             }
         }
@@ -56,7 +57,7 @@ impl Interfaces {
     /// menu. Nothing is sent to the network before the user asks to search.
     pub fn show_selector(&mut self, ui: &mut Ui, session: &mut Session) {
         let selection = match &session.settings().interface {
-            InterfaceSelection::Automatic => "Automatic".to_owned(),
+            InterfaceSelection::Automatic => texts().automatic.to_owned(),
             InterfaceSelection::Fixed(target) => target_label(target),
         };
 
@@ -69,14 +70,14 @@ impl Interfaces {
 
             self.show_choices(ui, session);
         });
-        response.on_hover_text("The interface to program devices through");
+        response.on_hover_text(texts().interface_help);
     }
 
     fn show_choices(&mut self, ui: &mut Ui, session: &mut Session) {
         let is_automatic = matches!(session.settings().interface, InterfaceSelection::Automatic);
 
-        let automatic = ui.selectable_label(is_automatic, "Automatic");
-        if automatic.on_hover_text("Search for the nearest interface when an operation starts").clicked() {
+        let automatic = ui.selectable_label(is_automatic, texts().automatic);
+        if automatic.on_hover_text(texts().automatic_help).clicked() {
             session.settings_mut().interface = InterfaceSelection::Automatic;
             ui.close();
         }
@@ -103,12 +104,12 @@ impl Interfaces {
         if self.search.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.weak("Searching for interfaces");
+                ui.weak(texts().searching_interfaces);
             });
         } else {
             // A plain button would close the menu, and with it the list the
             // search is about to fill.
-            let label = if self.found.is_empty() { "Search for interfaces" } else { "Search again" };
+            let label = if self.found.is_empty() { texts().search_interfaces } else { texts().search_again };
             if ui.button(format!("{} {label}", icons::SEARCH)).clicked() {
                 self.start_search(session.search_plan());
             }

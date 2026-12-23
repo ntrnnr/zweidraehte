@@ -1,0 +1,237 @@
+//! The languages of the window.
+//!
+//! Every text of the window is a field of [`Texts`], and each language fills
+//! in all of them, so one that is not translated does not compile. A new
+//! language is a file beside the others and a variant of [`Language`].
+//!
+//! TODO: What the crates below the window say, such as the reasons of errors
+//! and the names of topology edits, is in English only.
+
+use std::cell::Cell;
+
+use serde::{Deserialize, Serialize};
+
+mod english;
+mod german;
+
+/// Exhaustive by design: each language has texts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    English,
+    German,
+}
+
+impl Language {
+    pub const ALL: [Self; 2] = [Self::English, Self::German];
+
+    /// The language's name in itself, which is what its speakers look for.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::German => "Deutsch",
+        }
+    }
+
+    /// The language for a locale such as `de_AT`, and English for one there
+    /// are no texts in.
+    pub fn for_locale(locale: &str) -> Self {
+        if locale.to_lowercase().starts_with("de") { Self::German } else { Self::English }
+    }
+
+    const fn texts(self) -> &'static Texts {
+        match self {
+            Self::English => &english::TEXTS,
+            Self::German => &german::TEXTS,
+        }
+    }
+}
+
+// One thread draws the whole window. The language is a value of that thread
+// and no argument of every function that draws a word. Tests, which run on
+// threads of their own, can so use different ones side by side.
+thread_local! {
+    static CURRENT: Cell<Language> = const { Cell::new(Language::English) };
+}
+
+pub fn set_language(language: Language) {
+    CURRENT.set(language);
+}
+
+pub fn language() -> Language {
+    CURRENT.get()
+}
+
+/// The texts in the language chosen.
+pub fn texts() -> &'static Texts {
+    CURRENT.get().texts()
+}
+
+pub struct Texts {
+    // Window
+    pub projects: &'static str,
+    pub open_project: &'static str,
+    pub project_files: &'static str,
+    pub no_projects_yet: &'static str,
+    pub remove_from_list: &'static str,
+    pub unsaved_edits: &'static str,
+    pub dismiss: &'static str,
+    pub save: &'static str,
+    pub do_not_save: &'static str,
+    pub cancel: &'static str,
+
+    // Settings
+    pub settings: &'static str,
+    pub language: &'static str,
+    pub language_help: &'static str,
+    pub like_the_system: &'static str,
+    pub appearance: &'static str,
+    pub appearance_help: &'static str,
+    pub theme: &'static str,
+    pub light: &'static str,
+    pub dark: &'static str,
+    pub colour: &'static str,
+    pub another_colour: &'static str,
+    pub about: &'static str,
+    pub about_help: &'static str,
+    pub font_licenses: &'static str,
+
+    // Connection
+    pub automatic: &'static str,
+    pub automatic_help: &'static str,
+    pub interface_help: &'static str,
+    pub search_interfaces: &'static str,
+    pub search_again: &'static str,
+    pub searching_interfaces: &'static str,
+    pub search_ended: &'static str,
+
+    // Toolbar and panes
+    pub back: &'static str,
+    pub forward: &'static str,
+    pub undo: &'static str,
+    pub redo: &'static str,
+    pub split_view: &'static str,
+    pub split_below: &'static str,
+    pub split_beside: &'static str,
+    pub close_this_pane: &'static str,
+    pub keep_only_this_pane: &'static str,
+    pub split_pane_below: &'static str,
+    pub split_pane_beside: &'static str,
+    pub close_pane: &'static str,
+    pub properties: &'static str,
+    pub comment: &'static str,
+    pub information: &'static str,
+    pub changed_outside: &'static str,
+    pub read_again: &'static str,
+    pub keep_edits: &'static str,
+    pub was_read_again: &'static str,
+
+    // Tables
+    pub filter: &'static str,
+    pub show_all_rows: &'static str,
+    pub sort_ascending: &'static str,
+    pub sort_descending: &'static str,
+    pub reset_width: &'static str,
+    pub fit_widths: &'static str,
+    pub default_columns: &'static str,
+    pub nothing_here: &'static str,
+    pub no_row_matches: &'static str,
+    pub nothing_to_show: &'static str,
+
+    // Views and what is in them
+    pub buildings: &'static str,
+    pub topology: &'static str,
+    pub group_addresses: &'static str,
+    pub search_folders: &'static str,
+    pub in_no_room: &'static str,
+    pub linked_with_nothing: &'static str,
+    pub devices: &'static str,
+    pub spaces: &'static str,
+    pub lines: &'static str,
+    pub segments: &'static str,
+    pub linked_objects: &'static str,
+
+    // Columns and properties
+    pub address: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub room: &'static str,
+    pub product: &'static str,
+    pub manufacturer: &'static str,
+    pub order_number: &'static str,
+    pub serial_number: &'static str,
+    pub found: &'static str,
+    pub kind: &'static str,
+    pub line: &'static str,
+    pub medium: &'static str,
+    pub segment: &'static str,
+    pub coupler: &'static str,
+    pub data_type: &'static str,
+    pub objects: &'static str,
+    pub object: &'static str,
+    pub group_address: &'static str,
+    pub device: &'static str,
+    pub role: &'static str,
+    pub sending: &'static str,
+    pub listening: &'static str,
+    pub file: &'static str,
+    pub shows: &'static str,
+    pub shows_unlinked: &'static str,
+    pub identifier: &'static str,
+    pub security: &'static str,
+    pub data_secure: &'static str,
+    pub on: &'static str,
+    pub off: &'static str,
+    pub yes: &'static str,
+    pub left_out: &'static str,
+    pub catalog_item: &'static str,
+    pub multicast_address: &'static str,
+    pub domain_address: &'static str,
+    pub as_in_product: &'static str,
+    pub not_chosen: &'static str,
+    pub not_known: &'static str,
+    pub authentication: &'static str,
+    pub authentication_confidentiality: &'static str,
+    pub building: &'static str,
+    pub building_part: &'static str,
+    pub floor: &'static str,
+    pub distribution_board: &'static str,
+    pub stairway: &'static str,
+    pub corridor: &'static str,
+    pub space_area: &'static str,
+    pub ground: &'static str,
+
+    // With something in them
+    pub close_named: fn(&str) -> String,
+    pub open_named: fn(&str) -> String,
+    pub view_named: fn(&str) -> String,
+    pub cannot_open: fn(&str, &str) -> String,
+    pub save_edits_in: fn(&str) -> String,
+    pub not_saved: fn(&str) -> String,
+    pub cannot_read_again: fn(&str) -> String,
+    pub undo_named: fn(&str) -> String,
+    pub redo_named: fn(&str) -> String,
+    pub changed_named: fn(&str) -> String,
+    pub renamed_named: fn(&str) -> String,
+    pub moved_named: fn(&str) -> String,
+    pub changed_serial: fn(&str) -> String,
+    pub no_individual_address: fn(&str) -> String,
+    pub no_group_address: fn(&str) -> String,
+    pub version: fn(&str) -> String,
+    pub shown_of_all: fn(usize, usize) -> String,
+    pub device_count: fn(usize) -> String,
+    /// In the order of [`COLOURS`](crate::theme::COLOURS).
+    pub colours: [&'static str; 7],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Language;
+
+    #[test]
+    fn a_locale_without_texts_gets_english() {
+        assert_eq!(Language::for_locale("de_AT.UTF-8"), Language::German);
+        assert_eq!(Language::for_locale("de-DE"), Language::German);
+        assert_eq!(Language::for_locale("fr-FR"), Language::English);
+        assert_eq!(Language::for_locale("C"), Language::English);
+    }
+}

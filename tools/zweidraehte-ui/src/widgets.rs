@@ -6,6 +6,7 @@ use eframe::egui::{
 };
 
 use crate::icons::{self, Icon};
+use crate::language::texts;
 use crate::theme::Palette;
 
 /// A button of one icon. Its name is what the pointer and a screen reader
@@ -34,7 +35,7 @@ pub fn message_bar(ui: &mut Ui, id: &str, icon: &str, colour: Color32, text: &st
 
     let shown = Panel::top(id.to_owned()).frame(frame).show(ui, |ui| {
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            let is_dismissed = icon_button(ui, true, icons::CLOSE, "Dismiss").clicked();
+            let is_dismissed = icon_button(ui, true, icons::CLOSE, texts().dismiss).clicked();
 
             ui.with_layout(Layout::left_to_right(Align::Min).with_main_wrap(true), |ui| {
                 ui.label(RichText::new(icon).color(colour));

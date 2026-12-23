@@ -22,15 +22,15 @@ use egui_phosphor::Variant;
 /// The green of KNX, which the window starts with.
 pub const DEFAULT_COLOUR: Color32 = Color32::from_rgb(0x43, 0x97, 0x3F);
 
-/// The colours offered beside the picker.
-pub const COLOURS: [(&str, Color32); 7] = [
-    ("Green", DEFAULT_COLOUR),
-    ("Blue", Color32::from_rgb(0x1F, 0x6F, 0xD0)),
-    ("Teal", Color32::from_rgb(0x0F, 0x8A, 0x8A)),
-    ("Violet", Color32::from_rgb(0x74, 0x50, 0xC8)),
-    ("Red", Color32::from_rgb(0xC6, 0x3A, 0x3A)),
-    ("Orange", Color32::from_rgb(0xE0, 0x7B, 0x1A)),
-    ("Graphite", Color32::from_rgb(0x5A, 0x62, 0x6E)),
+/// The colours offered beside the picker. Their names are texts.
+pub const COLOURS: [Color32; 7] = [
+    DEFAULT_COLOUR,
+    Color32::from_rgb(0x1F, 0x6F, 0xD0),
+    Color32::from_rgb(0x0F, 0x8A, 0x8A),
+    Color32::from_rgb(0x74, 0x50, 0xC8),
+    Color32::from_rgb(0xC6, 0x3A, 0x3A),
+    Color32::from_rgb(0xE0, 0x7B, 0x1A),
+    Color32::from_rgb(0x5A, 0x62, 0x6E),
 ];
 
 /// What the colours of one theme are for.
@@ -458,9 +458,7 @@ mod tests {
         let grid = LEVELS
             .into_iter()
             .flat_map(|r| LEVELS.into_iter().flat_map(move |g| LEVELS.map(move |b| Color32::from_rgb(r, g, b))));
-        let offered = COLOURS.into_iter().map(|(_, colour)| colour);
-
-        for colour in offered.chain(grid) {
+        for colour in COLOURS.into_iter().chain(grid) {
             for theme in [Theme::Light, Theme::Dark] {
                 let palette = Palette::new(theme, colour);
 

@@ -13,6 +13,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use tempfile::TempDir;
 
 use crate::app::App;
+use crate::language::{Language, language, set_language, texts};
 use crate::theme::{COLOURS, DEFAULT_COLOUR, Palette, install};
 
 /// Two rooms on one floor, two lines, and nets of which one is secured.
@@ -78,7 +79,7 @@ fn window<'a>(theme: Theme, project: Option<&Project>) -> Harness<'a, App> {
     // The harness makes the context, so the window is set up in its first
     // frame, as it is by the launcher.
     let context = egui::Context::default();
-    let mut app = App::new(&context, None);
+    let mut app = App::new(&context, None, Language::English);
     if let Some(project) = project {
         app.open(&project.path);
         assert_eq!(app.problem(), None);
@@ -176,7 +177,7 @@ fn a_line_full_of_devices_draws_only_those_in_sight() {
 fn the_other_theme_can_be_chosen_by_hand() {
     let mut harness = window(Theme::Light, None);
 
-    harness.get_by_role_and_label(Role::Button, "Theme").click();
+    harness.get_by_role_and_label(Role::Tab, "Settings").click();
     harness.run();
     harness.get_by_label_contains("Dark").click();
     harness.run();
@@ -248,34 +249,35 @@ fn panes_split_again_and_again_and_close() {
     assert!(harness.query_by_role_and_label(Role::Button, "Close pane").is_none(), "the last pane stays");
 }
 
-#[test]
-fn a_chosen_colour_changes_both_themes_and_is_kept() {
-    #[derive(Default)]
-    struct Memory(HashMap<String, String>);
+/// What the program keeps between runs.
+#[derive(Default)]
+struct Memory(HashMap<String, String>);
 
-    impl Storage for Memory {
-        fn get_string(&self, key: &str) -> Option<String> {
-            self.0.get(key).cloned()
-        }
-
-        fn set_string(&mut self, key: &str, value: String) {
-            self.0.insert(key.into(), value);
-        }
-
-        fn remove_string(&mut self, key: &str) {
-            self.0.remove(key);
-        }
-
-        fn flush(&mut self) {}
+impl Storage for Memory {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
     }
 
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.into(), value);
+    }
+
+    fn remove_string(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+
+    fn flush(&mut self) {}
+}
+
+#[test]
+fn a_chosen_colour_changes_both_themes_and_is_kept() {
     let mut harness = window(Theme::Light, None);
-    harness.get_by_role_and_label(Role::Button, "Theme").click();
+    harness.get_by_role_and_label(Role::Tab, "Settings").click();
     harness.run();
     harness.get_by_role_and_label(Role::RadioButton, "Violet").click();
     harness.run();
 
-    let violet = COLOURS.iter().find(|(name, _)| *name == "Violet").expect("violet is offered").1;
+    let violet = COLOURS[3];
     for theme in [Theme::Light, Theme::Dark] {
         let accent = harness.ctx.style_of(theme).visuals.hyperlink_color;
         assert_eq!(accent, Palette::new(theme, violet).accent, "{theme:?}");
@@ -285,7 +287,7 @@ fn a_chosen_colour_changes_both_themes_and_is_kept() {
     harness.state().save(&mut storage);
 
     let context = egui::Context::default();
-    App::new(&context, Some(&storage));
+    App::new(&context, Some(&storage), Language::English);
     assert_eq!(
         context.style_of(Theme::Dark).visuals.hyperlink_color,
         Palette::new(Theme::Dark, violet).accent,
@@ -416,6 +418,35 @@ fn a_project_with_unsaved_edits_asks_before_it_closes() {
     assert!(!fs::read_to_string(&project.path).expect("the project is there").contains("Basement"));
 }
 
+#[test]
+fn the_language_changes_at_once_and_is_kept() {
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+
+    open_settings(&mut harness);
+    harness.get_by_label("Deutsch").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Tab, "Einstellungen");
+
+    // What the panes show was made before.
+    harness.get_by_role_and_label(Role::Tab, "house").click();
+    harness.run();
+    assert!(has_tree_item(&harness, "Keinem Raum zugewiesen"));
+    harness.get_by_role_and_label(Role::Tab, "Geräte");
+
+    let mut storage = Memory::default();
+    harness.state().save(&mut storage);
+    set_language(Language::English);
+    App::new(&egui::Context::default(), Some(&storage), Language::English);
+    assert_eq!(language(), Language::German, "the next start has it again");
+}
+
+/// The properties beside a project have a tab of this name as well.
+fn open_settings(harness: &mut Harness<'_, App>) {
+    harness.get_all_by_role_and_label(Role::Tab, "Settings").next().expect("the title bar is drawn first").click();
+    harness.run();
+}
+
 /// Draws real pictures, and leaves them in the directory named by
 /// `ZWEIDRAEHTE_UI_PICTURES` for a look at them. `ZWEIDRAEHTE_UI_PROJECT`
 /// names a project to draw in place of the made-up house.
@@ -450,13 +481,20 @@ fn draw_in_every_colour(theme: Theme, name: &str) {
         assert_eq!(picture.get_pixel(12, 12).0, title.to_array(), "{name} {page}");
     }
 
-    // The other colours, chosen in the menu, which is still open then.
-    for (colour_name, colour) in COLOURS.into_iter().skip(1) {
+    let tab = project.path.file_stem().expect("the project is a file").to_string_lossy().into_owned();
+
+    // The other colours, chosen in the settings.
+    for (colour_name, colour) in texts().colours.into_iter().zip(COLOURS).skip(1) {
         let mut harness = window(theme, Some(&project));
-        harness.get_by_role_and_label(Role::Button, "Theme").click();
-        harness.run();
+        open_settings(&mut harness);
         harness.get_by_role_and_label(Role::RadioButton, colour_name).click();
         harness.run();
+
+        // One picture is of the settings, the others are of the project.
+        if colour != COLOURS[1] {
+            harness.get_by_role_and_label(Role::Tab, &tab).click();
+            harness.run();
+        }
 
         let picture = harness.render().expect("the adapter draws");
 

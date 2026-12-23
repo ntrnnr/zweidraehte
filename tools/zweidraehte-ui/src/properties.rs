@@ -15,6 +15,7 @@ use zweidraehte_project::{
 use zweidraehte_proto::address::IndividualAddress;
 
 use crate::contents::{device_node, medium_label, name_or, place_of, security_label, space_kind_label};
+use crate::language::texts;
 use crate::navigation::Item;
 use crate::theme::{Palette, strong};
 
@@ -115,16 +116,12 @@ impl Properties {
 
     /// The name goes first. Without one the identifier stands in for it.
     fn name(self, labels: &Labels, id: &str) -> Self {
-        self.text("Name", TextField::Name, labels.name.as_deref().unwrap_or_default(), id)
+        self.text(texts().name, TextField::Name, labels.name.as_deref().unwrap_or_default(), id)
     }
 
     fn description_and_comment(self, labels: &Labels) -> Self {
-        self.text("Description", TextField::Description, labels.description.as_deref().unwrap_or_default(), "").text(
-            "Comment",
-            TextField::Comment,
-            labels.comment.as_deref().unwrap_or_default(),
-            "",
-        )
+        self.text(texts().description, TextField::Description, labels.description.as_deref().unwrap_or_default(), "")
+            .text(texts().comment, TextField::Comment, labels.comment.as_deref().unwrap_or_default(), "")
     }
 }
 
@@ -137,19 +134,24 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
 
     Some(match item {
         Item::Project => new
-            .text("Language", TextField::Language, project.language.as_deref().unwrap_or_default(), "As in the product")
+            .text(
+                texts().language,
+                TextField::Language,
+                project.language.as_deref().unwrap_or_default(),
+                texts().as_in_product,
+            )
             .shown(
                 Information,
-                "File",
+                texts().file,
                 project.project_path().map(|path| path.display().to_string()).unwrap_or_default(),
             )
-            .shown(Information, "Devices", project.devices.len().to_string())
-            .shown(Information, "Group addresses", project.nets.len().to_string())
-            .shown(Information, "Spaces", project.spaces.len().to_string()),
+            .shown(Information, texts().devices, project.devices.len().to_string())
+            .shown(Information, texts().group_addresses, project.nets.len().to_string())
+            .shown(Information, texts().spaces, project.spaces.len().to_string()),
 
         Item::SearchFolders => new,
-        Item::Unlinked => new.shown(Information, "Shows", "Group addresses that no object is linked with"),
-        Item::NoSpace => new.shown(Information, "Devices", project.devices_without_location().len().to_string()),
+        Item::Unlinked => new.shown(Information, texts().shows, texts().shows_unlinked),
+        Item::NoSpace => new.shown(Information, texts().devices, project.devices_without_location().len().to_string()),
 
         Item::Space(id) => {
             let space = project.spaces.get(id)?;
@@ -157,19 +159,17 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
                 SpaceKind::ALL.iter().map(|kind| (space_kind_label(*kind).to_owned(), Change::SpaceKind(*kind)));
 
             new.name(&space.labels, id.as_str())
-                .choice("Kind", kinds.collect(), space_kind_label(space.kind))
+                .choice(texts().kind, kinds.collect(), space_kind_label(space.kind))
                 .description_and_comment(&space.labels)
-                .shown(Information, "Identifier", id.as_str())
+                .shown(Information, texts().identifier, id.as_str())
         }
 
         Item::Area(number) => {
             let area = project.topology_tree().into_iter().find(|area| area.number == *number)?;
 
-            new.text("Name", TextField::Name, area.name, "").shown(Settings, "Address", area.number.to_string()).shown(
-                Information,
-                "Lines",
-                area.lines.len().to_string(),
-            )
+            new.text(texts().name, TextField::Name, area.name, "")
+                .shown(Settings, texts().address, area.number.to_string())
+                .shown(Information, texts().lines, area.lines.len().to_string())
         }
 
         Item::Segment(at) => {
@@ -179,19 +179,19 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
             let coupler =
                 topology.router.and_then(|id| project.devices.get(&id)).map(|device| device_node(device).label);
 
-            new.text("Name", TextField::Name, segment_name(project, *at)?, "")
-                .shown(Settings, "Address", address)
-                .shown(Settings, "Medium", medium_label(topology.medium))
+            new.text(texts().name, TextField::Name, segment_name(project, *at)?, "")
+                .shown(Settings, texts().address, address)
+                .shown(Settings, texts().medium, medium_label(topology.medium))
                 .shown(Settings, domain_label(topology.domain), domain)
-                .shown(Information, "Coupler", coupler.unwrap_or_default())
+                .shown(Information, texts().coupler, coupler.unwrap_or_default())
         }
 
         Item::Range(range) => {
             let name = project.group_ranges.get(range).map(|named| named.name.as_str());
 
-            new.text("Name", TextField::Name, name.unwrap_or_default(), &range.to_string()).shown(
+            new.text(texts().name, TextField::Name, name.unwrap_or_default(), &range.to_string()).shown(
                 Settings,
-                "Address",
+                texts().address,
                 range.to_string(),
             )
         }
@@ -207,11 +207,16 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
             let policies = policies.map(|policy| (security_label(policy).to_owned(), Change::Security(policy)));
 
             new.name(&net.labels, id.as_str())
-                .text("Address", TextField::Address, net.address.to_string(), "")
-                .text("Data type", TextField::DataType, net.dpt.as_deref().unwrap_or_default(), "Not chosen")
-                .choice("Security", policies.into(), security_label(net.security))
+                .text(texts().address, TextField::Address, net.address.to_string(), "")
+                .text(
+                    texts().data_type,
+                    TextField::DataType,
+                    net.dpt.as_deref().unwrap_or_default(),
+                    texts().not_chosen,
+                )
+                .choice(texts().security, policies.into(), security_label(net.security))
                 .description_and_comment(&net.labels)
-                .shown(Information, "Identifier", id.as_str())
+                .shown(Information, texts().identifier, id.as_str())
         }
 
         Item::Device(id) => {
@@ -220,31 +225,38 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
             let product = session.product_label(device);
             let serial = device.serial.map(|serial| format_serial(&serial)).unwrap_or_default();
 
-            let chosen = if device.location.is_some() { place_of(project, device) } else { NO_ROOM.to_owned() };
+            let chosen =
+                if device.location.is_some() { place_of(project, device) } else { texts().in_no_room.to_owned() };
             let properties = new
                 .name(&device.labels, id.as_str())
-                .text("Address", TextField::Address, device.address.to_string(), "")
-                .choice("Room", rooms(project), chosen)
-                .shown(Settings, "Medium", medium_label(device.medium))
-                .text("Serial number", TextField::SerialNumber, serial, "Not known")
-                .shown(Settings, "Data Secure", if device.data_secure.is_enabled() { "On" } else { "Off" })
-                .shown(Settings, "Left out of project operations", if device.active { "" } else { "Yes" })
+                .text(texts().address, TextField::Address, device.address.to_string(), "")
+                .choice(texts().room, rooms(project), chosen)
+                .shown(Settings, texts().medium, medium_label(device.medium))
+                .text(texts().serial_number, TextField::SerialNumber, serial, texts().not_known)
+                .shown(
+                    Settings,
+                    texts().data_secure,
+                    if device.data_secure.is_enabled() { texts().on } else { texts().off },
+                )
+                .shown(Settings, texts().left_out, if device.active { "" } else { texts().yes })
                 .description_and_comment(&device.labels);
 
             let properties = match product {
                 Some(product) => properties
-                    .shown(Information, "Product", &product.name)
-                    .shown(Information, "Manufacturer", &product.manufacturer)
-                    .shown(Information, "Order number", &product.order_number),
+                    .shown(Information, texts().product, &product.name)
+                    .shown(Information, texts().manufacturer, &product.manufacturer)
+                    .shown(Information, texts().order_number, &product.order_number),
                 None => properties,
             };
 
-            properties.shown(Information, "Catalog item", catalog_item).shown(Information, "Identifier", id.as_str())
+            properties.shown(Information, texts().catalog_item, catalog_item).shown(
+                Information,
+                texts().identifier,
+                id.as_str(),
+            )
         }
     })
 }
-
-const NO_ROOM: &str = "In no room";
 
 /// Every place a device can be put. An inner one is named with what it is
 /// in, since every floor may have a corridor.
@@ -259,7 +271,7 @@ fn rooms(project: &AuthoredProject) -> Vec<(String, Change)> {
         }
     }
 
-    let mut rooms = vec![(NO_ROOM.to_owned(), Change::Room(None))];
+    let mut rooms = vec![(texts().in_no_room.to_owned(), Change::Room(None))];
     add(project.building_tree(), "", &mut rooms);
 
     rooms
@@ -286,8 +298,8 @@ fn segment_name(project: &AuthoredProject, at: SegmentRef) -> Option<String> {
 /// What the domain of a segment is called on its medium.
 fn domain_label(domain: Option<DomainAddress>) -> &'static str {
     match domain {
-        Some(DomainAddress::Ip(_)) => "Multicast address",
-        _ => "Domain address",
+        Some(DomainAddress::Ip(_)) => texts().multicast_address,
+        _ => texts().domain_address,
     }
 }
 
@@ -308,8 +320,7 @@ pub fn apply(session: &mut Session, item: &Item, change: Change) -> core::result
             // message can name what was typed.
             match (item, field) {
                 (Item::Device(id), TextField::Address) => {
-                    let address =
-                        text.parse().map_err(|_| format!("“{text}” is no individual address, such as 1.1.10"))?;
+                    let address = text.parse().map_err(|_| (texts().no_individual_address)(text))?;
                     let segment = editor.project().devices.get(id).map_or(0, |device| {
                         // On another line the segment it was on is not there.
                         let at = device.segment_ref();
@@ -320,7 +331,7 @@ pub fn apply(session: &mut Session, item: &Item, change: Change) -> core::result
                     editor.check_media(&action).and_then(|()| editor.apply_topology(&action))
                 }
                 (Item::Net(id), TextField::Address) => {
-                    let address = text.parse().map_err(|_| format!("“{text}” is no group address, such as 1/0/12"))?;
+                    let address = text.parse().map_err(|_| (texts().no_group_address)(text))?;
 
                     edit_net(editor, id, |net| net.address = address)
                 }
@@ -331,7 +342,7 @@ pub fn apply(session: &mut Session, item: &Item, change: Change) -> core::result
                         Some(parse_serial(text).map_err(|error| error_message(&error))?)
                     };
 
-                    editor.edit_project(format!("Changed the serial number of {id}"), |project| {
+                    editor.edit_project((texts().changed_serial)(id.as_str()), |project| {
                         project.render_device_serial_update(id, serial)
                     })
                 }
@@ -342,7 +353,7 @@ pub fn apply(session: &mut Session, item: &Item, change: Change) -> core::result
         Change::SpaceKind(kind) => edit_space(editor, item, |space| space.kind = kind),
 
         Change::Room(room) => match item {
-            Item::Device(id) => editor.edit_project(format!("Moved {id}"), |project| {
+            Item::Device(id) => editor.edit_project((texts().moved_named)(id.as_str()), |project| {
                 project.render_device_location_update(std::slice::from_ref(id), room.as_ref())
             }),
             _ => Ok(()),
@@ -371,7 +382,7 @@ fn edit_net(editor: &mut ProjectEditor, id: &NetId, edit: impl FnOnce(&mut Draft
     };
     edit(&mut draft);
 
-    editor.edit_project(format!("Changed {id}"), |project| project.render_net_update(&draft))
+    editor.edit_project((texts().changed_named)(id.as_str()), |project| project.render_net_update(&draft))
 }
 
 fn edit_space(editor: &mut ProjectEditor, item: &Item, edit: impl FnOnce(&mut SpaceDraft)) -> Result<()> {
@@ -380,7 +391,7 @@ fn edit_space(editor: &mut ProjectEditor, item: &Item, edit: impl FnOnce(&mut Sp
     let mut draft = SpaceDraft { id: id.clone(), kind: space.kind, labels: space.labels.clone() };
     edit(&mut draft);
 
-    editor.edit_project(format!("Changed {id}"), |project| project.render_space_update(&draft))
+    editor.edit_project((texts().changed_named)(id.as_str()), |project| project.render_space_update(&draft))
 }
 
 /// The texts that are taken as they are. An empty one is taken away.
@@ -428,7 +439,7 @@ fn edit_text(editor: &mut ProjectEditor, item: &Item, field: TextField, text: &s
             editor.apply_topology(&TopologyAction::UpdateSegment { at: *at, draft })
         }
 
-        Item::Range(range) => editor.edit_project(format!("Renamed {range}"), |project| {
+        Item::Range(range) => editor.edit_project((texts().renamed_named)(&range.to_string()), |project| {
             project.render_group_range_update(*range, given.as_deref())
         }),
         Item::Net(id) if field == TextField::DataType => edit_net(editor, id, |net| net.dpt = given),
@@ -439,7 +450,9 @@ fn edit_text(editor: &mut ProjectEditor, item: &Item, field: TextField, text: &s
             let mut labels = device.labels.clone();
             relabel(&mut labels);
 
-            editor.edit_project(format!("Changed {id}"), |project| project.render_device_labels_update(id, &labels))
+            editor.edit_project((texts().changed_named)(id.as_str()), |project| {
+                project.render_device_labels_update(id, &labels)
+            })
         }
     }
 }
@@ -502,7 +515,7 @@ impl Form {
             }
 
             if is_empty {
-                ui.weak("Nothing to show.");
+                ui.weak(texts().nothing_to_show);
             }
         });
 

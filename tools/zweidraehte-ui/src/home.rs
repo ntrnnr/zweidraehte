@@ -9,6 +9,7 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 
 use crate::icons;
+use crate::language::texts;
 use crate::theme::{Palette, strong};
 use crate::widgets::icon_button;
 
@@ -63,16 +64,16 @@ pub fn show(ui: &mut Ui, recent: &RecentProjects) -> Option<HomeAction> {
 
     CentralPanel::default().frame(Frame::new().fill(palette.surface).inner_margin(24)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(strong("Projects").size(17.0));
+            ui.label(strong(texts().projects).size(17.0));
 
-            if ui.button(format!("{} Open project", icons::OPEN)).clicked() {
+            if ui.button(format!("{} {}", icons::OPEN, texts().open_project)).clicked() {
                 action = Some(HomeAction::Pick);
             }
         });
         ui.add_space(16.0);
 
         if recent.0.is_empty() {
-            ui.weak("Open a project file, or drop one onto this window.");
+            ui.weak(texts().no_projects_yet);
             return;
         }
 
@@ -97,7 +98,7 @@ fn show_card(ui: &mut Ui, project: &RecentProject) -> Option<HomeAction> {
     let folder = project.path.parent().unwrap_or(Path::new("")).display().to_string();
 
     let (area, response) = ui.allocate_exact_size(CARD, Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, true, format!("Open {name}")));
+    response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, true, (texts().open_named)(&name)));
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
 
     let (fill, border) =
@@ -113,7 +114,7 @@ fn show_card(ui: &mut Ui, project: &RecentProject) -> Option<HomeAction> {
 
             let is_forgotten = ui
                 .with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    let is_forgotten = icon_button(ui, true, icons::FORGET, "Remove from this list").clicked();
+                    let is_forgotten = icon_button(ui, true, icons::FORGET, texts().remove_from_list).clicked();
 
                     ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                         ui.label(icons::PROJECT.text(&palette, 24.0));
@@ -124,7 +125,7 @@ fn show_card(ui: &mut Ui, project: &RecentProject) -> Option<HomeAction> {
                 })
                 .inner;
 
-            let devices = if project.devices == 1 { "1 device".into() } else { format!("{} devices", project.devices) };
+            let devices = (texts().device_count)(project.devices);
             ui.label(RichText::new(devices).small().color(palette.text_weak));
             ui.add(Label::new(RichText::new(folder).small().color(palette.text_weak)).truncate());
 
