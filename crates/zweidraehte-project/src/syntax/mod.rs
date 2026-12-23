@@ -6,12 +6,14 @@ mod render;
 mod render_building;
 mod render_net;
 mod render_topology;
+mod security;
 mod validate;
 
 pub use parser::ParseError;
 pub use render::{DraftNet, ProjectDeviceDraft, RenderError, render_single_device_project};
 pub use render_building::SpaceDraft;
 pub use render_topology::{LineDraft, SegmentDraft};
+pub use security::{SecurityEdit, SecurityEffect};
 pub use validate::{Download, ValidatedProject, ValidationError};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,9 +23,9 @@ use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::model::{
     BuildingSpace, CouplerRole, CouplerRoutingPolicy, DomainAddress, ExternalSender, GroupRange, GroupRangeName,
-    IpLineConfiguration, IpServiceSecurity, LineTopology, Medium, Net, NetId, NetSecurityPolicy, PathHop,
-    ProjectDevice, ProjectDeviceId, RouterRole, SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, Space, SpaceId,
-    TopologyArea, TopologyError, TopologyLine, TopologySegment,
+    IpLineConfiguration, IpServiceSecurity, LineTopology, Medium, Net, NetId, PathHop, ProjectDevice, ProjectDeviceId,
+    RouterRole, SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, Space, SpaceId, TopologyArea, TopologyError,
+    TopologyLine, TopologySegment,
 };
 use parser::parse_project;
 
@@ -514,49 +516,6 @@ impl AuthoredProject {
                 ip: line.ip,
             })
         })
-    }
-
-    /// Resolve one net's authored security policy against the complete active
-    /// topology.
-    ///
-    /// `Automatic` protects the net only when it has at least one participant
-    /// and every active managed or declared external participant uses Data
-    /// Secure. The result is therefore always an executable policy and never
-    /// depends on whether an old group key happens to exist in the key store.
-    pub fn effective_net_security(&self, net_id: &NetId) -> Option<NetSecurityPolicy> {
-        let net = self.nets.get(net_id)?;
-        if net.security != NetSecurityPolicy::Automatic {
-            return Some(net.security);
-        }
-
-        let mut has_participant = false;
-        for device in self.devices.values().filter(|device| device.active) {
-            let participates = device
-                .objects
-                .values()
-                .any(|object| object.memberships.iter().any(|membership| &membership.net == net_id));
-            if !participates {
-                continue;
-            }
-
-            has_participant = true;
-            if !device.data_secure.is_enabled() {
-                return Some(NetSecurityPolicy::Plain);
-            }
-        }
-
-        for sender in self.external_senders.values() {
-            if !sender.nets.contains(net_id) {
-                continue;
-            }
-
-            has_participant = true;
-            if !sender.data_secure.is_enabled() {
-                return Some(NetSecurityPolicy::Plain);
-            }
-        }
-
-        Some(if has_participant { NetSecurityPolicy::AuthenticationConfidentiality } else { NetSecurityPolicy::Plain })
     }
 
     /// Group addresses which need to cross a filtering coupler's boundary.

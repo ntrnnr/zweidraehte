@@ -62,8 +62,8 @@ pub use storage::{
 };
 #[cfg(feature = "syntax")]
 pub use syntax::{
-    AuthoredProject, Download, DraftNet, LineDraft, ParseError, ProjectDeviceDraft, RenderError, SegmentDraft,
-    SpaceDraft, ValidatedProject, ValidationError, render_single_device_project,
+    AuthoredProject, Download, DraftNet, LineDraft, ParseError, ProjectDeviceDraft, RenderError, SecurityEdit,
+    SecurityEffect, SegmentDraft, SpaceDraft, ValidatedProject, ValidationError, render_single_device_project,
 };
 pub use topology_input::{
     IpAssignmentKind, IpDeviceInput, STANDARD_ROUTING_MULTICAST, TopologyInputError, check_routing, ip_line,

@@ -11,7 +11,9 @@ use super::attributes::{AttributeEdit, insert_after, label_declarations};
 use super::parser::spell_dpt;
 use super::render::{DraftNet, RenderError, appended, policy_name, render_ack_slots, render_nets};
 use super::render_topology::{apply, insert_before_declaration, removals};
-use crate::{GroupRange, MembershipRole, NetId, ObjectFlagOverrides, SourceSpan};
+use crate::{
+    GroupRange, MembershipRole, NetId, ObjectFlagOverrides, ProjectDeviceId, ProjectObjectConfiguration, SourceSpan,
+};
 
 impl AuthoredProject {
     /// Add a net with nothing on it.
@@ -94,6 +96,29 @@ impl AuthoredProject {
         Ok(apply(&self.source, self.net_removal(&nets, names)?))
     }
 
+    /// Take the links to `nets` away from one object. It then sends to the
+    /// next net it is linked with, and is deleted once it has nothing to say,
+    /// as with [`Self::render_net_remove`].
+    ///
+    /// The acknowledge slots of the device are allocated anew when the
+    /// project is saved.
+    pub fn render_object_unlink(
+        &self,
+        device: &ProjectDeviceId,
+        object: u16,
+        nets: &BTreeSet<NetId>,
+    ) -> Result<String, RenderError> {
+        let device = self.devices.get(device).ok_or_else(|| RenderError::UnknownDevice(device.clone()))?;
+        let (mut declarations, mut replacements) = (Vec::new(), Vec::new());
+
+        if let Some(object) = device.objects.get(&object) {
+            unlink(object, nets, &mut declarations, &mut replacements);
+        }
+        replacements.extend(removals(&self.source, declarations));
+
+        Ok(apply(&self.source, replacements))
+    }
+
     /// The edits that delete `nets` and their links, and the declarations at
     /// `others` with them.
     fn net_removal(
@@ -114,24 +139,7 @@ impl AuthoredProject {
         }
 
         for object in self.devices.values().flat_map(|device| device.objects.values()) {
-            let (gone, kept): (Vec<_>, Vec<_>) =
-                object.memberships.iter().partition(|membership| nets.contains(&membership.net));
-
-            if gone.is_empty() {
-                continue;
-            }
-
-            if kept.is_empty() && object.flags == ObjectFlagOverrides::default() {
-                declarations.push(object.span);
-                continue;
-            }
-
-            declarations.extend(gone.iter().map(|membership| membership.span));
-
-            let lost_sending = gone.iter().any(|membership| membership.role == MembershipRole::Primary);
-            if let Some(next) = kept.first().filter(|_| lost_sending) {
-                replacements.push((next.span, format!("on {}", next.net)));
-            }
+            unlink(object, nets, &mut declarations, &mut replacements);
         }
 
         for device in self.devices.values() {
@@ -163,6 +171,33 @@ impl AuthoredProject {
             Some(dpt) if !is_dpt(dpt) => Err(RenderError::InvalidDpt(dpt.clone())),
             _ => Ok(()),
         }
+    }
+}
+
+/// Collect what goes and what changes when `object` leaves `nets`.
+fn unlink(
+    object: &ProjectObjectConfiguration,
+    nets: &BTreeSet<NetId>,
+    declarations: &mut Vec<SourceSpan>,
+    replacements: &mut Vec<(SourceSpan, String)>,
+) {
+    let (gone, kept): (Vec<_>, Vec<_>) =
+        object.memberships.iter().partition(|membership| nets.contains(&membership.net));
+
+    if gone.is_empty() {
+        return;
+    }
+
+    if kept.is_empty() && object.flags == ObjectFlagOverrides::default() {
+        declarations.push(object.span);
+        return;
+    }
+
+    declarations.extend(gone.iter().map(|membership| membership.span));
+
+    let lost_sending = gone.iter().any(|membership| membership.role == MembershipRole::Primary);
+    if let Some(next) = kept.first().filter(|_| lost_sending) {
+        replacements.push((next.span, format!("on {}", next.net)));
     }
 }
 
@@ -402,6 +437,26 @@ area 1 house {
         assert_eq!(objects[&1].memberships[0].role, MembershipRole::Primary);
         assert_eq!(objects[&1].memberships[1].role, MembershipRole::Additional);
         assert_eq!(objects[&3].flags.read, Some(true));
+    }
+
+    #[test]
+    fn one_object_is_unlinked_and_the_net_stays() {
+        let project = parsed(LINKED);
+        let switch = "switch".parse().expect("test identifier");
+        let unlink = |object, nets| project.render_object_unlink(&switch, object, &nets).expect("the device is there");
+
+        let source = unlink(1, ids(["hall"]));
+        assert_eq!(
+            source,
+            LINKED.replace("                on hall\n                also on porch\n", "                on porch\n")
+        );
+
+        let after = parsed(unlink(2, ids(["hall"])));
+        assert_eq!(after.devices["switch"].objects.keys().copied().collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(after.nets.len(), 3);
+
+        assert_eq!(unlink(2, ids(["porch"])), LINKED, "it was not linked with that");
+        assert_eq!(unlink(9, ids(["hall"])), LINKED);
     }
 
     #[test]
