@@ -267,6 +267,9 @@ pub struct Texts {
     pub delete_devices: &'static str,
     pub delete_segments: &'static str,
     pub one_of_several: &'static str,
+    pub change: &'static str,
+    /// What a new number of a line or an area does to the devices below.
+    pub renumbers_devices: &'static str,
     pub has_devices: &'static str,
     pub is_segment_coupler: &'static str,
     pub is_gone: &'static str,
@@ -452,6 +455,10 @@ pub struct Texts {
     pub secures_nets: fn(&str) -> String,
     pub and_more: fn(&str, usize) -> String,
     pub unknown_data_type: fn(&str) -> String,
+    /// The old and the new address of a line or an area.
+    pub renumber: fn(&str, &str) -> String,
+    /// The device, and the medium.
+    pub not_on_medium: fn(&str, &str) -> String,
     pub exists_already: fn(&str) -> String,
     pub delete_named: fn(&str) -> String,
     /// What else goes with a device, and with a segment and its coupler.

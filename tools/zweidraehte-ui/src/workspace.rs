@@ -35,6 +35,7 @@ use crate::navigation::{History, Item, Place, View};
 use crate::network::AddressForm;
 use crate::parameters::{ParameterAction, ParameterView};
 use crate::properties::{self, Change, Form, Properties, Request, Section, TextField};
+use crate::renumber::renumbered;
 use crate::secrets::{KeyForm, KeyringForm, KeyringUse, StoredKeys, removal_question};
 use crate::security::{Assessment, assess, assess_all, assess_step};
 use crate::settings::expert_mode;
@@ -125,6 +126,20 @@ impl Pane {
             }
         }
         self.active_tab = self.tabs.iter().position(|tab| Some(tab.id()) == id).unwrap_or(0);
+    }
+
+    /// Stay with what the pane shows and has selected, when an area, a line or
+    /// a segment gets another number.
+    fn follow(&mut self, changed: &Item, number: u8) {
+        let rename = |item: &Item| renumbered(item, changed, number);
+
+        self.place.item = rename(&self.place.item);
+        self.tree.rename(rename);
+        for tab in &mut self.tabs {
+            if let Content::Table(table) = &mut tab.content {
+                table.rename_selected(|entry| Entry { item: rename(&entry.item), object: entry.object });
+            }
+        }
     }
 
     /// What the properties are about: the row selected in the table, or
@@ -237,8 +252,9 @@ enum Dialog {
         items: Vec<Item>,
         question: Question,
     },
-    /// The edits take the protection of group addresses away.
-    Unprotect {
+    /// The edits do more than what is in sight: they take the protection of
+    /// group addresses away, or change the addresses of devices.
+    Agree {
         edits: Vec<(Item, Change)>,
         question: Question,
     },
@@ -537,7 +553,7 @@ impl Workspace {
             self.edit_or_explain(&item, change);
         }
 
-        !matches!(self.dialog, Some(Dialog::Unprotect { .. }))
+        !matches!(self.dialog, Some(Dialog::Agree { .. }))
     }
 
     /// Make an edit of what was typed, or say why it is none.
@@ -570,13 +586,26 @@ impl Workspace {
         };
 
         self.message = match made {
-            Ok(said) => said.problem.map(Message::Problem).or(said.notice.map(Message::Notice)),
+            Ok(said) => {
+                self.follow_numbers(&edits);
+                said.problem.map(Message::Problem).or(said.notice.map(Message::Notice))
+            }
             Err(Unmade::Problem(problem)) => Some(Message::Problem(problem)),
             Err(Unmade::Asks(question)) => {
-                self.dialog = Some(Dialog::Unprotect { edits, question });
+                self.dialog = Some(Dialog::Agree { edits, question });
                 return;
             }
         };
+    }
+
+    fn follow_numbers(&mut self, edits: &[(Item, Change)]) {
+        for (item, change) in edits {
+            if let Change::Text(TextField::Number, text) = change
+                && let Ok(number) = text.trim().parse()
+            {
+                self.panes.values_mut().for_each(|pane| pane.follow(item, number));
+            }
+        }
     }
 
     /// Returns whether the project is saved now.
@@ -814,10 +843,10 @@ impl Workspace {
                 None => self.dialog = Some(Dialog::Delete { items, question }),
             },
 
-            Some(Dialog::Unprotect { edits, question }) => match ask(ui, &question) {
+            Some(Dialog::Agree { edits, question }) => match ask(ui, &question) {
                 Some(true) => self.edit_all(edits, Some(&question)),
                 Some(false) => {}
-                None => self.dialog = Some(Dialog::Unprotect { edits, question }),
+                None => self.dialog = Some(Dialog::Agree { edits, question }),
             },
 
             Some(Dialog::FixAddress(mut form)) => match (form.show(ui), form.assignment()) {

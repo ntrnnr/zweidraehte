@@ -15,9 +15,9 @@ use zweidraehte_editor::topology::TopologyAction;
 use zweidraehte_editor::{Error, ObjectFlag, ProductEditor, ProjectEditor, Result, Session, error_message};
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
-    AuthoredProject, BuildingSpace, CouplerRoutingPolicy, DraftNet, IpAssignment, Labels, NetId, NetSecurityPolicy,
-    ObjectPriority, ProductReference, ProjectDevice, ProjectDeviceId, RenderError, SecretBytes, SegmentRef, SpaceDraft,
-    SpaceId, SpaceKind, TopologyLine, TopologySegment, format_serial, parse_serial,
+    AuthoredProject, BuildingSpace, CouplerRoutingPolicy, DraftNet, IpAssignment, Labels, Medium, NetId,
+    NetSecurityPolicy, ObjectPriority, ProductReference, ProjectDevice, ProjectDeviceId, RenderError, SecretBytes,
+    SegmentRef, SpaceDraft, SpaceId, SpaceKind, TopologyLine, TopologySegment, format_serial, parse_serial,
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
@@ -30,6 +30,7 @@ use crate::icons;
 use crate::language::texts;
 use crate::navigation::Item;
 use crate::network::{self, IpField, IpService, LineField};
+use crate::renumber::{explain_medium, media, set_medium, set_number};
 use crate::secrets::{KeyringUse, StoredKeys, keys_of};
 use crate::theme::{Palette, strong};
 use crate::widgets::small_button;
@@ -72,6 +73,8 @@ pub enum TextField {
     Description,
     Comment,
     Address,
+    /// Of an area, a line or a segment.
+    Number,
     SerialNumber,
     Language,
     /// All the addresses an object is linked with, the sending one first.
@@ -106,6 +109,8 @@ pub enum Change {
     Unlink(BTreeSet<NetId>),
     DataType(Option<String>),
     Security(NetSecurityPolicy),
+    /// Of a line or a segment.
+    Medium(Medium),
     DataSecure(bool),
     SecureService(IpService, bool),
     /// Secure the routing on a KNX/IP line.
@@ -326,20 +331,21 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
             let area = project.topology_tree().into_iter().find(|area| area.number == *number)?;
 
             new.text(texts().name, TextField::Name, area.name, "")
-                .shown(Settings, texts().address, area.number.to_string())
+                .text(texts().number, TextField::Number, area.number.to_string(), "")
                 .shown(Information, texts().lines, area.lines.len().to_string())
         }
 
         Item::Segment(at) => {
             let topology = project.segment(*at)?;
-            let address = if at.is_main() { format!("{}.{}", at.area, at.line) } else { at.to_string() };
+            let number = if at.is_main() { at.line } else { at.segment };
+            let media = media(*at).into_iter().map(|medium| (medium_label(medium).to_owned(), Change::Medium(medium)));
             let coupler =
                 topology.router.as_ref().and_then(|id| project.devices.get(id)).map(|device| device_node(device).label);
 
             let properties = new
                 .text(texts().name, TextField::Name, segment_name(project, *at)?, "")
-                .shown(Settings, texts().address, address)
-                .shown(Settings, texts().medium, medium_label(topology.medium));
+                .text(texts().number, TextField::Number, number.to_string(), "")
+                .choice(Settings, texts().medium, media.collect(), medium_label(topology.medium));
 
             network::line_properties(properties, &topology).keys(session, item, keys).shown(
                 Information,
@@ -606,8 +612,10 @@ pub fn apply(
                     });
                     let action = TopologyAction::MoveDevice { device: id.clone(), address, segment };
 
-                    editor.check_media(&action).and_then(|()| editor.apply_topology(&action))
+                    let moved = editor.check_media(&action).and_then(|()| editor.apply_topology(&action));
+                    return moved.map_err(|error| explain_medium(editor, &error));
                 }
+                (_, TextField::Number) => return set_number(editor, item, text),
                 (Item::Net(id), TextField::Address) => {
                     let address = text.parse().map_err(|_| (texts().no_group_address)(text))?;
 
@@ -682,6 +690,11 @@ pub fn apply(
 
         Change::Security(policy) => match item {
             Item::Net(id) => editor.set_net_security(id, policy),
+            _ => Ok(()),
+        },
+
+        Change::Medium(medium) => match item {
+            Item::Segment(at) => return set_medium(editor, *at, medium),
             _ => Ok(()),
         },
 

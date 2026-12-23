@@ -8,8 +8,9 @@ use zweidraehte_editor::ip::{FRIENDLY_NAME_LENGTH, IpSide, first_configuration, 
 use zweidraehte_editor::topology::TopologyAction;
 use zweidraehte_editor::{Error, ProjectEditor, Session, error_message};
 use zweidraehte_project::{
-    IpAssignment, IpDeviceConfiguration, IpLineConfiguration, IpServiceSecurity, LineDraft, Medium, ProjectDevice,
-    ProjectDeviceId, SegmentDraft, SegmentRef, SegmentTopology, parse_domain, parse_project_installation_id,
+    AuthoredProject, IpAssignment, IpDeviceConfiguration, IpLineConfiguration, IpServiceSecurity, LineDraft, Medium,
+    ProjectDevice, ProjectDeviceId, SegmentDraft, SegmentRef, SegmentTopology, parse_domain,
+    parse_project_installation_id,
 };
 use zweidraehte_proto::address::IndividualAddress;
 
@@ -425,29 +426,37 @@ fn edit_ip_line(
     })
 }
 
-/// Edit what a line is written with.
+/// What a line is written with.
+pub fn line_draft(project: &AuthoredProject, at: SegmentRef) -> zweidraehte_editor::Result<LineDraft> {
+    let line = find_line(project, at).ok_or(Error::UnknownLine(at.area, at.line))?;
+
+    Ok(LineDraft { number: line.number, name: line.name, medium: line.medium, domain: line.domain, ip: line.ip })
+}
+
+/// What a segment behind a coupler is written with.
+pub fn segment_draft(project: &AuthoredProject, at: SegmentRef) -> zweidraehte_editor::Result<SegmentDraft> {
+    let segment = find_segment(project, at).ok_or(Error::UnknownSegment(at))?;
+
+    Ok(SegmentDraft { number: at.segment, name: segment.name, medium: segment.medium, domain: segment.domain })
+}
+
 pub fn edit_line(
     editor: &mut ProjectEditor,
     at: SegmentRef,
     edit: impl FnOnce(&mut LineDraft),
 ) -> zweidraehte_editor::Result<()> {
-    let line = find_line(editor.project(), at).ok_or(Error::UnknownLine(at.area, at.line))?;
-    let mut draft =
-        LineDraft { number: line.number, name: line.name, medium: line.medium, domain: line.domain, ip: line.ip };
+    let mut draft = line_draft(editor.project(), at)?;
     edit(&mut draft);
 
     editor.apply_topology(&TopologyAction::UpdateLine { area: at.area, line: at.line, draft })
 }
 
-/// Edit what a segment behind a coupler is written with.
 pub fn edit_segment(
     editor: &mut ProjectEditor,
     at: SegmentRef,
     edit: impl FnOnce(&mut SegmentDraft),
 ) -> zweidraehte_editor::Result<()> {
-    let segment = find_segment(editor.project(), at).ok_or(Error::UnknownSegment(at))?;
-    let mut draft =
-        SegmentDraft { number: at.segment, name: segment.name, medium: segment.medium, domain: segment.domain };
+    let mut draft = segment_draft(editor.project(), at)?;
     edit(&mut draft);
 
     editor.apply_topology(&TopologyAction::UpdateSegment { at, draft })

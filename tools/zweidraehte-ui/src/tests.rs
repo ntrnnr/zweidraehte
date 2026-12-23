@@ -28,10 +28,11 @@ use zweidraehte_editor::status::StatusMessage;
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_ets_files::runtime::parser::parse_application_program;
-use zweidraehte_project::{IpAssignment, LoadedPart, NetSecurityPolicy, ProjectDeviceId};
+use zweidraehte_project::{IpAssignment, LoadedPart, Medium, NetSecurityPolicy, ProjectDeviceId};
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::app::App;
+use crate::icons;
 use crate::language::{Language, language, set_language, texts};
 use crate::secrets::KeyringUse;
 use crate::settings::{expert_mode, set_expert_mode};
@@ -2110,6 +2111,73 @@ fn the_domain_of_a_line_and_what_its_coupler_passes_on_are_edited() {
     harness.run();
     choose(&mut harness, "Group telegrams", "Block all");
     assert!(source_of(&mut harness).contains("routing block_all"));
+}
+
+#[test]
+fn a_line_gets_another_number_with_the_addresses_on_it() {
+    let project = plain_house();
+    let mut harness = window(Theme::Light, Some(&project));
+    show_topology(&mut harness);
+    select(&mut harness, "1.1 ground_floor");
+    let before = source_of(&mut harness);
+
+    enter_property(&mut harness, "Number", "2");
+    assert!(has_text(&harness, "1.2 exists already"));
+    enter_property(&mut harness, "Number", "16");
+    assert!(has_text(&harness, "From 0 to 15"));
+    assert_eq!(source_of(&mut harness), before);
+
+    enter_property(&mut harness, "Number", "5");
+    harness.get_by_label("Change 1.1 to 1.5?");
+    harness.get_by_label(&format!("1.1.9 Hall button {} 1.5.9", icons::BECOMES));
+    press(&mut harness, "Cancel");
+    assert_eq!(source_of(&mut harness), before);
+
+    enter_property(&mut harness, "Number", "5");
+    press(&mut harness, "Change");
+    assert!(source_of(&mut harness).contains("address 1.5.100"));
+    assert!(is_selected(&harness, "1.5 ground_floor"), "the pane stays on the line");
+
+    // The area takes the lines in it along. One without devices is not asked about.
+    select(&mut harness, "1 house");
+    enter_property(&mut harness, "Number", "3");
+    press(&mut harness, "Change");
+    assert!(is_selected(&harness, "3 house"));
+    assert!(has_tree_item(&harness, "3.5 ground_floor"), "it is still open");
+    assert!(source_of(&mut harness).contains("address 3.5.9"));
+
+    select(&mut harness, "3.2 garden");
+    enter_property(&mut harness, "Number", "7");
+    assert!(is_selected(&harness, "3.7 garden"));
+}
+
+#[test]
+fn a_line_gets_another_medium_with_a_domain_of_its_own() {
+    let project = plain_house();
+    let mut harness = window(Theme::Light, Some(&project));
+    show_topology(&mut harness);
+    select(&mut harness, "1.2 garden");
+    let line = |harness: &mut Harness<'_, App>| {
+        harness.state_mut().editor_mut().project().line_topology(1, 2).expect("the line is there")
+    };
+
+    choose(&mut harness, "Medium", "RF");
+    assert_eq!(line(&mut harness).medium, Medium::Rf);
+    assert!(line(&mut harness).domain.is_some());
+
+    choose(&mut harness, "Medium", "IP");
+    assert!(line(&mut harness).ip.is_some());
+
+    choose(&mut harness, "Medium", "TP");
+    assert_eq!((line(&mut harness).medium, line(&mut harness).domain), (Medium::Tp1, None));
+    assert!(line(&mut harness).ip.is_none());
+
+    // Whether the devices on the other line can do that is in their packages,
+    // which are not there.
+    select(&mut harness, "1.1 ground_floor");
+    let before = source_of(&mut harness);
+    choose(&mut harness, "Medium", "RF");
+    assert_eq!(source_of(&mut harness), before);
 }
 
 #[test]

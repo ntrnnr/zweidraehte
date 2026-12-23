@@ -5,6 +5,9 @@
 //! devices that nobody is looking at, and that is asked about first. So is a
 //! link that only works once other addresses give up their protection as well.
 //! What no device could be programmed with is refused instead.
+//!
+//! The one other edit that is asked about, a new number for a line or an area,
+//! comes through here as well.
 
 use std::collections::BTreeSet;
 
@@ -21,6 +24,7 @@ use crate::language::texts;
 use crate::navigation::Item;
 use crate::network::secured_services;
 use crate::properties::{Change, TextField, parse_addresses};
+use crate::renumber;
 
 /// How many group addresses a message names.
 const NAMED: usize = 5;
@@ -119,6 +123,10 @@ pub fn assess(session: &Session, item: &Item, change: &Change) -> Assessment {
             let unable = routers_without_data_secure(project, *at);
 
             refuse((!unable.is_empty()).then(|| (texts().routers_need_data_secure)(&unable.join(", "))))
+        }
+
+        (_, Change::Text(TextField::Number, text)) => {
+            Assessment { question: renumber::question(session, item, text), ..Assessment::default() }
         }
 
         (Item::Net(net), Change::Security(policy)) => {

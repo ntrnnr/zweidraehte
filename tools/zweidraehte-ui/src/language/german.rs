@@ -192,6 +192,8 @@ pub const TEXTS: Texts = Texts {
     delete: "Löschen",
     delete_devices: "Beim nächsten Speichern werden auch die Schlüssel und der Programmierstand dieser Geräte gelöscht. Geräte, die mit diesen Schlüsseln programmiert wurden, müssen danach auf Werkseinstellungen zurückgesetzt werden.",
     delete_segments: "Diese Koppler werden mitgelöscht, beim nächsten Speichern auch ihre Schlüssel und ihr Programmierstand.",
+    change: "Ändern",
+    renumbers_devices: "Diese Geräte bekommen neue Adressen. Geräte, die bereits in Betrieb sind, müssen neu programmiert werden, ebenso Koppler und gesicherte Geräte, die mit ihnen kommunizieren.",
     one_of_several: "Angezeigt werden die Eigenschaften von nur einem davon.",
     has_devices: "Darauf sind noch Geräte. Verschiebe oder lösche sie zuerst.",
     is_segment_coupler: "Das ist der Koppler seines Segments und wird mit diesem gelöscht.",
@@ -394,6 +396,10 @@ pub const TEXTS: Texts = Texts {
     secures_nets: |nets| format!("Jetzt mit Data Secure gesichert: {nets}"),
     and_more: |names, more| format!("{names} und {more} weitere"),
     unknown_data_type: |id| format!("{id} verwenden, obwohl es nicht in der Liste ist"),
+    renumber: |old, new| format!("{old} in {new} ändern?"),
+    not_on_medium: |device, medium| {
+        format!("{device} ist nicht für {medium} geeignet. Verschiebe oder lösche es zuerst.")
+    },
     exists_already: |name| format!("{name} gibt es schon"),
     delete_named: |name| format!("{name} löschen?"),
     delete_device: |name| {

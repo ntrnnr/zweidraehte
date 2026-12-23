@@ -28,6 +28,7 @@ mod navigation;
 mod network;
 mod parameters;
 mod properties;
+mod renumber;
 mod secrets;
 mod security;
 mod settings;

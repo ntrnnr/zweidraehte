@@ -24,6 +24,8 @@ pub const PROBLEM: &str = regular::WARNING_CIRCLE;
 
 pub const BACK: &str = regular::ARROW_LEFT;
 pub const FORWARD: &str = regular::ARROW_RIGHT;
+/// Between what something was and what it will be.
+pub const BECOMES: &str = regular::ARROW_RIGHT;
 pub const UNDO: &str = regular::ARROW_U_UP_LEFT;
 pub const REDO: &str = regular::ARROW_U_UP_RIGHT;
 pub const SAVE: &str = regular::FLOPPY_DISK;

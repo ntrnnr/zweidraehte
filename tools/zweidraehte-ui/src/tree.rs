@@ -87,6 +87,12 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
         }
     }
 
+    /// Call the nodes by the keys that `rename` gives them, so that they stay
+    /// open.
+    pub fn rename(&mut self, rename: impl Fn(&K) -> K) {
+        self.open = self.open.iter().map(rename).collect();
+    }
+
     /// Open everything above `key` and scroll to it, so a node selected
     /// somewhere else is in sight here.
     ///

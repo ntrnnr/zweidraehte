@@ -188,6 +188,14 @@ impl<K: Clone + Eq + Hash> Table<K> {
         self.reveal = true;
     }
 
+    /// Call the selected rows by the keys that `rename` gives them, which the
+    /// table will have once it is made anew.
+    pub fn rename_selected(&mut self, rename: impl Fn(&K) -> K) {
+        self.selection = self.selection.iter().map(&rename).collect();
+        self.selected = self.selected.as_ref().map(&rename);
+        self.anchor = self.anchor.as_ref().map(&rename);
+    }
+
     /// The row the user went to last.
     pub fn selected(&self) -> Option<&K> {
         self.selected.as_ref()

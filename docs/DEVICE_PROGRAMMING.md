@@ -1216,6 +1216,18 @@ group addresses or from all. `Delete` does so where there is only one.
 - Devices, and segments with their couplers, cannot be added here yet. Use
   `knxproj-tui` for that.
 
+The number of an area, a line or a segment and the medium of a line or a segment
+are among their properties.
+
+- A new number for an area or a line changes the address of every device in it,
+  and the additional addresses of its KNX/IP devices. That is asked about first,
+  with a list of the old and the new addresses. Devices that are in use then
+  have to be programmed again. The address of an `external_sender` stays, since
+  its device is not programmed from here. A number that is taken is refused.
+- A new medium brings a domain address that no other line uses, and a KNX/IP line
+  its installation values. It is refused while a device on the line or segment
+  has hardware for another medium, which is looked up in the product packages.
+
 Some things can be dragged onto others, in the trees and in the tables, also
 from one pane to another. `Escape` ends it without a change.
 
@@ -1487,7 +1499,7 @@ selected row takes these keys:
 A form shows only the fields its other fields call for, and reads them by the
 project file's rules. An edit is applied to the draft, with the open device's
 unsaved edits staged into it first, only if the result validates; a move, or
-a line's new medium, is also checked against each product's H2P
+the new medium of a line or a segment, is also checked against each product's H2P
 `MediumTypes`. Only an empty area, line or segment can be deleted, and a
 segment goes with its coupler. A deleted device's keys and programming record
 are deleted when the project is saved, so a Data Secure device deleted this

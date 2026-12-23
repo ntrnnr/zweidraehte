@@ -192,6 +192,8 @@ pub const TEXTS: Texts = Texts {
     delete: "Delete",
     delete_devices: "The keys and the programming records of these devices will be deleted the next time you save. A device that was programmed with these keys then has to be reset to its factory settings.",
     delete_segments: "These couplers will be deleted as well, and their keys and programming records the next time you save.",
+    change: "Change",
+    renumbers_devices: "These devices get new addresses. Those that are already in use have to be programmed again, and couplers and secured devices that work with them as well.",
     one_of_several: "These are the properties of only one of them.",
     has_devices: "There are devices on it. Move or delete them first.",
     is_segment_coupler: "This is the coupler of its segment, and goes with that.",
@@ -385,6 +387,8 @@ pub const TEXTS: Texts = Texts {
     secures_nets: |nets| format!("Now secured by Data Secure: {nets}"),
     and_more: |names, more| format!("{names} and {more} more"),
     unknown_data_type: |id| format!("Use {id}, which is not in the list"),
+    renumber: |old, new| format!("Change {old} to {new}?"),
+    not_on_medium: |device, medium| format!("{device} does not work on {medium}. Move or delete it first."),
     exists_already: |name| format!("{name} exists already"),
     delete_named: |name| format!("Delete {name}?"),
     delete_device: |name| {
