@@ -1190,8 +1190,15 @@ product is loaded for them when the device is first shown.
 - An object that is linked although the parameters switched it off stays in the
   table with a warning sign. Remove its addresses, or switch it on again, before
   the device is programmed.
-- A parameter whose value is not the default has its name in the chosen colour
-  and a button that resets it. A number or a text is entered when its field is
+- A parameter whose value is not the default has its name in the chosen colour.
+  "Highlight changes" makes such parameters yellow, the pages that have them,
+  and the flags and priorities of group objects that were changed. It stays on
+  until it is switched off.
+- The other mouse button on a parameter opens a menu that names its default and
+  resets it. On a page it resets everything on that page and the pages in it.
+  "Default values" resets the page in sight or the whole device.
+  Each of these is one step to undo.
+- A number or a text is entered when its field is
   left or with `Enter`; `Escape` drops what was typed.
 - The texts of a product come in the language of the project. Where the project
   names none, they come in the language of the window if the product has it.

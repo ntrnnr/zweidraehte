@@ -55,6 +55,8 @@ pub struct Palette {
     pub hovered: Color32,
     /// The selected row of a tree or a table, and a button that is on.
     pub selected: Color32,
+    /// What is highlighted on request. It is yellow whatever the colour.
+    pub highlight: Color32,
     /// Between panes, and around input fields.
     pub border: Color32,
 
@@ -141,6 +143,7 @@ impl Palette {
                 warning: Color32::from_rgb(0x7E, 0x4A, 0x00),
                 error: Color32::from_rgb(0xAD, 0x18, 0x18),
                 selected: mix(Color32::WHITE, colour, 0.18),
+                highlight: Color32::from_rgb(0xFF, 0xEE, 0xB0),
                 tints: LIGHT_TINTS,
                 ..Self::unset()
             },
@@ -156,6 +159,7 @@ impl Palette {
                 warning: Color32::from_rgb(0xF0, 0xB1, 0x4A),
                 error: Color32::from_rgb(0xFF, 0x96, 0x8C),
                 selected: mix(Color32::from_rgb(0x1D, 0x1F, 0x22), colour, 0.28),
+                highlight: Color32::from_rgb(0x4A, 0x3C, 0x12),
                 tints: DARK_TINTS,
                 ..Self::unset()
             },
@@ -212,6 +216,7 @@ impl Palette {
             stripe: NONE,
             hovered: NONE,
             selected: NONE,
+            highlight: NONE,
             border: NONE,
             text: NONE,
             text_weak: NONE,
@@ -474,6 +479,10 @@ mod tests {
                         let ratio = contrast(text, background);
                         assert!(ratio >= READABLE, "{theme:?} for {colour:?}: {name} on {background:?} has {ratio:.2}");
                     }
+                }
+
+                for text in [palette.text, palette.text_weak] {
+                    assert!(contrast(text, palette.highlight) >= READABLE, "{theme:?}: {text:?} on the highlight");
                 }
 
                 for background in [palette.title, palette.title_tab] {

@@ -79,6 +79,12 @@ pub enum Change {
         name: String,
         value: ParameterValue,
     },
+    /// Give parameters their defaults back, as one step to undo.
+    ResetParameters {
+        ids: Vec<String>,
+        /// The parameter or the page, or nothing for all of the device.
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -479,6 +485,13 @@ pub fn apply(session: &mut Session, item: &Item, change: Change) -> core::result
                     product.enter_parameter(&parameter, value)
                 })
                 .and_then(|entered| Ok(entered.map(drop)?)),
+            _ => Ok(()),
+        },
+
+        Change::ResetParameters { ids, name } => match item {
+            Item::Device(id) => editor
+                .edit_device(id, (texts().reset)(name.trim(), id.as_str()), |product| product.reset_parameters(&ids))
+                .and_then(|reset| Ok(reset.map(drop)?)),
             _ => Ok(()),
         },
     }

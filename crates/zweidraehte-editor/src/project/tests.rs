@@ -216,6 +216,30 @@ fn an_override_that_says_what_the_product_does_is_dropped() {
 }
 
 #[test]
+fn a_reset_parameter_leaves_the_project() {
+    let (_directory, mut editor) = bench();
+    editor
+        .edit_device(&id("button"), "Changed button", |product| {
+            product.enter_parameter(LEVEL, ParameterValue::Integer(42))
+        })
+        .expect("the project takes the device")
+        .expect("42 is in range");
+
+    let ids = [LEVEL.to_owned(), "M-0000_unknown".to_owned()];
+    let mut reset = || {
+        editor
+            .edit_device(&id("button"), "Reset button", |product| product.reset_parameters(&ids))
+            .expect("the project takes the device")
+            .expect("the product takes its default")
+    };
+    assert_eq!(reset(), 1);
+    assert_eq!(reset(), 0, "it has its default");
+    assert!(editor.project().devices[&id("button")].parameters.is_empty());
+
+    assert_eq!(editor.undo().expect("undo").as_deref(), Some("Reset button"));
+}
+
+#[test]
 fn a_value_the_product_refuses_changes_nothing() {
     let (_directory, mut editor) = bench();
     let mut enter = |level| {

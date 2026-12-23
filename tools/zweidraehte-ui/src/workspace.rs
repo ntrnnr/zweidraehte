@@ -1146,10 +1146,11 @@ fn show_tabs(ui: &mut Ui, session: &Session, pane: &mut Pane, size: Vec2, has_ot
                 Content::Table(table) => table,
                 Content::Plan(plan) => return plan.show(ui, session).map(PaneAction::ShowOctets),
                 Content::Parameters(parameters) => {
-                    bar(ui, palette.panel, |ui| _ = ui.add(Label::new(strong(title)).truncate()));
+                    let mut actions = bar(ui, palette.panel, |ui| parameters.show_bar(ui, session, &title));
+                    actions.extend(parameters.show(ui, session));
 
                     let mut asked = None;
-                    for action in parameters.show(ui, session) {
+                    for action in actions {
                         match action {
                             ParameterAction::Edit(change) => pane.entered.push(change),
                             ParameterAction::TryAgain => asked = Some(PaneAction::LoadAgain),

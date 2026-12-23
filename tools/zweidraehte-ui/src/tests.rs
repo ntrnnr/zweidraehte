@@ -690,9 +690,93 @@ fn a_typed_parameter_is_checked_and_can_be_reset() {
     type_property(&mut harness, "Level", "42");
     harness.key_press(Key::Enter);
     harness.run();
-    harness.get_by_role_and_label(Role::Button, "Reset to the default").click();
+    // On the field itself, which would keep a click to itself.
+    harness.get_by_role_and_label(Role::TextInput, "Level").click_secondary();
+    harness.run();
+    harness.get_by_label("Reset to the default: 60 %").click();
     harness.run();
     assert_eq!(parameter(&mut harness, LEVEL), Some(ParameterValue::Integer(60)));
+}
+
+/// Set the level and bring in the second page, and change its curve as well.
+fn change_both_pages(harness: &mut Harness<'_, App>) {
+    type_property(harness, "Level", "42");
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_role_and_label(Role::RadioButton, "Present").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::TreeItem, "Second").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::ComboBox, "Curve").click();
+    harness.run();
+    harness.get_by_label("Cubic").click();
+    harness.run();
+}
+
+const LEVEL_AND_CURVE: [&str; 2] = ["M-00FA_A-1_P-1_R-1", "M-00FA_A-1_P-4_R-4"];
+
+#[test]
+fn a_page_or_the_whole_device_is_reset_in_one_step() {
+    let project = house(0);
+    let mut harness = dimmer_parameters(&project);
+    change_both_pages(&mut harness);
+    let values = |harness: &mut Harness<'_, App>| LEVEL_AND_CURVE.map(|id| parameter(harness, id));
+    let [level, curve] = [42, 2].map(|value| Some(ParameterValue::Integer(value)));
+    let default = Some(ParameterValue::Integer(60));
+
+    harness.get_by_role_and_label(Role::TreeItem, "Second").click_secondary();
+    harness.run();
+    harness.get_by_label("Reset this page (1)").click();
+    harness.run();
+    assert_eq!(values(&mut harness), [level.clone(), Some(ParameterValue::Integer(0))]);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run();
+    assert_eq!(values(&mut harness), [level.clone(), curve.clone()]);
+
+    harness.get_by_role_and_label(Role::Button, "Reset to the default").click();
+    harness.run();
+    harness.get_by_label("Reset all parameters (3)").click();
+    harness.run();
+    assert_eq!(parameter(&mut harness, LEVEL_AND_CURVE[0]), default);
+    assert!(!has_tree_item(&harness, "Second"));
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run();
+    assert_eq!(values(&mut harness), [level, curve]);
+}
+
+#[test]
+fn changes_are_highlighted_only_while_the_switch_is_on() {
+    let project = house(0);
+    let mut harness = dimmer_parameters(&project);
+    change_both_pages(&mut harness);
+
+    let is_marked = |harness: &Harness<'_, App>, page: &str| {
+        let page = harness.get_by_role_and_label(Role::TreeItem, page);
+
+        page.accesskit_node().description().as_deref() == Some("Has changed parameters")
+    };
+    assert!(!is_marked(&harness, "Second"));
+
+    harness.get_by_role_and_label(Role::Button, "Highlight changes").click();
+    harness.run();
+    assert!(["Channels", "First", "Second"].into_iter().all(|page| is_marked(&harness, page)));
+
+    // The marks follow an edit.
+    harness.get_by_role_and_label(Role::TreeItem, "Second").click_secondary();
+    harness.run();
+    harness.get_by_label("Reset this page (1)").click();
+    harness.run();
+    assert!(is_marked(&harness, "First") && !is_marked(&harness, "Second"));
+
+    // It is the same switch over the group objects.
+    harness.get_by_role_and_label(Role::Tab, "Group objects").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Button, "Highlight changes").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Tab, "Parameters").click();
+    harness.run();
+    assert!(!is_marked(&harness, "First"));
 }
 
 #[test]

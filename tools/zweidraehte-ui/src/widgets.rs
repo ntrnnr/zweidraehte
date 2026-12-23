@@ -13,7 +13,13 @@ use crate::theme::Palette;
 /// say of it.
 pub fn icon_button(ui: &mut Ui, enabled: bool, icon: &str, name: &str) -> Response {
     let response = ui.add_enabled(enabled, Button::new(RichText::new(icon).size(17.0)).frame_when_inactive(false));
-    response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, enabled, name));
+
+    name_button(response, name)
+}
+
+/// Say what a button of one icon does.
+pub fn name_button(response: Response, name: &str) -> Response {
+    response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, response.enabled(), name));
 
     response.on_hover_text(name)
 }

@@ -23,6 +23,7 @@ pub const FORWARD: &str = regular::ARROW_RIGHT;
 pub const UNDO: &str = regular::ARROW_U_UP_LEFT;
 pub const REDO: &str = regular::ARROW_U_UP_RIGHT;
 pub const SAVE: &str = regular::FLOPPY_DISK;
+pub const HIGHLIGHT: &str = regular::HIGHLIGHTER;
 pub const RESET: &str = regular::ARROW_COUNTER_CLOCKWISE;
 pub const RELOAD: &str = regular::ARROWS_CLOCKWISE;
 pub const EXPERT: &str = regular::BUG;

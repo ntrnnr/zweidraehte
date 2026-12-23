@@ -5,12 +5,15 @@
 //! already. A control therefore only says what the user wants, and the page
 //! is made anew once the project has taken it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
+use eframe::egui::containers::menu::{MenuButton, menu_style};
+use eframe::egui::epaint::RectShape;
 use eframe::egui::{
-    Align, CentralPanel, ColorImage, ComboBox, Frame, Grid, Key, Label, Layout, Margin, Panel, RichText, ScrollArea,
-    TextEdit, TextureHandle, TextureOptions, Ui, Widget, WidgetInfo, accesskit, vec2,
+    Align, Button, CentralPanel, ColorImage, ComboBox, Frame, Grid, Key, Label, Layout, Margin, Panel, Popup,
+    PopupAnchor, PopupKind, RichText, ScrollArea, SetOpenCommand, Shape, TextEdit, TextWrapMode, TextureHandle,
+    TextureOptions, Ui, Widget, WidgetInfo, accesskit, vec2,
 };
 use image::ImageReader;
 use zweidraehte_editor::{DeviceLoad, ProductEditor, Session};
@@ -20,12 +23,13 @@ use zweidraehte_ets_files::runtime::presentation::{
 };
 use zweidraehte_project::ProjectDeviceId;
 
+use crate::highlight::{bar_label, highlights_changes, show_switch};
 use crate::icons;
 use crate::language::texts;
 use crate::properties::Change;
 use crate::theme::{Palette, strong};
 use crate::tree::{Node, TreeState};
-use crate::widgets::icon_button;
+use crate::widgets::name_button;
 
 /// What the user did in the parameters.
 #[derive(Debug)]
@@ -61,6 +65,11 @@ pub struct ParameterView {
     tree: TreeState<String>,
     page: Option<String>,
     content: Vec<ContentItem>,
+    /// The parameters of each page that are not at their default and can be
+    /// reset. It takes a look at every page, so it waits until it is needed.
+    changed: Option<HashMap<String, Vec<String>>>,
+    /// Whether the nodes have their marks.
+    is_marked: bool,
 
     typed: Option<Typed>,
     /// The pictures of the product seen so far; `None` for one that cannot
@@ -88,6 +97,8 @@ impl ParameterView {
             tree: TreeState::default(),
             page: None,
             content: Vec::new(),
+            changed: None,
+            is_marked: false,
             typed: None,
             pictures: HashMap::new(),
         };
@@ -148,6 +159,74 @@ impl ParameterView {
         }
     }
 
+    // ================================================================================
+    // What differs from the defaults
+    // ================================================================================
+
+    fn changed(&mut self, product: &ProductEditor) -> &HashMap<String, Vec<String>> {
+        self.changed.get_or_insert_with(|| {
+            let mut form = FormPresentation::new(&product.view().device);
+
+            self.kinds.iter().map(|(page, kind)| (page.clone(), changed_in(&form.page(kind)))).collect()
+        })
+    }
+
+    /// The changed parameters of `node` and everything in it, in the order of
+    /// the pages. One can be on several of them.
+    fn changed_below(&mut self, product: &ProductEditor, node: &Node<String>) -> Vec<String> {
+        let mut ids = self.changed(product).get(&node.key).cloned().unwrap_or_default();
+        for child in &node.children {
+            ids.extend(self.changed_below(product, child));
+        }
+
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+        ids
+    }
+
+    fn changed_in_device(&mut self, product: &ProductEditor) -> Vec<String> {
+        let nodes = std::mem::take(&mut self.nodes);
+        let whole = Node::new(String::new(), icons::PARAMETER_GROUP, "").with_children(nodes);
+        let ids = self.changed_below(product, &whole);
+        self.nodes = whole.children;
+
+        ids
+    }
+
+    /// Mark the pages with changed parameters and what they are in, or none.
+    fn mark(&mut self, product: &ProductEditor, is_on: bool) {
+        fn mark(nodes: &mut [Node<String>], changed: &HashMap<String, Vec<String>>) -> bool {
+            let mut any = false;
+            for node in nodes {
+                let is_below = mark(&mut node.children, changed);
+                node.is_marked = is_below || changed.get(&node.key).is_some_and(|ids| !ids.is_empty());
+                any |= node.is_marked;
+            }
+
+            any
+        }
+
+        if self.is_marked == is_on {
+            return;
+        }
+
+        self.is_marked = is_on;
+        let mut nodes = std::mem::take(&mut self.nodes);
+        if is_on {
+            mark(&mut nodes, self.changed(product));
+        } else {
+            mark(&mut nodes, &HashMap::new());
+        }
+        self.nodes = nodes;
+    }
+
+    fn reset(&mut self, ids: Vec<String>, name: &str) -> ParameterAction {
+        // What is being typed there is not wanted any more.
+        self.typed.take_if(|typed| ids.contains(&typed.id));
+
+        ParameterAction::Edit(Ok(Change::ResetParameters { ids, name: clean(name) }))
+    }
+
     pub fn is_typing(&self) -> bool {
         self.typed.is_some()
     }
@@ -165,6 +244,41 @@ impl ParameterView {
     // ================================================================================
     // Drawing
     // ================================================================================
+
+    /// The bar above the pages: the device, whether changed parameters are
+    /// highlighted, and a menu that resets many at once.
+    pub fn show_bar(&mut self, ui: &mut Ui, session: &Session, title: &str) -> Vec<ParameterAction> {
+        let mut actions = Vec::new();
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(product) = session.editor().device(&self.device).filter(|_| self.page.is_some()) {
+                let label = bar_label(ui, icons::RESET, texts().default_values);
+                let button = Button::new(label).frame_when_inactive(false);
+                let (response, _) = MenuButton::from_button(button).ui(ui, |ui| {
+                    let page = self.page.clone().unwrap_or_default();
+                    let on_page = self.changed(product).get(&page).cloned().unwrap_or_default();
+                    let name = find_node(&self.nodes, &page).map(|node| node.label.clone()).unwrap_or_default();
+                    let everywhere = self.changed_in_device(product);
+
+                    if reset_button(ui, (texts().reset_page)(on_page.len()), !on_page.is_empty()) {
+                        actions.push(self.reset(on_page, &name));
+                    }
+                    if reset_button(ui, (texts().reset_all)(everywhere.len()), !everywhere.is_empty()) {
+                        actions.push(self.reset(everywhere, ""));
+                    }
+                });
+                name_button(response, texts().reset_to_default);
+
+                show_switch(ui);
+            }
+
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(strong(title)).truncate());
+            });
+        });
+
+        actions
+    }
 
     pub fn show(&mut self, ui: &mut Ui, session: &Session) -> Vec<ParameterAction> {
         let mut actions = Vec::new();
@@ -194,13 +308,15 @@ impl ParameterView {
             return actions;
         };
 
+        self.mark(product, highlights_changes(ui));
+
         let palette = Palette::from_ui(ui);
         let widest = ui.available_width() / 2.0;
         let chosen = Panel::left(ui.scope_id().with("pages"))
             .default_size(TREE_WIDTH.min(widest))
             .size_range(100.0..=widest.max(100.0))
             .frame(Frame::new().fill(palette.panel))
-            .show(ui, |ui| self.tree.show(ui, &self.nodes, &page))
+            .show(ui, |ui| self.show_pages(ui, product, &page, &mut actions))
             .inner;
 
         // A node that only holds pages opens, and shows the first of them.
@@ -233,6 +349,29 @@ impl ParameterView {
         actions
     }
 
+    fn show_pages(
+        &mut self,
+        ui: &mut Ui,
+        product: &ProductEditor,
+        page: &String,
+        actions: &mut Vec<ParameterAction>,
+    ) -> Option<String> {
+        // The menu needs the rest of the view, so the tree is taken out.
+        let nodes = std::mem::take(&mut self.nodes);
+        let mut tree = std::mem::take(&mut self.tree);
+
+        let chosen = tree.show_with_menu(ui, &nodes, page, |ui, node| {
+            let ids = self.changed_below(product, node);
+            if reset_button(ui, (texts().reset_page)(ids.len()), !ids.is_empty()) {
+                actions.push(self.reset(ids, &node.label));
+            }
+        });
+        self.nodes = nodes;
+        self.tree = tree;
+
+        chosen
+    }
+
     fn show_item(
         &mut self,
         ui: &mut Ui,
@@ -244,18 +383,29 @@ impl ParameterView {
 
         match item {
             ContentItem::Parameter { param_id, text, suffix, widget, is_non_default } => {
-                in_two_columns(
-                    ui,
-                    |ui| {
-                        let text = RichText::new(clean(text));
-                        let text = if *is_non_default { text.color(palette.accent) } else { text };
-                        ui.add(Label::new(text).wrap());
-                    },
-                    |ui| {
-                        let control = Control { id: param_id, name: text, widget, suffix: suffix.as_deref() };
-                        self.show_control(ui, product, &control, *is_non_default, actions);
-                    },
-                );
+                let control = Control {
+                    id: param_id,
+                    name: text,
+                    widget,
+                    suffix: suffix.as_deref(),
+                    is_changed: *is_non_default,
+                    is_cell: false,
+                };
+                // The highlight says it louder, and is no ground for coloured
+                // text.
+                let is_coloured = *is_non_default && !highlights_changes(ui);
+
+                self.show_with_menu(ui, product, &control, actions, |view, ui, actions| {
+                    in_two_columns(
+                        ui,
+                        |ui| {
+                            let text = RichText::new(clean(text));
+                            let text = if is_coloured { text.color(palette.accent) } else { text };
+                            ui.add(Label::new(text).wrap());
+                        },
+                        |ui| view.show_control(ui, &control, actions),
+                    );
+                });
             }
 
             ContentItem::Separator { text, ui_hint } => {
@@ -340,10 +490,18 @@ impl ParameterView {
                             Some(ParameterTableCell::Parameter { param_id, suffix, widget, is_non_default }) => {
                                 // A cell has no name but where it is.
                                 let name = format!("{} {}", clean(&row.text), clean(&column.text));
-                                let control =
-                                    Control { id: param_id, name: name.trim(), widget, suffix: suffix.as_deref() };
+                                let control = Control {
+                                    id: param_id,
+                                    name: name.trim(),
+                                    widget,
+                                    suffix: suffix.as_deref(),
+                                    is_changed: *is_non_default,
+                                    is_cell: true,
+                                };
 
-                                ui.horizontal(|ui| self.show_control(ui, product, &control, *is_non_default, actions));
+                                self.show_with_menu(ui, product, &control, actions, |view, ui, actions| {
+                                    ui.horizontal(|ui| view.show_control(ui, &control, actions));
+                                });
                             }
                             Some(ParameterTableCell::Text(text)) => _ = ui.label(clean(text)),
                             None => _ = ui.label(""),
@@ -355,17 +513,58 @@ impl ParameterView {
         });
     }
 
-    /// The control of one parameter with its unit, and a button that gives
-    /// it its default back.
-    fn show_control(
+    /// What `show` draws of a parameter, highlighted where that is wanted, and
+    /// on the other mouse button a menu that gives the default back.
+    fn show_with_menu(
         &mut self,
         ui: &mut Ui,
         product: &ProductEditor,
         control: &Control<'_>,
-        is_non_default: bool,
         actions: &mut Vec<ParameterAction>,
+        show: impl FnOnce(&mut Self, &mut Ui, &mut Vec<ParameterAction>),
     ) {
-        let Control { id, name, widget, suffix } = control;
+        // How large the ground is shows only when the parameter is drawn.
+        let ground = ui.painter().add(Shape::Noop);
+        let mut area = ui.scope(|ui| show(self, ui, actions)).response.rect.expand2(vec2(6.0, 2.0));
+        if !control.is_cell {
+            area.max.x = area.max.x.max(ui.max_rect().right() + 6.0);
+        }
+        if control.is_changed && highlights_changes(ui) {
+            ui.painter().set(ground, RectShape::filled(area, 3.0, Palette::from_ui(ui).highlight));
+        }
+
+        if matches!(control.widget, WidgetType::ReadOnly { .. }) {
+            return;
+        }
+
+        // A field or a list would keep a click on it to itself, so this goes
+        // by where the pointer is.
+        let is_asked = ui.rect_contains_pointer(area) && ui.input(|input| input.pointer.secondary_clicked());
+        let id = ui.scope_id().with(("reset", control.id));
+        let menu = Popup::new(id, ui.ctx().clone(), PopupAnchor::PointerFixed, ui.layer_id())
+            .kind(PopupKind::Menu)
+            .layout(Layout::top_down_justified(Align::Min))
+            .style(menu_style)
+            .open_memory(is_asked.then_some(SetOpenCommand::Bool(true)));
+
+        menu.show(|ui| {
+            let default = product.view().device.parameter_description(control.id).and_then(|it| it.default);
+            let Some(default) = default else {
+                ui.weak(texts().not_known);
+                return;
+            };
+
+            let unit = control.suffix.map(|suffix| format!(" {}", clean(suffix).trim())).unwrap_or_default();
+            let label = (texts().reset_to)(&(shown_default(&default, control.widget) + &unit));
+            if reset_button(ui, label, control.is_changed) {
+                actions.push(self.reset(vec![control.id.to_owned()], control.name));
+            }
+        });
+    }
+
+    /// The control of one parameter with its unit.
+    fn show_control(&mut self, ui: &mut Ui, control: &Control<'_>, actions: &mut Vec<ParameterAction>) {
+        let Control { id, name, widget, suffix, .. } = control;
         let change = |value| Change::Parameter { id: (*id).to_owned(), name: clean(name), value };
 
         ui.push_id(id, |ui| {
@@ -384,15 +583,6 @@ impl ParameterView {
 
                 if let Some(suffix) = suffix {
                     ui.weak(clean(suffix));
-                }
-
-                if is_non_default
-                    && !matches!(widget, WidgetType::ReadOnly { .. })
-                    && let Some(default) = product.view().device.parameter_description(id).and_then(|it| it.default)
-                    && icon_button(ui, true, icons::RESET, texts().reset_parameter).clicked()
-                {
-                    self.typed = None;
-                    actions.push(ParameterAction::Edit(Ok(change(default))));
                 }
             });
         });
@@ -442,6 +632,60 @@ struct Control<'a> {
     name: &'a str,
     widget: &'a WidgetType,
     suffix: Option<&'a str>,
+    is_changed: bool,
+    /// Whether it is one of many in a row of a table.
+    is_cell: bool,
+}
+
+fn reset_button(ui: &mut Ui, label: String, is_enabled: bool) -> bool {
+    let is_clicked = ui.add_enabled(is_enabled, Button::new(label).wrap_mode(TextWrapMode::Extend)).clicked();
+    if is_clicked {
+        ui.close();
+    }
+
+    is_clicked
+}
+
+/// The parameters of a page that are not at their default, but for those
+/// that can only be looked at.
+fn changed_in(content: &[ContentItem]) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut add = |id: &String, widget: &WidgetType, is_changed: bool| {
+        if is_changed && !matches!(widget, WidgetType::ReadOnly { .. }) {
+            ids.push(id.clone());
+        }
+    };
+
+    for item in content {
+        match item {
+            ContentItem::Parameter { param_id, widget, is_non_default, .. } => add(param_id, widget, *is_non_default),
+            ContentItem::Table(table) => {
+                for cell in table.rows.iter().flat_map(|row| row.cells.iter().flatten()) {
+                    if let ParameterTableCell::Parameter { param_id, widget, is_non_default, .. } = cell {
+                        add(param_id, widget, *is_non_default);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ids
+}
+
+/// A default as the control of its parameter would show it.
+fn shown_default(default: &ParameterValue, widget: &WidgetType) -> String {
+    match (default, widget) {
+        (ParameterValue::Integer(value), WidgetType::Dropdown { options, .. }) => options
+            .iter()
+            .find(|(option, _)| option == value)
+            .map_or_else(|| value.to_string(), |(_, text)| clean(text).replace('\n', " ")),
+        (ParameterValue::Integer(value), _) => value.to_string(),
+        (ParameterValue::Float(value), _) => value.to_string(),
+        (ParameterValue::Text(text), _) if text.is_empty() => "–".into(),
+        (ParameterValue::Text(text), _) => text.clone(),
+        (ParameterValue::Bytes(octets), _) => octets.iter().map(|octet| format!("{octet:02X}")).collect(),
+    }
 }
 
 /// Products break their lines as Windows does.

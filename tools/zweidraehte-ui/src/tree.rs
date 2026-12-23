@@ -12,6 +12,7 @@ use eframe::egui::{
 };
 
 use crate::icons::{self, Icon};
+use crate::language::texts;
 use crate::theme::Palette;
 use crate::widgets::badge;
 
@@ -23,12 +24,14 @@ pub struct Node<K> {
     pub label: String,
     /// How many things are in the node, where that is worth saying.
     pub count: Option<usize>,
+    /// Whether to highlight the node.
+    pub is_marked: bool,
     pub children: Vec<Self>,
 }
 
 impl<K> Node<K> {
     pub fn new(key: K, icon: Icon, label: impl Into<String>) -> Self {
-        Self { key, icon, label: label.into(), count: None, children: Vec::new() }
+        Self { key, icon, label: label.into(), count: None, is_marked: false, children: Vec::new() }
     }
 
     pub fn with_children(mut self, children: Vec<Self>) -> Self {
@@ -54,6 +57,8 @@ impl<K> Default for TreeState<K> {
         Self { open: HashSet::new(), reveal: false }
     }
 }
+
+type Menu<'a, K> = &'a mut dyn FnMut(&mut Ui, &Node<K>);
 
 /// One row as it is drawn: a node, how deep it is, and its parent's row.
 struct Row<'a, K> {
@@ -87,6 +92,22 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
     /// Draw the tree and return the key the user selected, if any. The caller
     /// owns the selection, since other parts of the window change it as well.
     pub fn show(&mut self, ui: &mut Ui, nodes: &[Node<K>], selected: &K) -> Option<K> {
+        self.show_nodes(ui, nodes, selected, None)
+    }
+
+    /// [`Self::show`] with a menu on the other mouse button. `menu` fills in
+    /// the one of the node it is given.
+    pub fn show_with_menu(
+        &mut self,
+        ui: &mut Ui,
+        nodes: &[Node<K>],
+        selected: &K,
+        mut menu: impl FnMut(&mut Ui, &Node<K>),
+    ) -> Option<K> {
+        self.show_nodes(ui, nodes, selected, Some(&mut menu))
+    }
+
+    fn show_nodes(&mut self, ui: &mut Ui, nodes: &[Node<K>], selected: &K, mut menu: Option<Menu<'_, K>>) -> Option<K> {
         let mut rows = Vec::new();
         self.collect_rows(nodes, 0, None, &mut rows);
 
@@ -111,7 +132,7 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
             for index in in_sight {
                 let row = &rows[index];
 
-                match self.show_row(ui, row, Some(index) == selected_row) {
+                match self.show_row(ui, row, Some(index) == selected_row, &mut menu) {
                     Some(Click::Select) => {
                         ui.memory_mut(|memory| memory.request_focus(focus));
                         chosen = Some(row.node.key.clone());
@@ -180,7 +201,13 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
         Some(target.node.key.clone())
     }
 
-    fn show_row(&self, ui: &mut Ui, row: &Row<'_, K>, is_selected: bool) -> Option<Click> {
+    fn show_row(
+        &self,
+        ui: &mut Ui,
+        row: &Row<'_, K>,
+        is_selected: bool,
+        menu: &mut Option<Menu<'_, K>>,
+    ) -> Option<Click> {
         let Row { node, depth, .. } = row;
         let palette = Palette::from_ui(ui);
         let is_open = self.open.contains(&node.key);
@@ -191,6 +218,10 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
         // ----------------------------------------------------------------
         // Background, then from left to right: arrow, icon, label, count
         // ----------------------------------------------------------------
+
+        if let Some(menu) = menu {
+            response.context_menu(|ui| menu(ui, node));
+        }
 
         if is_selected {
             ui.painter().rect_filled(rect, 0.0, palette.selected);
@@ -229,7 +260,17 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
         );
         let is_cut = label.elided;
         let top = rect.center().y - label.size().y / 2.0;
-        ui.painter().galley(pos2(left, top), label, if is_selected { palette.accent } else { palette.text });
+        let at = pos2(left, top);
+
+        // Only behind the text, so that a selected row still looks selected.
+        if node.is_marked {
+            ui.ctx().accesskit_node_builder(response.id, |node| node.set_description(texts().has_changes));
+            let ground = Rect::from_min_size(at, label.size()).expand2(vec2(3.0, 1.0));
+            ui.painter().rect_filled(ground, 2.0, palette.highlight);
+        }
+
+        let colour = if is_selected && !node.is_marked { palette.accent } else { palette.text };
+        ui.painter().galley(at, label, colour);
 
         if is_cut {
             response.clone().on_hover_text(&node.label);

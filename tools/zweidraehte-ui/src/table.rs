@@ -8,11 +8,12 @@ use std::cmp::Ordering;
 use eframe::egui::containers::menu::menu_style;
 use eframe::egui::{
     Align, Button, Checkbox, Color32, EventFilter, Id, Key, Label, Layout, Popup, PopupAnchor, PopupCloseBehavior,
-    PopupKind, RichText, ScrollArea, Sense, SetOpenCommand, TextEdit, TextStyle, Ui, WidgetInfo, accesskit,
+    PopupKind, RichText, ScrollArea, Sense, SetOpenCommand, TextEdit, TextStyle, Ui, WidgetInfo, accesskit, vec2,
 };
 use egui_extras::{Column as TableColumn, TableBuilder};
 
 use crate::columns::{Column, ColumnChoices, MIN_WIDTH};
+use crate::highlight::{highlights_changes, show_switch};
 use crate::icons::{self, Icon};
 use crate::language::texts;
 use crate::theme::{Palette, strong};
@@ -22,6 +23,8 @@ pub struct Cell {
     pub text: String,
     order: Order,
     icon: Option<Icon>,
+    /// Whether it differs from what the product says.
+    is_changed: bool,
 }
 
 /// What a cell sorts by, where its text would sort wrongly: `1.1.10` comes
@@ -40,19 +43,24 @@ impl Cell {
         let text = text.into();
         let order = if text.is_empty() { Order::Empty } else { Order::Text(text.to_lowercase()) };
 
-        Self { text, order, icon: None }
+        Self { text, order, icon: None, is_changed: false }
     }
 
     /// A text that sorts as `number`: an address or a count.
     pub fn numbered(number: impl Into<u64>, text: impl Into<String>) -> Self {
-        Self { text: text.into(), order: Order::Number(number.into()), icon: None }
+        Self { text: text.into(), order: Order::Number(number.into()), icon: None, is_changed: false }
     }
 
     /// An icon where `icon` is given. Rows with one sort before those without.
     pub fn icon(icon: Option<Icon>) -> Self {
         let order = if icon.is_some() { Order::Number(0) } else { Order::Empty };
 
-        Self { text: String::new(), order, icon }
+        Self { text: String::new(), order, icon, is_changed: false }
+    }
+
+    pub fn changed(mut self, is_changed: bool) -> Self {
+        self.is_changed = is_changed;
+        self
     }
 }
 
@@ -79,6 +87,8 @@ pub struct Table<K> {
 
     selected: Option<K>,
     reveal: bool,
+    /// Whether to offer the switch that highlights changed cells.
+    has_switch: bool,
 
     /// The revision of the choices that are drawn, and the one the grid was
     /// last laid out anew for. They part when the user drags a column here,
@@ -115,6 +125,7 @@ impl<K: Clone + PartialEq> Table<K> {
             shown: None,
             selected: None,
             reveal: false,
+            has_switch: false,
             followed: 0,
             laid_out: 0,
             menu_column: 0,
@@ -124,6 +135,12 @@ impl<K: Clone + PartialEq> Table<K> {
     /// Start sorted by another column than the first.
     pub fn sorted_by(mut self, column: usize) -> Self {
         self.sort_column = column;
+        self
+    }
+
+    /// Offer to highlight the cells that are changed.
+    pub fn with_switch(mut self) -> Self {
+        self.has_switch = true;
         self
     }
 
@@ -224,6 +241,10 @@ impl<K: Clone + PartialEq> Table<K> {
             if let Some(shown) = self.shown.as_ref().filter(|_| !self.filter.is_empty()) {
                 let of_all = (texts().shown_of_all)(shown.len(), self.rows.len());
                 ui.label(RichText::new(of_all).small().color(palette.text_weak));
+            }
+
+            if self.has_switch {
+                show_switch(ui);
             }
 
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -341,6 +362,7 @@ impl<K: Clone + PartialEq> Table<K> {
         let visible: Vec<usize> =
             (0..self.columns.len()).filter(|&index| choices.is_shown(&self.columns[index])).collect();
 
+        let highlights = highlights_changes(ui);
         let mut builder = TableBuilder::new(ui)
             .id_salt(("grid", self.laid_out))
             .striped(true)
@@ -413,6 +435,10 @@ impl<K: Clone + PartialEq> Table<K> {
 
                 for cell in visible.iter().map(|&index| &row.cells[index]) {
                     drawn.col(|ui| {
+                        if cell.is_changed && highlights {
+                            ui.painter().rect_filled(ui.max_rect().expand2(vec2(4.0, 0.0)), 0.0, palette.highlight);
+                        }
+
                         let text = match cell.icon {
                             Some(icon) => icon.text(&palette, 15.0),
                             None => RichText::new(&cell.text),

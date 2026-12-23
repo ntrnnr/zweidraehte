@@ -13,6 +13,7 @@ mod connection;
 mod contents;
 mod expert;
 mod hex;
+mod highlight;
 mod home;
 mod icons;
 mod language;

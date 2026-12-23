@@ -769,6 +769,7 @@ fn object_tab(session: &Session, device: &ProjectDevice) -> Tab {
         .into_iter()
         .map(|number| {
             let object = known.get(&number).copied();
+            let own = product.and_then(|it| it.view().object_flag_overrides.get(&number).copied()).unwrap_or_default();
             let nets = linked_nets(project, device, number);
             let names: Vec<_> = nets.iter().map(|net| name_or(&net.labels, net.id.as_str())).collect();
 
@@ -791,14 +792,14 @@ fn object_tab(session: &Session, device: &ProjectDevice) -> Tab {
                         None => Cell::text(""),
                     },
                     text(|object| object.size.clone()),
-                    flag(|object| object.flag_c),
-                    flag(|object| object.flag_r),
-                    flag(|object| object.flag_w),
-                    flag(|object| object.flag_t),
-                    flag(|object| object.flag_u),
-                    flag(|object| object.flag_i),
+                    flag(|object| object.flag_c).changed(own.communication.is_some()),
+                    flag(|object| object.flag_r).changed(own.read.is_some()),
+                    flag(|object| object.flag_w).changed(own.write.is_some()),
+                    flag(|object| object.flag_t).changed(own.transmit.is_some()),
+                    flag(|object| object.flag_u).changed(own.update.is_some()),
+                    flag(|object| object.flag_i).changed(own.read_on_init.is_some()),
                     text(|object| data_type_label(&object.dpt)),
-                    text(|object| priority_label(&object.priority).to_owned()),
+                    text(|object| priority_label(&object.priority).to_owned()).changed(own.priority.is_some()),
                 ],
             }
         })
@@ -807,7 +808,7 @@ fn object_tab(session: &Session, device: &ProjectDevice) -> Tab {
     Tab {
         title: texts().group_objects,
         icon: icons::OBJECT,
-        content: Content::Table(Table::new("objects", columns, rows).sorted_by(2)),
+        content: Content::Table(Table::new("objects", columns, rows).sorted_by(2).with_switch()),
     }
 }
 

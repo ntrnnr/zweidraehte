@@ -463,6 +463,35 @@ impl ProductEditor {
         Ok(true)
     }
 
+    /// Give the parameters `ids` their defaults back, as a user does one after
+    /// the other. Returns how many that changed.
+    ///
+    /// The last one goes first: what a parameter brings along comes after it,
+    /// and could not be reset once it is gone. One that is not in sight, or
+    /// that the user may not set, is left as it is.
+    ///
+    /// # Errors
+    /// The first refusal of the product. The other parameters are reset all
+    /// the same.
+    pub fn reset_parameters(&mut self, ids: &[String]) -> core::result::Result<usize, ConfigurationError> {
+        let mut changed = 0;
+        let mut refused = None;
+
+        for id in ids.iter().rev() {
+            let description = self.view.device.parameter_description(id);
+            let default = description.filter(|it| it.modified && it.writable).and_then(|it| it.default);
+            let Some(default) = default else { continue };
+
+            match self.enter_parameter(id, default) {
+                Ok(is_changed) => changed += usize::from(is_changed),
+                Err(ConfigurationError::NotVisible(_)) => {}
+                Err(error) => refused = refused.or(Some(error)),
+            }
+        }
+
+        refused.map_or(Ok(changed), Err)
+    }
+
     /// Keep expensive projections lazy while the counts stay current.
     fn changed(&mut self) {
         self.revision += 1;
