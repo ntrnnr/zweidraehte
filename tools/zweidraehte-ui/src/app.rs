@@ -6,8 +6,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
 use eframe::egui::{
-    Align, Align2, Context, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Modal, Panel, RichText, Sense,
-    Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, WidgetInfo, accesskit, vec2,
+    Align, Context, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Modal, Panel, Rect, RichText, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, WidgetInfo, accesskit, pos2, vec2,
 };
 use eframe::{Storage, get_value, set_value};
 use rfd::AsyncFileDialog;
@@ -16,6 +16,7 @@ use zweidraehte_editor::{ProjectEditor, Session, SessionSettings, error_message}
 use crate::connection::Interfaces;
 use crate::home::{self, HomeAction, RecentProject, RecentProjects, project_name};
 use crate::language::{Language, set_language, texts};
+use crate::logo;
 use crate::settings::Settings;
 use crate::theme::{Palette, bold_family, strong};
 use crate::widgets::{icon_button, message_bar};
@@ -316,10 +317,7 @@ impl App {
             ui.with_layout(Layout::left_to_right(Align::Max), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
 
-                let palette = Palette::from_ui(ui);
-                let (area, _) = ui.allocate_exact_size(vec2(130.0, 40.0), Sense::hover());
-                let font = FontId::new(17.0, bold_family());
-                ui.painter().text(area.left_center(), Align2::LEFT_CENTER, "zweidraehte", font, palette.on_title);
+                show_name(ui);
 
                 if window_tab(ui, self.page == Page::Home, icons::HOME, texts().projects, None).is_some() {
                     self.page = Page::Home;
@@ -347,6 +345,30 @@ impl App {
                 }
             });
         });
+    }
+}
+
+/// The mark and the name of the program. The weight sets the two words of the
+/// name apart.
+fn show_name(ui: &mut Ui) {
+    const GAP: f32 = 10.0;
+    const FONT_SIZE: f32 = 18.0;
+
+    let palette = Palette::from_ui(ui);
+    let words = [("zwei", FontId::new(FONT_SIZE, bold_family())), ("draehte", FontId::proportional(FONT_SIZE))]
+        .map(|(word, font)| ui.painter().layout_no_wrap(word.to_owned(), font, palette.on_title));
+    let words_width: f32 = words.iter().map(|word| word.size().x).sum();
+
+    let width = logo::SIZE.x + GAP + words_width + GAP;
+    let (area, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
+    let mark = Rect::from_center_size(area.left_center() + vec2(logo::SIZE.x / 2.0, 0.0), logo::SIZE);
+    logo::paint(ui.painter(), mark, palette.on_title);
+
+    let mut x = mark.right() + GAP;
+    for word in words {
+        let size = word.size();
+        ui.painter().galley(pos2(x, area.center().y - size.y / 2.0), word, palette.on_title);
+        x += size.x;
     }
 }
 

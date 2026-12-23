@@ -15,6 +15,7 @@ mod home;
 mod icons;
 mod language;
 mod layout;
+mod logo;
 mod navigation;
 mod properties;
 mod settings;
@@ -36,6 +37,8 @@ use sys_locale::get_locale;
 
 use app::App;
 use language::Language;
+use logo::window_icon;
+use theme::DEFAULT_COLOUR;
 
 /// Desktop editor for KNX projects
 #[derive(Parser)]
@@ -66,6 +69,7 @@ fn main() -> eframe::Result {
         viewport: ViewportBuilder::default()
             .with_app_id("zweidraehte-ui")
             .with_title("zweidraehte")
+            .with_icon(window_icon(DEFAULT_COLOUR))
             .with_inner_size([1440.0, 960.0])
             .with_min_inner_size([960.0, 600.0]),
         // The other renderer, wgpu, would bring in many more dependencies
