@@ -692,8 +692,9 @@ pub(super) fn check_dpt(
         }
     }
 
-    let expected_bits =
-        dpt_payload_bits(net.0).ok_or_else(|| format!("payload size for DPT main type {} is not known", net.0))?;
+    // Without a size of its own the type fits an object of any size. What the
+    // product says of the object was compared above.
+    let Some(expected_bits) = dpt_payload_bits(net.0) else { return Ok(()) };
 
     let actual_bits = match object_type {
         ComObjectType::Uint1 => 1,
@@ -723,18 +724,30 @@ pub fn dpt_bits(dpt: &str) -> Option<usize> {
     dpt_payload_bits(canonical_dpt(dpt)?.0)
 }
 
+/// The size that all the subtypes of a main type have in common, by the
+/// standard for datapoint types.
+///
+/// Texts of any length (24 and 28) have none, and neither has a type of a
+/// manufacturer (from 60000 on).
 fn dpt_payload_bits(main: u16) -> Option<usize> {
     Some(match main {
         1 => 1,
-        2 => 2,
+        2 | 23 => 2,
+        31 => 3,
         3 => 4,
-        4..=6 | 17 | 18 | 20 | 21 | 23 | 26 => 8,
-        7..=9 | 22 => 16,
-        10 | 11 | 30 | 232 => 24,
-        12..=15 | 27 | 235 => 32,
-        16 => 112,
-        19 | 29 => 64,
-        234 | 236 | 251 => 48,
+        4..=6 | 17 | 18 | 20 | 21 | 25 | 26 | 236 | 238 => 8,
+        7..=9 | 22 | 200..=202 | 204 | 207 | 211 | 217 | 234 | 237 | 239 | 244 | 246 => 16,
+        10 | 11 | 30 | 203 | 205 | 206 | 209 | 223 | 225 | 232 | 240 | 250 | 254 => 24,
+        12..=15 | 27 | 210 | 214 | 220 | 231 | 241 | 253 | 276..=284 => 32,
+        215 | 216 | 218 | 248 | 252 => 40,
+        212 | 219 | 221 | 222 | 224 | 229 | 235 | 242 | 245 | 249 | 251 | 274 => 48,
+        271 | 272 => 56,
+        19 | 29 | 213 | 230 | 243 | 255 | 273 | 275 => 64,
+        265 | 268 => 72,
+        247 | 257 | 266 | 267 => 96,
+        16 | 269 => 112,
+        256 | 285 => 128,
+        270 => 160,
         _ => return None,
     })
 }
@@ -984,6 +997,16 @@ mod tests {
 
         let incompatible_width = check_dpt("1.001", None, ComObjectType::Byte1).expect_err("wire widths differ");
         assert!(incompatible_width.contains("DPT needs 1 bits"));
+    }
+
+    #[test]
+    fn a_dpt_without_a_size_of_its_own_fits_any_object() {
+        assert!(check_dpt("235.001", Some("DPST-235-1"), ComObjectType::Byte6).is_ok());
+
+        // A text of any length, and the type of a manufacturer.
+        assert!(check_dpt("28.001", Some("DPST-28-1"), ComObjectType::Byte10).is_ok());
+        assert!(check_dpt("60001.001", Some("DPST-60001-1"), ComObjectType::Byte3).is_ok());
+        assert!(check_dpt("60001.001", Some("DPST-60002-1"), ComObjectType::Byte3).is_err());
     }
 
     /// Line 1.1 with a sub-segment behind `coupler` and one device on it.

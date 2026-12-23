@@ -131,10 +131,9 @@ fn objects(product: &ProductView, nets: &mut BTreeMap<NetId, DraftNet>) -> BTree
                         id: id.clone(),
                         labels: Default::default(),
                         address,
-                        dpt: Some(shown.get(&number).map_or_else(
-                            || "1.001".into(),
-                            |object| net_dpt(object.datapoint_type.as_deref().unwrap_or_default(), &object.object_size),
-                        )),
+                        dpt: shown.get(&number).and_then(|object| {
+                            net_dpt(object.datapoint_type.as_deref().unwrap_or_default(), &object.object_size)
+                        }),
                         security: NetSecurityPolicy::Automatic,
                     });
 
@@ -171,15 +170,16 @@ fn objects(product: &ProductView, nets: &mut BTreeMap<NetId, DraftNet>) -> BTree
 }
 
 /// The datapoint type of a net first linked to an object: the one the
-/// object prefers, or else a common one of its size.
-fn net_dpt(references: &str, size: &str) -> String {
+/// object prefers, or else a common one of its size. A net can do without
+/// one, which is better than one that does not fit.
+fn net_dpt(references: &str, size: &str) -> Option<String> {
     if let Some(references) = ProductDptReferences::parse(references) {
         let preferred = references.preferred();
 
-        return format!("{}.{:03}", preferred.main, preferred.subtype.unwrap_or(1));
+        return Some(format!("{}.{:03}", preferred.main, preferred.subtype.unwrap_or(1)));
     }
 
-    match size {
+    let common = match size {
         "1 Bit" => "1.001",
         "2 Bit" => "2.001",
         "4 Bit" => "3.007",
@@ -187,12 +187,12 @@ fn net_dpt(references: &str, size: &str) -> String {
         "2 Bytes" => "7.001",
         "3 Bytes" => "10.001",
         "4 Bytes" => "12.001",
-        "6 Bytes" => "234.001",
         "8 Bytes" => "29.001",
         "14 Bytes" => "16.001",
-        _ => "1.001",
-    }
-    .to_string()
+        _ => return None,
+    };
+
+    Some(common.to_owned())
 }
 
 #[cfg(test)]
@@ -201,7 +201,8 @@ mod tests {
 
     #[test]
     fn a_new_net_takes_the_specific_type_the_object_names() {
-        assert_eq!(net_dpt("DPT-1 DPST-1-1", "1 Bit"), "1.001");
-        assert_eq!(net_dpt("", "2 Bytes"), "7.001");
+        assert_eq!(net_dpt("DPT-1 DPST-1-1", "1 Bit").as_deref(), Some("1.001"));
+        assert_eq!(net_dpt("", "2 Bytes").as_deref(), Some("7.001"));
+        assert_eq!(net_dpt("", "6 Bytes"), None);
     }
 }
