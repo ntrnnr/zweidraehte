@@ -1,9 +1,10 @@
 //! Edits of a project with several open devices.
 
+use std::collections::BTreeSet;
 use std::fs;
 
 use zweidraehte_ets_files::runtime::model::ParameterValue;
-use zweidraehte_project::{NetId, ObjectFlagOverrides, ObjectPriority};
+use zweidraehte_project::{NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority};
 use zweidraehte_proto::address::GroupAddress;
 
 use super::render::draft_net;
@@ -48,6 +49,28 @@ fn an_edit_of_a_net_reaches_every_open_device_on_it() {
     editor.undo().expect("undo").expect("one edit");
     assert_eq!(links(&editor, "button"), "1/0/1");
     assert_eq!(links(&editor, "relay"), "1/0/1");
+}
+
+#[test]
+fn a_link_and_the_nets_it_opens_are_one_step() {
+    let (_directory, mut editor) = bench();
+    let policies = |editor: &ProjectEditor| -> Vec<_> {
+        editor.project().nets.values().map(|net| (net.address.to_string(), net.security)).collect()
+    };
+    let before = policies(&editor);
+
+    // The second address has no net yet.
+    let [old, new] = [1, 9].map(|number| GroupAddress::from_three_level(1, 0, number));
+    editor.link_object(&id("button"), "Linked", 0, &[old, new], &BTreeSet::from([old, new])).expect("it is linked");
+    let plain = ["1/0/1", "1/0/9"].map(|address| (address.to_owned(), NetSecurityPolicy::Plain));
+    let mut opened = policies(&editor);
+    opened.sort_by(|one, other| one.0.cmp(&other.0));
+    assert_eq!(opened, plain);
+
+    assert_eq!(editor.undo().expect("undo").as_deref(), Some("Linked"));
+    assert_eq!(policies(&editor), before);
+    assert_eq!(links(&editor, "button"), "1/0/1");
+    assert_eq!(editor.undo_label(), None);
 }
 
 #[test]

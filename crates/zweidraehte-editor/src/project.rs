@@ -17,6 +17,7 @@ use zweidraehte_commissioning::{
 use zweidraehte_project::{
     AuthoredProject, DeviceProgrammingStatus, NetId, NetSecurityPolicy, ProjectDeviceId, ProjectStore, RenderError,
 };
+use zweidraehte_proto::address::GroupAddress;
 
 use crate::document::{DeviceSettings, PreparedProduct};
 use crate::product::{DownloadPlan, PreviewContext, ProductEditor};
@@ -229,6 +230,43 @@ impl ProjectEditor {
         label: impl Into<String>,
         edit: impl FnOnce(&mut ProductEditor) -> T,
     ) -> Result<T> {
+        self.edit_device_and(id, label, edit, Ok)
+    }
+
+    /// Link an object of an open device with `addresses` and no others, and
+    /// make the nets of `to_open` plain in the same step. A net has to be
+    /// plain where another one of the object is; see
+    /// [`SecurityEffect::to_open`](zweidraehte_project::SecurityEffect).
+    pub fn link_object(
+        &mut self,
+        id: &ProjectDeviceId,
+        label: impl Into<String>,
+        object: u16,
+        addresses: &[GroupAddress],
+        to_open: &BTreeSet<GroupAddress>,
+    ) -> Result<()> {
+        let edit = |product: &mut ProductEditor| product.set_group_addresses(object, addresses);
+
+        // Only now is there a net for an address that had none.
+        let open = |linked: AuthoredProject| {
+            let nets = linked.nets.values().filter(|net| to_open.contains(&net.address));
+            let nets = nets.map(|net| net.id.clone()).collect();
+
+            Ok(linked.reparse(linked.render_nets_security_update(&nets, NetSecurityPolicy::Plain)?)?)
+        };
+
+        self.edit_device_and(id, label, edit, open).map(drop)
+    }
+
+    /// [`Self::edit_device`], with `finish` for what else in the project
+    /// belongs to the edit.
+    fn edit_device_and<T>(
+        &mut self,
+        id: &ProjectDeviceId,
+        label: impl Into<String>,
+        edit: impl FnOnce(&mut ProductEditor) -> T,
+        finish: impl FnOnce(AuthoredProject) -> Result<AuthoredProject>,
+    ) -> Result<T> {
         let editor = self.devices.get_mut(id).ok_or_else(|| Error::DeviceNotOpen(id.clone()))?;
         let before = editor.revision();
         let result = edit(editor);
@@ -240,6 +278,7 @@ impl ProjectEditor {
         let staged = self
             .render_device(id)
             .and_then(|source| Ok(self.draft.reparse(source)?))
+            .and_then(finish)
             .and_then(|next| self.commit(label, next, Follow { edited: Some(id), ..Follow::default() }));
 
         match staged {

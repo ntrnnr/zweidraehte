@@ -12,7 +12,8 @@ use super::parser::spell_dpt;
 use super::render::{DraftNet, RenderError, appended, policy_name, render_ack_slots, render_nets};
 use super::render_topology::{apply, insert_before_declaration, removals};
 use crate::{
-    GroupRange, MembershipRole, NetId, ObjectFlagOverrides, ProjectDeviceId, ProjectObjectConfiguration, SourceSpan,
+    GroupRange, MembershipRole, NetId, NetSecurityPolicy, ObjectFlagOverrides, ProjectDeviceId,
+    ProjectObjectConfiguration, SourceSpan,
 };
 
 impl AuthoredProject {
@@ -59,6 +60,24 @@ impl AuthoredProject {
                 (None, None) => unreachable!("the DPT is to change"),
             });
         }
+
+        Ok(apply(&self.source, replacements))
+    }
+
+    /// Give `nets` another security policy, and leave the rest of them alone.
+    pub fn render_nets_security_update(
+        &self,
+        nets: &BTreeSet<NetId>,
+        security: NetSecurityPolicy,
+    ) -> Result<String, RenderError> {
+        let replacements = nets
+            .iter()
+            .map(|id| {
+                let net = self.nets.get(id).ok_or_else(|| RenderError::UnknownNet(id.clone()))?;
+
+                Ok((net.security_span, policy_name(security).to_owned()))
+            })
+            .collect::<Result<_, RenderError>>()?;
 
         Ok(apply(&self.source, replacements))
     }

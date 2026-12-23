@@ -25,14 +25,17 @@ pub enum SecurityEdit<'a> {
     Policy { net: &'a NetId, policy: NetSecurityPolicy },
 }
 
-/// What a [`SecurityEdit`] would change. What is wrong already is not
-/// listed.
+/// What a [`SecurityEdit`], or a step from one state of a project to another,
+/// does. What is wrong already is not listed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SecurityEffect {
-    /// Automatic nets that would no longer be secured, but still be in use.
+    /// Nets that would no longer be secured, but still be in use. One that
+    /// the edit itself gives another policy is not listed: whoever chooses to
+    /// have no protection knows that there is none.
     pub opened: BTreeSet<GroupAddress>,
-    /// Automatic nets in use that would be secured from then on.
+    /// Nets in use that would be secured from then on, with the same
+    /// exception.
     pub secured: BTreeSet<GroupAddress>,
     /// Objects whose nets would no longer agree on one protection. A device
     /// has one setting for each object, so such a project is refused.
@@ -40,6 +43,14 @@ pub struct SecurityEffect {
     /// Devices without Data Secure that would be on a net whose policy
     /// demands it, which is refused as well.
     pub unprotected: BTreeSet<(ProjectDeviceId, GroupAddress)>,
+    /// Automatic nets that would have to be made plain together with the
+    /// edit for `mixed` to be empty. One of them can bring in the next,
+    /// through an object that has both. Empty as well where that does not
+    /// help, because a policy demands security.
+    ///
+    /// This is something to offer, and no part of what `automatic` means:
+    /// protection is not given up without asking.
+    pub to_open: BTreeSet<GroupAddress>,
 }
 
 impl AuthoredProject {
@@ -72,16 +83,36 @@ impl AuthoredProject {
         let mut after = before.clone();
         after.apply(self, edit);
 
+        let mut effect = SecurityEffect::between(&before, &after);
+
+        if let SecurityEdit::Policy { net, .. } = edit
+            && let Some(net) = self.nets.get(*net)
+            && after.policy(&net.address) != NetSecurityPolicy::Automatic
+        {
+            effect.opened.remove(&net.address);
+            effect.secured.remove(&net.address);
+        }
+        effect.to_open = after.opened_for_agreement(&before.mixed(&before.resolved()));
+
+        effect
+    }
+
+    /// What has become of the protection since the project was `before`, for
+    /// a step that is no single edit, such as undo. `to_open` stays empty.
+    pub fn security_change_since(&self, before: &Self) -> SecurityEffect {
+        SecurityEffect::between(&Protection::of(before), &Protection::of(self))
+    }
+}
+
+impl SecurityEffect {
+    fn between(before: &Protection, after: &Protection) -> Self {
         let (old_nets, new_nets) = (before.resolved(), after.resolved());
-        let mut effect = SecurityEffect::default();
+        let mut effect = Self::default();
 
         for (address, new) in &new_nets {
             // A net that nobody used was secured by nobody and open to
             // nobody.
             let Some(old) = old_nets.get(address) else { continue };
-            if after.policy(address) != NetSecurityPolicy::Automatic {
-                continue;
-            }
 
             match (*old == NetSecurityPolicy::Plain, *new == NetSecurityPolicy::Plain) {
                 (false, true) => _ = effect.opened.insert(*address),
@@ -234,6 +265,42 @@ impl Protection {
             .collect()
     }
 
+    /// The nets to make plain for no object to be mixed but those that were;
+    /// see [`SecurityEffect::to_open`].
+    fn opened_for_agreement(mut self, was_mixed: &BTreeSet<(ProjectDeviceId, u16)>) -> BTreeSet<GroupAddress> {
+        let mut opened = BTreeSet::new();
+
+        // Every round opens a net or is the last one: an object is only mixed
+        // with a secured net, which is automatic or cannot be opened at all.
+        loop {
+            let resolved = self.resolved();
+            let mixed = self.mixed(&resolved);
+            let mut added = Vec::new();
+
+            for (device, number) in mixed.difference(was_mixed) {
+                for address in &self.devices[device].objects[number] {
+                    match self.policy(address) {
+                        NetSecurityPolicy::Plain => {}
+                        NetSecurityPolicy::Automatic => {
+                            if resolved.get(address) != Some(&NetSecurityPolicy::Plain) {
+                                added.push(*address);
+                            }
+                        }
+                        NetSecurityPolicy::Authentication | NetSecurityPolicy::AuthenticationConfidentiality => {
+                            return BTreeSet::new();
+                        }
+                    }
+                }
+            }
+            if added.is_empty() {
+                return opened;
+            }
+
+            self.policies.extend(added.iter().map(|address| (*address, NetSecurityPolicy::Plain)));
+            opened.extend(added);
+        }
+    }
+
     fn unprotected(&self) -> BTreeSet<(ProjectDeviceId, GroupAddress)> {
         let demands_security = |address: &GroupAddress| {
             matches!(
@@ -355,11 +422,52 @@ mod tests {
         assert_eq!(effect.opened, BTreeSet::from([address(1)]));
         assert_eq!(effect.unprotected, BTreeSet::from([(id("actuator"), address(3))]));
 
-        // Whoever chooses to have no protection knows that there is none.
         let hall = "hall".parse().expect("test identifier");
         let effect = project.security_effect(&SecurityEdit::Policy { net: &hall, policy: NetSecurityPolicy::Plain });
         assert!(effect.opened.is_empty());
         assert_eq!(effect.mixed, BTreeSet::from([(id("actuator"), 0)]));
+    }
+
+    #[test]
+    fn nets_that_have_to_follow_are_named() {
+        // The hall is in the way of the porch, which is open already.
+        assert_eq!(links("button", 0, &[1, 2]).to_open, BTreeSet::new(), "the actuator has the hall with the door");
+
+        let source = house().source().replace("security authentication_confidentiality", "security automatic");
+        let project = AuthoredProject::parse(source).expect("the fixture is a project");
+        let effect = |device: &str, object, numbers: &[u8]| {
+            let addresses: Vec<_> = numbers.iter().copied().map(address).collect();
+            project.security_effect(&SecurityEdit::Links { device: &id(device), object, addresses: &addresses })
+        };
+
+        // The door follows the hall, since one object has both.
+        let followed = effect("button", 0, &[1, 2]);
+        assert_eq!(followed.to_open, BTreeSet::from([address(1), address(3)]));
+        assert!(followed.opened.is_empty(), "nothing is opened by the link alone");
+
+        // The hall opens by itself here, and the door has to follow.
+        let followed = effect("clock", 1, &[1]);
+        assert_eq!((followed.opened, followed.to_open), (BTreeSet::from([address(1)]), BTreeSet::from([address(3)])));
+
+        // One that the link makes would be secured, and is on nothing else.
+        assert_eq!(effect("button", 1, &[2, 9]).to_open, BTreeSet::from([address(9)]));
+        assert_eq!(effect("button", 0, &[1, 9]).to_open, BTreeSet::new());
+    }
+
+    #[test]
+    fn two_states_of_a_project_are_compared() {
+        let after = house();
+        let source = after.source().replace("object 0 { on porch }", "");
+        let before = AuthoredProject::parse(source).expect("the fixture is a project");
+
+        let porch = BTreeSet::from([address(2)]);
+        assert_eq!(after.security_change_since(&before).opened, porch);
+        assert_eq!(before.security_change_since(&after).secured, porch);
+
+        // How a net has come to be plain does not matter.
+        let source = before.source().replace("net porch { security automatic }", "net porch { security plain }");
+        let plain = AuthoredProject::parse(source).expect("the fixture is a project");
+        assert_eq!(plain.security_change_since(&before).opened, porch);
     }
 
     /// What is wrong before the edit is not its doing.
