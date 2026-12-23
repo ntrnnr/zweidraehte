@@ -47,6 +47,14 @@ impl History {
     }
 }
 
+/// What was there before a step that is still being made of several edits.
+#[must_use = "without it the history before the step is lost"]
+pub(crate) struct UnfinishedStep {
+    before: Step,
+    undo: VecDeque<Step>,
+    redo: Vec<Step>,
+}
+
 /// `project` with the serial numbers of `updates`. A device the draft has
 /// deleted in the meantime needs none.
 pub(super) fn with_serials(project: &AuthoredProject, updates: &SerialUpdates) -> Result<AuthoredProject> {
@@ -109,6 +117,36 @@ impl ProjectEditor {
         self.history.undo.push_back(current);
 
         Ok(Some(label))
+    }
+
+    /// Start a step that is made of all edits until [`Self::finish_step`] or
+    /// [`Self::take_back_step`]. They go into a history of their own.
+    pub(crate) fn start_step(&mut self, label: String) -> UnfinishedStep {
+        UnfinishedStep {
+            before: self.step(label),
+            undo: std::mem::take(&mut self.history.undo),
+            redo: std::mem::take(&mut self.history.redo),
+        }
+    }
+
+    pub(crate) fn finish_step(&mut self, step: UnfinishedStep) {
+        self.history.undo = step.undo;
+        self.history.redo = step.redo;
+
+        if self.draft.source() != step.before.source {
+            self.history.record(step.before);
+        }
+    }
+
+    /// Undo what the step has done so far. If the open devices cannot go back,
+    /// the step stays as it is, and is there to be undone.
+    pub(crate) fn take_back_step(&mut self, step: UnfinishedStep) {
+        if self.draft.source() != step.before.source && self.restore(&step.before).is_err() {
+            return self.finish_step(step);
+        }
+
+        self.history.undo = step.undo;
+        self.history.redo = step.redo;
     }
 
     fn restore(&mut self, step: &Step) -> Result<()> {

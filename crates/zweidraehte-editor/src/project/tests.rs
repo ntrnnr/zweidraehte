@@ -12,6 +12,7 @@ use super::{ProjectEditor, SerialUpdates};
 use crate::fixture::{LEVEL, PROJECT, bench, id, level, links, open, set_level};
 use crate::ip::{IpSide, first_configuration, free_addresses};
 use crate::keys::EditableKey;
+use crate::session::{Session, SessionSettings};
 use crate::topology::TopologyAction;
 use crate::{Error, ObjectFlag};
 
@@ -130,6 +131,41 @@ fn a_device_whose_linked_object_is_hidden_opens_and_keeps_the_link() {
 
     set_level(&mut editor, "button", 60).expect("level is in range");
     assert!(!editor.project().devices["button"].objects[&0].memberships.is_empty());
+}
+
+#[test]
+fn several_edits_are_one_step_or_none_at_all() {
+    let (_directory, editor) = bench();
+    let mut session = Session::new(editor, SessionSettings::default());
+    set_level(session.editor_mut(), "button", 20).expect("level is in range");
+    set_level(session.editor_mut(), "button", 30).expect("level is in range");
+    session.editor_mut().undo().expect("undo").expect("second edit");
+
+    // One that fails takes those before it along, and leaves the way back
+    // and the way forward as they were.
+    let failed = session.in_one_step("Changed both", |session| {
+        set_level(session.editor_mut(), "relay", 17)?;
+        session.editor_mut().rename_net(&NetId::new("nowhere").expect("literal is an identifier"), "Nowhere")
+    });
+    failed.expect_err("there is no such net");
+    assert_ne!(level(session.editor(), "relay"), Some(ParameterValue::Integer(17)));
+    assert_eq!(session.editor().undo_label(), Some("Changed button"));
+    assert_eq!(session.editor().redo_label(), Some("Changed button"));
+
+    // Nothing done is no step either.
+    session.in_one_step("Changed nothing", |_| Ok::<_, Error>(())).expect("nothing fails");
+    assert_eq!(session.editor().redo_label(), Some("Changed button"));
+
+    let both = |session: &mut Session| {
+        set_level(session.editor_mut(), "button", 40)?;
+        set_level(session.editor_mut(), "relay", 17)
+    };
+    session.in_one_step("Changed both", both).expect("levels are in range");
+    assert_eq!(session.editor().redo_label(), None);
+
+    assert_eq!(session.editor_mut().undo().expect("undo").as_deref(), Some("Changed both"));
+    assert_eq!(level(session.editor(), "button"), Some(ParameterValue::Integer(20)));
+    assert_ne!(level(session.editor(), "relay"), Some(ParameterValue::Integer(17)));
 }
 
 #[test]

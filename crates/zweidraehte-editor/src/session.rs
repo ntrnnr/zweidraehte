@@ -103,6 +103,27 @@ impl Session {
         &mut self.editor
     }
 
+    /// Make all edits of `edits` as one step to undo, which `label` names. If
+    /// it returns an error none of them stays.
+    ///
+    /// Each edit sees the project as those before it left it, which is what
+    /// links need that depend on each other.
+    pub fn in_one_step<T, E>(
+        &mut self,
+        label: impl Into<String>,
+        edits: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let step = self.editor.start_step(label.into());
+        let result = edits(self);
+
+        match &result {
+            Ok(_) => self.editor.finish_step(step),
+            Err(_) => self.editor.take_back_step(step),
+        }
+
+        result
+    }
+
     pub fn settings(&self) -> &SessionSettings {
         &self.settings
     }
