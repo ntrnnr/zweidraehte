@@ -11,6 +11,8 @@ use zweidraehte_project::SpaceKind;
 
 use crate::theme::{Palette, Tint, filled_icon_family};
 
+pub const ADD: &str = regular::PLUS;
+pub const DELETE: &str = regular::TRASH;
 pub const HOME: &str = regular::HOUSE;
 pub const OPEN: &str = regular::FOLDER_OPEN;
 pub const CLOSE: &str = regular::X;

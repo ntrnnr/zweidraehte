@@ -244,6 +244,21 @@ pub struct Texts {
     pub flag_letters: [&'static str; 6],
     pub number: &'static str,
 
+    // Adding and deleting
+    pub add: &'static str,
+    pub add_and_continue: &'static str,
+    pub add_space: &'static str,
+    pub add_area: &'static str,
+    pub add_line: &'static str,
+    pub add_main_group: &'static str,
+    pub add_middle_group: &'static str,
+    pub add_group_address: &'static str,
+    pub delete: &'static str,
+    pub has_devices: &'static str,
+    pub is_segment_coupler: &'static str,
+    pub is_gone: &'static str,
+    pub no_group: &'static str,
+
     // The expert mode
     pub expert_mode: &'static str,
     pub expert_help: &'static str,
@@ -291,6 +306,13 @@ pub struct Texts {
     pub only_secured: &'static str,
 
     // With something in them
+    pub added_named: fn(&str) -> String,
+    pub exists_already: fn(&str) -> String,
+    pub delete_device: fn(&str) -> String,
+    /// The segment and its coupler.
+    pub delete_segment: fn(&str, &str) -> String,
+    /// What was deleted, and how many links went with it.
+    pub deleted_named: fn(&str, usize) -> String,
     pub octet_count: fn(usize) -> String,
     pub changed_parameter: fn(&str, &str) -> String,
     /// What was reset, or nothing for all parameters, and of which device.

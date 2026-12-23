@@ -1180,6 +1180,24 @@ the selected item. A double click on a row, or `Enter`, goes to what the row
 stands for. `Alt+Left` and `Alt+Right` go back and forward, as do the side
 buttons of a mouse.
 
+The plus in the toolbar adds a space, an area, a line or a group address,
+whichever goes into what is selected in the tree. It asks for a name, from
+which the identifier in the project file is made; the name can be changed
+later, the identifier stays. The trash can or `Delete` deletes what is
+selected in the table, or else in the tree. The other mouse button on a tree
+node or a table row offers both.
+
+- A group address goes with all links to it. An object that sent to it sends to
+  the next address it is linked with. A main or middle group goes with
+  everything in it. The group keys stay in the key store.
+- A space goes with the spaces in it. The devices in them stay in the project,
+  and are in no room then.
+- An area or a line can be deleted once no device is on it.
+- A device is deleted after a question, since its keys and its programming
+  record go with the next save. The coupler of a segment goes with the segment.
+- Devices, and segments with their couplers, cannot be added here yet. Use
+  `knxproj-tui` for that.
+
 A device has a tab for its group objects and one for its parameters. Its
 product is loaded for them when the device is first shown.
 

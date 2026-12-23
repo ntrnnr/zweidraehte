@@ -23,6 +23,7 @@ mod navigation;
 mod parameters;
 mod properties;
 mod settings;
+mod structure;
 mod table;
 mod theme;
 mod tree;

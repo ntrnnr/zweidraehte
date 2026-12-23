@@ -508,19 +508,19 @@ fn edit_object(
 }
 
 /// The addresses in `text`, with commas or spaces between them.
-///
-/// An address can also be a single number or have two levels. Neither is
-/// taken here, since a comma typed for a slash would make another address
-/// without a word.
 fn parse_addresses(text: &str) -> core::result::Result<Vec<GroupAddress>, String> {
-    text.split([',', ';', ' '])
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let address = part.parse().ok().filter(|_| part.matches('/').count() == 2);
+    text.split([',', ';', ' ']).filter(|part| !part.is_empty()).map(parse_address).collect()
+}
 
-            address.ok_or_else(|| (texts().no_group_address)(part))
-        })
-        .collect()
+/// An address of three levels.
+///
+/// One can also be a single number or have two levels. Neither is taken
+/// here, since a comma typed for a slash would make another address without
+/// a word.
+pub fn parse_address(text: &str) -> core::result::Result<GroupAddress, String> {
+    let address = text.parse().ok().filter(|_| text.matches('/').count() == 2);
+
+    address.ok_or_else(|| (texts().no_group_address)(text))
 }
 
 fn same_line(at: SegmentRef, address: IndividualAddress) -> bool {

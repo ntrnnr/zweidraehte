@@ -88,7 +88,7 @@ fn group_address_cell(address: GroupAddress) -> Cell {
     Cell::numbered(group_address_number(address), address.to_string())
 }
 
-fn range_of(address: GroupAddress) -> GroupRange {
+pub fn range_of(address: GroupAddress) -> GroupRange {
     GroupRange::new(address.main_group(), Some(address.middle_group())).expect("an address has valid groups")
 }
 
@@ -262,6 +262,14 @@ pub struct Entry {
 impl From<Item> for Entry {
     fn from(item: Item) -> Self {
         Self { item, object: None }
+    }
+}
+
+impl Table<Entry> {
+    /// Whether the rows stand for group objects, by themselves or as what a
+    /// net is linked with.
+    pub fn has_objects(&self) -> bool {
+        self.keys().any(|entry| entry.object.is_some())
     }
 }
 

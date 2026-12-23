@@ -172,6 +172,21 @@ pub const TEXTS: Texts = Texts {
     flag_letters: ["K", "L", "S", "Ü", "A", "I"],
     number: "Nummer",
 
+    // Adding and deleting
+    add: "Hinzufügen",
+    add_and_continue: "Hinzufügen und weiter",
+    add_space: "Raum oder anderen Gebäudeteil hinzufügen",
+    add_area: "Bereich hinzufügen",
+    add_line: "Linie hinzufügen",
+    add_main_group: "Hauptgruppe hinzufügen",
+    add_middle_group: "Mittelgruppe hinzufügen",
+    add_group_address: "Gruppenadresse hinzufügen",
+    delete: "Löschen",
+    has_devices: "Darauf sind noch Geräte. Verschiebe oder lösche sie zuerst.",
+    is_segment_coupler: "Das ist der Koppler seines Segments und wird mit diesem gelöscht.",
+    is_gone: "Das ist nicht mehr im Projekt.",
+    no_group: "Hauptgruppen gehen von 0 bis 31, Mittelgruppen von 0 bis 7.",
+
     // The expert mode
     expert_mode: "Expertenmodus",
     expert_help: "Für den Blick in die Werkzeuge selbst: was ein Download schreiben würde, und wie.",
@@ -219,6 +234,23 @@ pub const TEXTS: Texts = Texts {
     only_secured: "Nur mit Data Secure",
 
     // With something in them
+    added_named: |name| format!("{name} hinzugefügt"),
+    exists_already: |name| format!("{name} gibt es schon"),
+    delete_device: |name| {
+        format!(
+            "{name} löschen? Schlüssel und Programmierstand gehen beim Speichern verloren. Ein damit gesichertes Gerät muss danach auf Werkseinstellungen zurückgesetzt werden."
+        )
+    },
+    delete_segment: |name, coupler| {
+        format!(
+            "Segment {name} und seinen Koppler {coupler} löschen? Schlüssel und Programmierstand des Kopplers gehen beim Speichern verloren."
+        )
+    },
+    deleted_named: |name, links| match links {
+        0 => format!("{name} gelöscht"),
+        1 => format!("{name} und 1 Verknüpfung gelöscht"),
+        _ => format!("{name} und {links} Verknüpfungen gelöscht"),
+    },
     octet_count: |count| if count == 1 { "1 Oktett".into() } else { format!("{count} Oktette") },
     changed_parameter: |parameter, device| format!("„{parameter}“ von {device} geändert"),
     reset: |what, device| match what {

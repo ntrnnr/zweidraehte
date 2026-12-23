@@ -170,6 +170,10 @@ impl<K: Clone + PartialEq> Table<K> {
         self.reveal = true;
     }
 
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.rows.iter().map(|row| &row.key)
+    }
+
     pub fn selected(&self) -> Option<&K> {
         self.selected.as_ref()
     }
@@ -255,6 +259,16 @@ impl<K: Clone + PartialEq> Table<K> {
 
     /// Draw the table below the bar, and return what the user did in it.
     pub fn show(&mut self, ui: &mut Ui) -> Option<RowAction<'_, K>> {
+        self.show_rows(ui, None)
+    }
+
+    /// [`Self::show`] with a menu on the other mouse button. `menu` fills in
+    /// the one of the row it is given.
+    pub fn show_with_menu(&mut self, ui: &mut Ui, mut menu: impl FnMut(&mut Ui, &K)) -> Option<RowAction<'_, K>> {
+        self.show_rows(ui, Some(&mut menu))
+    }
+
+    fn show_rows(&mut self, ui: &mut Ui, menu: Option<Menu<'_, K>>) -> Option<RowAction<'_, K>> {
         let shown = self.shown.take().unwrap_or_else(|| self.filtered_and_sorted());
 
         if shown.is_empty() {
@@ -275,8 +289,10 @@ impl<K: Clone + PartialEq> Table<K> {
         let focus = ui.scope_id().with("table");
         let from_keys = self.handle_keys(ui, focus, &shown);
 
-        let clicked =
-            ScrollArea::horizontal().auto_shrink(false).show(ui, |ui| self.show_grid(ui, &shown, &mut choices)).inner;
+        let clicked = ScrollArea::horizontal()
+            .auto_shrink(false)
+            .show(ui, |ui| self.show_grid(ui, &shown, &mut choices, menu))
+            .inner;
 
         // The panes that show the same columns follow with the next frame.
         self.followed = choices.revision();
@@ -356,7 +372,13 @@ impl<K: Clone + PartialEq> Table<K> {
         shown.iter().position(|&row| self.rows[row].key == *selected)
     }
 
-    fn show_grid(&mut self, ui: &mut Ui, shown: &[usize], choices: &mut ColumnChoices) -> Option<Click> {
+    fn show_grid(
+        &mut self,
+        ui: &mut Ui,
+        shown: &[usize],
+        choices: &mut ColumnChoices,
+        mut menu: Option<Menu<'_, K>>,
+    ) -> Option<Click> {
         let palette = Palette::from_ui(ui);
         let mut clicked = None;
         let visible: Vec<usize> =
@@ -458,8 +480,12 @@ impl<K: Clone + PartialEq> Table<K> {
 
                 if response.double_clicked() {
                     clicked = Some(Click::RowTwice(index));
-                } else if response.clicked() {
+                } else if response.clicked() || response.secondary_clicked() {
                     clicked = Some(Click::Row(index));
+                }
+
+                if let Some(menu) = &mut menu {
+                    response.context_menu(|ui| menu(ui, &row.key));
                 }
             });
         });
@@ -536,6 +562,8 @@ impl<K: Clone + PartialEq> Table<K> {
         }
     }
 }
+
+type Menu<'a, K> = &'a mut dyn FnMut(&mut Ui, &K);
 
 /// What was clicked: a column by its place in `columns`, or a row by its place in `rows`.
 enum Click {

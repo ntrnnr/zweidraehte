@@ -488,6 +488,178 @@ fn a_property_becomes_an_edit_that_can_be_undone_and_saved() {
     assert!(fs::read_to_string(&project.path).expect("the project is there").contains("Basement"));
 }
 
+/// The house without the net that no device can secure, which would stand
+/// in the way of every edit of the topology.
+fn plain_house() -> Project {
+    let project = house(0);
+    let source = fs::read_to_string(&project.path).expect("the project is there");
+    let source = source.replace("security authentication_confidentiality", "security automatic");
+    fs::write(&project.path, source).expect("the project can be written");
+
+    project
+}
+
+fn select(harness: &mut Harness<'_, App>, label: &str) {
+    harness.get_by_role_and_label(Role::TreeItem, label).click();
+    harness.run();
+}
+
+fn press(harness: &mut Harness<'_, App>, button: &str) {
+    harness.get_by_role_and_label(Role::Button, button).click();
+    harness.run();
+}
+
+/// Give the thing in the dialog its name, which has the focus.
+fn name_it(harness: &mut Harness<'_, App>, name: &str) {
+    harness.event(egui::Event::Text(name.into()));
+    harness.run();
+}
+
+fn is_selected(harness: &Harness<'_, App>, label: &str) -> bool {
+    let item = harness.get_by_role_and_label(Role::TreeItem, label);
+
+    item.accesskit_node().toggled() == Some(Toggled::True)
+}
+
+fn show_topology(harness: &mut Harness<'_, App>) {
+    press(harness, "View: Buildings");
+    harness.get_all_by_label_contains("Topology").last().expect("the menu is open").click();
+    harness.run();
+}
+
+fn source_of(harness: &mut Harness<'_, App>) -> String {
+    harness.state_mut().editor_mut().project().source().to_owned()
+}
+
+#[test]
+fn what_is_added_goes_where_it_belongs_and_is_shown() {
+    let project = plain_house();
+    let mut harness = window(Theme::Light, Some(&project));
+
+    // The dialog is ready for the name, and Enter adds.
+    select(&mut harness, "Ground floor");
+    press(&mut harness, "Add a room or another space");
+    name_it(&mut harness, "Küche 2");
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(is_selected(&harness, "Küche 2"));
+    assert!(source_of(&mut harness).contains("space room kueche_2 {\n            name \"Küche 2\""));
+
+    // Beside a group address goes the next one.
+    select(&mut harness, "1/0 Switching");
+    press(&mut harness, "Add a group address");
+    name_it(&mut harness, "Porch");
+    press(&mut harness, "Add and continue");
+    name_it(&mut harness, "Attic");
+    press(&mut harness, "Add");
+    assert!(is_selected(&harness, "1/0/4 Attic"));
+    assert!(has_tree_item(&harness, "1/0/3 Porch"));
+
+    show_topology(&mut harness);
+    select(&mut harness, "1 house");
+    press(&mut harness, "Add a line");
+    name_it(&mut harness, "Upstairs");
+    press(&mut harness, "Add");
+    assert!(is_selected(&harness, "1.3 Upstairs"));
+
+    // Each is one step to undo, with the focus still in the tree.
+    for label in ["1.3 Upstairs", "1/0/4 Attic", "1/0/3 Porch", "Küche 2"] {
+        assert!(source_of(&mut harness).contains(label.rsplit(' ').next().expect("a label has words")));
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        harness.run();
+    }
+    assert!(!source_of(&mut harness).contains("kueche"));
+}
+
+#[test]
+fn what_cannot_be_added_stays_in_the_dialog_with_a_reason() {
+    let project = plain_house();
+    let mut harness = window(Theme::Light, Some(&project));
+
+    select(&mut harness, "Group addresses");
+    press(&mut harness, "Add a main group");
+    harness.get_by_role_and_label(Role::TextInput, "Number").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    name_it(&mut harness, "1");
+    assert!(harness.get_by_role_and_label(Role::Button, "Add").accesskit_node().is_disabled());
+
+    harness.get_all_by_role_and_label(Role::TextInput, "Name").last().expect("the dialog has one").focus();
+    harness.run();
+    name_it(&mut harness, "Lamps");
+    press(&mut harness, "Add");
+    harness.get_by_label("1 exists already");
+
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("1 exists already").is_none());
+    assert!(source_of(&mut harness).contains("group_range 1 \"Lights\""));
+}
+
+#[test]
+fn a_group_is_deleted_from_its_menu_with_its_addresses_and_links() {
+    let project = plain_house();
+    let mut harness = window(Theme::Light, Some(&project));
+
+    select(&mut harness, "1/0 Switching");
+    harness.get_by_role_and_label(Role::TreeItem, "1 Lights").click_secondary();
+    harness.run();
+    harness.get_all_by_label_contains("Delete").last().expect("the menu is open").click();
+    harness.run();
+
+    // Said once as a message, and once by the button that takes it back.
+    assert_eq!(harness.query_all_by_label_contains("Deleted 1 Lights and 4 links").count(), 2);
+    assert!(!has_tree_item(&harness, "1/0 Switching"));
+    assert!(is_selected(&harness, "Group addresses"), "the pane goes to what is left above");
+    assert!(!source_of(&mut harness).contains("hall_light"));
+
+    // What is gone is no place to go back to.
+    harness.key_press_modifiers(Modifiers::ALT, Key::ArrowLeft);
+    harness.run();
+    assert!(!source_of(&mut harness).contains("hall_light"));
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run();
+    assert!(has_tree_item(&harness, "1 Lights"));
+}
+
+#[test]
+fn a_device_is_deleted_only_after_a_question_and_never_along_with_a_line() {
+    let project = plain_house();
+    let mut harness = window(Theme::Light, Some(&project));
+    show_topology(&mut harness);
+
+    select(&mut harness, "1.1 ground_floor");
+    harness.key_press(Key::Delete);
+    harness.run();
+    harness.get_by_label_contains("There are devices on it");
+
+    // The middle of the row is behind the properties.
+    let row = harness.get_by_role_and_label(Role::Row, "1.1.10 Kitchen button Kitchen").rect();
+    let at = row.left_center() + egui::vec2(100.0, 0.0);
+    harness.drag_at(at);
+    harness.drop_at(at);
+    harness.run();
+    harness.key_press(Key::Delete);
+    harness.run();
+    harness.get_by_label_contains("Delete 1.1.10 Kitchen button?");
+    press(&mut harness, "Cancel");
+    assert!(source_of(&mut harness).contains("kitchen_button"));
+
+    harness.key_press(Key::Delete);
+    harness.run();
+    harness.get_all_by_role_and_label(Role::Button, "Delete").last().expect("the dialog has one").click();
+    harness.run();
+    assert!(!source_of(&mut harness).contains("kitchen_button"));
+
+    // The line with nothing on it goes at once.
+    select(&mut harness, "1.2 garden");
+    press(&mut harness, "Delete");
+    assert!(!source_of(&mut harness).contains("garden"));
+}
+
 #[test]
 fn a_text_still_being_typed_goes_to_the_item_it_was_typed_for() {
     let project = house(0);

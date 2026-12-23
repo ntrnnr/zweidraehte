@@ -9,15 +9,15 @@ use std::time::Duration;
 
 use eframe::egui::containers::menu::MenuButton;
 use eframe::egui::{
-    Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Key, Label, Layout as Arrangement, Margin,
-    Modifiers, Panel, PointerButton, Popup, Rect, RichText, Sense, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo,
-    accesskit, pos2, vec2,
+    Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Id, Key, Label, Layout as Arrangement,
+    Margin, Modal, Modifiers, Panel, PointerButton, Popup, Rect, RichText, Sense, TextStyle, Ui, UiBuilder, Vec2,
+    WidgetInfo, accesskit, pos2, vec2,
 };
 use zweidraehte_editor::{DeviceLoad, ProjectEditor, Session, error_message};
 use zweidraehte_project::ProjectDeviceId;
 
 use crate::connection::Interfaces;
-use crate::contents::{self, Content, Tab, linked_nets};
+use crate::contents::{self, Content, Entry, Tab, linked_nets};
 use crate::expert::{self, PlanView, ShowOctets};
 use crate::icons::{self, Icon};
 use crate::language::{Language, language, texts};
@@ -26,6 +26,7 @@ use crate::navigation::{History, Item, Place, View};
 use crate::parameters::{ParameterAction, ParameterView};
 use crate::properties::{self, Change, Form, Section};
 use crate::settings::expert_mode;
+use crate::structure::{self, Action, AddForm, Addition, Answer};
 use crate::table::RowAction;
 use crate::theme::{Palette, bold_family, strong};
 use crate::tree::{Node, TreeState, path_to};
@@ -90,12 +91,17 @@ impl Pane {
     }
 
     /// Show the project as it is now, in the same place if that is still
-    /// there.
+    /// there, or else in the closest thing it was in.
     fn refresh(&mut self, session: &Session) {
+        let above = self.path();
         self.nodes = contents::tree(session.editor().project(), self.place.view);
 
         if path_to(&self.nodes, &self.place.item).is_none() {
-            return self.go_to(session, Place::start(self.place.view));
+            let left =
+                above.into_iter().rev().map(|(_, _, item)| item).find(|item| path_to(&self.nodes, item).is_some());
+            let place = Place { view: self.place.view, item: left.unwrap_or(Item::Project) };
+
+            return self.go_to(session, place);
         }
 
         let id = self.tabs.get(self.active_tab).map(|tab| tab.id());
@@ -115,6 +121,20 @@ impl Pane {
         let row = self.tabs.get(self.active_tab).and_then(Tab::selected);
 
         row.unwrap_or(&self.place.item)
+    }
+
+    /// What the user means by "delete". A row that stands for a group object
+    /// shows the device of it, which is not what is meant there.
+    fn deletable(&self) -> Option<&Item> {
+        let row = self.tabs.get(self.active_tab).and_then(|tab| match &tab.content {
+            Content::Table(table) => table.selected(),
+            Content::Parameters(_) | Content::Plan(_) => None,
+        });
+        if row.is_some_and(|entry| entry.object.is_some()) {
+            return None;
+        }
+
+        Some(self.subject()).filter(|item| structure::can_be_deleted(item))
     }
 
     fn is_typing(&self) -> bool {
@@ -155,6 +175,15 @@ impl Pane {
 
         nodes.into_iter().map(|node| (node.icon, node.label.clone(), node.key.clone())).collect()
     }
+
+    fn addition(&self) -> Option<Addition> {
+        structure::addition(self.place.view, &items_to(&self.nodes, &self.place.item))
+    }
+}
+
+/// The items from the top of the tree down to `item`.
+fn items_to(nodes: &[Node<Item>], item: &Item) -> Vec<Item> {
+    path_to(nodes, item).unwrap_or_default().into_iter().map(|node| node.key.clone()).collect()
 }
 
 /// What the user did in a pane.
@@ -167,8 +196,20 @@ enum PaneAction {
     LoadAgain,
     /// Mark octets in the memory of the device.
     ShowOctets(ShowOctets),
+    /// Add something, or delete it.
+    Change(Action),
     Split(Direction),
     Close,
+}
+
+/// What the user is asked before anything else can be done.
+enum Dialog {
+    /// What is added is shown in the pane it was asked for in.
+    Add(PaneId, AddForm),
+    Delete {
+        item: Item,
+        question: String,
+    },
 }
 
 // ================================================================================
@@ -203,6 +244,7 @@ pub struct Workspace {
     /// What came of the last edit or save, until it is dismissed or the next
     /// one is made.
     message: Option<Message>,
+    dialog: Option<Dialog>,
     /// The project was changed on disk while it has edits here, and the user
     /// has not said yet which of them to keep.
     is_changed_outside: bool,
@@ -250,6 +292,7 @@ impl Workspace {
             section: Section::Settings,
             form: Form::default(),
             message: None,
+            dialog: None,
             is_changed_outside: false,
             had_focus: true,
             tree_width: 300.0,
@@ -470,6 +513,105 @@ impl Workspace {
     }
 
     // ================================================================================
+    // Adding and deleting
+    // ================================================================================
+
+    fn change(&mut self, pane: PaneId, action: Action) {
+        self.finish_typing();
+        let project = self.session.editor().project();
+
+        match action {
+            Action::Add(addition) => self.dialog = Some(Dialog::Add(pane, AddForm::new(project, addition))),
+            Action::Delete(item) => {
+                if let Some(obstacle) = structure::obstacle(project, &item) {
+                    self.message = Some(Message::Problem(obstacle.to_owned()));
+                    return;
+                }
+
+                match structure::deletion_question(project, &item, &self.label_of(&item)) {
+                    Some(question) => self.dialog = Some(Dialog::Delete { item, question }),
+                    None => self.delete(&item),
+                }
+            }
+        }
+    }
+
+    /// What the trees call `item`.
+    fn label_of(&self, item: &Item) -> String {
+        let project = self.session.editor().project();
+        let label = |view| Some(path_to(&contents::tree(project, view), item)?.last()?.label.clone());
+
+        View::ALL.into_iter().find_map(label).unwrap_or_default()
+    }
+
+    fn delete(&mut self, item: &Item) {
+        let label = self.label_of(item);
+
+        self.message = Some(match structure::delete(&mut self.session, item, &label) {
+            Ok(done) => Message::Notice(done),
+            Err(problem) => Message::Problem(problem),
+        });
+    }
+
+    fn show_dialog(&mut self, ui: &mut Ui) {
+        match self.dialog.take() {
+            Some(Dialog::Add(pane, mut form)) => {
+                let answer = form.show(ui);
+                let added = match answer {
+                    Some(Answer::Add | Answer::AddAndContinue) => form.apply(&mut self.session),
+                    Some(Answer::Cancel) => return,
+                    None => None,
+                };
+
+                if let Some(item) = added {
+                    self.message = None;
+                    self.refresh(ui);
+
+                    if answer == Some(Answer::Add) {
+                        let view = self.panes[&pane].place.view;
+                        return self.go_to(pane, Place { view, item });
+                    }
+
+                    // Show it, but stay where the next one is added as well.
+                    if let Some(pane) = self.panes.get_mut(&pane) {
+                        pane.tree.set_open(form.addition().parent(), true);
+                    }
+                    form.next(self.session.editor().project());
+                }
+
+                self.dialog = Some(Dialog::Add(pane, form));
+            }
+
+            Some(Dialog::Delete { item, question }) => {
+                let mut answer = None;
+                let modal = Modal::new(Id::unique("deleting")).show(ui.ctx(), |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(&question);
+                    ui.add_space(12.0);
+
+                    ui.horizontal(|ui| {
+                        if ui.button(texts().delete).clicked() {
+                            answer = Some(true);
+                        }
+
+                        if ui.button(texts().cancel).clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+
+                match answer.or(modal.should_close().then_some(false)) {
+                    Some(true) => self.delete(&item),
+                    Some(false) => {}
+                    None => self.dialog = Some(Dialog::Delete { item, question }),
+                }
+            }
+
+            None => {}
+        }
+    }
+
+    // ================================================================================
     // Splitting and closing panes
     // ================================================================================
 
@@ -538,15 +680,24 @@ impl Workspace {
     }
 
     fn go_back(&mut self) {
-        if let Some((pane, place)) = self.history.back() {
-            self.move_to(pane, place);
+        while let Some((pane, place)) = self.history.back() {
+            if self.is_there(&place) {
+                return self.move_to(pane, place);
+            }
         }
     }
 
     fn go_forward(&mut self) {
-        if let Some((pane, place)) = self.history.forward() {
-            self.move_to(pane, place);
+        while let Some((pane, place)) = self.history.forward() {
+            if self.is_there(&place) {
+                return self.move_to(pane, place);
+            }
         }
+    }
+
+    /// Whether what was visited is still in the project.
+    fn is_there(&self, place: &Place) -> bool {
+        path_to(&contents::tree(self.session.editor().project(), place.view), &place.item).is_some()
     }
 
     /// Go to `item` in the pane itself if its view has it, else in the first
@@ -620,7 +771,12 @@ impl Workspace {
 
         CentralPanel::default().frame(Frame::new().fill(palette.surface)).show(ui, |ui| self.show_panes(ui));
 
-        self.handle_shortcuts(ui);
+        // A dialog has the keyboard to itself.
+        if self.dialog.is_some() {
+            self.show_dialog(ui);
+        } else {
+            self.handle_shortcuts(ui);
+        }
         self.plan_downloads(ui);
 
         // The panes show an edit or a product in the next frame.
@@ -648,16 +804,19 @@ impl Workspace {
             self.go_forward();
         }
 
-        // A text field has an undo of its own.
-        let is_typing = ui.egui_wants_keyboard_input();
-        let (save, redo, undo) = ui.input_mut(|input| {
+        // A text field has an undo of its own. A tree or a table that has the
+        // focus does not.
+        let is_typing = ui.ctx().text_edit_focused();
+        let (save, redo, undo, delete) = ui.input_mut(|input| {
             let save = input.consume_key(Modifiers::COMMAND, Key::S);
             let redo = !is_typing
                 && (input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
                     || input.consume_key(Modifiers::COMMAND, Key::Y));
             let undo = !is_typing && input.consume_key(Modifiers::COMMAND, Key::Z);
 
-            (save, redo, undo)
+            let delete = !is_typing && input.consume_key(Modifiers::NONE, Key::Delete);
+
+            (save, redo, undo, delete)
         });
 
         if save && self.has_unsaved_edits() {
@@ -671,6 +830,12 @@ impl Workspace {
         if undo {
             self.undo();
         }
+
+        if delete && let Some(item) = self.panes[&self.focused].deletable().cloned() {
+            self.change(self.focused, Action::Delete(item));
+            // The message and the dialog were drawn before this.
+            ui.ctx().request_repaint();
+        }
     }
 
     fn show_toolbar(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) {
@@ -679,6 +844,8 @@ impl Workspace {
             self.show_split_menu(ui);
             ui.separator();
             self.show_edit_buttons(ui);
+            ui.separator();
+            self.show_change_buttons(ui);
 
             // The way to the item gets what the buttons leave, and is cut
             // off there.
@@ -712,6 +879,25 @@ impl Workspace {
 
         if icon_button(ui, undo.is_some(), icons::UNDO, undo.as_deref().unwrap_or(texts().undo)).clicked() {
             self.undo();
+        }
+    }
+
+    /// Delete and add, from the right, for what is selected.
+    fn show_change_buttons(&mut self, ui: &mut Ui) {
+        let pane = &self.panes[&self.focused];
+        let (deletable, addition) = (pane.deletable().cloned(), pane.addition());
+
+        if icon_button(ui, deletable.is_some(), icons::DELETE, texts().delete).clicked()
+            && let Some(item) = deletable
+        {
+            self.change(self.focused, Action::Delete(item));
+        }
+
+        let name = addition.as_ref().map_or(texts().add, Addition::label);
+        if icon_button(ui, addition.is_some(), icons::ADD, name).clicked()
+            && let Some(addition) = addition
+        {
+            self.change(self.focused, Action::Add(addition));
         }
     }
 
@@ -978,6 +1164,7 @@ impl Workspace {
                     pane.show_octets(&self.session, target);
                 }
             }
+            Some((pane, PaneAction::Change(action))) => self.change(pane, action),
             Some((pane, PaneAction::Split(direction))) => self.split(pane, direction),
             Some((pane, PaneAction::Close)) => self.close(pane),
             None => {}
@@ -995,9 +1182,15 @@ impl Workspace {
 
         let from_tree = within(ui, ("tree", id), tree_area, |ui| {
             let switched = show_view_selector(ui, pane.place.view);
-            let selected = pane.tree.show(ui, &pane.nodes, &pane.place.item);
+            let project = self.session.editor().project();
+            let mut asked = None;
 
-            selected.map(PaneAction::Select).or(switched.map(PaneAction::Switch))
+            let selected = pane.tree.show_with_menu(ui, &pane.nodes, &pane.place.item, |ui, node| {
+                let path = items_to(&pane.nodes, &node.key);
+                asked = asked.take().or(structure::show_menu(ui, project, pane.place.view, &path));
+            });
+
+            asked.map(PaneAction::Change).or(selected.map(PaneAction::Select)).or(switched.map(PaneAction::Switch))
         });
         let from_table =
             within(ui, ("table", id), table_area, |ui| show_tabs(ui, &self.session, pane, area.size(), has_others));
@@ -1091,6 +1284,13 @@ fn show_view_selector(ui: &mut Ui, view: View) -> Option<View> {
     chosen
 }
 
+fn open_row(action: RowAction<'_, Entry>) -> Option<PaneAction> {
+    match action {
+        RowAction::Open(entry) => Some(PaneAction::Open(entry.item.clone())),
+        RowAction::Select(_) => None,
+    }
+}
+
 /// The tabs of a pane with the table of the active one, and at the right the
 /// buttons that split and close the pane. `size` is that of the whole pane.
 fn show_tabs(ui: &mut Ui, session: &Session, pane: &mut Pane, size: Vec2, has_others: bool) -> Option<PaneAction> {
@@ -1162,10 +1362,22 @@ fn show_tabs(ui: &mut Ui, session: &Session, pane: &mut Pane, size: Vec2, has_ot
             };
             bar(ui, palette.panel, |ui| table.show_bar(ui, &title));
 
-            match table.show(ui)? {
-                RowAction::Open(entry) => Some(PaneAction::Open(entry.item.clone())),
-                RowAction::Select(_) => None,
+            // A row that stands for a group object has nothing in the menu.
+            // TODO: Unlink the object there.
+            if table.has_objects() {
+                return table.show(ui).and_then(open_row);
             }
+
+            let mut asked = None;
+            let opened = table
+                .show_with_menu(ui, |ui, entry| {
+                    let path = items_to(&pane.nodes, &entry.item);
+                    asked =
+                        asked.take().or(structure::show_menu(ui, session.editor().project(), pane.place.view, &path));
+                })
+                .and_then(open_row);
+
+            asked.map(PaneAction::Change).or(opened)
         })
         .inner;
 

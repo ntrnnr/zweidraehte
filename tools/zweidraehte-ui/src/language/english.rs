@@ -172,6 +172,21 @@ pub const TEXTS: Texts = Texts {
     flag_letters: ["C", "R", "W", "T", "U", "I"],
     number: "Number",
 
+    // Adding and deleting
+    add: "Add",
+    add_and_continue: "Add and continue",
+    add_space: "Add a room or another space",
+    add_area: "Add an area",
+    add_line: "Add a line",
+    add_main_group: "Add a main group",
+    add_middle_group: "Add a middle group",
+    add_group_address: "Add a group address",
+    delete: "Delete",
+    has_devices: "There are devices on it. Move or delete them first.",
+    is_segment_coupler: "This is the coupler of its segment, and goes with that.",
+    is_gone: "This is no longer in the project.",
+    no_group: "Main groups go from 0 to 31, middle groups from 0 to 7.",
+
     // The expert mode
     expert_mode: "Expert mode",
     expert_help: "For looking into the tools themselves: what a download would write, and how.",
@@ -219,6 +234,23 @@ pub const TEXTS: Texts = Texts {
     only_secured: "Only with Data Secure",
 
     // With something in them
+    added_named: |name| format!("Added {name}"),
+    exists_already: |name| format!("{name} exists already"),
+    delete_device: |name| {
+        format!(
+            "Delete {name}? Its keys and programming record go when you save. A device secured by them then has to be reset to its factory settings."
+        )
+    },
+    delete_segment: |name, coupler| {
+        format!(
+            "Delete segment {name} and its coupler {coupler}? The keys and programming record of the coupler go when you save."
+        )
+    },
+    deleted_named: |name, links| match links {
+        0 => format!("Deleted {name}"),
+        1 => format!("Deleted {name} and 1 link"),
+        _ => format!("Deleted {name} and {links} links"),
+    },
     octet_count: |count| if count == 1 { "1 octet".into() } else { format!("{count} octets") },
     changed_parameter: |parameter, device| format!("Changed “{parameter}” of {device}"),
     reset: |what, device| match what {
