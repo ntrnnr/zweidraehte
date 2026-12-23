@@ -20,7 +20,7 @@ use zweidraehte_proto::address::IndividualAddress;
 
 use super::render::{
     DeviceKeyword, ProjectDeviceDraft, RenderError, append_block, declaration_indent, header_declarations, quote,
-    remove_declaration, render_declaration, validate_domain, validate_draft,
+    removal_span, render_declaration, validate_domain, validate_draft,
 };
 use super::render_net::added_nets;
 use super::{AuthoredArea, AuthoredLine, AuthoredProject, AuthoredSegment};
@@ -681,28 +681,53 @@ pub(super) fn insert_before_declaration(source: &str, span: SourceSpan, block: &
     }
 }
 
-/// Delete a topology declaration with the comments that describe it, and
-/// the blank line that separated it from what came before where nothing
-/// follows it to separate: a blank line or the container's closing brace.
-/// A declaration's own lines are all it leaves behind.
+/// Delete a topology declaration with the comments that describe it, as
+/// [`removal_spans`] says.
 pub(super) fn remove_topology_declaration(source: &mut String, span: SourceSpan) {
-    let span = with_leading_comments(source, span);
-    let first_line = line_start(source, span.start);
-    let own_lines = starts_own_line(source, span) && source[span.end..line_end(source, span.end)].trim().is_empty();
+    *source = apply(source, removals(source, [span]));
+}
 
-    remove_declaration(source, span);
+/// The edits that delete `declarations`, for [`apply`].
+pub(super) fn removals(source: &str, declarations: impl IntoIterator<Item = SourceSpan>) -> Vec<(SourceSpan, String)> {
+    removal_spans(source, declarations).into_iter().map(|span| (span, String::new())).collect()
+}
 
-    if !own_lines || first_line == 0 {
-        return;
+/// What goes when `declarations` are deleted: the comments that describe
+/// them, and the blank line that separated them from what came before where
+/// nothing follows to separate: a blank line or the container's closing
+/// brace. A declaration's own lines are all it leaves behind.
+///
+/// Neighbours go as one, or the blank lines around them would both stay.
+fn removal_spans(source: &str, declarations: impl IntoIterator<Item = SourceSpan>) -> Vec<SourceSpan> {
+    let mut spans: Vec<SourceSpan> =
+        declarations.into_iter().map(|span| removal_span(source, with_leading_comments(source, span))).collect();
+    spans.sort_by_key(|span| (span.start, span.end));
+
+    let mut merged: Vec<SourceSpan> = Vec::new();
+    for span in spans {
+        match merged.last_mut() {
+            Some(last) if span.start <= last.end => last.end = last.end.max(span.end),
+            _ => merged.push(span),
+        }
     }
 
-    let previous = line_start(source, first_line - 1);
-    let following = source[first_line..line_end(source, first_line)].trim();
-    let separated = following.is_empty() || following.starts_with('}');
+    for span in &mut merged {
+        let whole_lines = line_start(source, span.start) == span.start
+            && (span.end == source.len() || source[..span.end].ends_with('\n'));
+        if !whole_lines || span.start == 0 {
+            continue;
+        }
 
-    if separated && source[previous..first_line].trim().is_empty() {
-        source.replace_range(previous..first_line, "");
+        let previous = line_start(source, span.start - 1);
+        let following = source[span.end..line_end(source, span.end)].trim();
+        let separated = following.is_empty() || following.starts_with('}');
+
+        if separated && source[previous..span.start].trim().is_empty() {
+            span.start = previous;
+        }
     }
+
+    merged
 }
 
 /// Where `block` (whole, indented lines) goes as the last child of the

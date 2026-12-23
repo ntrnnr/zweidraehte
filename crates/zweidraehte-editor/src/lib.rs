@@ -15,6 +15,7 @@ pub mod document;
 mod error;
 #[cfg(test)]
 mod fixture;
+pub mod identifier;
 pub mod interface;
 pub mod keys;
 pub mod operation;

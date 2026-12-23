@@ -77,7 +77,7 @@ pub enum RenderError {
     NetConflict(NetId),
     #[error("the project has no net `{0}`")]
     UnknownNet(NetId),
-    #[error("net `{0}` still has objects or senders on it; unlink them first")]
+    #[error("an external sender uses net `{0}`; take it from there first")]
     NetInUse(NetId),
     #[error("group address {0} is already in use")]
     GroupAddressInUse(GroupAddress),
@@ -833,7 +833,7 @@ pub(super) fn render_declaration(draft: &ProjectDeviceDraft, prefix: &str, keywo
 }
 
 /// `rf_ack_slots { light 1 all_off 2 }`, on one line.
-fn render_ack_slots(slots: &BTreeMap<NetId, u8>) -> String {
+pub(super) fn render_ack_slots(slots: &BTreeMap<NetId, u8>) -> String {
     let entries = slots.iter().map(|(net, slot)| format!(" {net} {slot}")).collect::<String>();
     format!("rf_ack_slots {{{entries} }}")
 }

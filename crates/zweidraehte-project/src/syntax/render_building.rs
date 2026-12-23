@@ -11,7 +11,7 @@ use super::AuthoredProject;
 use super::attributes::{AttributeEdit, label_declarations};
 use super::render::{RenderError, append_block, appended, quote};
 use super::render_topology::{
-    apply, insert_before_declaration, last_child, line_end, relocate, remove_topology_declaration,
+    apply, insert_before_declaration, last_child, line_end, relocate, removals, remove_topology_declaration,
 };
 use crate::{GroupRange, Labels, NetId, ProjectDeviceId, SourceSpan, Space, SpaceId, SpaceKind};
 
@@ -90,20 +90,28 @@ impl AuthoredProject {
         relocate(&self.source, space.span, &[], &self.space_prefix(parent)?, |block| self.last_space_in(parent, block))
     }
 
-    /// Delete a space with no device and no other space in it.
+    /// Delete a space with the spaces in it. The devices in them stay in the
+    /// project, and are in no space then.
     pub fn render_space_remove(&self, id: &SpaceId) -> Result<String, RenderError> {
         let space = self.space_for_edit(id)?;
 
-        let holds_space = self.spaces.values().any(|other| other.parent.as_ref() == Some(id));
-        let holds_device = self.devices.values().any(|device| device.location.as_ref() == Some(id));
-        if holds_space || holds_device {
-            return Err(RenderError::NotEmpty(format!("space `{id}`")));
-        }
+        let is_inside = |location: &SpaceId| {
+            std::iter::successors(self.spaces.get(location), |space| self.spaces.get(space.parent.as_ref()?))
+                .any(|above| above.id == *id)
+        };
+        let mut edits: Vec<_> = self
+            .devices
+            .values()
+            .filter(|device| device.location.as_ref().is_some_and(is_inside))
+            .flat_map(|device| {
+                AttributeEdit::new(device.span, &device.attributes)
+                    .location(device.location.as_ref(), None)
+                    .replacements(&self.source, &self.child_prefix(device.span))
+            })
+            .collect();
+        edits.extend(removals(&self.source, [space.span]));
 
-        let mut source = self.source.clone();
-        remove_topology_declaration(&mut source, space.span);
-
-        Ok(source)
+        Ok(apply(&self.source, edits))
     }
 
     pub(super) fn space_for_edit(&self, id: &SpaceId) -> Result<&Space, RenderError> {
@@ -474,15 +482,18 @@ area 1 "Ground floor" {
     }
 
     #[test]
-    fn only_an_empty_space_is_deleted() {
+    fn a_space_goes_with_the_spaces_in_it_and_leaves_the_devices() {
         let project = parsed(HOUSE);
 
-        for occupied in ["house", "ground", "kitchen"] {
-            assert!(matches!(project.render_space_remove(&space(occupied)), Err(RenderError::NotEmpty(_))));
-        }
-
-        let source = project.render_space_remove(&space("hall")).expect("the hall is empty");
+        let source = project.render_space_remove(&space("hall")).expect("the hall is there");
         assert_eq!(changed_lines(HOUSE, &source), (vec![], vec!["        space room hall {}"]));
+
+        let after = parsed(project.render_space_remove(&space("ground")).expect("the floor is there"));
+        assert_eq!(after.spaces.len(), 1);
+        assert_eq!(after.devices_without_location(), [device("switch"), device("relay")]);
+        assert_eq!(after.devices.len(), 2);
+
+        assert!(matches!(project.render_space_remove(&space("attic")), Err(RenderError::UnknownSpace(_))));
     }
 
     #[test]

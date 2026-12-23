@@ -4,11 +4,13 @@
 //! which are added and removed together. Objects, senders and keys refer to
 //! a net by its identifier, so a net keeps them when its address changes.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::AuthoredProject;
 use super::attributes::{AttributeEdit, insert_after, label_declarations};
-use super::render::{DraftNet, RenderError, appended, policy_name, render_nets};
-use super::render_topology::{apply, insert_before_declaration, remove_topology_declaration};
-use crate::{NetId, SourceSpan};
+use super::render::{DraftNet, RenderError, appended, policy_name, render_ack_slots, render_nets};
+use super::render_topology::{apply, insert_before_declaration, removals};
+use crate::{GroupRange, MembershipRole, NetId, ObjectFlagOverrides, SourceSpan};
 
 impl AuthoredProject {
     /// Add a net with nothing on it.
@@ -58,34 +60,97 @@ impl AuthoredProject {
         Ok(apply(&self.source, replacements))
     }
 
-    /// Delete a net nothing is on. Its keys are the store's business, not
-    /// the source's.
-    pub fn render_net_remove(&self, id: &NetId) -> Result<String, RenderError> {
-        let net = self.nets.get(id).ok_or_else(|| RenderError::UnknownNet(id.clone()))?;
+    /// Delete `nets` together with the links of every object to them.
+    ///
+    /// An object that loses the net it sends to sends to the next one it is
+    /// linked with, and one that is left with nothing to say is deleted as
+    /// well. A net an external sender uses stays: what an unmanaged device
+    /// sends is not the project's to decide. The keys of the nets are the
+    /// store's business, not the source's.
+    pub fn render_net_remove(&self, nets: &BTreeSet<NetId>) -> Result<String, RenderError> {
+        Ok(apply(&self.source, self.net_removal(nets, [])?))
+    }
 
-        let has_object = self.devices.values().any(|device| {
-            device.rf.ack_slots.contains_key(id)
-                || device
-                    .objects
-                    .values()
-                    .flat_map(|object| &object.memberships)
-                    .any(|membership| membership.net == *id)
-        });
-        let has_sender = self.external_senders.values().any(|sender| sender.nets.contains(id));
-        if has_object || has_sender {
-            return Err(RenderError::NetInUse(id.clone()));
+    /// Delete a main or middle group: its name, those of the groups in it,
+    /// and the nets in it as [`Self::render_net_remove`] does.
+    pub fn render_group_range_remove(&self, range: GroupRange) -> Result<String, RenderError> {
+        let within = |main: u8, middle: Option<u8>| {
+            main == range.main() && (range.middle().is_none() || middle == range.middle())
+        };
+
+        let names = self
+            .group_ranges
+            .iter()
+            .filter(|(named, _)| within(named.main(), named.middle()))
+            .map(|(_, name)| name.span);
+        let nets = self
+            .nets
+            .values()
+            .filter(|net| within(net.address.main_group(), Some(net.address.middle_group())))
+            .map(|net| net.id.clone())
+            .collect();
+
+        Ok(apply(&self.source, self.net_removal(&nets, names)?))
+    }
+
+    /// The edits that delete `nets` and their links, and the declarations at
+    /// `others` with them.
+    fn net_removal(
+        &self,
+        nets: &BTreeSet<NetId>,
+        others: impl IntoIterator<Item = SourceSpan>,
+    ) -> Result<Vec<(SourceSpan, String)>, RenderError> {
+        let mut declarations: Vec<SourceSpan> = others.into_iter().collect();
+        let mut replacements = Vec::new();
+
+        for id in nets {
+            let net = self.nets.get(id).ok_or_else(|| RenderError::UnknownNet(id.clone()))?;
+            if self.external_senders.values().any(|sender| sender.nets.contains(id)) {
+                return Err(RenderError::NetInUse(id.clone()));
+            }
+
+            declarations.extend([net.address_decl_span, net.span]);
         }
 
-        // The later declaration first, so the other's span stays valid.
-        let mut declarations = [net.address_decl_span, net.span];
-        declarations.sort_by_key(|span| std::cmp::Reverse(span.start));
+        for object in self.devices.values().flat_map(|device| device.objects.values()) {
+            let (gone, kept): (Vec<_>, Vec<_>) =
+                object.memberships.iter().partition(|membership| nets.contains(&membership.net));
 
-        let mut source = self.source.clone();
-        for declaration in declarations {
-            remove_topology_declaration(&mut source, declaration);
+            if gone.is_empty() {
+                continue;
+            }
+
+            if kept.is_empty() && object.flags == ObjectFlagOverrides::default() {
+                declarations.push(object.span);
+                continue;
+            }
+
+            declarations.extend(gone.iter().map(|membership| membership.span));
+
+            let lost_sending = gone.iter().any(|membership| membership.role == MembershipRole::Primary);
+            if let Some(next) = kept.first().filter(|_| lost_sending) {
+                replacements.push((next.span, format!("on {}", next.net)));
+            }
         }
 
-        Ok(source)
+        for device in self.devices.values() {
+            let slots = &device.rf.ack_slots;
+            let Some(span) = device.rf.ack_slots_span.filter(|_| slots.keys().any(|net| nets.contains(net))) else {
+                continue;
+            };
+
+            let kept: BTreeMap<_, _> =
+                slots.iter().filter(|(net, _)| !nets.contains(*net)).map(|(net, slot)| (net.clone(), *slot)).collect();
+            if kept.is_empty() {
+                declarations.push(span);
+            } else {
+                replacements.push((span, render_ack_slots(&kept)));
+            }
+        }
+
+        replacements.extend(removals(&self.source, declarations));
+
+        Ok(replacements)
     }
 
     fn check_net_draft(&self, draft: &DraftNet) -> Result<(), RenderError> {
@@ -278,20 +343,95 @@ area 1 house {
         assert_eq!(source, LIGHTS.replace("net porch {", "net porch : 5.001 {"));
     }
 
+    fn ids<const COUNT: usize>(names: [&str; COUNT]) -> BTreeSet<NetId> {
+        names.into_iter().map(|name| name.parse().expect("test identifier")).collect()
+    }
+
+    /// Three nets, and a device with every way to be linked with them.
+    const LINKED: &str = "\
+group_range 1 \"Lights\"
+group_range 1/0 \"Switching\"
+group_range 2 \"Blinds\"
+
+ga hall = 1/0/1
+ga porch = 1/0/2
+ga blind = 2/0/1
+
+net hall { security automatic }
+# the lamp outside
+net porch { security automatic }
+net blind { security automatic }
+
+area 1 house {
+    line 1 main {
+        medium tp1
+        device switch {
+            product package:\"sha256:1111111111111111111111111111111111111111111111111111111111111111\"
+            catalog_item \"M-00FA_H-1_P-1_CI-1\"
+            address 1.1.10
+            rf_ack_slots { hall 1 porch 2 }
+
+            object 1 {
+                on hall
+                also on porch
+                also on blind
+            }
+
+            object 2 {
+                on hall
+            }
+
+            object 3 { on hall flags { read true } }
+        }
+    }
+}
+";
+
     #[test]
-    fn only_a_net_with_nothing_on_it_is_removed() {
-        let project = parsed(LIGHTS);
-        let porch = NetId::new("porch").expect("test identifier");
-        let hall = NetId::new("hall").expect("test identifier");
+    fn a_net_goes_with_its_links() {
+        let project = parsed(LINKED);
+        let source = project.render_net_remove(&ids(["hall"])).expect("the net is there");
 
-        let source = project.render_net_remove(&porch).expect("nothing is on the porch");
-        assert!(!source.contains("porch"), "{source}");
-        assert_eq!(parsed(source).nets.len(), 1);
+        let expected = LINKED
+            .replace("ga hall = 1/0/1\n", "")
+            .replace("net hall { security automatic }\n", "")
+            .replace("hall 1 porch 2", "porch 2")
+            .replace("                on hall\n                also on porch\n", "                on porch\n")
+            .replace("\n            object 2 {\n                on hall\n            }\n", "")
+            .replace("{ on hall flags", "{  flags");
+        assert_eq!(source, expected);
 
-        assert!(matches!(project.render_net_remove(&hall), Err(RenderError::NetInUse(_))));
+        let project = parsed(source);
+        let objects = &project.devices["switch"].objects;
+        assert_eq!(objects.keys().copied().collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(objects[&1].memberships[0].role, MembershipRole::Primary);
+        assert_eq!(objects[&1].memberships[1].role, MembershipRole::Additional);
+        assert_eq!(objects[&3].flags.read, Some(true));
+    }
 
+    #[test]
+    fn a_group_goes_with_everything_in_it() {
+        let project = parsed(LINKED);
+        let lights = GroupRange::new(1, None).expect("a valid range");
+        let after = parsed(project.render_group_range_remove(lights).expect("nothing stands in the way"));
+
+        assert!(after.source().starts_with("group_range 2 \"Blinds\"\n\nga blind = 2/0/1\n\nnet blind {"));
+        assert!(!after.source().contains("lamp outside"));
+        assert_eq!(after.nets.keys().cloned().collect::<BTreeSet<_>>(), ids(["blind"]));
+        assert!(after.devices["switch"].rf.ack_slots.is_empty());
+        assert_eq!(after.devices["switch"].objects[&1].memberships.len(), 1);
+
+        // A middle group leaves the others of its main group alone.
+        let other = GroupRange::new(1, Some(1)).expect("a valid range");
+        assert_eq!(project.render_group_range_remove(other).expect("there is nothing in it"), LINKED);
+    }
+
+    #[test]
+    fn a_net_of_an_external_sender_stays() {
         let sender = parsed(format!("{LIGHTS}external_sender app {{ address 1.1.250 on porch }}\n"));
-        assert!(matches!(sender.render_net_remove(&porch), Err(RenderError::NetInUse(_))));
+
+        assert!(matches!(sender.render_net_remove(&ids(["porch"])), Err(RenderError::NetInUse(_))));
+        assert!(matches!(sender.render_net_remove(&ids(["attic"])), Err(RenderError::UnknownNet(_))));
     }
 
     #[test]
