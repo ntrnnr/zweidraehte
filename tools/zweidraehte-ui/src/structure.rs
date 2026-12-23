@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use eframe::egui::{Button, ComboBox, Grid, Id, Key, Modal, TextEdit, Ui, Widget};
+use eframe::egui::{Button, ComboBox, Grid, Key, TextEdit, Ui, Widget};
 use zweidraehte_editor::identifier::identifier_for;
 use zweidraehte_editor::topology::{TopologyAction, TopologyDefaults, free_area, free_line};
 use zweidraehte_editor::{Session, error_message};
@@ -21,11 +21,12 @@ use zweidraehte_proto::address::GroupAddress;
 
 use crate::contents::{linked_nets, medium_label, name_or, range_of, space_kind_label};
 use crate::data_types::DataTypePicker;
+use crate::dialog::{self, Choice, Heading, Question, Reason};
 use crate::icons;
 use crate::language::texts;
 use crate::navigation::{Item, View};
 use crate::properties::parse_address;
-use crate::theme::{Palette, strong};
+use crate::theme::Palette;
 
 // ================================================================================
 // What can be done
@@ -290,42 +291,25 @@ impl AddForm {
 
     pub fn show(&mut self, ui: &mut Ui, types: Option<&DatapointTypes>) -> Option<Answer> {
         let palette = Palette::from_ui(ui);
-        let mut answer = None;
+        let title = self.addition.label();
+        let heading = Heading { id: "adding", icon: icons::ADD, title };
+        let can_add = !self.name.trim().is_empty();
+        let choices = [(texts().add, Answer::Add), (texts().add_and_continue, Answer::AddAndContinue)]
+            .map(|(text, answer)| Choice { text, answer, is_enabled: can_add });
 
-        let modal = Modal::new(Id::unique("adding")).show(ui.ctx(), |ui| {
-            ui.set_width(380.0);
-            ui.label(strong(self.addition.label()));
-            ui.add_space(8.0);
-
+        let answer = dialog::show(ui, &heading, &choices, Answer::Cancel, |ui| {
             Grid::new("fields").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| self.show_fields(ui, types));
 
             if let Some(problem) = &self.problem {
-                ui.add_space(8.0);
                 ui.colored_label(palette.error, problem);
-            }
-            ui.add_space(12.0);
-
-            let can_add = !self.name.trim().is_empty();
-            ui.horizontal(|ui| {
-                for (text, chosen) in [(texts().add, Answer::Add), (texts().add_and_continue, Answer::AddAndContinue)] {
-                    if ui.add_enabled(can_add, Button::new(text)).clicked() {
-                        answer = Some(chosen);
-                    }
-                }
-
-                if ui.button(texts().cancel).clicked() {
-                    answer = Some(Answer::Cancel);
-                }
-            });
-
-            // Enter in a field, and not on a button, which it presses.
-            let is_entered = ui.input(|input| input.key_pressed(Key::Enter));
-            if can_add && answer.is_none() && is_entered && !ui.memory(|memory| memory.focused().is_some()) {
-                answer = Some(Answer::Add);
             }
         });
 
-        answer.or(modal.should_close().then_some(Answer::Cancel))
+        // Enter in a field, and not on a button, which it presses.
+        let is_entered = ui.input(|input| input.key_pressed(Key::Enter));
+        let is_in_field = !ui.memory(|memory| memory.focused().is_some());
+
+        answer.or((can_add && is_entered && is_in_field).then_some(Answer::Add))
     }
 
     fn show_fields(&mut self, ui: &mut Ui, types: Option<&DatapointTypes>) {
@@ -521,15 +505,15 @@ fn free_number(project: &AuthoredProject, addition: &Addition) -> String {
 /// What to ask before `item` is deleted. Most things come back with one step
 /// of undo and need no question. The keys of a device do not, once the
 /// project is saved.
-pub fn deletion_question(project: &AuthoredProject, item: &Item, label: &str) -> Option<String> {
-    match item {
-        Item::Device(_) => Some((texts().delete_device)(label)),
-        Item::Segment(at) if !at.is_main() => {
-            let coupler = project.segment(*at)?.router?;
-            Some((texts().delete_segment)(label, coupler.as_str()))
-        }
-        _ => None,
-    }
+pub fn deletion_question(project: &AuthoredProject, item: &Item, label: &str) -> Option<Question> {
+    let text = match item {
+        Item::Device(_) => (texts().delete_device)(label),
+        Item::Segment(at) if !at.is_main() => (texts().delete_segment)(project.segment(*at)?.router?.as_str()),
+        _ => return None,
+    };
+
+    let reasons = vec![Reason { text, list: Vec::new() }];
+    Some(Question { title: (texts().delete_named)(label), reasons, yes: texts().delete })
 }
 
 /// How many links go with `item`.

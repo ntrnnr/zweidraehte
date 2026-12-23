@@ -85,6 +85,7 @@ pub struct Texts {
     pub dismiss: &'static str,
     pub save: &'static str,
     pub do_not_save: &'static str,
+    pub edits_are_lost: &'static str,
     pub cancel: &'static str,
 
     // Settings
@@ -271,6 +272,10 @@ pub struct Texts {
     // Links and their protection
     pub unlink: &'static str,
     pub unlink_from_all: &'static str,
+    /// The title of the question, the reason for what a link needs to be
+    /// plain, and the button that agrees.
+    pub stop_securing: &'static str,
+    pub switches_nets_off: &'static str,
     pub go_on_unsecured: &'static str,
     pub currently: &'static str,
 
@@ -335,19 +340,18 @@ pub struct Texts {
     /// The group address, and the device.
     pub needs_data_secure: fn(&str, &str) -> String,
     pub cannot_be_saved: fn(&str) -> String,
-    /// The group addresses, and the device that is to blame where there is
-    /// one.
-    pub opens_nets: fn(&str, &str) -> String,
-    /// The question of a link that needs them all to be plain.
-    pub switches_nets_off: fn(&str) -> String,
+    /// Why a list of group addresses loses its protection: the device that is
+    /// to blame, or nothing where it is several.
+    pub opens_nets: fn(&str) -> String,
     pub opened_nets: fn(&str) -> String,
     pub secures_nets: fn(&str) -> String,
     pub and_more: fn(&str, usize) -> String,
     pub unknown_data_type: fn(&str) -> String,
     pub exists_already: fn(&str) -> String,
+    pub delete_named: fn(&str) -> String,
+    /// What else goes with a device, and with a segment and its coupler.
     pub delete_device: fn(&str) -> String,
-    /// The segment and its coupler.
-    pub delete_segment: fn(&str, &str) -> String,
+    pub delete_segment: fn(&str) -> String,
     /// What was deleted, and how many links went with it.
     pub deleted_named: fn(&str, usize) -> String,
     pub octet_count: fn(usize) -> String,

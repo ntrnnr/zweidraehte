@@ -13,6 +13,7 @@ pub const TEXTS: Texts = Texts {
     dismiss: "Schließen",
     save: "Speichern",
     do_not_save: "Nicht speichern",
+    edits_are_lost: "Nicht gespeicherte Änderungen gehen verloren.",
     cancel: "Abbrechen",
 
     // Settings
@@ -199,7 +200,9 @@ pub const TEXTS: Texts = Texts {
     // Links and their protection
     unlink: "Verknüpfung lösen",
     unlink_from_all: "Alle Verknüpfungen lösen",
-    go_on_unsecured: "Ohne Schutz fortfahren",
+    stop_securing: "Gruppenadressen nicht mehr sichern?",
+    switches_nets_off: "Ein Objekt kann nicht gleichzeitig gesicherte und ungesicherte Gruppenadressen haben. Für diese Gruppenadressen wird Data Secure ausgeschaltet:",
+    go_on_unsecured: "Ohne Data Secure fortfahren",
     currently: "Zurzeit",
 
     // Finding parameters
@@ -259,33 +262,34 @@ pub const TEXTS: Texts = Texts {
     unlinked_object: |number, device| format!("Verknüpfung von Objekt {number} von {device} gelöst"),
     mixed_object: |object, device| {
         format!(
-            "Objekt {object} von {device} hätte gesicherte und ungesicherte Gruppenadressen. Alle Gruppenadressen eines Objekts brauchen denselben Schutz."
+            "Objekt {object} von {device} kann nicht gleichzeitig gesicherte und ungesicherte Gruppenadressen haben."
         )
     },
-    needs_data_secure: |net, device| format!("{net} ist gesichert, aber {device} verwendet kein Data Secure."),
-    cannot_be_saved: |problem| format!("So kann das Projekt nicht gespeichert werden: {problem}"),
-    opens_nets: |nets, device| match device {
-        "" => format!("Nicht jedes Gerät verwendet Data Secure. Das wäre nicht mehr gesichert: {nets}"),
-        _ => format!("{device} verwendet kein Data Secure. Das wäre für alle Geräte nicht mehr gesichert: {nets}"),
+    needs_data_secure: |net, device| format!("{net} erfordert Data Secure, aber {device} verwendet es nicht."),
+    cannot_be_saved: |problem| format!("Das Projekt kann so nicht gespeichert werden. {problem}"),
+    opens_nets: |device| match device {
+        "" => {
+            "Nicht alle Geräte verwenden Data Secure. Diese Gruppenadressen werden dadurch unverschlüsselt übertragen:"
+                .into()
+        }
+        _ => format!(
+            "{device} verwendet kein Data Secure. Diese Gruppenadressen werden dadurch unverschlüsselt übertragen:"
+        ),
     },
-    switches_nets_off: |nets| {
-        format!(
-            "Alle Gruppenadressen eines Objekts brauchen denselben Schutz. Diese würden auf „Aus“ gestellt und wären für kein Gerät mehr gesichert: {nets}"
-        )
-    },
-    opened_nets: |nets| format!("Nicht mehr gesichert: {nets}"),
-    secures_nets: |nets| format!("Ab jetzt gesichert: {nets}"),
+    opened_nets: |nets| format!("Nicht mehr mit Data Secure gesichert: {nets}"),
+    secures_nets: |nets| format!("Jetzt mit Data Secure gesichert: {nets}"),
     and_more: |names, more| format!("{names} und {more} weitere"),
     unknown_data_type: |id| format!("{id} verwenden, obwohl es nicht in der Liste ist"),
     exists_already: |name| format!("{name} gibt es schon"),
+    delete_named: |name| format!("{name} löschen?"),
     delete_device: |name| {
         format!(
-            "{name} löschen? Schlüssel und Programmierstand gehen beim Speichern verloren. Ein damit gesichertes Gerät muss danach auf Werkseinstellungen zurückgesetzt werden."
+            "Beim nächsten Speichern werden auch die Schlüssel und der Programmierstand von {name} gelöscht. Wurde das Gerät mit diesen Schlüsseln programmiert, muss es danach auf Werkseinstellungen zurückgesetzt werden."
         )
     },
-    delete_segment: |name, coupler| {
+    delete_segment: |coupler| {
         format!(
-            "Segment {name} und seinen Koppler {coupler} löschen? Schlüssel und Programmierstand des Kopplers gehen beim Speichern verloren."
+            "Der Koppler {coupler} wird mitgelöscht, beim nächsten Speichern auch seine Schlüssel und sein Programmierstand."
         )
     },
     deleted_named: |name, links| match links {

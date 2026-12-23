@@ -6,14 +6,15 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
 use eframe::egui::{
-    Align, Context, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Modal, Panel, Rect, RichText, Sense,
-    Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, WidgetInfo, accesskit, pos2, vec2,
+    Align, Context, CornerRadius, FontId, Frame, Label, Layout, Margin, Panel, Rect, RichText, Sense, Stroke,
+    StrokeKind, Ui, UiBuilder, ViewportCommand, WidgetInfo, accesskit, pos2, vec2,
 };
 use eframe::{Storage, get_value, set_value};
 use rfd::AsyncFileDialog;
 use zweidraehte_editor::{ProjectEditor, Session, SessionSettings, error_message};
 
 use crate::connection::Interfaces;
+use crate::dialog::{Choice, Heading};
 use crate::home::{self, HomeAction, RecentProject, RecentProjects, project_name};
 use crate::language::{Language, set_language, texts};
 use crate::logo;
@@ -21,7 +22,7 @@ use crate::settings::{Settings, set_expert_mode};
 use crate::theme::{Palette, bold_family, strong};
 use crate::widgets::{icon_button, message_bar};
 use crate::workspace::Workspace;
-use crate::{icons, theme};
+use crate::{dialog, icons, theme};
 
 const RECENT_PROJECTS: &str = "recent_projects";
 const SETTINGS: &str = "settings";
@@ -43,6 +44,7 @@ enum Closing {
     Window,
 }
 
+#[derive(Debug, Clone, Copy)]
 enum Answer {
     Save,
     Drop,
@@ -180,29 +182,12 @@ impl App {
         let names: Vec<String> =
             unsaved.iter().map(|index| project_name(self.projects[*index].session().editor().path())).collect();
 
-        let mut answer = None;
-        let modal = Modal::new(Id::unique("closing")).show(ui.ctx(), |ui| {
-            ui.set_max_width(420.0);
-            ui.label(strong((texts().save_edits_in)(&names.join(", "))));
-            ui.add_space(12.0);
-
-            ui.horizontal(|ui| {
-                if ui.button(texts().save).clicked() {
-                    answer = Some(Answer::Save);
-                }
-
-                if ui.button(texts().do_not_save).clicked() {
-                    answer = Some(Answer::Drop);
-                }
-
-                if ui.button(texts().cancel).clicked() {
-                    answer = Some(Answer::Cancel);
-                }
-            });
+        let title = (texts().save_edits_in)(&names.join(", "));
+        let heading = Heading { id: "closing", icon: icons::SAVE, title: &title };
+        let choices = [Choice::new(texts().save, Answer::Save), Choice::new(texts().do_not_save, Answer::Drop)];
+        let answer = dialog::show(ui, &heading, &choices, Answer::Cancel, |ui| {
+            ui.label(texts().edits_are_lost);
         });
-
-        // A click beside the question, or Escape, is a no.
-        let answer = answer.or(modal.should_close().then_some(Answer::Cancel));
         let Some(answer) = answer else { return };
         self.closing = None;
 

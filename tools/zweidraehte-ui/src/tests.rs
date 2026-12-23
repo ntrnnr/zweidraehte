@@ -1371,16 +1371,16 @@ const UNLINKED_OBJECT: (Role, &str) = (Role::Row, "0 Channel A Switch 1 Bit 1.00
 fn a_link_that_takes_the_protection_away_is_asked_about() {
     let project = secured_hall();
     let mut harness = dimmer(&project);
-    let question =
-        "Actuator does not use Data Secure. This would no longer be secured for any device: 1/0/2 Hall light";
+    let question = "Actuator does not use Data Secure. These group addresses will be sent unencrypted:";
 
     drag_and_drop(&mut harness, HALL_LIGHT, UNLINKED_OBJECT);
     harness.get_by_label(question);
+    harness.get_by_label("1/0/2 Hall light");
     press(&mut harness, "Cancel");
     assert!(links(&mut harness, 0).is_empty());
 
     drag_and_drop(&mut harness, HALL_LIGHT, UNLINKED_OBJECT);
-    press(&mut harness, "Go on without protection");
+    press(&mut harness, "Continue without Data Secure");
     assert_eq!(links(&mut harness, 0), ["1/0/2"]);
 
     // Without the actuator the button has its protection back.
@@ -1390,7 +1390,7 @@ fn a_link_that_takes_the_protection_away_is_asked_about() {
     harness.get_by_label_contains("Unlink from 1/0/2 Hall light").click();
     harness.run();
     assert!(links(&mut harness, 0).is_empty());
-    harness.get_by_label("Secured from now on: 1/0/2 Hall light");
+    harness.get_by_label("Now secured by Data Secure: 1/0/2 Hall light");
 }
 
 /// Saving would write a project without the address that was typed.
@@ -1411,10 +1411,10 @@ fn a_typed_address_is_asked_about_before_the_project_is_saved() {
     harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
     harness.run();
 
-    harness.get_by_label_contains("no longer be secured");
+    harness.get_by_label("Stop securing group addresses?");
     assert_eq!(fs::read_to_string(&project.path).expect("the project is there"), before);
 
-    press(&mut harness, "Go on without protection");
+    press(&mut harness, "Continue without Data Secure");
     assert_eq!(links(&mut harness, 0), ["1/0/2"]);
 }
 
@@ -1424,7 +1424,7 @@ fn an_object_does_not_take_secured_and_unsecured_addresses() {
     let mut harness = dimmer(&project);
 
     let end = drag(&mut harness, (Role::Row, "1/0/2 Hall light 1.001 1 bit 2"), FIRST_OBJECT);
-    harness.get_by_label_contains("Object 0 Channel A of Actuator would have secured and unsecured group addresses");
+    harness.get_by_label_contains("Object 0 Channel A of Actuator cannot have secured and unsecured group addresses");
     harness.drop_at(end);
     harness.run();
 
@@ -1461,16 +1461,14 @@ fn a_link_that_needs_another_address_to_be_plain_offers_that() {
         |harness: &mut Harness<'_, App>| harness.state_mut().editor_mut().project().nets["hall_light"].security;
 
     drag_and_drop(&mut harness, hall_light, FIRST_OBJECT);
-    harness.get_by_label(
-        "All group addresses of an object need the same protection. These would be set to \"Off\" and no longer be \
-         secured for any device: 1/0/2 Hall light",
-    );
+    harness.get_by_label_contains("Data Secure will be switched off for these group addresses");
+    harness.get_by_label("1/0/2 Hall light");
     press(&mut harness, "Cancel");
     assert_eq!(links(&mut harness, 0), ["1/0/1"]);
     assert_eq!(policy(&mut harness), NetSecurityPolicy::Automatic);
 
     drag_and_drop(&mut harness, hall_light, FIRST_OBJECT);
-    press(&mut harness, "Go on without protection");
+    press(&mut harness, "Continue without Data Secure");
     assert_eq!(links(&mut harness, 0), ["1/0/1", "1/0/2"]);
     assert_eq!(policy(&mut harness), NetSecurityPolicy::Plain);
 
@@ -1479,11 +1477,11 @@ fn a_link_that_needs_another_address_to_be_plain_offers_that() {
     harness.run();
     assert_eq!(links(&mut harness, 0), ["1/0/1"]);
     assert_eq!(policy(&mut harness), NetSecurityPolicy::Automatic);
-    harness.get_by_label("Secured from now on: 1/0/2 Hall light");
+    harness.get_by_label("Now secured by Data Secure: 1/0/2 Hall light");
 
     harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
     harness.run();
-    harness.get_by_label("No longer secured: 1/0/2 Hall light");
+    harness.get_by_label("No longer secured by Data Secure: 1/0/2 Hall light");
 }
 
 #[test]
@@ -1500,7 +1498,7 @@ fn deleting_the_last_unsecured_device_says_what_is_secured() {
     harness.get_all_by_role_and_label(Role::Button, "Delete").last().expect("the dialog has one").click();
     harness.run();
 
-    harness.get_by_label_contains("Secured from now on: 1/0/1 Kitchen light");
+    harness.get_by_label_contains("Now secured by Data Secure: 1/0/1 Kitchen light");
 }
 
 /// The kitchen button has a product that is not there, which does not matter.

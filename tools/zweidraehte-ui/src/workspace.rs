@@ -9,15 +9,16 @@ use std::time::Duration;
 
 use eframe::egui::containers::menu::MenuButton;
 use eframe::egui::{
-    Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Id, Key, Label, Layout as Arrangement,
-    Margin, Modal, Modifiers, Panel, PointerButton, Popup, Rect, Response, RichText, Sense, TextStyle, Ui, UiBuilder,
-    Vec2, WidgetInfo, accesskit, pos2, vec2,
+    Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Key, Label, Layout as Arrangement, Margin,
+    Modifiers, Panel, PointerButton, Popup, Rect, Response, RichText, Sense, TextStyle, Ui, UiBuilder, Vec2,
+    WidgetInfo, accesskit, pos2, vec2,
 };
 use zweidraehte_editor::{DeviceLoad, ProjectEditor, Session, error_message};
 use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId};
 
 use crate::connection::Interfaces;
 use crate::contents::{self, Content, Entry, Tab, linked_nets};
+use crate::dialog::{Question, ask};
 use crate::drag;
 use crate::expert::{self, PlanView, ShowOctets};
 use crate::icons::{self, Icon};
@@ -218,13 +219,13 @@ enum Dialog {
     Add(PaneId, AddForm),
     Delete {
         item: Item,
-        question: String,
+        question: Question,
     },
     /// The edit takes the protection of group addresses away.
     Unprotect {
         item: Item,
         change: Change,
-        question: String,
+        question: Question,
     },
 }
 
@@ -466,7 +467,7 @@ impl Workspace {
     /// Make an edit, or ask first. `agreed` is the question that the user has
     /// said yes to. It is asked again if the project has changed so much in
     /// the meantime that it would be another one.
-    fn edit(&mut self, item: &Item, change: Change, agreed: Option<&str>) {
+    fn edit(&mut self, item: &Item, change: Change, agreed: Option<&Question>) {
         let said = assess(&self.session, item, &change);
 
         if let Some(refusal) = said.refusal {
@@ -474,7 +475,7 @@ impl Workspace {
             return;
         }
         if let Some(question) = said.question
-            && agreed != Some(question.as_str())
+            && agreed != Some(&question)
         {
             self.dialog = Some(Dialog::Unprotect { item: item.clone(), change, question });
             return;
@@ -643,13 +644,13 @@ impl Workspace {
                 self.dialog = Some(Dialog::Add(pane, form));
             }
 
-            Some(Dialog::Delete { item, question }) => match ask(ui, &question, texts().delete) {
+            Some(Dialog::Delete { item, question }) => match ask(ui, &question) {
                 Some(true) => self.delete(&item),
                 Some(false) => {}
                 None => self.dialog = Some(Dialog::Delete { item, question }),
             },
 
-            Some(Dialog::Unprotect { item, change, question }) => match ask(ui, &question, texts().go_on_unsecured) {
+            Some(Dialog::Unprotect { item, change, question }) => match ask(ui, &question) {
                 Some(true) => self.edit(&item, change, Some(&question)),
                 Some(false) => {}
                 None => self.dialog = Some(Dialog::Unprotect { item, change, question }),
@@ -1369,30 +1370,6 @@ fn object_menu(response: &Response, session: &Session, object: &Item, net: Optio
     });
 
     asked.map(PaneAction::Change)
-}
-
-/// Ask `question`. `None` until there is an answer; a click beside it, or
-/// `Escape`, is a no.
-fn ask(ui: &Ui, question: &str, yes: &str) -> Option<bool> {
-    let mut answer = None;
-
-    let modal = Modal::new(Id::unique("question")).show(ui.ctx(), |ui| {
-        ui.set_max_width(420.0);
-        ui.label(question);
-        ui.add_space(12.0);
-
-        ui.horizontal(|ui| {
-            if ui.button(yes).clicked() {
-                answer = Some(true);
-            }
-
-            if ui.button(texts().cancel).clicked() {
-                answer = Some(false);
-            }
-        });
-    });
-
-    answer.or(modal.should_close().then_some(false))
 }
 
 fn open_row(action: RowAction<'_, Entry>) -> Option<PaneAction> {

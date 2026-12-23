@@ -13,6 +13,7 @@ use zweidraehte_project::{AuthoredProject, DataSecureMode, ProjectDeviceId, Secu
 use zweidraehte_proto::address::GroupAddress;
 
 use crate::contents::{label_of, linked_nets, name_or};
+use crate::dialog::{Question, Reason};
 use crate::language::texts;
 use crate::navigation::Item;
 use crate::properties::{Change, TextField, parse_addresses};
@@ -20,17 +21,13 @@ use crate::properties::{Change, TextField, parse_addresses};
 /// How many group addresses a message names.
 const NAMED: usize = 5;
 
-/// How many a question names. Whoever agrees to something should see what it
-/// is, but the dialog has to fit into the window.
-const ASKED: usize = 20;
-
 /// What there is to say about one edit.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Assessment {
     /// Why the edit is not made.
     pub refusal: Option<String>,
     /// What the user has to agree to first.
-    pub question: Option<String>,
+    pub question: Option<Question>,
     /// The group addresses to switch the protection off for with the edit,
     /// which the question names.
     pub to_open: BTreeSet<GroupAddress>,
@@ -87,8 +84,9 @@ pub fn assess(session: &Session, item: &Item, change: &Change) -> Assessment {
             effect.mixed.clear();
             effect.secured.retain(|address| !to_open.contains(address));
             let mut said = describe(session, &effect, Some(device));
-            let switched = names(project, &to_open, ASKED).map(|nets| (texts().switches_nets_off)(&nets));
-            said.question = join(said.question, switched, "\n\n");
+
+            let switched = Reason { text: texts().switches_nets_off.to_owned(), list: net_names(project, &to_open) };
+            said.question.get_or_insert_with(|| unprotect(Vec::new())).reasons.push(switched);
             said.to_open = to_open;
 
             said
@@ -119,17 +117,18 @@ pub fn assess_step(session: &Session, before: &AuthoredProject) -> Assessment {
 
     let mut said = to_mend(describe(session, &effect, None));
     said.question = None;
-    let opened = names(project, &effect.opened, NAMED).map(|nets| (texts().opened_nets)(&nets));
-    said.problem = join(opened, said.problem, "\n");
+    let opened = names(project, &effect.opened).map(|nets| (texts().opened_nets)(&nets));
+    said.problem = match (opened, said.problem) {
+        (Some(opened), Some(problem)) => Some(format!("{opened}\n{problem}")),
+        (opened, problem) => opened.or(problem),
+    };
 
     said
 }
 
-fn join(one: Option<String>, other: Option<String>, between: &str) -> Option<String> {
-    match (one, other) {
-        (Some(one), Some(other)) => Some(format!("{one}{between}{other}")),
-        (one, other) => one.or(other),
-    }
+/// The question whether group addresses may lose their protection.
+fn unprotect(reasons: Vec<Reason>) -> Question {
+    Question { title: texts().stop_securing.to_owned(), reasons, yes: texts().go_on_unsecured }
 }
 
 /// Policies and devices are switched one at a time, so the project has to go
@@ -158,13 +157,18 @@ fn describe(session: &Session, effect: &SecurityEffect, device: Option<&ProjectD
         (texts().mixed_object)(object.trim(), &device_name(device))
     });
 
+    let opened = (!effect.opened.is_empty()).then(|| {
+        let text = (texts().opens_nets)(&device.map(device_name).unwrap_or_default());
+
+        unprotect(vec![Reason { text, list: net_names(project, &effect.opened) }])
+    });
+
     Assessment {
         refusal: None,
-        question: names(project, &effect.opened, ASKED)
-            .map(|nets| (texts().opens_nets)(&nets, &device.map(device_name).unwrap_or_default())),
+        question: opened,
         to_open: BTreeSet::new(),
         problem: unprotected.or(mixed),
-        notice: names(project, &effect.secured, NAMED).map(|nets| (texts().secures_nets)(&nets)),
+        notice: names(project, &effect.secured).map(|nets| (texts().secures_nets)(&nets)),
     }
 }
 
@@ -174,10 +178,15 @@ fn net_name(project: &AuthoredProject, address: GroupAddress) -> String {
     net.map_or_else(|| address.to_string(), |net| format!("{address} {}", name_or(&net.labels, net.id.as_str())))
 }
 
-/// The first `limit` of `addresses`, and how many more there are.
-fn names(project: &AuthoredProject, addresses: &BTreeSet<GroupAddress>, limit: usize) -> Option<String> {
-    let named: Vec<_> = addresses.iter().take(limit).map(|address| net_name(project, *address)).collect();
-    let more = addresses.len() - named.len();
+fn net_names(project: &AuthoredProject, addresses: &BTreeSet<GroupAddress>) -> Vec<String> {
+    addresses.iter().map(|address| net_name(project, *address)).collect()
+}
+
+/// The first of `addresses` in one line, and how many more there are.
+fn names(project: &AuthoredProject, addresses: &BTreeSet<GroupAddress>) -> Option<String> {
+    let mut named = net_names(project, addresses);
+    let more = named.len().saturating_sub(NAMED);
+    named.truncate(NAMED);
 
     match (named.is_empty(), more) {
         (true, _) => None,

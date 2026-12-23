@@ -13,6 +13,7 @@ pub const TEXTS: Texts = Texts {
     dismiss: "Dismiss",
     save: "Save",
     do_not_save: "Do not save",
+    edits_are_lost: "Edits that are not saved are lost.",
     cancel: "Cancel",
 
     // Settings
@@ -199,7 +200,9 @@ pub const TEXTS: Texts = Texts {
     // Links and their protection
     unlink: "Unlink",
     unlink_from_all: "Unlink from all",
-    go_on_unsecured: "Go on without protection",
+    stop_securing: "Stop securing group addresses?",
+    switches_nets_off: "An object cannot have secured and unsecured group addresses at the same time. Data Secure will be switched off for these group addresses:",
+    go_on_unsecured: "Continue without Data Secure",
     currently: "Currently",
 
     // Finding parameters
@@ -258,34 +261,28 @@ pub const TEXTS: Texts = Texts {
     unlink_from: |net| format!("Unlink from {net}"),
     unlinked_object: |number, device| format!("Unlinked object {number} of {device}"),
     mixed_object: |object, device| {
-        format!(
-            "Object {object} of {device} would have secured and unsecured group addresses. All group addresses of an object need the same protection."
-        )
+        format!("Object {object} of {device} cannot have secured and unsecured group addresses at the same time.")
     },
-    needs_data_secure: |net, device| format!("{net} is secured, but {device} does not use Data Secure."),
-    cannot_be_saved: |problem| format!("The project cannot be saved like this: {problem}"),
-    opens_nets: |nets, device| match device {
-        "" => format!("Not every device uses Data Secure. This would no longer be secured: {nets}"),
-        _ => format!("{device} does not use Data Secure. This would no longer be secured for any device: {nets}"),
+    needs_data_secure: |net, device| format!("{net} requires Data Secure, which {device} does not use."),
+    cannot_be_saved: |problem| format!("The project cannot be saved like this. {problem}"),
+    opens_nets: |device| match device {
+        "" => "Not all devices use Data Secure. These group addresses will be sent unencrypted:".into(),
+        _ => format!("{device} does not use Data Secure. These group addresses will be sent unencrypted:"),
     },
-    switches_nets_off: |nets| {
-        format!(
-            "All group addresses of an object need the same protection. These would be set to \"Off\" and no longer be secured for any device: {nets}"
-        )
-    },
-    opened_nets: |nets| format!("No longer secured: {nets}"),
-    secures_nets: |nets| format!("Secured from now on: {nets}"),
+    opened_nets: |nets| format!("No longer secured by Data Secure: {nets}"),
+    secures_nets: |nets| format!("Now secured by Data Secure: {nets}"),
     and_more: |names, more| format!("{names} and {more} more"),
     unknown_data_type: |id| format!("Use {id}, which is not in the list"),
     exists_already: |name| format!("{name} exists already"),
+    delete_named: |name| format!("Delete {name}?"),
     delete_device: |name| {
         format!(
-            "Delete {name}? Its keys and programming record go when you save. A device secured by them then has to be reset to its factory settings."
+            "The keys and the programming record of {name} will be deleted the next time you save. If the device was programmed with these keys, it then has to be reset to its factory settings."
         )
     },
-    delete_segment: |name, coupler| {
+    delete_segment: |coupler| {
         format!(
-            "Delete segment {name} and its coupler {coupler}? The keys and programming record of the coupler go when you save."
+            "The coupler {coupler} will be deleted as well, and its keys and programming record the next time you save."
         )
     },
     deleted_named: |name, links| match links {
