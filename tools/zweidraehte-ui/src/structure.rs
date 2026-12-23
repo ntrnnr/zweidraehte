@@ -14,12 +14,12 @@ use zweidraehte_editor::topology::{TopologyAction, TopologyDefaults, free_area, 
 use zweidraehte_editor::{Session, error_message};
 use zweidraehte_ets_files::datapoint_types::DatapointTypes;
 use zweidraehte_project::{
-    AuthoredProject, DraftNet, GroupRange, Labels, LineDraft, Medium, NetId, NetSecurityPolicy, ProjectDevice,
+    AuthoredProject, DraftNet, GroupRange, Labels, LineDraft, Medium, Net, NetId, NetSecurityPolicy, ProjectDevice,
     SegmentRef, SpaceDraft, SpaceId, SpaceKind,
 };
 use zweidraehte_proto::address::GroupAddress;
 
-use crate::contents::{medium_label, range_of, space_kind_label};
+use crate::contents::{linked_nets, medium_label, name_or, range_of, space_kind_label};
 use crate::data_types::DataTypePicker;
 use crate::icons;
 use crate::language::texts;
@@ -75,6 +75,8 @@ impl Addition {
 pub enum Action {
     Add(Addition),
     Delete(Item),
+    /// Take group addresses away from an object.
+    Unlink(Item, BTreeSet<NetId>),
 }
 
 /// What there is to add at the end of `path`, which leads from a root to an
@@ -157,6 +159,63 @@ pub fn show_menu(ui: &mut Ui, project: &AuthoredProject, view: View, path: &[Ite
     }
 
     chosen
+}
+
+/// The entries for a group object, which is not deleted but unlinked. `net`
+/// is the group address whose list of objects the row is in, if it is in one.
+pub fn show_object_menu(ui: &mut Ui, project: &AuthoredProject, object: &Item, net: Option<&NetId>) -> Option<Action> {
+    let linked = linked_with(project, object);
+    let mut chosen = None;
+
+    match net {
+        Some(net) => {
+            if ui.button(format!("{}  {}", icons::UNLINK, texts().unlink)).clicked() {
+                chosen = Some(BTreeSet::from([net.clone()]));
+            }
+        }
+        None if linked.is_empty() => {
+            ui.add_enabled(false, Button::new(format!("{}  {}", icons::UNLINK, texts().unlink)));
+        }
+        None => {
+            for net in &linked {
+                let name = format!("{} {}", net.address, name_or(&net.labels, net.id.as_str()));
+                if ui.button(format!("{}  {}", icons::UNLINK, (texts().unlink_from)(&name))).clicked() {
+                    chosen = Some(BTreeSet::from([net.id.clone()]));
+                }
+            }
+
+            if linked.len() > 1 {
+                ui.separator();
+                if ui.button(format!("{}  {}", icons::UNLINK, texts().unlink_from_all)).clicked() {
+                    chosen = Some(linked.iter().map(|net| net.id.clone()).collect());
+                }
+            }
+        }
+    }
+
+    if chosen.is_some() {
+        ui.close();
+    }
+
+    chosen.map(|nets| Action::Unlink(object.clone(), nets))
+}
+
+/// What "delete" means for a group object: to unlink it, where it is clear
+/// from what.
+pub fn unlinking(project: &AuthoredProject, object: &Item, net: Option<&NetId>) -> Option<Action> {
+    let net = match (net, linked_with(project, object).as_slice()) {
+        (Some(net), _) => net.clone(),
+        (None, [only]) => only.id.clone(),
+        (None, _) => return None,
+    };
+
+    Some(Action::Unlink(object.clone(), BTreeSet::from([net])))
+}
+
+fn linked_with<'a>(project: &'a AuthoredProject, object: &Item) -> Vec<&'a Net> {
+    let Item::Object(device, number) = object else { return Vec::new() };
+
+    project.devices.get(device).map(|device| linked_nets(project, device, *number)).unwrap_or_default()
 }
 
 // ================================================================================

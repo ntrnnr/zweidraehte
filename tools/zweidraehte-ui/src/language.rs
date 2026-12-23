@@ -268,6 +268,12 @@ pub struct Texts {
     pub data_type_does_not_fit: &'static str,
     pub device_not_open: &'static str,
 
+    // Links and their protection
+    pub unlink: &'static str,
+    pub unlink_from_all: &'static str,
+    pub go_on_unsecured: &'static str,
+    pub currently: &'static str,
+
     // The expert mode
     pub expert_mode: &'static str,
     pub expert_help: &'static str,
@@ -316,6 +322,19 @@ pub struct Texts {
 
     // With something in them
     pub added_named: fn(&str) -> String,
+    pub unlink_from: fn(&str) -> String,
+    /// The number of the object, and its device.
+    pub unlinked_object: fn(&str, &str) -> String,
+    /// The object, and its device.
+    pub mixed_object: fn(&str, &str) -> String,
+    /// The group address, and the device.
+    pub needs_data_secure: fn(&str, &str) -> String,
+    pub cannot_be_saved: fn(&str) -> String,
+    /// The group addresses, and the device that is to blame where there is
+    /// one.
+    pub opens_nets: fn(&str, &str) -> String,
+    pub secures_nets: fn(&str) -> String,
+    pub and_more: fn(&str, usize) -> String,
     pub unknown_data_type: fn(&str) -> String,
     pub exists_already: fn(&str) -> String,
     pub delete_device: fn(&str) -> String,

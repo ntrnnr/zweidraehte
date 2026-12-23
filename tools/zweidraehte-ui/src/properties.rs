@@ -4,6 +4,8 @@
 //! [`Form`] draws that and collects what is typed, and [`apply`] turns a
 //! change into an edit of the project.
 
+use std::collections::BTreeSet;
+
 use eframe::egui::{ComboBox, Frame, Id, Key, Label, Margin, ScrollArea, TextEdit, Ui, Widget};
 use zweidraehte_editor::topology::TopologyAction;
 use zweidraehte_editor::{Error, ObjectFlag, ProductEditor, ProjectEditor, Result, Session, error_message};
@@ -73,6 +75,8 @@ pub enum Change {
     Parent(Option<SpaceId>),
     /// Link an object with one more group address.
     Link(GroupAddress),
+    /// Take these group addresses away from an object.
+    Unlink(BTreeSet<NetId>),
     DataType(Option<String>),
     Security(NetSecurityPolicy),
     DataSecure(bool),
@@ -237,6 +241,12 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
                 NetSecurityPolicy::Authentication,
                 NetSecurityPolicy::AuthenticationConfidentiality,
             ];
+            // What an automatic one comes to depends on the devices.
+            let currently = match net.security {
+                NetSecurityPolicy::Automatic => project.effective_net_security(id).map(security_label),
+                _ => None,
+            };
+            let currently = currently.unwrap_or_default();
             let policies = policies.map(|policy| (security_label(policy).to_owned(), Change::Security(policy)));
 
             new.name(&net.labels, id.as_str())
@@ -246,6 +256,7 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
                     suggested: linked_data_types(session, id),
                 })
                 .choice(texts().security, policies.into(), security_label(net.security))
+                .shown(Settings, texts().currently, currently)
                 .description_and_comment(&net.labels)
                 .shown(Information, texts().identifier, id.as_str())
         }
@@ -480,6 +491,16 @@ pub fn apply(session: &mut Session, item: &Item, change: Change) -> core::result
             _ => Ok(()),
         },
 
+        // By the source, and not through the product, which does not have to be
+        // loaded for this.
+        Change::Unlink(nets) => match item {
+            Item::Object(id, number) => editor
+                .edit_project((texts().unlinked_object)(&number.to_string(), id.as_str()), |project| {
+                    project.render_object_unlink(id, *number, &nets)
+                }),
+            _ => Ok(()),
+        },
+
         Change::DataType(data_type) => match item {
             Item::Net(id) => edit_net(editor, id, |net| net.dpt = data_type),
             _ => Ok(()),
@@ -544,7 +565,7 @@ fn edit_object(
 }
 
 /// The addresses in `text`, with commas or spaces between them.
-fn parse_addresses(text: &str) -> core::result::Result<Vec<GroupAddress>, String> {
+pub fn parse_addresses(text: &str) -> core::result::Result<Vec<GroupAddress>, String> {
     text.split([',', ';', ' ']).filter(|part| !part.is_empty()).map(parse_address).collect()
 }
 

@@ -771,7 +771,7 @@ fn open_settings(harness: &mut Harness<'_, App>) {
 /// link keeps the device from being programmed.
 #[test]
 fn the_objects_of_a_device_are_listed_as_its_product_names_them() {
-    let project = house(0);
+    let project = plain_house();
     let mut harness = dimmer(&project);
 
     harness.get_by_label("0 Channel A Switch Kitchen light 1/0/1 1 Bit 1.001 Low");
@@ -1307,7 +1307,7 @@ const FIRST_OBJECT: (Role, &str) = (Role::Row, "0 Channel A Switch Kitchen light
 
 #[test]
 fn a_group_address_is_linked_by_dropping_it_onto_an_object() {
-    let project = house(0);
+    let project = plain_house();
     let mut harness = dimmer(&project);
 
     drag_and_drop(&mut harness, (Role::Row, "1/0/2 Hall light 1.001 1 bit 2"), FIRST_OBJECT);
@@ -1340,6 +1340,141 @@ fn an_object_does_not_take_a_group_address_of_another_type() {
     harness.run();
 
     assert_eq!(links(&mut harness, 0), ["1/0/1"]);
+}
+
+/// The house with a hall light that is secured, since the button is the only
+/// device on it, and an actuator without Data Secure and without links.
+fn secured_hall() -> Project {
+    let project = plain_house();
+    let source = fs::read_to_string(&project.path).expect("the project was written");
+
+    let secured = source
+        .lines()
+        .map(|line| match line {
+            line if line.contains("device hall_button") => line.replace("data_secure disabled", "data_secure enabled"),
+            line if line.contains("device actuator") => {
+                line.replace("object 0 { on kitchen_light } object 1 { on hall_light }", "")
+            }
+            line => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&project.path, secured).expect("it can be written again");
+
+    project
+}
+
+const HALL_LIGHT: (Role, &str) = (Role::Row, "1/0/2 Hall light 1.001 1 bit 1");
+const UNLINKED_OBJECT: (Role, &str) = (Role::Row, "0 Channel A Switch 1 Bit 1.001 Low");
+
+#[test]
+fn a_link_that_takes_the_protection_away_is_asked_about() {
+    let project = secured_hall();
+    let mut harness = dimmer(&project);
+    let question =
+        "Actuator does not use Data Secure. This would no longer be secured for any device: 1/0/2 Hall light";
+
+    drag_and_drop(&mut harness, HALL_LIGHT, UNLINKED_OBJECT);
+    harness.get_by_label(question);
+    press(&mut harness, "Cancel");
+    assert!(links(&mut harness, 0).is_empty());
+
+    drag_and_drop(&mut harness, HALL_LIGHT, UNLINKED_OBJECT);
+    press(&mut harness, "Go on without protection");
+    assert_eq!(links(&mut harness, 0), ["1/0/2"]);
+
+    // Without the actuator the button has its protection back.
+    let object = "0 Channel A Switch Hall light 1/0/2 1 Bit 1.001 Low";
+    harness.get_by_role_and_label(Role::Row, object).click_secondary();
+    harness.run();
+    harness.get_by_label_contains("Unlink from 1/0/2 Hall light").click();
+    harness.run();
+    assert!(links(&mut harness, 0).is_empty());
+    harness.get_by_label("Secured from now on: 1/0/2 Hall light");
+}
+
+/// Saving would write a project without the address that was typed.
+#[test]
+fn a_typed_address_is_asked_about_before_the_project_is_saved() {
+    let project = secured_hall();
+    let mut harness = dimmer(&project);
+    let before = fs::read_to_string(&project.path).expect("the project is there");
+
+    let start = start_of(&harness, UNLINKED_OBJECT.0, UNLINKED_OBJECT.1);
+    harness.drag_at(start);
+    harness.drop_at(start);
+    harness.run();
+    harness.get_by_role_and_label(Role::TextInput, "Group addresses").focus();
+    harness.run();
+    harness.event(egui::Event::Text("1/0/2".into()));
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run();
+
+    harness.get_by_label_contains("no longer be secured");
+    assert_eq!(fs::read_to_string(&project.path).expect("the project is there"), before);
+
+    press(&mut harness, "Go on without protection");
+    assert_eq!(links(&mut harness, 0), ["1/0/2"]);
+}
+
+#[test]
+fn an_object_does_not_take_secured_and_unsecured_addresses() {
+    let project = house(0);
+    let mut harness = dimmer(&project);
+
+    let end = drag(&mut harness, (Role::Row, "1/0/2 Hall light 1.001 1 bit 2"), FIRST_OBJECT);
+    harness.get_by_label_contains("Object 0 Channel A of Actuator would have secured and unsecured group addresses");
+    harness.drop_at(end);
+    harness.run();
+
+    assert_eq!(links(&mut harness, 0), ["1/0/1"]);
+}
+
+/// The kitchen button has a product that is not there, which does not matter.
+#[test]
+fn an_object_is_unlinked_where_a_group_address_lists_it() {
+    let project = plain_house();
+    let mut harness = window(Theme::Light, Some(&project));
+
+    double_click_row(&mut harness, "1/0/1 Kitchen light 1.001 1 bit 2");
+    harness.run();
+    let label = harness
+        .query_all_by_role(Role::Row)
+        .filter_map(|row| row.accesskit_node().label())
+        .find(|label| label.contains("Kitchen button 0"))
+        .expect("the object is listed");
+
+    // The middle of the row is out of sight.
+    let pos = start_of(&harness, Role::Row, &label);
+    harness.hover_at(pos);
+    for pressed in [true, false] {
+        let button = egui::PointerButton::Secondary;
+        harness.event(egui::Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE });
+    }
+    harness.run();
+    harness.get_all_by_label_contains("Unlink").last().expect("the menu is open").click();
+    harness.run();
+
+    let source = source_of(&mut harness);
+    assert_eq!(source.matches("on kitchen_light").count(), 1, "{source}");
+    assert!(source.contains("net kitchen_light"));
+}
+
+#[test]
+fn delete_unlinks_a_group_object() {
+    let project = plain_house();
+    let mut harness = dimmer(&project);
+
+    let start = start_of(&harness, FIRST_OBJECT.0, FIRST_OBJECT.1);
+    harness.drag_at(start);
+    harness.drop_at(start);
+    harness.run();
+    harness.key_press(Key::Delete);
+    harness.run();
+
+    assert!(links(&mut harness, 0).is_empty());
+    assert!(source_of(&mut harness).contains("device actuator"));
 }
 
 #[test]

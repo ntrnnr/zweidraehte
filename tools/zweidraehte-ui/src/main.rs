@@ -24,6 +24,7 @@ mod logo;
 mod navigation;
 mod parameters;
 mod properties;
+mod security;
 mod settings;
 mod structure;
 mod table;

@@ -14,7 +14,7 @@ use eframe::egui::{
     Vec2, WidgetInfo, accesskit, pos2, vec2,
 };
 use zweidraehte_editor::{DeviceLoad, ProjectEditor, Session, error_message};
-use zweidraehte_project::ProjectDeviceId;
+use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId};
 
 use crate::connection::Interfaces;
 use crate::contents::{self, Content, Entry, Tab, linked_nets};
@@ -26,6 +26,7 @@ use crate::layout::{Direction, Layout, PaneId, SPLITTER};
 use crate::navigation::{History, Item, Place, View};
 use crate::parameters::{ParameterAction, ParameterView};
 use crate::properties::{self, Change, Form, Section};
+use crate::security::assess;
 use crate::settings::expert_mode;
 use crate::structure::{self, Action, AddForm, Addition, Answer};
 use crate::table::RowAction;
@@ -125,17 +126,18 @@ impl Pane {
     }
 
     /// What the user means by "delete". A row that stands for a group object
-    /// shows the device of it, which is not what is meant there.
-    fn deletable(&self) -> Option<&Item> {
+    /// shows the device of it, which is not what is meant there: the object
+    /// is unlinked.
+    fn deletion(&self, project: &AuthoredProject) -> Option<Action> {
         let row = self.tabs.get(self.active_tab).and_then(|tab| match &tab.content {
             Content::Table(table) => table.selected(),
             Content::Parameters(_) | Content::Plan(_) => None,
         });
-        if row.is_some_and(|entry| entry.object.is_some()) {
-            return None;
+        if let Some(entry) = row.filter(|entry| entry.object.is_some()) {
+            return structure::unlinking(project, &entry.stands_for(), linked_here(&self.place.item));
         }
 
-        Some(self.subject()).filter(|item| structure::can_be_deleted(item))
+        Some(self.subject()).filter(|item| structure::can_be_deleted(item)).cloned().map(Action::Delete)
     }
 
     fn is_typing(&self) -> bool {
@@ -182,6 +184,11 @@ impl Pane {
     }
 }
 
+/// The group address whose linked objects the tables of `place` list.
+fn linked_here(place: &Item) -> Option<&NetId> {
+    if let Item::Net(net) = place { Some(net) } else { None }
+}
+
 /// The items from the top of the tree down to `item`.
 fn items_to(nodes: &[Node<Item>], item: &Item) -> Vec<Item> {
     path_to(nodes, item).unwrap_or_default().into_iter().map(|node| node.key.clone()).collect()
@@ -211,6 +218,12 @@ enum Dialog {
     Add(PaneId, AddForm),
     Delete {
         item: Item,
+        question: String,
+    },
+    /// The edit takes the protection of group addresses away.
+    Unprotect {
+        item: Item,
+        change: Change,
         question: String,
     },
 }
@@ -419,8 +432,9 @@ impl Workspace {
     }
 
     /// Make an edit of what is still being typed, before anything that
-    /// leaves the field or needs the whole project.
-    pub fn finish_typing(&mut self) {
+    /// leaves the field or needs the whole project. Returns whether the
+    /// project has it all now: there can be a question to answer first.
+    pub fn finish_typing(&mut self) -> bool {
         if let Some((item, change)) = self.form.take() {
             self.edit(&item, change);
         }
@@ -437,6 +451,8 @@ impl Workspace {
         for (item, change) in typed {
             self.edit_or_explain(&item, change);
         }
+
+        !matches!(self.dialog, Some(Dialog::Unprotect { .. }))
     }
 
     /// Make an edit of what was typed, or say why it is none.
@@ -448,13 +464,31 @@ impl Workspace {
     }
 
     fn edit(&mut self, item: &Item, change: Change) {
+        let said = assess(&self.session, item, &change);
+
+        if let Some(refusal) = said.refusal {
+            self.message = Some(Message::Problem(refusal));
+        } else if let Some(question) = said.question {
+            self.dialog = Some(Dialog::Unprotect { item: item.clone(), change, question });
+        } else {
+            self.edit_unasked(item, change);
+        }
+    }
+
+    /// Make an edit that the user has agreed to, or does not have to.
+    fn edit_unasked(&mut self, item: &Item, change: Change) {
+        let said = assess(&self.session, item, &change);
         let result = properties::apply(&mut self.session, item, change);
-        self.message = result.err().map(Message::Problem);
+
+        let problem = result.err().or(said.problem).map(Message::Problem);
+        self.message = problem.or(said.notice.map(Message::Notice));
     }
 
     /// Returns whether the project is saved now.
     pub fn save(&mut self) -> bool {
-        self.finish_typing();
+        if !self.finish_typing() {
+            return false;
+        }
 
         match self.session.save() {
             Ok(()) => {
@@ -469,14 +503,18 @@ impl Workspace {
     }
 
     fn undo(&mut self) {
-        self.finish_typing();
+        if !self.finish_typing() {
+            return;
+        }
 
         let result = self.session.editor_mut().undo();
         self.message = result.err().map(|error| Message::Problem(error_message(&error)));
     }
 
     fn redo(&mut self) {
-        self.finish_typing();
+        if !self.finish_typing() {
+            return;
+        }
 
         let result = self.session.editor_mut().redo();
         self.message = result.err().map(|error| Message::Problem(error_message(&error)));
@@ -521,7 +559,9 @@ impl Workspace {
     // ================================================================================
 
     fn change(&mut self, pane: PaneId, action: Action) {
-        self.finish_typing();
+        if !self.finish_typing() {
+            return;
+        }
         let project = self.session.editor().project();
 
         match action {
@@ -537,6 +577,7 @@ impl Workspace {
                     None => self.delete(&item),
                 }
             }
+            Action::Unlink(object, nets) => self.edit(&object, Change::Unlink(nets)),
         }
     }
 
@@ -578,30 +619,17 @@ impl Workspace {
                 self.dialog = Some(Dialog::Add(pane, form));
             }
 
-            Some(Dialog::Delete { item, question }) => {
-                let mut answer = None;
-                let modal = Modal::new(Id::unique("deleting")).show(ui.ctx(), |ui| {
-                    ui.set_max_width(420.0);
-                    ui.label(&question);
-                    ui.add_space(12.0);
+            Some(Dialog::Delete { item, question }) => match ask(ui, &question, texts().delete) {
+                Some(true) => self.delete(&item),
+                Some(false) => {}
+                None => self.dialog = Some(Dialog::Delete { item, question }),
+            },
 
-                    ui.horizontal(|ui| {
-                        if ui.button(texts().delete).clicked() {
-                            answer = Some(true);
-                        }
-
-                        if ui.button(texts().cancel).clicked() {
-                            answer = Some(false);
-                        }
-                    });
-                });
-
-                match answer.or(modal.should_close().then_some(false)) {
-                    Some(true) => self.delete(&item),
-                    Some(false) => {}
-                    None => self.dialog = Some(Dialog::Delete { item, question }),
-                }
-            }
+            Some(Dialog::Unprotect { item, change, question }) => match ask(ui, &question, texts().go_on_unsecured) {
+                Some(true) => self.edit_unasked(&item, change),
+                Some(false) => {}
+                None => self.dialog = Some(Dialog::Unprotect { item, change, question }),
+            },
 
             None => {}
         }
@@ -828,8 +856,8 @@ impl Workspace {
             self.undo();
         }
 
-        if delete && let Some(item) = self.panes[&self.focused].deletable().cloned() {
-            self.change(self.focused, Action::Delete(item));
+        if delete && let Some(deletion) = self.panes[&self.focused].deletion(self.session.editor().project()) {
+            self.change(self.focused, deletion);
             // The message and the dialog were drawn before this.
             ui.ctx().request_repaint();
         }
@@ -882,12 +910,16 @@ impl Workspace {
     /// Delete and add, from the right, for what is selected.
     fn show_change_buttons(&mut self, ui: &mut Ui) {
         let pane = &self.panes[&self.focused];
-        let (deletable, addition) = (pane.deletable().cloned(), pane.addition());
+        let (deletion, addition) = (pane.deletion(self.session.editor().project()), pane.addition());
 
-        if icon_button(ui, deletable.is_some(), icons::DELETE, texts().delete).clicked()
-            && let Some(item) = deletable
+        let (icon, name) = match &deletion {
+            Some(Action::Unlink(..)) => (icons::UNLINK, texts().unlink),
+            _ => (icons::DELETE, texts().delete),
+        };
+        if icon_button(ui, deletion.is_some(), icon, name).clicked()
+            && let Some(deletion) = deletion
         {
-            self.change(self.focused, Action::Delete(item));
+            self.change(self.focused, deletion);
         }
 
         let name = addition.as_ref().map_or(texts().add, Addition::label);
@@ -1163,8 +1195,9 @@ impl Workspace {
             }
             Some((pane, PaneAction::Change(action))) => self.change(pane, action),
             Some((_, PaneAction::Edit(item, change))) => {
-                self.finish_typing();
-                self.edit(&item, change);
+                if self.finish_typing() {
+                    self.edit(&item, change);
+                }
             }
             Some((pane, PaneAction::Split(direction))) => self.split(pane, direction),
             Some((pane, PaneAction::Close)) => self.close(pane),
@@ -1305,6 +1338,39 @@ fn row_menu(
     asked.map(PaneAction::Change)
 }
 
+fn object_menu(response: &Response, session: &Session, object: &Item, net: Option<&NetId>) -> Option<PaneAction> {
+    let mut asked = None;
+    response.context_menu(|ui| {
+        asked = structure::show_object_menu(ui, session.editor().project(), object, net);
+    });
+
+    asked.map(PaneAction::Change)
+}
+
+/// Ask `question`. `None` until there is an answer; a click beside it, or
+/// `Escape`, is a no.
+fn ask(ui: &Ui, question: &str, yes: &str) -> Option<bool> {
+    let mut answer = None;
+
+    let modal = Modal::new(Id::unique("question")).show(ui.ctx(), |ui| {
+        ui.set_max_width(420.0);
+        ui.label(question);
+        ui.add_space(12.0);
+
+        ui.horizontal(|ui| {
+            if ui.button(yes).clicked() {
+                answer = Some(true);
+            }
+
+            if ui.button(texts().cancel).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+
+    answer.or(modal.should_close().then_some(false))
+}
+
 fn open_row(action: RowAction<'_, Entry>) -> Option<PaneAction> {
     match action {
         RowAction::Open(entry) => Some(PaneAction::Open(entry.item.clone())),
@@ -1391,11 +1457,8 @@ fn show_tabs(ui: &mut Ui, session: &Session, pane: &mut Pane, size: Vec2, has_ot
                     let dropped =
                         drag::handle_row(response, session, view, &item, || contents::label_of(session, &item));
 
-                    // A row that stands for a group object has nothing in the
-                    // menu.
-                    // TODO: Unlink the object there.
                     let from_menu = if entry.object.is_some() {
-                        None
+                        object_menu(response, session, &item, linked_here(&pane.place.item))
                     } else {
                         row_menu(response, session, view, &pane.nodes, &item)
                     };

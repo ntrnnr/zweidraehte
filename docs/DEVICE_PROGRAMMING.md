@@ -1189,7 +1189,9 @@ whichever goes into what is selected in the tree. It asks for a name, from
 which the identifier in the project file is made; the name can be changed
 later, the identifier stays. The trash can or `Delete` deletes what is
 selected in the table, or else in the tree. The other mouse button on a tree
-node or a table row offers both.
+node or a table row offers both. A group object is not deleted but unlinked: from
+the group address that lists it, or in the table of its device from one of its
+group addresses or from all. `Delete` does so where there is only one.
 
 - A group address goes with all links to it. An object that sent to it sends to
   the next address it is linked with. A main or middle group goes with
@@ -1208,10 +1210,20 @@ from one pane to another. `Escape` ends it without a change.
 - A group address and a group object are linked by dragging either onto the
   other. The object sends to its first address and only listens to the others.
   The product of the device has to be loaded, and the data types have to fit.
+  All group addresses of an object need the same protection, and one that has to
+  be secured takes only devices with Data Secure. A link against that is refused,
+  whether it is dragged or typed.
 - A device goes into a room, or into none on "In no room".
 - A space goes into another one, or on the root to the top of the building.
 
 Something held over a closed node of a tree opens it.
+
+A group address whose security is automatic is secured while every device on it
+uses Data Secure. Its properties say what that comes to at present. An edit that
+would take the protection away from such an address, by linking a device without
+Data Secure or by switching it off, is made only after a question. When the last
+such device leaves, a message names what is secured from then on. An edit after
+which the project cannot be saved, because other objects no longer fit, says so.
 
 The data type of a group address is chosen from a list, which can be searched
 by number, text, name or main type. The types come from the newest Master Data

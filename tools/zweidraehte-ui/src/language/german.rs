@@ -196,6 +196,12 @@ pub const TEXTS: Texts = Texts {
     data_type_does_not_fit: "Das Objekt hat einen anderen Datentyp.",
     device_not_open: "Das Produkt des Geräts ist nicht geladen. Öffne zuerst das Gerät.",
 
+    // Links and their protection
+    unlink: "Verknüpfung lösen",
+    unlink_from_all: "Alle Verknüpfungen lösen",
+    go_on_unsecured: "Ohne Schutz fortfahren",
+    currently: "Zurzeit",
+
     // The expert mode
     expert_mode: "Expertenmodus",
     expert_help: "Für den Blick in die Werkzeuge selbst: was ein Download schreiben würde, und wie.",
@@ -244,6 +250,21 @@ pub const TEXTS: Texts = Texts {
 
     // With something in them
     added_named: |name| format!("{name} hinzugefügt"),
+    unlink_from: |net| format!("Verknüpfung mit {net} lösen"),
+    unlinked_object: |number, device| format!("Verknüpfung von Objekt {number} von {device} gelöst"),
+    mixed_object: |object, device| {
+        format!(
+            "Objekt {object} von {device} hätte gesicherte und ungesicherte Gruppenadressen. Alle Gruppenadressen eines Objekts brauchen denselben Schutz."
+        )
+    },
+    needs_data_secure: |net, device| format!("{net} ist gesichert, aber {device} verwendet kein Data Secure."),
+    cannot_be_saved: |problem| format!("So kann das Projekt nicht gespeichert werden: {problem}"),
+    opens_nets: |nets, device| match device {
+        "" => format!("Nicht jedes Gerät verwendet Data Secure. Das wäre nicht mehr gesichert: {nets}"),
+        _ => format!("{device} verwendet kein Data Secure. Das wäre für alle Geräte nicht mehr gesichert: {nets}"),
+    },
+    secures_nets: |nets| format!("Ab jetzt gesichert: {nets}"),
+    and_more: |names, more| format!("{names} und {more} weitere"),
     unknown_data_type: |id| format!("{id} verwenden, obwohl es nicht in der Liste ist"),
     exists_already: |name| format!("{name} gibt es schon"),
     delete_device: |name| {

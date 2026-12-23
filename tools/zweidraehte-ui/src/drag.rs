@@ -19,6 +19,7 @@ use crate::icons::Icon;
 use crate::language::texts;
 use crate::navigation::{Item, View};
 use crate::properties::Change;
+use crate::security::assess;
 use crate::theme::Palette;
 
 /// What is under way with the pointer.
@@ -30,7 +31,7 @@ pub struct Dragged {
 }
 
 /// What a drop would do: a change of an item, or why it cannot be made.
-type Outcome = Result<(Item, Change), &'static str>;
+type Outcome = Result<(Item, Change), String>;
 
 /// What it means to drop `dragged` onto `target` in `view`; `None` where it
 /// means nothing.
@@ -73,22 +74,27 @@ fn is_in(project: &AuthoredProject, space: &SpaceId, outer: &SpaceId) -> bool {
 fn link(session: &Session, net: &NetId, id: &ProjectDeviceId, number: u16) -> Outcome {
     let project = session.editor().project();
     let (Some(net), Some(device)) = (project.nets.get(net), project.devices.get(id)) else {
-        return Err(texts().is_gone);
+        return Err(texts().is_gone.to_owned());
     };
-    let product = session.editor().device(id).ok_or(texts().device_not_open)?;
+    let product = session.editor().device(id).ok_or_else(|| texts().device_not_open.to_owned())?;
     let object = product.view().com_object_rows.iter().find(|object| object.number == number);
 
     if object.is_none() {
-        return Err(texts().object_switched_off);
+        return Err(texts().object_switched_off.to_owned());
     }
     if linked_nets(project, device, number).iter().any(|linked| linked.id == net.id) {
-        return Err(texts().is_linked);
+        return Err(texts().is_linked.to_owned());
     }
     if net.dpt.as_deref().is_some_and(|dpt| !product.accepts_dpt(number, dpt)) {
-        return Err(texts().data_type_does_not_fit);
+        return Err(texts().data_type_does_not_fit.to_owned());
     }
 
-    Ok((Item::Object(id.clone(), number), Change::Link(net.address)))
+    let (object, change) = (Item::Object(id.clone(), number), Change::Link(net.address));
+
+    match assess(session, &object, &change).refusal {
+        Some(refusal) => Err(refusal),
+        None => Ok((object, change)),
+    }
 }
 
 fn can_be_dragged(item: &Item) -> bool {
