@@ -1342,6 +1342,25 @@ fn an_object_does_not_take_a_group_address_of_another_type() {
     assert_eq!(links(&mut harness, 0), ["1/0/1"]);
 }
 
+#[test]
+fn a_filter_is_typed_letter_by_letter() {
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+
+    // There is one above each table. The first lists three devices.
+    let filter = harness.query_all_by_role_and_label(Role::TextInput, "Filter").next();
+    let filter = filter.expect("there is a filter").rect().center();
+    harness.drag_at(filter);
+    harness.drop_at(filter);
+    harness.run();
+    for letter in "hall".chars() {
+        harness.event(egui::Event::Text(letter.into()));
+        harness.run();
+    }
+
+    assert_eq!(drawn_rows(&harness), 4, "one device and three group addresses");
+}
+
 fn room_of(harness: &mut Harness<'_, App>, device: &str) -> Option<String> {
     let project = harness.state_mut().editor_mut().project();
 

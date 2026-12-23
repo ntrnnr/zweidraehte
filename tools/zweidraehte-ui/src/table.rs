@@ -234,7 +234,11 @@ impl<K: Clone + PartialEq> Table<K> {
             }
 
             let hint = format!("{} {}", icons::SEARCH, texts().filter);
-            let field = ui.add(TextEdit::singleline(&mut self.filter).hint_text(hint).desired_width(FILTER_WIDTH));
+            // The button above comes and goes, so the field needs a name of
+            // its own to keep the focus.
+            let field = TextEdit::singleline(&mut self.filter).id_salt("filter").hint_text(hint);
+            let field = ui.add(field.desired_width(FILTER_WIDTH));
+            ui.ctx().accesskit_node_builder(field.id, |node| node.set_label(texts().filter));
 
             if field.changed() {
                 self.shown = None;
