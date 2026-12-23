@@ -123,14 +123,19 @@ fn joined(diagnostics: &[Diagnostic]) -> String {
 /// A typed failure as one line for the operator.
 ///
 /// `Display` alone omits the nested I/O and XML causes the client libraries
-/// keep as sources.
+/// keep as sources. Others quote their source, which is then not repeated.
 pub fn error_message(error: &dyn std::error::Error) -> String {
     let mut message = error.to_string();
     let mut source = error.source();
 
     while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
+        let text = cause.to_string();
+
+        if !message.ends_with(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+
         source = cause.source();
     }
 
@@ -153,5 +158,16 @@ mod tests {
             error_message(&error),
             "cannot load Master Data: cannot read ETS master data from knx_master.xml: fixture file is missing"
         );
+    }
+
+    #[test]
+    fn a_cause_that_the_error_quotes_already_is_said_once() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("project I/O failed: {0}")]
+        struct Quoting(#[from] std::io::Error);
+
+        let error = Quoting(std::io::Error::other("the disk is gone"));
+
+        assert_eq!(error_message(&error), "project I/O failed: the disk is gone");
     }
 }

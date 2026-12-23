@@ -1,0 +1,80 @@
+//! A desktop editor for KNX projects.
+//!
+//! Everything that is not drawing is in `zweidraehte-editor`, which other
+//! front ends use as well: the project with its edits, and the queue of
+//! operations on the bus.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
+mod connection;
+mod contents;
+mod home;
+mod icons;
+mod navigation;
+mod table;
+mod theme;
+mod tree;
+mod widgets;
+mod workspace;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+
+use clap::Parser;
+use eframe::egui::{Ui, ViewportBuilder};
+use eframe::{NativeOptions, Renderer, Storage};
+
+use app::App;
+
+/// Desktop editor for KNX projects
+#[derive(Parser)]
+struct Arguments {
+    /// The projects to open
+    #[arg(value_name = "FILE")]
+    projects: Vec<PathBuf>,
+}
+
+struct Window(App);
+
+impl eframe::App for Window {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.0.show(ui);
+    }
+
+    fn save(&mut self, storage: &mut dyn Storage) {
+        self.0.save(storage);
+    }
+}
+
+fn main() -> eframe::Result {
+    let arguments = Arguments::parse();
+
+    let options = NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_app_id("zweidraehte-ui")
+            .with_title("zweidraehte")
+            .with_inner_size([1440.0, 960.0])
+            .with_min_inner_size([960.0, 600.0]),
+        // The other renderer, wgpu, would bring in many more dependencies
+        // for the same picture.
+        renderer: Renderer::Glow,
+        ..NativeOptions::default()
+    };
+
+    eframe::run_native(
+        "zweidraehte-ui",
+        options,
+        Box::new(move |context| {
+            let mut app = App::new(&context.egui_ctx, context.storage);
+            for path in &arguments.projects {
+                app.open(path);
+            }
+
+            Ok(Box::new(Window(app)))
+        }),
+    )
+}

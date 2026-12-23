@@ -1162,6 +1162,36 @@ Project `check`, dry-run, and TUI previews build offline from
 uses. An offline build is never executed; only the load task builds what it
 writes, after reading the live device.
 
+## Desktop UI
+
+`zweidraehte-ui` opens one or more projects in a window:
+
+```bash
+cargo run -p zweidraehte-ui -- project.knx
+```
+
+It shows the project and changes nothing: editing and programming are not
+there yet. Each project is a tab with one or two panes on top of each other. A
+pane shows the buildings, the topology or the group addresses as a tree, and
+beside it a table of what is in the selected item. A double click on a row, or
+`Enter`, goes to what the row stands for. `Alt+Left` and `Alt+Right` go back
+and forward, as do the side buttons of a mouse.
+
+The light and the dark theme differ in nothing but their colours. The window
+follows the system unless the menu at the top right says otherwise. That
+choice, the window size and the projects last opened are kept between runs.
+
+The selector in the toolbar names the interface that operations will use. It
+searches the network only when asked to.
+
+Its tests run without a screen. One of them draws both themes and needs a
+graphics adapter, so it has to be asked for. It leaves its pictures in the
+directory given:
+
+```bash
+ZWEIDRAEHTE_UI_PICTURES=/tmp cargo test -p zweidraehte-ui -- --ignored
+```
+
 ## TUI
 
 `knxproj-tui` is a terminal front end of the `zweidraehte-editor` crate. It uses

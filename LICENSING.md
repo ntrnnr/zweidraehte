@@ -63,6 +63,20 @@ Character transliteration tables, converted to a tab-separated form:
 The head of the file names the changed characters and nothing else is
 changed.
 
+## Fonts in the desktop UI
+
+`zweidraehte-ui` takes its fonts from the crates it depends on, so no font
+file is in this repository, but a built program contains them:
+
+- The icons are the Phosphor icon font, from the crate `egui-phosphor`.
+  Copyright 2023 Phosphor Icons; MIT License.
+- The text fonts come with egui, from the crate `epaint_default_fonts`,
+  which holds their licenses: Ubuntu Light (Ubuntu Font Licence 1.0),
+  Hack (MIT License and Bitstream Vera License) and five glyphs of
+  emoji-icon-font (MIT License).
+
+A distributed program has to carry these notices.
+
 ## Trademarks
 
 KNX® is a registered trademark of the KNX Association. This project is

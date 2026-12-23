@@ -1,0 +1,118 @@
+//! The connection selector: which interface the operations of a project use.
+
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Duration;
+
+use eframe::egui::Ui;
+use eframe::egui::containers::menu::MenuButton;
+use zweidraehte_client::connector::FoundInterface;
+use zweidraehte_editor::Session;
+use zweidraehte_editor::interface::{
+    InterfaceSearch, InterfaceSelection, SearchPlan, interface_label, spawn_search, target_for, target_label,
+};
+
+use crate::icons;
+
+/// The interfaces the last search found. One list serves every open project;
+/// which of them a project uses is part of its session.
+#[derive(Default)]
+pub struct Interfaces {
+    found: Vec<FoundInterface>,
+    /// What stands in the way of a search, or of the interface last chosen.
+    notes: Vec<String>,
+    search: Option<Receiver<InterfaceSearch>>,
+}
+
+/// How often to look whether a running search is done.
+const SEARCH_POLL: Duration = Duration::from_millis(100);
+
+const MENU_WIDTH: f32 = 420.0;
+
+impl Interfaces {
+    fn start_search(&mut self, plan: SearchPlan) {
+        self.notes = plan.notes.clone();
+        self.search = Some(spawn_search(plan));
+    }
+
+    /// Take the result of a search that is done.
+    pub fn poll(&mut self, ui: &Ui) {
+        let Some(search) = &self.search else { return };
+
+        match search.try_recv() {
+            Ok(InterfaceSearch { found, errors, .. }) => {
+                self.found = found;
+                self.notes.extend(errors);
+                self.search = None;
+            }
+            Err(TryRecvError::Empty) => ui.ctx().request_repaint_after(SEARCH_POLL),
+            Err(TryRecvError::Disconnected) => {
+                self.notes.push("The search ended without a result.".into());
+                self.search = None;
+            }
+        }
+    }
+
+    /// The button that names the interface in use, with the others in its
+    /// menu. Nothing is sent to the network before the user asks to search.
+    pub fn show_selector(&mut self, ui: &mut Ui, session: &mut Session) {
+        let selection = match &session.settings().interface {
+            InterfaceSelection::Automatic => "Automatic".to_owned(),
+            InterfaceSelection::Fixed(target) => target_label(target),
+        };
+
+        let button = MenuButton::new(format!("{} {selection}", icons::CONNECTION));
+        let (response, _) = button.ui(ui, |ui| {
+            ui.set_min_width(MENU_WIDTH);
+
+            self.show_choices(ui, session);
+        });
+        response.on_hover_text("The interface to program devices through");
+    }
+
+    fn show_choices(&mut self, ui: &mut Ui, session: &mut Session) {
+        let is_automatic = matches!(session.settings().interface, InterfaceSelection::Automatic);
+
+        let automatic = ui.selectable_label(is_automatic, "Automatic");
+        if automatic.on_hover_text("Search for the nearest interface when an operation starts").clicked() {
+            session.settings_mut().interface = InterfaceSelection::Automatic;
+            ui.close();
+        }
+
+        ui.separator();
+
+        let mut chosen = None;
+        for interface in &self.found {
+            if ui.button(interface_label(interface)).clicked() {
+                chosen = Some(target_for(interface, session.credentials()));
+            }
+        }
+
+        match chosen {
+            Some(Ok(target)) => {
+                session.settings_mut().interface = InterfaceSelection::Fixed(target);
+                self.notes.clear();
+                ui.close();
+            }
+            Some(Err(error)) => self.notes = vec![error.to_string()],
+            None => {}
+        }
+
+        if self.search.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak("Searching for interfaces");
+            });
+        } else {
+            // A plain button would close the menu, and with it the list the
+            // search is about to fill.
+            let label = if self.found.is_empty() { "Search for interfaces" } else { "Search again" };
+            if ui.button(format!("{} {label}", icons::SEARCH)).clicked() {
+                self.start_search(session.search_plan());
+            }
+        }
+
+        for note in &self.notes {
+            ui.colored_label(ui.visuals().warn_fg_color, note);
+        }
+    }
+}

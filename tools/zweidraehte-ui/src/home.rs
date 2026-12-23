@@ -1,0 +1,157 @@
+//! The start page: open a project, or one of those opened before.
+
+use std::path::{Path, PathBuf};
+
+use eframe::egui::{
+    Align, CentralPanel, CursorIcon, Frame, Label, Layout, RichText, ScrollArea, Sense, StrokeKind, Ui, UiBuilder,
+    Vec2, WidgetInfo, accesskit, vec2,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::icons;
+use crate::theme::Palette;
+use crate::widgets::icon_button;
+
+/// A project that was open, as it is stored between two runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentProject {
+    pub path: PathBuf,
+    /// How many devices it had when it was last opened.
+    pub devices: usize,
+}
+
+/// The projects last opened, the latest first.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RecentProjects(Vec<RecentProject>);
+
+impl RecentProjects {
+    const LIMIT: usize = 24;
+
+    pub fn remember(&mut self, project: RecentProject) {
+        self.forget(&project.path);
+        self.0.insert(0, project);
+        self.0.truncate(Self::LIMIT);
+    }
+
+    pub fn forget(&mut self, path: &Path) {
+        self.0.retain(|project| project.path != path);
+    }
+
+    #[cfg(test)]
+    pub fn paths(&self) -> Vec<&Path> {
+        self.0.iter().map(|project| project.path.as_path()).collect()
+    }
+}
+
+/// The name of a project is that of its file.
+pub fn project_name(path: &Path) -> String {
+    path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
+pub enum HomeAction {
+    /// Let the user pick a file.
+    Pick,
+    Open(PathBuf),
+    Forget(PathBuf),
+}
+
+const CARD: Vec2 = vec2(280.0, 96.0);
+
+pub fn show(ui: &mut Ui, recent: &RecentProjects) -> Option<HomeAction> {
+    let palette = Palette::from_ui(ui);
+    let mut action = None;
+
+    CentralPanel::default().frame(Frame::new().fill(palette.surface).inner_margin(24)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.heading("Projects");
+
+            if ui.button(format!("{} Open project", icons::OPEN)).clicked() {
+                action = Some(HomeAction::Pick);
+            }
+        });
+        ui.add_space(16.0);
+
+        if recent.0.is_empty() {
+            ui.weak("Open a project file, or drop one onto this window.");
+            return;
+        }
+
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
+            ui.horizontal_wrapped(|ui| {
+                for project in &recent.0 {
+                    if let Some(done) = show_card(ui, project) {
+                        action = Some(done);
+                    }
+                }
+            });
+        });
+    });
+
+    action
+}
+
+fn show_card(ui: &mut Ui, project: &RecentProject) -> Option<HomeAction> {
+    let palette = Palette::from_ui(ui);
+    let name = project_name(&project.path);
+    let folder = project.path.parent().unwrap_or(Path::new("")).display().to_string();
+
+    let (area, response) = ui.allocate_exact_size(CARD, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, true, format!("Open {name}")));
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+
+    let (fill, border) =
+        if response.hovered() { (palette.hovered, palette.accent) } else { (palette.panel, palette.border) };
+    ui.painter().rect(area, 6.0, fill, (1.0, border), StrokeKind::Inside);
+
+    let inside = area.shrink(12.0);
+    let is_forgotten = ui
+        .scope_builder(UiBuilder::new().max_rect(inside).layout(Layout::top_down(Align::Min)), |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+
+            let is_forgotten = ui
+                .with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    let is_forgotten = icon_button(ui, true, icons::FORGET, "Remove from this list").clicked();
+
+                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                        ui.label(RichText::new(icons::PROJECT).size(20.0).color(palette.accent));
+                        ui.add(Label::new(RichText::new(&name).size(16.0)).truncate());
+                    });
+
+                    is_forgotten
+                })
+                .inner;
+
+            let devices = if project.devices == 1 { "1 device".into() } else { format!("{} devices", project.devices) };
+            ui.label(RichText::new(devices).small().color(palette.text_weak));
+            ui.add(Label::new(RichText::new(folder).small().color(palette.text_weak)).truncate());
+
+            is_forgotten
+        })
+        .inner;
+
+    if is_forgotten {
+        Some(HomeAction::Forget(project.path.clone()))
+    } else if response.clicked() {
+        Some(HomeAction::Open(project.path.clone()))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_project_opened_again_moves_to_the_front() {
+        let project = |path: &str| RecentProject { path: path.into(), devices: 1 };
+        let mut recent = RecentProjects::default();
+
+        recent.remember(project("house.knx"));
+        recent.remember(project("office.knx"));
+        recent.remember(project("house.knx"));
+
+        assert_eq!(recent.paths(), [Path::new("house.knx"), Path::new("office.knx")]);
+    }
+}

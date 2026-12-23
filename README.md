@@ -18,6 +18,9 @@ with a `project.knx` file. The project describes devices, parameters and
 group addresses. The download engine combines those settings with the selected
 product and KNX Master Data to build the device image and run its load procedure.
 
+`zweidraehte-ui` is a desktop window onto the same project file. It shows a
+project so far, and does not edit or program yet.
+
 The tools can assign individual addresses, commission KNX Data Secure devices,
 run full or partial downloads, unload applications and compare a device with
 its project configuration. The client connects through cEMI USB interfaces,

@@ -29,6 +29,7 @@ members = [
     "tools/knx-config",
     "tools/knxprod-repack",
     "tools/xtask",
+    "tools/zweidraehte-ui",
 ]
 
 [workspace.package]

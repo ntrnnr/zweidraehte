@@ -602,7 +602,7 @@ cargo test -p zweidraehte-client --no-default-features
 cargo test -p zweidraehte-client --no-default-features --features download
 cargo test -p zweidraehte-client --features cli,download,javascript
 cargo test -p zweidraehte-commissioning --all-features
-cargo test -p zweidraehte-client -p zweidraehte-project -p zweidraehte-editor -p knx-config -p knxproj-tui
+cargo test -p zweidraehte-client -p zweidraehte-project -p zweidraehte-editor -p knx-config -p knxproj-tui -p zweidraehte-ui
 cargo test --workspace --no-run
 cargo xtask conformance configuration
 ```
