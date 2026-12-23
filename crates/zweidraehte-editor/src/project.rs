@@ -289,6 +289,17 @@ impl ProjectEditor {
         self.commit("Changed the language", next, Follow { switch_language: true, ..Follow::default() })
     }
 
+    /// Show the open devices in `language`, where they are translated into
+    /// it, without making it the project's. For a project that names no
+    /// language and a front end that has one.
+    pub fn show_products_in(&mut self, language: Option<&str>) -> Result<()> {
+        for editor in self.devices.values_mut() {
+            editor.switch_language(language)?;
+        }
+
+        Ok(())
+    }
+
     /// Make `next` the draft as one step of the history.
     fn commit(&mut self, label: impl Into<String>, next: AuthoredProject, follow: Follow<'_>) -> Result<()> {
         let step = self.step(label.into());

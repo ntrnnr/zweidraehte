@@ -258,7 +258,7 @@ impl Session {
             }
 
             // The language may have changed since, too.
-            let language = project.language.clone();
+            let language = project.language.clone().or_else(|| self.settings.language.clone());
             let opened = result.and_then(|prepared| {
                 self.editor.open_device_in(&id, prepared, language.as_deref()).map_err(|error| error_message(&error))
             });

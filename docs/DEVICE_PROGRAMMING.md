@@ -1171,15 +1171,30 @@ cargo run -p zweidraehte-ui -- project.knx
 ```
 
 It shows the project and edits names, descriptions, addresses, rooms and the
-like in the properties at the right. Parameters, group objects and links
-cannot be edited yet, and nothing can be programmed. `Ctrl+S` saves, `Ctrl+Z`
-and `Ctrl+Shift+Z` undo and redo.
+like in the properties at the right. Nothing can be programmed yet. `Ctrl+S`
+saves, `Ctrl+Z` and `Ctrl+Shift+Z` undo and redo.
 
 Each project is a tab with one or more panes. A pane shows the buildings, the
 topology or the group addresses as a tree, and beside it a table of what is in
 the selected item. A double click on a row, or `Enter`, goes to what the row
 stands for. `Alt+Left` and `Alt+Right` go back and forward, as do the side
 buttons of a mouse.
+
+A device has a tab for its group objects and one for its parameters. Its
+product is loaded for them when the device is first shown.
+
+- The properties of a group object have its group addresses, separated by
+  commas, of which the first is the one it sends to. An address that the
+  project does not have yet becomes a new net. Flags and the priority can be
+  changed there as well.
+- An object that is linked although the parameters switched it off stays in the
+  table with a warning sign. Remove its addresses, or switch it on again, before
+  the device is programmed.
+- A parameter whose value is not the default has its name in the chosen colour
+  and a button that resets it. A number or a text is entered when its field is
+  left or with `Enter`; `Escape` drops what was typed.
+- The texts of a product come in the language of the project. Where the project
+  names none, they come in the language of the window if the product has it.
 
 The buttons at the top right of a pane split it below or to the right, or
 close it. Every pane can be split again as long as there is room, and the

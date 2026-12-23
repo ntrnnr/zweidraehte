@@ -17,6 +17,7 @@ mod language;
 mod layout;
 mod logo;
 mod navigation;
+mod parameters;
 mod properties;
 mod settings;
 mod table;

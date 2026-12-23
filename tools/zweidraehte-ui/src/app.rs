@@ -126,6 +126,12 @@ impl App {
         self.problem.as_deref()
     }
 
+    /// The project opened last.
+    #[cfg(test)]
+    pub fn editor_mut(&mut self) -> &mut ProjectEditor {
+        self.projects.last_mut().expect("a project is open").session_mut().editor_mut()
+    }
+
     /// Close a project, or ask what becomes of its edits first.
     ///
     /// TODO: Running operations need a question too, once there are any.

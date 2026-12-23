@@ -4,6 +4,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use eframe::Storage;
 use eframe::egui::accesskit::{Role, Toggled};
@@ -11,6 +14,12 @@ use eframe::egui::{self, Key, Modifiers, Theme};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use tempfile::TempDir;
+use zweidraehte_editor::ProductDocument;
+use zweidraehte_editor::document::DeviceSettings;
+use zweidraehte_ets_files::product::SelectedProduct;
+use zweidraehte_ets_files::runtime::model::ParameterValue;
+use zweidraehte_ets_files::runtime::parser::parse_application_program;
+use zweidraehte_project::ProjectDeviceId;
 
 use crate::app::App;
 use crate::language::{Language, language, set_language, texts};
@@ -76,6 +85,11 @@ fn house(more_devices: usize) -> Project {
 }
 
 fn window<'a>(theme: Theme, project: Option<&Project>) -> Harness<'a, App> {
+    window_after(theme, project, |_| {})
+}
+
+/// A window on `project`, once `prepare` has seen to it.
+fn window_after<'a>(theme: Theme, project: Option<&Project>, prepare: impl FnOnce(&mut App)) -> Harness<'a, App> {
     // The harness makes the context, so the window is set up in its first
     // frame, as it is by the launcher.
     let context = egui::Context::default();
@@ -84,6 +98,7 @@ fn window<'a>(theme: Theme, project: Option<&Project>) -> Harness<'a, App> {
         app.open(&project.path);
         assert_eq!(app.problem(), None);
     }
+    prepare(&mut app);
 
     let mut harness = Harness::builder()
         .with_size([1440.0, 900.0])
@@ -93,6 +108,97 @@ fn window<'a>(theme: Theme, project: Option<&Project>) -> Harness<'a, App> {
         .with_max_steps(120)
         .with_context_setup(|context| install(context, DEFAULT_COLOUR))
         .build_ui_state(|ui: &mut egui::Ui, app: &mut App| app.show(ui), app);
+    harness.run();
+
+    harness
+}
+
+/// A dimmer with two pages. The second one, and the second object, are there
+/// while the first page says so.
+const DIMMER: &str = r#"<KNX CreatedBy="zweidraehte" ToolVersion="0.1.0" xmlns="http://knx.org/xml/project/20">
+  <ManufacturerData><Manufacturer RefId="M-00FA"><ApplicationPrograms>
+    <ApplicationProgram Id="M-00FA_A-1" ApplicationNumber="1" ApplicationVersion="1" ProgramType="ApplicationProgram" MaskVersion="MV-0705" Name="Dimmer" LoadProcedureStyle="ProductProcedure" PeiType="0" DefaultLanguage="en-US" DynamicTableManagement="false" Linkable="false" IsSecureEnabled="true">
+      <Static>
+        <ParameterTypes>
+          <ParameterType Id="M-00FA_A-1_PT-N" Name="N"><TypeNumber SizeInBit="8" Type="unsignedInt" minInclusive="0" maxInclusive="100"/></ParameterType>
+          <ParameterType Id="M-00FA_A-1_PT-T" Name="T"><TypeText SizeInBit="80"/></ParameterType>
+          <ParameterType Id="M-00FA_A-1_PT-B" Name="B"><TypeRestriction Base="Value" SizeInBit="8">
+            <Enumeration Id="M-00FA_A-1_PT-B_EN-0" Text="Absent" Value="0"/><Enumeration Id="M-00FA_A-1_PT-B_EN-1" Text="Present" Value="1"/>
+          </TypeRestriction></ParameterType>
+          <ParameterType Id="M-00FA_A-1_PT-C" Name="C"><TypeRestriction Base="Value" SizeInBit="8">
+            <Enumeration Id="M-00FA_A-1_PT-C_EN-0" Text="Linear" Value="0"/><Enumeration Id="M-00FA_A-1_PT-C_EN-1" Text="Square" Value="1"/><Enumeration Id="M-00FA_A-1_PT-C_EN-2" Text="Cubic" Value="2"/>
+          </TypeRestriction></ParameterType>
+        </ParameterTypes>
+        <Parameters>
+          <Parameter Id="M-00FA_A-1_P-1" Name="Level" ParameterType="M-00FA_A-1_PT-N" Text="Level" SuffixText="%" Value="60"/>
+          <Parameter Id="M-00FA_A-1_P-2" Name="Label" ParameterType="M-00FA_A-1_PT-T" Text="Label" Value="lamp"/>
+          <Parameter Id="M-00FA_A-1_P-3" Name="Second" ParameterType="M-00FA_A-1_PT-B" Text="Second channel" Value="0"/>
+          <Parameter Id="M-00FA_A-1_P-4" Name="Curve" ParameterType="M-00FA_A-1_PT-C" Text="Curve" Value="0"/>
+        </Parameters>
+        <ParameterRefs>
+          <ParameterRef Id="M-00FA_A-1_P-1_R-1" RefId="M-00FA_A-1_P-1"/>
+          <ParameterRef Id="M-00FA_A-1_P-2_R-2" RefId="M-00FA_A-1_P-2"/>
+          <ParameterRef Id="M-00FA_A-1_P-3_R-3" RefId="M-00FA_A-1_P-3"/>
+          <ParameterRef Id="M-00FA_A-1_P-4_R-4" RefId="M-00FA_A-1_P-4"/>
+        </ParameterRefs>
+        <ComObjectTable>
+          <ComObject Id="M-00FA_A-1_O-0" Name="A" Text="Channel A" Number="0" FunctionText="Switch" ObjectSize="1 Bit" CommunicationFlag="Enabled" TransmitFlag="Disabled" ReadFlag="Disabled" WriteFlag="Enabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled"/>
+          <ComObject Id="M-00FA_A-1_O-1" Name="B" Text="Channel B" Number="1" FunctionText="Switch" ObjectSize="1 Bit" CommunicationFlag="Enabled" TransmitFlag="Disabled" ReadFlag="Disabled" WriteFlag="Enabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled"/>
+        </ComObjectTable>
+        <ComObjectRefs>
+          <ComObjectRef Id="M-00FA_A-1_O-0_R-1" RefId="M-00FA_A-1_O-0" DatapointType="DPST-1-1"/>
+          <ComObjectRef Id="M-00FA_A-1_O-1_R-2" RefId="M-00FA_A-1_O-1" DatapointType="DPST-1-1"/>
+        </ComObjectRefs>
+      </Static>
+      <Dynamic>
+        <Channel Id="M-00FA_A-1_CH-1" Name="Channels" Text="Channels" Number="1">
+          <ParameterBlock Id="M-00FA_A-1_PB-1" Text="First">
+            <ParameterRefRef RefId="M-00FA_A-1_P-1_R-1"/>
+            <ParameterRefRef RefId="M-00FA_A-1_P-2_R-2"/>
+            <ParameterRefRef RefId="M-00FA_A-1_P-3_R-3"/>
+            <ComObjectRefRef RefId="M-00FA_A-1_O-0_R-1"/>
+          </ParameterBlock>
+          <choose ParamRefId="M-00FA_A-1_P-3_R-3">
+            <when test="1"><ParameterBlock Id="M-00FA_A-1_PB-2" Text="Second">
+              <ParameterRefRef RefId="M-00FA_A-1_P-4_R-4"/>
+              <ComObjectRefRef RefId="M-00FA_A-1_O-1_R-2"/>
+            </ParameterBlock></when>
+          </choose>
+        </Channel>
+      </Dynamic>
+    </ApplicationProgram>
+  </ApplicationPrograms></Manufacturer></ManufacturerData>
+</KNX>"#;
+
+/// Open the actuator of the house as the dimmer, without a package on disk.
+fn open_dimmer(app: &mut App) {
+    let editor = app.editor_mut();
+    let id = ProjectDeviceId::new("actuator").expect("literal is an identifier");
+    let settings = DeviceSettings::from_project(editor.project(), &editor.project().devices[&id]);
+
+    let master = r#"<KNX xmlns="http://knx.org/xml/project/20"><MasterData Version="1"/></KNX>"#;
+    let selected = SelectedProduct::from_document(parse_application_program(DIMMER).expect("product"), None, None)
+        .expect("fixture selection")
+        .bind_master_data(Arc::new(master.parse().expect("fixture Master Data")))
+        .expect("fixture Master Data binds");
+    let product = ProductDocument::new(selected, None).prepare(settings, None, None).expect("product prepares");
+
+    editor.open_device(&id, product).expect("device opens");
+}
+
+/// A window that shows the dimmer, with its group objects in front.
+fn dimmer<'a>(project: &Project) -> Harness<'a, App> {
+    let mut harness = window_after(Theme::Light, Some(project), open_dimmer);
+    double_click_row(&harness, "1.1.100 Actuator");
+    harness.run();
+
+    harness
+}
+
+/// The same with its parameters in front.
+fn dimmer_parameters<'a>(project: &Project) -> Harness<'a, App> {
+    let mut harness = dimmer(project);
+    harness.get_by_role_and_label(Role::Tab, "Parameters").click();
     harness.run();
 
     harness
@@ -160,7 +266,7 @@ fn opening_a_row_goes_to_the_pane_that_has_it() {
     // Long enough for the next clicks not to count as the third and fourth.
     harness.run_steps(60);
 
-    double_click_row(&harness, "1 1/0/2 Hall light Sending 1.001 1 bit");
+    double_click_row(&harness, "1 Hall light 1/0/2");
     harness.run();
 
     let selected: Vec<String> = harness
@@ -473,6 +579,126 @@ fn the_language_changes_at_once_and_is_kept() {
 fn open_settings(harness: &mut Harness<'_, App>) {
     harness.get_all_by_role_and_label(Role::Tab, "Settings").next().expect("the title bar is drawn first").click();
     harness.run();
+}
+
+/// The second object is linked and switched off. It stays in sight, since its
+/// link keeps the device from being programmed.
+#[test]
+fn the_objects_of_a_device_are_listed_as_its_product_names_them() {
+    let project = house(0);
+    let mut harness = dimmer(&project);
+
+    harness.get_by_label("0 Channel A Switch Kitchen light 1/0/1 1 Bit 1.001 Low");
+    harness.get_by_label("1 Switched off by the parameters Hall light 1/0/2");
+
+    harness.get_by_label("0 Channel A Switch Kitchen light 1/0/1 1 Bit 1.001 Low").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::CheckBox, "Read").click();
+    harness.run();
+    let read = harness.get_by_role_and_label(Role::CheckBox, "Read");
+    assert_eq!(read.accesskit_node().toggled(), Some(Toggled::True));
+
+    type_property(&mut harness, "Group addresses", "1/0/2, 1/0/1");
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_label("0 Channel A Switch Hall light, Kitchen light 1/0/2, 1/0/1 1 Bit 1.001 Low");
+
+    type_property(&mut harness, "Group addresses", "1/0/2, 1,0/1");
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_label_contains("“1” is no group address");
+    harness.get_by_label("0 Channel A Switch Hall light, Kitchen light 1/0/2, 1/0/1 1 Bit 1.001 Low");
+}
+
+#[test]
+fn a_parameter_brings_its_page_and_its_object() {
+    let project = house(0);
+    let mut harness = dimmer_parameters(&project);
+    assert!(!has_tree_item(&harness, "Second"));
+
+    harness.get_by_role_and_label(Role::RadioButton, "Present").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::TreeItem, "Second").click();
+    harness.run();
+
+    harness.get_by_role_and_label(Role::ComboBox, "Curve").click();
+    harness.run();
+    harness.get_by_label("Cubic").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::ComboBox, "Curve");
+    assert_eq!(parameter(&mut harness, "M-00FA_A-1_P-4_R-4"), Some(ParameterValue::Integer(2)));
+
+    harness.get_by_role_and_label(Role::Tab, "Group objects").click();
+    harness.run();
+    harness.get_by_label("1 Channel B Switch Hall light 1/0/2 1 Bit 1.001 Low");
+
+    // Without its page, the first one is shown again.
+    for _ in 0..2 {
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        harness.run();
+    }
+    harness.get_by_role_and_label(Role::Tab, "Parameters").click();
+    harness.run();
+    assert!(!has_tree_item(&harness, "Second"));
+    harness.get_by_role_and_label(Role::TextInput, "Level");
+}
+
+fn parameter(harness: &mut Harness<'_, App>, id: &str) -> Option<ParameterValue> {
+    let device = ProjectDeviceId::new("actuator").expect("literal is an identifier");
+    let product = harness.state_mut().editor_mut().device(&device).expect("the dimmer is open");
+
+    product.view().device.get_parameter_value(id).cloned()
+}
+
+#[test]
+fn a_typed_parameter_is_checked_and_can_be_reset() {
+    const LEVEL: &str = "M-00FA_A-1_P-1_R-1";
+    let project = house(0);
+    let mut harness = dimmer_parameters(&project);
+
+    type_property(&mut harness, "Level", "101");
+    assert_eq!(parameter(&mut harness, LEVEL), Some(ParameterValue::Integer(60)), "it is still being typed");
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_label("Level: From 0 to 100");
+    assert_eq!(parameter(&mut harness, LEVEL), Some(ParameterValue::Integer(60)));
+
+    // Leaving the page enters what is typed.
+    type_property(&mut harness, "Level", "42");
+    harness.get_by_role_and_label(Role::TreeItem, "House").click();
+    harness.run();
+    assert_eq!(parameter(&mut harness, LEVEL), Some(ParameterValue::Integer(42)));
+
+    let mut harness = dimmer_parameters(&project);
+    type_property(&mut harness, "Level", "42");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert_eq!(parameter(&mut harness, LEVEL), Some(ParameterValue::Integer(60)));
+
+    type_property(&mut harness, "Level", "42");
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_role_and_label(Role::Button, "Reset to the default").click();
+    harness.run();
+    assert_eq!(parameter(&mut harness, LEVEL), Some(ParameterValue::Integer(60)));
+}
+
+#[test]
+fn a_product_that_is_not_there_is_reported_where_its_parameters_would_be() {
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+    double_click_row(&harness, "1.1.100 Actuator");
+    harness.run();
+    harness.get_by_role_and_label(Role::Tab, "Parameters").click();
+
+    // It is read on another thread.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while harness.query_by_label_contains("Try again").is_none() {
+        assert!(Instant::now() < deadline, "the product is still being loaded");
+        thread::sleep(Duration::from_millis(5));
+        harness.step();
+    }
+    harness.get_by_label("The product cannot be loaded:");
 }
 
 /// Draws real pictures, and leaves them in the directory named by

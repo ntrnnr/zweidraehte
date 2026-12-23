@@ -73,17 +73,17 @@ pub fn badge(ui: &Ui, right: Pos2, number: usize) -> Rect {
     area
 }
 
-/// A tab above a table: icon, title, and how many rows are in it. The active
+/// A tab of a pane: icon, title, and how many rows are in its table. The active
 /// one is raised out of the strip and open towards what is below it.
-pub fn tab_button(ui: &mut Ui, is_active: bool, icon: Icon, title: &str, count: usize) -> Response {
+pub fn tab_button(ui: &mut Ui, is_active: bool, icon: Icon, title: &str, count: Option<usize>) -> Response {
     const ICON: f32 = 22.0;
     const PADDING: f32 = 10.0;
 
     let palette = Palette::from_ui(ui);
     let title_text =
         WidgetText::from(title).into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Body);
-    let digits = count.to_string().len() as f32;
-    let width = PADDING + ICON + title_text.size().x + 8.0 + 10.0 + digits * 8.0 + PADDING;
+    let badge_width = count.map_or(0.0, |count| 18.0 + count.to_string().len() as f32 * 8.0);
+    let width = PADDING + ICON + title_text.size().x + badge_width + PADDING;
 
     let (area, response) = ui.allocate_exact_size(vec2(width, ui.available_height()), Sense::click());
     response.widget_info(|| WidgetInfo::selected(accesskit::Role::Tab, true, is_active, title));
@@ -106,7 +106,9 @@ pub fn tab_button(ui: &mut Ui, is_active: bool, icon: Icon, title: &str, count: 
 
     let top = middle - title_text.size().y / 2.0;
     ui.painter().galley(pos2(left + ICON, top), title_text, palette.text);
-    badge(ui, pos2(area.right() - PADDING, middle), count);
+    if let Some(count) = count {
+        badge(ui, pos2(area.right() - PADDING, middle), count);
+    }
 
     response
 }

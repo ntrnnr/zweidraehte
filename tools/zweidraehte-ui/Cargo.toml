@@ -12,16 +12,17 @@ clap = { workspace = true, features = ["derive"] }
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "persistence", "system_fonts", "wayland", "x11"] }
 egui-phosphor = { version = "0.15.0", features = ["regular", "fill"] }
 egui_extras = { version = "0.38.1", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
 pollster = "1.0.3"
 rfd = "0.18.0"
 serde = { workspace = true, features = ["derive"] }
 sys-locale = "0.3.2"
 zweidraehte-client = { version = "0.1.0", path = "../../crates/zweidraehte-client" }
 zweidraehte-editor = { version = "0.1.0", path = "../../crates/zweidraehte-editor" }
+zweidraehte-ets-files = { version = "0.1.0", path = "../../crates/zweidraehte-ets-files" }
 zweidraehte-project = { version = "0.1.0", path = "../../crates/zweidraehte-project" }
 zweidraehte-proto = { version = "0.1.0", path = "../../crates/zweidraehte-proto" }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["wgpu"] }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
 tempfile = "=3.25.0"

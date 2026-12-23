@@ -37,6 +37,9 @@ pub struct SessionSettings {
     pub networks: Option<Vec<String>>,
     /// Master Data for products that bring none.
     pub master_data: Option<PathBuf>,
+    /// The language to show products in where the project names none, as in
+    /// `de-DE`.
+    pub language: Option<String>,
     pub security: SecurityArgs,
 }
 

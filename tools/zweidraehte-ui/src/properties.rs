@@ -6,15 +6,19 @@
 
 use eframe::egui::{ComboBox, Frame, Id, Key, Label, Margin, ScrollArea, TextEdit, Ui, Widget};
 use zweidraehte_editor::topology::TopologyAction;
-use zweidraehte_editor::{Error, ProjectEditor, Result, Session, error_message};
+use zweidraehte_editor::{Error, ObjectFlag, ProductEditor, ProjectEditor, Result, Session, error_message};
+use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
     AuthoredProject, BuildingSpace, DomainAddress, DraftNet, Labels, LineDraft, NetId, NetSecurityPolicy,
-    ProductReference, RenderError, SegmentDraft, SegmentRef, SpaceDraft, SpaceId, SpaceKind, TopologyLine,
-    TopologySegment, format_serial, parse_serial,
+    ObjectPriority, ProductReference, ProjectDevice, ProjectDeviceId, RenderError, SegmentDraft, SegmentRef,
+    SpaceDraft, SpaceId, SpaceKind, TopologyLine, TopologySegment, format_serial, parse_serial,
 };
-use zweidraehte_proto::address::IndividualAddress;
+use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
-use crate::contents::{device_node, medium_label, name_or, place_of, security_label, space_kind_label};
+use crate::contents::{
+    addresses_of, data_type_label, device_node, linked_nets, medium_label, name_or, place_of, priority_label,
+    security_label, space_kind_label,
+};
 use crate::language::texts;
 use crate::navigation::Item;
 use crate::theme::{Palette, strong};
@@ -49,6 +53,8 @@ pub enum TextField {
     DataType,
     SerialNumber,
     Language,
+    /// All the addresses an object is linked with, the sending one first.
+    GroupAddresses,
 }
 
 impl TextField {
@@ -58,15 +64,24 @@ impl TextField {
 }
 
 /// One edit of an item.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     Text(TextField, String),
     SpaceKind(SpaceKind),
     Room(Option<SpaceId>),
     Security(NetSecurityPolicy),
+    DataSecure(bool),
+    Flag(ObjectFlag, bool),
+    Priority(ObjectPriority),
+    Parameter {
+        id: String,
+        /// What the product calls it.
+        name: String,
+        value: ParameterValue,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Value {
     /// Nothing to edit, or nothing that can be edited here.
     Shown(String),
@@ -80,6 +95,8 @@ enum Value {
         options: Vec<(String, Change)>,
         chosen: String,
     },
+    /// Things that are each on or off, with what switching one does.
+    Switches(Vec<(&'static str, bool, Change)>),
 }
 
 #[derive(Debug)]
@@ -233,11 +250,7 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
                 .choice(texts().room, rooms(project), chosen)
                 .shown(Settings, texts().medium, medium_label(device.medium))
                 .text(texts().serial_number, TextField::SerialNumber, serial, texts().not_known)
-                .shown(
-                    Settings,
-                    texts().data_secure,
-                    if device.data_secure.is_enabled() { texts().on } else { texts().off },
-                )
+                .push(Settings, texts().data_secure, data_secure(session, device))
                 .shown(Settings, texts().left_out, if device.active { "" } else { texts().yes })
                 .description_and_comment(&device.labels);
 
@@ -257,7 +270,71 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
                 id.as_str(),
             )
         }
+
+        Item::Object(device, number) => return object_properties(session, device, *number),
     })
+}
+
+/// Whether the product has Data Secure is known once it is loaded, and until
+/// then there is nothing to choose.
+fn data_secure(session: &Session, device: &ProjectDevice) -> Value {
+    let label = |on: bool| if on { texts().on } else { texts().off }.to_owned();
+    let chosen = label(device.data_secure.is_enabled());
+
+    match session.editor().device(&device.id) {
+        Some(product) if product.view().product_supports_data_secure() => {
+            Value::Choice { options: [false, true].map(|on| (label(on), Change::DataSecure(on))).into(), chosen }
+        }
+        _ => Value::Shown(chosen),
+    }
+}
+
+fn object_properties(session: &Session, id: &ProjectDeviceId, number: u16) -> Option<Properties> {
+    use Section::{Information, Settings};
+
+    let project = session.editor().project();
+    let device = project.devices.get(id)?;
+    let addresses = addresses_of(&linked_nets(project, device, number));
+    let new = Properties::default().shown(Settings, texts().number, number.to_string());
+
+    let Some(product) = session.editor().device(id) else {
+        return Some(new.shown(Settings, texts().group_addresses, addresses));
+    };
+    let object = product.view().com_object_rows.iter().find(|object| object.number == number);
+
+    // The links of an object that is switched off can still be taken away.
+    let name = object.map_or(texts().switched_off, |object| object.name.as_str());
+    let new = new
+        .shown(Settings, texts().name, name)
+        .shown(Settings, texts().function, object.map(|object| object.function.as_str()).unwrap_or_default())
+        .text(texts().group_addresses, TextField::GroupAddresses, addresses, texts().addresses_hint);
+    let Some(object) = object else { return Some(new) };
+
+    let flags = [
+        (texts().communication, ObjectFlag::Communication, object.flag_c),
+        (texts().read, ObjectFlag::Read, object.flag_r),
+        (texts().write, ObjectFlag::Write, object.flag_w),
+        (texts().transmit, ObjectFlag::Transmit, object.flag_t),
+        (texts().update, ObjectFlag::Update, object.flag_u),
+        (texts().read_on_init, ObjectFlag::ReadOnInit, object.flag_i),
+    ];
+    let flags = flags.map(|(label, flag, on)| (label, on, Change::Flag(flag, !on)));
+
+    let priorities = [
+        (texts().priority_low, ObjectPriority::Low),
+        (texts().priority_high, ObjectPriority::High),
+        (texts().priority_urgent, ObjectPriority::Alarm),
+        (texts().priority_system, ObjectPriority::System),
+    ];
+    let priorities = priorities.map(|(label, priority)| (label.to_owned(), Change::Priority(priority)));
+
+    Some(
+        new.push(Settings, texts().flags, Value::Switches(flags.into()))
+            .choice(texts().priority, priorities.into(), priority_label(&object.priority))
+            .shown(Information, texts().device, device_node(device).label)
+            .shown(Information, texts().data_type, data_type_label(&object.dpt))
+            .shown(Information, texts().length, &object.size),
+    )
 }
 
 /// Every place a device can be put. An inner one is named with what it is
@@ -348,6 +425,11 @@ pub fn apply(session: &mut Session, item: &Item, change: Change) -> core::result
                         project.render_device_serial_update(id, serial)
                     })
                 }
+                (Item::Object(id, number), TextField::GroupAddresses) => {
+                    let addresses = parse_addresses(text)?;
+
+                    edit_object(editor, id, *number, |product| product.set_group_addresses(*number, &addresses))
+                }
                 (_, field) => edit_text(editor, item, field, text),
             }
         }
@@ -365,8 +447,67 @@ pub fn apply(session: &mut Session, item: &Item, change: Change) -> core::result
             Item::Net(id) => editor.set_net_security(id, policy),
             _ => Ok(()),
         },
+
+        Change::DataSecure(on) => match item {
+            Item::Device(id) => editor
+                .edit_device(id, (texts().changed_named)(id.as_str()), |product| {
+                    if product.view().data_secure_enabled() != on {
+                        product.toggle_data_secure();
+                    }
+                })
+                .map(drop),
+            _ => Ok(()),
+        },
+
+        Change::Flag(flag, on) => match item {
+            Item::Object(id, number) => {
+                edit_object(editor, id, *number, |product| product.set_object_flag(*number, flag, on))
+            }
+            _ => Ok(()),
+        },
+
+        Change::Priority(priority) => match item {
+            Item::Object(id, number) => {
+                edit_object(editor, id, *number, |product| product.set_object_priority(*number, priority))
+            }
+            _ => Ok(()),
+        },
+
+        Change::Parameter { id: parameter, name, value } => match item {
+            Item::Device(id) => editor
+                .edit_device(id, (texts().changed_parameter)(name.trim(), id.as_str()), |product| {
+                    product.enter_parameter(&parameter, value)
+                })
+                .and_then(|entered| Ok(entered.map(drop)?)),
+            _ => Ok(()),
+        },
     }
     .map_err(|error| error_message(&error))
+}
+
+fn edit_object(
+    editor: &mut ProjectEditor,
+    id: &ProjectDeviceId,
+    number: u16,
+    edit: impl FnOnce(&mut ProductEditor) -> bool,
+) -> Result<()> {
+    editor.edit_device(id, (texts().changed_object)(&number.to_string(), id.as_str()), edit).map(drop)
+}
+
+/// The addresses in `text`, with commas or spaces between them.
+///
+/// An address can also be a single number or have two levels. Neither is
+/// taken here, since a comma typed for a slash would make another address
+/// without a word.
+fn parse_addresses(text: &str) -> core::result::Result<Vec<GroupAddress>, String> {
+    text.split([',', ';', ' '])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let address = part.parse().ok().filter(|_| part.matches('/').count() == 2);
+
+            address.ok_or_else(|| (texts().no_group_address)(part))
+        })
+        .collect()
 }
 
 fn same_line(at: SegmentRef, address: IndividualAddress) -> bool {
@@ -409,7 +550,7 @@ fn edit_text(editor: &mut ProjectEditor, item: &Item, field: TextField, text: &s
 
     match item {
         Item::Project => editor.set_language(given.as_deref()),
-        Item::SearchFolders | Item::NoSpace | Item::Unlinked => Ok(()),
+        Item::SearchFolders | Item::NoSpace | Item::Unlinked | Item::Object(..) => Ok(()),
         Item::Space(_) => edit_space(editor, item, |space| relabel(&mut space.labels)),
 
         Item::Area(number) => editor.apply_topology(&TopologyAction::UpdateArea {
@@ -511,6 +652,13 @@ impl Form {
                     Value::Choice { options, chosen } => {
                         let edited = show_choice(ui, property.label, options, &chosen, label.id);
                         changes.extend(edited.map(|change| (item.clone(), change)));
+                    }
+                    Value::Switches(switches) => {
+                        for (label, on, change) in switches {
+                            if ui.checkbox(&mut { on }, label).clicked() {
+                                changes.push((item.clone(), change));
+                            }
+                        }
                     }
                 }
                 ui.add_space(8.0);

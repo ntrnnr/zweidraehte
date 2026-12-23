@@ -12,13 +12,14 @@ use zweidraehte_commissioning::product_object_flags;
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_ets_files::runtime::Translations;
 use zweidraehte_ets_files::runtime::configuration::{
-    EffectiveValueSource, ObjectSetting, ProductConfiguration, effective_com_objects,
+    ConfigurationError, EffectiveComObject, EffectiveValueSource, ObjectSetting, ProductConfiguration,
+    effective_com_objects,
 };
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_ets_files::schema::master_data::MaskVersion;
 use zweidraehte_ets_files::schema::{RfReception, RfTransmission};
 use zweidraehte_ets_files::{Device, MasterData};
-use zweidraehte_project::{DataSecureMode, ObjectFlagOverrides, ProjectDeviceRf};
+use zweidraehte_project::{DataSecureMode, ObjectFlagOverrides, ObjectPriority, ProjectDeviceRf};
 use zweidraehte_proto::address::GroupAddress;
 
 use crate::Result;
@@ -92,6 +93,19 @@ impl std::fmt::Debug for ProductView {
 pub struct Picture {
     pub file_name: String,
     pub bytes: Vec<u8>,
+}
+
+/// One switch of a group object.
+///
+/// Exhaustive by design: these are the flags the standard gives an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectFlag {
+    Communication,
+    Read,
+    Write,
+    Transmit,
+    Update,
+    ReadOnInit,
 }
 
 /// What [`ProductEditor::follow`] prepared.
@@ -260,6 +274,46 @@ impl ProductEditor {
         changed
     }
 
+    /// Switch one flag of a visible object. Returns whether that changed it.
+    ///
+    /// The project only keeps what differs from the product, so a flag that
+    /// is back to what the product says is no longer an override.
+    pub fn set_object_flag(&mut self, number: u16, flag: ObjectFlag, on: bool) -> bool {
+        let Some(product) = self.product_object(number) else { return false };
+        let mut flags = self.view.object_flag_overrides.get(&number).copied().unwrap_or_default();
+
+        let (setting, default) = match flag {
+            ObjectFlag::Communication => (&mut flags.communication, product.communication),
+            ObjectFlag::Read => (&mut flags.read, product.read),
+            ObjectFlag::Write => (&mut flags.write, product.write),
+            ObjectFlag::Transmit => (&mut flags.transmit, product.transmit),
+            ObjectFlag::Update => (&mut flags.update, product.update),
+            ObjectFlag::ReadOnInit => (&mut flags.read_on_init, product.read_on_init),
+        };
+        *setting = (on != default).then_some(on);
+
+        self.set_object_flags(number, flags)
+    }
+
+    /// The same for the priority an object sends with.
+    pub fn set_object_priority(&mut self, number: u16, priority: ObjectPriority) -> bool {
+        let Some(product) = self.product_object(number) else { return false };
+        let as_product = product_object_flags(ObjectFlagOverrides { priority: Some(priority), ..Default::default() });
+
+        let mut flags = self.view.object_flag_overrides.get(&number).copied().unwrap_or_default();
+        flags.priority = (as_product.priority != Some(product.priority)).then_some(priority);
+
+        self.set_object_flags(number, flags)
+    }
+
+    /// A visible object as the product and its parameters have it, without
+    /// the overrides of the project.
+    fn product_object(&self, number: u16) -> Option<EffectiveComObject> {
+        effective_com_objects(&self.view.device, &ProductConfiguration::default())
+            .into_iter()
+            .find(|object| object.number == number)
+    }
+
     /// Link an object to `addresses` and to nothing else. It sends to the
     /// first one. Returns whether that changed the links.
     pub fn set_group_addresses(&mut self, number: u16, addresses: &[GroupAddress]) -> bool {
@@ -381,6 +435,29 @@ impl ProductEditor {
         }
 
         changed
+    }
+
+    /// Set a visible parameter as a user does: the product may refuse the
+    /// value, and may calculate other parameters from it. Returns whether
+    /// that changed the value.
+    ///
+    /// # Errors
+    /// A value that is refused leaves the device as it was.
+    pub fn enter_parameter(
+        &mut self,
+        param_id: &str,
+        value: ParameterValue,
+    ) -> core::result::Result<bool, ConfigurationError> {
+        let device = &mut self.view.device;
+        let current = device.parameter_description(param_id).and_then(|description| description.value);
+        if current.is_some_and(|current| *current == value) {
+            return Ok(false);
+        }
+
+        device.try_set_parameter_value(param_id, value)?;
+        self.changed();
+
+        Ok(true)
     }
 
     /// Keep expensive projections lazy while the counts stay current.

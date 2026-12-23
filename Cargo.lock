@@ -10000,6 +10000,7 @@ dependencies = [
  "tempfile",
  "zweidraehte-client",
  "zweidraehte-editor",
+ "zweidraehte-ets-files",
  "zweidraehte-project",
  "zweidraehte-proto",
 ]

@@ -57,6 +57,9 @@ pub enum Item {
     Range(GroupRange),
     Net(NetId),
     Device(ProjectDeviceId),
+    /// A group object of a device. It is in tables only, and is no place to
+    /// go to.
+    Object(ProjectDeviceId, u16),
 }
 
 /// What one pane shows.

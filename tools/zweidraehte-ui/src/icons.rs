@@ -23,6 +23,7 @@ pub const FORWARD: &str = regular::ARROW_RIGHT;
 pub const UNDO: &str = regular::ARROW_U_UP_LEFT;
 pub const REDO: &str = regular::ARROW_U_UP_RIGHT;
 pub const SAVE: &str = regular::FLOPPY_DISK;
+pub const RESET: &str = regular::ARROW_COUNTER_CLOCKWISE;
 pub const RELOAD: &str = regular::ARROWS_CLOCKWISE;
 pub const LANGUAGE: &str = regular::TRANSLATE;
 pub const APPEARANCE: &str = regular::PALETTE;
@@ -93,6 +94,14 @@ pub const MAIN_GROUP: Icon = Icon::outline(regular::SQUARES_FOUR, Tint::Violet);
 pub const MIDDLE_GROUP: Icon = Icon::outline(regular::SQUARES_FOUR, Tint::Green);
 pub const NET: Icon = Icon::outline(regular::SQUARES_FOUR, Tint::Red);
 
+pub const PARAMETERS: Icon = Icon::outline(regular::SLIDERS_HORIZONTAL, Tint::Blue);
+pub const PARAMETER_GROUP: Icon = Icon::filled(fill::FOLDER, Tint::Slate);
+pub const PARAMETER_PAGE: Icon = Icon::outline(regular::SLIDERS_HORIZONTAL, Tint::Blue);
+pub const OBJECT: Icon = Icon::outline(regular::ARROWS_LEFT_RIGHT, Tint::Blue);
+/// An object that is linked and not there.
+pub const LOST_OBJECT: Icon = Icon::outline(regular::WARNING_CIRCLE, Tint::Amber);
+/// A flag that is set.
+pub const ON: Icon = Icon::outline(regular::CHECK, Tint::Slate);
 pub const LINK: Icon = Icon::outline(regular::ARROWS_LEFT_RIGHT, Tint::Blue);
 pub const SECURED: Icon = Icon::filled(fill::SHIELD_CHECK, Tint::Slate);
 

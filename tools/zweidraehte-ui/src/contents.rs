@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use zweidraehte_editor::product::ComObjectRow;
 use zweidraehte_editor::{Session, dpt_bits};
+use zweidraehte_ets_files::runtime::{ProductDptReference, ProductDptReferences};
 use zweidraehte_project::{
     AuthoredProject, BuildingSpace, GroupRange, Labels, Medium, MembershipRole, Net, NetId, NetSecurityPolicy,
     ProjectDevice, ProjectDeviceId, SegmentRef, SpaceId, SpaceKind, TopologyArea, TopologyLine, format_serial,
@@ -18,6 +20,7 @@ use crate::home::project_name;
 use crate::icons::{self, Icon};
 use crate::language::texts;
 use crate::navigation::{Item, View};
+use crate::parameters::ParameterView;
 use crate::table::{Cell, Row, Table};
 use crate::tree::Node;
 
@@ -264,7 +267,46 @@ impl From<Item> for Entry {
 pub struct Tab {
     pub title: &'static str,
     pub icon: Icon,
-    pub table: Table<Entry>,
+    pub content: Content,
+}
+
+pub enum Content {
+    Table(Table<Entry>),
+    Parameters(Box<ParameterView>),
+}
+
+impl Tab {
+    /// Tells the tabs of a pane apart, in whatever language.
+    pub fn id(&self) -> &'static str {
+        match &self.content {
+            Content::Table(table) => table.id(),
+            Content::Parameters(_) => "parameters",
+        }
+    }
+
+    /// How many rows there are, where there are rows.
+    pub fn count(&self) -> Option<usize> {
+        match &self.content {
+            Content::Table(table) => Some(table.len()),
+            Content::Parameters(_) => None,
+        }
+    }
+
+    pub fn selected(&self) -> Option<&Item> {
+        match &self.content {
+            Content::Table(table) => table.selected().map(|entry| &entry.item),
+            Content::Parameters(_) => None,
+        }
+    }
+
+    /// Show what `old` does, which was made before the project changed.
+    pub fn look_like(&mut self, old: Self, session: &Session) {
+        match (&mut self.content, old.content) {
+            (Content::Table(table), Content::Table(old)) => table.look_like(old),
+            (Content::Parameters(parameters), Content::Parameters(old)) => parameters.look_like(*old, session),
+            _ => {}
+        }
+    }
 }
 
 /// The tabs of `item`: what is in it, or is linked with it.
@@ -307,8 +349,16 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
         })],
         Item::Net(id) => vec![linked_devices_tab(session, id)],
         Item::Device(id) => {
-            project.devices.get(id).map(|device| linked_nets_tab(project, device)).into_iter().collect()
+            let Some(device) = project.devices.get(id) else { return Vec::new() };
+            let parameters = Tab {
+                title: texts().parameters,
+                icon: icons::PARAMETERS,
+                content: Content::Parameters(Box::new(ParameterView::new(session, id))),
+            };
+
+            vec![object_tab(session, device), parameters]
         }
+        Item::Object(..) => Vec::new(),
     }
 }
 
@@ -388,7 +438,11 @@ fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) -> T
         })
         .collect();
 
-    Tab { title: texts().devices, icon: icons::DEVICE, table: Table::new("devices", columns, rows).sorted_by(2) }
+    Tab {
+        title: texts().devices,
+        icon: icons::DEVICE,
+        content: Content::Table(Table::new("devices", columns, rows).sorted_by(2)),
+    }
 }
 
 fn search_folder_tab(project: &AuthoredProject, view: View) -> Tab {
@@ -414,7 +468,7 @@ fn search_folder_tab(project: &AuthoredProject, view: View) -> Tab {
     Tab {
         title: texts().search_folders,
         icon: icons::SEARCH_FOLDER,
-        table: Table::new("search folders", columns, rows).sorted_by(1),
+        content: Content::Table(Table::new("search folders", columns, rows).sorted_by(1)),
     }
 }
 
@@ -450,7 +504,11 @@ fn space_tab(spaces: Vec<BuildingSpace>) -> Tab {
         })
         .collect();
 
-    Tab { title: texts().spaces, icon: icons::BUILDINGS, table: Table::new("spaces", columns, rows).sorted_by(1) }
+    Tab {
+        title: texts().spaces,
+        icon: icons::BUILDINGS,
+        content: Content::Table(Table::new("spaces", columns, rows).sorted_by(1)),
+    }
 }
 
 fn line_tab(project: &AuthoredProject, is_shown: impl Fn(&TopologyLine) -> bool) -> Tab {
@@ -494,7 +552,11 @@ fn line_tab(project: &AuthoredProject, is_shown: impl Fn(&TopologyLine) -> bool)
         })
         .collect();
 
-    Tab { title: texts().lines, icon: icons::LINE, table: Table::new("lines", columns, rows).sorted_by(1) }
+    Tab {
+        title: texts().lines,
+        icon: icons::LINE,
+        content: Content::Table(Table::new("lines", columns, rows).sorted_by(1)),
+    }
 }
 
 fn segment_tab(project: &AuthoredProject, line: SegmentRef) -> Tab {
@@ -534,7 +596,11 @@ fn segment_tab(project: &AuthoredProject, line: SegmentRef) -> Tab {
         })
         .collect();
 
-    Tab { title: texts().segments, icon: icons::SEGMENT, table: Table::new("segments", columns, rows).sorted_by(1) }
+    Tab {
+        title: texts().segments,
+        icon: icons::SEGMENT,
+        content: Content::Table(Table::new("segments", columns, rows).sorted_by(1)),
+    }
 }
 
 fn net_tab(project: &AuthoredProject, is_shown: impl Fn(&Net) -> bool) -> Tab {
@@ -588,7 +654,7 @@ fn net_tab(project: &AuthoredProject, is_shown: impl Fn(&Net) -> bool) -> Tab {
     Tab {
         title: texts().group_addresses,
         icon: icons::GROUP_ADDRESSES,
-        table: Table::new("nets", columns, rows).sorted_by(2),
+        content: Content::Table(Table::new("nets", columns, rows).sorted_by(2)),
     }
 }
 
@@ -616,46 +682,123 @@ fn role_label(role: MembershipRole) -> &'static str {
     }
 }
 
-/// The objects of `device` that are linked, one row for each link.
-///
-/// TODO: The names of the objects come from the product, as do the objects
-/// without a link.
-fn linked_nets_tab(project: &AuthoredProject, device: &ProjectDevice) -> Tab {
+/// The nets an object of `device` is linked with, the one it sends to first.
+pub fn linked_nets<'a>(project: &'a AuthoredProject, device: &'a ProjectDevice, number: u16) -> Vec<&'a Net> {
+    let Some(object) = device.objects.get(&number) else { return Vec::new() };
+
+    let mut memberships: Vec<_> = object.memberships.iter().collect();
+    memberships.sort_by_key(|membership| membership.role != MembershipRole::Primary);
+
+    memberships.into_iter().filter_map(|membership| project.nets.get(&membership.net)).collect()
+}
+
+pub fn addresses_of(nets: &[&Net]) -> String {
+    nets.iter().map(|net| net.address.to_string()).collect::<Vec<_>>().join(", ")
+}
+
+/// How a project spells the data type that a product gives an object:
+/// `1.001` for `DPST-1-1`.
+pub fn data_type_label(product: &str) -> String {
+    match ProductDptReferences::parse(product).map(|references| references.preferred()) {
+        Some(ProductDptReference { main, subtype: Some(subtype) }) => format!("{main}.{subtype:03}"),
+        Some(ProductDptReference { main, subtype: None }) => format!("{main}.*"),
+        None => product.to_owned(),
+    }
+}
+
+/// The group objects of `device`. What they are called and what they do is
+/// known once the product is loaded; until then there are only those with a
+/// link.
+fn object_tab(session: &Session, device: &ProjectDevice) -> Tab {
+    let project = session.editor().project();
+    let [communication, read, write, transmit, update, read_on_init] = texts().flag_letters;
     let columns = vec![
         Column::of_icons(),
-        Column::new("object", texts().object, 70.0),
-        Column::new("address", texts().address, 80.0),
-        Column::new("group_address", texts().group_address, 280.0),
-        Column::new("role", texts().role, 90.0),
-        Column::new("data_type", texts().data_type, 90.0),
+        Column::headed_by("security", texts().data_secure, icons::SECURITY),
+        Column::new("number", texts().number, 70.0),
+        Column::new("name", texts().name, 220.0),
+        Column::new("function", texts().function, 180.0),
+        Column::new("linked_with", texts().linked_with, 200.0),
+        Column::new("group_addresses", texts().group_addresses, 120.0),
         Column::new("length", texts().length, 70.0),
-        Column::new("description", texts().description, 160.0),
+        Column::headed_by("communication", texts().communication, communication),
+        Column::headed_by("read", texts().read, read),
+        Column::headed_by("write", texts().write, write),
+        Column::headed_by("transmit", texts().transmit, transmit),
+        Column::headed_by("update", texts().update, update),
+        Column::headed_by("read_on_init", texts().read_on_init, read_on_init).on_demand(),
+        Column::new("data_type", texts().data_type, 90.0),
+        Column::new("priority", texts().priority, 90.0),
     ];
 
-    let links = device.objects.values().flat_map(|object| {
-        object
-            .memberships
-            .iter()
-            .filter_map(move |membership| Some((object, membership, project.nets.get(&membership.net)?)))
-    });
+    let product = session.editor().device(&device.id);
+    let known: BTreeMap<u16, &ComObjectRow> = product
+        .into_iter()
+        .flat_map(|product| &product.view().com_object_rows)
+        .map(|object| (object.number, object))
+        .collect();
 
-    let rows = links
-        .map(|(object, membership, net)| Row {
-            key: Entry { item: Item::Net(net.id.clone()), object: Some(object.com_object) },
-            cells: vec![
-                Cell::icon(Some(icons::LINK)),
-                Cell::numbered(object.com_object, object.com_object.to_string()),
-                group_address_cell(net.address),
-                Cell::text(name_or(&net.labels, net.id.as_str())),
-                Cell::text(role_label(membership.role)),
-                Cell::text(net.dpt.as_deref().unwrap_or_default()),
-                length_cell(net),
-                Cell::text(net.labels.description.as_deref().unwrap_or_default()),
-            ],
+    // A link stays in the project when a parameter switches its object off,
+    // and the device cannot be programmed until it is gone. So it has to be
+    // in sight.
+    let linked =
+        device.objects.values().filter(|object| !object.memberships.is_empty()).map(|object| object.com_object);
+    let numbers: BTreeSet<u16> = known.keys().copied().chain(linked).collect();
+
+    let rows = numbers
+        .into_iter()
+        .map(|number| {
+            let object = known.get(&number).copied();
+            let nets = linked_nets(project, device, number);
+            let names: Vec<_> = nets.iter().map(|net| name_or(&net.labels, net.id.as_str())).collect();
+
+            let is_lost = object.is_none() && product.is_some();
+            let is_secured = nets.first().is_some_and(|net| is_secured(project, net));
+            let text = |of: fn(&ComObjectRow) -> String| Cell::text(object.map(of).unwrap_or_default());
+            let flag = |of: fn(&ComObjectRow) -> bool| Cell::icon(object.is_some_and(of).then_some(icons::ON));
+
+            Row {
+                key: Entry { item: Item::Object(device.id.clone(), number), object: Some(number) },
+                cells: vec![
+                    Cell::icon(Some(if is_lost { icons::LOST_OBJECT } else { icons::OBJECT })),
+                    Cell::icon(is_secured.then_some(icons::SECURED)),
+                    Cell::numbered(number, number.to_string()),
+                    if is_lost { Cell::text(texts().switched_off) } else { text(|object| object.name.clone()) },
+                    text(|object| object.function.clone()),
+                    Cell::text(names.join(", ")),
+                    match nets.first() {
+                        Some(net) => Cell::numbered(group_address_number(net.address), addresses_of(&nets)),
+                        None => Cell::text(""),
+                    },
+                    text(|object| object.size.clone()),
+                    flag(|object| object.flag_c),
+                    flag(|object| object.flag_r),
+                    flag(|object| object.flag_w),
+                    flag(|object| object.flag_t),
+                    flag(|object| object.flag_u),
+                    flag(|object| object.flag_i),
+                    text(|object| data_type_label(&object.dpt)),
+                    text(|object| priority_label(&object.priority).to_owned()),
+                ],
+            }
         })
         .collect();
 
-    Tab { title: texts().linked_objects, icon: icons::LINK, table: Table::new("linked", columns, rows).sorted_by(1) }
+    Tab {
+        title: texts().group_objects,
+        icon: icons::OBJECT,
+        content: Content::Table(Table::new("objects", columns, rows).sorted_by(2)),
+    }
+}
+
+/// `priority` is spelled as in the object table of the editor.
+pub fn priority_label(priority: &str) -> &'static str {
+    match priority {
+        "System" => texts().priority_system,
+        "High" => texts().priority_high,
+        "Alarm" => texts().priority_urgent,
+        _ => texts().priority_low,
+    }
 }
 
 fn linked_devices_tab(session: &Session, net: &NetId) -> Tab {
@@ -703,6 +846,6 @@ fn linked_devices_tab(session: &Session, net: &NetId) -> Tab {
     Tab {
         title: texts().linked_objects,
         icon: icons::LINK,
-        table: Table::new("linked devices", columns, rows).sorted_by(1),
+        content: Content::Table(Table::new("linked devices", columns, rows).sorted_by(1)),
     }
 }

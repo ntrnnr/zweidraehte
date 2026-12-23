@@ -13,14 +13,15 @@ use eframe::egui::{
     Modifiers, Panel, PointerButton, Popup, Rect, RichText, Sense, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo,
     accesskit, pos2, vec2,
 };
-use zweidraehte_editor::{ProjectEditor, Session, error_message};
+use zweidraehte_editor::{DeviceLoad, ProjectEditor, Session, error_message};
 
 use crate::connection::Interfaces;
-use crate::contents::{self, Tab};
+use crate::contents::{self, Content, Tab, linked_nets};
 use crate::icons::{self, Icon};
 use crate::language::{Language, language, texts};
 use crate::layout::{Direction, Layout, PaneId, SPLITTER};
 use crate::navigation::{History, Item, Place, View};
+use crate::parameters::{ParameterAction, ParameterView};
 use crate::properties::{self, Change, Form, Section};
 use crate::table::RowAction;
 use crate::theme::{Palette, bold_family, strong};
@@ -40,6 +41,8 @@ struct Pane {
     tree: TreeState<Item>,
     tabs: Vec<Tab>,
     active_tab: usize,
+    /// What was entered into the parameters in this frame.
+    entered: Vec<Result<Change, String>>,
 }
 
 impl Pane {
@@ -59,7 +62,14 @@ impl Pane {
             tree.set_open(root.key, true);
         }
 
-        Self { nodes, tabs: contents::tabs(session, view, &place.item), tree, active_tab: 0, place }
+        Self {
+            nodes,
+            tabs: contents::tabs(session, view, &place.item),
+            tree,
+            active_tab: 0,
+            entered: Vec::new(),
+            place,
+        }
     }
 
     fn go_to(&mut self, session: &Session, place: Place) {
@@ -68,9 +78,9 @@ impl Pane {
         }
 
         // From one line to the next, stay on the tab for the devices.
-        let id = self.tabs.get(self.active_tab).map(|tab| tab.table.id());
+        let id = self.tabs.get(self.active_tab).map(|tab| tab.id());
         self.tabs = contents::tabs(session, place.view, &place.item);
-        self.active_tab = self.tabs.iter().position(|tab| Some(tab.table.id()) == id).unwrap_or(0);
+        self.active_tab = self.tabs.iter().position(|tab| Some(tab.id()) == id).unwrap_or(0);
 
         self.tree.reveal(&self.nodes, &place.item);
         self.place = place;
@@ -85,23 +95,35 @@ impl Pane {
             return self.go_to(session, Place::start(self.place.view));
         }
 
-        let id = self.tabs.get(self.active_tab).map(|tab| tab.table.id());
+        let id = self.tabs.get(self.active_tab).map(|tab| tab.id());
         let before = std::mem::replace(&mut self.tabs, contents::tabs(session, self.place.view, &self.place.item));
 
         for old in before {
-            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.table.id() == old.table.id()) {
-                tab.table.look_like(old.table);
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id() == old.id()) {
+                tab.look_like(old, session);
             }
         }
-        self.active_tab = self.tabs.iter().position(|tab| Some(tab.table.id()) == id).unwrap_or(0);
+        self.active_tab = self.tabs.iter().position(|tab| Some(tab.id()) == id).unwrap_or(0);
     }
 
     /// What the properties are about: the row selected in the table, or
     /// else the item the table belongs to.
     fn subject(&self) -> &Item {
-        let row = self.tabs.get(self.active_tab).and_then(|tab| tab.table.selected());
+        let row = self.tabs.get(self.active_tab).and_then(Tab::selected);
 
-        row.map_or(&self.place.item, |entry| &entry.item)
+        row.unwrap_or(&self.place.item)
+    }
+
+    fn is_typing(&self) -> bool {
+        self.tabs.iter().any(|tab| matches!(&tab.content, Content::Parameters(parameters) if parameters.is_typing()))
+    }
+
+    /// The parameters, where something is being typed into them.
+    fn typed(&mut self) -> Option<&mut ParameterView> {
+        self.tabs.iter_mut().find_map(|tab| match &mut tab.content {
+            Content::Parameters(parameters) if parameters.is_typing() => Some(&mut **parameters),
+            _ => None,
+        })
     }
 
     /// The way to the item from the top of the tree.
@@ -119,6 +141,7 @@ enum PaneAction {
     /// Go to an item from a table, which may be in another view.
     Open(Item),
     Switch(View),
+    LoadAgain,
     Split(Direction),
     Close,
 }
@@ -175,6 +198,7 @@ const PRODUCT_POLL: Duration = Duration::from_millis(100);
 
 impl Workspace {
     pub fn new(mut session: Session) -> Self {
+        session.settings_mut().language = Some(language().product_tag().to_owned());
         session.load_product_labels();
         let project = session.editor().project();
 
@@ -202,6 +226,11 @@ impl Workspace {
             had_focus: true,
             tree_width: 300.0,
         }
+    }
+
+    #[cfg(test)]
+    pub fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
     }
 
     pub fn session(&self) -> &Session {
@@ -237,8 +266,45 @@ impl Workspace {
             self.session.load_product_labels();
         }
 
+        if is_translated {
+            self.translate_products();
+        }
+
+        let places: Vec<Item> = self.panes.values().map(|pane| pane.place.item.clone()).collect();
+        for item in &places {
+            self.prepare(item);
+        }
+
         for pane in self.panes.values_mut() {
             pane.refresh(&self.session);
+        }
+    }
+
+    /// Have ready what a pane needs to show `item`: for a device, its
+    /// product, which is loaded on another thread.
+    fn prepare(&mut self, item: &Item) {
+        let Item::Device(id) = item else { return };
+
+        // One that failed waits for the user, or it would fail forever.
+        if self.session.device_load(id) == DeviceLoad::Closed
+            && let Err(error) = self.session.load_device(id)
+        {
+            self.message = Some(Message::Problem(error_message(&error)));
+        }
+
+        self.session.editor_mut().ensure_com_objects(id);
+    }
+
+    /// Products follow the language of the window where the project names
+    /// none.
+    fn translate_products(&mut self) {
+        let tag = language().product_tag();
+        self.session.settings_mut().language = Some(tag.to_owned());
+
+        if self.session.editor().project().language.is_none()
+            && let Err(error) = self.session.editor_mut().show_products_in(Some(tag))
+        {
+            self.message = Some(Message::Problem(error_message(&error)));
         }
     }
 
@@ -248,7 +314,7 @@ impl Workspace {
 
     /// Whether there is anything to save, a half-typed text included.
     pub fn has_unsaved_edits(&self) -> bool {
-        self.session.editor().has_unsaved_edits() || self.form.is_typing()
+        self.session.editor().has_unsaved_edits() || self.form.is_typing() || self.panes.values().any(Pane::is_typing)
     }
 
     /// Make an edit of what is still being typed, before anything that
@@ -256,6 +322,27 @@ impl Workspace {
     pub fn finish_typing(&mut self) {
         if let Some((item, change)) = self.form.take() {
             self.edit(&item, change);
+        }
+
+        let typed: Vec<_> = self
+            .panes
+            .values_mut()
+            .filter_map(|pane| {
+                let change = pane.typed()?.take()?;
+
+                Some((pane.place.item.clone(), change))
+            })
+            .collect();
+        for (item, change) in typed {
+            self.edit_or_explain(&item, change);
+        }
+    }
+
+    /// Make an edit of what was typed, or say why it is none.
+    fn edit_or_explain(&mut self, item: &Item, change: Result<Change, String>) {
+        match change {
+            Ok(change) => self.edit(item, change),
+            Err(problem) => self.message = Some(Message::Problem(problem)),
         }
     }
 
@@ -354,6 +441,7 @@ impl Workspace {
 
     /// The last pane stays.
     fn close(&mut self, pane: PaneId) {
+        self.finish_typing();
         self.layout.close(pane);
         let left = self.layout.panes();
 
@@ -385,7 +473,10 @@ impl Workspace {
     }
 
     fn move_to(&mut self, pane: PaneId, place: Place) {
+        // The pane forgets what is typed in it when it leaves the place.
+        self.finish_typing();
         self.focused = pane;
+        self.prepare(&place.item);
 
         if let Some(pane) = self.panes.get_mut(&pane) {
             pane.go_to(&self.session, place);
@@ -408,6 +499,19 @@ impl Workspace {
     /// pane that has it, else in the pane itself after switching to a view
     /// that has it.
     fn open(&mut self, pane: PaneId, item: Item) {
+        // An object leads to the net it sends to.
+        let item = match item {
+            Item::Object(id, number) => {
+                let project = self.session.editor().project();
+                let device = project.devices.get(&id);
+                let net = device.and_then(|device| linked_nets(project, device, number).first().copied());
+
+                let Some(net) = net else { return };
+                Item::Net(net.id.clone())
+            }
+            item => item,
+        };
+
         let has_item = |pane: &PaneId| path_to(&self.panes[pane].nodes, &item).is_some();
         let others = self.layout.panes().into_iter().filter(|other| *other != pane);
 
@@ -420,7 +524,12 @@ impl Workspace {
             Item::Range(_) | Item::Net(_) | Item::Unlinked => View::GroupAddresses,
             Item::Space(_) | Item::NoSpace => View::Buildings,
             // The search folders are in whichever view they were opened from.
-            Item::Project | Item::SearchFolders | Item::Area(_) | Item::Segment(_) | Item::Device(_) => View::Topology,
+            Item::Project
+            | Item::SearchFolders
+            | Item::Area(_)
+            | Item::Segment(_)
+            | Item::Device(_)
+            | Item::Object(..) => View::Topology,
         };
         self.go_to(pane, Place { view, item });
     }
@@ -458,6 +567,11 @@ impl Workspace {
         CentralPanel::default().frame(Frame::new().fill(palette.surface)).show(ui, |ui| self.show_panes(ui));
 
         self.handle_shortcuts(ui);
+
+        // The panes show an edit or a product in the next frame.
+        if self.session.editor().revision() != self.shown_revision || self.session.is_loading_products() {
+            ui.ctx().request_repaint_after(PRODUCT_POLL.min(Duration::from_millis(10)));
+        }
     }
 
     fn handle_shortcuts(&mut self, ui: &Ui) {
@@ -776,6 +890,17 @@ impl Workspace {
             }
         }
 
+        // A click beside a field ends the typing in it and does something of
+        // its own as well, which may leave the place that was typed in.
+        for pane in panes.iter().map(|(pane, _)| pane) {
+            let Some(pane) = self.panes.get_mut(pane) else { continue };
+            let item = pane.place.item.clone();
+
+            for change in std::mem::take(&mut pane.entered) {
+                self.edit_or_explain(&item, change);
+            }
+        }
+
         match action {
             Some((pane, PaneAction::Select(item))) => {
                 let view = self.panes[&pane].place.view;
@@ -783,6 +908,16 @@ impl Workspace {
             }
             Some((pane, PaneAction::Open(item))) => self.open(pane, item),
             Some((pane, PaneAction::Switch(view))) => self.go_to(pane, Place::start(view)),
+            Some((pane, PaneAction::LoadAgain)) => {
+                if let Item::Device(id) = self.panes[&pane].place.item.clone() {
+                    let result = self.session.load_device(&id);
+                    self.message = result.err().map(|error| Message::Problem(error_message(&error)));
+
+                    for pane in self.panes.values_mut() {
+                        pane.refresh(&self.session);
+                    }
+                }
+            }
             Some((pane, PaneAction::Split(direction))) => self.split(pane, direction),
             Some((pane, PaneAction::Close)) => self.close(pane),
             None => {}
@@ -804,7 +939,8 @@ impl Workspace {
 
             selected.map(PaneAction::Select).or(switched.map(PaneAction::Switch))
         });
-        let from_table = within(ui, ("table", id), table_area, |ui| show_tabs(ui, pane, area.size(), has_others));
+        let from_table =
+            within(ui, ("table", id), table_area, |ui| show_tabs(ui, &self.session, pane, area.size(), has_others));
 
         let between = area.with_min_x(divide_x).with_max_x(divide_x + SPLITTER);
         let moved = splitter(ui, ("tree", id), between, CursorIcon::ResizeHorizontal).x;
@@ -910,9 +1046,10 @@ fn show_view_selector(ui: &mut Ui, view: View) -> Option<View> {
 
 /// The tabs of a pane with the table of the active one, and at the right the
 /// buttons that split and close the pane. `size` is that of the whole pane.
-fn show_tabs(ui: &mut Ui, pane: &mut Pane, size: Vec2, has_others: bool) -> Option<PaneAction> {
+fn show_tabs(ui: &mut Ui, session: &Session, pane: &mut Pane, size: Vec2, has_others: bool) -> Option<PaneAction> {
     let palette = Palette::from_ui(ui);
     let mut action = None;
+    let mut chosen = pane.active_tab;
 
     bar(ui, palette.strip, |ui| {
         ui.with_layout(Arrangement::right_to_left(Align::Center), |ui| {
@@ -938,23 +1075,45 @@ fn show_tabs(ui: &mut Ui, pane: &mut Pane, size: Vec2, has_others: bool) -> Opti
                 ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
 
                 for (index, tab) in pane.tabs.iter().enumerate() {
-                    if tab_button(ui, index == pane.active_tab, tab.icon, tab.title, tab.table.len()).clicked() {
-                        pane.active_tab = index;
+                    if tab_button(ui, index == pane.active_tab, tab.icon, tab.title, tab.count()).clicked() {
+                        chosen = index;
                     }
                 }
             });
         });
     });
 
+    if chosen != pane.active_tab {
+        let typed = pane.typed().and_then(ParameterView::take);
+        pane.entered.extend(typed);
+        pane.active_tab = chosen;
+    }
+
     let title = pane.path().pop().map(|(_, label, _)| label).unwrap_or_default();
     let tab = pane.tabs.get_mut(pane.active_tab)?;
 
     // A tab has a filter, a scroll position and column widths of its own.
     let opened = ui
-        .push_id((tab.table.id(), pane.place.view), |ui| {
-            bar(ui, palette.panel, |ui| tab.table.show_bar(ui, &title));
+        .push_id((tab.id(), pane.place.view), |ui| {
+            let table = match &mut tab.content {
+                Content::Table(table) => table,
+                Content::Parameters(parameters) => {
+                    bar(ui, palette.panel, |ui| _ = ui.add(Label::new(strong(title)).truncate()));
 
-            match tab.table.show(ui)? {
+                    let mut asked = None;
+                    for action in parameters.show(ui, session) {
+                        match action {
+                            ParameterAction::Edit(change) => pane.entered.push(change),
+                            ParameterAction::TryAgain => asked = Some(PaneAction::LoadAgain),
+                        }
+                    }
+
+                    return asked;
+                }
+            };
+            bar(ui, palette.panel, |ui| table.show_bar(ui, &title));
+
+            match table.show(ui)? {
                 RowAction::Open(entry) => Some(PaneAction::Open(entry.item.clone())),
                 RowAction::Select(_) => None,
             }

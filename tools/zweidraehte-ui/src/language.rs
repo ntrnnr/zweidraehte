@@ -38,6 +38,14 @@ impl Language {
         if locale.to_lowercase().starts_with("de") { Self::German } else { Self::English }
     }
 
+    /// What products call the language, for a project that names none.
+    pub const fn product_tag(self) -> &'static str {
+        match self {
+            Self::English => "en-US",
+            Self::German => "de-DE",
+        }
+    }
+
     const fn texts(self) -> &'static Texts {
         match self {
             Self::English => &english::TEXTS,
@@ -168,7 +176,6 @@ pub struct Texts {
     pub data_type: &'static str,
     pub objects: &'static str,
     pub object: &'static str,
-    pub group_address: &'static str,
     pub device: &'static str,
     pub role: &'static str,
     pub sending: &'static str,
@@ -205,7 +212,39 @@ pub struct Texts {
     pub space_area: &'static str,
     pub ground: &'static str,
 
+    // Devices
+    pub group_objects: &'static str,
+    pub parameters: &'static str,
+    pub loading_product: &'static str,
+    pub product_not_loaded: &'static str,
+    pub try_again: &'static str,
+    pub function: &'static str,
+    pub linked_with: &'static str,
+    pub priority: &'static str,
+    pub priority_low: &'static str,
+    pub priority_high: &'static str,
+    pub priority_urgent: &'static str,
+    pub priority_system: &'static str,
+    pub switched_off: &'static str,
+    pub flags: &'static str,
+    pub communication: &'static str,
+    pub read: &'static str,
+    pub write: &'static str,
+    pub transmit: &'static str,
+    pub update: &'static str,
+    pub read_on_init: &'static str,
+    pub addresses_hint: &'static str,
+    pub reset_parameter: &'static str,
+    pub no_pages: &'static str,
+    pub device_settings: &'static str,
+    pub flag_letters: [&'static str; 6],
+    pub number: &'static str,
+
     // With something in them
+    pub changed_parameter: fn(&str, &str) -> String,
+    pub changed_object: fn(&str, &str) -> String,
+    pub no_number: fn(&str) -> String,
+    pub between: fn(&str, &str) -> String,
     pub close_named: fn(&str) -> String,
     pub open_named: fn(&str) -> String,
     pub view_named: fn(&str) -> String,

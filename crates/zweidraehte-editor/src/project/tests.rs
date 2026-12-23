@@ -3,12 +3,13 @@
 use std::fs;
 
 use zweidraehte_ets_files::runtime::model::ParameterValue;
-use zweidraehte_project::{NetId, ObjectFlagOverrides};
+use zweidraehte_project::{NetId, ObjectFlagOverrides, ObjectPriority};
 use zweidraehte_proto::address::GroupAddress;
 
 use super::render::draft_net;
 use super::{ProjectEditor, SerialUpdates};
-use crate::fixture::{PROJECT, bench, id, level, links, open, set_level};
+use crate::ObjectFlag;
+use crate::fixture::{LEVEL, PROJECT, bench, id, level, links, open, set_level};
 use crate::keys::EditableKey;
 use crate::topology::TopologyAction;
 
@@ -188,4 +189,47 @@ fn a_flag_of_an_object_without_a_link_is_kept() {
     let object = &editor.project().devices["button"].objects[&0];
     assert!(object.memberships.is_empty());
     assert_eq!(object.flags, flags);
+}
+
+#[test]
+fn an_override_that_says_what_the_product_does_is_dropped() {
+    let (_directory, mut editor) = bench();
+    let flags = |editor: &ProjectEditor| editor.project().devices["button"].objects[&0].flags;
+    let switch = |editor: &mut ProjectEditor, on| {
+        let label = "Changed button";
+        editor.edit_device(&id("button"), label, |product| product.set_object_flag(0, ObjectFlag::Read, on))
+    };
+
+    assert!(switch(&mut editor, true).expect("the object has the flag"));
+    assert_eq!(flags(&editor), ObjectFlagOverrides { read: Some(true), ..Default::default() });
+    assert!(!switch(&mut editor, true).expect("the object has the flag"), "it is set already");
+
+    assert!(switch(&mut editor, false).expect("the object has the flag"));
+    assert_eq!(flags(&editor), ObjectFlagOverrides::default());
+
+    for (priority, kept) in [(ObjectPriority::Alarm, Some(ObjectPriority::Alarm)), (ObjectPriority::Low, None)] {
+        editor
+            .edit_device(&id("button"), "Changed button", |product| product.set_object_priority(0, priority))
+            .expect("the object has a priority");
+        assert_eq!(flags(&editor).priority, kept);
+    }
+}
+
+#[test]
+fn a_value_the_product_refuses_changes_nothing() {
+    let (_directory, mut editor) = bench();
+    let mut enter = |level| {
+        editor
+            .edit_device(&id("button"), "Changed button", |product| {
+                product.enter_parameter(LEVEL, ParameterValue::Integer(level))
+            })
+            .expect("the project takes the device")
+    };
+
+    enter(101).expect_err("the product ends at 100");
+    assert!(!enter(60).expect("60 is in range"), "it is the default");
+    assert!(enter(42).expect("42 is in range"));
+
+    editor.undo().expect("undo").expect("one edit");
+    assert_eq!(editor.undo_label(), None, "neither of the others is a step");
 }
