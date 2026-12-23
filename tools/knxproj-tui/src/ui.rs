@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Table, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-use zweidraehte_project::DeviceProgrammingStatus;
+use zweidraehte_project::{DeviceProgrammingStatus, format_serial};
 
 #[cfg(feature = "images")]
 use ratatui_image::{FilterType, Resize, StatefulImage, protocol::StatefulProtocol};
@@ -14,13 +14,13 @@ use ratatui_image::{FilterType, Resize, StatefulImage, protocol::StatefulProtoco
 #[cfg(test)]
 use crate::app::keep_selection_visible;
 use crate::app::{
-    App, ContentItem, DetailField, DeviceOperation, EditMode, Focus, MainTab, ParameterTable, ProgrammingTarget,
-    Recorded, WidgetType,
+    App, ContentItem, DetailField, EditMode, Focus, MainTab, ParameterTable, ProgrammingTarget, Recorded, WidgetType,
 };
 use crate::catalog_view::{CatalogAddField, CatalogDialogMode, ProjectCatalogDialog};
 use crate::project_view::ProjectNavigationTarget;
+use zweidraehte_editor::Prompt;
 use zweidraehte_editor::interface::interface_label;
-use zweidraehte_editor::worker::{DeviceTask, ProgrammingOperation, UnloadScope};
+use zweidraehte_editor::worker::{DeviceTask, OperationRequest, ProgrammingOperation, UnloadScope};
 
 const NON_DEFAULT_BACKGROUND: Color = Color::Rgb(165, 155, 105);
 const SELECTED_NON_DEFAULT_BACKGROUND: Color = Color::Rgb(190, 178, 120);
@@ -121,9 +121,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_messages(frame, app, scroll);
     }
 
-    // The download popup outranks everything.
-    if app.operations().download().is_some() {
-        render_download_popup(frame, app);
+    // The operation popup outranks everything.
+    if app.operation().is_some() {
+        render_operation_popup(frame, app);
     }
 
     // Startup status calculation owns the terminal until the complete view is
@@ -2663,8 +2663,8 @@ fn render_unload_confirmation(frame: &mut Frame, app: &App) {
 
 /// The programming popup: the tasks already done, the one in flight,
 /// and a progress gauge over the whole procedure.
-fn render_download_popup(frame: &mut Frame, app: &mut App) {
-    let Some(download) = app.operations().download() else { return };
+fn render_operation_popup(frame: &mut Frame, app: &mut App) {
+    let (Some(operation), Some(popup_state)) = (app.operation(), app.operation_popup()) else { return };
 
     let popup = programming_popup_area(frame.area());
 
@@ -2674,24 +2674,30 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Clear, popup);
     frame.render_widget(Block::default().style(Style::default().bg(Color::Black)), popup);
 
-    let operation = match download.operation {
-        DeviceOperation::Programming => "Programming",
-        DeviceOperation::Unloading => "Unloading",
-        DeviceOperation::Task(DeviceTask::Compare) => "Comparing",
-        DeviceOperation::Task(DeviceTask::Info) => "Asking",
-        DeviceOperation::Task(DeviceTask::Read) => "Reading",
-        DeviceOperation::Task(DeviceTask::Restart) => "Restarting",
+    let verb = match operation.request() {
+        OperationRequest::Program { .. } => "Programming",
+        OperationRequest::Unload { .. } => "Unloading",
+        OperationRequest::Task { task: DeviceTask::Compare, .. } => "Comparing",
+        OperationRequest::Task { task: DeviceTask::Info, .. } => "Asking",
+        OperationRequest::Task { task: DeviceTask::Read, .. } => "Reading",
+        OperationRequest::Task { task: DeviceTask::Restart, .. } => "Restarting",
     };
 
-    let (border, title) = match (&download.result, download.operation) {
-        (None, _) => (Color::Cyan, format!(" ⚡ {operation} device ")),
+    let (border, title) = match (operation.result(), operation.request()) {
+        (None, _) => (Color::Cyan, format!(" ⚡ {verb} device ")),
         // What a comparison, a device info or a read found is the result
         // itself, and is titled by what it is.
-        (Some(Ok(_)), DeviceOperation::Task(DeviceTask::Compare)) => (Color::Green, " ✔ Comparison ".to_owned()),
-        (Some(Ok(_)), DeviceOperation::Task(DeviceTask::Info)) => (Color::Green, " ✔ Device info ".to_owned()),
-        (Some(Ok(_)), DeviceOperation::Task(DeviceTask::Read)) => (Color::Green, " ✔ Adjusted parameters ".to_owned()),
-        (Some(Ok(_)), _) => (Color::Green, format!(" ✔ {operation} complete ")),
-        (Some(Err(_)), _) => (Color::Red, format!(" ✘ {operation} failed ")),
+        (Some(Ok(_)), OperationRequest::Task { task: DeviceTask::Compare, .. }) => {
+            (Color::Green, " ✔ Comparison ".to_owned())
+        }
+        (Some(Ok(_)), OperationRequest::Task { task: DeviceTask::Info, .. }) => {
+            (Color::Green, " ✔ Device info ".to_owned())
+        }
+        (Some(Ok(_)), OperationRequest::Task { task: DeviceTask::Read, .. }) => {
+            (Color::Green, " ✔ Adjusted parameters ".to_owned())
+        }
+        (Some(Ok(_)), _) => (Color::Green, format!(" ✔ {verb} complete ")),
+        (Some(Err(_)), _) => (Color::Red, format!(" ✘ {verb} failed ")),
     };
 
     let block = Block::default()
@@ -2714,13 +2720,13 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
     // Once finished, the result owns the full task viewport. Keeping history
     // here used to leave exactly one row for the error, which defeated wrapping
     // even if the paragraph itself was configured to wrap.
-    let (_result_scroll, maximum_result_scroll) = if let Some(result) = &download.result {
+    let (_result_scroll, maximum_result_scroll) = if let Some(result) = operation.result() {
         let (message, style) = match result {
-            Ok(summary) => (summary.as_str(), Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-            Err(error) => (error.as_str(), Style::default().fg(Color::Red)),
+            Ok(summary) => (summary, Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+            Err(error) => (error, Style::default().fg(Color::Red)),
         };
 
-        render_download_result(frame, chunks[0], message, style, &download.warnings(), download.result_scroll)
+        render_operation_result(frame, chunks[0], message, style, &operation.warnings(), popup_state.result_scroll)
     } else {
         // While running, retain as many completed tasks as fit above the
         // current task and the optional programming-button prompt.
@@ -2742,63 +2748,59 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
         let red = Style::default().fg(Color::Red);
         let bold = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
 
-        if let Some(assignment) = download.assignment_prompt {
-            say(&mut prompt, "Press the programming button on exactly one device.", yellow);
+        match operation.prompt() {
+            Some(Prompt::Assignment { serial_number, interface }) => {
+                say(&mut prompt, "Press the programming button on exactly one device.", yellow);
 
-            if let Some(serial) = assignment.serial_number {
-                prompt.push(Line::from(vec![
-                    Span::styled("    Known serial: ", Style::default().fg(Color::Gray)),
-                    Span::styled(zweidraehte_project::format_serial(&serial), bold),
-                    Span::styled("  — press s to use it instead", cyan),
-                ]));
-            }
+                if let Some(serial) = serial_number {
+                    prompt.push(Line::from(vec![
+                        Span::styled("    Known serial: ", Style::default().fg(Color::Gray)),
+                        Span::styled(format_serial(serial), bold),
+                        Span::styled("  — press s to use it instead", cyan),
+                    ]));
+                }
 
-            if assignment.interface {
-                say(&mut prompt, "No button on the USB interface? Press i to put it into programming mode.", cyan);
+                if *interface {
+                    let text = "No button on the USB interface? Press i to put it into programming mode.";
+                    say(&mut prompt, text, cyan);
+                }
             }
+            Some(Prompt::AccessKey { device, level }) => {
+                let text = format!("{device} grants only access level {level}; enter its access key (8 hex digits):");
+                say(&mut prompt, &text, yellow);
+                let masked = "*".repeat(popup_state.input.len());
+                prompt.push(Line::from(Span::styled(format!("    Key: {masked}_"), bold)));
+            }
+            Some(Prompt::Certificate { device, serial }) => {
+                let text = format!(
+                    "{device} ({}) answers none of the project's keys; enter its certificate or FDSK:",
+                    format_serial(serial)
+                );
+                say(&mut prompt, &text, yellow);
+                say(&mut prompt, &format!("Certificate: {}_", popup_state.input), bold);
+            }
+            Some(Prompt::Question { device, question }) => {
+                say(&mut prompt, &question.finding(device), yellow);
+
+                // Two ways lead on where the device was found by its serial
+                // number, so the question says which key takes which.
+                let keys = if question.takes_serial_number() {
+                    " y: by its programming button, s: by its serial number."
+                } else {
+                    ""
+                };
+                say(&mut prompt, &format!("{}{keys}", question.text()), bold);
+            }
+            None => {}
         }
 
-        if let Some(key) = &download.access_key_prompt {
-            let text =
-                format!("{} grants only access level {}; enter its access key (8 hex digits):", key.device, key.level);
-            say(&mut prompt, &text, yellow);
-            prompt.push(Line::from(Span::styled(format!("    Key: {}_", "*".repeat(key.input.len())), bold)));
-
-            if let Some(error) = &key.error {
-                say(&mut prompt, error, red);
-            }
-        }
-
-        if let Some(certificate) = &download.certificate_prompt {
-            let text = format!(
-                "{} ({}) answers none of the project's keys; enter its certificate or FDSK:",
-                certificate.device,
-                zweidraehte_project::format_serial(&certificate.serial)
-            );
-            say(&mut prompt, &text, yellow);
-            say(&mut prompt, &format!("Certificate: {}_", certificate.input), bold);
-
-            if let Some(error) = &certificate.error {
-                say(&mut prompt, error, red);
-            }
-        }
-
-        if let Some((device, question)) = &download.question_prompt {
-            say(&mut prompt, &question.finding(device), yellow);
-
-            // Two ways lead on where the device was found by its serial
-            // number, so the question says which key takes which.
-            let keys = if question.takes_serial_number() {
-                " y: by its programming button, s: by its serial number."
-            } else {
-                ""
-            };
-            say(&mut prompt, &format!("{}{keys}", question.text()), bold);
+        if let Some(error) = &popup_state.error {
+            say(&mut prompt, error, red);
         }
 
         let history = task_rows.saturating_sub(1 + prompt.len());
 
-        for label in download.past.iter().rev().take(history).rev() {
+        for label in operation.past().iter().rev().take(history).rev() {
             lines.push(Line::from(vec![
                 Span::styled("  ✔ ", Style::default().fg(Color::Green)),
                 Span::styled(label.clone(), Style::default().fg(Color::Gray)),
@@ -2807,14 +2809,14 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
 
         const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-        if let Some(label) = &download.current {
-            let frame_glyph = SPINNER[download.spinner % SPINNER.len()];
+        if let Some(label) = operation.current() {
+            let frame_glyph = SPINNER[popup_state.spinner % SPINNER.len()];
             let mut spans = vec![
                 Span::styled(format!("  {frame_glyph} "), Style::default().fg(Color::Cyan)),
-                Span::styled(label.clone(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                Span::styled(label.to_owned(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
             ];
 
-            if let Some((done, total)) = download.data {
+            if let Some((done, total)) = operation.data() {
                 spans.push(Span::styled(format!("  {done}/{total} B"), Style::default().fg(Color::Cyan)));
             }
 
@@ -2827,67 +2829,53 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
     };
 
     // The gauge: overall procedure progress, byte-blended.
-    let (index, total) = download.step;
+    let (index, total) = operation.step();
 
-    let label = if download.result.is_some() {
-        "done".to_string()
-    } else if download.access_key_prompt.is_some() {
-        "waiting for the access key…".to_string()
-    } else if download.certificate_prompt.is_some() {
-        "waiting for the certificate…".to_string()
-    } else if download.question_prompt.is_some() {
-        "waiting for a decision…".to_string()
-    } else if download.assignment_prompt.is_some() {
-        "polling programming mode…".to_string()
-    } else if total == 0 {
-        "preparing…".to_string()
-    } else {
-        format!("step {}/{}", index + 1, total)
+    let label = match operation.prompt() {
+        _ if operation.result().is_some() => "done".to_string(),
+        Some(Prompt::AccessKey { .. }) => "waiting for the access key…".to_string(),
+        Some(Prompt::Certificate { .. }) => "waiting for the certificate…".to_string(),
+        Some(Prompt::Question { .. }) => "waiting for a decision…".to_string(),
+        Some(Prompt::Assignment { .. }) => "polling programming mode…".to_string(),
+        None if total == 0 => "preparing…".to_string(),
+        None => format!("step {}/{}", index + 1, total),
     };
 
     let gauge = Gauge::default()
         .gauge_style(Style::default().fg(border).bg(Color::DarkGray).add_modifier(Modifier::BOLD))
-        .percent(app.operations().download_ratio())
+        .percent(operation.percent())
         .label(label);
     frame.render_widget(gauge, chunks[2]);
 
-    let footer = match (&download.result, download.operation) {
-        (None, _) if download.access_key_prompt.is_some() => "Enter: use key (stored for the device) | Esc: decline",
-        (None, _) if download.certificate_prompt.is_some() => {
-            "Enter: use certificate (stored for the device) | Esc: decline"
-        }
-        (None, _) if app.operations().question_takes_serial() => {
-            "y: programming button | s: serial number | n/Esc: decline"
-        }
-        (None, _) if download.question_prompt.is_some() => "y: yes, go on | n/Esc: decline",
-        (None, DeviceOperation::Programming)
-            if download.assignment_prompt.is_some_and(|prompt| prompt.serial_number.is_some() && prompt.interface) =>
-        {
-            "s: use shown serial | i: interface into programming mode | Esc: cancel assignment"
-        }
-        (None, DeviceOperation::Programming)
-            if download.assignment_prompt.is_some_and(|prompt| prompt.serial_number.is_some()) =>
-        {
-            "s: use shown serial | Esc: cancel assignment"
-        }
-        (None, DeviceOperation::Programming) if download.assignment_prompt.is_some_and(|prompt| prompt.interface) => {
-            "i: interface into programming mode | Esc: cancel assignment"
-        }
-        (None, DeviceOperation::Programming) if download.assignment_prompt.is_some() => {
-            "waiting for programming button | Esc: cancel assignment"
-        }
-        (None, DeviceOperation::Programming) => "programming — hands off the keyboard",
-        (None, DeviceOperation::Unloading) => "unloading — hands off the keyboard",
-        (None, DeviceOperation::Task(_)) => "talking to the device — hands off the keyboard",
+    let footer = match (operation.prompt(), operation.request()) {
         // A read that found the device holding other values offers them.
-        (Some(_), _) if app.operations().read_differs() => {
-            "a: take the differing values over | ↑/↓: scroll | Enter/Esc: close"
-        }
-        (Some(_), _) if maximum_result_scroll > 0 && inner.width >= 54 => {
+        _ if operation.read_differs() => "a: take the differing values over | ↑/↓: scroll | Enter/Esc: close",
+        _ if operation.result().is_some() && maximum_result_scroll > 0 && inner.width >= 54 => {
             "↑/↓ PgUp/PgDn Home/End: scroll | Enter/Esc: close"
         }
-        (Some(_), _) if maximum_result_scroll > 0 => "↑↓ PgUp/PgDn · Enter/Esc close",
-        (Some(_), _) => "Enter / Esc: close",
+        _ if operation.result().is_some() && maximum_result_scroll > 0 => "↑↓ PgUp/PgDn · Enter/Esc close",
+        _ if operation.result().is_some() => "Enter / Esc: close",
+        (Some(Prompt::AccessKey { .. }), _) => "Enter: use key (stored for the device) | Esc: decline",
+        (Some(Prompt::Certificate { .. }), _) => "Enter: use certificate (stored for the device) | Esc: decline",
+        (Some(Prompt::Question { .. }), _) if operation.takes_serial_number() => {
+            "y: programming button | s: serial number | n/Esc: decline"
+        }
+        (Some(Prompt::Question { .. }), _) => "y: yes, go on | n/Esc: decline",
+        (Some(Prompt::Assignment { serial_number: Some(_), interface: true }), _) => {
+            "s: use shown serial | i: interface into programming mode | Esc: cancel assignment"
+        }
+        (Some(Prompt::Assignment { serial_number: Some(_), interface: false }), _) => {
+            "s: use shown serial | Esc: cancel assignment"
+        }
+        (Some(Prompt::Assignment { serial_number: None, interface: true }), _) => {
+            "i: interface into programming mode | Esc: cancel assignment"
+        }
+        (Some(Prompt::Assignment { serial_number: None, interface: false }), _) => {
+            "waiting for programming button | Esc: cancel assignment"
+        }
+        (None, OperationRequest::Program { .. }) => "programming — hands off the keyboard",
+        (None, OperationRequest::Unload { .. }) => "unloading — hands off the keyboard",
+        (None, OperationRequest::Task { .. }) => "talking to the device — hands off the keyboard",
     };
 
     frame.render_widget(
@@ -2896,9 +2884,8 @@ fn render_download_popup(frame: &mut Frame, app: &mut App) {
     );
 
     // A resize changes the number of wrapped rows. Persist the clamped value
-    // only after the immutable download borrow has served the whole frame.
-    let _ = download;
-    app.operations_mut().clamp_download_result_scroll(maximum_result_scroll);
+    // only after the immutable borrow has served the whole frame.
+    app.clamp_operation_result_scroll(maximum_result_scroll);
 }
 
 fn render_startup_status_popup(frame: &mut Frame, app: &App) {
@@ -2970,7 +2957,7 @@ fn render_startup_status_popup(frame: &mut Frame, app: &App) {
 /// visible and maximum scroll rows. We wrap into owned lines first so the
 /// upper bound remains stable without relying on Ratatui's unstable line-count
 /// API.
-fn render_download_result(
+fn render_operation_result(
     frame: &mut Frame,
     area: Rect,
     message: &str,
@@ -3458,7 +3445,7 @@ mod layout_tests {
         let mut initial_scroll = (0, 0);
         terminal
             .draw(|frame| {
-                initial_scroll = render_download_result(frame, frame.area(), &message, Style::default(), &[], 0);
+                initial_scroll = render_operation_result(frame, frame.area(), &message, Style::default(), &[], 0);
             })
             .expect("initial result renders");
         let initial = rendered_text(&terminal);
@@ -3471,7 +3458,7 @@ mod layout_tests {
         let mut final_scroll = (0, 0);
         terminal
             .draw(|frame| {
-                final_scroll = render_download_result(frame, frame.area(), &message, Style::default(), &[], u16::MAX);
+                final_scroll = render_operation_result(frame, frame.area(), &message, Style::default(), &[], u16::MAX);
             })
             .expect("scrolled result renders");
         let tail = rendered_text(&terminal);

@@ -17,11 +17,12 @@ use zweidraehte_project::{ProjectStore, project_keyring};
 use crate::error_message;
 
 /// How the interface an operation reaches the bus through is chosen.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum InterfaceSelection {
     /// Searched for when an operation starts, for the devices it reaches:
     /// the device itself where it is a KNXnet/IP interface, else the
     /// project interface nearest to it.
+    #[default]
     Automatic,
     Fixed(BusTarget),
 }

@@ -33,7 +33,7 @@ ordering must not be replaced by a universal sort.
 | `zweidraehte-download` | Provider normalization, profiles, offline builds, refusals, the procedure interpreter and the load and unload tasks over abstract device management |
 | Client `bus` (`download` feature) | `BusDeviceManagement` and `BusNetworkConfiguration`: the load task's services over a `KnxBus` |
 | `zweidraehte-commissioning` | Product acquisition, key resolution, planning, status, batch execution and persisted programming records, over the client's bus |
-| `zweidraehte-editor` | Editing a project with open devices, undo, status calculation and operation workers, for any front end |
+| `zweidraehte-editor` | Editing a project with open devices, undo, status calculation and the queue of operations, for any front end |
 | CLI / TUI | Commands, interaction and presentation over the shared project operations |
 
 The boundaries follow ownership and lifetime. Editable product data belongs to
@@ -349,20 +349,24 @@ The programming status is calculated on a worker thread. The channel it answers
 on belongs to one request: an edit or a newer request drops the receiver, so
 an outdated answer has nowhere to arrive. Before a result is taken over, the
 captured files are checked again, without reparsing products. There is
-deliberately no reuse of unrelated rows across different revisions. An operation
-triggers a whole refresh from its original affected scope, on failure and on
-success.
+deliberately no reuse of unrelated rows across different revisions.
 
-`zweidraehte_editor::worker` runs one operation on the bus on a thread of its
-own and exchanges typed messages and answers with the front end; the library
-operation owns the bus execution.
+`Session` joins the project with the bus. It holds the interface selection and
+credentials, and a queue of operations that run one after the other, each on a
+worker thread that opens the saved project itself. The draft is saved right
+before an operation starts, so a queued one works with the draft of that moment;
+if the save fails, so does the operation. No status is calculated beside an
+operation, because it writes the records the status is compared with. When it
+ends, on failure as on success, the session merges the serial numbers it stored
+and calculates the whole status again. An operation asks the operator by a typed
+`Prompt` and takes typed answers; the library operation owns the bus execution.
 
-In the TUI, `Workspace` is either a product file on its own or an open project
-showing one device. `FormView` holds the parameter pages laid out for the
-terminal, `NavigationState` cursors, focus and presentation preferences, and
-`OperationUi` dialogs and worker progress. `App` coordinates their commands and
-effects across them, such as merging serials after an operation. There is no
-`Deref` chain or mutable product view.
+In the TUI, `Workspace` is either a product file on its own or the session of an
+open project, showing one device. `FormView` holds the parameter pages laid out
+for the terminal, `NavigationState` cursors, focus and presentation preferences,
+and `OperationUi` the dialogs and the popup of the running operation, which
+allows one at a time. `App` coordinates their commands. There is no `Deref`
+chain or mutable product view.
 
 ```mermaid
 flowchart TD
@@ -371,15 +375,16 @@ flowchart TD
     App --> NavigationState
     App --> OperationUi
     subgraph editor[zweidraehte-editor]
+        Session --> ProjectEditor
+        Session --> Operation[Queue of operations]
         ProjectEditor --> ProductEditor
         ProjectEditor --> Status[Status calculation]
-        Worker[Operation worker]
+        Operation --> Worker[Operation worker]
     end
-    Workspace --> ProjectEditor
+    Workspace --> Session
     Workspace -. product file .-> ProductEditor
-    OperationUi --> Worker
-    Worker --> Session[Commissioning operation]
-    Status --> Session2[Commissioning status]
+    Worker --> Execute[Commissioning operation]
+    Status --> Evaluate[Commissioning status]
     UI[Renderer] -. borrowed views .-> App
 ```
 
@@ -401,7 +406,7 @@ phase after an error. `ProjectBatchFailure` retains earlier reports and the
 failing target's report, plus typed state/finalization errors. Each
 `ProjectDeviceReport` names its task, options, resulting state and warnings;
 the batch report also carries successfully persisted serial updates.
-The TUI keeps this typed result alongside its display summary. Serial updates
+An editor `Operation` keeps this typed result alongside its display summary. Serial updates
 use the same project writer and compare the exact opened source before writing.
 
 `ProjectManagementTarget::resolve` merges only identity, Tool Key and FDSK using

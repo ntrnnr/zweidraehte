@@ -1,0 +1,351 @@
+//! An open project together with the bus: the operations on it, one after
+//! the other, and what they reach the bus with.
+//!
+//! An operation works on the saved project and writes its programming
+//! records while it runs. The session therefore saves the draft right
+//! before each operation, calculates no programming status beside one, and
+//! takes over what an operation stored once it is through.
+
+use std::path::PathBuf;
+
+use zweidraehte_client::cli::SecurityArgs;
+use zweidraehte_commissioning::Error as ProjectError;
+use zweidraehte_project::ProjectDeviceId;
+
+use crate::interface::{Credentials, InterfaceSelection, SearchPlan, plan_here};
+use crate::operation::{Operation, OperationId, OperationState, WorkerPoll};
+use crate::worker::{Job, JobTarget, OperationRequest, Worker, WorkerOutcome, spawn};
+use crate::{Error, ProjectEditor, Result, StatusInputs};
+
+#[cfg(test)]
+mod tests;
+
+/// How many finished operations are kept.
+const HISTORY_LIMIT: usize = 100;
+
+/// What a session reaches the bus with.
+#[derive(Clone, Default)]
+pub struct SessionSettings {
+    pub interface: InterfaceSelection,
+    /// The names of the networks to search for interfaces; `None` for
+    /// every one that is up.
+    pub networks: Option<Vec<String>>,
+    /// Master Data for products that bring none.
+    pub master_data: Option<PathBuf>,
+    pub security: SecurityArgs,
+}
+
+/// What [`Session::poll_operations`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OperationPoll {
+    Unchanged,
+    Progress,
+    /// At least one operation is through, and the next one started where
+    /// there was one.
+    Finished,
+}
+
+/// What [`Session::take_over_read`] did with the values of a device.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TakenOver {
+    /// Parameters that have the device's value now.
+    pub taken: usize,
+    /// Parameters the configuration does not show, which were left alone.
+    pub unshown: usize,
+    /// Parameters whose value could not be read.
+    pub unread: usize,
+}
+
+/// A project being edited, and the operations on its devices.
+pub struct Session {
+    editor: ProjectEditor,
+    settings: SessionSettings,
+    /// The finished ones, then the running one, then the queued ones.
+    operations: Vec<Operation>,
+    next_operation: u64,
+    procedure_device: Option<ProjectDeviceId>,
+    /// Starts the worker of an operation; a test puts itself in its place.
+    start_worker: Box<dyn FnMut(Job) -> Worker>,
+}
+
+impl Session {
+    pub fn new(editor: ProjectEditor, settings: SessionSettings) -> Self {
+        Self {
+            editor,
+            settings,
+            operations: Vec::new(),
+            next_operation: 0,
+            procedure_device: None,
+            start_worker: Box::new(spawn),
+        }
+    }
+
+    pub fn editor(&self) -> &ProjectEditor {
+        &self.editor
+    }
+
+    pub fn editor_mut(&mut self) -> &mut ProjectEditor {
+        &mut self.editor
+    }
+
+    pub fn settings(&self) -> &SessionSettings {
+        &self.settings
+    }
+
+    /// Change the settings. An operation that runs already keeps the ones
+    /// it was started with.
+    pub fn settings_mut(&mut self) -> &mut SessionSettings {
+        &mut self.settings
+    }
+
+    /// Where the passwords of secured interfaces come from.
+    pub fn credentials(&self) -> Credentials<'_> {
+        Credentials { security: &self.settings.security, project_path: Some(self.editor.path()) }
+    }
+
+    /// The networks a search for interfaces asks now.
+    pub fn search_plan(&self) -> SearchPlan {
+        plan_here(self.settings.networks.as_deref())
+    }
+
+    /// Save the draft and calculate its programming status.
+    pub fn save(&mut self) -> Result<()> {
+        if self.running().is_some() {
+            return Err(Error::OperationRunning);
+        }
+
+        self.editor.save(Some(&self.settings.security))?;
+        self.refresh_status();
+
+        Ok(())
+    }
+
+    /// Compile the download procedure of `device` with every status
+    /// calculation from now on.
+    pub fn show_procedure_of(&mut self, device: Option<ProjectDeviceId>) {
+        self.procedure_device = device;
+    }
+
+    /// Calculate the programming status of the draft. While an operation
+    /// runs this does nothing: the calculation would find the records
+    /// changed under it, and the end of the operation makes up for it.
+    pub fn refresh_status(&mut self) {
+        if self.running().is_some() {
+            return;
+        }
+
+        let inputs =
+            StatusInputs { security: Some(&self.settings.security), master_data: self.settings.master_data.as_deref() };
+
+        self.editor.refresh_status(inputs, self.procedure_device.as_ref());
+    }
+
+    // ================================================================================
+    // Operations
+    // ================================================================================
+
+    /// The finished operations, oldest first, then the running one, then
+    /// the queued ones in their order.
+    pub fn operations(&self) -> &[Operation] {
+        &self.operations
+    }
+
+    pub fn operation(&self, id: OperationId) -> Option<&Operation> {
+        self.operations.iter().find(|operation| operation.id() == id)
+    }
+
+    pub fn running(&self) -> Option<&Operation> {
+        self.operations.iter().find(|operation| operation.state() == OperationState::Running)
+    }
+
+    /// The running operation, to answer what it asks.
+    pub fn running_mut(&mut self) -> Option<&mut Operation> {
+        self.operations.iter_mut().find(|operation| operation.state() == OperationState::Running)
+    }
+
+    /// Run `request` once the operations before it are through.
+    ///
+    /// The project is saved right before the operation starts, so it works
+    /// with the draft of that moment and not of this one. Where nothing is
+    /// in the way that is now, and a save that fails is returned; a queued
+    /// operation fails with it.
+    pub fn enqueue(&mut self, request: OperationRequest) -> Result<OperationId> {
+        if self.running().is_some() {
+            return Ok(self.add(request));
+        }
+
+        self.editor.save(Some(&self.settings.security))?;
+
+        let id = self.add(request);
+        self.start(self.operations.len() - 1);
+
+        Ok(id)
+    }
+
+    /// Take a queued operation out of the queue, or a finished one off the
+    /// list. A running one stays, and `false` says so.
+    pub fn remove_operation(&mut self, id: OperationId) -> bool {
+        let before = self.operations.len();
+        self.operations.retain(|operation| operation.id() != id || operation.state() == OperationState::Running);
+
+        self.operations.len() != before
+    }
+
+    pub fn clear_finished_operations(&mut self) {
+        self.operations.retain(|operation| operation.state() != OperationState::Finished);
+    }
+
+    fn add(&mut self, request: OperationRequest) -> OperationId {
+        let id = OperationId(self.next_operation);
+        self.next_operation += 1;
+        self.operations.push(Operation::new(id, request));
+
+        id
+    }
+
+    /// Start the operation at `index`, for which the project was saved.
+    fn start(&mut self, index: usize) {
+        let target = match &self.settings.interface {
+            InterfaceSelection::Fixed(target) => JobTarget::Fixed(target.clone()),
+            InterfaceSelection::Automatic => JobTarget::Automatic { networks: self.search_plan().addresses },
+        };
+
+        let worker = (self.start_worker)(Job {
+            request: self.operations[index].request().clone(),
+            project_path: self.editor.path().to_owned(),
+            target,
+            master_data: self.settings.master_data.clone(),
+            security: self.settings.security.clone(),
+        });
+        self.operations[index].start(worker);
+    }
+
+    /// Start the first queued operation that can be. One the project
+    /// cannot be saved for fails, and the next one has its turn.
+    fn start_next(&mut self) {
+        while let Some(index) = self.operations.iter().position(|operation| operation.state() == OperationState::Queued)
+        {
+            match self.editor.save(Some(&self.settings.security)) {
+                Ok(()) => return self.start(index),
+                Err(error) => self.operations[index].finish(Err(format!("saving the project: {error}")), None),
+            }
+        }
+    }
+
+    /// Take what the running operation has sent since the last call, and
+    /// start the next one after it. To be called in the rhythm the front
+    /// end redraws in.
+    pub fn poll_operations(&mut self) -> OperationPoll {
+        let Some(operation) = self.running_mut() else { return OperationPoll::Unchanged };
+
+        let outcome = match operation.poll() {
+            WorkerPoll::Unchanged => return OperationPoll::Unchanged,
+            WorkerPoll::Progress => return OperationPoll::Progress,
+            WorkerPoll::Done(outcome) => outcome,
+        };
+
+        self.complete(outcome);
+        self.start_next();
+
+        // The save before the operation left no status, whether or not the
+        // operation recorded anything. The next operation puts this off.
+        self.refresh_status();
+
+        let finished = self.operations.iter().filter(|operation| operation.state() == OperationState::Finished).count();
+        self.operations.drain(..finished.saturating_sub(HISTORY_LIMIT));
+
+        OperationPoll::Finished
+    }
+
+    fn complete(&mut self, outcome: core::result::Result<WorkerOutcome, String>) {
+        let (result, execution) = match outcome {
+            Ok(outcome) => {
+                let report = match &outcome.execution {
+                    Ok(report) => Some(report),
+                    Err(ProjectError::ProjectBatch(failure)) => Some(&failure.report),
+                    Err(_) => None,
+                };
+
+                // A failed operation can have stored serial numbers, too.
+                let merged =
+                    report.map_or(Ok(()), |report| self.editor.apply_persisted_serial_updates(&report.serial_updates));
+
+                if !outcome.status_scope.is_empty() {
+                    self.editor.invalidate_memory();
+                }
+
+                let result = match &outcome.execution {
+                    Ok(_) => Ok(outcome.summary),
+                    Err(error) => Err(error.to_string()),
+                };
+                let result = match merged {
+                    Ok(()) => result,
+                    Err(error) => Err(format!(
+                        "{}; reflecting persisted serials in the editor: {error}",
+                        result.unwrap_or_else(|error| error)
+                    )),
+                };
+
+                (result, Some(outcome.execution))
+            }
+            Err(error) => (Err(error), None),
+        };
+
+        if let Some(operation) = self.running_mut() {
+            operation.finish(result, execution);
+        }
+    }
+
+    /// Give the parameters of a device the values the read task `id` found
+    /// on it, where they differ from the project's. `None` where `id` is no
+    /// read that found any. The device has to be open.
+    ///
+    /// A value goes to every reference the configuration shows of the
+    /// stored parameter it was read for. All of them together are one edit
+    /// like any other, to be saved or undone.
+    pub fn take_over_read(&mut self, id: OperationId) -> Result<Option<TakenOver>> {
+        let Some(operation) = self.operation(id) else { return Ok(None) };
+        let (Some(read), Some(device)) = (operation.read_parameters(), operation.request().device()) else {
+            return Ok(None);
+        };
+
+        let device = device.clone();
+        let differing: Vec<_> = read
+            .iter()
+            .filter(|parameter| parameter.differs)
+            .filter_map(|parameter| Some((parameter.id.clone(), parameter.value.clone().ok()?)))
+            .collect();
+
+        let mut done = TakenOver {
+            unread: read.iter().filter(|parameter| parameter.value.is_err()).count(),
+            ..TakenOver::default()
+        };
+
+        self.editor.edit_device(&device, format!("Took over values read from {device}"), |product| {
+            for (stored, value) in differing {
+                let references = product.visible_references_of(&stored);
+                if references.is_empty() {
+                    done.unshown += 1;
+
+                    continue;
+                }
+
+                for reference in references {
+                    product.set_parameter(&reference, value.clone());
+                }
+
+                done.taken += 1;
+            }
+        })?;
+
+        Ok(Some(done))
+    }
+
+    /// Let `start` provide the worker of every operation from now on, in
+    /// place of a thread that reaches the bus.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn set_fixture_workers(&mut self, start: impl FnMut(Job) -> Worker + 'static) {
+        self.start_worker = Box::new(start);
+    }
+}

@@ -9,6 +9,7 @@ use zweidraehte_project::ProjectDeviceId;
 use super::ProjectEditor;
 use crate::error_message;
 use crate::status::{StatusCalculation, StatusJob, StatusMessage, spawn};
+use crate::worker::{ProgrammingOperation, ProgrammingScope};
 
 /// What a calculation needs besides the project.
 #[derive(Clone, Copy, Default)]
@@ -143,5 +144,52 @@ impl ProjectEditor {
                 StatusPoll::Failed
             }
         }
+    }
+
+    /// What `operation` would change, as a line for the operator before it
+    /// is started. The parts of a device are named as its status names them.
+    pub fn programming_effect(&self, operation: ProgrammingOperation, scope: &ProgrammingScope) -> String {
+        const UNKNOWN: &str = "Programming status is not available yet";
+
+        match operation {
+            ProgrammingOperation::All => return "Will update: Adr Prg Par Grp Cfg".into(),
+            ProgrammingOperation::Application => return "Will update: Prg Par Grp Cfg".into(),
+            ProgrammingOperation::IndividualAddress => return "Will update: Adr".into(),
+            ProgrammingOperation::OverwriteIndividualAddress => {
+                return "Will update: Adr; secure consumers become Grp-stale".into();
+            }
+            ProgrammingOperation::Partial => {}
+        }
+
+        let devices: Vec<_> = match scope {
+            ProgrammingScope::Device(device) => vec![device],
+            ProgrammingScope::Affected => {
+                self.draft.devices.values().filter(|device| device.active).map(|device| &device.id).collect()
+            }
+        };
+
+        // One unknown device makes the whole answer unknown.
+        let Some(statuses) =
+            devices.into_iter().map(|device| self.programming_status(device)).collect::<Option<Vec<_>>>()
+        else {
+            return UNKNOWN.into();
+        };
+
+        let stale: Vec<_> = [
+            ("Adr", statuses.iter().any(|status| !status.individual_address)),
+            ("Prg", statuses.iter().any(|status| !status.application_program)),
+            ("Par", statuses.iter().any(|status| !status.parameters)),
+            ("Grp", statuses.iter().any(|status| !status.group_communication)),
+            ("Cfg", statuses.iter().any(|status| !status.medium_configuration)),
+        ]
+        .into_iter()
+        .filter_map(|(label, is_stale)| is_stale.then_some(label))
+        .collect();
+
+        if stale.is_empty() {
+            return "No stale project data is currently known".into();
+        }
+
+        format!("Will update stale: {}", stale.join(" "))
     }
 }

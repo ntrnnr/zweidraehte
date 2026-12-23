@@ -1,0 +1,420 @@
+//! An operation on the bus as a front end follows it: waiting, running
+//! with its progress and its questions, or finished with its result.
+
+use std::sync::mpsc::TryRecvError;
+
+use thiserror::Error;
+use zweidraehte_commissioning::{Error as ProjectError, ProjectBatchReport, ReadParameter, Result as ProjectResult};
+use zweidraehte_project::{ProjectDeviceId, format_serial, parse_access_key, parse_fdsk};
+
+use crate::worker::{Answer, DeviceTask, LoadQuestion, OperationRequest, Worker, WorkerMessage, WorkerOutcome};
+
+/// Names an operation of a session for as long as the session lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OperationId(pub(crate) u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OperationState {
+    /// It starts once the ones before it are through.
+    Queued,
+    Running,
+    /// [`Operation::result`] says how it went.
+    Finished,
+}
+
+/// What a running operation waits for the operator to do or say.
+///
+/// Exhaustive by design: an operation nobody answers waits for ever, so a
+/// front end has to show every one of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prompt {
+    /// The programming button has to be pressed on exactly one device.
+    /// [`Operation::decline`] gives up waiting.
+    Assignment {
+        /// The device can be found by this number instead, with
+        /// [`Operation::use_serial_number`].
+        serial_number: Option<[u8; 6]>,
+        /// The USB interface can be put into programming mode instead, with
+        /// [`Operation::switch_interface`]. This is for an interface
+        /// without a programming button.
+        interface: bool,
+    },
+    /// The device refused the stored access key and grants only `level`.
+    /// Answered with [`Operation::enter_access_key`] or declined.
+    AccessKey { device: ProjectDeviceId, level: u8 },
+    /// The device with this serial number answers none of the keys the
+    /// project has for it. Answered with [`Operation::enter_certificate`]
+    /// or declined.
+    Certificate { device: ProjectDeviceId, serial: [u8; 6] },
+    /// Answered with [`Operation::accept`], or declined. Where
+    /// [`LoadQuestion::takes_serial_number`] says so,
+    /// [`Operation::use_serial_number`] is a third answer.
+    Question { device: ProjectDeviceId, question: LoadQuestion },
+}
+
+/// Why something the operator entered is no answer. The operation goes on
+/// waiting for one.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum PromptError {
+    #[error("the operation does not ask for this")]
+    NotAsked,
+
+    #[error("an access key is 8 hex digits")]
+    AccessKey,
+
+    #[error("not a device certificate, nor an FDSK of 32 hex digits")]
+    Certificate,
+
+    #[error("this is the certificate of {}, not of {}", format_serial(.entered), format_serial(.asked))]
+    OtherDevice { entered: [u8; 6], asked: [u8; 6] },
+}
+
+/// One operation of a session.
+pub struct Operation {
+    id: OperationId,
+    request: OperationRequest,
+    /// Present while the operation runs.
+    worker: Option<Worker>,
+    past: Vec<String>,
+    current: Option<String>,
+    step: (usize, usize),
+    data: Option<(u64, u64)>,
+    prompt: Option<Prompt>,
+    result: Option<Result<String, String>>,
+    execution: Option<ProjectResult<ProjectBatchReport>>,
+}
+
+/// What [`Operation::poll`] found.
+pub(crate) enum WorkerPoll {
+    Unchanged,
+    Progress,
+    /// The worker is through; [`Operation::finish`] has still to be called.
+    Done(Result<WorkerOutcome, String>),
+}
+
+impl Operation {
+    pub(crate) fn new(id: OperationId, request: OperationRequest) -> Self {
+        Self {
+            id,
+            request,
+            worker: None,
+            past: Vec::new(),
+            current: None,
+            step: (0, 0),
+            data: None,
+            prompt: None,
+            result: None,
+            execution: None,
+        }
+    }
+
+    pub fn id(&self) -> OperationId {
+        self.id
+    }
+
+    pub fn request(&self) -> &OperationRequest {
+        &self.request
+    }
+
+    pub fn state(&self) -> OperationState {
+        match (&self.result, &self.worker) {
+            (Some(_), _) => OperationState::Finished,
+            (None, Some(_)) => OperationState::Running,
+            (None, None) => OperationState::Queued,
+        }
+    }
+
+    // ================================================================================
+    // Progress
+    // ================================================================================
+
+    /// What is done, oldest first.
+    pub fn past(&self) -> &[String] {
+        &self.past
+    }
+
+    /// What is being done.
+    pub fn current(&self) -> Option<&str> {
+        self.current.as_deref()
+    }
+
+    /// How many controls of the load procedure are done, out of how many;
+    /// `(0, 0)` while there is no procedure yet.
+    pub fn step(&self) -> (usize, usize) {
+        self.step
+    }
+
+    /// Octets done and in total within the current step, where it has any.
+    pub fn data(&self) -> Option<(u64, u64)> {
+        self.data
+    }
+
+    /// How far the operation is, in percent.
+    pub fn percent(&self) -> u16 {
+        if self.result.is_some() {
+            return 100;
+        }
+
+        let (done, total) = self.step;
+        if total == 0 {
+            return 0;
+        }
+
+        let within = self.data.map_or(0.0, |(done, all)| if all == 0 { 0.0 } else { done as f64 / all as f64 });
+
+        (((done as f64 + within) / total as f64) * 100.0).clamp(0.0, 100.0) as u16
+    }
+
+    // ================================================================================
+    // Result
+    // ================================================================================
+
+    /// What the operation did, or why it failed; `None` until then.
+    pub fn result(&self) -> Option<Result<&str, &str>> {
+        self.result.as_ref().map(|result| result.as_deref().map_err(String::as_str))
+    }
+
+    /// The reports behind [`Self::result`]. `None` also for an operation
+    /// that failed before it had a plan.
+    pub fn execution(&self) -> Option<&ProjectResult<ProjectBatchReport>> {
+        self.execution.as_ref()
+    }
+
+    /// What the operation did against the wishes of the project on each
+    /// device it reached, one line per warning. A device programmed before
+    /// the one that failed keeps its warnings.
+    pub fn warnings(&self) -> Vec<String> {
+        let report = match &self.execution {
+            Some(Ok(report)) => report,
+            Some(Err(ProjectError::ProjectBatch(failure))) => &failure.report,
+            _ => return Vec::new(),
+        };
+
+        report
+            .devices
+            .iter()
+            .flat_map(|device| device.warnings.iter().map(move |warning| format!("{}: {warning}", device.id)))
+            .collect()
+    }
+
+    /// What a finished read task read from its device. `None` for any
+    /// other operation, and for a read that failed.
+    pub fn read_parameters(&self) -> Option<&[ReadParameter]> {
+        if !matches!(self.request, OperationRequest::Task { task: DeviceTask::Read, .. }) {
+            return None;
+        }
+
+        self.execution.as_ref()?.as_ref().ok()?.devices.first()?.adjusted.as_deref()
+    }
+
+    /// Whether the device holds a value the project does not, which
+    /// [`Session::take_over_read`](crate::Session::take_over_read) would
+    /// change.
+    pub fn read_differs(&self) -> bool {
+        self.read_parameters()
+            .is_some_and(|read| read.iter().any(|parameter| parameter.differs && parameter.value.is_ok()))
+    }
+
+    // ================================================================================
+    // Answers
+    // ================================================================================
+
+    pub fn prompt(&self) -> Option<&Prompt> {
+        self.prompt.as_ref()
+    }
+
+    /// Whether the prompt can be answered with the device's serial number.
+    pub fn takes_serial_number(&self) -> bool {
+        match &self.prompt {
+            Some(Prompt::Assignment { serial_number, .. }) => serial_number.is_some(),
+            Some(Prompt::Question { question, .. }) => question.takes_serial_number(),
+            Some(Prompt::AccessKey { .. } | Prompt::Certificate { .. }) | None => false,
+        }
+    }
+
+    /// Find the device by its serial number instead of its programming
+    /// button.
+    pub fn use_serial_number(&mut self) -> Result<(), PromptError> {
+        let progress = match &self.prompt {
+            Some(Prompt::Assignment { serial_number: Some(serial), .. }) => {
+                format!("Selecting device by serial {}", format_serial(serial))
+            }
+            Some(Prompt::Question { device, question }) if question.takes_serial_number() => {
+                format!("{}, by its serial number", question.accepted(device))
+            }
+            _ => return Err(PromptError::NotAsked),
+        };
+
+        self.answer(Answer::UseSerialNumber, Some(progress));
+
+        Ok(())
+    }
+
+    /// Put the USB interface into programming mode, which makes it the
+    /// device that is given the address. The prompt stays: the wait goes on
+    /// until the interface is found.
+    pub fn switch_interface(&mut self) -> Result<(), PromptError> {
+        let Some(Prompt::Assignment { interface, .. }) = &mut self.prompt else { return Err(PromptError::NotAsked) };
+
+        if !std::mem::take(interface) {
+            return Err(PromptError::NotAsked);
+        }
+
+        let waiting = self.prompt.take();
+        self.answer(Answer::SwitchInterface, Some("Putting the USB interface into programming mode".into()));
+        self.prompt = waiting;
+
+        Ok(())
+    }
+
+    /// Answer with an access key of 8 hex digits.
+    pub fn enter_access_key(&mut self, input: &str) -> Result<(), PromptError> {
+        let Some(Prompt::AccessKey { device, .. }) = &self.prompt else { return Err(PromptError::NotAsked) };
+
+        let key = parse_access_key(input).map_err(|_| PromptError::AccessKey)?;
+        let progress = format!("{device}: authorizing with the entered access key");
+        self.answer(Answer::AccessKey(Some(key)), Some(progress));
+
+        Ok(())
+    }
+
+    /// Answer with the certificate on the device's label, or with its FDSK
+    /// as 32 hex digits.
+    pub fn enter_certificate(&mut self, input: &str) -> Result<(), PromptError> {
+        let Some(Prompt::Certificate { device, serial }) = &self.prompt else { return Err(PromptError::NotAsked) };
+
+        let decoded = parse_fdsk(input).map_err(|_| PromptError::Certificate)?;
+
+        // A certificate names its device. A bare FDSK names none and
+        // proves itself by opening the device or not.
+        if let Some(entered) = decoded.serial.filter(|entered| entered != serial) {
+            return Err(PromptError::OtherDevice { entered, asked: *serial });
+        }
+
+        let progress = format!("{device}: opening with the entered certificate");
+        self.answer(Answer::Certificate(Some(*decoded.key())), Some(progress));
+
+        Ok(())
+    }
+
+    /// Say yes to a question.
+    pub fn accept(&mut self) -> Result<(), PromptError> {
+        let Some(Prompt::Question { device, question }) = &self.prompt else { return Err(PromptError::NotAsked) };
+
+        let progress = question.accepted(device);
+        self.answer(Answer::Answer(true), Some(progress));
+
+        Ok(())
+    }
+
+    /// Do without what the prompt asks for. That ends the load of the
+    /// device.
+    pub fn decline(&mut self) -> Result<(), PromptError> {
+        let (answer, progress) = match &self.prompt {
+            Some(Prompt::Assignment { .. }) => (Answer::Cancel, Some("Cancelling individual-address assignment")),
+            Some(Prompt::AccessKey { .. }) => (Answer::AccessKey(None), None),
+            Some(Prompt::Certificate { .. }) => (Answer::Certificate(None), None),
+            Some(Prompt::Question { .. }) => (Answer::Answer(false), None),
+            None => return Err(PromptError::NotAsked),
+        };
+
+        self.answer(answer, progress.map(str::to_owned));
+
+        Ok(())
+    }
+
+    /// Answer the prompt, which is over with that. A worker that is gone
+    /// needs no answer, and the next poll finds out about it.
+    fn answer(&mut self, answer: Answer, progress: Option<String>) {
+        self.prompt = None;
+
+        if let Some(worker) = &self.worker
+            && worker.answers.send(answer).is_ok()
+            && progress.is_some()
+        {
+            self.current = progress;
+        }
+    }
+
+    // ================================================================================
+    // Running
+    // ================================================================================
+
+    pub(crate) fn start(&mut self, worker: Worker) {
+        self.worker = Some(worker);
+    }
+
+    /// Take what the worker has sent since the last call.
+    pub(crate) fn poll(&mut self) -> WorkerPoll {
+        let mut poll = WorkerPoll::Unchanged;
+
+        loop {
+            let Some(worker) = &self.worker else { return poll };
+
+            match worker.messages.try_recv() {
+                Ok(WorkerMessage::Done(outcome)) => return WorkerPoll::Done(outcome),
+                Ok(message) => {
+                    self.take(message);
+                    poll = WorkerPoll::Progress;
+                }
+                Err(TryRecvError::Empty) => return poll,
+                // A worker that died says so instead of running for ever.
+                Err(TryRecvError::Disconnected) => {
+                    return WorkerPoll::Done(Err("the operation stopped without a result".into()));
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, message: WorkerMessage) {
+        match message {
+            WorkerMessage::Task(label, done, total) => {
+                // The device was found, so the wait for its button is over.
+                // The other prompts end with their answer.
+                if matches!(self.prompt, Some(Prompt::Assignment { .. })) {
+                    self.prompt = None;
+                }
+
+                self.advance(Some(label));
+                self.step = (done, total);
+                self.data = None;
+            }
+            WorkerMessage::Data(done, total) => self.data = Some((done, total)),
+            WorkerMessage::AwaitingProgrammingMode { serial_number, interface } => {
+                self.advance(Some("Waiting for one device in physical programming mode".into()));
+                self.step = (0, 0);
+                self.data = None;
+                self.prompt = Some(Prompt::Assignment { serial_number, interface });
+            }
+            WorkerMessage::AccessKeyRequest { device, level } => {
+                self.prompt = Some(Prompt::AccessKey { device, level });
+            }
+            WorkerMessage::CertificateRequest { device, serial } => {
+                self.prompt = Some(Prompt::Certificate { device, serial });
+            }
+            WorkerMessage::Question { device, question } => {
+                self.prompt = Some(Prompt::Question { device, question });
+            }
+            WorkerMessage::Done(_) => unreachable!("the caller handles the last message"),
+        }
+    }
+
+    /// Go on to `next`; what was being done is done.
+    fn advance(&mut self, next: Option<String>) {
+        self.past.extend(std::mem::replace(&mut self.current, next));
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        result: Result<String, String>,
+        execution: Option<ProjectResult<ProjectBatchReport>>,
+    ) {
+        self.worker = None;
+        self.prompt = None;
+        self.advance(None);
+        self.result = Some(result);
+        self.execution = execution;
+    }
+}

@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use zweidraehte_editor::{PreparedProduct, ProductEditor, ProductView, ProjectEditor, Result};
+use zweidraehte_editor::{PreparedProduct, ProductEditor, ProductView, ProjectEditor, Result, Session};
 use zweidraehte_project::{AuthoredProject, ProjectDeviceId};
 
 use crate::project_view::{ProjectNavigation, ProjectNavigationTarget};
@@ -11,7 +11,7 @@ use crate::project_view::{ProjectNavigation, ProjectNavigationTarget};
 /// A project of which the terminal shows one device at a time, so only
 /// that one is open.
 pub(super) struct OpenProject {
-    pub(super) editor: ProjectEditor,
+    pub(super) session: Session,
     pub(super) navigation: ProjectNavigation,
 }
 
@@ -23,10 +23,11 @@ pub(super) enum Workspace {
 }
 
 impl OpenProject {
-    pub(super) fn new(editor: ProjectEditor, device: ProjectDeviceId) -> Self {
-        let navigation = ProjectNavigation::from_project(editor.project(), device);
+    pub(super) fn new(mut session: Session, device: ProjectDeviceId) -> Self {
+        session.show_procedure_of(Some(device.clone()));
+        let navigation = ProjectNavigation::from_project(session.editor().project(), device);
 
-        Self { editor, navigation }
+        Self { session, navigation }
     }
 
     /// The device shown.
@@ -36,14 +37,15 @@ impl OpenProject {
 
     /// Show `device` instead of the one shown now.
     pub(super) fn show(&mut self, device: &ProjectDeviceId, product: PreparedProduct) -> Result<()> {
-        self.editor.open_device(device, product)?;
+        let editor = self.session.editor_mut();
+        editor.open_device(device, product)?;
 
-        let previous = self.device().clone();
-        if previous != *device {
-            self.editor.close_device(&previous);
+        if self.navigation.active_device != *device {
+            editor.close_device(&self.navigation.active_device);
         }
 
-        self.navigation = ProjectNavigation::from_project(self.editor.project(), device.clone());
+        self.navigation = ProjectNavigation::from_project(editor.project(), device.clone());
+        self.session.show_procedure_of(Some(device.clone()));
 
         Ok(())
     }
@@ -52,7 +54,7 @@ impl OpenProject {
     /// where it is still there.
     pub(super) fn refresh_navigation(&mut self) {
         let selected = self.navigation.selected_target().cloned();
-        self.navigation = ProjectNavigation::from_project(self.editor.project(), self.device().clone());
+        self.navigation = ProjectNavigation::from_project(self.session.editor().project(), self.device().clone());
 
         if let Some(selected) = selected {
             self.navigation.select(&selected);
@@ -64,7 +66,9 @@ impl Workspace {
     pub(super) fn product(&self) -> &ProductEditor {
         match self {
             Self::Product(product) => product,
-            Self::Project(open) => open.editor.device(open.device()).expect("the device shown is the open one"),
+            Self::Project(open) => {
+                open.session.editor().device(open.device()).expect("the device shown is the open one")
+            }
         }
     }
 
@@ -86,12 +90,20 @@ impl Workspace {
         }
     }
 
+    pub(super) fn session(&self) -> Option<&Session> {
+        self.open_project().map(|open| &open.session)
+    }
+
+    pub(super) fn session_mut(&mut self) -> Option<&mut Session> {
+        self.open_project_mut().map(|open| &mut open.session)
+    }
+
     pub(super) fn editor(&self) -> Option<&ProjectEditor> {
-        self.open_project().map(|open| &open.editor)
+        self.open_project().map(|open| open.session.editor())
     }
 
     pub(super) fn editor_mut(&mut self) -> Option<&mut ProjectEditor> {
-        self.open_project_mut().map(|open| &mut open.editor)
+        self.open_project_mut().map(|open| open.session.editor_mut())
     }
 
     /// The project with its unsaved edits.
@@ -126,7 +138,7 @@ impl Workspace {
             Self::Product(product) => Ok(edit(product)),
             Self::Project(open) => {
                 let device = open.device().clone();
-                let result = open.editor.edit_device(&device, format!("Changed {device}"), edit)?;
+                let result = open.session.editor_mut().edit_device(&device, format!("Changed {device}"), edit)?;
                 open.refresh_navigation();
 
                 Ok(result)
@@ -137,14 +149,14 @@ impl Workspace {
     pub(super) fn ensure_com_objects(&mut self) -> bool {
         match self {
             Self::Product(product) => product.ensure_com_objects(),
-            Self::Project(open) => open.editor.ensure_com_objects(&open.navigation.active_device),
+            Self::Project(open) => open.session.editor_mut().ensure_com_objects(&open.navigation.active_device),
         }
     }
 
     pub(super) fn ensure_memory(&mut self) -> bool {
         match self {
             Self::Product(product) => product.ensure_memory(None),
-            Self::Project(open) => open.editor.ensure_memory(&open.navigation.active_device),
+            Self::Project(open) => open.session.editor_mut().ensure_memory(&open.navigation.active_device),
         }
     }
 }

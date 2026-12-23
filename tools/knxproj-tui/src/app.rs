@@ -1,24 +1,21 @@
 //! Application coordinator: explicit product, project, navigation and operation owners.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use zweidraehte_client::{BusTarget, IndividualAddress};
-use zweidraehte_commissioning::Error as ProjectError;
 use zweidraehte_editor::catalog::CatalogPlacement;
 use zweidraehte_editor::interface::{
-    Credentials, InterfaceError, InterfaceSelection, SearchPlan, direct_target_for, plan_here, spawn_search,
-    target_for, target_label,
+    InterfaceError, InterfaceSelection, SearchPlan, direct_target_for, spawn_search, target_for, target_label,
 };
-use zweidraehte_editor::project::{SerialUpdates, StatusInputs, StatusPoll};
 use zweidraehte_editor::status::StatusCalculation;
 use zweidraehte_editor::topology::TopologyAction;
-use zweidraehte_editor::worker::{
-    DeviceTask, Job, JobTarget, OperationRequest, ProgrammingOperation, ProgrammingScope, UnloadScope, spawn,
+use zweidraehte_editor::worker::{DeviceTask, OperationRequest, ProgrammingOperation, ProgrammingScope, UnloadScope};
+use zweidraehte_editor::{
+    PreparedProduct, ProductEditor, ProductView, ProjectEditor, Session, StatusPoll, error_message,
 };
-use zweidraehte_editor::{PreparedProduct, ProductEditor, ProductView, ProjectEditor, error_message};
 use zweidraehte_ets_files::archive::{PackageCatalogIndex, PackageCatalogSelector};
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
@@ -41,10 +38,7 @@ pub use form::{
     ContentItem, FormView, NodeType, ParameterTable, ParameterTableCell, ParameterTableColumn, ParameterTableRow,
     TreeBuilderVisitor, TreeNode, VisibleNodeType, VisibleTreeNode, WidgetType,
 };
-pub use operations::{
-    AssignmentPrompt, DeviceOperation, DownloadContext, DownloadUi, InterfaceMenu, OperationUi, ProgrammingDialog,
-    ProgrammingTarget,
-};
+pub use operations::{InterfaceMenu, OperationPopup, OperationUi, ProgrammingDialog, ProgrammingTarget};
 #[cfg(feature = "images")]
 use pictures::Pictures;
 pub use topology::TopologyDeletion;
@@ -498,15 +492,20 @@ impl App {
         Self::for_workspace(Workspace::Product(Box::new(ProductEditor::new(product))))
     }
 
-    /// Show `device` of a project, which is open in `editor`.
-    pub fn for_project(editor: ProjectEditor, device: ProjectDeviceId) -> Self {
-        let mut app = Self::for_workspace(Workspace::Project(Box::new(OpenProject::new(editor, device))));
+    /// Show `device` of a project, which is open in `session`.
+    pub fn for_project(session: Session, device: ProjectDeviceId) -> Self {
+        let mut app = Self::for_workspace(Workspace::Project(Box::new(OpenProject::new(session, device))));
         app.navigation.focus = Focus::Project;
 
         match app.workspace.project_path().map(TuiPreferences::load) {
             Some(Ok(Some(preferences))) => app.navigation.tui_preferences = preferences,
             Some(Err(error)) => app.set_status_message(format!("Cannot load TUI preferences: {error}")),
             Some(Ok(None)) | None => {}
+        }
+
+        let networks = app.navigation.tui_preferences.search_networks.clone();
+        if let Some(session) = app.workspace.session_mut() {
+            session.settings_mut().networks = networks;
         }
 
         app
@@ -568,37 +567,19 @@ impl App {
         app
     }
 
-    fn start_startup_status_refresh(&mut self) {
-        let context = self.operations.download_context.as_ref();
-        let inputs = StatusInputs {
-            security: context.map(|context| &context.security),
-            master_data: context.and_then(|context| context.master_data.as_deref()),
-        };
-
-        if let Some(open) = self.workspace.open_project_mut() {
-            let device = open.device().clone();
-            open.editor.refresh_status(inputs, Some(&device));
+    /// Calculate the programming status of every device.
+    pub fn refresh_status(&mut self) {
+        if let Some(session) = self.workspace.session_mut() {
+            session.refresh_status();
         }
     }
 
     fn save_project(&mut self) -> Result<(), String> {
-        self.save_project_for_operation()?;
-        self.start_startup_status_refresh();
-
-        Ok(())
-    }
-
-    /// Save before a device operation. No status is calculated now: the
-    /// operation writes the project state while it runs, so a calculation
-    /// started beside it would find its inputs changed under it. The
-    /// operation's completion calculates the status instead.
-    fn save_project_for_operation(&mut self) -> Result<(), String> {
-        let security = self.operations.download_context.as_ref().map(|context| &context.security);
         let open = self.workspace.open_project_mut().ok_or(
             "standalone product files are editor-only; import the .knxprod into a project and add its CatalogItem",
         )?;
 
-        open.editor.save(security).map_err(|error| error.to_string())?;
+        open.session.save().map_err(|error| error.to_string())?;
         open.refresh_navigation();
 
         self.persist_tui_preferences()
@@ -635,11 +616,6 @@ impl App {
         }
 
         poll != StatusPoll::Unchanged
-    }
-
-    pub fn set_download_context(&mut self, context: DownloadContext) {
-        self.operations.download_context = Some(context);
-        self.start_startup_status_refresh();
     }
 
     #[cfg(feature = "images")]
@@ -682,25 +658,26 @@ impl App {
         let result = self.workspace.edit(edit);
 
         if self.workspace.product().revision() != before {
-            // Visibility may have changed.
-            self.rebuild_tree();
-            self.rebuild_content();
+            self.product_edited();
         }
 
         match result {
-            Ok(result) => {
-                if self.workspace.product().revision() != before {
-                    self.start_startup_status_refresh();
-                }
-
-                Some(result)
-            }
+            Ok(result) => Some(result),
             Err(error) => {
                 self.set_status_message(format!("Cannot change the device: {error}"));
 
                 None
             }
         }
+    }
+
+    /// The product shown is another one than before an edit. An edit that
+    /// was refused counts as well: the product was put back.
+    fn product_edited(&mut self) {
+        // Visibility may have changed.
+        self.rebuild_tree();
+        self.rebuild_content();
+        self.refresh_status();
     }
 
     fn set_parameter(&mut self, param_id: &str, value: ParameterValue) -> bool {
@@ -721,7 +698,7 @@ impl App {
     }
 
     pub fn master_data_override(&self) -> Option<&Path> {
-        self.operations.download_context.as_ref().and_then(|context| context.master_data.as_deref())
+        self.workspace.session()?.settings().master_data.as_deref()
     }
 
     pub fn pane_layout(&self) -> PaneLayout {
@@ -1766,7 +1743,7 @@ impl App {
                 let net = net.clone();
                 let name = buffer.clone();
                 let Some(open) = self.workspace.open_project_mut() else { return };
-                let result = open.editor.rename_net(&net, &name);
+                let result = open.session.editor_mut().rename_net(&net, &name);
                 open.refresh_navigation();
 
                 if let Err(error) = result {
@@ -1774,7 +1751,7 @@ impl App {
                 } else {
                     self.navigation.edit_mode = EditMode::None;
                     self.navigation.status_message = Some(format!("Renamed {net}; press e to save"));
-                    self.start_startup_status_refresh();
+                    self.refresh_status();
                 }
             }
             EditMode::GroupAddressInput { object_number, buffer } => {
@@ -1941,7 +1918,7 @@ impl App {
 
         let result = match &mut self.workspace {
             Workspace::Product(product) => product.switch_language(next.as_deref()).map(|_| ()),
-            Workspace::Project(open) => open.editor.set_language(next.as_deref()),
+            Workspace::Project(open) => open.session.editor_mut().set_language(next.as_deref()),
         };
 
         if let Err(error) = result {
@@ -1954,7 +1931,7 @@ impl App {
         self.rebuild_content();
         self.navigation.selected_content_idx =
             self.navigation.selected_content_idx.min(self.form.content_items.len().saturating_sub(1));
-        self.start_startup_status_refresh();
+        self.refresh_status();
 
         self.navigation.status_message = Some(match &self.workspace.view().language {
             Some(language) => format!("Language: {language}"),
@@ -2015,7 +1992,13 @@ impl App {
         project.open_device(&device, product).map_err(|error| error_message(&error))?;
 
         let done = format!("Reloaded {}", project.path().display());
-        self.workspace = Workspace::Project(Box::new(OpenProject::new(project, device)));
+
+        if let Some(open) = self.workspace.open_project_mut() {
+            open.session.editor_mut().replace(project);
+            open.navigation = ProjectNavigation::from_project(open.session.editor().project(), device.clone());
+            open.session.show_procedure_of(Some(device));
+        }
+
         self.device_shown();
 
         Ok(done)
@@ -2050,7 +2033,7 @@ impl App {
 
             return;
         };
-        let project = open.editor.project();
+        let project = open.session.editor().project();
         let Some(catalog) = self.navigation.package_catalog.clone() else {
             self.navigation.status_message = Some("The project package catalog is unavailable".into());
 
@@ -2212,7 +2195,7 @@ impl App {
 
         self.rebuild_tree();
         self.rebuild_content();
-        self.start_startup_status_refresh();
+        self.refresh_status();
 
         if let Some(device) = self.workspace.device() {
             self.navigation.status_message = Some(format!("Opened project device {device}"));
@@ -2251,7 +2234,7 @@ impl App {
 
         let message = match editor.toggle_assumed_entry_width(&device) {
             Ok(Some(size)) => {
-                self.start_startup_status_refresh();
+                self.refresh_status();
 
                 format!("{device}: assuming {size}-octet association rows until the device says")
             }
@@ -2323,7 +2306,7 @@ impl App {
                 match ProjectKeyEditor::load(project) {
                     Ok(editor) => {
                         self.navigation.key_editor = Some(editor);
-                        self.start_startup_status_refresh();
+                        self.refresh_status();
                         self.navigation.status_message = Some("Key persisted".into());
                     }
                     Err(error) => self.navigation.status_message = Some(format!("Key editor refresh failed: {error}")),
@@ -2371,7 +2354,7 @@ impl App {
             return;
         };
 
-        let project = open.editor.project();
+        let project = open.session.editor().project();
         let primary = project.devices[open.device()]
             .objects
             .get(&row.number)
@@ -2391,12 +2374,12 @@ impl App {
         };
 
         let Some(open) = self.workspace.open_project_mut() else { return };
-        let result = open.editor.set_net_security(&net, next);
+        let result = open.session.editor_mut().set_net_security(&net, next);
         open.refresh_navigation();
 
         match result {
             Ok(()) => {
-                self.start_startup_status_refresh();
+                self.refresh_status();
                 self.set_status_message(format!("Net {net} security: {next:?}"));
             }
             Err(error) => self.set_status_message(format!("Cannot change the security of {net}: {error}")),
@@ -2450,13 +2433,13 @@ impl App {
         self.set_status_message(message);
     }
 
-    /// Open the ETS-style programming selector without touching the bus.
+    /// Open the programming selector without touching the bus.
     pub fn open_programming_dialog(&mut self) {
-        if self.operations.download().is_some_and(|download| download.result.is_none()) {
+        if self.operation_running() {
             return;
         }
 
-        if self.operations.download_context.is_none() {
+        if self.workspace.session().is_none() {
             self.navigation.status_message = Some("No project is open to program".into());
 
             return;
@@ -2465,7 +2448,7 @@ impl App {
         let desired_address = self
             .workspace
             .open_project()
-            .map(|open| open.editor.project().devices[open.device()].address.to_string())
+            .map(|open| open.session.editor().project().devices[open.device()].address.to_string())
             .unwrap_or_else(|| "not saved".into());
 
         self.operations.programming_dialog = Some(ProgrammingDialog {
@@ -2595,74 +2578,22 @@ impl App {
 
     pub fn programming_effect_summary(&self) -> Option<String> {
         let dialog = self.operations.programming_dialog.as_ref()?;
-
-        let fixed = match dialog.operation {
-            ProgrammingOperation::All => Some("Adr Prg Par Grp Cfg"),
-            ProgrammingOperation::IndividualAddress => Some("Adr"),
-            ProgrammingOperation::OverwriteIndividualAddress => {
-                return Some("Will update: Adr; secure consumers become Grp-stale".into());
-            }
-            ProgrammingOperation::Application => Some("Prg Par Grp Cfg"),
-            ProgrammingOperation::Partial => None,
-        };
-        if let Some(fixed) = fixed {
-            return Some(format!("Will update: {fixed}"));
-        }
-
-        let unknown = "Programming status is not available yet";
-
-        let statuses: Vec<_> = match dialog.target {
-            ProgrammingTarget::Selected => {
-                let Some(status) = self.workspace.device().and_then(|device| self.project_programming_status(device))
-                else {
-                    return Some(unknown.into());
-                };
-
-                vec![status]
-            }
-            ProgrammingTarget::Affected => {
-                let Some(project) = self.workspace.project() else {
-                    return Some(unknown.into());
-                };
-                let Some(statuses) = project
-                    .devices
-                    .values()
-                    .filter(|device| device.active)
-                    .map(|device| self.project_programming_status(&device.id))
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    return Some(unknown.into());
-                };
-
-                statuses.into_iter().filter(|status| !status.is_complete()).collect()
-            }
+        let open = self.workspace.open_project()?;
+        let scope = match dialog.target {
+            ProgrammingTarget::Selected => ProgrammingScope::Device(open.device().clone()),
+            ProgrammingTarget::Affected => ProgrammingScope::Affected,
         };
 
-        if statuses.is_empty() {
-            return Some("No stale project data is currently known".into());
-        }
-
-        let stale = [
-            ("Adr", statuses.iter().any(|status| !status.individual_address)),
-            ("Prg", statuses.iter().any(|status| !status.application_program)),
-            ("Par", statuses.iter().any(|status| !status.parameters)),
-            ("Grp", statuses.iter().any(|status| !status.group_communication)),
-            ("Cfg", statuses.iter().any(|status| !status.medium_configuration)),
-        ]
-        .into_iter()
-        .filter_map(|(label, is_stale)| is_stale.then_some(label))
-        .collect::<Vec<_>>();
-
-        Some(format!("Will update stale: {}", stale.join(" ")))
+        Some(open.session.editor().programming_effect(dialog.operation, &scope))
     }
 
     /// Open the destructive unload selector without changing the device.
     pub fn open_unload_confirmation(&mut self) {
-        if self.operations.download().is_some_and(|download| download.result.is_none()) {
+        if self.operation_running() {
             return;
         }
 
-        if self.operations.download_context.is_none() {
+        if self.workspace.session().is_none() {
             self.navigation.status_message = Some("No project is open to unload a device of".into());
 
             return;
@@ -2681,37 +2612,22 @@ impl App {
     /// reaches a bus: the search asks the local network which KNXnet/IP
     /// servers are there and lists the machine's KNX USB interfaces.
     pub fn open_interface_menu(&mut self) {
-        if self.operations.download().is_some_and(|download| download.result.is_none()) {
+        if self.operation_running() {
             return;
         }
 
-        if self.operations.download_context.is_none() {
+        let Some(session) = self.workspace.session() else {
             self.navigation.status_message = Some("No project is open to choose an interface for".into());
 
             return;
-        }
+        };
 
-        let mut plan = self.search_plan();
+        let mut plan: SearchPlan = session.search_plan();
         if plan.addresses.is_empty() && self.navigation.tui_preferences.search_networks.is_some() {
             plan.notes.push("n chooses the networks".into());
         }
 
         self.operations.set_interface_menu(InterfaceMenu::new(spawn_search(plan)));
-    }
-
-    /// The networks a search asks, with notes on those left out: the ones
-    /// the project chose, or every one that is up.
-    fn search_plan(&self) -> SearchPlan {
-        plan_here(self.navigation.tui_preferences.search_networks.as_deref())
-    }
-
-    /// What a task reaches the bus through: the chosen interface, or for
-    /// automatic selection the networks its search asks.
-    fn job_target(&self) -> Option<JobTarget> {
-        match &self.operations.download_context.as_ref()?.target {
-            InterfaceSelection::Fixed(target) => Some(JobTarget::Fixed(target.clone())),
-            InterfaceSelection::Automatic => Some(JobTarget::Automatic { networks: self.search_plan().addresses }),
-        }
     }
 
     /// `n` in the chooser: the dialog of the networks to search.
@@ -2744,7 +2660,13 @@ impl App {
     pub fn save_network_dialog(&mut self) {
         let Some(dialog) = self.network_dialog.take() else { return };
 
-        self.navigation.tui_preferences.search_networks = Some(dialog.chosen());
+        let networks = Some(dialog.chosen());
+        self.navigation.tui_preferences.search_networks.clone_from(&networks);
+
+        if let Some(session) = self.workspace.session_mut() {
+            session.settings_mut().networks = networks;
+        }
+
         self.navigation.tui_preferences_dirty = true;
 
         if let Err(error) = self.persist_tui_preferences() {
@@ -2771,8 +2693,8 @@ impl App {
     /// stays in the chooser with the reason.
     pub fn confirm_interface(&mut self) {
         if self.operations.interface_menu.as_ref().is_some_and(InterfaceMenu::automatic_highlighted) {
-            if let Some(context) = &mut self.operations.download_context {
-                context.target = InterfaceSelection::Automatic;
+            if let Some(session) = self.workspace.session_mut() {
+                session.settings_mut().interface = InterfaceSelection::Automatic;
             }
 
             self.operations.interface_menu = None;
@@ -2785,7 +2707,9 @@ impl App {
             return;
         };
 
-        self.use_interface(target_for(&found, self.credentials()));
+        let Some(session) = self.workspace.session() else { return };
+
+        self.use_interface(target_for(&found, session.credentials()));
     }
 
     /// Take the highlighted KNXnet/IP device itself as what every later task
@@ -2798,7 +2722,9 @@ impl App {
             return;
         };
 
-        self.use_interface(direct_target_for(&found, self.credentials()));
+        let Some(session) = self.workspace.session() else { return };
+
+        self.use_interface(direct_target_for(&found, session.credentials()));
     }
 
     /// Reach the bus through `target` from now on. An interface that cannot
@@ -2821,31 +2747,25 @@ impl App {
         self.set_status_message(format!("Interface: {}", target_label(&target)));
         self.operations.interface_menu = None;
 
-        if let Some(context) = &mut self.operations.download_context {
-            context.target = InterfaceSelection::Fixed(target);
+        if let Some(session) = self.workspace.session_mut() {
+            session.settings_mut().interface = InterfaceSelection::Fixed(target);
         }
-    }
-
-    fn credentials(&self) -> Credentials<'_> {
-        let context = self.operations.download_context.as_ref().expect("the chooser opens with a context only");
-
-        Credentials { security: &context.security, project_path: self.project_path() }
     }
 
     /// The interface in use, as the chooser names it. `None` where no
     /// project is open.
     pub fn interface_in_use(&self) -> Option<String> {
-        Some(self.operations.download_context.as_ref()?.target.label())
+        Some(self.workspace.session()?.settings().interface.label())
     }
 
     /// Open the menu of what the selected device can be asked or told
     /// without loading it: a comparison, a device info, a restart.
     pub fn open_device_task_menu(&mut self) {
-        if self.operations.download().is_some_and(|download| download.result.is_none()) {
+        if self.operation_running() {
             return;
         }
 
-        if self.operations.download_context.is_none() {
+        if self.workspace.session().is_none() {
             self.navigation.status_message = Some("No project is open to reach a device of".into());
 
             return;
@@ -2860,72 +2780,16 @@ impl App {
         self.start_device_task(task);
     }
 
-    /// Take the values a read task found on the device over into the
-    /// editor, where they differ from the project's, and close its result.
-    ///
-    /// A value goes to every reference the configuration shows of the
-    /// stored parameter it was read for, as an edit like any other: the
-    /// device is saved, or not, by the user. A parameter no shown
-    /// reference has, and a value that could not be read, are counted
-    /// and left alone.
-    pub fn take_over_read_parameters(&mut self) {
-        let Some(read) = self.operations.read_parameters() else { return };
-
-        let differing: Vec<_> = read
-            .iter()
-            .filter(|parameter| parameter.differs)
-            .filter_map(|parameter| Some((parameter.id.clone(), parameter.value.clone().ok()?)))
-            .collect();
-        let unread = read.iter().filter(|parameter| parameter.value.is_err()).count();
-
-        // All of them are one edit, and one step to undo.
-        let taken_over = self.edit_product(|product| {
-            let (mut taken, mut unshown) = (0usize, 0usize);
-
-            for (stored, value) in differing {
-                let references = product.visible_references_of(&stored);
-                if references.is_empty() {
-                    unshown += 1;
-
-                    continue;
-                }
-
-                for reference in references {
-                    product.set_parameter(&reference, value.clone());
-                }
-
-                taken += 1;
-            }
-
-            (taken, unshown)
-        });
-        let Some((taken, unshown)) = taken_over else { return };
-
-        self.operations.dismiss_download();
-
-        let mut message = format!("{taken} value(s) taken over from the device; save the device to keep them");
-
-        if unshown > 0 {
-            message.push_str(&format!(", {unshown} not shown by this configuration"));
-        }
-
-        if unread > 0 {
-            message.push_str(&format!(", {unread} not read"));
-        }
-
-        self.navigation.status_message = Some(message);
-    }
-
     fn start_device_task(&mut self, task: DeviceTask) {
         let Some(device) = self.workspace.device().cloned() else { return };
 
-        self.start_operation(DeviceOperation::Task(task), OperationRequest::Task { device, task });
+        self.start_operation(OperationRequest::Task { device, task });
     }
 
     fn start_unload(&mut self, scope: UnloadScope) {
         let Some(device) = self.workspace.device().cloned() else { return };
 
-        self.start_operation(DeviceOperation::Unloading, OperationRequest::Unload { device, scope });
+        self.start_operation(OperationRequest::Unload { device, scope });
     }
 
     fn start_download_selection(
@@ -2941,97 +2805,7 @@ impl App {
         };
         let scope = if affected_only { ProgrammingScope::Affected } else { ProgrammingScope::Device(device) };
 
-        self.start_operation(DeviceOperation::Programming, OperationRequest::Program {
-            operation,
-            scope,
-            current_address,
-        });
-    }
-
-    fn start_operation(&mut self, operation: DeviceOperation, request: OperationRequest) {
-        if self.operations.download().is_some_and(|download| download.result.is_none()) {
-            return; // already running
-        }
-
-        let Some(target) = self.job_target() else {
-            self.set_status_message("No project is open to reach a device of");
-
-            return;
-        };
-
-        // The worker reads the project from disk, and what is on screen is
-        // what it is to work with.
-        if let Err(error) = self.save_project_for_operation() {
-            self.set_status_message(format!("Project save failed: {error}"));
-
-            return;
-        }
-
-        let context = self.operations.download_context.as_ref().expect("the target came from the context");
-        let worker = spawn(Job {
-            request,
-            project_path: self.project_path().expect("only a project is saved").to_owned(),
-            target,
-            master_data: context.master_data.clone(),
-            security: context.security.clone(),
-        });
-
-        self.operations.start(operation, worker);
-    }
-
-    /// Drain the worker's progress; called every UI tick.
-    pub fn poll_download(&mut self) {
-        let Some(completion) = self.operations.poll() else { return };
-        // The save that started the operation calculated no status, because
-        // the operation writes the project state while it runs. A worker that
-        // failed before it said which project it worked on was started on the
-        // open one.
-        let (result, status_scope, refresh, execution) = match completion {
-            Ok(outcome) => {
-                let same_project = self.project_path() == Some(outcome.project_path.as_path());
-                let report = match &outcome.execution {
-                    Ok(report) => Some(report),
-                    Err(ProjectError::ProjectBatch(failure)) => Some(&failure.report),
-                    Err(_) => None,
-                };
-                let merge = if same_project && let Some(report) = report {
-                    self.merge_serials(&report.serial_updates)
-                } else {
-                    Ok(())
-                };
-                let result = match &outcome.execution {
-                    Ok(_) => Ok(outcome.summary),
-                    Err(error) => Err(error.to_string()),
-                };
-                let result = match merge {
-                    Ok(()) => result,
-                    Err(error) => Err(format!(
-                        "{}; reflecting persisted serials in the editor: {error}",
-                        result.unwrap_or_else(|error| error)
-                    )),
-                };
-                let status_scope = if same_project { outcome.status_scope } else { BTreeSet::new() };
-                (result, status_scope, same_project, Some(outcome.execution))
-            }
-            Err(error) => (Err(error), BTreeSet::new(), true, None),
-        };
-        self.operations.complete(result, execution);
-        if !status_scope.is_empty()
-            && let Some(editor) = self.workspace.editor_mut()
-        {
-            editor.invalidate_memory();
-        }
-        if refresh {
-            self.start_startup_status_refresh();
-        }
-    }
-
-    fn merge_serials(&mut self, updates: &SerialUpdates) -> Result<(), String> {
-        let Some(open) = self.workspace.open_project_mut() else { return Ok(()) };
-        let result = open.editor.apply_persisted_serial_updates(updates).map_err(|error| error.to_string());
-        open.refresh_navigation();
-
-        result
+        self.start_operation(OperationRequest::Program { operation, scope, current_address });
     }
 
     pub(crate) fn startup_status_ratio(&self) -> u16 {
@@ -3334,16 +3108,16 @@ fn parse_object_flags(input: &str) -> Result<ObjectFlagOverrides, String> {
 
 #[cfg(test)]
 mod project_editor_tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
     use std::sync::mpsc::{Sender, channel};
 
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-    use zweidraehte_commissioning::{ProgrammingSnapshot, ProjectStatusCache};
+    use zweidraehte_commissioning::{Error as ProjectError, ProgrammingSnapshot, ProjectStatusCache};
     use zweidraehte_editor::interface::InterfaceSearch;
     use zweidraehte_editor::status::{StatusMessage, StatusOutcome};
     use zweidraehte_editor::worker::{Answer, LoadQuestion, Worker, WorkerMessage, WorkerOutcome};
-    use zweidraehte_editor::{DeviceSettings, ProductDocument};
+    use zweidraehte_editor::{DeviceSettings, Operation, ProductDocument, Prompt, SessionSettings};
     use zweidraehte_ets_files::product::SelectedProduct;
     use zweidraehte_ets_files::runtime::parser::parse_application_program;
     use zweidraehte_ets_files::runtime::presentation::FormPresentation;
@@ -3765,18 +3539,38 @@ mod project_editor_tests {
         let mut editor = ProjectEditor::open(project_path).expect("the project opens");
         editor.open_device(&button, product).expect("the button opens");
 
-        (directory, App::for_project(editor, button.clone()), button)
+        (directory, App::for_project(Session::new(editor, SessionSettings::default()), button.clone()), button)
     }
 
     fn editor(app: &mut App) -> &mut ProjectEditor {
         app.workspace.editor_mut().expect("a project is open")
     }
 
-    /// Let `app` show an operation whose worker is the test.
-    fn start_worker(app: &mut App, operation: DeviceOperation) -> (Sender<WorkerMessage>, UnboundedReceiver<Answer>) {
+    fn session(app: &mut App) -> &mut Session {
+        app.workspace.session_mut().expect("a project is open")
+    }
+
+    fn programming() -> OperationRequest {
+        OperationRequest::Program {
+            operation: ProgrammingOperation::Partial,
+            scope: ProgrammingScope::Affected,
+            current_address: None,
+        }
+    }
+
+    fn task(app: &App, task: DeviceTask) -> OperationRequest {
+        OperationRequest::Task { device: app.workspace.device().expect("a project is open").clone(), task }
+    }
+
+    /// Start an operation whose worker is the test.
+    fn start_worker(app: &mut App, request: OperationRequest) -> (Sender<WorkerMessage>, UnboundedReceiver<Answer>) {
         let (tx, messages) = channel();
         let (answers, received) = unbounded_channel();
-        app.operations.start(operation, Worker { messages, answers });
+        let mut worker = Some(Worker { messages, answers });
+
+        session(app).set_fixture_workers(move |_job| worker.take().expect("the test starts one operation"));
+        app.start_operation(request);
+        assert!(app.operation().is_some(), "{:?}", app.navigation.status_message);
 
         (tx, received)
     }
@@ -3978,7 +3772,9 @@ mod project_editor_tests {
         })
         .expect("unsaved address edit");
         let serial = [0, 0xFA, 0, 0, 0, 1];
-        app.merge_serials(&BTreeMap::from([(button.clone(), Some(serial))])).expect("merge serial");
+        editor(&mut app)
+            .apply_persisted_serial_updates(&BTreeMap::from([(button.clone(), Some(serial))]))
+            .expect("merge serial");
 
         let project = editor(&mut app);
         let draft = project.project();
@@ -3999,36 +3795,36 @@ mod project_editor_tests {
     #[test]
     fn an_access_key_request_takes_eight_hex_digits_or_a_decline() {
         let (_directory, mut app, button) = app_with_project();
-        let (tx, mut answers) = start_worker(&mut app, DeviceOperation::Programming);
+        let (tx, mut answers) = start_worker(&mut app, programming());
 
         let request = || WorkerMessage::AccessKeyRequest { device: button.clone(), level: 15 };
         tx.send(request()).expect("send request");
-        app.poll_download();
+        app.poll_operation();
 
-        assert!(app.operations.access_key_prompt_active());
+        assert!(matches!(app.prompt(), Some(Prompt::AccessKey { .. })));
 
         // Only hex digits count, and an incomplete key is not sent.
         for character in "12g34".chars() {
-            app.operations.access_key_input(character);
+            app.prompt_input(character);
         }
 
-        app.operations.submit_access_key();
+        app.submit_prompt();
 
-        assert!(app.operations.access_key_prompt_active());
+        assert!(matches!(app.prompt(), Some(Prompt::AccessKey { .. })));
         assert!(answers.try_recv().is_err());
 
         for character in "5678".chars() {
-            app.operations.access_key_input(character);
+            app.prompt_input(character);
         }
 
-        app.operations.submit_access_key();
+        app.submit_prompt();
 
-        assert!(!app.operations.access_key_prompt_active());
+        assert!(!matches!(app.prompt(), Some(Prompt::AccessKey { .. })));
         assert_eq!(answers.try_recv(), Ok(Answer::AccessKey(Some(0x1234_5678))));
 
         tx.send(request()).expect("send request");
-        app.poll_download();
-        app.operations.decline_access_key();
+        app.poll_operation();
+        app.decline_prompt();
 
         assert_eq!(answers.try_recv(), Ok(Answer::AccessKey(None)));
     }
@@ -4038,34 +3834,33 @@ mod project_editor_tests {
         const SERIAL: [u8; 6] = [0x00, 0xFA, 0x12, 0x34, 0x56, 0x78];
 
         let (_directory, mut app, button) = app_with_project();
-        let (tx, mut answers) = start_worker(&mut app, DeviceOperation::Programming);
+        let (tx, mut answers) = start_worker(&mut app, programming());
 
         let request = || WorkerMessage::CertificateRequest { device: button.clone(), serial: SERIAL };
-        let typed =
-            |app: &mut App, text: &str| text.chars().for_each(|character| app.operations.certificate_input(character));
+        let typed = |app: &mut App, text: &str| text.chars().for_each(|character| app.prompt_input(character));
 
         tx.send(request()).expect("send request");
-        app.poll_download();
+        app.poll_operation();
 
-        assert!(app.operations.certificate_prompt_active());
+        assert!(matches!(app.prompt(), Some(Prompt::Certificate { .. })));
 
         // What reads as no certificate is not sent.
         typed(&mut app, "not one");
-        app.operations.submit_certificate();
+        app.submit_prompt();
 
-        assert!(app.operations.certificate_prompt_active());
+        assert!(matches!(app.prompt(), Some(Prompt::Certificate { .. })));
         assert!(answers.try_recv().is_err());
 
         for _ in 0.."NOTONE".len() {
-            app.operations.certificate_backspace();
+            app.prompt_backspace();
         }
 
         // A bare FDSK names no device and is offered to the one asked
         // about; lower case is the same key.
         typed(&mut app, "000102030405060708090a0b0c0d0e0f");
-        app.operations.submit_certificate();
+        app.submit_prompt();
 
-        assert!(!app.operations.certificate_prompt_active());
+        assert!(!matches!(app.prompt(), Some(Prompt::Certificate { .. })));
 
         let fdsk = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
@@ -4073,16 +3868,16 @@ mod project_editor_tests {
 
         // A certificate of another device stays in the prompt.
         tx.send(request()).expect("send request");
-        app.poll_download();
+        app.poll_operation();
         typed(&mut app, "AD5N5L-N654AA-CAQDAQ-CQMBYI-BEFAWD-ANBYHX");
-        app.operations.submit_certificate();
+        app.submit_prompt();
 
-        assert!(app.operations.certificate_prompt_active());
+        assert!(matches!(app.prompt(), Some(Prompt::Certificate { .. })));
         assert!(answers.try_recv().is_err());
 
-        app.operations.decline_certificate();
+        app.decline_prompt();
 
-        assert!(!app.operations.certificate_prompt_active());
+        assert!(!matches!(app.prompt(), Some(Prompt::Certificate { .. })));
         assert_eq!(answers.try_recv(), Ok(Answer::Certificate(None)));
     }
 
@@ -4094,16 +3889,16 @@ mod project_editor_tests {
         use zweidraehte_client::IndividualAddress;
 
         let (_directory, mut app, button) = app_with_project();
-        let (tx, mut answers) = start_worker(&mut app, DeviceOperation::Programming);
+        let (tx, mut answers) = start_worker(&mut app, programming());
 
         let question = LoadQuestion::AbsentDevice {
             address: IndividualAddress::new(1, 0, 10),
             answers_at: Some(IndividualAddress::new(15, 15, 255)),
         };
         tx.send(WorkerMessage::Question { device: button.clone(), question }).expect("send request");
-        app.poll_download();
+        app.poll_operation();
 
-        assert!(app.operations.question_takes_serial());
+        assert!(app.operation().is_some_and(Operation::takes_serial_number));
 
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(72, 30)).expect("terminal");
         terminal.draw(|frame| crate::ui::render(frame, &mut app)).expect("the dialog renders");
@@ -4118,53 +3913,53 @@ mod project_editor_tests {
         assert!(text.contains("15.15.255."), "the finding wraps to its end:\n{text}");
         assert!(text.contains("s: serial number"), "{text}");
 
-        app.operations.answer_question_by_serial();
+        app.use_serial_number();
 
-        assert!(!app.operations.question_prompt_active());
+        assert!(!matches!(app.prompt(), Some(Prompt::Question { .. })));
         assert_eq!(answers.try_recv(), Ok(Answer::UseSerialNumber));
 
         // Where the serial number answers nowhere, `s` does nothing.
         let question = LoadQuestion::AbsentDevice { address: IndividualAddress::new(1, 0, 10), answers_at: None };
         tx.send(WorkerMessage::Question { device: button.clone(), question }).expect("send request");
-        app.poll_download();
+        app.poll_operation();
 
-        assert!(!app.operations.question_takes_serial());
+        assert!(!app.operation().is_some_and(Operation::takes_serial_number));
 
-        app.operations.answer_question_by_serial();
+        app.use_serial_number();
 
-        assert!(app.operations.question_prompt_active());
+        assert!(matches!(app.prompt(), Some(Prompt::Question { .. })));
         assert!(answers.try_recv().is_err());
     }
 
     #[test]
     fn a_load_question_is_answered_once() {
         let (_directory, mut app, button) = app_with_project();
-        let (tx, mut answers) = start_worker(&mut app, DeviceOperation::Programming);
+        let (tx, mut answers) = start_worker(&mut app, programming());
 
         let request = || WorkerMessage::Question { device: button.clone(), question: LoadQuestion::UnexpectedKey };
 
         // Without a request there is nothing to answer.
-        app.operations.answer_question(true);
+        app.accept_question();
 
         assert!(answers.try_recv().is_err());
 
         tx.send(request()).expect("send request");
-        app.poll_download();
+        app.poll_operation();
 
-        assert!(app.operations.question_prompt_active());
+        assert!(matches!(app.prompt(), Some(Prompt::Question { .. })));
 
-        app.operations.answer_question(true);
+        app.accept_question();
 
-        assert!(!app.operations.question_prompt_active());
+        assert!(!matches!(app.prompt(), Some(Prompt::Question { .. })));
         assert_eq!(answers.try_recv(), Ok(Answer::Answer(true)));
 
-        app.operations.answer_question(true);
+        app.accept_question();
 
         assert!(answers.try_recv().is_err());
 
         tx.send(request()).expect("send request");
-        app.poll_download();
-        app.operations.answer_question(false);
+        app.poll_operation();
+        app.decline_prompt();
 
         assert_eq!(answers.try_recv(), Ok(Answer::Answer(false)));
     }
@@ -4172,25 +3967,29 @@ mod project_editor_tests {
     #[test]
     fn an_operation_calculates_the_status_after_it_ends_not_beside_it() {
         let (_directory, mut app, _) = app_with_project();
-        let project_path = app.project_path().expect("a project is open").to_owned();
 
-        // A calculation started by the save would read the project state
-        // while the operation writes it, and report its inputs changed.
-        app.save_project_for_operation().expect("the project saves");
-
-        assert!(app.startup_status().is_none(), "the save before an operation calculates nothing");
+        app.refresh_status();
+        assert!(app.startup_status().is_some());
 
         // A task records nothing, so its status scope is empty; the status
         // is calculated all the same, as the save left none.
-        let (tx, _) = start_worker(&mut app, DeviceOperation::Task(DeviceTask::Info));
+        let (tx, _) = {
+            let request = task(&app, DeviceTask::Info);
+            start_worker(&mut app, request)
+        };
+
+        // A calculation beside the operation would read the project state
+        // while that writes it, and report its inputs changed.
+        app.refresh_status();
+        assert!(app.startup_status().is_none(), "nothing is calculated while the operation runs");
+
         tx.send(WorkerMessage::Done(Ok(WorkerOutcome {
-            project_path,
             summary: String::new(),
             execution: Ok(Default::default()),
             status_scope: BTreeSet::new(),
         })))
         .expect("send worker outcome");
-        app.poll_download();
+        app.poll_operation();
 
         assert!(app.startup_status().is_some(), "the end of the operation calculates the status");
     }
@@ -4203,8 +4002,7 @@ mod project_editor_tests {
         use zweidraehte_download::LoadWarning;
 
         let (_directory, mut app, button) = app_with_project();
-        let project_path = app.project_path().expect("a project is open").to_owned();
-        let (tx, _) = start_worker(&mut app, DeviceOperation::Programming);
+        let (tx, _) = start_worker(&mut app, programming());
 
         // The device programmed before the failure keeps its warning.
         let mut reached = ProjectDeviceReport::new(button.clone(), ProjectTask::Update);
@@ -4213,73 +4011,54 @@ mod project_editor_tests {
         report.devices.push(reached);
         let failure = ProjectBatchFailure::new(ProjectBatchFailureStage::Programming, report);
         tx.send(WorkerMessage::Done(Ok(WorkerOutcome {
-            project_path,
             summary: String::new(),
             execution: Err(ProjectError::ProjectBatch(Box::new(failure))),
             status_scope: BTreeSet::new(),
         })))
         .expect("send worker outcome");
-        app.poll_download();
+        app.poll_operation();
 
-        assert_eq!(app.operations.download().expect("download").warnings(), [
+        assert_eq!(app.operation().expect("operation").warnings(), [
             "button: setting the access key of level 2 failed; the device stays unlocked at that level"
         ]);
     }
 
     #[test]
-    fn download_completion_retains_typed_failure_and_ignores_another_projects_serials() {
+    fn a_failed_operation_keeps_its_report_and_the_serials_it_stored() {
         use zweidraehte_commissioning::{ProjectBatchFailure, ProjectBatchFailureStage, ProjectBatchReport};
 
         let (_directory, mut app, button) = app_with_project();
-        let (tx, _) = start_worker(&mut app, DeviceOperation::Unloading);
+        let (tx, _) = start_worker(&mut app, programming());
 
-        let mut report = ProjectBatchReport::default();
-        report.serial_updates = BTreeMap::from([(button.clone(), Some([0, 0xFA, 0, 0, 0, 1]))]);
-
-        let mut failure = ProjectBatchFailure::new(ProjectBatchFailureStage::Finalization, report);
-        failure.device = Some(button.clone());
-        tx.send(WorkerMessage::Done(Ok(WorkerOutcome {
-            project_path: PathBuf::from("another/project.knx"),
-            summary: String::new(),
-            execution: Err(ProjectError::ProjectBatch(Box::new(failure))),
-            status_scope: BTreeSet::from([button.clone()]),
-        })))
-        .expect("send worker outcome");
-        app.poll_download();
-
-        assert!(
-            matches!(&app.operations.download().expect("download").execution, Some(Err(ProjectError::ProjectBatch(failure))) if failure.device.as_ref() == Some(&button))
-        );
-        assert_eq!(authored(&app).devices[&button].serial, None);
-        assert!(app.startup_status().is_none());
-
-        // A failure in this project can still have changed durable evidence.
-        // Refresh from its original scope even if selection has moved elsewhere.
+        // The operator looks at another device by the time it fails.
         let relay = ProjectDeviceId::new("relay").expect("literal is an identifier");
-        let project_path = app.project_path().expect("a project is open").to_owned();
         app.show_project_device(&relay, prepared_fixture(PARAMETER_REF_DEFAULT_FIXTURE, EMPTY_MASTER))
             .expect("the relay opens");
 
         let snapshot = status_snapshot(&app, BTreeSet::from([button.clone(), relay.clone()]));
         install_snapshot(&mut app, snapshot);
 
-        assert!(app.startup_status().is_none());
+        let serial = [0, 0xFA, 0, 0, 0, 1];
+        let mut report = ProjectBatchReport::default();
+        report.serial_updates = BTreeMap::from([(button.clone(), Some(serial))]);
 
+        let mut failure = ProjectBatchFailure::new(ProjectBatchFailureStage::Finalization, report);
+        failure.device = Some(button.clone());
         tx.send(WorkerMessage::Done(Ok(WorkerOutcome {
-            project_path,
             summary: String::new(),
-            execution: Err(ProjectError::ProjectBatch(Box::new({
-                let mut failure =
-                    ProjectBatchFailure::new(ProjectBatchFailureStage::Programming, ProjectBatchReport::default());
-                failure.device = Some(button.clone());
-
-                failure
-            }))),
+            execution: Err(ProjectError::ProjectBatch(Box::new(failure))),
             status_scope: BTreeSet::from([button.clone()]),
         })))
-        .expect("partial failure");
-        app.poll_download();
+        .expect("send worker outcome");
+        app.poll_operation();
 
+        assert!(
+            matches!(app.operation().expect("operation").execution(), Some(Err(ProjectError::ProjectBatch(failure))) if failure.device.as_ref() == Some(&button))
+        );
+        assert_eq!(authored(&app).devices[&button].serial, Some(serial));
+
+        // It can have changed what the status is compared with, on any
+        // device, so all of it is calculated again.
         assert!(app.startup_status().is_some());
         assert_eq!(app.project_programming_status(&button), None);
         assert_eq!(app.project_programming_status(&relay), None);
@@ -4614,7 +4393,7 @@ mod project_editor_tests {
                 procedure: None,
                 secured: Default::default(),
             }))))
-            .expect("current generation");
+            .expect("current calculation");
         assert!(app.poll_startup_status());
         assert!(app.project_programming_status(&button).is_some());
     }
@@ -5204,7 +4983,7 @@ mod project_editor_tests {
         editor
             .open_device(&active_device, prepared_fixture(PARAMETER_REF_DEFAULT_FIXTURE, EMPTY_MASTER))
             .expect("the button opens");
-        let mut app = App::for_project(editor, active_device);
+        let mut app = App::for_project(Session::new(editor, SessionSettings::default()), active_device);
 
         for tab in [MainTab::Parameters, MainTab::Memory] {
             app.navigation.current_tab = tab;
@@ -5330,7 +5109,7 @@ mod project_editor_tests {
 
         const SHOWN: &str = "M-00FA_A-1_P-1_R-1";
 
-        let mut app = parameter_ref_default_app();
+        let (_directory, mut app, _) = app_with_project();
 
         assert_eq!(app.product_view().device.get_parameter_value(SHOWN), Some(&ParameterValue::Integer(60)));
         assert_eq!(app.workspace.product().visible_references_of("M-00FA_A-1_P-1"), [SHOWN]);
@@ -5340,7 +5119,10 @@ mod project_editor_tests {
         // of, one it holds the project's value of, one no reference shows,
         // and one whose octets were no value.
         let finish = |app: &mut App, read: Vec<ReadParameter>| {
-            let (_tx, _answers) = start_worker(app, DeviceOperation::Task(DeviceTask::Read));
+            let (tx, _answers) = {
+                let request = task(app, DeviceTask::Read);
+                start_worker(app, request)
+            };
 
             let device = ProjectDeviceId::new("button").expect("literal is an identifier");
             let mut found = ProjectDeviceReport::new(device, ProjectTask::Read);
@@ -5348,7 +5130,13 @@ mod project_editor_tests {
 
             let mut report = ProjectBatchReport::default();
             report.devices.push(found);
-            app.operations.complete(Ok("read".to_owned()), Some(Ok(report)));
+            tx.send(WorkerMessage::Done(Ok(WorkerOutcome {
+                summary: "read".to_owned(),
+                execution: Ok(report),
+                status_scope: BTreeSet::new(),
+            })))
+            .expect("send worker outcome");
+            app.poll_operation();
         };
         finish(&mut app, vec![
             ReadParameter::new("M-00FA_A-1_P-1", Ok(ParameterValue::Integer(42)), true),
@@ -5357,11 +5145,11 @@ mod project_editor_tests {
             ReadParameter::new("M-00FA_A-1_P-8", Err("no value".to_owned()), false),
         ]);
 
-        assert!(app.operations.read_differs());
+        assert!(app.operation().is_some_and(Operation::read_differs));
 
         app.take_over_read_parameters();
 
-        assert!(app.operations.download().is_none());
+        assert!(app.operation().is_none());
         assert_eq!(app.product_view().device.get_parameter_value(SHOWN), Some(&ParameterValue::Integer(42)));
 
         // What the device holds as the project does is left untouched.
@@ -5380,12 +5168,16 @@ mod project_editor_tests {
         // A read that found the project's values offers nothing to take.
         finish(&mut app, vec![ReadParameter::new("M-00FA_A-1_P-1", Ok(ParameterValue::Integer(42)), false)]);
 
-        assert!(!app.operations.read_differs());
+        assert!(!app.operation().is_some_and(Operation::read_differs));
 
         // Neither does a task that is no read.
-        let (_tx, _answers) = start_worker(&mut app, DeviceOperation::Task(DeviceTask::Info));
+        app.dismiss_operation();
+        let (_tx, _answers) = {
+            let request = task(&app, DeviceTask::Info);
+            start_worker(&mut app, request)
+        };
 
-        assert!(app.operations.read_parameters().is_none());
+        assert!(app.operation().expect("operation").read_parameters().is_none());
     }
 
     #[test]
@@ -5394,20 +5186,7 @@ mod project_editor_tests {
         use std::net::{Ipv4Addr, SocketAddrV4};
         use zweidraehte_client::{FoundInterface, InterfaceAccess, SecuredServices};
 
-        /// The security arguments of a command line that names none.
-        #[derive(clap::Parser)]
-        struct NoArguments {
-            #[command(flatten)]
-            security: zweidraehte_client::cli::SecurityArgs,
-        }
-        use clap::Parser as _;
-
         let (_directory, mut app, _) = app_with_project();
-        app.operations.download_context = Some(DownloadContext {
-            target: InterfaceSelection::Automatic,
-            master_data: None,
-            security: NoArguments::parse_from(["tui"]).security,
-        });
 
         let control = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
         let mut secured = SecuredServices::default();
@@ -5450,20 +5229,7 @@ mod project_editor_tests {
         use std::net::{Ipv4Addr, SocketAddrV4};
         use zweidraehte_client::{BusTarget, FoundInterface, InterfaceAccess};
 
-        /// The security arguments of a command line that names none.
-        #[derive(clap::Parser)]
-        struct NoArguments {
-            #[command(flatten)]
-            security: zweidraehte_client::cli::SecurityArgs,
-        }
-        use clap::Parser as _;
-
-        let mut app = parameter_ref_default_app();
-        app.operations.download_context = Some(DownloadContext {
-            target: InterfaceSelection::Automatic,
-            master_data: None,
-            security: NoArguments::parse_from(["tui"]).security,
-        });
+        let (_directory, mut app, _) = app_with_project();
 
         assert_eq!(app.interface_in_use().as_deref(), Some("automatic"));
 
@@ -5533,8 +5299,8 @@ mod project_editor_tests {
         assert!(!app.operations.interface_menu_active());
         assert_eq!(app.interface_in_use().as_deref(), Some("KNX/IP tunnel 192.168.1.20:3671"));
         assert!(matches!(
-            app.operations.download_context.as_ref().map(|context| &context.target),
-            Some(InterfaceSelection::Fixed(BusTarget::Ip(target))) if *target == control
+            &session(&mut app).settings().interface,
+            InterfaceSelection::Fixed(BusTarget::Ip(target)) if *target == control
         ));
 
         // The device itself is taken over device management only where it
@@ -5608,7 +5374,7 @@ mod project_editor_tests {
 
     #[test]
     fn programming_selector_separates_operation_from_target() {
-        let mut app = parameter_ref_default_app();
+        let (_directory, mut app, _) = app_with_project();
         app.operations.programming_dialog = Some(ProgrammingDialog {
             operation: ProgrammingOperation::Partial,
             target: ProgrammingTarget::Selected,

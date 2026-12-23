@@ -23,7 +23,7 @@ use knxproj_tui::ui;
 use zweidraehte_editor::catalog::override_manufacturer_names;
 use zweidraehte_editor::interface::InterfaceSelection;
 use zweidraehte_editor::topology::TopologyAction;
-use zweidraehte_editor::{DeviceSettings, ProductDocument, ProjectEditor};
+use zweidraehte_editor::{DeviceSettings, Operation, ProductDocument, ProjectEditor, Prompt, Session, SessionSettings};
 use zweidraehte_ets_files::archive::{KnxprodDevice, PackageArchive, PackageStore, ProgramSelection};
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_ets_files::runtime::baggage::BaggageIndex;
@@ -192,7 +192,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((mut editor, device)) => {
             editor.open_device(&device, product)?;
 
-            App::for_project(editor, device)
+            // A secure tunnel takes its credentials from the keyring, or
+            // without one from the project's own keys; other targets leave
+            // loading it to the operation, which may not need it.
+            let tunnel_keyring = match (args.target.wants_keyring(), args.security.keyring_path()) {
+                (false, _) => None,
+                (true, Some(_)) => args.security.load_keyring()?,
+                (true, None) => Some(zweidraehte_project::project_keyring(&ProjectStore::open(&args.file)?)?),
+            };
+
+            let settings = SessionSettings {
+                // Without an interface on the command line, each operation
+                // chooses one.
+                interface: args
+                    .target
+                    .to_target(tunnel_keyring.as_ref())?
+                    .map_or(InterfaceSelection::Automatic, InterfaceSelection::Fixed),
+                master_data: args.master_data,
+                security: args.security,
+                ..SessionSettings::default()
+            };
+
+            App::for_project(Session::new(editor, settings), device)
         }
         None => App::new(product),
     };
@@ -201,24 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.set_package_catalog(catalog);
     }
 
-    // A secure tunnel takes its credentials from the keyring, or without
-    // one from the project's own keys; other targets leave loading it to
-    // the download, which may not need it.
-    let tunnel_keyring = match (args.target.wants_keyring(), args.security.keyring_path()) {
-        (false, _) => None,
-        (true, Some(_)) => args.security.load_keyring()?,
-        (true, None) => Some(zweidraehte_project::project_keyring(&ProjectStore::open(&args.file)?)?),
-    };
-
-    app.set_download_context(app::DownloadContext {
-        // Without an interface on the command line, each task chooses one.
-        target: match args.target.to_target(tunnel_keyring.as_ref())? {
-            Some(target) => InterfaceSelection::Fixed(target),
-            None => InterfaceSelection::Automatic,
-        },
-        master_data: args.master_data.clone(),
-        security: args.security,
-    });
+    app.refresh_status();
 
     // Run TUI
     run_tui(app)?;
@@ -402,11 +406,11 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
     loop {
         needs_redraw |= app.poll_startup_status();
         apply_pending_reload(app);
-        app.poll_download();
+        app.poll_operation();
         needs_redraw |= app.operations_mut().poll_interface_search();
         needs_redraw |= app.poll_status_message();
 
-        if needs_redraw || app.startup_status_active() || app.operations().download_active() {
+        if needs_redraw || app.startup_status_active() || app.operation().is_some() {
             terminal.draw(|frame| ui::render(frame, app))?;
             needs_redraw = false;
         }
@@ -499,73 +503,49 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
         return;
     }
 
-    // The download popup owns the keyboard while it is up. A running
+    // The operation popup owns the keyboard while it is up. A running
     // procedure remains non-interactive, while a finished result may need
     // scrolling before it is dismissed.
-    if app.operations().download_active() {
-        if app.operations().access_key_prompt_active() {
-            match code {
-                KeyCode::Char(character) => app.operations_mut().access_key_input(character),
-                KeyCode::Backspace => app.operations_mut().access_key_backspace(),
-                KeyCode::Enter => app.operations_mut().submit_access_key(),
-                KeyCode::Esc => app.operations_mut().decline_access_key(),
+    if app.operation().is_some() {
+        match app.prompt() {
+            Some(Prompt::AccessKey { .. } | Prompt::Certificate { .. }) => match code {
+                KeyCode::Char(character) => app.prompt_input(character),
+                KeyCode::Backspace => app.prompt_backspace(),
+                KeyCode::Enter => app.submit_prompt(),
+                KeyCode::Esc => app.decline_prompt(),
                 _ => {}
-            }
-
-            return;
-        }
-
-        if app.operations().certificate_prompt_active() {
-            match code {
-                KeyCode::Char(character) => app.operations_mut().certificate_input(character),
-                KeyCode::Backspace => app.operations_mut().certificate_backspace(),
-                KeyCode::Enter => app.operations_mut().submit_certificate(),
-                KeyCode::Esc => app.operations_mut().decline_certificate(),
-                _ => {}
-            }
-
-            return;
-        }
-
-        if app.operations().question_prompt_active() {
+            },
             // Every question guards a change the operator did not ask for
             // (a key overwritten, another device programmed), so only an
             // explicit `y` accepts; Enter does not.
-            match code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => app.operations_mut().answer_question(true),
-                KeyCode::Char('s') | KeyCode::Char('S') => app.operations_mut().answer_question_by_serial(),
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.operations_mut().answer_question(false),
+            Some(Prompt::Question { .. }) => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => app.accept_question(),
+                KeyCode::Char('s') | KeyCode::Char('S') => app.use_serial_number(),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.decline_prompt(),
                 _ => {}
-            }
-
-            return;
-        }
-
-        if app.operations().assignment_prompt_active() {
-            match code {
-                KeyCode::Char('s') | KeyCode::Char('S') => app.operations_mut().use_serial_number_for_assignment(),
-                KeyCode::Char('i') | KeyCode::Char('I') => app.operations_mut().switch_interface_for_assignment(),
-                KeyCode::Esc | KeyCode::Char('q') => app.operations_mut().cancel_assignment_prompt(),
+            },
+            Some(Prompt::Assignment { .. }) => match code {
+                KeyCode::Char('s') | KeyCode::Char('S') => app.use_serial_number(),
+                KeyCode::Char('i') | KeyCode::Char('I') => app.switch_interface(),
+                KeyCode::Esc | KeyCode::Char('q') => app.decline_prompt(),
                 _ => {}
-            }
-
-            return;
-        }
-
-        if app.operations().download_finished() {
-            match code {
-                KeyCode::Up => app.operations_mut().scroll_download_result(-1),
-                KeyCode::Down => app.operations_mut().scroll_download_result(1),
-                KeyCode::PageUp => app.operations_mut().scroll_download_result(-10),
-                KeyCode::PageDown => app.operations_mut().scroll_download_result(10),
-                KeyCode::Home => app.operations_mut().reset_download_result_scroll(),
-                KeyCode::End => app.operations_mut().scroll_download_result_to_end(),
+            },
+            None if app.operation_finished() => match code {
+                KeyCode::Up => app.scroll_operation_result(-1),
+                KeyCode::Down => app.scroll_operation_result(1),
+                KeyCode::PageUp => app.scroll_operation_result(-10),
+                KeyCode::PageDown => app.scroll_operation_result(10),
+                KeyCode::Home => app.scroll_operation_result_to_start(),
+                KeyCode::End => app.scroll_operation_result_to_end(),
                 // What a read found differing is taken over on request,
                 // never by closing the result.
-                KeyCode::Char('a') if app.operations().read_differs() => app.take_over_read_parameters(),
-                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => app.operations_mut().dismiss_download(),
+                KeyCode::Char('a') if app.operation().is_some_and(Operation::read_differs) => {
+                    app.take_over_read_parameters();
+                }
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => app.dismiss_operation(),
                 _ => {}
-            }
+            },
+            None => {}
         }
 
         return;

@@ -65,6 +65,10 @@ pub enum Error {
     #[error("saved, but deleting the keys failed: {0}")]
     Forget(ProjectStoreError),
 
+    /// The saved project belongs to the operation while it runs.
+    #[error("an operation is working on the project; save again once it is through")]
+    OperationRunning,
+
     #[error("the project source has no filesystem path for its package store")]
     NoPackageStore,
 

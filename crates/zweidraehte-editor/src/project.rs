@@ -102,17 +102,14 @@ impl ProjectEditor {
         Ok(Self::new(path, project))
     }
 
-    /// Read the project from disk again. Every device is closed, and the
-    /// draft and its history are gone.
-    pub fn reload(&mut self) -> Result<()> {
-        let mut fresh = Self::open(&self.path)?;
-
+    /// Go on with `fresh`, the same project as it is on disk now. The
+    /// draft, its history and the open devices are those of `fresh`, which
+    /// can be prepared while this one is still in use.
+    pub fn replace(&mut self, mut fresh: Self) {
         // Products do not change with the project, so what the last
         // calculations loaded of them stays good.
         fresh.cache = std::mem::take(&mut self.cache);
         *self = fresh;
-
-        Ok(())
     }
 
     pub fn path(&self) -> &Path {

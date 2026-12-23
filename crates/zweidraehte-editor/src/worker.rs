@@ -162,8 +162,9 @@ pub enum ProgrammingScope {
 }
 
 /// One operation on the bus.
+///
+/// Exhaustive by design: a front end tells the operator which one runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum OperationRequest {
     Program {
         operation: ProgrammingOperation,
@@ -339,7 +340,6 @@ impl LoadQuestion {
 /// How an operation ended that got as far as the bus.
 #[derive(Debug)]
 pub struct WorkerOutcome {
-    pub project_path: PathBuf,
     pub summary: String,
     pub execution: ProjectResult<ProjectBatchReport>,
     /// Exact product/dependency closure whose persisted evidence may have
@@ -510,7 +510,6 @@ async fn run_task(
     };
 
     Ok(WorkerOutcome {
-        project_path: job.project_path.clone(),
         summary,
         execution,
         // Nothing was written, to the device or to its record.
@@ -577,7 +576,6 @@ async fn program(
     // An operation with nothing to do ends well, and names no device whose
     // record it could have changed.
     let nothing_to_do = |summary: &str| WorkerOutcome {
-        project_path: job.project_path.clone(),
         summary: summary.to_owned(),
         execution: Ok(Default::default()),
         status_scope: BTreeSet::new(),
@@ -694,12 +692,7 @@ async fn program(
         ProgrammingOperation::All | ProgrammingOperation::Partial => "Programmed",
     };
 
-    Ok(WorkerOutcome {
-        project_path: job.project_path.clone(),
-        summary: format!("{verb} {completed}"),
-        execution,
-        status_scope: product_scope,
-    })
+    Ok(WorkerOutcome { summary: format!("{verb} {completed}"), execution, status_scope: product_scope })
 }
 
 /// Whether the load goes on waiting for the programming button, from the
@@ -801,7 +794,6 @@ async fn unload(
         .await;
 
     Ok(WorkerOutcome {
-        project_path: job.project_path.clone(),
         summary: format!("Unloaded {} from {device}", scope.label().to_lowercase()),
         execution,
         status_scope: product_scope,

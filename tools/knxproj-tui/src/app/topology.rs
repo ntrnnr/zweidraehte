@@ -229,14 +229,14 @@ impl App {
             return Err("the open device cannot be deleted; open another one first".into());
         }
 
-        open.editor.apply_topology(&action).map_err(|error| error.to_string())?;
+        open.session.editor_mut().apply_topology(&action).map_err(|error| error.to_string())?;
         open.refresh_navigation();
 
         if let Some(target) = target_of(&action) {
             open.navigation.select(&target);
         }
 
-        self.start_startup_status_refresh();
+        self.refresh_status();
 
         Ok(format!("{}; press e to save", action.done()))
     }
@@ -246,7 +246,8 @@ impl App {
     pub fn add_catalog_device(&mut self, request: CatalogAddRequest<PackageCatalogSelector>) -> Result<(), String> {
         let id = request.device_id;
         let open = self.workspace.open_project_mut().ok_or("no project is open")?;
-        open.editor
+        open.session
+            .editor_mut()
             .add_device(NewDevice {
                 selector: request.selector,
                 id: id.clone(),

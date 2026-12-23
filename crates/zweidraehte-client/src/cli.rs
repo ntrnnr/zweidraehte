@@ -271,7 +271,7 @@ fn select_target(
 }
 
 /// Security inputs shared by commissioning frontends.
-#[derive(clap::Args, Clone)]
+#[derive(clap::Args, Clone, Default)]
 pub struct SecurityArgs {
     /// ETS project keyring (.knxkeys)
     #[arg(long, value_name = "FILE")]

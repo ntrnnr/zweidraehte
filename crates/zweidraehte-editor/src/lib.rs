@@ -2,8 +2,8 @@
 //!
 //! This crate holds what every editor of a project needs and no front end
 //! should have to write again: the draft with undo and redo, the products of
-//! the open devices with their derived views, the calculation of the programming status, and the
-//! operations that reach the bus. A front end keeps what belongs to its
+//! the open devices with their derived views, the calculation of the
+//! programming status, and the queue of the operations that reach the bus. A front end keeps what belongs to its
 //! screen: selection, scrolling, dialogs and half-typed input.
 //!
 //! Nothing here depends on a terminal or on a graphical toolkit. Pictures
@@ -13,15 +13,21 @@
 pub mod catalog;
 pub mod document;
 mod error;
+#[cfg(test)]
+mod fixture;
 pub mod interface;
 pub mod keys;
+pub mod operation;
 pub mod product;
 pub mod project;
+pub mod session;
 pub mod status;
 pub mod topology;
 pub mod worker;
 
 pub use document::{DeviceSettings, PreparedProduct, ProductDocument};
 pub use error::{Error, Result, error_message};
+pub use operation::{Operation, OperationId, OperationState, Prompt, PromptError};
 pub use product::{ProductEditor, ProductView};
-pub use project::ProjectEditor;
+pub use project::{ProjectEditor, StatusInputs, StatusPoll};
+pub use session::{OperationPoll, Session, SessionSettings, TakenOver};

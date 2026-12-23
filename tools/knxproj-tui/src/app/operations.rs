@@ -1,25 +1,14 @@
-//! Modal state and worker progress. The client operation owns bus execution.
+//! The dialogs around the operations on the bus, and the popup that shows
+//! the one running. The session owns the operations themselves.
 
-use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use zweidraehte_client::FoundInterface;
-use zweidraehte_client::cli::SecurityArgs;
-use zweidraehte_commissioning::{Error as ProjectError, ProjectBatchReport, ReadParameter, Result as ProjectResult};
-use zweidraehte_editor::interface::{InterfaceSearch, InterfaceSelection};
-use zweidraehte_editor::worker::{
-    Answer, DeviceTask, LoadQuestion, ProgrammingOperation, UnloadScope, Worker, WorkerMessage, WorkerOutcome,
-};
-use zweidraehte_project::{ProjectDeviceId, format_serial, parse_access_key, parse_fdsk};
+use zweidraehte_editor::interface::InterfaceSearch;
+use zweidraehte_editor::worker::{DeviceTask, OperationRequest, ProgrammingOperation, UnloadScope};
+use zweidraehte_editor::{Operation, OperationId, OperationPoll, OperationState, Prompt, PromptError};
 
-/// The live download popup's state, fed by the worker thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeviceOperation {
-    Programming,
-    Unloading,
-    /// A task that loads nothing: a comparison, a device info, a restart.
-    Task(DeviceTask),
-}
+use super::App;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgrammingTarget {
@@ -33,110 +22,33 @@ pub struct ProgrammingDialog {
     pub target: ProgrammingTarget,
     pub desired_address: String,
     /// Present while the overwrite operation is asking for the address that
-    /// is currently on the physical device. ETS cannot infer this safely
-    /// from project history, either: the operator has to name it explicitly.
+    /// is currently on the physical device. The project's history cannot
+    /// tell it safely, so the operator names it.
     pub overwrite_address_input: Option<String>,
     pub overwrite_address_error: Option<String>,
-}
-
-pub struct DownloadUi {
-    /// Operation named by the modal title and footer.
-    pub operation: DeviceOperation,
-    /// Finished task labels, oldest first.
-    pub past: Vec<String>,
-    /// The task currently running.
-    pub current: Option<String>,
-    /// `(index, total)` of the current procedure step; total 0 while
-    /// still in the preparation stages.
-    pub step: (usize, usize),
-    /// Byte progress within the current step, when it has one.
-    pub data: Option<(u64, u64)>,
-    /// The outcome, once the worker is done.
-    pub result: Option<Result<String, String>>,
-    /// First wrapped result row shown in the finished modal. The renderer
-    /// clamps this against the current terminal size after every resize.
-    pub result_scroll: u16,
-    /// Spinner phase, advanced every UI tick.
-    pub spinner: usize,
-    /// Present while the worker continuously scans for one physical
-    /// programming-mode device. A serial shortcut is exposed only when the
-    /// project has a usable serial and the product mask supports it.
-    pub assignment_prompt: Option<AssignmentPrompt>,
-    /// Present while the load waits for the operator to enter a locked
-    /// device's access key.
-    pub access_key_prompt: Option<AccessKeyPrompt>,
-    /// Present while the load waits for the operator to enter the
-    /// certificate of a device that answers none of the project's keys.
-    pub certificate_prompt: Option<CertificatePrompt>,
-    /// Present while the load waits for the operator's yes or no about
-    /// this device.
-    pub question_prompt: Option<(ProjectDeviceId, LoadQuestion)>,
-    /// Retain physical reports and typed failures after rendering their summary.
-    pub execution: Option<ProjectResult<ProjectBatchReport>>,
-    worker: Worker,
-}
-
-impl DownloadUi {
-    /// What the operation did against the wishes of the project on each
-    /// device it reached, one line per warning, also after a failure: a
-    /// device programmed before the failing one keeps its warnings.
-    pub fn warnings(&self) -> Vec<String> {
-        let report = match &self.execution {
-            Some(Ok(report)) => report,
-            Some(Err(ProjectError::ProjectBatch(failure))) => &failure.report,
-            _ => return Vec::new(),
-        };
-
-        report
-            .devices
-            .iter()
-            .flat_map(|device| device.warnings.iter().map(move |warning| format!("{}: {warning}", device.id)))
-            .collect()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AssignmentPrompt {
-    pub serial_number: Option<[u8; 6]>,
-    /// The USB interface can be put into programming mode instead, for an
-    /// interface without a programming button.
-    pub interface: bool,
-}
-
-/// The access key being entered for a device that refused the stored one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccessKeyPrompt {
-    pub device: ProjectDeviceId,
-    /// The access level the device grants without the key.
-    pub level: u8,
-    /// Hex digits typed so far; rendered masked.
-    pub input: String,
-    pub error: Option<String>,
-}
-
-/// The certificate being entered for a device that answers none of the
-/// keys the project holds for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CertificatePrompt {
-    pub device: ProjectDeviceId,
-    /// The serial number of the device to open.
-    pub serial: [u8; 6],
-    /// The certificate as typed so far: the label on the device, or the
-    /// FDSK as 32 hex digits. Shown as typed: it is copied off the device
-    /// by eye, and a masked field cannot be checked against it.
-    pub input: String,
-    pub error: Option<String>,
 }
 
 /// The longest certificate that is accepted: a label of six groups of six
 /// with their dashes.
 const CERTIFICATE_INPUT_LIMIT: usize = 48;
 
-/// What the App needs to start a download; provided from the CLI.
-pub struct DownloadContext {
-    pub target: InterfaceSelection,
-    pub master_data: Option<PathBuf>,
-    pub security: SecurityArgs,
+/// The digits of an access key.
+const ACCESS_KEY_INPUT_LIMIT: usize = 8;
+
+/// The popup over the operation that runs, or over its result.
+pub struct OperationPopup {
+    id: OperationId,
+    /// First wrapped result row shown. The renderer clamps this against the
+    /// current terminal size after every resize.
+    pub result_scroll: u16,
+    /// Spinner phase, advanced every UI tick.
+    pub spinner: usize,
+    /// The access key or certificate as typed so far. A key is rendered
+    /// masked. A certificate is shown: it is copied off the device by eye,
+    /// and a masked field cannot be checked against it.
+    pub input: String,
+    /// Why the operation did not take the input.
+    pub error: Option<String>,
 }
 
 /// The chooser of the interface the bus is reached through: automatic
@@ -184,416 +96,19 @@ impl InterfaceMenu {
     }
 }
 
-/// Operation dialogs and worker progress, independent of product selection.
-/// Bus execution remains owned by the client operation on the worker.
+/// Operation dialogs and what they have selected.
 #[derive(Default)]
 pub struct OperationUi {
-    pub(super) download_context: Option<DownloadContext>,
     pub(super) programming_dialog: Option<ProgrammingDialog>,
     pub(super) unload_confirmation: Option<UnloadScope>,
     /// The task highlighted in the open device task menu.
     pub(super) device_task_menu: Option<DeviceTask>,
     /// The open interface chooser.
     pub(super) interface_menu: Option<InterfaceMenu>,
-    download: Option<DownloadUi>,
+    popup: Option<OperationPopup>,
 }
 
 impl OperationUi {
-    pub(super) fn start(&mut self, operation: DeviceOperation, worker: Worker) {
-        self.download = Some(DownloadUi {
-            operation,
-            worker,
-            past: Vec::new(),
-            current: None,
-            step: (0, 0),
-            data: None,
-            result: None,
-            result_scroll: 0,
-            spinner: 0,
-            assignment_prompt: None,
-            access_key_prompt: None,
-            certificate_prompt: None,
-            question_prompt: None,
-            execution: None,
-        });
-    }
-
-    pub(super) fn complete(
-        &mut self,
-        result: Result<String, String>,
-        execution: Option<ProjectResult<ProjectBatchReport>>,
-    ) {
-        if let Some(download) = &mut self.download {
-            download.result = Some(result);
-            download.execution = execution;
-        }
-    }
-
-    pub(super) fn poll(&mut self) -> Option<Result<WorkerOutcome, String>> {
-        let mut completion = None;
-        {
-            let Some(download) = &mut self.download else { return None };
-
-            download.spinner = download.spinner.wrapping_add(1);
-
-            while let Ok(message) = download.worker.messages.try_recv() {
-                match message {
-                    WorkerMessage::Task(label, index, total) => {
-                        download.assignment_prompt = None;
-
-                        if let Some(previous) = download.current.take() {
-                            download.past.push(previous);
-                        }
-
-                        download.current = Some(label);
-                        download.step = (index, total);
-                        download.data = None;
-                    }
-                    WorkerMessage::Data(done, total) => {
-                        download.data = Some((done, total));
-                    }
-                    WorkerMessage::AwaitingProgrammingMode { serial_number, interface } => {
-                        if let Some(previous) = download.current.take() {
-                            download.past.push(previous);
-                        }
-
-                        download.current = Some("Waiting for one device in physical programming mode".into());
-                        download.step = (0, 0);
-                        download.data = None;
-                        download.assignment_prompt = Some(AssignmentPrompt { serial_number, interface });
-                    }
-                    WorkerMessage::AccessKeyRequest { device, level } => {
-                        download.access_key_prompt =
-                            Some(AccessKeyPrompt { device, level, input: String::new(), error: None });
-                    }
-                    WorkerMessage::CertificateRequest { device, serial } => {
-                        // The device was found, so a wait for its
-                        // programming button is over.
-                        download.assignment_prompt = None;
-                        download.certificate_prompt =
-                            Some(CertificatePrompt { device, serial, input: String::new(), error: None });
-                    }
-                    WorkerMessage::Question { device, question } => {
-                        // A question follows the device's identification, so
-                        // a wait for its programming button is over.
-                        download.assignment_prompt = None;
-                        download.question_prompt = Some((device, question));
-                    }
-                    WorkerMessage::Done(result) => {
-                        download.assignment_prompt = None;
-                        download.access_key_prompt = None;
-                        download.certificate_prompt = None;
-                        download.question_prompt = None;
-
-                        if let Some(previous) = download.current.take() {
-                            download.past.push(previous);
-                        }
-
-                        completion = Some(result);
-                    }
-                }
-            }
-        }
-
-        completion
-    }
-
-    pub fn download(&self) -> Option<&DownloadUi> {
-        self.download.as_ref()
-    }
-
-    pub fn download_active(&self) -> bool {
-        self.download.is_some()
-    }
-
-    pub fn download_finished(&self) -> bool {
-        self.download.as_ref().is_some_and(|download| download.result.is_some())
-    }
-
-    /// What a finished read task read from its device. `None` for any
-    /// other task, and for a read that failed.
-    pub fn read_parameters(&self) -> Option<&[ReadParameter]> {
-        let download = self.download.as_ref()?;
-        if download.operation != DeviceOperation::Task(DeviceTask::Read) {
-            return None;
-        }
-
-        download.execution.as_ref()?.as_ref().ok()?.devices.first()?.adjusted.as_deref()
-    }
-
-    /// Whether the result shown holds a value the project does not: what
-    /// taking over would change.
-    pub fn read_differs(&self) -> bool {
-        self.read_parameters()
-            .is_some_and(|read| read.iter().any(|parameter| parameter.differs && parameter.value.is_ok()))
-    }
-
-    /// Move through a finished download result. The renderer owns the
-    /// viewport-dependent upper bound and clamps this value on the next draw.
-    pub fn scroll_download_result(&mut self, delta: i16) {
-        let Some(download) = self.download.as_mut().filter(|download| download.result.is_some()) else {
-            return;
-        };
-
-        download.result_scroll = if delta.is_negative() {
-            download.result_scroll.saturating_sub(delta.unsigned_abs())
-        } else {
-            download.result_scroll.saturating_add(delta as u16)
-        };
-    }
-
-    pub fn reset_download_result_scroll(&mut self) {
-        if let Some(download) = self.download.as_mut().filter(|download| download.result.is_some()) {
-            download.result_scroll = 0;
-        }
-    }
-
-    pub fn scroll_download_result_to_end(&mut self) {
-        if let Some(download) = self.download.as_mut().filter(|download| download.result.is_some()) {
-            // The exact last row depends on the popup size. The renderer turns
-            // this sentinel into that row before the next input event.
-            download.result_scroll = u16::MAX;
-        }
-    }
-
-    pub fn clamp_download_result_scroll(&mut self, maximum: u16) {
-        if let Some(download) = self.download.as_mut() {
-            download.result_scroll = download.result_scroll.min(maximum);
-        }
-    }
-
-    pub fn assignment_prompt_active(&self) -> bool {
-        self.download.as_ref().is_some_and(|download| download.assignment_prompt.is_some())
-    }
-
-    /// Choose the serial-number alternative offered by the active IA
-    /// assignment prompt.
-    pub fn use_serial_number_for_assignment(&mut self) {
-        let Some(download) = &mut self.download else { return };
-        let Some(prompt) = download.assignment_prompt else { return };
-        let Some(serial) = prompt.serial_number else { return };
-
-        if download.worker.answers.send(Answer::UseSerialNumber).is_ok() {
-            download.assignment_prompt = None;
-            download.current = Some(format!("Selecting device by serial {}", format_serial(&serial)));
-        }
-    }
-
-    /// Put the USB interface into programming mode for the active IA
-    /// assignment prompt: the interface is then the device given the
-    /// address. The prompt stays, as the wait goes on until the scan finds
-    /// the interface.
-    pub fn switch_interface_for_assignment(&mut self) {
-        let Some(download) = &mut self.download else { return };
-        let Some(prompt) = &mut download.assignment_prompt else { return };
-
-        if !prompt.interface {
-            return;
-        }
-
-        if download.worker.answers.send(Answer::SwitchInterface).is_ok() {
-            prompt.interface = false;
-            download.current = Some("Putting the USB interface into programming mode".into());
-        }
-    }
-
-    /// Stop an IA assignment that is waiting for a physical programming
-    /// button. Other programming stages remain deliberately non-interactive.
-    pub fn cancel_assignment_prompt(&mut self) {
-        let Some(download) = &mut self.download else { return };
-        if download.assignment_prompt.take().is_none() {
-            return;
-        }
-
-        if download.worker.answers.send(Answer::Cancel).is_ok() {
-            download.current = Some("Cancelling individual-address assignment".into());
-        }
-    }
-
-    pub fn access_key_prompt_active(&self) -> bool {
-        self.download.as_ref().is_some_and(|download| download.access_key_prompt.is_some())
-    }
-
-    /// Type one character of the access key; only hex digits count, up to
-    /// the key's eight.
-    pub fn access_key_input(&mut self, character: char) {
-        let Some(prompt) = self.download.as_mut().and_then(|download| download.access_key_prompt.as_mut()) else {
-            return;
-        };
-
-        if character.is_ascii_hexdigit() && prompt.input.len() < 8 {
-            prompt.input.push(character);
-            prompt.error = None;
-        }
-    }
-
-    pub fn access_key_backspace(&mut self) {
-        if let Some(prompt) = self.download.as_mut().and_then(|download| download.access_key_prompt.as_mut()) {
-            prompt.input.pop();
-        }
-    }
-
-    /// Answer the load with the entered key. An incomplete key stays in the
-    /// prompt with an error.
-    pub fn submit_access_key(&mut self) {
-        let Some(download) = &mut self.download else { return };
-        let Some(prompt) = &mut download.access_key_prompt else { return };
-
-        match parse_access_key(&prompt.input) {
-            Ok(key) => {
-                let device = prompt.device.clone();
-
-                if download.worker.answers.send(Answer::AccessKey(Some(key))).is_ok() {
-                    download.access_key_prompt = None;
-                    download.current = Some(format!("{device}: authorizing with the entered access key"));
-                }
-            }
-            Err(_) => prompt.error = Some("an access key is 8 hex digits".into()),
-        }
-    }
-
-    /// Answer the load without a key; the device's load fails as refused.
-    pub fn decline_access_key(&mut self) {
-        let Some(download) = &mut self.download else { return };
-
-        if download.access_key_prompt.take().is_some() {
-            let _ = download.worker.answers.send(Answer::AccessKey(None));
-        }
-    }
-
-    pub fn certificate_prompt_active(&self) -> bool {
-        self.download.as_ref().is_some_and(|download| download.certificate_prompt.is_some())
-    }
-
-    /// Type one character of the certificate. A label has letters, digits
-    /// and dashes, a bare FDSK hex digits; nothing else is part of either.
-    pub fn certificate_input(&mut self, character: char) {
-        let Some(prompt) = self.download.as_mut().and_then(|download| download.certificate_prompt.as_mut()) else {
-            return;
-        };
-
-        if (character.is_ascii_alphanumeric() || character == '-') && prompt.input.len() < CERTIFICATE_INPUT_LIMIT {
-            prompt.input.push(character.to_ascii_uppercase());
-            prompt.error = None;
-        }
-    }
-
-    pub fn certificate_backspace(&mut self) {
-        if let Some(prompt) = self.download.as_mut().and_then(|download| download.certificate_prompt.as_mut()) {
-            prompt.input.pop();
-        }
-    }
-
-    /// Answer the load with the entered certificate. One that does not
-    /// read, or that names another device than the one to open, stays in
-    /// the prompt with an error.
-    pub fn submit_certificate(&mut self) {
-        let Some(download) = &mut self.download else { return };
-        let Some(prompt) = &mut download.certificate_prompt else { return };
-
-        let decoded = match parse_fdsk(&prompt.input) {
-            Ok(decoded) => decoded,
-            Err(_) => {
-                prompt.error = Some("not a device certificate, nor an FDSK of 32 hex digits".into());
-
-                return;
-            }
-        };
-
-        // A certificate names its device. A bare FDSK names none and
-        // proves itself by opening the device or not.
-        if let Some(named) = decoded.serial.filter(|named| *named != prompt.serial) {
-            prompt.error = Some(format!(
-                "this is the certificate of {}, not of {}",
-                format_serial(&named),
-                format_serial(&prompt.serial)
-            ));
-
-            return;
-        }
-
-        let device = prompt.device.clone();
-
-        if download.worker.answers.send(Answer::Certificate(Some(*decoded.key()))).is_ok() {
-            download.certificate_prompt = None;
-            download.current = Some(format!("{device}: opening with the entered certificate"));
-        }
-    }
-
-    /// Answer the load without a certificate; the device's load fails
-    /// because no key worked.
-    pub fn decline_certificate(&mut self) {
-        let Some(download) = &mut self.download else { return };
-
-        if download.certificate_prompt.take().is_some() {
-            let _ = download.worker.answers.send(Answer::Certificate(None));
-        }
-    }
-
-    pub fn question_prompt_active(&self) -> bool {
-        self.download.as_ref().is_some_and(|download| download.question_prompt.is_some())
-    }
-
-    /// Answer the load's pending question. Declining fails the device's
-    /// load.
-    pub fn answer_question(&mut self, accepted: bool) {
-        let Some(download) = &mut self.download else { return };
-        let Some((device, question)) = download.question_prompt.take() else { return };
-
-        if download.worker.answers.send(Answer::Answer(accepted)).is_ok() && accepted {
-            download.current = Some(question.accepted(&device));
-        }
-    }
-
-    /// `s` at the question about a device gone from its address: load the
-    /// address by the serial number, where that answers.
-    pub fn answer_question_by_serial(&mut self) {
-        let Some(download) = &mut self.download else { return };
-        let Some((device, question)) = &download.question_prompt else { return };
-        if !question.takes_serial_number() {
-            return;
-        }
-
-        let progress = format!("{}, by its serial number", question.accepted(device));
-
-        if download.worker.answers.send(Answer::UseSerialNumber).is_ok() {
-            download.question_prompt = None;
-            download.current = Some(progress);
-        }
-    }
-
-    /// Whether the pending question takes `s` for the serial number.
-    pub fn question_takes_serial(&self) -> bool {
-        self.download
-            .as_ref()
-            .and_then(|download| download.question_prompt.as_ref())
-            .is_some_and(|(_, question)| question.takes_serial_number())
-    }
-
-    /// Close the popup once the worker finished.
-    pub fn dismiss_download(&mut self) {
-        if self.download.as_ref().is_some_and(|d| d.result.is_some()) {
-            self.download = None;
-        }
-    }
-
-    /// Overall progress of the running download, 0..=100.
-    pub fn download_ratio(&self) -> u16 {
-        let Some(download) = &self.download else { return 0 };
-
-        if download.result.is_some() {
-            return 100;
-        }
-
-        let (index, total) = download.step;
-        if total == 0 {
-            return 0;
-        }
-
-        let intra = download.data.map_or(0.0, |(done, all)| if all == 0 { 0.0 } else { done as f64 / all as f64 });
-        (((index as f64 + intra) / total as f64) * 100.0).clamp(0.0, 100.0) as u16
-    }
-
     pub fn programming_dialog(&self) -> Option<&ProgrammingDialog> {
         self.programming_dialog.as_ref()
     }
@@ -707,5 +222,233 @@ impl OperationUi {
 
     pub fn cancel_interface_menu(&mut self) {
         self.interface_menu = None;
+    }
+}
+
+// ================================================================================
+// The running operation
+// ================================================================================
+
+impl App {
+    /// The operation in the popup, running or finished.
+    pub fn operation(&self) -> Option<&Operation> {
+        self.workspace.session()?.operation(self.operations.popup.as_ref()?.id)
+    }
+
+    pub fn operation_popup(&self) -> Option<&OperationPopup> {
+        self.operations.popup.as_ref()
+    }
+
+    /// Whether an operation holds the bus and the saved project.
+    pub(super) fn operation_running(&self) -> bool {
+        self.workspace.session().is_some_and(|session| session.running().is_some())
+    }
+
+    pub fn operation_finished(&self) -> bool {
+        self.operation().is_some_and(|operation| operation.state() == OperationState::Finished)
+    }
+
+    /// Save the project and start `request` on it. The popup allows one
+    /// operation at a time, so nothing is ever queued here.
+    pub(super) fn start_operation(&mut self, request: OperationRequest) {
+        if self.operation_running() {
+            return;
+        }
+
+        if let Err(error) = self.persist_tui_preferences() {
+            self.set_status_message(format!("Project save failed: {error}"));
+
+            return;
+        }
+
+        let Some(open) = self.workspace.open_project_mut() else {
+            self.set_status_message("No project is open to reach a device of");
+
+            return;
+        };
+
+        let started = open.session.enqueue(request);
+        open.refresh_navigation();
+
+        match started {
+            Ok(id) => {
+                self.operations.popup =
+                    Some(OperationPopup { id, result_scroll: 0, spinner: 0, input: String::new(), error: None });
+            }
+            Err(error) => self.set_status_message(format!("Project save failed: {error}")),
+        }
+    }
+
+    /// Take what the operation has sent; called every UI tick.
+    pub fn poll_operation(&mut self) {
+        if let Some(popup) = &mut self.operations.popup {
+            popup.spinner = popup.spinner.wrapping_add(1);
+        }
+
+        let Some(open) = self.workspace.open_project_mut() else { return };
+
+        // The operation may have stored serial numbers in the project.
+        if open.session.poll_operations() == OperationPoll::Finished {
+            open.refresh_navigation();
+        }
+    }
+
+    /// Close the popup once the operation is through.
+    pub fn dismiss_operation(&mut self) {
+        if !self.operation_finished() {
+            return;
+        }
+
+        if let Some(popup) = self.operations.popup.take()
+            && let Some(session) = self.workspace.session_mut()
+        {
+            session.remove_operation(popup.id);
+        }
+    }
+
+    // ================================================================================
+    // Its prompts
+    // ================================================================================
+
+    pub fn prompt(&self) -> Option<&Prompt> {
+        self.operation()?.prompt()
+    }
+
+    /// Type one character of an access key or a certificate. Only hex
+    /// digits are part of a key. A certificate's label has letters, digits
+    /// and dashes, and a bare FDSK hex digits.
+    pub fn prompt_input(&mut self, character: char) {
+        let (accepted, limit) = match self.prompt() {
+            Some(Prompt::AccessKey { .. }) => (character.is_ascii_hexdigit(), ACCESS_KEY_INPUT_LIMIT),
+            Some(Prompt::Certificate { .. }) => {
+                (character.is_ascii_alphanumeric() || character == '-', CERTIFICATE_INPUT_LIMIT)
+            }
+            Some(Prompt::Assignment { .. } | Prompt::Question { .. }) | None => return,
+        };
+
+        if let Some(popup) = &mut self.operations.popup
+            && accepted
+            && popup.input.len() < limit
+        {
+            popup.input.push(character.to_ascii_uppercase());
+            popup.error = None;
+        }
+    }
+
+    pub fn prompt_backspace(&mut self) {
+        if let Some(popup) = &mut self.operations.popup {
+            popup.input.pop();
+        }
+    }
+
+    /// Answer with what was typed. Input that is no answer stays in the
+    /// prompt, with the reason.
+    pub fn submit_prompt(&mut self) {
+        let Some(input) = self.operations.popup.as_ref().map(|popup| popup.input.clone()) else { return };
+
+        self.answer(|operation| match operation.prompt() {
+            Some(Prompt::AccessKey { .. }) => operation.enter_access_key(&input),
+            Some(Prompt::Certificate { .. }) => operation.enter_certificate(&input),
+            Some(Prompt::Assignment { .. } | Prompt::Question { .. }) | None => Err(PromptError::NotAsked),
+        });
+    }
+
+    pub fn accept_question(&mut self) {
+        self.answer(Operation::accept);
+    }
+
+    pub fn decline_prompt(&mut self) {
+        self.answer(Operation::decline);
+    }
+
+    pub fn use_serial_number(&mut self) {
+        self.answer(Operation::use_serial_number);
+    }
+
+    pub fn switch_interface(&mut self) {
+        self.answer(Operation::switch_interface);
+    }
+
+    fn answer(&mut self, answer: impl FnOnce(&mut Operation) -> Result<(), PromptError>) {
+        let Some(operation) = self.workspace.session_mut().and_then(|session| session.running_mut()) else { return };
+        let answered = answer(operation);
+        let Some(popup) = &mut self.operations.popup else { return };
+
+        match answered {
+            Ok(()) => {
+                popup.input.clear();
+                popup.error = None;
+            }
+            // A key that means nothing to this prompt.
+            Err(PromptError::NotAsked) => {}
+            Err(error) => popup.error = Some(error.to_string()),
+        }
+    }
+
+    // ================================================================================
+    // Its result
+    // ================================================================================
+
+    /// Move through a finished result. The renderer owns the upper bound,
+    /// which depends on the viewport, and clamps this on the next draw.
+    pub fn scroll_operation_result(&mut self, delta: i16) {
+        if let Some(popup) = self.operations.popup.as_mut() {
+            popup.result_scroll = popup.result_scroll.saturating_add_signed(delta);
+        }
+    }
+
+    pub fn scroll_operation_result_to_start(&mut self) {
+        if let Some(popup) = self.operations.popup.as_mut() {
+            popup.result_scroll = 0;
+        }
+    }
+
+    pub fn scroll_operation_result_to_end(&mut self) {
+        if let Some(popup) = self.operations.popup.as_mut() {
+            // The exact last row depends on the popup size. The renderer
+            // turns this sentinel into that row before the next input event.
+            popup.result_scroll = u16::MAX;
+        }
+    }
+
+    pub fn clamp_operation_result_scroll(&mut self, maximum: u16) {
+        if let Some(popup) = self.operations.popup.as_mut() {
+            popup.result_scroll = popup.result_scroll.min(maximum);
+        }
+    }
+
+    /// Take the values a read task found on the device over into the
+    /// editor, where they differ from the project's, and close its result.
+    /// They are an edit like any other, to be saved or not by the user.
+    pub fn take_over_read_parameters(&mut self) {
+        let Some(id) = self.operations.popup.as_ref().map(|popup| popup.id) else { return };
+        let Some(session) = self.workspace.session_mut() else { return };
+
+        let taken_over = session.take_over_read(id);
+
+        match taken_over {
+            Ok(Some(done)) => {
+                let mut message =
+                    format!("{} value(s) taken over from the device; save the device to keep them", done.taken);
+
+                if done.unshown > 0 {
+                    message.push_str(&format!(", {} not shown by this configuration", done.unshown));
+                }
+
+                if done.unread > 0 {
+                    message.push_str(&format!(", {} not read", done.unread));
+                }
+
+                self.product_edited();
+                self.dismiss_operation();
+                self.set_status_message(message);
+            }
+            Ok(None) => {}
+            // Nothing was taken over, so the result stays to be read.
+            Err(error) => {
+                self.product_edited();
+                self.set_status_message(format!("Cannot change the device: {error}"));
+            }
+        }
     }
 }
