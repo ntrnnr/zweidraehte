@@ -83,6 +83,7 @@ pub use management::{
 };
 pub use materialized::{KeyState, Keyed, MaterializedDevice, Unkeyed};
 pub use operation::{ProjectFinalizationFailure, ProjectOperation};
+pub use product::has_ip_side;
 pub use programming::{ProgrammingObserver, ProgrammingPolicy, ProjectProgramming};
 pub use status::{ProgrammingSnapshot, ProjectStatusCache, ProjectStatusInputs, ProjectStatusRequest, StatusRevision};
 pub use target::SerialAddressingSupport;

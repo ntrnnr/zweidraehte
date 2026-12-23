@@ -11,6 +11,7 @@ test-fixtures = []
 
 [dependencies]
 thiserror.workspace = true
+time = "0.3.47"
 quick-xml.workspace = true
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
 # Status calculation and programming resolve Master Data through the shared

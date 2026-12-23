@@ -4,15 +4,16 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use zweidraehte_ets_files::runtime::model::ParameterValue;
-use zweidraehte_project::{NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority};
-use zweidraehte_proto::address::GroupAddress;
+use zweidraehte_project::{IpServiceSecurity, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority};
+use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use super::render::draft_net;
 use super::{ProjectEditor, SerialUpdates};
-use crate::ObjectFlag;
 use crate::fixture::{LEVEL, PROJECT, bench, id, level, links, open, set_level};
+use crate::ip::{IpSide, first_configuration, free_addresses};
 use crate::keys::EditableKey;
 use crate::topology::TopologyAction;
+use crate::{Error, ObjectFlag};
 
 #[test]
 fn an_edit_of_one_device_is_in_the_draft_at_once_and_leaves_the_others_alone() {
@@ -181,6 +182,122 @@ fn a_save_forgets_the_devices_that_are_gone_however_they_went() {
     editor.redo().expect("redo").expect("the deletion");
     editor.save(None).expect("project saves");
     assert!(!keys_name_relay(&editor));
+}
+
+const LABEL: &str = "AD5N5L-N654AA-CAQDAQ-CQMBYI-BEFAWD-ANBYHX";
+const LABEL_SERIAL: [u8; 6] = [0x00, 0xFA, 0xDE, 0xAD, 0xBE, 0xEF];
+
+#[test]
+fn a_certificate_has_to_be_that_of_the_device_and_can_be_put_right() {
+    let (_directory, mut editor) = bench();
+    let certificate = EditableKey::DeviceFdsk(id("button"));
+    let stored = |editor: &ProjectEditor| {
+        let stored = editor.stored_keys(std::slice::from_ref(&certificate)).expect("the keys read").remove(0);
+        stored.map(|key| key.text.as_str().expect("it is text").to_owned())
+    };
+
+    editor.persist_key(&certificate, &"11".repeat(16)).expect("nothing is there yet");
+    editor.persist_key(&certificate, LABEL).expect_err("another one is there");
+    editor.replace_key(&certificate, LABEL).expect("it is replaced");
+    assert_eq!(stored(&editor).as_deref(), Some(LABEL));
+
+    // The serial number counts from when it is typed, and not from the save.
+    let with_serial = |editor: &mut ProjectEditor, serial| {
+        editor.edit_project("Changed", |project| project.render_device_serial_update(&id("button"), Some(serial)))
+    };
+    with_serial(&mut editor, [0, 0xFA, 0, 0, 0, 1]).expect("the serial is changed");
+    let error = editor.replace_key(&certificate, LABEL).expect_err("it is of another device");
+    assert!(matches!(error, Error::SerialMismatch { embedded: LABEL_SERIAL, .. }), "{error}");
+
+    editor.remove_key(&certificate).expect("it can go");
+    assert_eq!(stored(&editor), None);
+    editor.remove_key(&EditableKey::DeviceToolKey(id("button"))).expect_err("it is needed");
+}
+
+#[test]
+fn a_project_without_a_key_store_gets_one_with_its_first_key() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("project.knx");
+    fs::write(&path, PROJECT).expect("project is written");
+    let mut editor = ProjectEditor::open(path).expect("project opens");
+    let key = EditableKey::AccessKey(None);
+
+    assert_eq!(editor.stored_keys(std::slice::from_ref(&key)).expect("there is no file"), [None]);
+    editor.persist_key(&key, "0000BEEF").expect("the store is made");
+    assert!(editor.stored_keys(&[key]).expect("the keys read")[0].is_some());
+}
+
+#[test]
+fn keys_go_into_a_keyring_and_come_back() {
+    let (directory, mut editor) = bench();
+    let file = directory.path().join("bench.knxkeys");
+    let tool_key = EditableKey::DeviceToolKey(id("relay"));
+    let text = "00112233445566778899AABBCCDDEEFF";
+    editor.persist_key(&tool_key, text).expect("the key is stored");
+
+    set_level(&mut editor, "button", 42).expect("level is in range");
+    assert!(matches!(editor.export_keyring(&file, "secret"), Err(Error::UnsavedEdits)));
+    editor.save(None).expect("project saves");
+    editor.export_keyring(&file, "secret").expect("the keyring is written");
+    editor.export_keyring(&file, "secret").expect("it is written again");
+
+    let (_other, mut other) = bench();
+    other.import_keyring(&file, "wrong").expect_err("the password is wrong");
+    let summary = other.import_keyring(&file, "secret").expect("the keys are taken over");
+    assert_eq!((summary.matched_devices, summary.matched_groups), (2, 1));
+    let stored = other.stored_keys(&[tool_key]).expect("the keys read").remove(0).expect("it was in the file");
+    assert_eq!(stored.text.as_str(), Ok(text));
+}
+
+/// An interface on twisted pair next to a KNX/IP line. The project had a
+/// problem before: two devices have one address.
+const WITH_INTERFACE: &str = r#"area 1 bench {
+line 0 backbone { medium ip domain "224.0.23.12" project_installation_id 1.0 }
+line 1 main { medium tp1
+  device relay { product package:"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" catalog_item "relay" address 1.1.20 data_secure enabled }
+  device lamp { product package:"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" catalog_item "relay" address 1.1.20 data_secure disabled }
+} }
+"#;
+
+#[test]
+fn the_ip_side_is_set_up_secured_and_follows_data_secure() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("project.knx");
+    fs::write(&path, WITH_INTERFACE).expect("project is written");
+    let mut editor = ProjectEditor::open(path).expect("project opens");
+    open(&mut editor, "relay");
+
+    let relay = id("relay");
+    let side = IpSide { additional_addresses: 2, users: 3, tunnelling_users: 2, is_secure: true };
+    let device = &editor.project().devices[&relay];
+    let mut ip = first_configuration(editor.project(), device, &side, "Interface");
+    let free = free_addresses(editor.project(), device, 2);
+    assert_eq!(free, [IndividualAddress::new(1, 1, 21), IndividualAddress::new(1, 1, 22)]);
+
+    // What was wrong before is in nobody's way.
+    ip.additional_individual_addresses = free;
+    let security = ip.security.as_mut().expect("the product has IP Secure");
+    security.device_management = IpServiceSecurity::Secure;
+    security.tunnelling = IpServiceSecurity::Secure;
+    editor.set_ip_configuration(&relay, "Set up", ip.clone(), &side).expect("it is a valid configuration");
+    let stored = editor.project().devices[&relay].ip.clone().expect("it is configured");
+    assert_eq!(stored.password_users.len(), 3);
+
+    // Something new is.
+    ip.additional_individual_addresses.push(IndividualAddress::new(1, 2, 1));
+    let error = editor.set_ip_configuration(&relay, "Changed", ip, &side).expect_err("it is on another line");
+    assert!(error.to_string().contains("outside its area/line"), "{error}");
+    assert!(!error.to_string().contains("lamp"), "{error}");
+
+    editor.set_data_secure(&relay, "Switched off", false).expect("the device follows");
+    let device = &editor.project().devices[&relay];
+    let plain = device.ip.clone().expect("it is still configured");
+    assert!(!device.data_secure.is_enabled());
+    assert!(plain.password_users.is_empty());
+    assert_eq!(plain.security.expect("the product has it").tunnelling, IpServiceSecurity::Plain);
+
+    editor.undo().expect("undo").expect("one step");
+    assert_eq!(editor.project().devices[&relay].ip, Some(stored));
 }
 
 #[test]

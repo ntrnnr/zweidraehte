@@ -17,6 +17,8 @@ mod error;
 mod fixture;
 pub mod identifier;
 pub mod interface;
+pub mod ip;
+pub mod keyring;
 pub mod keys;
 pub mod operation;
 pub mod product;

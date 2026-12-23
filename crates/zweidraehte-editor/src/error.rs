@@ -1,15 +1,18 @@
 //! What can go wrong while a project is edited.
 
+use std::path::PathBuf;
+
 use thiserror::Error;
 use zweidraehte_client::cli::SecurityArgsError;
 use zweidraehte_ets_files::MasterDataError;
 use zweidraehte_ets_files::archive::PackageStoreError;
+use zweidraehte_ets_files::keyring::KnxKeysError;
 use zweidraehte_ets_files::product::ProductError;
 use zweidraehte_ets_files::runtime::baggage::BaggageError;
 use zweidraehte_ets_files::runtime::configuration::ConfigurationError;
 use zweidraehte_project::{
-    Diagnostic, KeyStoreError, Medium, ParseError, ProjectDeviceId, ProjectStoreError, RenderError, SegmentRef,
-    ValidationError, format_serial,
+    Diagnostic, KeyStoreError, Medium, ParseError, ProjectDeviceId, ProjectKeyringError, ProjectStoreError,
+    RenderError, SegmentRef, ValidationError, format_serial,
 };
 
 pub type Result<T> = core::result::Result<T, Error>;
@@ -56,6 +59,12 @@ pub enum Error {
     #[error("project keys are not initialized")]
     KeysNotInitialized,
 
+    #[error("the project has edits that are not saved")]
+    UnsavedEdits,
+
+    #[error("cannot write {}: {source}", path.display())]
+    Write { path: PathBuf, source: std::io::Error },
+
     /// The device certificate names another device than the project does.
     #[error("FDSK serial {} disagrees with project serial {}", format_serial(.embedded), format_serial(.configured))]
     SerialMismatch { embedded: [u8; 6], configured: [u8; 6] },
@@ -90,6 +99,12 @@ pub enum Error {
 
     #[error(transparent)]
     Keyring(#[from] SecurityArgsError),
+
+    #[error(transparent)]
+    KeyringFile(#[from] KnxKeysError),
+
+    #[error(transparent)]
+    ProjectKeyring(#[from] ProjectKeyringError),
 
     #[error(transparent)]
     Commissioning(#[from] zweidraehte_commissioning::Error),

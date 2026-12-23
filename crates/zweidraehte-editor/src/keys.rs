@@ -1,10 +1,12 @@
 //! The project's keys as an operator enters them.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU8;
 
 use zweidraehte_project::{
-    KeyEpoch, KeyId, KeyKind, KeyMaterialSource, KeyMetadata, KeyOrigin, KeyScope, NetId, ProjectDeviceId,
-    ProjectStore, parse_fdsk,
+    KeyEpoch, KeyId, KeyKind, KeyMaterialSource, KeyMetadata, KeyOrigin, KeyScope, KeyStoreError, NetId,
+    ProjectDeviceId, ProjectKeys, ProjectStore, SpelledCredential, parse_access_key, parse_fdsk, parse_key16,
+    parse_password,
 };
 
 use crate::project::ProjectEditor;
@@ -23,6 +25,63 @@ pub enum EditableKey {
         net: NetId,
         epoch: KeyEpoch,
     },
+    /// The key of secured routing between the KNX/IP lines.
+    BackboneKey,
+    /// The code a KNX IP Secure device shows a client who it is with.
+    AuthenticationCode(ProjectDeviceId),
+    /// The password of a KNX IP Secure user. User 1 is the management.
+    IpPassword {
+        device: ProjectDeviceId,
+        user: NonZeroU8,
+    },
+}
+
+impl EditableKey {
+    fn id(&self) -> KeyId {
+        let of_device = |device: &ProjectDeviceId, kind| KeyId { scope: KeyScope::Device(device.to_string()), kind };
+
+        match self {
+            Self::DeviceFdsk(device) => of_device(device, KeyKind::Fdsk),
+            Self::DeviceToolKey(device) => of_device(device, KeyKind::ToolKey),
+            Self::AccessKey(Some(device)) => of_device(device, KeyKind::AccessKey),
+            Self::AccessKey(None) => KeyId { scope: KeyScope::Project, kind: KeyKind::AccessKey },
+            Self::GroupKey { net, .. } => KeyId { scope: KeyScope::Group(net.to_string()), kind: KeyKind::GroupKey },
+            Self::BackboneKey => KeyId { scope: KeyScope::IpBackbone, kind: KeyKind::BackboneKey },
+            Self::AuthenticationCode(device) => {
+                KeyId { scope: KeyScope::IpInterface(device.to_string()), kind: KeyKind::DeviceAuthenticationCode }
+            }
+            Self::IpPassword { device, user } => KeyId {
+                scope: KeyScope::IpUser { interface: device.to_string(), user_id: *user },
+                kind: KeyKind::IpPasswordHash,
+            },
+        }
+    }
+
+    fn epoch(&self) -> Option<KeyEpoch> {
+        if let Self::GroupKey { epoch, .. } = self { Some(*epoch) } else { None }
+    }
+
+    /// Whether a stored one can be changed; see [`KeyKind::is_replaceable`].
+    pub fn is_replaceable(&self) -> bool {
+        self.id().kind.is_replaceable()
+    }
+
+    /// Whether a stored one can be taken away; see [`KeyKind::is_removable`].
+    pub fn is_removable(&self) -> bool {
+        self.id().kind.is_removable()
+    }
+
+    /// Check what an operator typed, before it is stored.
+    pub fn check(&self, input: &str) -> core::result::Result<(), KeyStoreError> {
+        match self.id().kind {
+            KeyKind::Fdsk => parse_fdsk(input).map(drop),
+            KeyKind::AccessKey => parse_access_key(input).map(drop),
+            KeyKind::DeviceAuthenticationCode | KeyKind::IpPasswordHash => parse_password(input),
+            KeyKind::ToolKey | KeyKind::GroupKey | KeyKind::BackboneKey | KeyKind::TunnellingKey => {
+                parse_key16(input).map(drop)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,45 +160,66 @@ impl ProjectEditor {
         key_entries(&ProjectStore::open(self.path())?)
     }
 
+    /// The keys `targets` as the project's owner may see them, in the same
+    /// order. A project that was never saved here has none.
+    pub fn stored_keys(&self, targets: &[EditableKey]) -> Result<Vec<Option<SpelledCredential>>> {
+        let Some(keys) = ProjectStore::open_keys(self.path())? else { return Ok(vec![None; targets.len()]) };
+        let ids: Vec<_> = targets.iter().map(EditableKey::id).collect();
+
+        Ok(keys.spelled(&ids)?)
+    }
+
     /// Store a key the operator entered. Keys are not part of the
     /// project's source, so there is nothing to save or undo.
+    ///
+    /// Another one in its place is a conflict.
     pub fn persist_key(&mut self, target: &EditableKey, input: &str) -> Result<()> {
+        self.store_key(target, input, false)
+    }
+
+    /// [`Self::persist_key`] in place of the one that is stored, where that
+    /// can be: see [`EditableKey::is_replaceable`].
+    pub fn replace_key(&mut self, target: &EditableKey, input: &str) -> Result<()> {
+        self.store_key(target, input, true)
+    }
+
+    fn store_key(&mut self, target: &EditableKey, input: &str, replaces: bool) -> Result<()> {
+        let mut origin = KeyOrigin::Manual;
+
+        if let EditableKey::DeviceFdsk(device) = target
+            && let Some(embedded) = parse_fdsk(input)?.serial
+        {
+            origin = KeyOrigin::DeviceLabel;
+
+            let configured = self.project().devices.get(device).and_then(|device| device.serial);
+            if let Some(configured) = configured.filter(|configured| *configured != embedded) {
+                return Err(Error::SerialMismatch { embedded, configured });
+            }
+        }
+
+        self.edit_keys(|keys| keys.enter(target.id(), target.epoch(), input, origin, replaces))
+    }
+
+    /// Take a stored key away, where the project can do without it: see
+    /// [`EditableKey::is_removable`].
+    pub fn remove_key(&mut self, target: &EditableKey) -> Result<()> {
+        self.edit_keys(|keys| keys.remove(&target.id()))
+    }
+
+    /// Edit the keys on disk. A project that has none yet gets its key store.
+    fn edit_keys(
+        &mut self,
+        edit: impl FnOnce(&mut ProjectKeys<'_>) -> core::result::Result<(), KeyStoreError>,
+    ) -> Result<()> {
         self.invalidate_status();
 
         let mut writer = ProjectStore::open(self.path())?.into_writer()?;
         writer.check_authored(self.saved_source())?;
 
-        let configured = match target {
-            EditableKey::DeviceFdsk(device) => writer.authored().devices.get(device).and_then(|device| device.serial),
-            _ => None,
-        };
-        let mut keys = writer.keys_mut().ok_or(Error::KeysNotInitialized)?;
-
-        match target {
-            EditableKey::DeviceFdsk(device) => {
-                let decoded = parse_fdsk(input)?;
-
-                if let (Some(configured), Some(embedded)) = (configured, decoded.serial)
-                    && configured != embedded
-                {
-                    return Err(Error::SerialMismatch { embedded, configured });
-                }
-
-                let origin = if decoded.serial.is_some() { KeyOrigin::DeviceLabel } else { KeyOrigin::Manual };
-
-                keys.put_device_fdsk(device.as_str(), input, origin)?;
-            }
-            EditableKey::DeviceToolKey(device) => {
-                keys.put_device_tool_key(device.as_str(), input, KeyOrigin::Manual)?;
-            }
-            EditableKey::AccessKey(device) => {
-                keys.put_access_key(device.as_ref().map(ProjectDeviceId::as_str), input, KeyOrigin::Manual)?;
-            }
-            EditableKey::GroupKey { net, epoch } => {
-                keys.put_group_key(net.as_str(), *epoch, input, KeyOrigin::Manual, true)?;
-            }
+        if writer.keys().is_none() && writer.state().is_none() {
+            writer.initialize()?;
         }
 
-        Ok(())
+        Ok(edit(&mut writer.keys_mut().ok_or(Error::KeysNotInitialized)?)?)
     }
 }

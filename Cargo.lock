@@ -9780,6 +9780,7 @@ dependencies = [
  "quick-xml 0.37.5",
  "tempfile",
  "thiserror 2.0.20",
+ "time",
  "tokio",
  "zweidraehte-client",
  "zweidraehte-commissioning",

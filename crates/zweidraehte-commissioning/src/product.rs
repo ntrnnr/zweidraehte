@@ -8,6 +8,7 @@ use crate::{MaterializedDevice, Unkeyed};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use zweidraehte_download::profile::names_ip_router;
 use zweidraehte_download::provider::{
     GroupFilterConfiguration, InstallationConfiguration, MembershipRole, NetSecurityPolicy, ObjectMembership,
     RfMultiTables, SecurityIntent, SegmentCouplerConfiguration, ToolManagedIpConfiguration, TopologyConfiguration,
@@ -21,7 +22,7 @@ use zweidraehte_ets_files::runtime::configuration::{
 };
 use zweidraehte_ets_files::schema::{ApplicationProgram, CouplerCapability, Knx};
 use zweidraehte_project::{
-    AuthoredProject, CouplerRoutingPolicy, MembershipRole as ProjectMembershipRole,
+    AuthoredProject, CouplerRoutingPolicy, Medium, MembershipRole as ProjectMembershipRole,
     NetSecurityPolicy as ProjectSecurityPolicy, ProductReference, ProjectDevice, ProjectDeviceId, ProjectStore,
     SegmentTopology,
 };
@@ -255,7 +256,7 @@ impl ProjectProduct {
         let mut warnings = Vec::new();
 
         if placed.ip_side_left(
-            zweidraehte_download::profile::names_ip_router(product.mask_version_id()),
+            names_ip_router(product.mask_version_id()),
             product.hardware_ip_enabled(),
             &product.programming_options().ip_configuration().value,
         ) {
@@ -370,7 +371,7 @@ impl<'a> PlacedDevice<'a> {
         let pl_domain = |candidate: &ProjectDevice| {
             project
                 .segment(candidate.segment_ref())
-                .filter(|segment| segment.medium == zweidraehte_project::Medium::Pl110)
+                .filter(|segment| segment.medium == Medium::Pl110)
                 .map(|segment| segment.domain)
         };
 
@@ -448,7 +449,7 @@ impl<'a> PlacedDevice<'a> {
         };
 
         let ip = self.ip_configuration(
-            zweidraehte_download::profile::names_ip_router(product.mask_version_id()),
+            names_ip_router(product.mask_version_id()),
             product.hardware_ip_enabled(),
             product.programming_options().ip_configuration().value,
         )?;
@@ -514,20 +515,10 @@ impl<'a> PlacedDevice<'a> {
 
     /// Whether `project_device` has a KNX/IP side.
     ///
-    /// Its mask can promise one: a device on a KNX/IP line has one, and so
-    /// has the KNXnet/IP router (`router`), whose mask is a twisted-pair mask
-    /// with KNX/IP on its other side. Its hardware can say so too
-    /// (`hardware_ip_enabled`), whatever the mask: a KNXnet/IP interface on
-    /// twisted pair runs a plain twisted-pair mask. Hardware that says it is
-    /// not IP-enabled has no IP side, whatever its mask; loose application
-    /// XML binds no hardware and has the side its mask promises.
+    /// See [`has_ip_side`]; `router` is whether its mask is a KNXnet/IP
+    /// router's.
     fn has_ip_side(&self, router: bool, hardware_ip_enabled: Option<bool>) -> bool {
-        let mask = self.device.medium == zweidraehte_project::Medium::Ip || router;
-
-        match hardware_ip_enabled {
-            Some(hardware) => hardware,
-            None => mask,
-        }
+        ip_side(self.device.medium, router, hardware_ip_enabled)
     }
 
     /// The standard IP configuration the tool gives `project_device`, if any.
@@ -748,6 +739,23 @@ fn dpt_payload_bits(main: u16) -> Option<usize> {
         270 => 160,
         _ => return None,
     })
+}
+
+/// Whether a device of the mask `mask_version` on a line of `medium` has a
+/// KNX/IP side.
+///
+/// Its mask can promise one: a device on a KNX/IP line has one, and so has the
+/// KNXnet/IP router, whose mask is a twisted-pair mask with KNX/IP on its other
+/// side. Its hardware can say so too (`hardware_ip_enabled`), whatever the mask:
+/// a KNXnet/IP interface on twisted pair runs a plain twisted-pair mask. Hardware
+/// that says it is not IP-enabled has no IP side, whatever its mask; loose
+/// application XML binds no hardware and has the side its mask promises.
+pub fn has_ip_side(medium: Medium, mask_version: &str, hardware_ip_enabled: Option<bool>) -> bool {
+    ip_side(medium, names_ip_router(mask_version), hardware_ip_enabled)
+}
+
+fn ip_side(medium: Medium, router: bool, hardware_ip_enabled: Option<bool>) -> bool {
+    hardware_ip_enabled.unwrap_or(medium == Medium::Ip || router)
 }
 
 #[cfg(test)]

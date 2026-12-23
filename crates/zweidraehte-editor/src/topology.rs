@@ -270,12 +270,12 @@ impl ProjectEditor {
         Ok(())
     }
 
-    /// Apply `action`. The result has to be a project devices can be
-    /// loaded from, or nothing changes. A deleted device is closed, and its
-    /// keys and programming record go with the next save.
+    /// Apply `action`. If the result has a problem that stops a download and
+    /// that the project did not have before, nothing changes. A deleted device
+    /// is closed, and its keys and programming record go with the next save.
     pub fn apply_topology(&mut self, action: &TopologyAction) -> Result<()> {
         let next = self.project().reparse(action.render(self.project())?)?;
-        next.validate_download()?;
+        self.check_for_new_problems(&next)?;
 
         self.commit_topology(action.done(), next)
     }
@@ -294,7 +294,7 @@ impl ProjectEditor {
         for action in actions {
             next = next.reparse(action(&next).render(&next)?)?;
         }
-        next.validate_download()?;
+        self.check_for_new_problems(&next)?;
 
         self.commit_topology(label.into(), next)
     }

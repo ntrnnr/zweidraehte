@@ -15,7 +15,8 @@ use zweidraehte_commissioning::{
     ProgrammingSnapshot, ProjectStatusCache, allocate_rf_ack_slots_in_source, generate_missing_keys,
 };
 use zweidraehte_project::{
-    AuthoredProject, DeviceProgrammingStatus, NetId, NetSecurityPolicy, ProjectDeviceId, ProjectStore, RenderError,
+    AuthoredProject, CouplerRoutingPolicy, DeviceProgrammingStatus, IpServiceSecurity, NetId, NetSecurityPolicy,
+    ProjectDeviceDraft, ProjectDeviceId, ProjectStore, RenderError,
 };
 use zweidraehte_proto::address::GroupAddress;
 
@@ -336,6 +337,78 @@ impl ProjectEditor {
         draft.security = security;
 
         self.edit_project(format!("Changed the security of {net}"), |project| project.render_net_update(&draft))
+    }
+
+    /// Switch the Data Secure of an open device, where its product has it.
+    ///
+    /// The keys of KNX IP Secure are only written to a device that uses Data
+    /// Secure, so its secured services go with it.
+    pub fn set_data_secure(&mut self, id: &ProjectDeviceId, label: impl Into<String>, on: bool) -> Result<()> {
+        let edit = |product: &mut ProductEditor| {
+            if product.view().data_secure_enabled() != on {
+                product.toggle_data_secure();
+            }
+        };
+
+        let unsecure = |edited: AuthoredProject| {
+            let device = &edited.devices[id];
+            let Some(ip) = device.ip.as_ref().filter(|ip| !on && ip.security.is_some()) else { return Ok(edited) };
+
+            let mut ip = ip.clone();
+            ip.password_users.clear();
+            if let Some(security) = &mut ip.security {
+                security.device_management = IpServiceSecurity::Plain;
+                security.tunnelling = IpServiceSecurity::Plain;
+                security.tunnelling_users.clear();
+            }
+            let draft = ProjectDeviceDraft { ip: Some(ip), ..draft_device(&edited, device) };
+
+            Ok(edited.reparse(edited.render_device_update(&draft)?)?)
+        };
+
+        self.edit_device_and(id, label, edit, unsecure).map(drop)
+    }
+
+    /// Choose what a coupler passes on.
+    pub fn set_routing(
+        &mut self,
+        id: &ProjectDeviceId,
+        label: impl Into<String>,
+        routing: CouplerRoutingPolicy,
+    ) -> Result<()> {
+        self.edit_device_draft(id, label, |draft| draft.routing = Some(routing))
+    }
+
+    /// Edit what the project has of a device, which does not have to be open.
+    /// It is refused as an edit of the topology is.
+    pub(crate) fn edit_device_draft(
+        &mut self,
+        id: &ProjectDeviceId,
+        label: impl Into<String>,
+        edit: impl FnOnce(&mut ProjectDeviceDraft),
+    ) -> Result<()> {
+        let device = self.draft.devices.get(id).ok_or_else(|| Error::UnknownDevice(id.clone()))?;
+        let mut draft = draft_device(&self.draft, device);
+        edit(&mut draft);
+
+        let next = self.draft.reparse(self.draft.render_device_update(&draft)?)?;
+        self.check_for_new_problems(&next)?;
+
+        self.commit(label, next, Follow::default())
+    }
+
+    /// Refuse `next` for what is wrong with it, but not for what is wrong with
+    /// the draft already: that has nothing to do with the edit, and may be what
+    /// the user is about to mend.
+    pub(crate) fn check_for_new_problems(&self, next: &AuthoredProject) -> Result<()> {
+        let Err(problems) = next.validate_download() else { return Ok(()) };
+        let known = self.draft.validate_download().err();
+        let known: Vec<_> = known.iter().flat_map(|known| known.diagnostics()).map(|known| &known.message).collect();
+
+        let new: Vec<_> =
+            problems.diagnostics().iter().filter(|problem| !known.contains(&&problem.message)).cloned().collect();
+
+        if new.is_empty() { Ok(()) } else { Err(Error::Validation(new)) }
     }
 
     /// Show the project's products in `language`, or in the default
