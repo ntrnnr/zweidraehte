@@ -1196,6 +1196,26 @@ product is loaded for them when the device is first shown.
 - The texts of a product come in the language of the project. Where the project
   names none, they come in the language of the window if the product has it.
 
+The expert mode, switched on in the settings, adds three tabs to a device.
+They show what a download would do, planned from the inputs a real one uses:
+the keys of the project, the other devices and the last known state. The device
+is not asked, so a real download may find that it can leave some of it out.
+Each tab can show the full download or one of the partial ones.
+
+- **Memory** has the segments with the program data and the tables in them,
+  their octets, and a list of everything a segment holds. A click on an octet
+  selects the parameter, the table row or the pointer it belongs to, and a
+  click in the list marks the octets. Two dots stand for an octet that is not
+  written. An octet that differs from the last download is underlined.
+- **Tables** has the address, association and group object tables, the filter
+  table of a coupler and the Data Secure tables, with the meaning of each row.
+- **Load procedure** has the steps in their order, each with its attributes and
+  the octets it sends. The services a step takes on the bus are not shown.
+
+A double click on a table row or a step goes to its octets in the memory. Keys
+are hidden until "Show keys" is ticked. A plan is made again after each edit,
+and the one before stays in sight until then.
+
 The buttons at the top right of a pane split it below or to the right, or
 close it. Every pane can be split again as long as there is room, and the
 bars between panes can be dragged. How the panes are arranged is not kept

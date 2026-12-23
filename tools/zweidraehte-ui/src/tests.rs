@@ -1,10 +1,11 @@
 //! The whole window without a screen: a project is opened, looked at and left
 //! in both themes, and drawn into a picture.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::channel;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,15 +15,24 @@ use eframe::egui::{self, Key, Modifiers, Theme};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use tempfile::TempDir;
+use zweidraehte_commissioning::ProjectStatusCache;
+use zweidraehte_download::build::{PlacedRow, PlacedTable, RowContent, TableKind};
+use zweidraehte_download::{ImageRange, ProcedureStep, ResourceLocation};
 use zweidraehte_editor::ProductDocument;
 use zweidraehte_editor::document::DeviceSettings;
+use zweidraehte_editor::product::{
+    DetailField, DownloadPlan, MemoryAnnotation, MemorySegment, PlannedPart, ProcedureRow, ProcedureView,
+};
+use zweidraehte_editor::status::StatusMessage;
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_ets_files::runtime::parser::parse_application_program;
-use zweidraehte_project::ProjectDeviceId;
+use zweidraehte_project::{LoadedPart, ProjectDeviceId};
+use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::app::App;
 use crate::language::{Language, language, set_language, texts};
+use crate::settings::{expert_mode, set_expert_mode};
 use crate::theme::{COLOURS, DEFAULT_COLOUR, Palette, install};
 
 /// Two rooms on one floor, two lines, and nets of which one is secured.
@@ -189,7 +199,7 @@ fn open_dimmer(app: &mut App) {
 /// A window that shows the dimmer, with its group objects in front.
 fn dimmer<'a>(project: &Project) -> Harness<'a, App> {
     let mut harness = window_after(Theme::Light, Some(project), open_dimmer);
-    double_click_row(&harness, "1.1.100 Actuator");
+    double_click_row(&mut harness, "1.1.100 Actuator");
     harness.run();
 
     harness
@@ -246,7 +256,9 @@ fn the_tree_chooses_what_the_table_lists_and_back_returns() {
 
 /// Clicks near the start of a row. The middle of a wide one can be scrolled
 /// out of its pane, below something else.
-fn double_click_row(harness: &Harness<'_, App>, label: &str) {
+fn double_click_row(harness: &mut Harness<'_, App>, label: &str) {
+    // A click just before would make three of the two.
+    harness.run_steps(40);
     let start = harness.get_by_role_and_label(Role::Row, label).rect().left_center() + egui::vec2(100.0, 0.0);
 
     for _ in 0..2 {
@@ -262,11 +274,11 @@ fn opening_a_row_goes_to_the_pane_that_has_it() {
     let project = house(0);
     let mut harness = window(Theme::Light, Some(&project));
 
-    double_click_row(&harness, "1.1.100 Actuator");
+    double_click_row(&mut harness, "1.1.100 Actuator");
     // Long enough for the next clicks not to count as the third and fourth.
     harness.run_steps(60);
 
-    double_click_row(&harness, "1 Hall light 1/0/2");
+    double_click_row(&mut harness, "1 Hall light 1/0/2");
     harness.run();
 
     let selected: Vec<String> = harness
@@ -687,7 +699,7 @@ fn a_typed_parameter_is_checked_and_can_be_reset() {
 fn a_product_that_is_not_there_is_reported_where_its_parameters_would_be() {
     let project = house(0);
     let mut harness = window(Theme::Light, Some(&project));
-    double_click_row(&harness, "1.1.100 Actuator");
+    double_click_row(&mut harness, "1.1.100 Actuator");
     harness.run();
     harness.get_by_role_and_label(Role::Tab, "Parameters").click();
 
@@ -699,6 +711,219 @@ fn a_product_that_is_not_there_is_reported_where_its_parameters_would_be() {
         harness.step();
     }
     harness.get_by_label("The product cannot be loaded:");
+}
+
+// ================================================================================
+// The expert mode
+// ================================================================================
+
+fn segment(placement: ResourceLocation, data: Vec<u8>, annotations: Vec<MemoryAnnotation>) -> MemorySegment {
+    MemorySegment {
+        id: String::new(),
+        placement,
+        address: placement.start(),
+        size: data.len() as u32,
+        memory_type: None,
+        mask: vec![0xFF; data.len()],
+        // The last download had zeros everywhere.
+        recorded: vec![0; data.len()],
+        recorded_mask: vec![0xFF; data.len()],
+        data,
+        annotations,
+        annotation_index: Vec::new(),
+    }
+}
+
+/// What a download of the dimmer could be: an address table and a parameter
+/// in memory, and a key table.
+fn dimmer_plan() -> DownloadPlan {
+    let table = ResourceLocation::standard_memory(0x4000);
+    let keys = ResourceLocation::property(17, 0, 53, 0);
+
+    let mut memory = vec![0; 0x400];
+    memory[..5].copy_from_slice(&[2, 0x11, 0x64, 0x08, 0x01]);
+    memory[0x3F0] = 60;
+    let level = MemoryAnnotation {
+        offset: 0x3F0,
+        bit_offset: 0,
+        size_bits: 8,
+        name: String::new(),
+        param_id: "M-00FA_A-1_P-1_R-1".into(),
+    };
+    let mut key_row = vec![0, 1];
+    key_row.extend([0xA5; 16]);
+
+    let row = |offset, length, content| PlacedRow { offset, length, content };
+    let tables = vec![
+        PlacedTable {
+            kind: TableKind::GroupAddresses,
+            range: ImageRange::new(table, 5),
+            pointers: Vec::new(),
+            rows: vec![
+                row(1, 2, RowContent::OwnAddress(IndividualAddress::new(1, 1, 100))),
+                row(3, 2, RowContent::GroupAddress(GroupAddress([0x08, 0x01]))),
+            ],
+        },
+        PlacedTable {
+            kind: TableKind::GroupKeys,
+            range: ImageRange::new(keys, 18),
+            pointers: Vec::new(),
+            rows: vec![row(0, 18, RowContent::GroupKey { connection: 1 })],
+        },
+    ];
+
+    let step = |operation, step, transfer| ProcedureRow {
+        operation,
+        step,
+        transfer,
+        summary: String::new(),
+        sections: "all".into(),
+        secure_only: false,
+        detail: vec![DetailField { label: "Size".into(), value: "16".into() }],
+    };
+    let parameters = ImageRange::new(table.with_start(0x43F0), 16);
+    let procedure = ProcedureView {
+        header: Vec::new(),
+        rows: vec![
+            step("Connect", ProcedureStep::Connect, None),
+            step("WriteMem", ProcedureStep::WriteMemory { address: 0x43F0, size: 16 }, Some(parameters)),
+        ],
+        message: None,
+    };
+
+    let part = PlannedPart {
+        part: LoadedPart::Application,
+        procedure,
+        mask_id: "MV-0705".into(),
+        required_apdu_length: 15,
+        segments: vec![segment(table, memory, vec![level]), segment(keys, key_row, Vec::new())],
+        is_recorded: true,
+        programs: Vec::new(),
+        tables,
+    };
+
+    DownloadPlan { parts: vec![part] }
+}
+
+/// The dimmer in the expert mode, with `tab` in front.
+fn expert_dimmer<'a>(project: &Project, tab: &str) -> Harness<'a, App> {
+    let mut harness = window_after(Theme::Light, Some(project), |app| {
+        open_dimmer(app);
+
+        // The status after it fails, as with a key that is missing, which
+        // leaves the plans to be looked at.
+        let (worker, messages) = channel();
+        let plans = BTreeMap::from([(
+            ProjectDeviceId::new("actuator").expect("literal is an identifier"),
+            Arc::new(dimmer_plan()),
+        )]);
+        let planned = StatusMessage::Planned { plans, cache: ProjectStatusCache::default() };
+        app.editor_mut().await_fixture_status(messages, 1);
+        worker.send(planned).expect("the editor listens");
+        worker.send(StatusMessage::Done(Err("a key is missing".into()))).expect("the editor listens");
+    });
+
+    open_settings(&mut harness);
+    harness.get_by_label_contains("Show memory, tables").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Tab, "house").click();
+    harness.run();
+    double_click_row(&mut harness, "1.1.100 Actuator");
+    harness.run();
+    harness.get_by_role_and_label(Role::Tab, tab).click();
+    harness.run();
+
+    harness
+}
+
+fn is_in_front(harness: &Harness<'_, App>, tab: &str) -> bool {
+    harness.get_by_role_and_label(Role::Tab, tab).accesskit_node().toggled() == Some(Toggled::True)
+}
+
+/// Whether an octet line like `4000 02 11` is in sight.
+fn shows_octets(harness: &Harness<'_, App>, start: &str) -> bool {
+    harness.query_all_by_role(Role::ListItem).any(|line| {
+        let label = line.accesskit_node().label().unwrap_or_default();
+
+        label.starts_with(start)
+    })
+}
+
+#[test]
+fn only_the_expert_mode_shows_what_a_download_would_do() {
+    let project = house(0);
+    let harness = dimmer(&project);
+    assert!(harness.query_by_role_and_label(Role::Tab, "Memory").is_none());
+
+    let harness = expert_dimmer(&project, "Memory");
+    for tab in ["Group objects", "Parameters", "Memory", "Tables", "Load procedure"] {
+        harness.get_by_role_and_label(Role::Tab, tab);
+    }
+
+    let mut storage = Memory::default();
+    harness.state().save(&mut storage);
+    set_expert_mode(false);
+    App::new(&egui::Context::default(), Some(&storage), Language::English);
+    assert!(expert_mode(), "the next start has it again");
+}
+
+/// The parameter is far down, so its row has to bring the octets into sight.
+#[test]
+fn a_parameter_is_shown_with_its_octets() {
+    let project = house(0);
+    let mut harness = expert_dimmer(&project, "Memory");
+    assert!(shows_octets(&harness, "4000 02 11 64 08 01 00"));
+    assert!(!shows_octets(&harness, "43F0"));
+
+    let row = "43F0h 1 octet Level 3Ch  60";
+    let start = harness.get_by_role_and_label(Role::Row, row).rect().left_center() + egui::vec2(100.0, 0.0);
+    harness.drag_at(start);
+    harness.drop_at(start);
+    harness.run();
+
+    assert!(shows_octets(&harness, "43F0 3C 00"));
+    harness.get_by_label("3Ch  60  00111100b");
+    harness.get_by_label("Last download: 00h");
+}
+
+/// The memory tab was not opened before, and has to find the plan itself.
+#[test]
+fn a_row_of_a_table_and_a_step_lead_to_their_octets() {
+    let project = house(0);
+    let mut harness = expert_dimmer(&project, "Tables");
+    double_click_row(&mut harness, "4003h 08 01 1 1/0/1 Kitchen light");
+    harness.run();
+
+    assert!(is_in_front(&harness, "Memory"));
+    harness.get_by_label("08h  8  00001000b");
+    let row = harness.get_by_role_and_label(Role::Row, "4003h 2 octets Address table: 1/0/1 Kitchen light 08 01");
+    assert_eq!(row.accesskit_node().toggled(), Some(Toggled::True));
+
+    harness.get_by_role_and_label(Role::Tab, "Load procedure").click();
+    harness.run();
+    double_click_row(&mut harness, "2 WriteMem writing memory 43F0h (16 octets) 16 all");
+    harness.run();
+
+    assert!(is_in_front(&harness, "Memory"));
+    assert!(shows_octets(&harness, "43F0 3C 00"));
+}
+
+#[test]
+fn keys_are_shown_only_when_asked_for() {
+    let project = house(0);
+    let mut harness = expert_dimmer(&project, "Tables");
+    harness.get_by_role_and_label(Role::TreeItem, "Group key table").click();
+    harness.run();
+
+    let has_row = |harness: &Harness<'_, App>, text: &str| {
+        harness.query_all_by_role(Role::Row).any(|row| row.accesskit_node().label().unwrap_or_default().contains(text))
+    };
+    assert!(has_row(&harness, "00 01 •• ••"));
+    assert!(!has_row(&harness, "A5"));
+
+    harness.get_by_role_and_label(Role::CheckBox, "Show keys").click();
+    harness.run();
+    assert!(has_row(&harness, "00 01 A5 A5"));
 }
 
 /// Draws real pictures, and leaves them in the directory named by

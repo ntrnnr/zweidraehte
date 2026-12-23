@@ -18,6 +18,7 @@ rfd = "0.18.0"
 serde = { workspace = true, features = ["derive"] }
 sys-locale = "0.3.2"
 zweidraehte-client = { version = "0.1.0", path = "../../crates/zweidraehte-client" }
+zweidraehte-download = { version = "0.1.0", path = "../../crates/zweidraehte-download" }
 zweidraehte-editor = { version = "0.1.0", path = "../../crates/zweidraehte-editor" }
 zweidraehte-ets-files = { version = "0.1.0", path = "../../crates/zweidraehte-ets-files" }
 zweidraehte-project = { version = "0.1.0", path = "../../crates/zweidraehte-project" }
@@ -26,3 +27,5 @@ zweidraehte-proto = { version = "0.1.0", path = "../../crates/zweidraehte-proto"
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["wgpu"] }
 tempfile = "=3.25.0"
+zweidraehte-commissioning = { path = "../../crates/zweidraehte-commissioning" }
+zweidraehte-editor = { path = "../../crates/zweidraehte-editor", features = ["test-fixtures"] }

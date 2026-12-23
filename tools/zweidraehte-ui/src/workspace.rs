@@ -4,7 +4,7 @@
 //! A pane is a tree with a table beside it. There can be several, so that
 //! devices and group addresses, or two lines, can be seen together.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use eframe::egui::containers::menu::MenuButton;
@@ -14,19 +14,22 @@ use eframe::egui::{
     accesskit, pos2, vec2,
 };
 use zweidraehte_editor::{DeviceLoad, ProjectEditor, Session, error_message};
+use zweidraehte_project::ProjectDeviceId;
 
 use crate::connection::Interfaces;
 use crate::contents::{self, Content, Tab, linked_nets};
+use crate::expert::{self, PlanView, ShowOctets};
 use crate::icons::{self, Icon};
 use crate::language::{Language, language, texts};
 use crate::layout::{Direction, Layout, PaneId, SPLITTER};
 use crate::navigation::{History, Item, Place, View};
 use crate::parameters::{ParameterAction, ParameterView};
 use crate::properties::{self, Change, Form, Section};
+use crate::settings::expert_mode;
 use crate::table::RowAction;
 use crate::theme::{Palette, bold_family, strong};
 use crate::tree::{Node, TreeState, path_to};
-use crate::widgets::{ROUND_BUTTON, icon_button, message_bar, round_button, tab_button};
+use crate::widgets::{BAR_HEIGHT, ROUND_BUTTON, bar, icon_button, message_bar, round_button, tab_button};
 
 // ================================================================================
 // One pane
@@ -126,6 +129,26 @@ impl Pane {
         })
     }
 
+    /// The view of a planned download, where that is in front.
+    fn plan(&self) -> Option<&PlanView> {
+        match &self.tabs.get(self.active_tab)?.content {
+            Content::Plan(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    fn show_octets(&mut self, session: &Session, target: ShowOctets) {
+        let memory = self.tabs.iter_mut().enumerate().find_map(|(index, tab)| match &mut tab.content {
+            Content::Plan(plan) if plan.is_of_memory() => Some((index, plan)),
+            _ => None,
+        });
+
+        if let Some((index, plan)) = memory {
+            plan.go_to(session, target);
+            self.active_tab = index;
+        }
+    }
+
     /// The way to the item from the top of the tree.
     fn path(&self) -> Vec<(Icon, String, Item)> {
         let nodes = path_to(&self.nodes, &self.place.item).unwrap_or_default();
@@ -142,6 +165,8 @@ enum PaneAction {
     Open(Item),
     Switch(View),
     LoadAgain,
+    /// Mark octets in the memory of the device.
+    ShowOctets(ShowOctets),
     Split(Direction),
     Close,
 }
@@ -161,6 +186,9 @@ pub struct Workspace {
     shown_revision: u64,
     /// The language of the texts in the panes.
     shown_language: Language,
+    shown_expert_mode: bool,
+    /// What plans were asked for last, and at which revision.
+    planned: Option<(u64, BTreeSet<ProjectDeviceId>)>,
     panes: BTreeMap<PaneId, Pane>,
     layout: Layout,
     /// The pane last clicked. The toolbar and the properties are about it.
@@ -191,8 +219,6 @@ const TREE_SHARE: f32 = 0.45;
 /// A pane smaller than twice this cannot be split further.
 const MIN_PANE: Vec2 = vec2(300.0, 150.0);
 
-const BAR_HEIGHT: f32 = 32.0;
-
 /// How often to look whether a product package is read.
 const PRODUCT_POLL: Duration = Duration::from_millis(100);
 
@@ -212,6 +238,8 @@ impl Workspace {
         Self {
             shown_revision: session.editor().revision(),
             shown_language: language(),
+            shown_expert_mode: expert_mode(),
+            planned: None,
             session,
             next_pane: panes.len(),
             panes: panes.into_iter().enumerate().collect(),
@@ -257,7 +285,8 @@ impl Workspace {
 
         let revision = self.session.editor().revision();
         let is_translated = std::mem::replace(&mut self.shown_language, language()) != language();
-        if revision == self.shown_revision && !has_news && !is_translated {
+        let has_other_tabs = std::mem::replace(&mut self.shown_expert_mode, expert_mode()) != expert_mode();
+        if revision == self.shown_revision && !has_news && !is_translated && !has_other_tabs {
             return;
         }
 
@@ -278,6 +307,31 @@ impl Workspace {
         for pane in self.panes.values_mut() {
             pane.refresh(&self.session);
         }
+    }
+
+    /// Have the downloads planned that are in sight. That goes with the
+    /// calculation of the programming status, which reads every product the
+    /// first time, so nothing is planned that nobody looks at.
+    fn plan_downloads(&mut self, ui: &Ui) {
+        let wanted = expert::devices(self.panes.values().filter_map(Pane::plan));
+        let status = self.session.editor().status();
+
+        if status.is_some_and(|status| status.error.is_none()) {
+            ui.ctx().request_repaint_after(PRODUCT_POLL);
+            return;
+        }
+
+        // What failed is not tried again until something is different.
+        let request = (self.session.editor().revision(), wanted);
+        let is_planned = request.1.iter().all(|id| self.session.editor().download_plan(id).is_some());
+        if is_planned || self.planned.as_ref() == Some(&request) {
+            return;
+        }
+
+        self.session.plan_downloads_of(request.1.iter().cloned());
+        self.session.refresh_status();
+        self.planned = Some(request);
+        ui.ctx().request_repaint_after(PRODUCT_POLL);
     }
 
     /// Have ready what a pane needs to show `item`: for a device, its
@@ -567,6 +621,7 @@ impl Workspace {
         CentralPanel::default().frame(Frame::new().fill(palette.surface)).show(ui, |ui| self.show_panes(ui));
 
         self.handle_shortcuts(ui);
+        self.plan_downloads(ui);
 
         // The panes show an edit or a product in the next frame.
         if self.session.editor().revision() != self.shown_revision || self.session.is_loading_products() {
@@ -918,6 +973,11 @@ impl Workspace {
                     }
                 }
             }
+            Some((pane, PaneAction::ShowOctets(target))) => {
+                if let Some(pane) = self.panes.get_mut(&pane) {
+                    pane.show_octets(&self.session, target);
+                }
+            }
             Some((pane, PaneAction::Split(direction))) => self.split(pane, direction),
             Some((pane, PaneAction::Close)) => self.close(pane),
             None => {}
@@ -979,19 +1039,6 @@ fn splitter(ui: &Ui, name: (&str, usize), area: Rect, cursor: CursorIcon) -> Vec
     ui.painter().rect_filled(area, 0.0, if is_active { palette.accent } else { palette.border });
 
     response.drag_delta()
-}
-
-/// A bar across the top of a tree, a table or the properties.
-fn bar<R>(ui: &mut Ui, fill: Color32, contents: impl FnOnce(&mut Ui) -> R) -> R {
-    let palette = Palette::from_ui(ui);
-    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_HEIGHT), Sense::hover());
-
-    ui.painter().rect_filled(area, 0.0, fill);
-    ui.painter().hline(area.x_range(), area.bottom() - 0.5, palette.border_stroke());
-
-    let inside = area.shrink2(vec2(8.0, 0.0));
-    let builder = UiBuilder::new().max_rect(inside).layout(Arrangement::left_to_right(Align::Center));
-    ui.scope_builder(builder, contents).inner
 }
 
 fn section_label(section: Section) -> (&'static str, &'static str) {
@@ -1097,6 +1144,7 @@ fn show_tabs(ui: &mut Ui, session: &Session, pane: &mut Pane, size: Vec2, has_ot
         .push_id((tab.id(), pane.place.view), |ui| {
             let table = match &mut tab.content {
                 Content::Table(table) => table,
+                Content::Plan(plan) => return plan.show(ui, session).map(PaneAction::ShowOctets),
                 Content::Parameters(parameters) => {
                     bar(ui, palette.panel, |ui| _ = ui.add(Label::new(strong(title)).truncate()));
 

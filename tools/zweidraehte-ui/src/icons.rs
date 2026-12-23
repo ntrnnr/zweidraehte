@@ -25,6 +25,7 @@ pub const REDO: &str = regular::ARROW_U_UP_RIGHT;
 pub const SAVE: &str = regular::FLOPPY_DISK;
 pub const RESET: &str = regular::ARROW_COUNTER_CLOCKWISE;
 pub const RELOAD: &str = regular::ARROWS_CLOCKWISE;
+pub const EXPERT: &str = regular::BUG;
 pub const LANGUAGE: &str = regular::TRANSLATE;
 pub const APPEARANCE: &str = regular::PALETTE;
 pub const EXPAND: &str = regular::CARET_RIGHT;
@@ -100,6 +101,11 @@ pub const PARAMETER_PAGE: Icon = Icon::outline(regular::SLIDERS_HORIZONTAL, Tint
 pub const OBJECT: Icon = Icon::outline(regular::ARROWS_LEFT_RIGHT, Tint::Blue);
 /// An object that is linked and not there.
 pub const LOST_OBJECT: Icon = Icon::outline(regular::WARNING_CIRCLE, Tint::Amber);
+pub const MEMORY: Icon = Icon::outline(regular::MEMORY, Tint::Slate);
+pub const TABLE: Icon = Icon::outline(regular::TABLE, Tint::Violet);
+pub const PROGRAM: Icon = Icon::outline(regular::BINARY, Tint::Slate);
+pub const POINTER: Icon = Icon::outline(regular::ARROW_ELBOW_DOWN_RIGHT, Tint::Green);
+pub const PROCEDURE: Icon = Icon::outline(regular::LIST_NUMBERS, Tint::Brown);
 /// A flag that is set.
 pub const ON: Icon = Icon::outline(regular::CHECK, Tint::Slate);
 pub const LINK: Icon = Icon::outline(regular::ARROWS_LEFT_RIGHT, Tint::Blue);

@@ -9999,6 +9999,8 @@ dependencies = [
  "sys-locale",
  "tempfile",
  "zweidraehte-client",
+ "zweidraehte-commissioning",
+ "zweidraehte-download",
  "zweidraehte-editor",
  "zweidraehte-ets-files",
  "zweidraehte-project",

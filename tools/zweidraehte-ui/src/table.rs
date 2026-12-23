@@ -147,6 +147,12 @@ impl<K: Clone + PartialEq> Table<K> {
         self.rows.len()
     }
 
+    /// Select the row of `key` and scroll to it.
+    pub fn select(&mut self, key: K) {
+        self.selected = Some(key);
+        self.reveal = true;
+    }
+
     pub fn selected(&self) -> Option<&K> {
         self.selected.as_ref()
     }

@@ -2,7 +2,7 @@
 
 use eframe::egui::{
     Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Panel, Pos2, Rect, Response, RichText, Sense,
-    StrokeKind, TextStyle, TextWrapMode, Ui, Vec2, WidgetInfo, WidgetText, accesskit, pos2, vec2,
+    StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2, WidgetInfo, WidgetText, accesskit, pos2, vec2,
 };
 
 use crate::icons::{self, Icon};
@@ -16,6 +16,21 @@ pub fn icon_button(ui: &mut Ui, enabled: bool, icon: &str, name: &str) -> Respon
     response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, enabled, name));
 
     response.on_hover_text(name)
+}
+
+pub const BAR_HEIGHT: f32 = 32.0;
+
+/// A bar across the top of a tree, a table or the properties.
+pub fn bar<R>(ui: &mut Ui, fill: Color32, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let palette = Palette::from_ui(ui);
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_HEIGHT), Sense::hover());
+
+    ui.painter().rect_filled(area, 0.0, fill);
+    ui.painter().hline(area.x_range(), area.bottom() - 0.5, palette.border_stroke());
+
+    let inside = area.shrink2(vec2(8.0, 0.0));
+    let builder = UiBuilder::new().max_rect(inside).layout(Layout::left_to_right(Align::Center));
+    ui.scope_builder(builder, contents).inner
 }
 
 /// How wide and high a [`round_button`] is.

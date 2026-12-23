@@ -17,7 +17,7 @@ use crate::connection::Interfaces;
 use crate::home::{self, HomeAction, RecentProject, RecentProjects, project_name};
 use crate::language::{Language, set_language, texts};
 use crate::logo;
-use crate::settings::Settings;
+use crate::settings::{Settings, set_expert_mode};
 use crate::theme::{Palette, bold_family, strong};
 use crate::widgets::{icon_button, message_bar};
 use crate::workspace::Workspace;
@@ -71,6 +71,7 @@ impl App {
         let settings =
             Settings::from_storage(storage.and_then(|storage| get_value(storage, SETTINGS)), system_language);
         set_language(settings.language());
+        set_expert_mode(settings.is_expert());
         theme::install(context, settings.colour());
 
         Self {

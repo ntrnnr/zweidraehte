@@ -11,6 +11,8 @@ mod app;
 mod columns;
 mod connection;
 mod contents;
+mod expert;
+mod hex;
 mod home;
 mod icons;
 mod language;

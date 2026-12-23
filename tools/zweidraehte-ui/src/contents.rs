@@ -16,11 +16,13 @@ use zweidraehte_project::{
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::columns::Column;
+use crate::expert::{Aspect, PlanView};
 use crate::home::project_name;
 use crate::icons::{self, Icon};
 use crate::language::texts;
 use crate::navigation::{Item, View};
 use crate::parameters::ParameterView;
+use crate::settings::expert_mode;
 use crate::table::{Cell, Row, Table};
 use crate::tree::Node;
 
@@ -273,6 +275,7 @@ pub struct Tab {
 pub enum Content {
     Table(Table<Entry>),
     Parameters(Box<ParameterView>),
+    Plan(Box<PlanView>),
 }
 
 impl Tab {
@@ -281,6 +284,7 @@ impl Tab {
         match &self.content {
             Content::Table(table) => table.id(),
             Content::Parameters(_) => "parameters",
+            Content::Plan(plan) => plan.id(),
         }
     }
 
@@ -288,14 +292,14 @@ impl Tab {
     pub fn count(&self) -> Option<usize> {
         match &self.content {
             Content::Table(table) => Some(table.len()),
-            Content::Parameters(_) => None,
+            Content::Parameters(_) | Content::Plan(_) => None,
         }
     }
 
     pub fn selected(&self) -> Option<&Item> {
         match &self.content {
             Content::Table(table) => table.selected().map(|entry| &entry.item),
-            Content::Parameters(_) => None,
+            Content::Parameters(_) | Content::Plan(_) => None,
         }
     }
 
@@ -304,6 +308,7 @@ impl Tab {
         match (&mut self.content, old.content) {
             (Content::Table(table), Content::Table(old)) => table.look_like(old),
             (Content::Parameters(parameters), Content::Parameters(old)) => parameters.look_like(*old, session),
+            (Content::Plan(plan), Content::Plan(old)) => plan.look_like(*old, session),
             _ => {}
         }
     }
@@ -356,7 +361,22 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
                 content: Content::Parameters(Box::new(ParameterView::new(session, id))),
             };
 
-            vec![object_tab(session, device), parameters]
+            let mut tabs = vec![object_tab(session, device), parameters];
+
+            if expert_mode() {
+                let plans = [
+                    (texts().memory, icons::MEMORY, Aspect::Memory),
+                    (texts().tables, icons::TABLE, Aspect::Tables),
+                    (texts().load_procedure, icons::PROCEDURE, Aspect::Procedure),
+                ];
+                tabs.extend(plans.map(|(title, icon, aspect)| Tab {
+                    title,
+                    icon,
+                    content: Content::Plan(Box::new(PlanView::new(session, id, aspect))),
+                }));
+            }
+
+            tabs
         }
         Item::Object(..) => Vec::new(),
     }

@@ -1,6 +1,8 @@
 //! The settings of the program, as opposed to those of a project: a page of
 //! cards, each about one thing.
 
+use std::cell::Cell;
+
 use eframe::egui::color_picker::{Alpha, color_picker_color32};
 use eframe::egui::{
     CentralPanel, Color32, Frame, Label, RichText, ScrollArea, Sense, ThemePreference, Ui, WidgetInfo, accesskit, vec2,
@@ -18,6 +20,8 @@ use crate::theme::{self, COLOURS, DEFAULT_COLOUR, Palette, strong};
 pub struct Chosen {
     /// `None` for the language of the system.
     language: Option<Language>,
+    /// Whether devices have the tabs for looking into a download.
+    is_expert: bool,
     /// The colour both themes are derived from.
     colour: Option<[u8; 3]>,
 }
@@ -25,6 +29,20 @@ pub struct Chosen {
 pub struct Settings {
     chosen: Chosen,
     system_language: Language,
+}
+
+thread_local! {
+    static EXPERT_MODE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the expert mode is on. It is asked for wherever tabs are made, so
+/// it is kept like the language and not handed through.
+pub fn expert_mode() -> bool {
+    EXPERT_MODE.get()
+}
+
+pub fn set_expert_mode(is_on: bool) {
+    EXPERT_MODE.set(is_on);
 }
 
 /// The least room a card takes where there is room for more than one.
@@ -41,6 +59,10 @@ impl Settings {
 
     pub fn language(&self) -> Language {
         self.chosen.language.unwrap_or(self.system_language)
+    }
+
+    pub fn is_expert(&self) -> bool {
+        self.chosen.is_expert
     }
 
     pub fn colour(&self) -> Color32 {
@@ -70,7 +92,13 @@ impl Settings {
                             self.show_colours(ui);
                         },
                     );
-                    card(&mut columns[2 % in_a_row], icons::INFORMATION, texts().about, texts().about_help, show_about);
+                    let expert = &mut columns[2 % in_a_row];
+                    card(expert, icons::EXPERT, texts().expert_mode, texts().expert_help, |ui| {
+                        if ui.checkbox(&mut self.chosen.is_expert, texts().show_plans).changed() {
+                            set_expert_mode(self.chosen.is_expert);
+                        }
+                    });
+                    card(&mut columns[3 % in_a_row], icons::INFORMATION, texts().about, texts().about_help, show_about);
                 });
             });
         });
