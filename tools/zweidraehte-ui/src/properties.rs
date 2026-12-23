@@ -1,4 +1,5 @@
-//! The properties of one thing in a project, and the edits made there.
+//! The properties of one thing in a project, or those that several have in
+//! common, and the edits made there.
 //!
 //! [`properties`] says what there is to show and which of it can be edited,
 //! [`Form`] draws that and collects what is typed, and [`apply`] turns a
@@ -7,8 +8,8 @@
 use std::collections::BTreeSet;
 
 use eframe::egui::{
-    Align, ComboBox, Frame, Id, Key, Label, Layout, Margin, RichText, ScrollArea, TextEdit, TextStyle, Ui, Widget,
-    WidgetInfo, accesskit, vec2,
+    Align, Checkbox, ComboBox, Frame, Id, Key, Label, Layout, Margin, RichText, ScrollArea, TextEdit, TextStyle, Ui,
+    Widget, WidgetInfo, accesskit, vec2,
 };
 use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::topology::TopologyAction;
@@ -23,10 +24,10 @@ use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::catalog;
 use crate::contents::{
-    addresses_of, device_node, linked_data_types, linked_nets, medium_label, name_or, place_of, priority_label,
-    security_label, space_kind_label,
+    addresses_of, device_node, linked_data_types, linked_nets, medium_label, name_or, priority_label, security_label,
+    space_kind_label,
 };
-use crate::data_types::{self, DataTypePicker};
+use crate::data_types::{self, Chosen, DataTypePicker};
 use crate::icons;
 use crate::language::texts;
 use crate::navigation::Item;
@@ -94,6 +95,19 @@ impl TextField {
             _ => Section::Settings,
         }
     }
+
+    /// Whether several items can have the same text here. The others tell one
+    /// item from the next.
+    const fn can_be_shared(self) -> bool {
+        match self {
+            Self::Description | Self::Comment | Self::GroupAddresses => true,
+            Self::Name | Self::Address | Self::Number | Self::SerialNumber | Self::Language => false,
+            Self::Ip(field) => matches!(field, IpField::SubnetMask | IpField::Gateway | IpField::MulticastTtl),
+            Self::Line(field) => {
+                matches!(field, LineField::Installation | LineField::LatencyTolerance | LineField::SyncLatency)
+            }
+        }
+    }
 }
 
 /// One edit of an item.
@@ -154,6 +168,22 @@ pub enum Request {
     Keyring(KeyringUse),
 }
 
+/// Something that is on or off.
+#[derive(Debug, Clone, PartialEq)]
+struct Switch {
+    label: &'static str,
+    /// `None` where it is on for some of several items only.
+    on: Option<bool>,
+    /// What a click does. Where it is not on for all, it is then.
+    change: Change,
+}
+
+impl Switch {
+    fn new(label: &'static str, on: bool, change: Change) -> Self {
+        Self { label, on: Some(on), change }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Value {
     /// Nothing to edit, or nothing that can be edited here.
@@ -170,11 +200,12 @@ enum Value {
     },
     DataType {
         chosen: Option<String>,
+        /// Whether several group addresses have different ones.
+        is_mixed: bool,
         /// The types that the linked objects have.
         suggested: Vec<String>,
     },
-    /// Things that are each on or off, with what switching one does.
-    Switches(Vec<(&'static str, bool, Change)>),
+    Switches(Vec<Switch>),
     Key {
         key: EditableKey,
         stored: Option<SecretBytes>,
@@ -185,7 +216,7 @@ enum Value {
     Buttons(Vec<(&'static str, &'static str, Request)>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Property {
     section: Section,
     label: String,
@@ -194,8 +225,9 @@ struct Property {
     action: Option<(&'static str, &'static str, Change)>,
 }
 
-/// What the properties pane says of one item, in the order it says it.
-#[derive(Debug, Default)]
+/// What the properties pane says of an item, or of what several items have in
+/// common, in the order it says it.
+#[derive(Debug, Clone, Default)]
 pub struct Properties(Vec<Property>);
 
 impl Properties {
@@ -284,6 +316,135 @@ impl Properties {
             .text(texts().comment, TextField::Comment, labels.comment.as_deref().unwrap_or_default(), "")
     }
 }
+
+// ================================================================================
+// Several items at once
+// ================================================================================
+
+impl Properties {
+    /// What both have. What can only be read is left out where it differs, but
+    /// not from a tab that would be gone with it: the products are only loaded
+    /// there, and with them it may become something to edit.
+    fn shared_with(self, other: &Self) -> Self {
+        let shared = self.0.into_iter().filter_map(|property| {
+            let same = other.0.iter().find(|it| it.section == property.section && it.label == property.label)?;
+
+            Some(Property {
+                value: property.value.shared_with(&same.value, property.section.is_optional())?,
+                action: property.action.filter(|action| same.action.as_ref() == Some(action)),
+                ..property
+            })
+        });
+
+        Self(shared.collect())
+    }
+
+    /// Whether `change` would make a difference to the one item that these
+    /// are the properties of.
+    fn would_differ(&self, change: &Change) -> bool {
+        self.0.iter().any(|property| {
+            let by_value = match (&property.value, change) {
+                (Value::Text { field, text, .. }, Change::Text(changed, new)) => {
+                    field == changed && text.trim() != new.trim()
+                }
+                (Value::DataType { chosen, .. }, Change::DataType(new)) => chosen != new,
+                (Value::Choice { options, chosen }, _) => options.iter().any(|(text, option)| {
+                    text != chosen && matches!(option, Request::Edit(offered) if offered == change)
+                }),
+                (Value::Switches(switches), _) => switches.iter().any(|switch| switch.change == *change),
+                _ => false,
+            };
+
+            by_value || property.action.as_ref().is_some_and(|(_, _, action)| action == change)
+        })
+    }
+}
+
+impl Value {
+    /// `keeps` what can only be read also where it differs.
+    fn shared_with(self, other: &Self, keeps: bool) -> Option<Self> {
+        Some(match (self, other) {
+            (Self::Text { field, text, hint }, Self::Text { field: same, text: other, .. })
+                if field == *same && field.can_be_shared() =>
+            {
+                if text == *other {
+                    Self::Text { field, text, hint }
+                } else {
+                    Self::Text { field, text: String::new(), hint: texts().different_values.to_owned() }
+                }
+            }
+
+            // What needs a dialog is about one item.
+            (Self::Choice { mut options, chosen }, Self::Choice { options: others, chosen: same }) => {
+                options.retain(|option| matches!(option.1, Request::Edit(_)) && others.contains(option));
+                let chosen = if chosen == *same { chosen } else { texts().different_values.to_owned() };
+
+                Self::Choice { options, chosen }
+            }
+
+            // What can be chosen for one but not for the other cannot be chosen
+            // for both.
+            (
+                Self::Shown(text) | Self::Choice { chosen: text, .. },
+                Self::Shown(same) | Self::Choice { chosen: same, .. },
+            ) => match text == *same {
+                true => Self::Shown(text),
+                false if keeps => Self::Shown(texts().different_values.to_owned()),
+                false => return None,
+            },
+
+            (
+                Self::DataType { chosen, is_mixed, mut suggested },
+                Self::DataType { chosen: same, suggested: others, .. },
+            ) => {
+                suggested.extend(others.iter().filter(|id| !suggested.contains(id)).cloned().collect::<Vec<_>>());
+
+                Self::DataType { is_mixed: is_mixed || chosen != *same, chosen, suggested }
+            }
+
+            (Self::Switches(switches), Self::Switches(others)) => {
+                let both = switches.into_iter().filter_map(|switch| {
+                    let other = others.iter().find(|other| other.label == switch.label)?;
+                    if switch.on == other.on {
+                        return Some(switch);
+                    }
+
+                    // The one that is off has the change that switches it on.
+                    let change = if switch.on == Some(true) { other.change.clone() } else { switch.change };
+                    Some(Switch { on: None, change, ..switch })
+                });
+
+                Self::Switches(both.collect())
+            }
+
+            // Keys and buttons are about one item.
+            _ => return None,
+        })
+    }
+}
+
+/// What all of `items` have in common. What the project no longer has is left
+/// out.
+pub fn shared_properties(session: &Session, items: &[Item]) -> Properties {
+    // The keys are not among it.
+    let keys = StoredKeys::default();
+    let all = items.iter().filter_map(|item| properties(session, item, &keys));
+
+    all.reduce(|shared, next| shared.shared_with(&next)).unwrap_or_default()
+}
+
+/// Those of `items` that `change` makes a difference to.
+pub fn changed_by(session: &Session, items: Vec<Item>, change: &Change) -> Vec<Item> {
+    let keys = StoredKeys::default();
+    let is_changed =
+        |item: &Item| properties(session, item, &keys).is_some_and(|properties| properties.would_differ(change));
+
+    items.into_iter().filter(is_changed).collect()
+}
+
+// ================================================================================
+// One item
+// ================================================================================
 
 /// `None` for an item the project no longer has.
 pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<Properties> {
@@ -390,6 +551,7 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
                 .text(texts().address, TextField::Address, net.address.to_string(), "")
                 .push(Settings, texts().data_type, Value::DataType {
                     chosen: net.dpt.clone(),
+                    is_mixed: false,
                     suggested: linked_data_types(session, id),
                 })
                 .choice(Security, texts().security, policies.into(), security_label(net.security))
@@ -405,13 +567,14 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
             let product = session.product_label(device);
             let serial = device.serial.map(|serial| format_serial(&serial)).unwrap_or_default();
 
-            let rooms = rooms(project).into_iter().map(|(name, room)| (name, Change::Room(room))).collect();
-            let chosen =
-                if device.location.is_some() { place_of(project, device) } else { texts().in_no_room.to_owned() };
+            // Every floor can have a corridor, so the room is named as in the list.
+            let rooms = rooms(project);
+            let chosen = rooms.iter().find(|(_, room)| *room == device.location).map(|(name, _)| name.clone());
+            let rooms = rooms.into_iter().map(|(name, room)| (name, Change::Room(room))).collect();
             let properties = new
                 .name(&device.labels, id.as_str())
                 .text(texts().address, TextField::Address, device.address.to_string(), "")
-                .choice(Settings, texts().room, rooms, chosen)
+                .choice(Settings, texts().room, rooms, chosen.unwrap_or_default())
                 .shown(Settings, texts().medium, medium_label(device.medium))
                 .text(texts().serial_number, TextField::SerialNumber, serial, texts().not_known)
                 .shown(Settings, texts().left_out, if device.active { "" } else { texts().yes })
@@ -486,10 +649,10 @@ fn radio_properties(properties: Properties, session: &Session, device: &ProjectD
 
     let mut switches = Vec::new();
     if product.can_retransmit_rf() {
-        switches.push((texts().retransmitter, retransmits, Change::RetransmitRf(!retransmits)));
+        switches.push(Switch::new(texts().retransmitter, retransmits, Change::RetransmitRf(!retransmits)));
     }
     if product.can_resend_rf_slowly() {
-        switches.push((texts().slow_resender, resends, Change::ResendRfSlowly(!resends)));
+        switches.push(Switch::new(texts().slow_resender, resends, Change::ResendRfSlowly(!resends)));
     }
 
     if switches.is_empty() {
@@ -528,7 +691,7 @@ fn object_properties(session: &Session, id: &ProjectDeviceId, number: u16) -> Op
         (texts().update, ObjectFlag::Update, object.flag_u),
         (texts().read_on_init, ObjectFlag::ReadOnInit, object.flag_i),
     ];
-    let flags = flags.map(|(label, flag, on)| (label, on, Change::Flag(flag, !on)));
+    let flags = flags.map(|(label, flag, on)| Switch::new(label, on, Change::Flag(flag, !on)));
 
     let priorities = [
         (texts().priority_low, ObjectPriority::Low),
@@ -894,44 +1057,45 @@ fn edit_text(editor: &mut ProjectEditor, item: &Item, field: TextField, text: &s
 // Drawing
 // ================================================================================
 
-/// What is being typed into the properties, and of which item.
+/// What is being typed into the properties, and of which items.
 ///
 /// A text becomes an edit when its field loses the focus and not with each
 /// key: every edit goes through the whole project, and is a step to undo.
 #[derive(Default)]
 pub struct Form {
-    typed: Option<(Item, TextField, String)>,
+    typed: Option<(Vec<Item>, TextField, String)>,
     data_type: DataTypePicker,
     /// The key that is shown, until another item is.
-    revealed: Option<(Item, EditableKey)>,
+    revealed: Option<(Vec<Item>, EditableKey)>,
 }
 
 impl Form {
     /// What is typed and not yet an edit. A click elsewhere may bring up
     /// another item before the field can see that it lost the focus, so
     /// whoever moves on or saves asks for it.
-    pub fn take(&mut self) -> Option<(Item, Change)> {
-        self.typed.take().map(|(item, field, text)| (item, Change::Text(field, text)))
+    pub fn take(&mut self) -> Option<(Vec<Item>, Change)> {
+        self.typed.take().map(|(items, field, text)| (items, Change::Text(field, text)))
     }
 
     pub fn is_typing(&self) -> bool {
         self.typed.is_some()
     }
 
-    /// Draw one section, and return the edits made in it.
+    /// Draw one section of the properties that `items` have in common, and
+    /// return the edits made in it.
     pub fn show(
         &mut self,
         ui: &mut Ui,
         session: &Session,
-        item: &Item,
+        items: &[Item],
         properties: Option<Properties>,
         section: Section,
-    ) -> Vec<(Item, Request)> {
+    ) -> Vec<(Vec<Item>, Request)> {
         let mut requests = Vec::new();
-        self.revealed.take_if(|(revealed, _)| revealed != item);
+        self.revealed.take_if(|(revealed, _)| revealed != items);
 
-        if self.typed.as_ref().is_some_and(|(typed, field, _)| typed != item || field.section() != section) {
-            requests.extend(self.take().map(|(item, change)| (item, Request::Edit(change))));
+        if self.typed.as_ref().is_some_and(|(typed, field, _)| typed != items || field.section() != section) {
+            requests.extend(self.take().map(|(items, change)| (items, Request::Edit(change))));
         }
 
         let Some(Properties(properties)) = properties else { return requests };
@@ -946,7 +1110,7 @@ impl Form {
 
                 let label = match (&property.value, property.action) {
                     (Value::Key { key, stored, .. }, _) => {
-                        let (label, request) = self.show_key_head(ui, item, &property.label, key, stored.as_ref());
+                        let (label, request) = self.show_key_head(ui, items, &property.label, key, stored.as_ref());
                         wanted = request;
                         label
                     }
@@ -961,20 +1125,22 @@ impl Form {
                 match property.value {
                     Value::Shown(text) => show_text(ui, &text),
                     Value::Text { field, text, hint } => {
-                        let edited = self.show_field(ui, item, field, text, &hint, label);
+                        let edited = self.show_field(ui, items, field, text, &hint, label);
                         wanted = edited.map(|text| Request::Edit(Change::Text(field, text))).or(wanted);
                     }
                     Value::Choice { options, chosen } => {
                         wanted = show_choice(ui, &property.label, options, &chosen, label);
                     }
-                    Value::DataType { chosen, suggested } => {
+                    Value::DataType { chosen, is_mixed, suggested } => {
                         let types = session.datapoint_types();
-                        let edited = self.data_type.show(ui, label, types, &suggested, chosen.as_deref());
+                        let chosen = if is_mixed { Chosen::Several } else { Chosen::One(chosen.as_deref()) };
+                        let edited = self.data_type.show(ui, label, types, &suggested, chosen);
                         wanted = edited.map(|data_type| Request::Edit(Change::DataType(data_type)));
                     }
                     Value::Switches(switches) => {
-                        for (label, on, change) in switches {
-                            if ui.checkbox(&mut { on }, label).clicked() {
+                        for Switch { label, on, change } in switches {
+                            let mut is_on = on.unwrap_or_default();
+                            if ui.add(Checkbox::new(&mut is_on, label).indeterminate(on.is_none())).clicked() {
                                 wanted = Some(Request::Edit(change));
                             }
                         }
@@ -993,7 +1159,7 @@ impl Form {
                         });
                     }
                 }
-                requests.extend(wanted.map(|request| (item.clone(), request)));
+                requests.extend(wanted.map(|request| (items.to_vec(), request)));
                 ui.add_space(8.0);
             }
 
@@ -1014,7 +1180,7 @@ impl Form {
     fn show_key_head(
         &mut self,
         ui: &mut Ui,
-        item: &Item,
+        items: &[Item],
         label: &str,
         key: &EditableKey,
         stored: Option<&SecretBytes>,
@@ -1049,7 +1215,7 @@ impl Form {
                 (icons::REVEAL, (texts().show_named)(label))
             };
             if small_button(ui, icon, &name).clicked() {
-                self.revealed = (!is_revealed).then(|| (item.clone(), key.clone()));
+                self.revealed = (!is_revealed).then(|| (items.to_vec(), key.clone()));
             }
         });
 
@@ -1060,7 +1226,7 @@ impl Form {
     fn show_field(
         &mut self,
         ui: &mut Ui,
-        item: &Item,
+        items: &[Item],
         field: TextField,
         text: String,
         hint: &str,
@@ -1078,11 +1244,11 @@ impl Form {
         } else {
             TextEdit::singleline(&mut shown)
         };
-        let edit = edit.id_salt((item, field)).hint_text(hint).desired_width(f32::INFINITY);
+        let edit = edit.id_salt((items, field)).hint_text(hint).desired_width(f32::INFINITY);
         let response = edit.margin(Margin::symmetric(8, 5)).ui(ui).labelled_by(label);
 
         if response.changed() {
-            self.typed = Some((item.clone(), field, shown.clone()));
+            self.typed = Some((items.to_vec(), field, shown.clone()));
         }
 
         if !response.lost_focus() {

@@ -39,6 +39,7 @@ use crate::settings::{expert_mode, set_expert_mode};
 use crate::theme::{COLOURS, DEFAULT_COLOUR, Palette, install};
 
 mod catalog;
+mod several;
 
 /// Two rooms on one floor, two lines, and nets of which one is secured.
 const HOUSE: &str = r#"

@@ -4,7 +4,7 @@
 //! A pane is a tree with a table beside it. There can be several, so that
 //! devices and group addresses, or two lines, can be seen together.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ use crate::layout::{Direction, Layout, PaneId, SPLITTER};
 use crate::navigation::{History, Item, Place, View};
 use crate::network::AddressForm;
 use crate::parameters::{ParameterAction, ParameterView};
-use crate::properties::{self, Change, Form, Properties, Request, Section, TextField};
+use crate::properties::{self, Change, Form, Properties, Request, Section, TextField, changed_by, shared_properties};
 use crate::renumber::renumbered;
 use crate::secrets::{KeyForm, KeyringForm, KeyringUse, StoredKeys, removal_question};
 use crate::security::{Assessment, assess, assess_all, assess_step};
@@ -147,6 +147,16 @@ impl Pane {
         let row = self.tabs.get(self.active_tab).and_then(Tab::selected);
 
         row.unwrap_or(&self.place.item)
+    }
+
+    /// What the properties are about where several rows are selected. Two rows
+    /// can stand for the same item, such as two objects of one device.
+    fn subjects(&self) -> Vec<Item> {
+        let mut seen = HashSet::new();
+        let items = self.selection().into_iter().map(|entry| entry.item);
+        let items: Vec<_> = items.filter(|item| seen.insert(item.clone())).collect();
+
+        if items.len() > 1 { items } else { vec![self.subject().clone()] }
     }
 
     /// What the user means by "delete". A row that stands for a group object
@@ -352,6 +362,9 @@ pub struct Workspace {
     shows_properties: bool,
     section: Section,
     form: Form,
+    /// What several items have in common, until something changes. It is not
+    /// worked out for each frame, since there can be a thousand of them.
+    shared: Option<(Vec<Item>, Properties)>,
     /// Those of the item that the properties are about.
     keys: StoredKeys,
     keyrings: FilePicker<KeyringUse>,
@@ -411,6 +424,7 @@ impl Workspace {
             shows_properties: true,
             section: Section::Settings,
             form: Form::default(),
+            shared: None,
             keys: StoredKeys::default(),
             keyrings: FilePicker::default(),
             products: FilePicker::default(),
@@ -478,6 +492,7 @@ impl Workspace {
         if revision == self.shown_revision && !has_news && !is_translated && !has_other_tabs {
             return;
         }
+        self.shared = None;
 
         if revision != self.shown_revision {
             self.shown_revision = revision;
@@ -538,6 +553,21 @@ impl Workspace {
         self.session.editor_mut().ensure_com_objects(id);
     }
 
+    /// Have the products of `items` ready one after the other, a few at a time:
+    /// each is read on a thread of its own, and there can be hundreds.
+    fn prepare_some(&mut self, items: &[Item]) {
+        const AT_ONCE: usize = 4;
+
+        let state = |item: &Item| if let Item::Device(id) = item { Some(self.session.device_load(id)) } else { None };
+        let loading = items.iter().filter(|item| state(item) == Some(DeviceLoad::Loading)).count();
+        let closed = items.iter().filter(|item| state(item) == Some(DeviceLoad::Closed));
+        let next: Vec<_> = closed.take(AT_ONCE.saturating_sub(loading)).cloned().collect();
+
+        for item in &next {
+            self.prepare(item);
+        }
+    }
+
     /// Products follow the language of the window where the project names
     /// none.
     fn translate_products(&mut self) {
@@ -564,8 +594,8 @@ impl Workspace {
     /// leaves the field or needs the whole project. Returns whether the
     /// project has it all now: there can be a question to answer first.
     pub fn finish_typing(&mut self) -> bool {
-        if let Some((item, change)) = self.form.take() {
-            self.edit(&item, change, None);
+        if let Some((items, change)) = self.form.take() {
+            self.edit_each(items, change);
         }
 
         let typed: Vec<_> = self
@@ -594,6 +624,14 @@ impl Workspace {
 
     fn edit(&mut self, item: &Item, change: Change, agreed: Option<&Question>) {
         self.edit_all(vec![(item.clone(), change)], agreed);
+    }
+
+    /// Make the same edit to several items. Those that it makes no difference
+    /// to are left out, so that they are neither counted nor in the way.
+    fn edit_each(&mut self, items: Vec<Item>, change: Change) {
+        let items = if items.len() > 1 { changed_by(&self.session, items, &change) } else { items };
+
+        self.edit_all(items.into_iter().map(|item| (item, change.clone())).collect(), None);
     }
 
     /// Make edits as one step, or ask first. `agreed` is the question that the
@@ -729,12 +767,14 @@ impl Workspace {
     // ================================================================================
 
     /// Do what was asked for among the properties.
-    fn answer(&mut self, ui: &Ui, item: &Item, request: Request) {
+    fn answer(&mut self, ui: &Ui, items: Vec<Item>, request: Request) {
         // An edit comes after what was typed before it. Anything else needs a
         // project without half an edit in it.
         if let Request::Edit(change) = request {
-            return self.edit(item, change, None);
+            return self.edit_each(items, change);
         }
+        // A dialog is only offered for one item.
+        let [item] = items.as_slice() else { return };
         if !self.finish_typing() {
             return;
         }
@@ -1383,7 +1423,7 @@ impl Workspace {
 
     fn show_properties(&mut self, ui: &mut Ui) {
         let palette = Palette::from_ui(ui);
-        let subject = self.panes[&self.focused].subject().clone();
+        let subjects = self.panes[&self.focused].subjects();
 
         ui.spacing_mut().item_spacing.y = 0.0;
         bar(ui, palette.panel, |ui| {
@@ -1402,22 +1442,23 @@ impl Workspace {
             Frame::new().fill(palette.strip).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(strong((texts().selected_count)(count)));
-                ui.add(Label::new(RichText::new(texts().one_of_several).color(palette.text_weak)).wrap());
+                if subjects.len() > 1 {
+                    ui.add(Label::new(RichText::new(texts().changes_all_of_them).color(palette.text_weak)).wrap());
+                }
             });
         }
 
         // Most of what is in these two is up to the product, and a device can be
         // selected without having been opened.
-        if matches!(self.section, Section::Security | Section::Network)
-            && let Item::Device(id) = &subject
-            && self.session.device_load(id) == DeviceLoad::Closed
+        if matches!(self.section, Section::Security | Section::Network) {
+            self.prepare_some(&subjects);
+        }
+        if self.section == Section::Security
+            && let [subject] = subjects.as_slice()
         {
-            self.prepare(&subject);
+            self.keys.read(&self.session, subject);
         }
-        if self.section == Section::Security {
-            self.keys.read(&self.session, &subject);
-        }
-        let properties = properties::properties(&self.session, &subject, &self.keys);
+        let properties = self.properties_of(&subjects);
         let sections = properties.as_ref().map(Properties::sections).unwrap_or_default();
 
         // An item without the chosen section shows another one, and the chosen
@@ -1431,12 +1472,24 @@ impl Workspace {
 
         let requests = Frame::new()
             .inner_margin(12)
-            .show(ui, |ui| self.form.show(ui, &self.session, &subject, properties, section))
+            .show(ui, |ui| self.form.show(ui, &self.session, &subjects, properties, section))
             .inner;
 
-        for (item, request) in requests {
-            self.answer(ui, &item, request);
+        for (items, request) in requests {
+            self.answer(ui, items, request);
         }
+    }
+
+    fn properties_of(&mut self, subjects: &[Item]) -> Option<Properties> {
+        if let [subject] = subjects {
+            return properties::properties(&self.session, subject, &self.keys);
+        }
+
+        if self.shared.as_ref().is_none_or(|(items, _)| items != subjects) {
+            self.shared = Some((subjects.to_vec(), shared_properties(&self.session, subjects)));
+        }
+
+        self.shared.as_ref().map(|(_, properties)| properties.clone())
     }
 
     /// What is left of the properties while they are hidden: the button that
@@ -1454,8 +1507,8 @@ impl Workspace {
             }
         });
 
-        let subject = self.panes[&self.focused].subject();
-        let properties = properties::properties(&self.session, subject, &self.keys);
+        let subjects = self.panes[&self.focused].subjects();
+        let properties = self.properties_of(&subjects);
 
         for section in properties.map(|properties| properties.sections()).unwrap_or_default() {
             let (icon, name) = section_label(section);

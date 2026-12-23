@@ -1190,8 +1190,14 @@ away, `Shift` and a click select up to it, `Shift` with the up and down keys
 does the same from the keyboard, and `Ctrl+A` selects all. Deleting, unlinking
 and dragging then work on all of them, as one step to undo. If it cannot be done
 with one of them, nothing is done and the message names that one. A row that the
-filter hides is no longer selected along with others. The properties are those
-of one row, and say so.
+filter hides is no longer selected along with others.
+
+The properties are then those that all selected rows have, and a change is made
+to all of them, as one step to undo. Where they differ, the field says so and
+keeps the values until something is entered or chosen. A checkbox that is on for
+some of them is switched on for all first. What belongs to one item alone, such
+as its name, its address, its serial number and its keys, is not shown, and
+neither is information that differs.
 
 The plus in the toolbar adds spaces, areas, lines, segments, devices, groups or
 group addresses, whichever go into what is selected in the tree. Where that is

@@ -131,6 +131,15 @@ pub struct DataTypePicker(Picker);
 
 const LIST_WIDTH: f32 = 460.0;
 
+/// What the field shows before anything is picked.
+/// Exhaustive by design: a field is about one type or about several.
+#[derive(Debug, Clone, Copy)]
+pub enum Chosen<'a> {
+    One(Option<&'a str>),
+    /// Several group addresses with different types.
+    Several,
+}
+
 impl DataTypePicker {
     /// Draw the field with the type that is `chosen`, named by `field`, and
     /// return another one that was picked: `Some(None)` for none at all.
@@ -140,9 +149,13 @@ impl DataTypePicker {
         field: Id,
         types: Option<&DatapointTypes>,
         suggested: &[String],
-        chosen: Option<&str>,
+        chosen: Chosen<'_>,
     ) -> Option<Option<String>> {
-        let text = chosen.map_or_else(|| texts().not_chosen.to_owned(), |id| label(types, id));
+        let text = match chosen {
+            Chosen::One(Some(id)) => label(types, id),
+            Chosen::One(None) => texts().not_chosen.to_owned(),
+            Chosen::Several => texts().different_values.to_owned(),
+        };
         let has_types = types.is_some_and(|types| !types.main_types().is_empty());
         let look = Look {
             text: &text,
@@ -150,10 +163,13 @@ impl DataTypePicker {
             note: (!has_types).then_some(texts().no_data_types),
             list_width: LIST_WIDTH,
         };
-        let chosen = chosen.map(str::to_owned);
-        let picked = self.0.show(ui, field, &look, Some(&chosen), |search| lines(types, search, suggested));
+        let chosen = match chosen {
+            Chosen::One(id) => Some(id.map(str::to_owned)),
+            Chosen::Several => None,
+        };
+        let picked = self.0.show(ui, field, &look, chosen.as_ref(), |search| lines(types, search, suggested));
 
-        picked.filter(|id| *id != chosen)
+        picked.filter(|id| chosen.as_ref() != Some(id))
     }
 }
 

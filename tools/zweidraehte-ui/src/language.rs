@@ -266,7 +266,8 @@ pub struct Texts {
     /// which are listed below.
     pub delete_devices: &'static str,
     pub delete_segments: &'static str,
-    pub one_of_several: &'static str,
+    pub changes_all_of_them: &'static str,
+    pub different_values: &'static str,
     pub change: &'static str,
     /// What a new number of a line or an area does to the devices below.
     pub renumbers_devices: &'static str,

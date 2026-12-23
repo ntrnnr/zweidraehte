@@ -21,7 +21,7 @@ use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::catalog::{self, media_label};
 use crate::contents::{label_of, medium_label, range_of, segments, space_kind_label};
-use crate::data_types::DataTypePicker;
+use crate::data_types::{Chosen, DataTypePicker};
 use crate::dialog::{self, Choice, Heading, show_list};
 use crate::icons;
 use crate::language::texts;
@@ -855,7 +855,9 @@ impl Row {
             }
             Addition::Net(_) => {
                 let types = session.datapoint_types();
-                if let Some(picked) = self.data_types.show(ui, label, types, &[], self.data_type.as_deref()) {
+                if let Some(picked) =
+                    self.data_types.show(ui, label, types, &[], Chosen::One(self.data_type.as_deref()))
+                {
                     self.data_type = picked;
                 }
             }
