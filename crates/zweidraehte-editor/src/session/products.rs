@@ -10,13 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 
-use zweidraehte_ets_files::archive::{PackageDigest, PackageStore, StoredPackage};
+use zweidraehte_ets_files::archive::{PackageDigest, PackageStore, PackageStoreError, StoredPackage};
 use zweidraehte_project::{ProductReference, ProjectDevice, ProjectDeviceId, ProjectPackageId};
 
 use super::Session;
 use crate::{Error, PreparedProduct, Result, error_message};
 
-/// What a package says of a product without reading its application program.
+/// What a package says of a product without reading its whole application
+/// program.
 /// Exhaustive by design: it is the label of a product.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProductLabel {
@@ -24,6 +25,11 @@ pub struct ProductLabel {
     pub manufacturer: String,
     pub name: String,
     pub order_number: String,
+    /// The name and version of the application program; empty for a product
+    /// without one.
+    pub application: String,
+    /// As in `MV-07B0`, likewise.
+    pub mask_version: String,
 }
 
 /// How far a device is on its way to being open.
@@ -59,26 +65,32 @@ pub(super) struct Products {
     failed: BTreeMap<ProjectDeviceId, String>,
 }
 
-fn labels(package: &StoredPackage) -> Labels {
+fn labels(package: &StoredPackage) -> core::result::Result<Labels, PackageStoreError> {
+    let applications = package.application_labels()?;
     let names: BTreeMap<&str, &str> = package
         .catalog()
         .iter()
         .filter_map(|manufacturer| Some((manufacturer.id.as_str(), manufacturer.name.as_deref()?)))
         .collect();
 
-    package
+    let labels = package
         .leaves()
         .map(|leaf| {
             let id = leaf.manufacturer_id.as_str();
+            let application = leaf.application_program_id().and_then(|id| applications.get(id));
             let label = ProductLabel {
                 manufacturer: names.get(id).copied().unwrap_or(id).to_owned(),
                 name: leaf.name.clone(),
                 order_number: leaf.order_number.clone(),
+                application: application.map(ToString::to_string).unwrap_or_default(),
+                mask_version: leaf.mask_version.clone().unwrap_or_default(),
             };
 
             (leaf.selector.catalog_item_id.clone(), label)
         })
-        .collect()
+        .collect();
+
+    Ok(labels)
 }
 
 impl Session {
@@ -117,7 +129,7 @@ impl Session {
         thread::spawn(move || {
             for package in wanted {
                 let opened = store.open(PackageDigest::from_bytes(*package.as_bytes()));
-                let result = opened.map(|package| labels(&package)).map_err(|error| error_message(&error));
+                let result = opened.and_then(|package| labels(&package)).map_err(|error| error_message(&error));
 
                 // Without a receiver the project is closed.
                 if sender.send((package, result)).is_err() {

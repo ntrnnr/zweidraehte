@@ -138,6 +138,17 @@ fn the_tree_chooses_what_the_table_lists_and_back_returns() {
     assert_eq!(drawn_rows(&harness), 4);
 }
 
+/// Clicks near the start of a row. The middle of a wide one can be scrolled
+/// out of its pane, below something else.
+fn double_click_row(harness: &Harness<'_, App>, label: &str) {
+    let start = harness.get_by_role_and_label(Role::Row, label).rect().left_center() + egui::vec2(100.0, 0.0);
+
+    for _ in 0..2 {
+        harness.drag_at(start);
+        harness.drop_at(start);
+    }
+}
+
 /// A net opened from a device shows up in the pane for group addresses, and
 /// leaves the device where it is.
 #[test]
@@ -145,15 +156,11 @@ fn opening_a_row_goes_to_the_pane_that_has_it() {
     let project = house(0);
     let mut harness = window(Theme::Light, Some(&project));
 
-    let row = harness.get_by_role_and_label(Role::Row, "1.1.100 Actuator");
-    row.click();
-    row.click();
+    double_click_row(&harness, "1.1.100 Actuator");
+    // Long enough for the next clicks not to count as the third and fourth.
     harness.run_steps(60);
-    let links = harness.get_by_role_and_label(Role::Row, "1 1/0/2 Hall light Sending");
 
-    // Long enough after the first double click not to count as its third.
-    links.click();
-    links.click();
+    double_click_row(&harness, "1 1/0/2 Hall light Sending 1.001 1 bit");
     harness.run();
 
     let selected: Vec<String> = harness
@@ -416,6 +423,27 @@ fn a_project_with_unsaved_edits_asks_before_it_closes() {
     harness.run();
     assert!(!has_tree_item(&harness, "House"));
     assert!(!fs::read_to_string(&project.path).expect("the project is there").contains("Basement"));
+}
+
+#[test]
+fn the_properties_leave_a_rail_that_leads_back_to_a_section() {
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+
+    harness.get_by_label("Hide the properties").click();
+    harness.run();
+    assert!(harness.query_by_role_and_label(Role::Tab, "Comment").is_none());
+
+    harness.get_by_role_and_label(Role::Button, "Comment").click();
+    harness.run();
+    let comment = harness.get_by_role_and_label(Role::Tab, "Comment");
+    assert_eq!(comment.accesskit_node().toggled(), Some(Toggled::True));
+
+    harness.get_by_label("Hide the properties").click();
+    harness.run();
+    harness.get_by_label("Show the properties").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Tab, "Comment");
 }
 
 #[test]

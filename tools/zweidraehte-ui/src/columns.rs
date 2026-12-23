@@ -4,7 +4,7 @@
 //! That is kept by the ID of the table, so the list of devices looks the same
 //! in every pane and project, and after a restart.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use eframe::egui::{Id, Ui};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,8 @@ pub struct Column {
     pub icon: Option<&'static str>,
     /// The width to start with; the user can drag it.
     pub width: f32,
+    /// Whether the column is there before the user asks for it.
+    pub is_shown: bool,
 }
 
 pub const MIN_WIDTH: f32 = 24.0;
@@ -30,7 +32,7 @@ const MAX_FITTED_WIDTH: f32 = 480.0;
 
 impl Column {
     pub const fn new(id: &'static str, title: &'static str, width: f32) -> Self {
-        Self { id, title, icon: None, width }
+        Self { id, title, icon: None, width, is_shown: true }
     }
 
     /// The icon of the row.
@@ -40,7 +42,13 @@ impl Column {
 
     /// A column of icons, with one in its header.
     pub const fn headed_by(id: &'static str, title: &'static str, icon: &'static str) -> Self {
-        Self { id, title, icon: Some(icon), width: MIN_WIDTH }
+        Self { id, title, icon: Some(icon), width: MIN_WIDTH, is_shown: true }
+    }
+
+    /// A column for some users only, which the menu of the header offers.
+    pub const fn on_demand(mut self) -> Self {
+        self.is_shown = false;
+        self
     }
 
     pub fn is_of_texts(&self) -> bool {
@@ -57,7 +65,8 @@ impl Column {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ColumnChoices {
-    hidden: BTreeSet<String>,
+    /// The columns that are shown or hidden other than they were made.
+    shown: BTreeMap<String, bool>,
     widths: BTreeMap<String, f32>,
     /// Counts the changes, so that a pane notices those made in another.
     revision: u64,
@@ -81,17 +90,24 @@ impl ColumnChoices {
     }
 
     pub fn is_default(&self) -> bool {
-        self.hidden.is_empty() && self.widths.is_empty()
+        self.shown.is_empty() && self.widths.is_empty()
     }
 
     pub fn is_shown(&self, column: &Column) -> bool {
-        !column.can_be_hidden() || !self.hidden.contains(column.id)
+        !column.can_be_hidden() || self.shown.get(column.id).copied().unwrap_or(column.is_shown)
     }
 
     /// Hide `column`, or show it again. The last one with a title stays.
     pub fn toggle(&mut self, columns: &[Column], column: &Column) {
-        if !self.hidden.remove(column.id) && self.can_hide_one(columns) {
-            self.hidden.insert(column.id.to_owned());
+        let is_shown = !self.is_shown(column);
+        if !is_shown && !self.can_hide_one(columns) {
+            return;
+        }
+
+        if is_shown == column.is_shown {
+            self.shown.remove(column.id);
+        } else {
+            self.shown.insert(column.id.to_owned(), is_shown);
         }
         self.revision += 1;
     }
@@ -141,6 +157,20 @@ mod tests {
         }
 
         assert_eq!(COLUMNS.map(|column| choices.is_shown(&column)), [true, false, true]);
+    }
+
+    #[test]
+    fn a_column_on_demand_is_hidden_until_it_is_chosen() {
+        let comment = Column::new("comment", "Comment", 100.0).on_demand();
+        let columns = [COLUMNS[1], comment];
+        let mut choices = ColumnChoices::default();
+        assert!(!choices.is_shown(&comment));
+
+        choices.toggle(&columns, &comment);
+        assert!(choices.is_shown(&comment));
+
+        choices.toggle(&columns, &comment);
+        assert!(!choices.is_shown(&comment) && choices.is_default());
     }
 
     #[test]

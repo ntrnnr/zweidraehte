@@ -2,7 +2,7 @@
 
 use eframe::egui::{
     Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Panel, Pos2, Rect, Response, RichText, Sense,
-    StrokeKind, TextStyle, TextWrapMode, Ui, WidgetInfo, WidgetText, accesskit, pos2, vec2,
+    StrokeKind, TextStyle, TextWrapMode, Ui, Vec2, WidgetInfo, WidgetText, accesskit, pos2, vec2,
 };
 
 use crate::icons::{self, Icon};
@@ -18,13 +18,20 @@ pub fn icon_button(ui: &mut Ui, enabled: bool, icon: &str, name: &str) -> Respon
     response.on_hover_text(name)
 }
 
-/// A button in a toolbar: icon and text, with a frame while it is on.
-pub fn tool_button(ui: &mut Ui, is_on: bool, icon: &str, text: &str) -> Response {
-    let button = Button::new(format!("{icon}  {text}")).selected(is_on).frame_when_inactive(is_on);
-    let response = ui.add(button);
+/// How wide and high a [`round_button`] is.
+pub const ROUND_BUTTON: f32 = 22.0;
 
-    response.widget_info(|| WidgetInfo::selected(accesskit::Role::Button, true, is_on, text));
-    response
+/// A small button on the edge of a panel that hides or shows it.
+pub fn round_button(ui: &mut Ui, icon: &str, name: &str) -> Response {
+    let palette = Palette::from_ui(ui);
+    let (area, response) = ui.allocate_exact_size(Vec2::splat(ROUND_BUTTON), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, true, name));
+
+    let fill = if response.hovered() { palette.hovered } else { palette.surface };
+    ui.painter().circle(area.center(), ROUND_BUTTON / 2.0 - 0.5, fill, palette.border_stroke());
+    ui.painter().text(area.center(), Align2::CENTER_CENTER, icon, FontId::proportional(13.0), palette.text);
+
+    response.on_hover_text(name)
 }
 
 /// A line across the window that says something until it is dismissed.

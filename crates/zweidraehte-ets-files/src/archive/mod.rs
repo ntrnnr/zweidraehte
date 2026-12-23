@@ -16,10 +16,10 @@ pub mod product_loader;
 pub use knxprod::{KnxprodArchive, KnxprodDevice};
 pub use knxproj::KnxprojArchive;
 pub use package_store::{
-    ImportedPackage, PackageArchive, PackageCatalogIndex, PackageCatalogLeaf, PackageCatalogManufacturer,
-    PackageCatalogOnlyReason, PackageCatalogSection, PackageCatalogSelector, PackageDigest, PackageDigestError,
-    PackageImportNotice, PackageInstantiation, PackageInstantiationBlock, PackageProgramBinding, PackageRegistration,
-    PackageRegistrationStatus, PackageStore, PackageStoreError, StoredPackage,
+    ApplicationLabel, ImportedPackage, PackageArchive, PackageCatalogIndex, PackageCatalogLeaf,
+    PackageCatalogManufacturer, PackageCatalogOnlyReason, PackageCatalogSection, PackageCatalogSelector, PackageDigest,
+    PackageDigestError, PackageImportNotice, PackageInstantiation, PackageInstantiationBlock, PackageProgramBinding,
+    PackageRegistration, PackageRegistrationStatus, PackageStore, PackageStoreError, StoredPackage,
 };
 pub use product_loader::{
     LoadedProgram, ProductLoadError, ProgramSelection, load_program, resolve_loose_application_program_pairing,

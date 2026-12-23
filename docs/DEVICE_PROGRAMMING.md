@@ -1188,8 +1188,12 @@ between runs.
 
 A click on the header of a table sorts by that column. The other mouse button
 opens a menu there, which hides and shows columns and fits their widths to the
-contents. Hidden columns and widths are kept for each kind of table, and are
-the same in all panes and projects.
+contents. Some columns, such as comments and identifiers, are hidden until they
+are chosen there. The choices are kept for each kind of table, and are the same
+in all panes and projects.
+
+The arrow in the corner of the properties hides them. A narrow bar stays, with
+an arrow to bring them back and a button for each of their sections.
 
 The settings at the top right of the window choose the language, English or
 German, and the light or the dark theme. Both can follow the system. The

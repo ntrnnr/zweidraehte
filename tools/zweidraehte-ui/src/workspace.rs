@@ -25,7 +25,7 @@ use crate::properties::{self, Change, Form, Section};
 use crate::table::RowAction;
 use crate::theme::{Palette, bold_family, strong};
 use crate::tree::{Node, TreeState, path_to};
-use crate::widgets::{icon_button, message_bar, tab_button, tool_button};
+use crate::widgets::{ROUND_BUTTON, icon_button, message_bar, round_button, tab_button};
 
 // ================================================================================
 // One pane
@@ -438,13 +438,22 @@ impl Workspace {
         Panel::top("toolbar").frame(bar).show(ui, |ui| self.show_toolbar(ui, interfaces));
         self.show_messages(ui);
 
-        let mut shows_properties = self.shows_properties;
-        Panel::right("properties")
-            .default_size(290.0)
-            .size_range(220.0..=480.0)
-            .frame(Frame::new().fill(palette.panel))
-            .show_collapsible(ui, &mut shows_properties, |ui| self.show_properties(ui));
-        self.shows_properties = shows_properties;
+        // Two panels with an ID each, so the wide one is as wide as before
+        // when it comes back.
+        let frame = Frame::new().fill(palette.panel);
+        if self.shows_properties {
+            Panel::right("properties")
+                .default_size(290.0)
+                .size_range(220.0..=480.0)
+                .frame(frame)
+                .show(ui, |ui| self.show_properties(ui));
+        } else {
+            Panel::right("properties rail")
+                .exact_size(BAR_HEIGHT)
+                .resizable(false)
+                .frame(frame)
+                .show(ui, |ui| self.show_rail(ui));
+        }
 
         CentralPanel::default().frame(Frame::new().fill(palette.surface)).show(ui, |ui| self.show_panes(ui));
 
@@ -497,11 +506,6 @@ impl Workspace {
 
     fn show_toolbar(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) {
         ui.with_layout(Arrangement::right_to_left(Align::Center), |ui| {
-            if tool_button(ui, self.shows_properties, icons::PROPERTIES, texts().properties).clicked() {
-                self.finish_typing();
-                self.shows_properties = !self.shows_properties;
-            }
-
             interfaces.show_selector(ui, &mut self.session);
             self.show_split_menu(ui);
             ui.separator();
@@ -648,6 +652,13 @@ impl Workspace {
         bar(ui, palette.panel, |ui| {
             ui.label(RichText::new(icons::PROPERTIES).size(16.0).color(palette.accent));
             ui.label(strong(texts().properties));
+
+            ui.with_layout(Arrangement::right_to_left(Align::Center), |ui| {
+                if round_button(ui, icons::EXPAND, texts().collapse_properties).clicked() {
+                    self.finish_typing();
+                    self.shows_properties = false;
+                }
+            });
         });
         self.show_sections(ui);
 
@@ -658,6 +669,39 @@ impl Workspace {
 
         for (item, change) in changes {
             self.edit(&item, change);
+        }
+    }
+
+    /// What is left of the properties while they are hidden: the button that
+    /// brings them back, and one for each section that also goes there.
+    fn show_rail(&mut self, ui: &mut Ui) {
+        let palette = Palette::from_ui(ui);
+        ui.spacing_mut().item_spacing.y = 0.0;
+
+        let (top, _) = ui.allocate_exact_size(Vec2::splat(BAR_HEIGHT), Sense::hover());
+        ui.painter().hline(top.x_range(), top.bottom() - 0.5, palette.border_stroke());
+        let builder = UiBuilder::new().max_rect(top.shrink((BAR_HEIGHT - ROUND_BUTTON) / 2.0));
+        ui.scope_builder(builder, |ui| {
+            if round_button(ui, icons::SHOW_AT_RIGHT, texts().expand_properties).clicked() {
+                self.shows_properties = true;
+            }
+        });
+
+        for section in Section::ALL {
+            let (icon, name) = section_label(section);
+            let (area, response) = ui.allocate_exact_size(Vec2::splat(BAR_HEIGHT), Sense::click());
+            response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, true, name));
+
+            if response.hovered() {
+                ui.painter().rect_filled(area, 0.0, palette.hovered);
+            }
+            let font = FontId::proportional(17.0);
+            ui.painter().text(area.center(), Align2::CENTER_CENTER, icon, font, palette.text);
+
+            if response.on_hover_text(name).clicked() {
+                self.section = section;
+                self.shows_properties = true;
+            }
         }
     }
 
@@ -672,11 +716,7 @@ impl Workspace {
             ui.spacing_mut().item_spacing.x = 0.0;
 
             for section in Section::ALL {
-                let (icon, name) = match section {
-                    Section::Settings => (icons::SETTINGS, texts().settings),
-                    Section::Comment => (icons::COMMENT, texts().comment),
-                    Section::Information => (icons::INFORMATION, texts().information),
-                };
+                let (icon, name) = section_label(section);
                 let is_active = self.section == section;
 
                 let (area, response) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::click());
@@ -816,6 +856,14 @@ fn bar<R>(ui: &mut Ui, fill: Color32, contents: impl FnOnce(&mut Ui) -> R) -> R 
     let inside = area.shrink2(vec2(8.0, 0.0));
     let builder = UiBuilder::new().max_rect(inside).layout(Arrangement::left_to_right(Align::Center));
     ui.scope_builder(builder, contents).inner
+}
+
+fn section_label(section: Section) -> (&'static str, &'static str) {
+    match section {
+        Section::Settings => (icons::SETTINGS, texts().settings),
+        Section::Comment => (icons::COMMENT, texts().comment),
+        Section::Information => (icons::INFORMATION, texts().information),
+    }
 }
 
 /// The head of a tree: what it shows, and all across it the menu for the

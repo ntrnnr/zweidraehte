@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use zweidraehte_editor::Session;
+use zweidraehte_editor::{Session, dpt_bits};
 use zweidraehte_project::{
     AuthoredProject, BuildingSpace, GroupRange, Labels, Medium, MembershipRole, Net, NetId, NetSecurityPolicy,
     ProjectDevice, ProjectDeviceId, SegmentRef, SpaceId, SpaceKind, TopologyArea, TopologyLine, format_serial,
@@ -305,7 +305,7 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
             let of_net = range_of(net.address);
             of_net == *range || (range.middle().is_none() && of_net.main() == range.main())
         })],
-        Item::Net(id) => vec![linked_devices_tab(project, id)],
+        Item::Net(id) => vec![linked_devices_tab(session, id)],
         Item::Device(id) => {
             project.devices.get(id).map(|device| linked_nets_tab(project, device)).into_iter().collect()
         }
@@ -345,11 +345,17 @@ fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) -> T
         Column::new("address", texts().address, 80.0),
         Column::new("name", texts().name, 220.0),
         Column::new("room", texts().room, 150.0),
+        Column::new("application", texts().application, 260.0),
         Column::new("product", texts().product, 260.0),
         Column::new("manufacturer", texts().manufacturer, 150.0),
         Column::new("order_number", texts().order_number, 120.0),
         Column::new("serial_number", texts().serial_number, 120.0),
         Column::new("description", texts().description, 160.0),
+        Column::new("comment", texts().comment, 160.0).on_demand(),
+        Column::new("medium", texts().medium, 70.0).on_demand(),
+        Column::new("mask_version", texts().mask_version, 110.0).on_demand(),
+        Column::new("left_out", texts().left_out, 110.0).on_demand(),
+        Column::new("identifier", texts().identifier, 160.0).on_demand(),
     ];
 
     let project = session.editor().project();
@@ -367,11 +373,17 @@ fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) -> T
                 individual_address_cell(device.address),
                 Cell::text(name_or(&device.labels, device.id.as_str())),
                 Cell::text(place_of(project, device)),
+                Cell::text(product.map(|product| product.application.as_str()).unwrap_or_default()),
                 Cell::text(product.map(|product| product.name.as_str()).unwrap_or_default()),
                 Cell::text(product.map(|product| product.manufacturer.as_str()).unwrap_or_default()),
                 Cell::text(product.map(|product| product.order_number.as_str()).unwrap_or_default()),
                 Cell::text(device.serial.map(|serial| format_serial(&serial)).unwrap_or_default()),
                 Cell::text(device.labels.description.as_deref().unwrap_or_default()),
+                Cell::text(device.labels.comment.as_deref().unwrap_or_default()),
+                Cell::text(medium_label(device.medium)),
+                Cell::text(product.map(|product| product.mask_version.as_str()).unwrap_or_default()),
+                Cell::text(if device.active { "" } else { texts().yes }),
+                Cell::text(device.id.as_str()),
             ],
         })
         .collect();
@@ -413,6 +425,8 @@ fn space_tab(spaces: Vec<BuildingSpace>) -> Tab {
         Column::new("kind", texts().kind, 140.0),
         Column::new("devices", texts().devices, 80.0),
         Column::new("description", texts().description, 160.0),
+        Column::new("comment", texts().comment, 160.0).on_demand(),
+        Column::new("identifier", texts().identifier, 160.0).on_demand(),
     ];
 
     let rows = spaces
@@ -428,6 +442,8 @@ fn space_tab(spaces: Vec<BuildingSpace>) -> Tab {
                     Cell::text(space_kind_label(space.kind)),
                     Cell::numbered(inside.len() as u64, inside.len().to_string()),
                     Cell::text(space.labels.description.unwrap_or_default()),
+                    Cell::text(space.labels.comment.unwrap_or_default()),
+                    Cell::text(space.id.as_str()),
                 ],
                 key: Item::Space(space.id).into(),
             }
@@ -444,6 +460,8 @@ fn line_tab(project: &AuthoredProject, is_shown: impl Fn(&TopologyLine) -> bool)
         Column::new("name", texts().name, 240.0),
         Column::new("medium", texts().medium, 80.0),
         Column::new("devices", texts().devices, 80.0),
+        Column::new("domain", texts().domain_address, 160.0),
+        Column::new("segments", texts().segments, 90.0).on_demand(),
     ];
 
     let rows = project
@@ -469,6 +487,8 @@ fn line_tab(project: &AuthoredProject, is_shown: impl Fn(&TopologyLine) -> bool)
                     Cell::text(line.name),
                     Cell::text(medium_label(line.medium)),
                     Cell::numbered(count as u64, count.to_string()),
+                    Cell::text(line.domain.map(|domain| domain.to_string()).unwrap_or_default()),
+                    Cell::numbered(line.segments.len() as u64, line.segments.len().to_string()),
                 ],
             }
         })
@@ -484,6 +504,8 @@ fn segment_tab(project: &AuthoredProject, line: SegmentRef) -> Tab {
         Column::new("name", texts().name, 240.0),
         Column::new("medium", texts().medium, 80.0),
         Column::new("coupler", texts().coupler, 200.0),
+        Column::new("devices", texts().devices, 80.0),
+        Column::new("domain", texts().domain_address, 160.0),
     ];
 
     let rows = project
@@ -493,6 +515,8 @@ fn segment_tab(project: &AuthoredProject, line: SegmentRef) -> Tab {
         .filter(|candidate| (candidate.area, candidate.number) == (line.area, line.line))
         .flat_map(|line| line.segments)
         .map(|segment| {
+            // The coupler is a device of the segment as well.
+            let count = segment.devices.len() + 1;
             let coupler = project.devices.get(&segment.coupler).map(|device| device_node(device).label);
 
             Row {
@@ -503,6 +527,8 @@ fn segment_tab(project: &AuthoredProject, line: SegmentRef) -> Tab {
                     Cell::text(segment.name),
                     Cell::text(medium_label(segment.medium)),
                     Cell::text(coupler.unwrap_or_default()),
+                    Cell::numbered(count as u64, count.to_string()),
+                    Cell::text(segment.domain.map(|domain| domain.to_string()).unwrap_or_default()),
                 ],
             }
         })
@@ -518,8 +544,12 @@ fn net_tab(project: &AuthoredProject, is_shown: impl Fn(&Net) -> bool) -> Tab {
         Column::new("address", texts().address, 80.0),
         Column::new("name", texts().name, 280.0),
         Column::new("data_type", texts().data_type, 90.0),
+        Column::new("length", texts().length, 70.0),
         Column::new("objects", texts().objects, 70.0),
         Column::new("description", texts().description, 160.0),
+        Column::new("comment", texts().comment, 160.0).on_demand(),
+        Column::new("security_policy", texts().security, 160.0).on_demand(),
+        Column::new("identifier", texts().identifier, 160.0).on_demand(),
     ];
 
     // Counted once for all nets: asking every device for every net would
@@ -544,8 +574,12 @@ fn net_tab(project: &AuthoredProject, is_shown: impl Fn(&Net) -> bool) -> Tab {
                     group_address_cell(net.address),
                     Cell::text(name_or(&net.labels, net.id.as_str())),
                     Cell::text(net.dpt.as_deref().unwrap_or_default()),
+                    length_cell(net),
                     Cell::numbered(linked, linked.to_string()),
                     Cell::text(net.labels.description.as_deref().unwrap_or_default()),
+                    Cell::text(net.labels.comment.as_deref().unwrap_or_default()),
+                    Cell::text(security_label(net.security)),
+                    Cell::text(net.id.as_str()),
                 ],
             }
         })
@@ -555,6 +589,14 @@ fn net_tab(project: &AuthoredProject, is_shown: impl Fn(&Net) -> bool) -> Tab {
         title: texts().group_addresses,
         icon: icons::GROUP_ADDRESSES,
         table: Table::new("nets", columns, rows).sorted_by(2),
+    }
+}
+
+/// How long the values of the net are, as far as its data type tells.
+fn length_cell(net: &Net) -> Cell {
+    match net.dpt.as_deref().and_then(dpt_bits) {
+        Some(bits) => Cell::numbered(bits as u64, (texts().data_length)(bits)),
+        None => Cell::text(""),
     }
 }
 
@@ -585,6 +627,9 @@ fn linked_nets_tab(project: &AuthoredProject, device: &ProjectDevice) -> Tab {
         Column::new("address", texts().address, 80.0),
         Column::new("group_address", texts().group_address, 280.0),
         Column::new("role", texts().role, 90.0),
+        Column::new("data_type", texts().data_type, 90.0),
+        Column::new("length", texts().length, 70.0),
+        Column::new("description", texts().description, 160.0),
     ];
 
     let links = device.objects.values().flat_map(|object| {
@@ -603,6 +648,9 @@ fn linked_nets_tab(project: &AuthoredProject, device: &ProjectDevice) -> Tab {
                 group_address_cell(net.address),
                 Cell::text(name_or(&net.labels, net.id.as_str())),
                 Cell::text(role_label(membership.role)),
+                Cell::text(net.dpt.as_deref().unwrap_or_default()),
+                length_cell(net),
+                Cell::text(net.labels.description.as_deref().unwrap_or_default()),
             ],
         })
         .collect();
@@ -610,13 +658,18 @@ fn linked_nets_tab(project: &AuthoredProject, device: &ProjectDevice) -> Tab {
     Tab { title: texts().linked_objects, icon: icons::LINK, table: Table::new("linked", columns, rows).sorted_by(1) }
 }
 
-fn linked_devices_tab(project: &AuthoredProject, net: &NetId) -> Tab {
+fn linked_devices_tab(session: &Session, net: &NetId) -> Tab {
+    let project = session.editor().project();
     let columns = vec![
         Column::of_icons(),
         Column::new("address", texts().address, 80.0),
         Column::new("device", texts().device, 280.0),
         Column::new("object", texts().object, 70.0),
         Column::new("role", texts().role, 90.0),
+        Column::new("room", texts().room, 150.0),
+        Column::new("product", texts().product, 260.0),
+        Column::new("application", texts().application, 260.0).on_demand(),
+        Column::new("description", texts().description, 160.0),
     ];
 
     let links = project.devices.values().flat_map(|device| {
@@ -630,7 +683,8 @@ fn linked_devices_tab(project: &AuthoredProject, net: &NetId) -> Tab {
     });
 
     let rows = links
-        .map(|(device, object, membership)| Row {
+        .map(|(device, object, membership)| (device, object, membership, session.product_label(device)))
+        .map(|(device, object, membership, product)| Row {
             key: Entry { item: Item::Device(device.id.clone()), object: Some(object.com_object) },
             cells: vec![
                 Cell::icon(Some(icons::LINK)),
@@ -638,9 +692,17 @@ fn linked_devices_tab(project: &AuthoredProject, net: &NetId) -> Tab {
                 Cell::text(name_or(&device.labels, device.id.as_str())),
                 Cell::numbered(object.com_object, object.com_object.to_string()),
                 Cell::text(role_label(membership.role)),
+                Cell::text(place_of(project, device)),
+                Cell::text(product.map(|product| product.name.as_str()).unwrap_or_default()),
+                Cell::text(product.map(|product| product.application.as_str()).unwrap_or_default()),
+                Cell::text(device.labels.description.as_deref().unwrap_or_default()),
             ],
         })
         .collect();
 
-    Tab { title: texts().linked_objects, icon: icons::LINK, table: Table::new("linked", columns, rows).sorted_by(1) }
+    Tab {
+        title: texts().linked_objects,
+        icon: icons::LINK,
+        table: Table::new("linked devices", columns, rows).sorted_by(1),
+    }
 }

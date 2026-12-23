@@ -717,6 +717,12 @@ fn canonical_dpt(value: &str) -> Option<(u16, Option<u16>)> {
     Some((main.parse().ok()?, Some(sub.parse().ok()?)))
 }
 
+/// How many bits a value of `dpt` has, for a data type spelled as in a
+/// project, such as `9.001`. `None` for one whose size is not known here.
+pub fn dpt_bits(dpt: &str) -> Option<usize> {
+    dpt_payload_bits(canonical_dpt(dpt)?.0)
+}
+
 fn dpt_payload_bits(main: u16) -> Option<usize> {
     Some(match main {
         1 => 1,

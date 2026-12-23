@@ -27,6 +27,8 @@ pub const RELOAD: &str = regular::ARROWS_CLOCKWISE;
 pub const LANGUAGE: &str = regular::TRANSLATE;
 pub const APPEARANCE: &str = regular::PALETTE;
 pub const EXPAND: &str = regular::CARET_RIGHT;
+/// Brings back what is hidden at the right edge.
+pub const SHOW_AT_RIGHT: &str = regular::CARET_LEFT;
 pub const COLLAPSE: &str = regular::CARET_DOWN;
 pub const SECURITY: &str = regular::SHIELD;
 pub const ASCENDING: &str = regular::CARET_UP;

@@ -245,7 +245,9 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
                 Some(product) => properties
                     .shown(Information, texts().product, &product.name)
                     .shown(Information, texts().manufacturer, &product.manufacturer)
-                    .shown(Information, texts().order_number, &product.order_number),
+                    .shown(Information, texts().order_number, &product.order_number)
+                    .shown(Information, texts().application, &product.application)
+                    .shown(Information, texts().mask_version, &product.mask_version),
                 None => properties,
             };
 

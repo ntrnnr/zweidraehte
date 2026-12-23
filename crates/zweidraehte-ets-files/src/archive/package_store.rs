@@ -202,6 +202,27 @@ impl PackageRegistration {
     }
 }
 
+/// The name and the version of an application program, as in
+/// `Push button 2.1`. Exhaustive by design: it is what a list shows of one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplicationLabel {
+    pub name: String,
+    /// `ApplicationProgram/@ApplicationVersion`: a major and a minor number
+    /// of four bits each. `None` where the program has none that fits.
+    pub version: Option<u8>,
+}
+
+impl fmt::Display for ApplicationLabel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.name)?;
+
+        match self.version {
+            Some(version) => write!(formatter, " {}.{}", version >> 4, version & 0xF),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Ordered application-program references selected by one exact H2P relation.
 ///
 /// `None` is not an invalid or incomplete relation. It represents an H2P
@@ -617,6 +638,21 @@ impl StoredPackage {
         read_application_document(&mut self.open_source_zip()?, &self.application_programs, id)
     }
 
+    /// What each application program of the package calls itself, by its ID.
+    /// Only the beginning of each program is inflated.
+    pub fn application_labels(&self) -> Result<BTreeMap<String, ApplicationLabel>, PackageStoreError> {
+        let mut archive = self.open_source_zip()?;
+
+        self.application_programs
+            .iter()
+            .map(|(id, path)| {
+                let header = read_application_header(&mut archive, path, id)?;
+
+                Ok((id.clone(), ApplicationLabel { name: header.name, version: header.version }))
+            })
+            .collect()
+    }
+
     pub fn application_program_path(&self, id: &str) -> Option<&str> {
         self.application_programs.get(id).map(String::as_str)
     }
@@ -945,6 +981,7 @@ impl DeclaredRegistrationParent {
 #[derive(Debug, Clone)]
 struct ApplicationHeader {
     name: String,
+    version: Option<u8>,
     program_type: String,
     mask_version: String,
     is_secure_enabled: bool,
@@ -1270,6 +1307,7 @@ fn read_application_header<R: Read + Seek>(
 
             return Ok(ApplicationHeader {
                 name: attributes.get("Name").cloned().unwrap_or_default(),
+                version: attributes.get("ApplicationVersion").and_then(|version| version.parse().ok()),
                 program_type: attributes.get("ProgramType").cloned().unwrap_or_else(|| "ApplicationProgram".to_owned()),
                 mask_version,
                 is_secure_enabled,
@@ -3603,6 +3641,14 @@ mod index_tests {
     }
 
     #[test]
+    fn an_application_label_has_the_version_in_two_numbers() {
+        let label = |version| ApplicationLabel { name: "Push button".into(), version }.to_string();
+
+        assert_eq!(label(Some(0x21)), "Push button 2.1");
+        assert_eq!(label(None), "Push button");
+    }
+
+    #[test]
     fn import_streams_referenced_header_without_parsing_application_body() {
         let (_temporary, store) = store();
         let bytes = product_archive(malformed_application_header(AP1), None);
@@ -3615,6 +3661,9 @@ mod index_tests {
             matches!(imported.package.parse_application_program(AP1), Err(PackageStoreError::ApplicationParse { .. })),
             "the selected full parser still rejects the malformed body"
         );
+
+        let labels = imported.package.application_labels().expect("the opening declaration is sufficient for a label");
+        assert_eq!(labels.keys().collect::<Vec<_>>(), [AP1]);
     }
 
     #[test]

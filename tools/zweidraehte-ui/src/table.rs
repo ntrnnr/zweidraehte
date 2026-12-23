@@ -417,7 +417,8 @@ impl<K: Clone + PartialEq> Table<K> {
 
                 let response = drawn.response();
                 response.widget_info(|| {
-                    let texts = row.cells.iter().map(|cell| cell.text.as_str()).filter(|text| !text.is_empty());
+                    let texts =
+                        visible.iter().map(|&index| row.cells[index].text.as_str()).filter(|text| !text.is_empty());
                     let texts: Vec<&str> = texts.collect();
 
                     WidgetInfo::selected(accesskit::Role::Row, true, is_selected, texts.join(" "))
