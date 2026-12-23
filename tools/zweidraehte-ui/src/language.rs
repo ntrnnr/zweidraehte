@@ -247,7 +247,14 @@ pub struct Texts {
 
     // Adding and deleting
     pub add: &'static str,
-    pub add_and_continue: &'static str,
+    pub add_row: &'static str,
+    pub remove_row: &'static str,
+    pub count: &'static str,
+    pub numbering: &'static str,
+    pub fill_gaps: &'static str,
+    pub append: &'static str,
+    pub start_at: &'static str,
+    pub too_few_numbers: &'static str,
     pub add_space: &'static str,
     pub add_area: &'static str,
     pub add_line: &'static str,
@@ -258,7 +265,6 @@ pub struct Texts {
     pub has_devices: &'static str,
     pub is_segment_coupler: &'static str,
     pub is_gone: &'static str,
-    pub no_group: &'static str,
 
     // Data types and dragging
     pub search_data_type: &'static str,
@@ -332,6 +338,8 @@ pub struct Texts {
 
     // With something in them
     pub added_named: fn(&str) -> String,
+    pub added_count: fn(usize) -> String,
+    pub to_be_added: fn(usize) -> String,
     pub unlink_from: fn(&str) -> String,
     /// The number of the object, and its device.
     pub unlinked_object: fn(&str, &str) -> String,

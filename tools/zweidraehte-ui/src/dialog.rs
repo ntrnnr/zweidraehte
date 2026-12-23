@@ -2,7 +2,8 @@
 //! it is about, and a row of buttons.
 
 use eframe::egui::{
-    Align, Button, Color32, CornerRadius, Frame, Id, Label, Layout, Margin, Modal, RichText, ScrollArea, Ui, vec2,
+    Align, AsIdSalt, Button, Color32, CornerRadius, Frame, Id, Label, Layout, Margin, Modal, RichText, ScrollArea, Ui,
+    vec2,
 };
 
 use crate::icons;
@@ -10,7 +11,8 @@ use crate::language::texts;
 use crate::theme::{Palette, strong};
 use crate::widgets::icon_button;
 
-const WIDTH: f32 = 460.0;
+/// How wide a dialog is that has no need for more.
+pub const WIDTH: f32 = 460.0;
 const ROUNDING: u8 = 5;
 
 /// How high a list in a question gets before it scrolls.
@@ -22,6 +24,7 @@ pub struct Heading<'a> {
     pub id: &'static str,
     pub icon: &'static str,
     pub title: &'a str,
+    pub width: f32,
 }
 
 /// One of the buttons besides "Cancel".
@@ -52,7 +55,7 @@ pub fn show<T: Copy>(
 
     let frame = Frame::popup(ui.style()).fill(palette.surface).inner_margin(0).corner_radius(ROUNDING);
     let modal = Modal::new(Id::unique(heading.id)).frame(frame).show(ui.ctx(), |ui| {
-        ui.set_width(WIDTH);
+        ui.set_width(heading.width);
         ui.spacing_mut().item_spacing.y = 0.0;
 
         let top = CornerRadius { nw: ROUNDING, ne: ROUNDING, sw: 0, se: 0 };
@@ -138,7 +141,7 @@ pub struct Reason {
 
 /// Ask `question`. `None` until there is an answer.
 pub fn ask(ui: &Ui, question: &Question) -> Option<bool> {
-    let heading = Heading { id: "question", icon: icons::PROBLEM, title: &question.title };
+    let heading = Heading { id: "question", icon: icons::PROBLEM, title: &question.title, width: WIDTH };
 
     show(ui, &heading, &[Choice::new(question.yes, true)], false, |ui| {
         for (index, reason) in question.reasons.iter().enumerate() {
@@ -148,18 +151,20 @@ pub fn ask(ui: &Ui, question: &Question) -> Option<bool> {
             ui.add(Label::new(&reason.text).wrap());
 
             if !reason.list.is_empty() {
-                show_list(ui, index, &reason.list);
+                show_list(ui, index, LIST_HEIGHT, &reason.list);
             }
         }
     })
 }
 
-fn show_list(ui: &mut Ui, index: usize, list: &[String]) {
+/// Things in a frame, which scrolls once it is higher than `height`. `id`
+/// tells it from others in the same dialog.
+pub fn show_list(ui: &mut Ui, id: impl AsIdSalt, height: f32, list: &[String]) {
     let palette = Palette::from_ui(ui);
     let frame = Frame::new().fill(palette.panel).stroke(palette.border_stroke()).corner_radius(3).inner_margin(8);
 
     frame.show(ui, |ui| {
-        ScrollArea::vertical().id_salt(index).max_height(LIST_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
+        ScrollArea::vertical().id_salt(id).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
             for name in list {
                 ui.add(Label::new(name).truncate());
             }

@@ -12,6 +12,7 @@ use zweidraehte_project::SpaceKind;
 use crate::theme::{Palette, Tint, filled_icon_family};
 
 pub const ADD: &str = regular::PLUS;
+pub const REMOVE: &str = regular::MINUS;
 pub const DELETE: &str = regular::TRASH;
 pub const UNLINK: &str = regular::LINK_BREAK;
 pub const HOME: &str = regular::HOUSE;

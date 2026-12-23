@@ -1184,10 +1184,13 @@ the selected item. A double click on a row, or `Enter`, goes to what the row
 stands for. `Alt+Left` and `Alt+Right` go back and forward, as do the side
 buttons of a mouse.
 
-The plus in the toolbar adds a space, an area, a line or a group address,
-whichever goes into what is selected in the tree. It asks for a name, from
-which the identifier in the project file is made; the name can be changed
-later, the identifier stays. The trash can or `Delete` deletes what is
+The plus in the toolbar adds spaces, areas, lines, groups or group addresses,
+whichever go into what is selected in the tree. Any number of them can be added
+as one step. Each row of the dialog has a name and a count: "Lamp" three times
+becomes "Lamp 1" to "Lamp 3", and "Lamp 08" counts on from there. The numbers
+fill the gaps, go behind the highest one, or start at one that is typed. A list
+shows what will be added. The identifier in the project file is made from the
+name; the name can be changed later, the identifier stays. The trash can or `Delete` deletes what is
 selected in the table, or else in the tree. The other mouse button on a tree
 node or a table row offers both. A group object is not deleted but unlinked: from
 the group address that lists it, or in the table of its device from one of its

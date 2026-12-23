@@ -175,18 +175,24 @@ pub const TEXTS: Texts = Texts {
 
     // Adding and deleting
     add: "Add",
-    add_and_continue: "Add and continue",
-    add_space: "Add a room or another space",
-    add_area: "Add an area",
-    add_line: "Add a line",
-    add_main_group: "Add a main group",
-    add_middle_group: "Add a middle group",
-    add_group_address: "Add a group address",
+    add_row: "Insert another row",
+    remove_row: "Remove this row",
+    count: "Count",
+    numbering: "Assign numbers",
+    fill_gaps: "Fill gaps",
+    append: "Append",
+    start_at: "Start at",
+    too_few_numbers: "There are not enough free numbers.",
+    add_space: "Add rooms or other spaces",
+    add_area: "Add areas",
+    add_line: "Add lines",
+    add_main_group: "Add main groups",
+    add_middle_group: "Add middle groups",
+    add_group_address: "Add group addresses",
     delete: "Delete",
     has_devices: "There are devices on it. Move or delete them first.",
     is_segment_coupler: "This is the coupler of its segment, and goes with that.",
     is_gone: "This is no longer in the project.",
-    no_group: "Main groups go from 0 to 31, middle groups from 0 to 7.",
 
     // Data types and dragging
     search_data_type: "Search, or type a number such as 1.001",
@@ -258,6 +264,8 @@ pub const TEXTS: Texts = Texts {
 
     // With something in them
     added_named: |name| format!("Added {name}"),
+    added_count: |count| format!("Added {count} items"),
+    to_be_added: |count| format!("To be added ({count})"),
     unlink_from: |net| format!("Unlink from {net}"),
     unlinked_object: |number, device| format!("Unlinked object {number} of {device}"),
     mixed_object: |object, device| {

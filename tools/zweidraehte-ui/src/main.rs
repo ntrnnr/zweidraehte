@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
+mod adding;
 mod app;
 mod columns;
 mod connection;

@@ -183,7 +183,7 @@ impl App {
             unsaved.iter().map(|index| project_name(self.projects[*index].session().editor().path())).collect();
 
         let title = (texts().save_edits_in)(&names.join(", "));
-        let heading = Heading { id: "closing", icon: icons::SAVE, title: &title };
+        let heading = Heading { id: "closing", icon: icons::SAVE, title: &title, width: dialog::WIDTH };
         let choices = [Choice::new(texts().save, Answer::Save), Choice::new(texts().do_not_save, Answer::Drop)];
         let answer = dialog::show(ui, &heading, &choices, Answer::Cancel, |ui| {
             ui.label(texts().edits_are_lost);

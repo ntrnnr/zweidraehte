@@ -594,7 +594,7 @@ pub fn parse_addresses(text: &str) -> core::result::Result<Vec<GroupAddress>, St
 /// One can also be a single number or have two levels. Neither is taken
 /// here, since a comma typed for a slash would make another address without
 /// a word.
-pub fn parse_address(text: &str) -> core::result::Result<GroupAddress, String> {
+fn parse_address(text: &str) -> core::result::Result<GroupAddress, String> {
     let address = text.parse().ok().filter(|_| text.matches('/').count() == 2);
 
     address.ok_or_else(|| (texts().no_group_address)(text))

@@ -1,6 +1,7 @@
 //! The whole window without a screen: a project is opened, looked at and left
 //! in both themes, and drawn into a picture.
 
+use std::collections::BTreeSet;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
@@ -540,7 +541,7 @@ fn what_is_added_goes_where_it_belongs_and_is_shown() {
 
     // The dialog is ready for the name, and Enter adds.
     select(&mut harness, "Ground floor");
-    press(&mut harness, "Add a room or another space");
+    press(&mut harness, "Add rooms or other spaces");
     name_it(&mut harness, "Küche 2");
     harness.key_press(Key::Enter);
     harness.run();
@@ -549,28 +550,30 @@ fn what_is_added_goes_where_it_belongs_and_is_shown() {
 
     // Beside a group address goes the next one.
     select(&mut harness, "1/0 Switching");
-    press(&mut harness, "Add a group address");
+    press(&mut harness, "Add group addresses");
     name_it(&mut harness, "Porch");
-    press(&mut harness, "Add and continue");
+    press(&mut harness, "Insert another row");
     name_it(&mut harness, "Attic");
+    harness.get_by_label("1/0/4 Attic");
     press(&mut harness, "Add");
-    assert!(is_selected(&harness, "1/0/4 Attic"));
-    assert!(has_tree_item(&harness, "1/0/3 Porch"));
+    assert!(is_selected(&harness, "1/0/3 Porch"), "the first of them");
+    assert!(has_tree_item(&harness, "1/0/4 Attic"));
 
     show_topology(&mut harness);
     select(&mut harness, "1 house");
-    press(&mut harness, "Add a line");
+    press(&mut harness, "Add lines");
     name_it(&mut harness, "Upstairs");
     press(&mut harness, "Add");
     assert!(is_selected(&harness, "1.3 Upstairs"));
 
     // Each is one step to undo, with the focus still in the tree.
-    for label in ["1.3 Upstairs", "1/0/4 Attic", "1/0/3 Porch", "Küche 2"] {
+    for label in ["1.3 Upstairs", "1/0/4 Attic", "Küche 2"] {
         assert!(source_of(&mut harness).contains(label.rsplit(' ').next().expect("a label has words")));
         harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
         harness.run();
     }
     assert!(!source_of(&mut harness).contains("kueche"));
+    assert!(!source_of(&mut harness).contains("Porch"));
 }
 
 #[test]
@@ -579,17 +582,18 @@ fn what_cannot_be_added_stays_in_the_dialog_with_a_reason() {
     let mut harness = window(Theme::Light, Some(&project));
 
     select(&mut harness, "Group addresses");
-    press(&mut harness, "Add a main group");
-    harness.get_by_role_and_label(Role::TextInput, "Number").focus();
+    press(&mut harness, "Add main groups");
+    harness.get_by_role_and_label(Role::TextInput, "Start at").focus();
     harness.run();
     harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
     name_it(&mut harness, "1");
+    harness.get_by_label("1 exists already");
     assert!(harness.get_by_role_and_label(Role::Button, "Add").accesskit_node().is_disabled());
 
     harness.get_all_by_role_and_label(Role::TextInput, "Name").last().expect("the dialog has one").focus();
     harness.run();
     name_it(&mut harness, "Lamps");
-    press(&mut harness, "Add");
+    assert!(harness.get_by_role_and_label(Role::Button, "Add").accesskit_node().is_disabled());
     harness.get_by_label("1 exists already");
 
     harness.key_press(Key::Escape);
@@ -598,6 +602,62 @@ fn what_cannot_be_added_stays_in_the_dialog_with_a_reason() {
     harness.run();
     assert!(harness.query_by_label("1 exists already").is_none());
     assert!(source_of(&mut harness).contains("group_range 1 \"Lights\""));
+}
+
+#[test]
+fn several_group_addresses_are_numbered_from_a_start() {
+    let project = plain_house();
+    let mut harness = window(Theme::Light, Some(&project));
+
+    select(&mut harness, "1/0 Switching");
+    press(&mut harness, "Add group addresses");
+    name_it(&mut harness, "Lamp 08");
+    harness.get_by_role_and_label(Role::SpinButton, "Count").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.event(egui::Event::Text("3".into()));
+    harness.run();
+    harness.get_by_role_and_label(Role::TextInput, "Start at").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.event(egui::Event::Text("20".into()));
+    harness.run();
+
+    harness.get_by_label("To be added (3)");
+    harness.get_by_label("1/0/22 Lamp 10");
+    press(&mut harness, "Add");
+    for label in ["1/0/20 Lamp 08", "1/0/21 Lamp 09", "1/0/22 Lamp 10"] {
+        assert!(has_tree_item(&harness, label), "{label}");
+    }
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run();
+    assert!(!source_of(&mut harness).contains("Lamp"));
+}
+
+/// Lines on the air each have a domain of their own.
+#[test]
+fn several_lines_are_added_at_once() {
+    let project = plain_house();
+    let mut harness = window(Theme::Light, Some(&project));
+
+    show_topology(&mut harness);
+    select(&mut harness, "1 house");
+    press(&mut harness, "Add lines");
+    harness.get_by_role_and_label(Role::ComboBox, "Medium").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Button, "RF").click();
+    harness.run();
+    harness.get_all_by_role_and_label(Role::TextInput, "Name").last().expect("the dialog has one").focus();
+    harness.run();
+    name_it(&mut harness, "Garden");
+    press(&mut harness, "Insert another row");
+    name_it(&mut harness, "Shed");
+    press(&mut harness, "Add");
+
+    let project = harness.state_mut().editor_mut().project();
+    let domains: BTreeSet<_> = project.topology_tree()[0].lines.iter().filter_map(|line| line.domain).collect();
+    assert_eq!(domains.len(), 2);
 }
 
 #[test]

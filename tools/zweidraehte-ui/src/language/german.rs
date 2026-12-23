@@ -175,18 +175,24 @@ pub const TEXTS: Texts = Texts {
 
     // Adding and deleting
     add: "Hinzufügen",
-    add_and_continue: "Hinzufügen und weiter",
-    add_space: "Raum oder anderen Gebäudeteil hinzufügen",
-    add_area: "Bereich hinzufügen",
-    add_line: "Linie hinzufügen",
-    add_main_group: "Hauptgruppe hinzufügen",
-    add_middle_group: "Mittelgruppe hinzufügen",
-    add_group_address: "Gruppenadresse hinzufügen",
+    add_row: "Weitere Zeile einfügen",
+    remove_row: "Diese Zeile entfernen",
+    count: "Anzahl",
+    numbering: "Nummern vergeben",
+    fill_gaps: "Lücken auffüllen",
+    append: "Anhängen",
+    start_at: "Starten bei",
+    too_few_numbers: "Es sind nicht genug Nummern frei.",
+    add_space: "Räume oder andere Gebäudeteile hinzufügen",
+    add_area: "Bereiche hinzufügen",
+    add_line: "Linien hinzufügen",
+    add_main_group: "Hauptgruppen hinzufügen",
+    add_middle_group: "Mittelgruppen hinzufügen",
+    add_group_address: "Gruppenadressen hinzufügen",
     delete: "Löschen",
     has_devices: "Darauf sind noch Geräte. Verschiebe oder lösche sie zuerst.",
     is_segment_coupler: "Das ist der Koppler seines Segments und wird mit diesem gelöscht.",
     is_gone: "Das ist nicht mehr im Projekt.",
-    no_group: "Hauptgruppen gehen von 0 bis 31, Mittelgruppen von 0 bis 7.",
 
     // Data types and dragging
     search_data_type: "Suchen, oder eine Nummer wie 1.001 eingeben",
@@ -258,6 +264,8 @@ pub const TEXTS: Texts = Texts {
 
     // With something in them
     added_named: |name| format!("{name} hinzugefügt"),
+    added_count: |count| format!("{count} Einträge hinzugefügt"),
+    to_be_added: |count| format!("Wird hinzugefügt ({count})"),
     unlink_from: |net| format!("Verknüpfung mit {net} lösen"),
     unlinked_object: |number, device| format!("Verknüpfung von Objekt {number} von {device} gelöst"),
     mixed_object: |object, device| {

@@ -16,6 +16,7 @@ use eframe::egui::{
 use zweidraehte_editor::{DeviceLoad, ProjectEditor, Session, error_message};
 use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId};
 
+use crate::adding::AddForm;
 use crate::connection::Interfaces;
 use crate::contents::{self, Content, Entry, Tab, linked_nets};
 use crate::dialog::{Question, ask};
@@ -29,7 +30,7 @@ use crate::parameters::{ParameterAction, ParameterView};
 use crate::properties::{self, Change, Form, Section};
 use crate::security::{assess, assess_step};
 use crate::settings::expert_mode;
-use crate::structure::{self, Action, AddForm, Addition, Answer};
+use crate::structure::{self, Action, Addition};
 use crate::table::RowAction;
 use crate::theme::{Palette, bold_family, strong};
 use crate::tree::{Node, TreeState, path_to};
@@ -580,7 +581,7 @@ impl Workspace {
         let project = self.session.editor().project();
 
         match action {
-            Action::Add(addition) => self.dialog = Some(Dialog::Add(pane, AddForm::new(project, addition))),
+            Action::Add(addition) => self.dialog = Some(Dialog::Add(pane, AddForm::new(&self.session, addition))),
             Action::Delete(item) => {
                 if let Some(obstacle) = structure::obstacle(project, &item) {
                     self.message = Some(Message::Problem(obstacle.to_owned()));
@@ -619,26 +620,18 @@ impl Workspace {
         match self.dialog.take() {
             Some(Dialog::Add(pane, mut form)) => {
                 let answer = form.show(ui, self.session.datapoint_types());
-                let added = match answer {
-                    Some(Answer::Add | Answer::AddAndContinue) => form.apply(&mut self.session),
-                    Some(Answer::Cancel) => return,
-                    None => None,
-                };
+                if answer == Some(false) {
+                    return;
+                }
 
-                if let Some(item) = added {
+                if answer == Some(true)
+                    && let Some(item) = form.apply(&mut self.session)
+                {
                     self.message = None;
                     self.refresh(ui);
 
-                    if answer == Some(Answer::Add) {
-                        let view = self.panes[&pane].place.view;
-                        return self.go_to(pane, Place { view, item });
-                    }
-
-                    // Show it, but stay where the next one is added as well.
-                    if let Some(pane) = self.panes.get_mut(&pane) {
-                        pane.tree.set_open(form.addition().parent(), true);
-                    }
-                    form.next(self.session.editor().project());
+                    let view = self.panes[&pane].place.view;
+                    return self.go_to(pane, Place { view, item });
                 }
 
                 self.dialog = Some(Dialog::Add(pane, form));
