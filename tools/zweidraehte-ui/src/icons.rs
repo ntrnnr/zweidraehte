@@ -1,13 +1,17 @@
 //! The icons, named by what they stand for here.
 //!
-//! They are glyphs of the Phosphor icon font (MIT), so they are text: they
-//! take the colour and the size of the text they stand in.
+//! They are glyphs of the Phosphor icon font (MIT), so they are text. Those
+//! of buttons are plain strings, and take the colour of the text they stand
+//! in. Those of things in a project are an [`Icon`], which has a colour of
+//! its own: the same thing looks the same in trees, tables and tabs.
 
-use egui_phosphor::regular;
+use eframe::egui::{FontFamily, RichText};
+use egui_phosphor::{fill, regular};
 use zweidraehte_project::SpaceKind;
 
+use crate::theme::{Palette, Tint, filled_icon_family};
+
 pub const HOME: &str = regular::HOUSE;
-pub const PROJECT: &str = regular::BUILDINGS;
 pub const OPEN: &str = regular::FOLDER_OPEN;
 pub const CLOSE: &str = regular::X;
 pub const FORGET: &str = regular::X;
@@ -20,36 +24,79 @@ pub const EXPAND: &str = regular::CARET_RIGHT;
 pub const COLLAPSE: &str = regular::CARET_DOWN;
 pub const ASCENDING: &str = regular::CARET_UP;
 pub const DESCENDING: &str = regular::CARET_DOWN;
-pub const SPLIT: &str = regular::ROWS;
-pub const PROPERTIES: &str = regular::INFO;
+pub const SPLIT_BELOW: &str = regular::SQUARE_SPLIT_VERTICAL;
+pub const SPLIT_BESIDE: &str = regular::SQUARE_SPLIT_HORIZONTAL;
+pub const SINGLE_PANE: &str = regular::SQUARE;
+pub const PROPERTIES: &str = regular::FILE_TEXT;
+pub const SETTINGS: &str = regular::GEAR;
+pub const COMMENT: &str = regular::CHAT_TEXT;
+pub const INFORMATION: &str = regular::INFO;
 pub const CONNECTION: &str = regular::PLUGS_CONNECTED;
 
 pub const FOLLOW_SYSTEM: &str = regular::CIRCLE_HALF;
 pub const LIGHT: &str = regular::SUN;
 pub const DARK: &str = regular::MOON;
 
-pub const BUILDING: &str = regular::BUILDINGS;
-pub const TOPOLOGY: &str = regular::TREE_STRUCTURE;
-pub const GROUP_ADDRESS: &str = regular::SQUARES_FOUR;
-pub const SEARCH_FOLDER: &str = regular::FOLDER_SIMPLE;
-pub const AREA: &str = regular::STACK;
-pub const LINE: &str = regular::GRAPH;
-pub const SEGMENT: &str = regular::PATH;
-pub const DEVICE: &str = regular::CPU;
-pub const COUPLER: &str = regular::ARROWS_LEFT_RIGHT;
-pub const LINK: &str = regular::LINK;
-pub const SECURED: &str = regular::SHIELD_CHECK;
+// ================================================================================
+// Things in a project
+// ================================================================================
 
-pub const fn space(kind: SpaceKind) -> &'static str {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Icon {
+    pub glyph: &'static str,
+    is_filled: bool,
+    pub tint: Tint,
+}
+
+impl Icon {
+    const fn outline(glyph: &'static str, tint: Tint) -> Self {
+        Self { glyph, is_filled: false, tint }
+    }
+
+    const fn filled(glyph: &'static str, tint: Tint) -> Self {
+        Self { glyph, is_filled: true, tint }
+    }
+
+    pub fn family(self) -> FontFamily {
+        if self.is_filled { filled_icon_family() } else { FontFamily::Proportional }
+    }
+
+    /// The icon as text of the given size, in its colour.
+    pub fn text(self, palette: &Palette, size: f32) -> RichText {
+        RichText::new(self.glyph).family(self.family()).size(size).color(palette.tint(self.tint))
+    }
+}
+
+pub const PROJECT: Icon = Icon::filled(fill::BUILDINGS, Tint::Slate);
+pub const BUILDINGS: Icon = Icon::filled(fill::BUILDINGS, Tint::Slate);
+pub const TOPOLOGY: Icon = Icon::outline(regular::TREE_STRUCTURE, Tint::Blue);
+pub const GROUP_ADDRESSES: Icon = Icon::outline(regular::SQUARES_FOUR, Tint::Blue);
+pub const SEARCH_FOLDER: Icon = Icon::filled(fill::FOLDER, Tint::Amber);
+
+pub const AREA: Icon = Icon::outline(regular::TREE_STRUCTURE, Tint::Blue);
+pub const LINE: Icon = Icon::outline(regular::TREE_STRUCTURE, Tint::Green);
+pub const SEGMENT: Icon = Icon::outline(regular::PATH, Tint::Green);
+pub const DEVICE: Icon = Icon::outline(regular::CPU, Tint::Green);
+pub const COUPLER: Icon = Icon::outline(regular::CPU, Tint::Blue);
+
+/// The three levels of a group address each have a colour.
+pub const MAIN_GROUP: Icon = Icon::outline(regular::SQUARES_FOUR, Tint::Violet);
+pub const MIDDLE_GROUP: Icon = Icon::outline(regular::SQUARES_FOUR, Tint::Green);
+pub const NET: Icon = Icon::outline(regular::SQUARES_FOUR, Tint::Red);
+
+pub const LINK: Icon = Icon::outline(regular::ARROWS_LEFT_RIGHT, Tint::Blue);
+pub const SECURED: Icon = Icon::filled(fill::SHIELD_CHECK, Tint::Slate);
+
+pub const fn space(kind: SpaceKind) -> Icon {
     match kind {
-        SpaceKind::Building => regular::BUILDING,
-        SpaceKind::BuildingPart => regular::BUILDINGS,
-        SpaceKind::Floor => regular::STACK,
-        SpaceKind::Room => regular::DOOR,
-        SpaceKind::DistributionBoard => regular::LIGHTNING,
-        SpaceKind::Stairway => regular::STAIRS,
-        SpaceKind::Corridor => regular::PATH,
-        SpaceKind::Area | SpaceKind::Segment => regular::SQUARES_FOUR,
-        SpaceKind::Ground => regular::TREE,
+        SpaceKind::Building => Icon::filled(fill::BUILDING, Tint::Slate),
+        SpaceKind::BuildingPart => Icon::filled(fill::BUILDINGS, Tint::Slate),
+        SpaceKind::Floor => Icon::filled(fill::STACK, Tint::Green),
+        SpaceKind::Room => Icon::filled(fill::DOOR, Tint::Brown),
+        SpaceKind::DistributionBoard => Icon::filled(fill::LIGHTNING, Tint::Amber),
+        SpaceKind::Stairway => Icon::outline(regular::STAIRS, Tint::Slate),
+        SpaceKind::Corridor => Icon::outline(regular::PATH, Tint::Brown),
+        SpaceKind::Area | SpaceKind::Segment => Icon::outline(regular::SQUARES_FOUR, Tint::Violet),
+        SpaceKind::Ground => Icon::filled(fill::TREE, Tint::Green),
     }
 }

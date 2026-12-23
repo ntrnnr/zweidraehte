@@ -10,8 +10,8 @@ use eframe::egui::{
 };
 use egui_extras::{Column as TableColumn, TableBuilder};
 
-use crate::icons;
-use crate::theme::Palette;
+use crate::icons::{self, Icon};
+use crate::theme::{Palette, strong};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Column {
@@ -24,7 +24,7 @@ pub struct Column {
 pub struct Cell {
     pub text: String,
     order: Order,
-    is_icon: bool,
+    icon: Option<Icon>,
 }
 
 /// What a cell sorts by, where its text would sort wrongly: `1.1.10` comes
@@ -43,19 +43,19 @@ impl Cell {
         let text = text.into();
         let order = if text.is_empty() { Order::Empty } else { Order::Text(text.to_lowercase()) };
 
-        Self { text, order, is_icon: false }
+        Self { text, order, icon: None }
     }
 
     /// A text that sorts as `number`: an address or a count.
     pub fn numbered(number: impl Into<u64>, text: impl Into<String>) -> Self {
-        Self { text: text.into(), order: Order::Number(number.into()), is_icon: false }
+        Self { text: text.into(), order: Order::Number(number.into()), icon: None }
     }
 
     /// An icon where `icon` is given. Rows with one sort before those without.
-    pub fn icon(icon: Option<&'static str>) -> Self {
+    pub fn icon(icon: Option<Icon>) -> Self {
         let order = if icon.is_some() { Order::Number(0) } else { Order::Empty };
 
-        Self { text: icon.unwrap_or_default().into(), order, is_icon: true }
+        Self { text: String::new(), order, icon }
     }
 }
 
@@ -141,9 +141,7 @@ impl<K: Clone + PartialEq> Table<K> {
         let words: Vec<&str> = filter.split_whitespace().collect();
 
         let passes = |row: &Row<K>| {
-            words.iter().all(|word| {
-                row.cells.iter().filter(|cell| !cell.is_icon).any(|cell| cell.text.to_lowercase().contains(word))
-            })
+            words.iter().all(|word| row.cells.iter().any(|cell| cell.text.to_lowercase().contains(word)))
         };
 
         let mut shown: Vec<usize> =
@@ -190,7 +188,7 @@ impl<K: Clone + PartialEq> Table<K> {
             }
 
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(Label::new(title).truncate());
+                ui.add(Label::new(strong(title)).truncate());
             });
         });
     }
@@ -309,7 +307,7 @@ impl<K: Clone + PartialEq> Table<K> {
                 let is_sorted = index == self.sort_column;
 
                 let (_, response) = header.col(|ui| {
-                    ui.add(Label::new(RichText::new(column.title).color(palette.text_weak)).truncate());
+                    ui.add(Label::new(strong(column.title)).truncate());
 
                     if is_sorted {
                         let arrow = if self.descending { icons::DESCENDING } else { icons::ASCENDING };
@@ -336,15 +334,18 @@ impl<K: Clone + PartialEq> Table<K> {
 
                 for cell in &row.cells {
                     drawn.col(|ui| {
-                        let colour = if cell.is_icon { palette.text_weak } else { palette.text };
-                        ui.add(Label::new(RichText::new(&cell.text).color(colour)).truncate());
+                        let text = match cell.icon {
+                            Some(icon) => icon.text(&palette, 15.0),
+                            None => RichText::new(&cell.text),
+                        };
+                        ui.add(Label::new(text).truncate());
                     });
                 }
 
                 let response = drawn.response();
                 response.widget_info(|| {
-                    let texts: Vec<&str> =
-                        row.cells.iter().filter(|cell| !cell.is_icon).map(|cell| cell.text.as_str()).collect();
+                    let texts = row.cells.iter().map(|cell| cell.text.as_str()).filter(|text| !text.is_empty());
+                    let texts: Vec<&str> = texts.collect();
 
                     WidgetInfo::selected(accesskit::Role::Row, true, is_selected, texts.join(" "))
                 });
@@ -375,6 +376,7 @@ mod tests {
     use egui_kittest::kittest::Queryable;
 
     use super::*;
+    use crate::theme::{DEFAULT_COLOUR, install};
 
     const COLUMNS: &[Column] = &[Column { title: "Address", width: 80.0 }, Column { title: "Name", width: 120.0 }];
 
@@ -395,12 +397,15 @@ mod tests {
     }
 
     fn harness<'a>(table: Table<u16>) -> Harness<'a, Table<u16>> {
-        Harness::builder().with_size([400.0, 300.0]).with_context_setup(crate::theme::install).build_ui_state(
-            |ui: &mut egui::Ui, table: &mut Table<u16>| {
-                table.show(ui);
-            },
-            table,
-        )
+        Harness::builder()
+            .with_size([400.0, 300.0])
+            .with_context_setup(|context| install(context, DEFAULT_COLOUR))
+            .build_ui_state(
+                |ui: &mut egui::Ui, table: &mut Table<u16>| {
+                    table.show(ui);
+                },
+                table,
+            )
     }
 
     #[test]

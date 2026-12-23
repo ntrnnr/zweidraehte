@@ -1171,22 +1171,30 @@ cargo run -p zweidraehte-ui -- project.knx
 ```
 
 It shows the project and changes nothing: editing and programming are not
-there yet. Each project is a tab with one or two panes on top of each other. A
-pane shows the buildings, the topology or the group addresses as a tree, and
-beside it a table of what is in the selected item. A double click on a row, or
-`Enter`, goes to what the row stands for. `Alt+Left` and `Alt+Right` go back
-and forward, as do the side buttons of a mouse.
+there yet. Each project is a tab with one or more panes. A pane shows the
+buildings, the topology or the group addresses as a tree, and beside it a
+table of what is in the selected item. A double click on a row, or `Enter`,
+goes to what the row stands for. `Alt+Left` and `Alt+Right` go back and
+forward, as do the side buttons of a mouse.
 
-The light and the dark theme differ in nothing but their colours. The window
-follows the system unless the menu at the top right says otherwise. That
-choice, the window size and the projects last opened are kept between runs.
+The buttons at the top right of a pane split it below or to the right, or
+close it. Every pane can be split again as long as there is room, and the
+bars between panes can be dragged. How the panes are arranged is not kept
+between runs.
+
+The menu at the top right of the window chooses the light or the dark theme,
+or follows the system, and it chooses a colour. The title bar, the selection
+and links take their colour from it in both themes, darker or lighter where
+the text would be hard to read otherwise. Icons keep their colours, which say
+what they stand for. The theme, the colour, the window size and the projects
+last opened are kept between runs.
 
 The selector in the toolbar names the interface that operations will use. It
 searches the network only when asked to.
 
-Its tests run without a screen. One of them draws both themes and needs a
-graphics adapter, so it has to be asked for. It leaves its pictures in the
-directory given:
+Its tests run without a screen. Two of them draw the themes in every colour
+offered and need a graphics adapter, so they have to be asked for. They leave
+their pictures in the directory given:
 
 ```bash
 ZWEIDRAEHTE_UI_PICTURES=/tmp cargo test -p zweidraehte-ui -- --ignored

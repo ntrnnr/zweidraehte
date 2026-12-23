@@ -9,7 +9,7 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 
 use crate::icons;
-use crate::theme::Palette;
+use crate::theme::{Palette, strong};
 use crate::widgets::icon_button;
 
 /// A project that was open, as it is stored between two runs.
@@ -63,7 +63,7 @@ pub fn show(ui: &mut Ui, recent: &RecentProjects) -> Option<HomeAction> {
 
     CentralPanel::default().frame(Frame::new().fill(palette.surface).inner_margin(24)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.heading("Projects");
+            ui.label(strong("Projects").size(17.0));
 
             if ui.button(format!("{} Open project", icons::OPEN)).clicked() {
                 action = Some(HomeAction::Pick);
@@ -102,7 +102,9 @@ fn show_card(ui: &mut Ui, project: &RecentProject) -> Option<HomeAction> {
 
     let (fill, border) =
         if response.hovered() { (palette.hovered, palette.accent) } else { (palette.panel, palette.border) };
-    ui.painter().rect(area, 6.0, fill, (1.0, border), StrokeKind::Inside);
+    ui.painter().rect(area, 0.0, fill, (1.0, border), StrokeKind::Inside);
+
+    ui.painter().rect_filled(area.with_max_y(area.top() + 4.0), 0.0, palette.accent);
 
     let inside = area.shrink(12.0);
     let is_forgotten = ui
@@ -114,8 +116,8 @@ fn show_card(ui: &mut Ui, project: &RecentProject) -> Option<HomeAction> {
                     let is_forgotten = icon_button(ui, true, icons::FORGET, "Remove from this list").clicked();
 
                     ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-                        ui.label(RichText::new(icons::PROJECT).size(20.0).color(palette.accent));
-                        ui.add(Label::new(RichText::new(&name).size(16.0)).truncate());
+                        ui.label(icons::PROJECT.text(&palette, 24.0));
+                        ui.add(Label::new(strong(&name).size(15.0)).truncate());
                     });
 
                     is_forgotten

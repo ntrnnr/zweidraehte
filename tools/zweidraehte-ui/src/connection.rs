@@ -3,8 +3,8 @@
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
-use eframe::egui::Ui;
 use eframe::egui::containers::menu::MenuButton;
+use eframe::egui::{Button, Ui, vec2};
 use zweidraehte_client::connector::FoundInterface;
 use zweidraehte_editor::Session;
 use zweidraehte_editor::interface::{
@@ -60,7 +60,10 @@ impl Interfaces {
             InterfaceSelection::Fixed(target) => target_label(target),
         };
 
-        let button = MenuButton::new(format!("{} {selection}", icons::CONNECTION));
+        // As wide as most interfaces need, so the toolbar keeps its shape
+        // when another one is chosen.
+        let label = format!("{}  {selection}  {}", icons::CONNECTION, icons::COLLAPSE);
+        let button = MenuButton::from_button(Button::new(label).min_size(vec2(180.0, 0.0)).truncate());
         let (response, _) = button.ui(ui, |ui| {
             ui.set_min_width(MENU_WIDTH);
 

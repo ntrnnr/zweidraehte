@@ -12,6 +12,7 @@ mod connection;
 mod contents;
 mod home;
 mod icons;
+mod layout;
 mod navigation;
 mod table;
 mod theme;

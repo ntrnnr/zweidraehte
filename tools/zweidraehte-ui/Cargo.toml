@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "persistence", "system_fonts", "wayland", "x11"] }
-egui-phosphor = "0.15.0"
+egui-phosphor = { version = "0.15.0", features = ["regular", "fill"] }
 egui_extras = { version = "0.38.1", default-features = false }
 pollster = "1.0.3"
 rfd = "0.18.0"

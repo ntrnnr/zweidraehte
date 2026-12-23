@@ -1,9 +1,11 @@
 //! The whole window without a screen: a project is opened, looked at and left
 //! in both themes, and drawn into a picture.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+use eframe::Storage;
 use eframe::egui::accesskit::{Role, Toggled};
 use eframe::egui::{self, Key, Modifiers, Theme};
 use egui_kittest::Harness;
@@ -11,7 +13,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use tempfile::TempDir;
 
 use crate::app::App;
-use crate::theme::Palette;
+use crate::theme::{COLOURS, DEFAULT_COLOUR, Palette, install};
 
 /// Two rooms on one floor, two lines, and nets of which one is secured.
 const HOUSE: &str = r#"
@@ -88,7 +90,7 @@ fn window<'a>(theme: Theme, project: Option<&Project>) -> Harness<'a, App> {
         // Frames as long as on a screen, so two clicks are a double click.
         .with_step_dt(1.0 / 60.0)
         .with_max_steps(120)
-        .with_context_setup(crate::theme::install)
+        .with_context_setup(|context| install(context, DEFAULT_COLOUR))
         .build_ui_state(|ui: &mut egui::Ui, app: &mut App| app.show(ui), app);
     harness.run();
 
@@ -123,7 +125,7 @@ fn the_tree_chooses_what_the_table_lists_and_back_returns() {
 
     harness.get_by_role_and_label(Role::TreeItem, "In no room").click();
     harness.run();
-    harness.get_by_role_and_label(Role::Row, "1.1.100 Actuator   ");
+    harness.get_by_role_and_label(Role::Row, "1.1.100 Actuator");
     assert_eq!(drawn_rows(&harness), 4);
 
     harness.key_press_modifiers(Modifiers::ALT, Key::ArrowLeft);
@@ -142,7 +144,7 @@ fn opening_a_row_goes_to_the_pane_that_has_it() {
     let project = house(0);
     let mut harness = window(Theme::Light, Some(&project));
 
-    let row = harness.get_by_role_and_label(Role::Row, "1.1.100 Actuator   ");
+    let row = harness.get_by_role_and_label(Role::Row, "1.1.100 Actuator");
     row.click();
     row.click();
     harness.run_steps(60);
@@ -210,36 +212,152 @@ fn closing_a_project_leads_home_where_it_can_be_opened_again() {
     harness.get_by_role_and_label(Role::Tab, "house");
 }
 
+/// Every pane has a menu for its view.
+fn open_panes(harness: &Harness<'_, App>) -> usize {
+    harness.query_all_by_label_contains("View: ").count()
+}
+
+#[test]
+fn panes_split_again_and_again_and_close() {
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+    assert_eq!(open_panes(&harness), 2);
+
+    // The upper pane is split twice: to the right, and the new one below.
+    for name in ["Split pane to the right", "Split pane below"] {
+        let button =
+            harness.get_all_by_role_and_label(Role::Button, name).nth(if name.ends_with("below") { 1 } else { 0 });
+        button.expect("every pane has the button").click();
+        harness.run();
+    }
+    assert_eq!(open_panes(&harness), 4);
+
+    // The first split brought the view that was missing. With every view on
+    // screen, the second one shows the same place twice.
+    assert_eq!(harness.query_all_by_role_and_label(Role::Button, "View: Topology").count(), 2);
+
+    harness.get_all_by_role_and_label(Role::Button, "Close pane").next().expect("there are four").click();
+    harness.run();
+    assert_eq!(open_panes(&harness), 3);
+
+    harness.get_by_label_contains("Split view").click();
+    harness.run();
+    harness.get_by_label_contains("Keep only this pane").click();
+    harness.run();
+    assert_eq!(open_panes(&harness), 1);
+    assert!(harness.query_by_role_and_label(Role::Button, "Close pane").is_none(), "the last pane stays");
+}
+
+#[test]
+fn a_chosen_colour_changes_both_themes_and_is_kept() {
+    #[derive(Default)]
+    struct Memory(HashMap<String, String>);
+
+    impl Storage for Memory {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    let mut harness = window(Theme::Light, None);
+    harness.get_by_role_and_label(Role::Button, "Theme").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::RadioButton, "Violet").click();
+    harness.run();
+
+    let violet = COLOURS.iter().find(|(name, _)| *name == "Violet").expect("violet is offered").1;
+    for theme in [Theme::Light, Theme::Dark] {
+        let accent = harness.ctx.style_of(theme).visuals.hyperlink_color;
+        assert_eq!(accent, Palette::new(theme, violet).accent, "{theme:?}");
+    }
+
+    let mut storage = Memory::default();
+    harness.state().save(&mut storage);
+
+    let context = egui::Context::default();
+    App::new(&context, Some(&storage));
+    assert_eq!(
+        context.style_of(Theme::Dark).visuals.hyperlink_color,
+        Palette::new(Theme::Dark, violet).accent,
+        "the next start has it again"
+    );
+}
+
 /// Draws real pictures, and leaves them in the directory named by
 /// `ZWEIDRAEHTE_UI_PICTURES` for a look at them. `ZWEIDRAEHTE_UI_PROJECT`
 /// names a project to draw in place of the made-up house.
-#[test]
-#[ignore = "needs a graphics adapter; run with --ignored"]
-fn both_themes_draw_in_their_colours() {
+fn draw_in_every_colour(theme: Theme, name: &str) {
     let house = house(40);
     let path = std::env::var_os("ZWEIDRAEHTE_UI_PROJECT").map_or(house.path, PathBuf::from);
     let project = Project { path, _directory: house._directory };
     let pictures = std::env::var_os("ZWEIDRAEHTE_UI_PICTURES").map(PathBuf::from);
 
-    for (theme, name) in [(Theme::Light, "light"), (Theme::Dark, "dark")] {
-        // Closed again, a project is a card on the start page.
-        for page in ["project", "home"] {
-            let mut harness = window(theme, Some(&project));
-            if page == "home" {
-                harness.get_by_label_contains("Close ").click();
-                harness.run();
-            }
-
-            let picture = harness.render().expect("the adapter draws");
-
-            if let Some(directory) = &pictures {
-                let path = directory.join(format!("{page}-{name}.png"));
-                picture.save(path).expect("the directory for the pictures can be written to");
-            }
-
-            // The corner at the top left is the bar with the tabs.
-            let chrome = Palette::of(theme).chrome;
-            assert_eq!(picture.get_pixel(12, 12).0, chrome.to_array(), "{name} {page}");
+    // Closed again, a project is a card on the start page.
+    for page in ["project", "home"] {
+        let mut harness = window(theme, Some(&project));
+        if page == "home" {
+            harness.get_by_label_contains("Close house").click();
+            harness.run();
+        } else {
+            harness.get_all_by_label("Split pane to the right").next().expect("a pane has it").click();
+            harness.run();
+            harness.get_by_role_and_label(Role::TreeItem, "In no room").click();
+            harness.run();
         }
+
+        let picture = harness.render().expect("the adapter draws");
+
+        if let Some(directory) = &pictures {
+            let path = directory.join(format!("{page}-{name}.png"));
+            picture.save(path).expect("the directory for the pictures can be written to");
+        }
+
+        // The corner at the top left is the bar with the tabs.
+        let title = Palette::new(theme, DEFAULT_COLOUR).title;
+        assert_eq!(picture.get_pixel(12, 12).0, title.to_array(), "{name} {page}");
     }
+
+    // The other colours, chosen in the menu, which is still open then.
+    for (colour_name, colour) in COLOURS.into_iter().skip(1) {
+        let mut harness = window(theme, Some(&project));
+        harness.get_by_role_and_label(Role::Button, "Theme").click();
+        harness.run();
+        harness.get_by_role_and_label(Role::RadioButton, colour_name).click();
+        harness.run();
+
+        let picture = harness.render().expect("the adapter draws");
+
+        if let Some(directory) = &pictures {
+            let path = directory.join(format!("{}-{name}.png", colour_name.to_lowercase()));
+            picture.save(path).expect("the directory for the pictures can be written to");
+        }
+
+        let title = Palette::new(theme, colour).title;
+        assert_eq!(picture.get_pixel(12, 12).0, title.to_array(), "{name} {colour_name}");
+    }
+}
+
+// One test for each theme, since the pictures are slow to draw and the two
+// can be drawn side by side.
+
+#[test]
+#[ignore = "needs a graphics adapter; run with --ignored"]
+fn the_light_theme_draws_in_every_colour() {
+    draw_in_every_colour(Theme::Light, "light");
+}
+
+#[test]
+#[ignore = "needs a graphics adapter; run with --ignored"]
+fn the_dark_theme_draws_in_every_colour() {
+    draw_in_every_colour(Theme::Dark, "dark");
 }

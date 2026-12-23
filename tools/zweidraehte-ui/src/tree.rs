@@ -11,14 +11,15 @@ use eframe::egui::{
     accesskit, pos2, vec2,
 };
 
-use crate::icons;
+use crate::icons::{self, Icon};
 use crate::theme::Palette;
+use crate::widgets::badge;
 
 #[derive(Debug, Clone)]
 pub struct Node<K> {
     /// Names the node in the whole tree.
     pub key: K,
-    pub icon: &'static str,
+    pub icon: Icon,
     pub label: String,
     /// How many things are in the node, where that is worth saying.
     pub count: Option<usize>,
@@ -26,7 +27,7 @@ pub struct Node<K> {
 }
 
 impl<K> Node<K> {
-    pub fn new(key: K, icon: &'static str, label: impl Into<String>) -> Self {
+    pub fn new(key: K, icon: Icon, label: impl Into<String>) -> Self {
         Self { key, icon, label: label.into(), count: None, children: Vec::new() }
     }
 
@@ -197,7 +198,7 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
         }
 
         let font = TextStyle::Body.resolve(ui.style());
-        let icon_font = FontId::new(font.size + 2.0, font.family.clone());
+        let icon_font = FontId::new(font.size + 3.0, node.icon.family());
 
         let arrow = Rect::from_min_size(
             pos2(rect.left() + 4.0 + *depth as f32 * INDENT, rect.top()),
@@ -209,21 +210,13 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
             ui.painter().text(arrow.center(), Align2::CENTER_CENTER, glyph, font.clone(), palette.text_weak);
         }
 
-        let icon_colour = if is_selected { palette.accent } else { palette.text_weak };
         let icon_at = pos2(arrow.right() + 2.0, rect.center().y);
-        ui.painter().text(icon_at, Align2::LEFT_CENTER, node.icon, icon_font, icon_colour);
+        ui.painter().text(icon_at, Align2::LEFT_CENTER, node.icon.glyph, icon_font, palette.tint(node.icon.tint));
 
         let mut right = rect.right() - 8.0;
 
         if let Some(count) = node.count {
-            let count = ui.painter().text(
-                pos2(right, rect.center().y),
-                Align2::RIGHT_CENTER,
-                count,
-                TextStyle::Small.resolve(ui.style()),
-                palette.text_weak,
-            );
-            right = count.left() - 8.0;
+            right = badge(ui, pos2(right, rect.center().y), count).left() - 8.0;
         }
 
         let left = arrow.right() + ICON_WIDTH;
@@ -235,7 +228,7 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
         );
         let is_cut = label.elided;
         let top = rect.center().y - label.size().y / 2.0;
-        ui.painter().galley(pos2(left, top), label, palette.text);
+        ui.painter().galley(pos2(left, top), label, if is_selected { palette.accent } else { palette.text });
 
         if is_cut {
             response.clone().on_hover_text(&node.label);
@@ -283,6 +276,7 @@ mod tests {
     use egui_kittest::kittest::Queryable;
 
     use super::*;
+    use crate::theme::{DEFAULT_COLOUR, install};
 
     struct Example {
         nodes: Vec<Node<u32>>,
@@ -293,14 +287,17 @@ mod tests {
     fn example<'a>(nodes: Vec<Node<u32>>, selected: u32) -> Harness<'a, Example> {
         let state = Example { nodes, tree: TreeState::default(), selected };
 
-        Harness::builder().with_size([300.0, 240.0]).with_context_setup(crate::theme::install).build_ui_state(
-            |ui: &mut egui::Ui, state: &mut Example| {
-                if let Some(key) = state.tree.show(ui, &state.nodes, &state.selected) {
-                    state.selected = key;
-                }
-            },
-            state,
-        )
+        Harness::builder()
+            .with_size([300.0, 240.0])
+            .with_context_setup(|context| install(context, DEFAULT_COLOUR))
+            .build_ui_state(
+                |ui: &mut egui::Ui, state: &mut Example| {
+                    if let Some(key) = state.tree.show(ui, &state.nodes, &state.selected) {
+                        state.selected = key;
+                    }
+                },
+                state,
+            )
     }
 
     fn house() -> Vec<Node<u32>> {

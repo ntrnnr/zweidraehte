@@ -65,12 +65,16 @@ changed.
 
 ## Fonts in the desktop UI
 
-`zweidraehte-ui` takes its fonts from the crates it depends on, so no font
-file is in this repository, but a built program contains them:
+A built `zweidraehte-ui` contains these fonts. The first is in this
+repository, the others come from the crates it depends on:
 
+- Text is set in Noto Sans, regular and semibold, in
+  `tools/zweidraehte-ui/assets/fonts`. Copyright 2022 The Noto Project
+  Authors; SIL Open Font License 1.1, whose text is beside the files. They
+  are cut down to the Latin, Greek and Cyrillic letters and common signs.
 - The icons are the Phosphor icon font, from the crate `egui-phosphor`.
   Copyright 2023 Phosphor Icons; MIT License.
-- The text fonts come with egui, from the crate `epaint_default_fonts`,
+- The fonts for what Noto Sans lacks come with egui, from the crate `epaint_default_fonts`,
   which holds their licenses: Ubuntu Light (Ubuntu Font Licence 1.0),
   Hack (MIT License and Bitstream Vera License) and five glyphs of
   emoji-icon-font (MIT License).

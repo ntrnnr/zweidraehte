@@ -2,7 +2,7 @@
 
 use zweidraehte_project::{GroupRange, NetId, ProjectDeviceId, SegmentRef, SpaceId};
 
-use crate::icons;
+use crate::icons::{self, Icon};
 
 /// The ways to look at a project. Each arranges it as a tree of its own.
 ///
@@ -25,11 +25,11 @@ impl View {
         }
     }
 
-    pub const fn icon(self) -> &'static str {
+    pub const fn icon(self) -> Icon {
         match self {
-            Self::Buildings => icons::BUILDING,
+            Self::Buildings => icons::BUILDINGS,
             Self::Topology => icons::TOPOLOGY,
-            Self::GroupAddresses => icons::GROUP_ADDRESS,
+            Self::GroupAddresses => icons::GROUP_ADDRESSES,
         }
     }
 }
@@ -103,6 +103,12 @@ impl History {
         self.done = self.steps.len();
     }
 
+    /// Drop the moves of a pane that was closed.
+    pub fn forget(&mut self, pane: usize) {
+        self.done = self.steps[..self.done].iter().filter(|step| step.pane != pane).count();
+        self.steps.retain(|step| step.pane != pane);
+    }
+
     pub fn can_go_back(&self) -> bool {
         self.done > 0
     }
@@ -163,6 +169,22 @@ mod tests {
         assert!(!history.can_go_forward());
         assert_eq!(history.back(), Some((0, area(2))));
         assert_eq!(history.back(), Some((0, area(1))));
+    }
+
+    #[test]
+    fn the_moves_of_a_closed_pane_are_forgotten() {
+        let mut history = History::default();
+        history.record(0, area(1), area(2));
+        history.record(1, area(7), area(8));
+        history.record(0, area(2), area(3));
+        history.back();
+
+        history.forget(1);
+
+        assert_eq!(history.back(), Some((0, area(1))));
+        assert!(!history.can_go_back());
+        assert_eq!(history.forward(), Some((0, area(2))));
+        assert_eq!(history.forward(), Some((0, area(3))));
     }
 
     #[test]

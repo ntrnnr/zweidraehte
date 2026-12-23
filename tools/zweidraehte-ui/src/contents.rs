@@ -13,7 +13,7 @@ use zweidraehte_project::{
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
-use crate::icons;
+use crate::icons::{self, Icon};
 use crate::navigation::{Item, View};
 use crate::table::{Cell, Column, Row, Table};
 use crate::tree::Node;
@@ -109,11 +109,14 @@ pub fn tree(project: &AuthoredProject, view: View) -> Vec<Node<Item>> {
     std::iter::once(everything).chain(below).collect()
 }
 
+fn device_icon(device: &ProjectDevice) -> Icon {
+    if device.coupler_role().is_some() { icons::COUPLER } else { icons::DEVICE }
+}
+
 fn device_node(device: &ProjectDevice) -> Node<Item> {
-    let icon = if device.coupler_role().is_some() { icons::COUPLER } else { icons::DEVICE };
     let label = format!("{} {}", device.address, name_or(&device.labels, device.id.as_str()));
 
-    Node::new(Item::Device(device.id.clone()), icon, label)
+    Node::new(Item::Device(device.id.clone()), device_icon(device), label)
 }
 
 fn device_nodes(project: &AuthoredProject, ids: Vec<ProjectDeviceId>) -> impl Iterator<Item = Node<Item>> {
@@ -187,12 +190,12 @@ fn range_nodes(project: &AuthoredProject) -> Vec<Node<Item>> {
 
     let net_node = |net: &&Net| {
         let label = format!("{} {}", net.address, name_or(&net.labels, net.id.as_str()));
-        Node::new(Item::Net(net.id.clone()), icons::GROUP_ADDRESS, label)
+        Node::new(Item::Net(net.id.clone()), icons::NET, label)
     };
 
     let middle_node = |range: GroupRange| {
         let nets = nets.get(&range).into_iter().flatten().map(net_node).collect();
-        Node::new(Item::Range(range), icons::GROUP_ADDRESS, label(range)).with_children(nets)
+        Node::new(Item::Range(range), icons::MIDDLE_GROUP, label(range)).with_children(nets)
     };
 
     ranges
@@ -202,7 +205,7 @@ fn range_nodes(project: &AuthoredProject) -> Vec<Node<Item>> {
         .map(|main| {
             let middle = ranges.iter().copied().filter(|range| range.main() == main.main() && range.middle().is_some());
 
-            Node::new(Item::Range(main), icons::GROUP_ADDRESS, label(main))
+            Node::new(Item::Range(main), icons::MAIN_GROUP, label(main))
                 .with_children(middle.map(middle_node).collect())
         })
         .collect()
@@ -229,7 +232,7 @@ impl From<Item> for Entry {
 /// One tab of a pane, with the table in it.
 pub struct Tab {
     pub title: &'static str,
-    pub icon: &'static str,
+    pub icon: Icon,
     pub table: Table<Entry>,
 }
 
@@ -301,6 +304,7 @@ fn place_of(project: &AuthoredProject, device: &ProjectDevice) -> String {
 fn device_tab(project: &AuthoredProject, is_shown: impl Fn(&ProjectDevice) -> bool) -> Tab {
     const COLUMNS: &[Column] = &[
         Column { title: "", width: 24.0 },
+        Column { title: "", width: 24.0 },
         Column { title: "Address", width: 80.0 },
         Column { title: "Name", width: 220.0 },
         Column { title: "Room", width: 150.0 },
@@ -316,6 +320,7 @@ fn device_tab(project: &AuthoredProject, is_shown: impl Fn(&ProjectDevice) -> bo
         .map(|device| Row {
             key: Item::Device(device.id.clone()).into(),
             cells: vec![
+                Cell::icon(Some(device_icon(device))),
                 Cell::icon(device.data_secure.is_enabled().then_some(icons::SECURED)),
                 individual_address_cell(device.address),
                 Cell::text(name_or(&device.labels, device.id.as_str())),
@@ -326,11 +331,12 @@ fn device_tab(project: &AuthoredProject, is_shown: impl Fn(&ProjectDevice) -> bo
         })
         .collect();
 
-    Tab { title: "Devices", icon: icons::DEVICE, table: Table::new(COLUMNS, rows).sorted_by(1) }
+    Tab { title: "Devices", icon: icons::DEVICE, table: Table::new(COLUMNS, rows).sorted_by(2) }
 }
 
 fn space_tab(spaces: Vec<BuildingSpace>) -> Tab {
     const COLUMNS: &[Column] = &[
+        Column { title: "", width: 24.0 },
         Column { title: "Name", width: 240.0 },
         Column { title: "Kind", width: 140.0 },
         Column { title: "Devices", width: 80.0 },
@@ -345,6 +351,7 @@ fn space_tab(spaces: Vec<BuildingSpace>) -> Tab {
 
             Row {
                 cells: vec![
+                    Cell::icon(Some(icons::space(space.kind))),
                     Cell::text(name_or(&space.labels, space.id.as_str())),
                     Cell::text(space_kind_label(space.kind)),
                     Cell::numbered(inside.len() as u64, inside.len().to_string()),
@@ -355,11 +362,12 @@ fn space_tab(spaces: Vec<BuildingSpace>) -> Tab {
         })
         .collect();
 
-    Tab { title: "Spaces", icon: icons::BUILDING, table: Table::new(COLUMNS, rows) }
+    Tab { title: "Spaces", icon: icons::BUILDINGS, table: Table::new(COLUMNS, rows).sorted_by(1) }
 }
 
 fn line_tab(project: &AuthoredProject, is_shown: impl Fn(&TopologyLine) -> bool) -> Tab {
     const COLUMNS: &[Column] = &[
+        Column { title: "", width: 24.0 },
         Column { title: "Line", width: 80.0 },
         Column { title: "Name", width: 240.0 },
         Column { title: "Medium", width: 80.0 },
@@ -381,6 +389,7 @@ fn line_tab(project: &AuthoredProject, is_shown: impl Fn(&TopologyLine) -> bool)
             Row {
                 key: Item::Segment(SegmentRef::main(line.area, line.number)).into(),
                 cells: vec![
+                    Cell::icon(Some(icons::LINE)),
                     Cell::numbered(
                         u16::from_be_bytes([line.area, line.number]),
                         format!("{}.{}", line.area, line.number),
@@ -393,11 +402,12 @@ fn line_tab(project: &AuthoredProject, is_shown: impl Fn(&TopologyLine) -> bool)
         })
         .collect();
 
-    Tab { title: "Lines", icon: icons::LINE, table: Table::new(COLUMNS, rows) }
+    Tab { title: "Lines", icon: icons::LINE, table: Table::new(COLUMNS, rows).sorted_by(1) }
 }
 
 fn segment_tab(project: &AuthoredProject, line: SegmentRef) -> Tab {
     const COLUMNS: &[Column] = &[
+        Column { title: "", width: 24.0 },
         Column { title: "Segment", width: 80.0 },
         Column { title: "Name", width: 240.0 },
         Column { title: "Medium", width: 80.0 },
@@ -416,6 +426,7 @@ fn segment_tab(project: &AuthoredProject, line: SegmentRef) -> Tab {
             Row {
                 key: Item::Segment(segment.at).into(),
                 cells: vec![
+                    Cell::icon(Some(icons::SEGMENT)),
                     Cell::numbered(segment.at.segment, segment.at.to_string()),
                     Cell::text(segment.name),
                     Cell::text(medium_label(segment.medium)),
@@ -425,11 +436,12 @@ fn segment_tab(project: &AuthoredProject, line: SegmentRef) -> Tab {
         })
         .collect();
 
-    Tab { title: "Segments", icon: icons::SEGMENT, table: Table::new(COLUMNS, rows) }
+    Tab { title: "Segments", icon: icons::SEGMENT, table: Table::new(COLUMNS, rows).sorted_by(1) }
 }
 
 fn net_tab(project: &AuthoredProject, is_shown: impl Fn(&Net) -> bool) -> Tab {
     const COLUMNS: &[Column] = &[
+        Column { title: "", width: 24.0 },
         Column { title: "", width: 24.0 },
         Column { title: "Address", width: 80.0 },
         Column { title: "Name", width: 280.0 },
@@ -455,6 +467,7 @@ fn net_tab(project: &AuthoredProject, is_shown: impl Fn(&Net) -> bool) -> Tab {
             Row {
                 key: Item::Net(net.id.clone()).into(),
                 cells: vec![
+                    Cell::icon(Some(icons::NET)),
                     Cell::icon(is_secured(project, net).then_some(icons::SECURED)),
                     group_address_cell(net.address),
                     Cell::text(name_or(&net.labels, net.id.as_str())),
@@ -466,7 +479,7 @@ fn net_tab(project: &AuthoredProject, is_shown: impl Fn(&Net) -> bool) -> Tab {
         })
         .collect();
 
-    Tab { title: "Group addresses", icon: icons::GROUP_ADDRESS, table: Table::new(COLUMNS, rows).sorted_by(1) }
+    Tab { title: "Group addresses", icon: icons::GROUP_ADDRESSES, table: Table::new(COLUMNS, rows).sorted_by(2) }
 }
 
 /// Whether the project itself says that the net is secured. What an automatic
@@ -491,6 +504,7 @@ fn role_label(role: MembershipRole) -> &'static str {
 /// without a link.
 fn linked_nets_tab(project: &AuthoredProject, device: &ProjectDevice) -> Tab {
     const COLUMNS: &[Column] = &[
+        Column { title: "", width: 24.0 },
         Column { title: "Object", width: 70.0 },
         Column { title: "Address", width: 80.0 },
         Column { title: "Group address", width: 280.0 },
@@ -508,6 +522,7 @@ fn linked_nets_tab(project: &AuthoredProject, device: &ProjectDevice) -> Tab {
         .map(|(object, membership, net)| Row {
             key: Entry { item: Item::Net(net.id.clone()), object: Some(object.com_object) },
             cells: vec![
+                Cell::icon(Some(icons::LINK)),
                 Cell::numbered(object.com_object, object.com_object.to_string()),
                 group_address_cell(net.address),
                 Cell::text(name_or(&net.labels, net.id.as_str())),
@@ -516,11 +531,12 @@ fn linked_nets_tab(project: &AuthoredProject, device: &ProjectDevice) -> Tab {
         })
         .collect();
 
-    Tab { title: "Linked objects", icon: icons::LINK, table: Table::new(COLUMNS, rows) }
+    Tab { title: "Linked objects", icon: icons::LINK, table: Table::new(COLUMNS, rows).sorted_by(1) }
 }
 
 fn linked_devices_tab(project: &AuthoredProject, net: &NetId) -> Tab {
     const COLUMNS: &[Column] = &[
+        Column { title: "", width: 24.0 },
         Column { title: "Address", width: 80.0 },
         Column { title: "Device", width: 280.0 },
         Column { title: "Object", width: 70.0 },
@@ -541,6 +557,7 @@ fn linked_devices_tab(project: &AuthoredProject, net: &NetId) -> Tab {
         .map(|(device, object, membership)| Row {
             key: Entry { item: Item::Device(device.id.clone()), object: Some(object.com_object) },
             cells: vec![
+                Cell::icon(Some(icons::LINK)),
                 individual_address_cell(device.address),
                 Cell::text(name_or(&device.labels, device.id.as_str())),
                 Cell::numbered(object.com_object, object.com_object.to_string()),
@@ -549,18 +566,34 @@ fn linked_devices_tab(project: &AuthoredProject, net: &NetId) -> Tab {
         })
         .collect();
 
-    Tab { title: "Linked objects", icon: icons::LINK, table: Table::new(COLUMNS, rows) }
+    Tab { title: "Linked objects", icon: icons::LINK, table: Table::new(COLUMNS, rows).sorted_by(1) }
 }
 
 // ================================================================================
 // Properties
 // ================================================================================
 
+/// The tabs of the properties pane.
+///
+/// Exhaustive by design: the pane draws a tab for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    /// What the user decides about the item.
+    Settings,
+    Comment,
+    /// What else there is to know of it.
+    Information,
+}
+
+impl Section {
+    pub const ALL: [Self; 3] = [Self::Settings, Self::Comment, Self::Information];
+}
+
 /// What the properties pane says of one item.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Properties {
     pub title: String,
-    pub fields: Vec<(&'static str, String)>,
+    pub fields: Vec<(Section, &'static str, String)>,
 }
 
 impl Properties {
@@ -568,20 +601,31 @@ impl Properties {
         Self { title: title.into(), fields: Vec::new() }
     }
 
+    fn with(self, label: &'static str, value: impl Into<String>) -> Self {
+        self.with_field(Section::Settings, label, value)
+    }
+
+    fn with_information(self, label: &'static str, value: impl Into<String>) -> Self {
+        self.with_field(Section::Information, label, value)
+    }
+
     /// A field, left out where there is nothing to say.
-    fn with(mut self, label: &'static str, value: impl Into<String>) -> Self {
+    fn with_field(mut self, section: Section, label: &'static str, value: impl Into<String>) -> Self {
         let value = value.into();
 
         if !value.is_empty() {
-            self.fields.push((label, value));
+            self.fields.push((section, label, value));
         }
 
         self
     }
 
     fn with_labels(self, labels: &Labels) -> Self {
-        self.with("Description", labels.description.as_deref().unwrap_or_default())
-            .with("Comment", labels.comment.as_deref().unwrap_or_default())
+        self.with("Description", labels.description.as_deref().unwrap_or_default()).with_field(
+            Section::Comment,
+            "Comment",
+            labels.comment.as_deref().unwrap_or_default(),
+        )
     }
 }
 
@@ -589,22 +633,21 @@ impl Properties {
 pub fn properties(project: &AuthoredProject, item: &Item) -> Option<Properties> {
     let properties = match item {
         Item::Project => Properties::titled("Project")
-            .with("File", project.project_path().map(|path| path.display().to_string()).unwrap_or_default())
+            .with_information("File", project.project_path().map(|path| path.display().to_string()).unwrap_or_default())
             .with("Language", project.language.as_deref().unwrap_or_default())
-            .with("Devices", project.devices.len().to_string())
-            .with("Group addresses", project.nets.len().to_string())
-            .with("Spaces", project.spaces.len().to_string()),
+            .with_information("Devices", project.devices.len().to_string())
+            .with_information("Group addresses", project.nets.len().to_string())
+            .with_information("Spaces", project.spaces.len().to_string()),
 
-        Item::NoSpace => {
-            Properties::titled("In no room").with("Devices", project.devices_without_location().len().to_string())
-        }
+        Item::NoSpace => Properties::titled("In no room")
+            .with_information("Devices", project.devices_without_location().len().to_string()),
 
         Item::Space(id) => {
             let space = project.spaces.get(id)?;
 
             Properties::titled(name_or(&space.labels, id.as_str()))
                 .with("Kind", space_kind_label(space.kind))
-                .with("Identifier", id.as_str())
+                .with_information("Identifier", id.as_str())
                 .with_labels(&space.labels)
         }
 
@@ -613,7 +656,7 @@ pub fn properties(project: &AuthoredProject, item: &Item) -> Option<Properties> 
 
             Properties::titled(area.name)
                 .with("Address", area.number.to_string())
-                .with("Lines", area.lines.len().to_string())
+                .with_information("Lines", area.lines.len().to_string())
         }
 
         Item::Segment(at) => {
@@ -627,7 +670,7 @@ pub fn properties(project: &AuthoredProject, item: &Item) -> Option<Properties> 
                     domain_label(topology.domain),
                     topology.domain.map(|domain| domain.to_string()).unwrap_or_default(),
                 )
-                .with(
+                .with_information(
                     "Coupler",
                     topology
                         .router
@@ -650,7 +693,7 @@ pub fn properties(project: &AuthoredProject, item: &Item) -> Option<Properties> 
                 .with("Address", net.address.to_string())
                 .with("Data type", net.dpt.as_deref().unwrap_or_default())
                 .with("Security", security_label(net.security))
-                .with("Identifier", id.as_str())
+                .with_information("Identifier", id.as_str())
                 .with_labels(&net.labels)
         }
 
@@ -665,8 +708,8 @@ pub fn properties(project: &AuthoredProject, item: &Item) -> Option<Properties> 
                 .with("Serial number", device.serial.map(|serial| format_serial(&serial)).unwrap_or_default())
                 .with("Data Secure", if device.data_secure.is_enabled() { "On" } else { "Off" })
                 .with("Left out of project operations", if device.active { "" } else { "Yes" })
-                .with("Catalog item", catalog_item)
-                .with("Identifier", id.as_str())
+                .with_information("Catalog item", catalog_item)
+                .with_information("Identifier", id.as_str())
                 .with_labels(&device.labels)
         }
     };

@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
-use eframe::egui::containers::menu::MenuButton;
+use eframe::egui::color_picker::{Alpha, color_picker_color32};
+use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{
-    Align, Context, CornerRadius, Frame, Label, Layout, Margin, Panel, RichText, Sense, Stroke, StrokeKind,
-    ThemePreference, Ui, UiBuilder, WidgetInfo, accesskit, vec2,
+    Align, Align2, Button, Color32, Context, CornerRadius, FontId, Frame, Label, Layout, Margin, Panel,
+    PopupCloseBehavior, RichText, Sense, Stroke, StrokeKind, ThemePreference, Ui, UiBuilder, WidgetInfo, accesskit,
+    vec2,
 };
 use eframe::{Storage, get_value, set_value};
 use rfd::AsyncFileDialog;
@@ -16,12 +18,15 @@ use zweidraehte_editor::{ProjectEditor, Session, SessionSettings, error_message}
 
 use crate::connection::Interfaces;
 use crate::home::{self, HomeAction, RecentProject, RecentProjects, project_name};
-use crate::theme::Palette;
+use crate::theme::{COLOURS, DEFAULT_COLOUR, Palette, bold_family, strong};
 use crate::widgets::icon_button;
 use crate::workspace::Workspace;
 use crate::{icons, theme};
 
 const RECENT_PROJECTS: &str = "recent_projects";
+const COLOUR: &str = "colour";
+
+const BAR_HEIGHT: f32 = 46.0;
 
 /// Which tab is in front.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +39,8 @@ pub struct App {
     page: Page,
     projects: Vec<Workspace>,
     recent: RecentProjects,
+    /// The colour both themes are derived from.
+    colour: Color32,
     interfaces: Interfaces,
     /// The file dialog while it is open. It runs beside the window, which
     /// goes on drawing.
@@ -44,9 +51,16 @@ pub struct App {
 
 impl App {
     pub fn new(context: &Context, storage: Option<&dyn Storage>) -> Self {
-        theme::install(context);
+        let [r, g, b] = storage.and_then(|storage| get_value(storage, COLOUR)).unwrap_or([
+            DEFAULT_COLOUR.r(),
+            DEFAULT_COLOUR.g(),
+            DEFAULT_COLOUR.b(),
+        ]);
+        let colour = Color32::from_rgb(r, g, b);
+        theme::install(context, colour);
 
         Self {
+            colour,
             page: Page::Home,
             projects: Vec::new(),
             recent: storage.and_then(|storage| get_value(storage, RECENT_PROJECTS)).unwrap_or_default(),
@@ -58,6 +72,7 @@ impl App {
 
     pub fn save(&self, storage: &mut dyn Storage) {
         set_value(storage, RECENT_PROJECTS, &self.recent);
+        set_value(storage, COLOUR, &[self.colour.r(), self.colour.g(), self.colour.b()]);
     }
 
     // ================================================================================
@@ -154,8 +169,12 @@ impl App {
         self.interfaces.poll(ui);
 
         let palette = Palette::from_ui(ui);
-        let bar = Frame::new().fill(palette.chrome).inner_margin(Margin { left: 8, right: 8, top: 6, bottom: 0 });
-        Panel::top("projects").exact_size(46.0).show_separator_line(false).frame(bar).show(ui, |ui| self.show_bar(ui));
+        let bar = Frame::new().fill(palette.title).inner_margin(Margin { left: 8, right: 8, top: 6, bottom: 0 });
+        Panel::top("projects")
+            .exact_size(BAR_HEIGHT)
+            .show_separator_line(false)
+            .frame(bar)
+            .show(ui, |ui| self.show_bar(ui));
 
         self.show_problem(ui);
 
@@ -201,10 +220,15 @@ impl App {
 
     fn show_bar(&mut self, ui: &mut Ui) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            show_theme_menu(ui);
+            self.show_theme_menu(ui);
 
             ui.with_layout(Layout::left_to_right(Align::Max), |ui| {
+                let palette = Palette::from_ui(ui);
                 ui.spacing_mut().item_spacing.x = 4.0;
+
+                let (area, _) = ui.allocate_exact_size(vec2(130.0, 40.0), Sense::hover());
+                let font = FontId::new(17.0, bold_family());
+                ui.painter().text(area.left_center(), Align2::LEFT_CENTER, "zweidraehte", font, palette.on_title);
 
                 if window_tab(ui, self.page == Page::Home, icons::HOME, "Projects", None).is_some() {
                     self.page = Page::Home;
@@ -215,7 +239,7 @@ impl App {
                     let name = project_name(project.session().editor().path());
                     let is_active = self.page == Page::Project(index);
 
-                    match window_tab(ui, is_active, icons::PROJECT, &name, Some(project.summary())) {
+                    match window_tab(ui, is_active, icons::PROJECT.glyph, &name, Some(project.summary())) {
                         Some(TabClick::Show) => self.page = Page::Project(index),
                         Some(TabClick::Close) => to_close = Some(index),
                         None => {}
@@ -227,6 +251,70 @@ impl App {
                 }
             });
         });
+    }
+
+    /// The menu for the theme and the colour. egui keeps the theme with the
+    /// state of the window.
+    fn show_theme_menu(&mut self, ui: &mut Ui) {
+        let choices = [
+            (ThemePreference::System, icons::FOLLOW_SYSTEM, "Like the system"),
+            (ThemePreference::Light, icons::LIGHT, "Light"),
+            (ThemePreference::Dark, icons::DARK, "Dark"),
+        ];
+
+        let chosen = ui.options(|options| options.theme_preference);
+        let icon = choices.iter().find(|(choice, ..)| *choice == chosen).map_or(icons::FOLLOW_SYSTEM, |found| found.1);
+        let palette = Palette::from_ui(ui);
+        let label = RichText::new(format!("{icon}  {}", icons::COLLAPSE)).size(16.0).color(palette.on_title);
+
+        // The menu stays open while colours are tried out.
+        let button = MenuButton::from_button(Button::new(label).fill(palette.title_tab).stroke(Stroke::NONE))
+            .config(MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside));
+
+        let (response, _) = button.ui(ui, |ui| {
+            for (choice, icon, label) in choices {
+                if ui.selectable_label(choice == chosen, format!("{icon}  {label}")).clicked() {
+                    ui.ctx().set_theme(choice);
+                }
+            }
+
+            ui.separator();
+            self.show_colours(ui);
+        });
+        response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, true, "Theme"));
+        response.on_hover_text("Theme and colour");
+    }
+
+    fn show_colours(&mut self, ui: &mut Ui) {
+        let before = self.colour;
+        ui.label(strong("Colour"));
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            for (name, colour) in COLOURS {
+                let (area, response) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                let is_chosen = self.colour == colour;
+                response.widget_info(|| WidgetInfo::selected(accesskit::Role::RadioButton, true, is_chosen, name));
+
+                ui.painter().circle_filled(area.center(), 9.0, colour);
+                if is_chosen || response.hovered() {
+                    ui.painter().circle_stroke(area.center(), 10.5, (1.5, ui.visuals().text_color()));
+                }
+
+                if response.on_hover_text(name).clicked() {
+                    self.colour = colour;
+                }
+            }
+        });
+        ui.add_space(4.0);
+
+        // In the menu itself, since a window of its own would close it.
+        ui.collapsing("Another colour", |ui| color_picker_color32(ui, &mut self.colour, Alpha::Opaque));
+
+        if self.colour != before {
+            theme::set_colour(ui.ctx(), self.colour);
+        }
     }
 }
 
@@ -245,34 +333,36 @@ fn window_tab(ui: &mut Ui, is_active: bool, icon: &str, name: &str, summary: Opt
     response.widget_info(|| WidgetInfo::selected(accesskit::Role::Tab, true, is_active, name));
 
     // The active tab has the colour of the toolbar and runs into it.
-    let fill = match (is_active, response.hovered()) {
-        (true, _) => palette.panel,
-        (false, true) => palette.hovered,
-        (false, false) => palette.chrome,
+    let (fill, text, text_weak) = if is_active {
+        (palette.panel, palette.text, palette.text_weak)
+    } else {
+        (palette.title_tab, palette.on_title, palette.on_title)
     };
-    let corners = CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 };
-    ui.painter().rect(area, corners, fill, Stroke::NONE, StrokeKind::Inside);
+    let edge = if response.hovered() { Stroke::new(1.0, text) } else { Stroke::NONE };
+    let corners = CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 };
+    ui.painter().rect(area, corners, fill, edge, StrokeKind::Inside);
 
     let builder = UiBuilder::new().max_rect(area.shrink2(vec2(10.0, 2.0)));
     let is_closed = ui
         .scope_builder(builder.layout(Layout::right_to_left(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+            ui.visuals_mut().widgets.inactive.fg_stroke.color = text;
             let is_closed =
                 summary.is_some() && icon_button(ui, true, icons::CLOSE, &format!("Close {name}")).clicked();
 
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let colour = if is_active { palette.accent } else { palette.text_weak };
+                let colour = if is_active { palette.accent } else { palette.on_title };
                 ui.label(RichText::new(icon).size(18.0).color(colour));
 
                 let Some(summary) = &summary else {
-                    ui.label(name);
+                    ui.label(strong(name).color(text));
                     return;
                 };
 
                 ui.vertical(|ui| {
                     ui.add_space(2.0);
-                    ui.add(Label::new(name).truncate());
-                    let summary = RichText::new(summary).small().color(palette.text_weak);
+                    ui.add(Label::new(strong(name).color(text)).truncate());
+                    let summary = RichText::new(summary).small().color(text_weak);
                     ui.add(Label::new(summary).truncate());
                 });
             });
@@ -288,27 +378,4 @@ fn window_tab(ui: &mut Ui, is_active: bool, icon: &str, name: &str, summary: Opt
     } else {
         None
     }
-}
-
-/// egui keeps the choice with the state of the window.
-fn show_theme_menu(ui: &mut Ui) {
-    let choices = [
-        (ThemePreference::System, icons::FOLLOW_SYSTEM, "Like the system"),
-        (ThemePreference::Light, icons::LIGHT, "Light"),
-        (ThemePreference::Dark, icons::DARK, "Dark"),
-    ];
-
-    let chosen = ui.options(|options| options.theme_preference);
-    let icon = choices.iter().find(|(choice, ..)| *choice == chosen).map_or(icons::FOLLOW_SYSTEM, |(_, icon, _)| icon);
-
-    let (response, _) = MenuButton::new(RichText::new(icon).size(17.0)).ui(ui, |ui| {
-        for (choice, icon, label) in choices {
-            if ui.selectable_label(choice == chosen, format!("{icon} {label}")).clicked() {
-                ui.ctx().set_theme(choice);
-                ui.close();
-            }
-        }
-    });
-    response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, true, "Theme"));
-    response.on_hover_text("Theme");
 }

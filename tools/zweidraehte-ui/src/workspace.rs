@@ -1,25 +1,29 @@
-//! One open project: a toolbar, one or two panes, and the properties of what
-//! is selected.
+//! One open project: a toolbar, any number of panes, and the properties of
+//! what is selected.
 //!
-//! A pane is a tree with a table beside it. Two panes stand on top of each
-//! other, so that devices and group addresses can be seen together.
+//! A pane is a tree with a table beside it. There can be several, so that
+//! devices and group addresses, or two lines, can be seen together.
+
+use std::collections::BTreeMap;
 
 use eframe::egui::containers::menu::MenuButton;
 use eframe::egui::{
-    Align, CentralPanel, CursorIcon, Frame, Key, Label, Layout, Margin, Modifiers, Panel, PointerButton, Rect,
-    RichText, ScrollArea, Sense, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Key, Label, Layout as Arrangement, Margin,
+    Modifiers, Panel, PointerButton, Popup, Rect, RichText, ScrollArea, Sense, TextStyle, Ui, UiBuilder, Vec2,
+    WidgetInfo, accesskit, pos2, vec2,
 };
 use zweidraehte_editor::Session;
 use zweidraehte_project::AuthoredProject;
 
 use crate::connection::Interfaces;
-use crate::contents::{self, Tab};
-use crate::icons;
+use crate::contents::{self, Section, Tab};
+use crate::icons::{self, Icon};
+use crate::layout::{Direction, Layout, PaneId, SPLITTER};
 use crate::navigation::{History, Item, Place, View};
 use crate::table::RowAction;
-use crate::theme::Palette;
+use crate::theme::{Palette, bold_family, strong};
 use crate::tree::{Node, TreeState, path_to};
-use crate::widgets::{icon_button, tab_button, toggle_button};
+use crate::widgets::{icon_button, tab_button, tool_button};
 
 // ================================================================================
 // One pane
@@ -76,12 +80,13 @@ impl Pane {
     /// The way to the item from the top of the tree. The node for the
     /// project stands beside the others and not above them, but is where
     /// every way starts.
-    fn path(&self) -> Vec<(String, Item)> {
-        let mut path = vec![(self.place.view.label().to_owned(), Item::Project)];
+    fn path(&self) -> Vec<(Icon, String, Item)> {
+        let view = self.place.view;
+        let mut path = vec![(view.icon(), view.label().to_owned(), Item::Project)];
 
         if self.place.item != Item::Project {
             let nodes = path_to(&self.nodes, &self.place.item).unwrap_or_default();
-            path.extend(nodes.into_iter().map(|node| (node.label.clone(), node.key.clone())));
+            path.extend(nodes.into_iter().map(|node| (node.icon, node.label.clone(), node.key.clone())));
         }
 
         path
@@ -95,6 +100,8 @@ enum PaneAction {
     /// Go to an item from a table, which may be in another view.
     Open(Item),
     Switch(View),
+    Split(Direction),
+    Close,
 }
 
 // ================================================================================
@@ -103,24 +110,27 @@ enum PaneAction {
 
 pub struct Workspace {
     session: Session,
-    panes: [Pane; 2],
-    is_split: bool,
+    panes: BTreeMap<PaneId, Pane>,
+    layout: Layout,
     /// The pane last clicked. The toolbar and the properties are about it.
-    focused: usize,
+    focused: PaneId,
+    next_pane: PaneId,
     history: History,
-    shows_properties: bool,
 
-    /// The width both trees have.
+    shows_properties: bool,
+    section: Section,
+
+    /// The width of every tree, so that trees on top of each other line up.
+    /// A narrow pane gives its tree less.
     tree_width: f32,
-    /// The part of the height that the upper pane takes.
-    upper_share: f32,
 }
 
-const MIN_TREE_WIDTH: f32 = 160.0;
-const MIN_TABLE_WIDTH: f32 = 240.0;
-const MIN_PANE_HEIGHT: f32 = 140.0;
-/// The line between two panes, which can be dragged.
-const SPLITTER: f32 = 4.0;
+const MIN_TREE_WIDTH: f32 = 120.0;
+/// The most of a pane that its tree takes.
+const TREE_SHARE: f32 = 0.45;
+/// A pane smaller than twice this cannot be split further.
+const MIN_PANE: Vec2 = vec2(300.0, 150.0);
+
 const BAR_HEIGHT: f32 = 32.0;
 
 impl Workspace {
@@ -131,15 +141,19 @@ impl Workspace {
         let first = if project.spaces.is_empty() { View::Topology } else { View::Buildings };
         let panes = [Pane::new(project, first), Pane::new(project, View::GroupAddresses)];
 
+        let mut layout = Layout::new(0);
+        layout.split(0, Direction::Below, 0.6, 1);
+
         Self {
             session,
-            panes,
-            is_split: true,
+            next_pane: panes.len(),
+            panes: panes.into_iter().enumerate().collect(),
+            layout,
             focused: 0,
             history: History::default(),
             shows_properties: true,
+            section: Section::Settings,
             tree_width: 300.0,
-            upper_share: 0.6,
         }
     }
 
@@ -149,31 +163,75 @@ impl Workspace {
 
     /// What the panes show, for the project's tab in the window.
     pub fn summary(&self) -> String {
-        let views: Vec<&str> = self.visible_panes().map(|pane| self.panes[pane].place.view.label()).collect();
+        let mut views: Vec<&str> = self.layout.panes().iter().map(|pane| self.panes[pane].place.view.label()).collect();
+        views.dedup();
 
         views.join(", ")
     }
 
-    /// The panes on screen. A single pane is the focused one, so hiding the
-    /// other keeps what the user works with.
-    fn visible_panes(&self) -> impl Iterator<Item = usize> + use<> {
-        let panes = if self.is_split { 0..2 } else { self.focused..self.focused + 1 };
+    // ================================================================================
+    // Splitting and closing panes
+    // ================================================================================
 
-        panes.into_iter()
+    fn split(&mut self, pane: PaneId, direction: Direction) {
+        let project = self.session.editor().project();
+        let new = self.next_pane;
+        self.next_pane += 1;
+
+        // A view that is not on screen yet is most likely what the room is
+        // for. With all of them there, show the same place twice.
+        let is_shown = |view: &View| self.panes.values().any(|pane| pane.place.view == *view);
+        let place = View::ALL
+            .into_iter()
+            .find(|view| !is_shown(view))
+            .map_or_else(|| self.panes[&pane].place.clone(), Place::start);
+
+        let mut added = Pane::new(project, place.view);
+        added.go_to(project, place);
+
+        self.panes.insert(new, added);
+        self.layout.split(pane, direction, 0.5, new);
+        self.focused = new;
+    }
+
+    /// The last pane stays.
+    fn close(&mut self, pane: PaneId) {
+        self.layout.close(pane);
+        let left = self.layout.panes();
+
+        if !left.contains(&pane) {
+            self.panes.remove(&pane);
+            self.history.forget(pane);
+        }
+
+        if !left.contains(&self.focused) {
+            self.focused = left[0];
+        }
+    }
+
+    fn close_others(&mut self) {
+        for pane in self.layout.panes() {
+            if pane != self.focused {
+                self.close(pane);
+            }
+        }
     }
 
     // ================================================================================
     // Moving around
     // ================================================================================
 
-    fn go_to(&mut self, pane: usize, place: Place) {
-        self.history.record(pane, self.panes[pane].place.clone(), place.clone());
+    fn go_to(&mut self, pane: PaneId, place: Place) {
+        self.history.record(pane, self.panes[&pane].place.clone(), place.clone());
         self.move_to(pane, place);
     }
 
-    fn move_to(&mut self, pane: usize, place: Place) {
+    fn move_to(&mut self, pane: PaneId, place: Place) {
         self.focused = pane;
-        self.panes[pane].go_to(self.session.editor().project(), place);
+
+        if let Some(pane) = self.panes.get_mut(&pane) {
+            pane.go_to(self.session.editor().project(), place);
+        }
     }
 
     fn go_back(&mut self) {
@@ -188,15 +246,15 @@ impl Workspace {
         }
     }
 
-    /// Go to `item` in the pane itself if its view has it, else in the other
-    /// pane if that one has it, else in the pane itself after switching to a
-    /// view that has it.
-    fn open(&mut self, pane: usize, item: Item) {
-        let has_item = |pane: &usize| path_to(&self.panes[*pane].nodes, &item).is_some();
-        let others = self.visible_panes().filter(|other| *other != pane);
+    /// Go to `item` in the pane itself if its view has it, else in the first
+    /// pane that has it, else in the pane itself after switching to a view
+    /// that has it.
+    fn open(&mut self, pane: PaneId, item: Item) {
+        let has_item = |pane: &PaneId| path_to(&self.panes[pane].nodes, &item).is_some();
+        let others = self.layout.panes().into_iter().filter(|other| *other != pane);
 
         if let Some(target) = std::iter::once(pane).chain(others).find(has_item) {
-            let view = self.panes[target].place.view;
+            let view = self.panes[&target].place.view;
             return self.go_to(target, Place { view, item });
         }
 
@@ -220,9 +278,9 @@ impl Workspace {
 
         let mut shows_properties = self.shows_properties;
         Panel::right("properties")
-            .default_size(300.0)
+            .default_size(290.0)
             .size_range(220.0..=480.0)
-            .frame(Frame::new().fill(palette.panel).inner_margin(12))
+            .frame(Frame::new().fill(palette.panel))
             .show_collapsible(ui, &mut shows_properties, |ui| self.show_properties(ui));
         self.shows_properties = shows_properties;
 
@@ -252,14 +310,17 @@ impl Workspace {
     }
 
     fn show_toolbar(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            toggle_button(ui, &mut self.shows_properties, icons::PROPERTIES, "Properties");
-            toggle_button(ui, &mut self.is_split, icons::SPLIT, "Two panes");
+        ui.with_layout(Arrangement::right_to_left(Align::Center), |ui| {
+            if tool_button(ui, self.shows_properties, icons::PROPERTIES, "Properties").clicked() {
+                self.shows_properties = !self.shows_properties;
+            }
+
             interfaces.show_selector(ui, &mut self.session);
+            self.show_split_menu(ui);
 
             // The way to the item gets what the buttons leave, and is cut
             // off there.
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.with_layout(Arrangement::left_to_right(Align::Center), |ui| {
                 if icon_button(ui, self.history.can_go_back(), icons::BACK, "Back").clicked() {
                     self.go_back();
                 }
@@ -273,24 +334,59 @@ impl Workspace {
         });
     }
 
+    fn show_split_menu(&mut self, ui: &mut Ui) {
+        let is_split = self.layout.panes().len() > 1;
+
+        let label = format!("{}  Split view  {}", icons::SPLIT_BELOW, icons::COLLAPSE);
+        let button = MenuButton::from_button(Button::new(label).selected(is_split));
+
+        button.ui(ui, |ui| {
+            let mut entry = |enabled: bool, icon: &str, text: &str| {
+                let is_clicked = ui.add_enabled(enabled, Button::new(format!("{icon}  {text}"))).clicked();
+
+                if is_clicked {
+                    ui.close();
+                }
+
+                is_clicked
+            };
+
+            if entry(true, icons::SPLIT_BELOW, "Split below") {
+                self.split(self.focused, Direction::Below);
+            }
+
+            if entry(true, icons::SPLIT_BESIDE, "Split to the right") {
+                self.split(self.focused, Direction::Beside);
+            }
+
+            if entry(is_split, icons::CLOSE, "Close this pane") {
+                self.close(self.focused);
+            }
+
+            if entry(is_split, icons::SINGLE_PANE, "Keep only this pane") {
+                self.close_others();
+            }
+        });
+    }
+
     fn show_path(&mut self, ui: &mut Ui) {
         let palette = Palette::from_ui(ui);
-        let pane = &self.panes[self.focused];
+        let pane = &self.panes[&self.focused];
         let path = pane.path();
         let view = pane.place.view;
         let mut target = None;
 
-        ui.label(RichText::new(view.icon()).color(palette.accent));
-
-        for (index, (label, item)) in path.iter().enumerate() {
+        for (index, (icon, label, item)) in path.iter().enumerate() {
             if index > 0 {
                 ui.label(RichText::new("/").color(palette.text_weak));
             }
 
+            ui.label(icon.text(&palette, 16.0));
+
             let is_last = index + 1 == path.len();
-            let colour = if is_last { palette.text } else { palette.text_weak };
+            let text = if is_last { strong(label) } else { RichText::new(label) };
             let sense = if is_last { Sense::hover() } else { Sense::click() };
-            let response = ui.add(Label::new(RichText::new(label).color(colour)).truncate().sense(sense));
+            let response = ui.add(Label::new(text).truncate().sense(sense));
 
             if !is_last && response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 target = Some(item.clone());
@@ -302,104 +398,153 @@ impl Workspace {
         }
     }
 
-    fn show_properties(&self, ui: &mut Ui) {
+    fn show_properties(&mut self, ui: &mut Ui) {
         let palette = Palette::from_ui(ui);
-        let subject = self.panes[self.focused].subject();
-        let Some(properties) = contents::properties(self.session.editor().project(), subject) else { return };
+        let subject = self.panes[&self.focused].subject();
+        let properties = contents::properties(self.session.editor().project(), subject);
 
-        ui.add(Label::new(RichText::new(&properties.title).heading()).wrap());
-        ui.add_space(8.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        bar(ui, palette.panel, |ui| {
+            ui.label(RichText::new(icons::PROPERTIES).size(16.0).color(palette.accent));
+            ui.label(strong("Properties"));
+        });
+        self.show_sections(ui);
 
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for (label, value) in &properties.fields {
-                ui.label(RichText::new(*label).small().color(palette.text_weak));
+        let Some(properties) = properties else { return };
 
-                // The one place with text worth copying.
-                ui.add(Label::new(value).wrap().selectable(true));
-                ui.add_space(8.0);
-            }
+        Frame::new().inner_margin(12).show(ui, |ui| {
+            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+
+                if self.section == Section::Settings {
+                    show_field(ui, "Name", &properties.title);
+                }
+
+                let fields = properties.fields.iter().filter(|(section, ..)| *section == self.section);
+                for (_, label, value) in fields.clone() {
+                    show_field(ui, label, value);
+                }
+
+                if self.section != Section::Settings && fields.count() == 0 {
+                    ui.weak(if self.section == Section::Comment { "No comment." } else { "Nothing more to say." });
+                }
+            });
         });
     }
 
-    /// The panes on top of each other, their trees equally wide.
+    /// The tabs of the properties: an icon with its name below.
+    fn show_sections(&mut self, ui: &mut Ui) {
+        const HEIGHT: f32 = 46.0;
+
+        let palette = Palette::from_ui(ui);
+        let width = ui.available_width() / Section::ALL.len() as f32;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+
+            for section in Section::ALL {
+                let (icon, name) = match section {
+                    Section::Settings => (icons::SETTINGS, "Settings"),
+                    Section::Comment => (icons::COMMENT, "Comment"),
+                    Section::Information => (icons::INFORMATION, "Info"),
+                };
+                let is_active = self.section == section;
+
+                let (area, response) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::click());
+                response.widget_info(|| WidgetInfo::selected(accesskit::Role::Tab, true, is_active, name));
+
+                if response.clicked() {
+                    self.section = section;
+                }
+
+                let line = area.with_min_y(area.bottom() - 2.0);
+                if is_active {
+                    ui.painter().rect_filled(area, 0.0, palette.surface);
+                    ui.painter().rect_filled(line, 0.0, palette.accent);
+                } else if response.hovered() {
+                    ui.painter().rect_filled(area, 0.0, palette.hovered);
+                }
+
+                let colour = if is_active { palette.accent } else { palette.text };
+                let text = |ui: &Ui, y: f32, text: &str, font: FontId| {
+                    ui.painter().text(pos2(area.center().x, area.top() + y), Align2::CENTER_CENTER, text, font, colour);
+                };
+                text(ui, 15.0, icon, FontId::proportional(17.0));
+                text(ui, 33.0, name, TextStyle::Small.resolve(ui.style()));
+            }
+        });
+        let bottom = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), bottom, palette.border_stroke());
+    }
+
     fn show_panes(&mut self, ui: &mut Ui) {
-        let area = ui.available_rect_before_wrap();
-        let visible: Vec<usize> = self.visible_panes().collect();
-
-        let widest_tree = (area.width() - MIN_TABLE_WIDTH).max(MIN_TREE_WIDTH);
-        self.tree_width = self.tree_width.clamp(MIN_TREE_WIDTH, widest_tree);
-        let divide_x = area.left() + self.tree_width;
-
+        let (panes, dividers) = self.layout.arrange(ui.available_rect_before_wrap());
         let mut action = None;
-        let mut top = area.top();
 
-        for &index in &visible {
-            let is_last = Some(&index) == visible.last();
-            let bottom = if is_last { area.bottom() } else { area.top() + self.upper_height(area.height()) };
-            let rows = Rect::from_x_y_ranges(area.x_range(), top..=bottom);
-
+        for &(pane, area) in &panes {
             // A press anywhere in a pane focuses it, whatever it hits.
-            if ui.rect_contains_pointer(rows) && ui.input(|input| input.pointer.any_pressed()) {
-                self.focused = index;
+            if ui.rect_contains_pointer(area) && ui.input(|input| input.pointer.any_pressed()) {
+                self.focused = pane;
             }
 
-            if let Some(done) = self.show_pane(ui, index, rows, divide_x) {
-                action = Some((index, done));
+            if let Some(done) = self.show_pane(ui, pane, area, panes.len() > 1) {
+                action = Some((pane, done));
             }
-
-            top = bottom + SPLITTER;
         }
 
-        // ----------------------------------------------------------------
-        // The lines between the panes, over what is drawn already
-        // ----------------------------------------------------------------
+        // The lines go over what is drawn already, so they can be grabbed
+        // where a scroll bar ends next to them.
+        for (index, divider) in dividers.iter().enumerate() {
+            let cursor = match divider.direction {
+                Direction::Below => CursorIcon::ResizeVertical,
+                Direction::Beside => CursorIcon::ResizeHorizontal,
+            };
+            let moved = splitter(ui, ("panes", index), divider.area, cursor);
 
-        let between = Rect::from_min_max(pos2(divide_x, area.top()), pos2(divide_x + SPLITTER, area.bottom()));
-        self.tree_width += splitter(ui, "tree and table", between, CursorIcon::ResizeHorizontal).x;
-
-        if visible.len() == 2 {
-            let y = area.top() + self.upper_height(area.height());
-            let between = Rect::from_min_max(pos2(area.left(), y), pos2(area.right(), y + SPLITTER));
-            let moved = splitter(ui, "upper and lower pane", between, CursorIcon::ResizeVertical).y;
-            self.upper_share = (self.upper_share + moved / area.height()).clamp(0.1, 0.9);
+            let distance = if divider.direction == Direction::Below { moved.y } else { moved.x };
+            if distance != 0.0 {
+                self.layout.drag(divider, distance);
+            }
         }
 
         match action {
             Some((pane, PaneAction::Select(item))) => {
-                let view = self.panes[pane].place.view;
+                let view = self.panes[&pane].place.view;
                 self.go_to(pane, Place { view, item });
             }
             Some((pane, PaneAction::Open(item))) => self.open(pane, item),
             Some((pane, PaneAction::Switch(view))) => self.go_to(pane, Place::start(view)),
+            Some((pane, PaneAction::Split(direction))) => self.split(pane, direction),
+            Some((pane, PaneAction::Close)) => self.close(pane),
             None => {}
         }
     }
 
-    fn upper_height(&self, height: f32) -> f32 {
-        let most = (height - SPLITTER - MIN_PANE_HEIGHT).max(MIN_PANE_HEIGHT);
-
-        (height * self.upper_share).clamp(MIN_PANE_HEIGHT, most)
-    }
-
-    fn show_pane(&mut self, ui: &mut Ui, index: usize, area: Rect, divide_x: f32) -> Option<PaneAction> {
-        let is_focused = self.is_split && self.focused == index;
-        let pane = &mut self.panes[index];
+    fn show_pane(&mut self, ui: &mut Ui, id: PaneId, area: Rect, has_others: bool) -> Option<PaneAction> {
         let palette = Palette::from_ui(ui);
+        let pane = self.panes.get_mut(&id)?;
 
-        let tree_area = Rect::from_x_y_ranges(area.left()..=divide_x, area.y_range());
-        let table_area = Rect::from_x_y_ranges(divide_x + SPLITTER..=area.right(), area.y_range());
+        let widest = (area.width() * TREE_SHARE).max(MIN_TREE_WIDTH);
+        let divide_x = area.left() + self.tree_width.clamp(MIN_TREE_WIDTH, widest);
+        let tree_area = area.with_max_x(divide_x);
+        let table_area = area.with_min_x(divide_x + SPLITTER);
 
-        let from_tree = within(ui, ("tree", index), tree_area, |ui| {
+        let from_tree = within(ui, ("tree", id), tree_area, |ui| {
             let switched = show_view_selector(ui, pane.place.view);
             let selected = pane.tree.show(ui, &pane.nodes, &pane.place.item);
 
             selected.map(PaneAction::Select).or(switched.map(PaneAction::Switch))
         });
+        let from_table = within(ui, ("table", id), table_area, |ui| show_tabs(ui, pane, area.size(), has_others));
 
-        let from_table = within(ui, ("table", index), table_area, |ui| show_tabs(ui, pane));
+        let between = area.with_min_x(divide_x).with_max_x(divide_x + SPLITTER);
+        let moved = splitter(ui, ("tree", id), between, CursorIcon::ResizeHorizontal).x;
+        if moved != 0.0 {
+            self.tree_width = (divide_x - area.left() + moved).clamp(MIN_TREE_WIDTH, widest);
+        }
 
-        // The focused pane carries a line in the accent colour.
-        if is_focused {
+        // The focused pane carries a line in the chosen colour.
+        if has_others && self.focused == id {
             let line = Rect::from_min_size(area.min, vec2(area.width(), 2.0));
             ui.painter().rect_filled(line, 0.0, palette.accent);
         }
@@ -408,9 +553,27 @@ impl Workspace {
     }
 }
 
+/// A property with its name above. It has the frame of an input field.
+///
+/// TODO: These become input fields with the editing.
+fn show_field(ui: &mut Ui, name: &str, value: &str) {
+    let palette = Palette::from_ui(ui);
+    ui.label(strong(name));
+
+    Frame::new().fill(palette.surface).stroke(palette.border_stroke()).inner_margin(Margin::symmetric(8, 4)).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            // The one place with text worth copying.
+            ui.add(Label::new(value).wrap().selectable(true));
+        },
+    );
+    ui.add_space(8.0);
+}
+
 /// Draw `contents` into `area`, cut off at its edges.
-fn within<R>(ui: &mut Ui, name: (&str, usize), area: Rect, contents: impl FnOnce(&mut Ui) -> R) -> R {
-    let builder = UiBuilder::new().id_salt(name).max_rect(area).layout(Layout::top_down(Align::Min));
+fn within<R>(ui: &mut Ui, name: (&str, PaneId), area: Rect, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let builder = UiBuilder::new().id_salt(name).max_rect(area).layout(Arrangement::top_down(Align::Min));
 
     ui.scope_builder(builder, |ui| {
         ui.set_clip_rect(area.intersect(ui.clip_rect()));
@@ -421,7 +584,7 @@ fn within<R>(ui: &mut Ui, name: (&str, usize), area: Rect, contents: impl FnOnce
 }
 
 /// A line that can be dragged. Returns how far it was moved.
-fn splitter(ui: &Ui, name: &str, area: Rect, cursor: CursorIcon) -> Vec2 {
+fn splitter(ui: &Ui, name: (&str, usize), area: Rect, cursor: CursorIcon) -> Vec2 {
     let palette = Palette::from_ui(ui);
     let response = ui.interact(area, ui.scope_id().with(("splitter", name)), Sense::drag()).on_hover_cursor(cursor);
 
@@ -431,59 +594,113 @@ fn splitter(ui: &Ui, name: &str, area: Rect, cursor: CursorIcon) -> Vec2 {
     response.drag_delta()
 }
 
-/// A bar across the top of a tree or a table.
-fn bar<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
+/// A bar across the top of a tree, a table or the properties.
+fn bar<R>(ui: &mut Ui, fill: Color32, contents: impl FnOnce(&mut Ui) -> R) -> R {
     let palette = Palette::from_ui(ui);
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_HEIGHT), Sense::hover());
 
-    ui.painter().rect_filled(area, 0.0, palette.panel);
+    ui.painter().rect_filled(area, 0.0, fill);
     ui.painter().hline(area.x_range(), area.bottom() - 0.5, palette.border_stroke());
 
     let inside = area.shrink2(vec2(8.0, 0.0));
-    let builder = UiBuilder::new().max_rect(inside).layout(Layout::left_to_right(Align::Center));
+    let builder = UiBuilder::new().max_rect(inside).layout(Arrangement::left_to_right(Align::Center));
     ui.scope_builder(builder, contents).inner
 }
 
+/// The head of a tree: what it shows, and all across it the menu for the
+/// others.
 fn show_view_selector(ui: &mut Ui, view: View) -> Option<View> {
-    bar(ui, |ui| {
-        let mut chosen = None;
+    let palette = Palette::from_ui(ui);
+    let (area, response) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_HEIGHT), Sense::click());
+    let name = format!("View: {}", view.label());
+    response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, true, &name));
 
-        let button = MenuButton::new(format!("{} {} {}", view.icon(), view.label(), icons::COLLAPSE));
-        button.ui(ui, |ui| {
-            for other in View::ALL {
-                let label = format!("{} {}", other.icon(), other.label());
+    let fill = if response.hovered() { palette.hovered } else { palette.panel };
+    ui.painter().rect_filled(area, 0.0, fill);
+    ui.painter().hline(area.x_range(), area.bottom() - 0.5, palette.border_stroke());
 
-                if ui.selectable_label(other == view, label).clicked() {
-                    chosen = Some(other);
-                    ui.close();
-                }
-            }
-        });
+    let text = |x: f32, align: Align2, text: &str, font: FontId, colour: Color32| {
+        ui.painter().text(pos2(x, area.center().y), align, text, font, colour);
+    };
+    let icon = view.icon();
+    let size = TextStyle::Body.resolve(ui.style()).size;
+    text(
+        area.left() + 10.0,
+        Align2::LEFT_CENTER,
+        icon.glyph,
+        FontId::new(17.0, icon.family()),
+        palette.tint(icon.tint),
+    );
+    text(area.left() + 34.0, Align2::LEFT_CENTER, view.label(), FontId::new(size, bold_family()), palette.text);
+    text(area.right() - 10.0, Align2::RIGHT_CENTER, icons::COLLAPSE, FontId::proportional(14.0), palette.text_weak);
 
-        chosen
-    })
-}
+    let mut chosen = None;
+    Popup::menu(&response).width(area.width()).show(|ui| {
+        for other in View::ALL {
+            let icon = other.icon().text(&palette, 16.0);
 
-fn show_tabs(ui: &mut Ui, pane: &mut Pane) -> Option<PaneAction> {
-    bar(ui, |ui| {
-        for (index, tab) in pane.tabs.iter().enumerate() {
-            if tab_button(ui, index == pane.active_tab, tab.icon, tab.title, tab.table.len()).clicked() {
-                pane.active_tab = index;
+            if ui.add(Button::selectable(other == view, (icon, other.label()))).clicked() {
+                chosen = Some(other);
+                ui.close();
             }
         }
     });
 
-    let title = pane.path().pop().map(|(label, _)| label).unwrap_or_default();
+    chosen
+}
+
+/// The tabs of a pane with the table of the active one, and at the right the
+/// buttons that split and close the pane. `size` is that of the whole pane.
+fn show_tabs(ui: &mut Ui, pane: &mut Pane, size: Vec2, has_others: bool) -> Option<PaneAction> {
+    let palette = Palette::from_ui(ui);
+    let mut action = None;
+
+    bar(ui, palette.strip, |ui| {
+        ui.with_layout(Arrangement::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().button_padding.x = 4.0;
+
+            if has_others && icon_button(ui, true, icons::CLOSE, "Close pane").clicked() {
+                action = Some(PaneAction::Close);
+            }
+
+            let is_wide = size.x >= 2.0 * MIN_PANE.x;
+            if icon_button(ui, is_wide, icons::SPLIT_BESIDE, "Split pane to the right").clicked() {
+                action = Some(PaneAction::Split(Direction::Beside));
+            }
+
+            let is_high = size.y >= 2.0 * MIN_PANE.y;
+            if icon_button(ui, is_high, icons::SPLIT_BELOW, "Split pane below").clicked() {
+                action = Some(PaneAction::Split(Direction::Below));
+            }
+
+            ui.with_layout(Arrangement::left_to_right(Align::Center), |ui| {
+                // A narrow pane cuts its tabs off before the buttons.
+                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+
+                for (index, tab) in pane.tabs.iter().enumerate() {
+                    if tab_button(ui, index == pane.active_tab, tab.icon, tab.title, tab.table.len()).clicked() {
+                        pane.active_tab = index;
+                    }
+                }
+            });
+        });
+    });
+
+    let title = pane.path().pop().map(|(_, label, _)| label).unwrap_or_default();
     let tab = pane.tabs.get_mut(pane.active_tab)?;
 
     // A tab has a filter, a scroll position and column widths of its own.
-    ui.push_id((tab.title, pane.place.view), |ui| {
-        bar(ui, |ui| tab.table.show_bar(ui, &title));
+    let opened = ui
+        .push_id((tab.title, pane.place.view), |ui| {
+            bar(ui, palette.panel, |ui| tab.table.show_bar(ui, &title));
 
-        match tab.table.show(ui)? {
-            RowAction::Open(entry) => Some(PaneAction::Open(entry.item.clone())),
-            RowAction::Select(_) => None,
-        }
-    })
-    .inner
+            match tab.table.show(ui)? {
+                RowAction::Open(entry) => Some(PaneAction::Open(entry.item.clone())),
+                RowAction::Select(_) => None,
+            }
+        })
+        .inner;
+
+    action.or(opened)
 }
