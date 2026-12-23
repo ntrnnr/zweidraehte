@@ -2,8 +2,8 @@
 
 use eframe::egui::style::ScrollAnimation;
 use eframe::egui::{
-    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Panel, Pos2, Rect, Response, RichText, Sense,
-    StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2, WidgetInfo, WidgetText, accesskit, pos2, vec2,
+    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Label, Layout, Panel, Pos2, Rect, Response, RichText,
+    Sense, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2, WidgetInfo, WidgetText, accesskit, pos2, vec2,
 };
 
 use crate::icons::{self, Icon};
@@ -62,16 +62,20 @@ pub fn message_bar(ui: &mut Ui, id: &str, icon: &str, colour: Color32, text: &st
     let palette = Palette::from_ui(ui);
     let frame = Frame::new().fill(palette.panel).inner_margin(8);
 
+    // The text goes first, with room left for the button. The other way round
+    // the panel would be as high as a text of several lines makes it twice.
     let shown = Panel::top(id.to_owned()).frame(frame).show(ui, |ui| {
-        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            let is_dismissed = icon_button(ui, true, icons::CLOSE, texts().dismiss).clicked();
+        ui.horizontal_top(|ui| {
+            ui.label(RichText::new(icon).color(colour));
 
-            ui.with_layout(Layout::left_to_right(Align::Min).with_main_wrap(true), |ui| {
-                ui.label(RichText::new(icon).color(colour));
-                ui.label(RichText::new(text).color(colour));
+            let width = ui.available_width() - 40.0;
+            let text = Label::new(RichText::new(text).color(colour)).wrap();
+            ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(width);
+                ui.add(text);
             });
 
-            is_dismissed
+            icon_button(ui, true, icons::CLOSE, texts().dismiss).clicked()
         })
         .inner
     });
@@ -154,4 +158,31 @@ pub fn scroll_to_row(ui: &Ui, first: usize, row: usize, height: f32) {
     let is_near = in_sight.expand2(vec2(0.0, height + 1.0)).contains_rect(area);
     let align = if is_near { None } else { Some(Align::Center) };
     ui.scroll_to_rect_animation(area, align, ScrollAnimation::none());
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::Ui;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    use super::*;
+    use crate::theme::{DEFAULT_COLOUR, install};
+
+    #[test]
+    fn a_message_is_as_high_as_its_text() {
+        let text = "a/long/path/without/a/single/space/".repeat(12);
+        let mut harness = Harness::builder()
+            .with_size([900.0, 600.0])
+            .with_context_setup(|context| install(context, DEFAULT_COLOUR))
+            .build_ui(|ui: &mut Ui| {
+                message_bar(ui, "message", icons::PROBLEM, Color32::RED, &text);
+                ui.label("below");
+            });
+        harness.run();
+
+        let below = harness.get_by_label("below").rect().top();
+        assert!((60.0..150.0).contains(&below), "the bar ends at {below}");
+        assert!(harness.get_by_label(texts().dismiss).rect().right() <= 900.0);
+    }
 }
