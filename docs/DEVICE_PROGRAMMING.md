@@ -734,6 +734,10 @@ false`, are warnings. All memberships of one object must resolve to one Data
 Secure protection mode because PID 61 is per object. A net's DPT is
 checked against the effective product DPT and payload width. A net may leave
 it out (`net kitchen_switch { security automatic }`), and is not checked then.
+Both numbers of a DPT have 16 bits and the second one at least three digits:
+`1.001`, `12.1200`. From 60000 on they belong to the manufacturers. Only the
+product says what such a type is, so its width is not checked, and neither is
+that of a text of any length (`24` and `28`).
 
 Security policies are `plain`, `automatic`, `authentication`, and
 `authentication_confidentiality`. `automatic` becomes authentication plus

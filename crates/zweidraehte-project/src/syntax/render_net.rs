@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::AuthoredProject;
 use super::attributes::{AttributeEdit, insert_after, label_declarations};
+use super::parser::spell_dpt;
 use super::render::{DraftNet, RenderError, appended, policy_name, render_ack_slots, render_nets};
 use super::render_topology::{apply, insert_before_declaration, removals};
 use crate::{GroupRange, MembershipRole, NetId, ObjectFlagOverrides, SourceSpan};
@@ -168,15 +169,9 @@ impl AuthoredProject {
 /// Whether the project language can say `dpt`, in the spelling the parser
 /// gives back.
 fn is_dpt(dpt: &str) -> bool {
-    dpt.split_once('.').is_some_and(|(main, sub)| {
-        let number =
-            |digits: &str| digits.bytes().all(|byte| byte.is_ascii_digit()).then(|| digits.parse::<u16>().ok());
-        let (main_number, sub_number) = (number(main).flatten(), number(sub).flatten());
+    let numbers = dpt.split_once('.').and_then(|(main, sub)| Some((main.parse().ok()?, sub.parse().ok()?)));
 
-        main_number.is_some_and(|number| number <= 999 && number.to_string() == main)
-            && sub_number.is_some()
-            && sub.len() == 3
-    })
+    numbers.is_some_and(|(main, sub)| spell_dpt(main, sub) == dpt)
 }
 
 /// A net's `net` declaration on one line.
@@ -448,11 +443,23 @@ area 1 house {
             Err(RenderError::GroupAddressInUse(_))
         ));
 
-        for dpt in ["1", "1.1", "1.0001", "01.001", "+1.001", "1000.001", "1.001 {"] {
+        for dpt in ["1", "1.1", "1.0001", "01.001", "+1.001", "65536.001", "1.65536", "1.001 {"] {
             assert!(
                 matches!(project.render_net_add(&net("attic", address(3), Some(dpt))), Err(RenderError::InvalidDpt(_))),
                 "{dpt}"
             );
+        }
+    }
+
+    /// Subtypes for metering start at 1200, and manufacturers number their own
+    /// types from 60000 on.
+    #[test]
+    fn a_dpt_has_two_numbers_of_16_bits() {
+        let project = parsed(LIGHTS);
+
+        for dpt in ["12.1200", "60000.001", "1.60000", "65535.65535"] {
+            let source = project.render_net_add(&net("attic", address(3), Some(dpt))).expect("the net can be added");
+            assert_eq!(parsed(source).nets["attic"].dpt.as_deref(), Some(dpt));
         }
     }
 
