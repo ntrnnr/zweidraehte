@@ -293,6 +293,129 @@ fn a_chosen_colour_changes_both_themes_and_is_kept() {
     );
 }
 
+fn has_tree_item(harness: &Harness<'_, App>, label: &str) -> bool {
+    harness.query_by_role_and_label(Role::TreeItem, label).is_some()
+}
+
+#[test]
+fn everything_in_a_view_is_under_its_root_and_the_search_folders_are_beside_it() {
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+
+    harness.get_by_role_and_label(Role::TreeItem, "house").click();
+    harness.run();
+    harness.key_press(Key::ArrowLeft);
+    harness.run();
+    assert!(!has_tree_item(&harness, "House"));
+    assert!(has_tree_item(&harness, "In no room"));
+
+    harness.get_by_role_and_label(Role::TreeItem, "Group addresses").click();
+    harness.run();
+    harness.key_press(Key::ArrowLeft);
+    harness.run();
+    assert!(!has_tree_item(&harness, "1 Lights"));
+
+    harness.get_by_role_and_label(Role::TreeItem, "Linked with nothing").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Row, "2/1/10 Blind 0");
+}
+
+/// Type `text` into the property `label`, in place of what is there.
+fn type_property(harness: &mut Harness<'_, App>, label: &str, text: &str) {
+    harness.get_by_role_and_label(Role::TextInput, label).focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.get_by_role_and_label(Role::TextInput, label).type_text(text);
+    harness.run();
+}
+
+#[test]
+fn a_property_becomes_an_edit_that_can_be_undone_and_saved() {
+    let project = house(0);
+
+    // The devices do not use Data Secure, and a net that asks for it could
+    // not be saved.
+    let source = fs::read_to_string(&project.path).expect("the project is there");
+    let source = source.replace("security authentication_confidentiality", "security automatic");
+    fs::write(&project.path, source).expect("the project can be written");
+    let mut harness = window(Theme::Light, Some(&project));
+
+    harness.get_by_role_and_label(Role::TreeItem, "Ground floor").click();
+    harness.run();
+    type_property(&mut harness, "Name", "Basement");
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(has_tree_item(&harness, "Basement"));
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run();
+    assert!(has_tree_item(&harness, "Ground floor"));
+
+    harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    harness.run();
+    assert!(has_tree_item(&harness, "Basement"));
+
+    assert!(!fs::read_to_string(&project.path).expect("the project is there").contains("Basement"));
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run();
+    assert!(fs::read_to_string(&project.path).expect("the project is there").contains("Basement"));
+}
+
+#[test]
+fn a_text_still_being_typed_goes_to_the_item_it_was_typed_for() {
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+
+    harness.get_by_role_and_label(Role::TreeItem, "Ground floor").click();
+    harness.run();
+    type_property(&mut harness, "Name", "Basement");
+    harness.get_by_role_and_label(Role::TreeItem, "House").click();
+    harness.run();
+
+    assert!(has_tree_item(&harness, "Basement"));
+    assert!(has_tree_item(&harness, "House"));
+}
+
+#[test]
+fn a_wrong_address_is_refused_with_a_reason() {
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+
+    harness.get_by_role_and_label(Role::TreeItem, "Linked with nothing").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Row, "2/1/10 Blind 0").click();
+    harness.run();
+    type_property(&mut harness, "Address", "99/1/1");
+    harness.key_press(Key::Enter);
+    harness.run();
+
+    harness.get_by_label_contains("“99/1/1” is no group address");
+    harness.get_by_role_and_label(Role::Row, "2/1/10 Blind 0");
+}
+
+#[test]
+fn a_project_with_unsaved_edits_asks_before_it_closes() {
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+
+    harness.get_by_role_and_label(Role::TreeItem, "Ground floor").click();
+    harness.run();
+    type_property(&mut harness, "Name", "Basement");
+
+    harness.get_by_label_contains("Close house").click();
+    harness.run();
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert!(has_tree_item(&harness, "House"), "the project is still open");
+
+    harness.get_by_label_contains("Close house").click();
+    harness.run();
+    harness.get_by_label("Do not save").click();
+    harness.run();
+    assert!(!has_tree_item(&harness, "House"));
+    assert!(!fs::read_to_string(&project.path).expect("the project is there").contains("Basement"));
+}
+
 /// Draws real pictures, and leaves them in the directory named by
 /// `ZWEIDRAEHTE_UI_PICTURES` for a look at them. `ZWEIDRAEHTE_UI_PROJECT`
 /// names a project to draw in place of the made-up house.

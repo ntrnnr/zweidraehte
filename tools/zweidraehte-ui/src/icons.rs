@@ -20,6 +20,10 @@ pub const PROBLEM: &str = regular::WARNING_CIRCLE;
 
 pub const BACK: &str = regular::ARROW_LEFT;
 pub const FORWARD: &str = regular::ARROW_RIGHT;
+pub const UNDO: &str = regular::ARROW_U_UP_LEFT;
+pub const REDO: &str = regular::ARROW_U_UP_RIGHT;
+pub const SAVE: &str = regular::FLOPPY_DISK;
+pub const RELOAD: &str = regular::ARROWS_CLOCKWISE;
 pub const EXPAND: &str = regular::CARET_RIGHT;
 pub const COLLAPSE: &str = regular::CARET_DOWN;
 pub const ASCENDING: &str = regular::CARET_UP;

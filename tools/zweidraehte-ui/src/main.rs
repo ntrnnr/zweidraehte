@@ -14,6 +14,7 @@ mod home;
 mod icons;
 mod layout;
 mod navigation;
+mod properties;
 mod table;
 mod theme;
 mod tree;

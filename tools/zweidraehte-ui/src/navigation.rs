@@ -39,11 +39,17 @@ impl View {
 /// Exhaustive by design: every item has contents and properties to show.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Item {
-    /// The project as the view shows it, above everything else in the tree.
+    /// The project as the view shows it: the root that everything in the
+    /// view is under, apart from the search folders.
     Project,
+    /// What the search folders of a view are in. They stand beside the root,
+    /// since they find things and do not hold them.
+    SearchFolders,
     Space(SpaceId),
     /// The devices that are in no space.
     NoSpace,
+    /// The nets that no object is linked with.
+    Unlinked,
     Area(u8),
     /// A line, as its main segment, or a segment of one.
     Segment(SegmentRef),

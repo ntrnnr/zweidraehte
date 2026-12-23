@@ -1,5 +1,5 @@
-//! What the panes show of a project: its trees, the tables of what is
-//! selected in them, and the properties of one thing.
+//! What the panes show of a project: its trees, and the tables of what is
+//! selected in them.
 //!
 //! Everything here only reads the project. It is made once for each version
 //! of the project and each selection, and not for each frame.
@@ -8,12 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use zweidraehte_editor::Session;
 use zweidraehte_project::{
-    AuthoredProject, BuildingSpace, DomainAddress, GroupRange, Labels, Medium, MembershipRole, Net, NetId,
-    NetSecurityPolicy, ProductReference, ProjectDevice, ProjectDeviceId, SegmentRef, SpaceId, SpaceKind, TopologyArea,
-    TopologyLine, format_serial,
+    AuthoredProject, BuildingSpace, GroupRange, Labels, Medium, MembershipRole, Net, NetId, NetSecurityPolicy,
+    ProjectDevice, ProjectDeviceId, SegmentRef, SpaceId, SpaceKind, TopologyArea, TopologyLine, format_serial,
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
+use crate::home::project_name;
 use crate::icons::{self, Icon};
 use crate::navigation::{Item, View};
 use crate::table::{Cell, Column, Row, Table};
@@ -24,11 +24,11 @@ use crate::tree::Node;
 // ================================================================================
 
 /// The name to show: the one given, or else the identifier.
-fn name_or<'a>(labels: &'a Labels, id: &'a str) -> &'a str {
+pub fn name_or<'a>(labels: &'a Labels, id: &'a str) -> &'a str {
     labels.name.as_deref().unwrap_or(id)
 }
 
-fn medium_label(medium: Medium) -> &'static str {
+pub fn medium_label(medium: Medium) -> &'static str {
     match medium {
         Medium::Tp1 => "TP",
         Medium::Pl110 => "PL",
@@ -37,7 +37,7 @@ fn medium_label(medium: Medium) -> &'static str {
     }
 }
 
-fn security_label(security: NetSecurityPolicy) -> &'static str {
+pub fn security_label(security: NetSecurityPolicy) -> &'static str {
     match security {
         NetSecurityPolicy::Automatic => "Automatic",
         NetSecurityPolicy::Plain => "Off",
@@ -46,7 +46,7 @@ fn security_label(security: NetSecurityPolicy) -> &'static str {
     }
 }
 
-fn space_kind_label(kind: SpaceKind) -> &'static str {
+pub fn space_kind_label(kind: SpaceKind) -> &'static str {
     match kind {
         SpaceKind::Building => "Building",
         SpaceKind::BuildingPart => "Building part",
@@ -97,24 +97,64 @@ fn nets_by_address(project: &AuthoredProject) -> Vec<&Net> {
 // Trees
 // ================================================================================
 
-/// The tree of `view`. Its first node stands for the whole project.
+/// The tree of `view`: the search folders where it has any, and beside them
+/// the root with everything else under it.
 pub fn tree(project: &AuthoredProject, view: View) -> Vec<Node<Item>> {
-    let everything = Node::new(Item::Project, view.icon(), view.label());
-
     let below = match view {
         View::Buildings => building_nodes(project),
         View::Topology => project.topology_tree().into_iter().map(|area| area_node(project, area)).collect(),
         View::GroupAddresses => range_nodes(project),
     };
 
-    std::iter::once(everything).chain(below).collect()
+    // What the buildings are in is the project, which has a name. The other
+    // two roots are what the view is called.
+    let root = match (view, project.project_path()) {
+        (View::Buildings, Some(path)) => Node::new(Item::Project, icons::PROJECT, project_name(path)),
+        _ => Node::new(Item::Project, view.icon(), view.label()),
+    }
+    .with_children(below);
+    let folders = search_folders(project, view);
+
+    if folders.is_empty() {
+        return vec![root];
+    }
+
+    vec![Node::new(Item::SearchFolders, icons::SEARCH_FOLDER, "Search folders").with_children(folders), root]
+}
+
+/// TODO: One with the devices that need programming, once the programming
+/// status is shown.
+fn search_folders(project: &AuthoredProject, view: View) -> Vec<Node<Item>> {
+    let folder = |item, label, count| Node::new(item, icons::SEARCH_FOLDER, label).with_count(count);
+
+    match view {
+        View::Buildings => {
+            let unplaced = project.devices_without_location();
+            let count = unplaced.len();
+            let devices = device_nodes(project, unplaced).collect();
+
+            vec![folder(Item::NoSpace, "In no room", count).with_children(devices)]
+        }
+        View::Topology => Vec::new(),
+        // The nets are in the tree already, each below its middle group, and
+        // a second node for the same one would be selected along with it.
+        View::GroupAddresses => vec![folder(Item::Unlinked, "Linked with nothing", unlinked_nets(project).count())],
+    }
+}
+
+fn unlinked_nets(project: &AuthoredProject) -> impl Iterator<Item = &NetId> {
+    let objects = project.devices.values().flat_map(|device| device.objects.values());
+    let linked: BTreeSet<&NetId> =
+        objects.flat_map(|object| &object.memberships).map(|membership| &membership.net).collect();
+
+    project.nets.keys().filter(move |net| !linked.contains(net))
 }
 
 fn device_icon(device: &ProjectDevice) -> Icon {
     if device.coupler_role().is_some() { icons::COUPLER } else { icons::DEVICE }
 }
 
-fn device_node(device: &ProjectDevice) -> Node<Item> {
+pub fn device_node(device: &ProjectDevice) -> Node<Item> {
     let label = format!("{} {}", device.address, name_or(&device.labels, device.id.as_str()));
 
     Node::new(Item::Device(device.id.clone()), device_icon(device), label)
@@ -133,21 +173,7 @@ fn building_nodes(project: &AuthoredProject) -> Vec<Node<Item>> {
         Node::new(Item::Space(space.id), icons::space(space.kind), label).with_children(children)
     }
 
-    let mut nodes = Vec::new();
-    let unplaced = project.devices_without_location();
-
-    // What still has to be put somewhere comes first, and only while there
-    // is something.
-    if !unplaced.is_empty() {
-        let count = unplaced.len();
-        let devices = device_nodes(project, unplaced).collect();
-        nodes.push(
-            Node::new(Item::NoSpace, icons::SEARCH_FOLDER, "In no room").with_count(count).with_children(devices),
-        );
-    }
-
-    nodes.extend(project.building_tree().into_iter().map(|space| space_node(project, space)));
-    nodes
+    project.building_tree().into_iter().map(|space| space_node(project, space)).collect()
 }
 
 fn area_node(project: &AuthoredProject, area: TopologyArea) -> Node<Item> {
@@ -255,6 +281,11 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
 
             vec![device_tab(session, |device| inside.contains(&device.id)), space_tab(space.spaces)]
         }
+        Item::SearchFolders => vec![search_folder_tab(project, view)],
+        Item::Unlinked => {
+            let unlinked: BTreeSet<&NetId> = unlinked_nets(project).collect();
+            vec![net_tab(project, |net| unlinked.contains(&net.id))]
+        }
         Item::NoSpace => vec![device_tab(session, |device| device.location.is_none())],
 
         Item::Area(area) => {
@@ -290,7 +321,7 @@ fn collect_devices(space: &BuildingSpace, inside: &mut BTreeSet<ProjectDeviceId>
 }
 
 /// How the project spells the place a device is in.
-fn place_of(project: &AuthoredProject, device: &ProjectDevice) -> String {
+pub fn place_of(project: &AuthoredProject, device: &ProjectDevice) -> String {
     device
         .location
         .as_ref()
@@ -342,6 +373,31 @@ fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) -> T
         .collect();
 
     Tab { title: "Devices", icon: icons::DEVICE, table: Table::new(COLUMNS, rows).sorted_by(2) }
+}
+
+fn search_folder_tab(project: &AuthoredProject, view: View) -> Tab {
+    const COLUMNS: &[Column] = &[Column { title: "", width: 24.0 }, Column { title: "Name", width: 240.0 }, Column {
+        title: "Found",
+        width: 80.0,
+    }];
+
+    let rows = search_folders(project, view)
+        .into_iter()
+        .map(|folder| {
+            let count = folder.count.unwrap_or_default();
+
+            Row {
+                key: folder.key.into(),
+                cells: vec![
+                    Cell::icon(Some(folder.icon)),
+                    Cell::text(folder.label),
+                    Cell::numbered(count as u64, count.to_string()),
+                ],
+            }
+        })
+        .collect();
+
+    Tab { title: "Search folders", icon: icons::SEARCH_FOLDER, table: Table::new(COLUMNS, rows).sorted_by(1) }
 }
 
 fn space_tab(spaces: Vec<BuildingSpace>) -> Tab {
@@ -577,183 +633,4 @@ fn linked_devices_tab(project: &AuthoredProject, net: &NetId) -> Tab {
         .collect();
 
     Tab { title: "Linked objects", icon: icons::LINK, table: Table::new(COLUMNS, rows).sorted_by(1) }
-}
-
-// ================================================================================
-// Properties
-// ================================================================================
-
-/// The tabs of the properties pane.
-///
-/// Exhaustive by design: the pane draws a tab for each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Section {
-    /// What the user decides about the item.
-    Settings,
-    Comment,
-    /// What else there is to know of it.
-    Information,
-}
-
-impl Section {
-    pub const ALL: [Self; 3] = [Self::Settings, Self::Comment, Self::Information];
-}
-
-/// What the properties pane says of one item.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Properties {
-    pub title: String,
-    pub fields: Vec<(Section, &'static str, String)>,
-}
-
-impl Properties {
-    fn titled(title: impl Into<String>) -> Self {
-        Self { title: title.into(), fields: Vec::new() }
-    }
-
-    fn with(self, label: &'static str, value: impl Into<String>) -> Self {
-        self.with_field(Section::Settings, label, value)
-    }
-
-    fn with_information(self, label: &'static str, value: impl Into<String>) -> Self {
-        self.with_field(Section::Information, label, value)
-    }
-
-    /// A field, left out where there is nothing to say.
-    fn with_field(mut self, section: Section, label: &'static str, value: impl Into<String>) -> Self {
-        let value = value.into();
-
-        if !value.is_empty() {
-            self.fields.push((section, label, value));
-        }
-
-        self
-    }
-
-    fn with_labels(self, labels: &Labels) -> Self {
-        self.with("Description", labels.description.as_deref().unwrap_or_default()).with_field(
-            Section::Comment,
-            "Comment",
-            labels.comment.as_deref().unwrap_or_default(),
-        )
-    }
-}
-
-/// `None` for an item the project no longer has.
-pub fn properties(session: &Session, item: &Item) -> Option<Properties> {
-    let project = session.editor().project();
-
-    let properties = match item {
-        Item::Project => Properties::titled("Project")
-            .with_information("File", project.project_path().map(|path| path.display().to_string()).unwrap_or_default())
-            .with("Language", project.language.as_deref().unwrap_or_default())
-            .with_information("Devices", project.devices.len().to_string())
-            .with_information("Group addresses", project.nets.len().to_string())
-            .with_information("Spaces", project.spaces.len().to_string()),
-
-        Item::NoSpace => Properties::titled("In no room")
-            .with_information("Devices", project.devices_without_location().len().to_string()),
-
-        Item::Space(id) => {
-            let space = project.spaces.get(id)?;
-
-            Properties::titled(name_or(&space.labels, id.as_str()))
-                .with("Kind", space_kind_label(space.kind))
-                .with_information("Identifier", id.as_str())
-                .with_labels(&space.labels)
-        }
-
-        Item::Area(number) => {
-            let area = project.topology_tree().into_iter().find(|area| area.number == *number)?;
-
-            Properties::titled(area.name)
-                .with("Address", area.number.to_string())
-                .with_information("Lines", area.lines.len().to_string())
-        }
-
-        Item::Segment(at) => {
-            let topology = project.segment(*at)?;
-            let address = if at.is_main() { format!("{}.{}", at.area, at.line) } else { at.to_string() };
-
-            Properties::titled(segment_name(project, *at)?)
-                .with("Address", address)
-                .with("Medium", medium_label(topology.medium))
-                .with(
-                    domain_label(topology.domain),
-                    topology.domain.map(|domain| domain.to_string()).unwrap_or_default(),
-                )
-                .with_information(
-                    "Coupler",
-                    topology
-                        .router
-                        .and_then(|id| project.devices.get(&id))
-                        .map(|device| device_node(device).label)
-                        .unwrap_or_default(),
-                )
-        }
-
-        Item::Range(range) => {
-            let name = project.group_ranges.get(range).map(|named| named.name.clone());
-
-            Properties::titled(name.unwrap_or_else(|| range.to_string())).with("Address", range.to_string())
-        }
-
-        Item::Net(id) => {
-            let net = project.nets.get(id)?;
-
-            Properties::titled(name_or(&net.labels, id.as_str()))
-                .with("Address", net.address.to_string())
-                .with("Data type", net.dpt.as_deref().unwrap_or_default())
-                .with("Security", security_label(net.security))
-                .with_information("Identifier", id.as_str())
-                .with_labels(&net.labels)
-        }
-
-        Item::Device(id) => {
-            let device = project.devices.get(id)?;
-            let ProductReference::Package { catalog_item, .. } = &device.product;
-            let product = session.product_label(device);
-
-            Properties::titled(name_or(&device.labels, id.as_str()))
-                .with("Address", device.address.to_string())
-                .with("Room", place_of(project, device))
-                .with("Medium", medium_label(device.medium))
-                .with("Serial number", device.serial.map(|serial| format_serial(&serial)).unwrap_or_default())
-                .with("Data Secure", if device.data_secure.is_enabled() { "On" } else { "Off" })
-                .with("Left out of project operations", if device.active { "" } else { "Yes" })
-                .with_information("Product", product.map(|product| product.name.as_str()).unwrap_or_default())
-                .with_information(
-                    "Manufacturer",
-                    product.map(|product| product.manufacturer.as_str()).unwrap_or_default(),
-                )
-                .with_information(
-                    "Order number",
-                    product.map(|product| product.order_number.as_str()).unwrap_or_default(),
-                )
-                .with_information("Catalog item", catalog_item)
-                .with_information("Identifier", id.as_str())
-                .with_labels(&device.labels)
-        }
-    };
-
-    Some(properties)
-}
-
-fn segment_name(project: &AuthoredProject, at: SegmentRef) -> Option<String> {
-    let areas = project.topology_tree().into_iter();
-    let line = areas.flat_map(|area| area.lines).find(|line| (line.area, line.number) == (at.area, at.line))?;
-
-    if at.is_main() {
-        return Some(line.name);
-    }
-
-    line.segments.into_iter().find(|segment| segment.at == at).map(|segment| segment.name)
-}
-
-/// What the domain of a segment is called on its medium.
-fn domain_label(domain: Option<DomainAddress>) -> &'static str {
-    match domain {
-        Some(DomainAddress::Ip(_)) => "Multicast address",
-        _ => "Domain address",
-    }
 }

@@ -10,20 +10,21 @@ use std::time::Duration;
 use eframe::egui::containers::menu::MenuButton;
 use eframe::egui::{
     Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Key, Label, Layout as Arrangement, Margin,
-    Modifiers, Panel, PointerButton, Popup, Rect, RichText, ScrollArea, Sense, TextStyle, Ui, UiBuilder, Vec2,
-    WidgetInfo, accesskit, pos2, vec2,
+    Modifiers, Panel, PointerButton, Popup, Rect, RichText, Sense, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo,
+    accesskit, pos2, vec2,
 };
-use zweidraehte_editor::Session;
+use zweidraehte_editor::{ProjectEditor, Session, error_message};
 
 use crate::connection::Interfaces;
-use crate::contents::{self, Section, Tab};
+use crate::contents::{self, Tab};
 use crate::icons::{self, Icon};
 use crate::layout::{Direction, Layout, PaneId, SPLITTER};
 use crate::navigation::{History, Item, Place, View};
+use crate::properties::{self, Change, Form, Section};
 use crate::table::RowAction;
 use crate::theme::{Palette, bold_family, strong};
 use crate::tree::{Node, TreeState, path_to};
-use crate::widgets::{icon_button, tab_button, tool_button};
+use crate::widgets::{icon_button, message_bar, tab_button, tool_button};
 
 // ================================================================================
 // One pane
@@ -46,11 +47,15 @@ impl Pane {
         let place = Place::start(view);
         let nodes = contents::tree(project, view);
 
-        // Every view starts with its first level open, which is enough to
-        // see how the project is laid out.
+        // Every view starts with its root open and one level more, which is
+        // enough to see how the project is laid out. What a search folder
+        // has found can be long, and is in the table as well.
         let mut tree = TreeState::default();
-        for node in View::ALL.into_iter().flat_map(|view| contents::tree(project, view)) {
-            tree.set_open(node.key.clone(), node.key != Item::NoSpace);
+        for root in View::ALL.into_iter().flat_map(|view| contents::tree(project, view)) {
+            for node in &root.children {
+                tree.set_open(node.key.clone(), root.key == Item::Project);
+            }
+            tree.set_open(root.key, true);
         }
 
         Self { nodes, tabs: contents::tabs(session, view, &place.item), tree, active_tab: 0, place }
@@ -98,19 +103,11 @@ impl Pane {
         row.map_or(&self.place.item, |entry| &entry.item)
     }
 
-    /// The way to the item from the top of the tree. The node for the
-    /// project stands beside the others and not above them, but is where
-    /// every way starts.
+    /// The way to the item from the top of the tree.
     fn path(&self) -> Vec<(Icon, String, Item)> {
-        let view = self.place.view;
-        let mut path = vec![(view.icon(), view.label().to_owned(), Item::Project)];
+        let nodes = path_to(&self.nodes, &self.place.item).unwrap_or_default();
 
-        if self.place.item != Item::Project {
-            let nodes = path_to(&self.nodes, &self.place.item).unwrap_or_default();
-            path.extend(nodes.into_iter().map(|node| (node.icon, node.label.clone(), node.key.clone())));
-        }
-
-        path
+        nodes.into_iter().map(|node| (node.icon, node.label.clone(), node.key.clone())).collect()
     }
 }
 
@@ -129,6 +126,11 @@ enum PaneAction {
 // The project
 // ================================================================================
 
+enum Message {
+    Notice(String),
+    Problem(String),
+}
+
 pub struct Workspace {
     session: Session,
     /// The revision of the project that the panes show.
@@ -142,6 +144,15 @@ pub struct Workspace {
 
     shows_properties: bool,
     section: Section,
+    form: Form,
+
+    /// What came of the last edit or save, until it is dismissed or the next
+    /// one is made.
+    message: Option<Message>,
+    /// The project was changed on disk while it has edits here, and the user
+    /// has not said yet which of them to keep.
+    is_changed_outside: bool,
+    had_focus: bool,
 
     /// The width of every tree, so that trees on top of each other line up.
     /// A narrow pane gives its tree less.
@@ -181,6 +192,10 @@ impl Workspace {
             history: History::default(),
             shows_properties: true,
             section: Section::Settings,
+            form: Form::default(),
+            message: None,
+            is_changed_outside: false,
+            had_focus: true,
             tree_width: 300.0,
         }
     }
@@ -199,6 +214,8 @@ impl Workspace {
 
     /// Take what other threads have read, and show the project as it is now.
     fn refresh(&mut self, ui: &Ui) {
+        self.look_for_outside_edits(ui);
+        self.session.editor_mut().poll_status();
         let has_news = self.session.poll_products();
 
         if self.session.is_loading_products() {
@@ -217,6 +234,92 @@ impl Workspace {
 
         for pane in self.panes.values_mut() {
             pane.refresh(&self.session);
+        }
+    }
+
+    // ================================================================================
+    // Editing
+    // ================================================================================
+
+    /// Whether there is anything to save, a half-typed text included.
+    pub fn has_unsaved_edits(&self) -> bool {
+        self.session.editor().has_unsaved_edits() || self.form.is_typing()
+    }
+
+    /// Make an edit of what is still being typed, before anything that
+    /// leaves the field or needs the whole project.
+    pub fn finish_typing(&mut self) {
+        if let Some((item, change)) = self.form.take() {
+            self.edit(&item, change);
+        }
+    }
+
+    fn edit(&mut self, item: &Item, change: Change) {
+        let result = properties::apply(&mut self.session, item, change);
+        self.message = result.err().map(Message::Problem);
+    }
+
+    /// Returns whether the project is saved now.
+    pub fn save(&mut self) -> bool {
+        self.finish_typing();
+
+        match self.session.save() {
+            Ok(()) => {
+                self.message = self.session.editor_mut().take_notice().map(Message::Notice);
+                true
+            }
+            Err(error) => {
+                self.message = Some(Message::Problem(format!("Not saved: {}", error_message(&error))));
+                false
+            }
+        }
+    }
+
+    fn undo(&mut self) {
+        self.finish_typing();
+
+        let result = self.session.editor_mut().undo();
+        self.message = result.err().map(|error| Message::Problem(error_message(&error)));
+    }
+
+    fn redo(&mut self) {
+        self.finish_typing();
+
+        let result = self.session.editor_mut().redo();
+        self.message = result.err().map(|error| Message::Problem(error_message(&error)));
+    }
+
+    /// Whoever edits the file in another program comes back to this window
+    /// afterwards, so that is when to look. An operation writes the file
+    /// itself, and keeps the project here up to date with it.
+    fn look_for_outside_edits(&mut self, ui: &Ui) {
+        let has_focus = ui.input(|input| input.focused);
+        let is_back = has_focus && !self.had_focus;
+        self.had_focus = has_focus;
+
+        if !is_back || self.session.running().is_some() || !self.session.editor().saved_source_changed() {
+            return;
+        }
+
+        if self.has_unsaved_edits() {
+            self.is_changed_outside = true;
+        } else {
+            self.reload();
+        }
+    }
+
+    /// Show the project as it is on disk, without the edits made here.
+    fn reload(&mut self) {
+        match ProjectEditor::open(self.session.editor().path()) {
+            Ok(fresh) => {
+                self.session.editor_mut().replace(fresh);
+                self.is_changed_outside = false;
+                self.message = Some(Message::Notice("The project was changed on disk and is read again.".into()));
+            }
+            Err(error) => {
+                let reason = error_message(&error);
+                self.message = Some(Message::Problem(format!("The project on disk cannot be read: {reason}")));
+            }
         }
     }
 
@@ -309,9 +412,10 @@ impl Workspace {
         }
 
         let view = match item {
-            Item::Range(_) | Item::Net(_) => View::GroupAddresses,
+            Item::Range(_) | Item::Net(_) | Item::Unlinked => View::GroupAddresses,
             Item::Space(_) | Item::NoSpace => View::Buildings,
-            Item::Project | Item::Area(_) | Item::Segment(_) | Item::Device(_) => View::Topology,
+            // The search folders are in whichever view they were opened from.
+            Item::Project | Item::SearchFolders | Item::Area(_) | Item::Segment(_) | Item::Device(_) => View::Topology,
         };
         self.go_to(pane, Place { view, item });
     }
@@ -327,6 +431,7 @@ impl Workspace {
         let bar = Frame::new().fill(palette.panel).inner_margin(Margin::symmetric(8, 6));
 
         Panel::top("toolbar").frame(bar).show(ui, |ui| self.show_toolbar(ui, interfaces));
+        self.show_messages(ui);
 
         let mut shows_properties = self.shows_properties;
         Panel::right("properties")
@@ -359,16 +464,43 @@ impl Workspace {
         if forward {
             self.go_forward();
         }
+
+        // A text field has an undo of its own.
+        let is_typing = ui.egui_wants_keyboard_input();
+        let (save, redo, undo) = ui.input_mut(|input| {
+            let save = input.consume_key(Modifiers::COMMAND, Key::S);
+            let redo = !is_typing
+                && (input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                    || input.consume_key(Modifiers::COMMAND, Key::Y));
+            let undo = !is_typing && input.consume_key(Modifiers::COMMAND, Key::Z);
+
+            (save, redo, undo)
+        });
+
+        if save && self.has_unsaved_edits() {
+            self.save();
+        }
+
+        if redo {
+            self.redo();
+        }
+
+        if undo {
+            self.undo();
+        }
     }
 
     fn show_toolbar(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) {
         ui.with_layout(Arrangement::right_to_left(Align::Center), |ui| {
             if tool_button(ui, self.shows_properties, icons::PROPERTIES, "Properties").clicked() {
+                self.finish_typing();
                 self.shows_properties = !self.shows_properties;
             }
 
             interfaces.show_selector(ui, &mut self.session);
             self.show_split_menu(ui);
+            ui.separator();
+            self.show_edit_buttons(ui);
 
             // The way to the item gets what the buttons leave, and is cut
             // off there.
@@ -384,6 +516,59 @@ impl Workspace {
                 self.show_path(ui);
             });
         });
+    }
+
+    /// Save, redo and undo, from the right.
+    fn show_edit_buttons(&mut self, ui: &mut Ui) {
+        if icon_button(ui, self.has_unsaved_edits(), icons::SAVE, "Save").clicked() {
+            self.save();
+        }
+
+        let editor = self.session.editor();
+        let redo = editor.redo_label().map(|label| format!("Redo: {label}"));
+        let undo = editor.undo_label().map(|label| format!("Undo: {label}"));
+
+        if icon_button(ui, redo.is_some(), icons::REDO, redo.as_deref().unwrap_or("Redo")).clicked() {
+            self.redo();
+        }
+
+        if icon_button(ui, undo.is_some(), icons::UNDO, undo.as_deref().unwrap_or("Undo")).clicked() {
+            self.undo();
+        }
+    }
+
+    fn show_messages(&mut self, ui: &mut Ui) {
+        let palette = Palette::from_ui(ui);
+        let frame = Frame::new().fill(palette.panel).inner_margin(Margin::symmetric(8, 6));
+
+        if self.is_changed_outside {
+            Panel::top("changed outside").frame(frame).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(palette.warning, icons::PROBLEM);
+                    ui.label("The project was changed on disk, and has unsaved edits here.");
+
+                    if ui.button(format!("{}  Read it again and drop the edits", icons::RELOAD)).clicked() {
+                        self.reload();
+                    }
+
+                    // A save still refuses to overwrite what is on disk.
+                    if ui.button("Keep the edits").clicked() {
+                        self.is_changed_outside = false;
+                    }
+                });
+            });
+        }
+
+        let (icon, colour, text) = match &self.message {
+            Some(Message::Problem(text)) => (icons::PROBLEM, palette.error, text),
+            Some(Message::Notice(text)) => (icons::INFORMATION, palette.text, text),
+            None => return,
+        };
+        let is_dismissed = message_bar(ui, "message", icon, colour, text);
+
+        if is_dismissed {
+            self.message = None;
+        }
     }
 
     fn show_split_menu(&mut self, ui: &mut Ui) {
@@ -452,8 +637,7 @@ impl Workspace {
 
     fn show_properties(&mut self, ui: &mut Ui) {
         let palette = Palette::from_ui(ui);
-        let subject = self.panes[&self.focused].subject();
-        let properties = contents::properties(&self.session, subject);
+        let subject = self.panes[&self.focused].subject().clone();
 
         ui.spacing_mut().item_spacing.y = 0.0;
         bar(ui, palette.panel, |ui| {
@@ -462,26 +646,14 @@ impl Workspace {
         });
         self.show_sections(ui);
 
-        let Some(properties) = properties else { return };
+        let changes = Frame::new()
+            .inner_margin(12)
+            .show(ui, |ui| self.form.show(ui, &self.session, &subject, self.section))
+            .inner;
 
-        Frame::new().inner_margin(12).show(ui, |ui| {
-            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-
-                if self.section == Section::Settings {
-                    show_field(ui, "Name", &properties.title);
-                }
-
-                let fields = properties.fields.iter().filter(|(section, ..)| *section == self.section);
-                for (_, label, value) in fields.clone() {
-                    show_field(ui, label, value);
-                }
-
-                if self.section != Section::Settings && fields.count() == 0 {
-                    ui.weak(if self.section == Section::Comment { "No comment." } else { "Nothing more to say." });
-                }
-            });
-        });
+        for (item, change) in changes {
+            self.edit(&item, change);
+        }
     }
 
     /// The tabs of the properties: an icon with its name below.
@@ -603,24 +775,6 @@ impl Workspace {
 
         from_tree.or(from_table)
     }
-}
-
-/// A property with its name above. It has the frame of an input field.
-///
-/// TODO: These become input fields with the editing.
-fn show_field(ui: &mut Ui, name: &str, value: &str) {
-    let palette = Palette::from_ui(ui);
-    ui.label(strong(name));
-
-    Frame::new().fill(palette.surface).stroke(palette.border_stroke()).inner_margin(Margin::symmetric(8, 4)).show(
-        ui,
-        |ui| {
-            ui.set_width(ui.available_width());
-            // The one place with text worth copying.
-            ui.add(Label::new(value).wrap().selectable(true));
-        },
-    );
-    ui.add_space(8.0);
 }
 
 /// Draw `contents` into `area`, cut off at its edges.

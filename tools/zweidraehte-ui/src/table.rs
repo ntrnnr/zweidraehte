@@ -256,7 +256,8 @@ impl<K: Clone + PartialEq> Table<K> {
         ui.memory_mut(|memory| memory.set_focus_lock_filter(focus, arrows));
 
         let current = self.position_of_selected(shown)?;
-        let pressed = |key| ui.input(|input| input.key_pressed(key));
+        // With Alt or Ctrl a key means something else.
+        let pressed = |key| ui.input(|input| input.modifiers.is_none() && input.key_pressed(key));
 
         if pressed(Key::Enter) {
             return Some((shown[current], true));

@@ -156,7 +156,8 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
         let current = selected_row?;
         let node = rows[current].node;
         let is_open = self.open.contains(&node.key);
-        let pressed = |key| ui.input(|input| input.key_pressed(key));
+        // With Alt or Ctrl a key means something else.
+        let pressed = |key| ui.input(|input| input.modifiers.is_none() && input.key_pressed(key));
 
         let target = if pressed(Key::ArrowDown) {
             Some(current + 1)

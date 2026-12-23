@@ -8,9 +8,9 @@ use std::thread;
 use eframe::egui::color_picker::{Alpha, color_picker_color32};
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{
-    Align, Align2, Button, Color32, Context, CornerRadius, FontId, Frame, Label, Layout, Margin, Panel,
-    PopupCloseBehavior, RichText, Sense, Stroke, StrokeKind, ThemePreference, Ui, UiBuilder, WidgetInfo, accesskit,
-    vec2,
+    Align, Align2, Button, Color32, Context, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Modal, Panel,
+    PopupCloseBehavior, RichText, Sense, Stroke, StrokeKind, ThemePreference, Ui, UiBuilder, ViewportCommand,
+    WidgetInfo, accesskit, vec2,
 };
 use eframe::{Storage, get_value, set_value};
 use rfd::AsyncFileDialog;
@@ -19,7 +19,7 @@ use zweidraehte_editor::{ProjectEditor, Session, SessionSettings, error_message}
 use crate::connection::Interfaces;
 use crate::home::{self, HomeAction, RecentProject, RecentProjects, project_name};
 use crate::theme::{COLOURS, DEFAULT_COLOUR, Palette, bold_family, strong};
-use crate::widgets::icon_button;
+use crate::widgets::{icon_button, message_bar};
 use crate::workspace::Workspace;
 use crate::{icons, theme};
 
@@ -35,6 +35,19 @@ enum Page {
     Project(usize),
 }
 
+/// What is to be closed once the user has decided about unsaved edits.
+#[derive(Debug, Clone, Copy)]
+enum Closing {
+    Project(usize),
+    Window,
+}
+
+enum Answer {
+    Save,
+    Drop,
+    Cancel,
+}
+
 pub struct App {
     page: Page,
     projects: Vec<Workspace>,
@@ -47,6 +60,9 @@ pub struct App {
     picked: Option<Receiver<Option<PathBuf>>>,
     /// Why the last project could not be opened.
     problem: Option<String>,
+    closing: Option<Closing>,
+    /// The user has decided, so the window closes the next time.
+    may_quit: bool,
 }
 
 impl App {
@@ -67,6 +83,8 @@ impl App {
             interfaces: Interfaces::default(),
             picked: None,
             problem: None,
+            closing: None,
+            may_quit: false,
         }
     }
 
@@ -110,8 +128,88 @@ impl App {
         self.problem.as_deref()
     }
 
-    /// TODO: Ask first where there are unsaved edits or running operations.
-    /// Neither can come up before the window edits and programs.
+    /// Close a project, or ask what becomes of its edits first.
+    ///
+    /// TODO: Running operations need a question too, once there are any.
+    fn ask_to_close(&mut self, index: usize) {
+        if self.projects[index].has_unsaved_edits() {
+            self.page = Page::Project(index);
+            self.closing = Some(Closing::Project(index));
+        } else {
+            self.close(index);
+        }
+    }
+
+    /// Hold the window open while a project has unsaved edits, and ask.
+    fn guard_window(&mut self, context: &Context) {
+        let is_closing = context.input(|input| input.viewport().close_requested());
+
+        if is_closing && !self.may_quit && self.projects.iter().any(Workspace::has_unsaved_edits) {
+            context.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.closing = Some(Closing::Window);
+        }
+    }
+
+    fn show_closing_question(&mut self, ui: &Ui) {
+        let Some(closing) = self.closing else { return };
+
+        let unsaved: Vec<usize> = match closing {
+            Closing::Project(index) => vec![index],
+            Closing::Window => (0..self.projects.len()).filter(|i| self.projects[*i].has_unsaved_edits()).collect(),
+        };
+        let names: Vec<String> =
+            unsaved.iter().map(|index| project_name(self.projects[*index].session().editor().path())).collect();
+
+        let mut answer = None;
+        let modal = Modal::new(Id::unique("closing")).show(ui.ctx(), |ui| {
+            ui.set_max_width(420.0);
+            ui.label(strong(format!("Save the edits in {}?", names.join(", "))));
+            ui.add_space(12.0);
+
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    answer = Some(Answer::Save);
+                }
+
+                if ui.button("Do not save").clicked() {
+                    answer = Some(Answer::Drop);
+                }
+
+                if ui.button("Cancel").clicked() {
+                    answer = Some(Answer::Cancel);
+                }
+            });
+        });
+
+        // A click beside the question, or Escape, is a no.
+        let answer = answer.or(modal.should_close().then_some(Answer::Cancel));
+        let Some(answer) = answer else { return };
+        self.closing = None;
+
+        // A project that cannot be saved stays open and says why.
+        let may_close = match answer {
+            Answer::Save => {
+                let failed = unsaved.iter().copied().find(|index| !self.projects[*index].save());
+                if let Some(index) = failed {
+                    self.page = Page::Project(index);
+                }
+
+                failed.is_none()
+            }
+            Answer::Drop => true,
+            Answer::Cancel => false,
+        };
+
+        match closing {
+            Closing::Project(index) if may_close => self.close(index),
+            Closing::Window if may_close => {
+                self.may_quit = true;
+                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+            }
+            _ => {}
+        }
+    }
+
     fn close(&mut self, index: usize) {
         self.projects.remove(index);
 
@@ -167,6 +265,8 @@ impl App {
     pub fn show(&mut self, ui: &mut Ui) {
         self.take_files(&ui.ctx().clone());
         self.interfaces.poll(ui);
+        self.guard_window(&ui.ctx().clone());
+        self.show_closing_question(ui);
 
         let palette = Palette::from_ui(ui);
         let bar = Frame::new().fill(palette.title).inner_margin(Margin { left: 8, right: 8, top: 6, bottom: 0 });
@@ -199,21 +299,8 @@ impl App {
     fn show_problem(&mut self, ui: &mut Ui) {
         let palette = Palette::from_ui(ui);
         let Some(problem) = &self.problem else { return };
-        let mut is_dismissed = false;
 
-        let bar = Frame::new().fill(palette.panel).inner_margin(8);
-        Panel::top("problem").frame(bar).show(ui, |ui| {
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                is_dismissed = icon_button(ui, true, icons::CLOSE, "Dismiss").clicked();
-
-                ui.with_layout(Layout::left_to_right(Align::Min).with_main_wrap(true), |ui| {
-                    ui.label(RichText::new(icons::PROBLEM).color(palette.error));
-                    ui.label(RichText::new(problem).color(palette.error));
-                });
-            });
-        });
-
-        if is_dismissed {
+        if message_bar(ui, "problem", icons::PROBLEM, palette.error, problem) {
             self.problem = None;
         }
     }
@@ -238,8 +325,13 @@ impl App {
                 for (index, project) in self.projects.iter().enumerate() {
                     let name = project_name(project.session().editor().path());
                     let is_active = self.page == Page::Project(index);
+                    let summary = if project.has_unsaved_edits() {
+                        format!("Unsaved edits · {}", project.summary())
+                    } else {
+                        project.summary()
+                    };
 
-                    match window_tab(ui, is_active, icons::PROJECT.glyph, &name, Some(project.summary())) {
+                    match window_tab(ui, is_active, icons::PROJECT.glyph, &name, Some(summary)) {
                         Some(TabClick::Show) => self.page = Page::Project(index),
                         Some(TabClick::Close) => to_close = Some(index),
                         None => {}
@@ -247,7 +339,7 @@ impl App {
                 }
 
                 if let Some(index) = to_close {
-                    self.close(index);
+                    self.ask_to_close(index);
                 }
             });
         });

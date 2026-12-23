@@ -1,11 +1,11 @@
 //! Small pieces that more than one part of the window uses.
 
 use eframe::egui::{
-    Align2, Button, CornerRadius, FontId, Pos2, Rect, Response, RichText, Sense, StrokeKind, TextStyle, TextWrapMode,
-    Ui, WidgetInfo, WidgetText, accesskit, pos2, vec2,
+    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Panel, Pos2, Rect, Response, RichText, Sense,
+    StrokeKind, TextStyle, TextWrapMode, Ui, WidgetInfo, WidgetText, accesskit, pos2, vec2,
 };
 
-use crate::icons::Icon;
+use crate::icons::{self, Icon};
 use crate::theme::Palette;
 
 /// A button of one icon. Its name is what the pointer and a screen reader
@@ -24,6 +24,29 @@ pub fn tool_button(ui: &mut Ui, is_on: bool, icon: &str, text: &str) -> Response
 
     response.widget_info(|| WidgetInfo::selected(accesskit::Role::Button, true, is_on, text));
     response
+}
+
+/// A line across the window that says something until it is dismissed.
+/// Returns whether that was just done.
+pub fn message_bar(ui: &mut Ui, id: &str, icon: &str, colour: Color32, text: &str) -> bool {
+    let palette = Palette::from_ui(ui);
+    let frame = Frame::new().fill(palette.panel).inner_margin(8);
+
+    let shown = Panel::top(id.to_owned()).frame(frame).show(ui, |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            let is_dismissed = icon_button(ui, true, icons::CLOSE, "Dismiss").clicked();
+
+            ui.with_layout(Layout::left_to_right(Align::Min).with_main_wrap(true), |ui| {
+                ui.label(RichText::new(icon).color(colour));
+                ui.label(RichText::new(text).color(colour));
+            });
+
+            is_dismissed
+        })
+        .inner
+    });
+
+    shown.inner
 }
 
 /// A number on a grey ground, with its right edge at `right`. Returns where
