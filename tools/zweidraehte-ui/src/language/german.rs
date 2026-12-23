@@ -187,6 +187,11 @@ pub const TEXTS: Texts = Texts {
     is_gone: "Das ist nicht mehr im Projekt.",
     no_group: "Hauptgruppen gehen von 0 bis 31, Mittelgruppen von 0 bis 7.",
 
+    // Data types
+    search_data_type: "Suchen, oder eine Nummer wie 1.001 eingeben",
+    of_linked_objects: "Von den verknüpften Objekten",
+    no_data_types: "Es gibt keine Stammdaten mit einer Liste der Typen. Gib eine Nummer wie 1.001 ein.",
+
     // The expert mode
     expert_mode: "Expertenmodus",
     expert_help: "Für den Blick in die Werkzeuge selbst: was ein Download schreiben würde, und wie.",
@@ -235,6 +240,7 @@ pub const TEXTS: Texts = Texts {
 
     // With something in them
     added_named: |name| format!("{name} hinzugefügt"),
+    unknown_data_type: |id| format!("{id} verwenden, obwohl es nicht in der Liste ist"),
     exists_already: |name| format!("{name} gibt es schon"),
     delete_device: |name| {
         format!(

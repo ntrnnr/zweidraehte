@@ -259,6 +259,11 @@ pub struct Texts {
     pub is_gone: &'static str,
     pub no_group: &'static str,
 
+    // Data types
+    pub search_data_type: &'static str,
+    pub of_linked_objects: &'static str,
+    pub no_data_types: &'static str,
+
     // The expert mode
     pub expert_mode: &'static str,
     pub expert_help: &'static str,
@@ -307,6 +312,7 @@ pub struct Texts {
 
     // With something in them
     pub added_named: fn(&str) -> String,
+    pub unknown_data_type: fn(&str) -> String,
     pub exists_already: fn(&str) -> String,
     pub delete_device: fn(&str) -> String,
     /// The segment and its coupler.

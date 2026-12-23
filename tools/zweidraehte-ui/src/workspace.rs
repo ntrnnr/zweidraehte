@@ -268,6 +268,7 @@ impl Workspace {
     pub fn new(mut session: Session) -> Self {
         session.settings_mut().language = Some(language().product_tag().to_owned());
         session.load_product_labels();
+        session.load_datapoint_types();
         let project = session.editor().project();
 
         // A project without rooms has nothing to show under buildings yet.
@@ -556,7 +557,7 @@ impl Workspace {
     fn show_dialog(&mut self, ui: &mut Ui) {
         match self.dialog.take() {
             Some(Dialog::Add(pane, mut form)) => {
-                let answer = form.show(ui);
+                let answer = form.show(ui, self.session.datapoint_types());
                 let added = match answer {
                     Some(Answer::Add | Answer::AddAndContinue) => form.apply(&mut self.session),
                     Some(Answer::Cancel) => return,

@@ -105,6 +105,8 @@ fn window_after<'a>(theme: Theme, project: Option<&Project>, prepare: impl FnOnc
     let context = egui::Context::default();
     let mut app = App::new(&context, None, Language::English);
     if let Some(project) = project {
+        // Only there where a test has written it.
+        app.look_up_types_in(vec![project.path.with_file_name("types.xml")]);
         app.open(&project.path);
         assert_eq!(app.problem(), None);
     }
@@ -1180,6 +1182,85 @@ fn keys_are_shown_only_when_asked_for() {
     harness.get_by_role_and_label(Role::CheckBox, "Show keys").click();
     harness.run();
     assert!(has_row(&harness, "00 01 A5 A5"));
+}
+
+// ================================================================================
+// Data types
+// ================================================================================
+
+const TYPES: &str = r#"<KNX xmlns="http://knx.org/xml/project/23"><MasterData Id="MD-1" Version="1"><DatapointTypes>
+  <DatapointType Id="DPT-1" Number="1" Text="1-bit"><DatapointSubtypes>
+    <DatapointSubtype Id="DPST-1-1" Number="1" Name="DPT_Switch" Text="switch"/>
+    <DatapointSubtype Id="DPST-1-8" Number="8" Name="DPT_UpDown" Text="up/down"/>
+  </DatapointSubtypes></DatapointType>
+  <DatapointType Id="DPT-9" Number="9" Text="2-byte float value"><DatapointSubtypes>
+    <DatapointSubtype Id="DPST-9-1" Number="1" Name="DPT_Value_Temp" Text="temperature"/>
+  </DatapointSubtypes></DatapointType>
+</DatapointTypes></MasterData></KNX>"#;
+
+/// The house where the names of data types are known.
+fn house_with_types() -> Project {
+    let project = house(0);
+    fs::write(project.path.with_file_name("types.xml"), TYPES).expect("a new file can be written");
+
+    project
+}
+
+/// Draw until the other threads have read what they read.
+fn wait_for_types(harness: &mut Harness<'_, App>) {
+    let end = Instant::now() + Duration::from_secs(10);
+
+    while harness.state_mut().session_mut().datapoint_types().is_none() {
+        assert!(Instant::now() < end, "the types are not read");
+        thread::sleep(Duration::from_millis(5));
+        harness.step();
+    }
+    harness.run();
+}
+
+fn data_type_of(harness: &mut Harness<'_, App>, net: &str) -> Option<String> {
+    harness.state_mut().editor_mut().project().nets[net].dpt.clone()
+}
+
+/// Open the net of `row`, and the list of data types in its properties.
+fn open_data_types(harness: &mut Harness<'_, App>, row: &str) {
+    harness.get_by_role_and_label(Role::Row, row).click();
+    harness.run();
+    harness.get_by_role_and_label(Role::ComboBox, "Data type").click();
+    harness.run();
+}
+
+#[test]
+fn a_data_type_is_found_by_its_name() {
+    let project = house_with_types();
+    let mut harness = window(Theme::Light, Some(&project));
+    wait_for_types(&mut harness);
+
+    open_data_types(&mut harness, "2/1/10 Blind 0");
+    harness.get_by_role_and_label(Role::ListBoxOption, "9.001 temperature");
+    harness.event(egui::Event::Text("updown".into()));
+    harness.run();
+    assert!(harness.query_by_role_and_label(Role::ListBoxOption, "9.001 temperature").is_none());
+
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert_eq!(data_type_of(&mut harness, "blind").as_deref(), Some("1.008"));
+    assert!(harness.query_by_role(Role::ListBoxOption).is_none(), "the list closes");
+    harness.get_by_role_and_label(Role::Row, "2/1/10 Blind 1.008 up/down 1 bit 0");
+}
+
+#[test]
+fn a_data_type_can_be_one_that_nobody_knows() {
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+
+    open_data_types(&mut harness, "2/1/10 Blind 0");
+    harness.event(egui::Event::Text("60001.12".into()));
+    harness.run();
+    harness.get_by_role_and_label(Role::ListBoxOption, "Use 60001.012, which is not in the list").click();
+    harness.run();
+
+    assert_eq!(data_type_of(&mut harness, "blind").as_deref(), Some("60001.012"));
 }
 
 /// Draws real pictures, and leaves them in the directory named by

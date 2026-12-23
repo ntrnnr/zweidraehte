@@ -58,6 +58,8 @@ pub struct App {
     /// The file dialog while it is open. It runs beside the window, which
     /// goes on drawing.
     picked: Option<Receiver<Option<PathBuf>>>,
+    /// Master Data to look up datapoint types in.
+    datapoint_types: Vec<PathBuf>,
     /// Why the last project could not be opened.
     problem: Option<String>,
     closing: Option<Closing>,
@@ -81,10 +83,17 @@ impl App {
             recent: storage.and_then(|storage| get_value(storage, RECENT_PROJECTS)).unwrap_or_default(),
             interfaces: Interfaces::default(),
             picked: None,
+            datapoint_types: Vec::new(),
             problem: None,
             closing: None,
             may_quit: false,
         }
+    }
+
+    /// Know the datapoint types of `documents` in every project opened from
+    /// now on, besides those of its own packages.
+    pub fn look_up_types_in(&mut self, documents: Vec<PathBuf>) {
+        self.datapoint_types = documents;
     }
 
     pub fn save(&self, storage: &mut dyn Storage) {
@@ -117,7 +126,8 @@ impl App {
         };
 
         self.recent.remember(RecentProject { devices: editor.project().devices.len(), path });
-        self.projects.push(Workspace::new(Session::new(editor, SessionSettings::default())));
+        let settings = SessionSettings { datapoint_types: self.datapoint_types.clone(), ..SessionSettings::default() };
+        self.projects.push(Workspace::new(Session::new(editor, settings)));
         self.page = Page::Project(self.projects.len() - 1);
     }
 
@@ -129,8 +139,13 @@ impl App {
 
     /// The project opened last.
     #[cfg(test)]
+    pub fn session_mut(&mut self) -> &mut Session {
+        self.projects.last_mut().expect("a project is open").session_mut()
+    }
+
+    #[cfg(test)]
     pub fn editor_mut(&mut self) -> &mut ProjectEditor {
-        self.projects.last_mut().expect("a project is open").session_mut().editor_mut()
+        self.session_mut().editor_mut()
     }
 
     /// Close a project, or ask what becomes of its edits first.

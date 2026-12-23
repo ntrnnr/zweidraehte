@@ -16,9 +16,10 @@ use zweidraehte_project::{
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::contents::{
-    addresses_of, data_type_label, device_node, linked_nets, medium_label, name_or, place_of, priority_label,
+    addresses_of, device_node, linked_data_types, linked_nets, medium_label, name_or, place_of, priority_label,
     security_label, space_kind_label,
 };
+use crate::data_types::{self, DataTypePicker};
 use crate::language::texts;
 use crate::navigation::Item;
 use crate::theme::{Palette, strong};
@@ -50,7 +51,6 @@ pub enum TextField {
     Description,
     Comment,
     Address,
-    DataType,
     SerialNumber,
     Language,
     /// All the addresses an object is linked with, the sending one first.
@@ -69,6 +69,7 @@ pub enum Change {
     Text(TextField, String),
     SpaceKind(SpaceKind),
     Room(Option<SpaceId>),
+    DataType(Option<String>),
     Security(NetSecurityPolicy),
     DataSecure(bool),
     Flag(ObjectFlag, bool),
@@ -100,6 +101,11 @@ enum Value {
     Choice {
         options: Vec<(String, Change)>,
         chosen: String,
+    },
+    DataType {
+        chosen: Option<String>,
+        /// The types that the linked objects have.
+        suggested: Vec<String>,
     },
     /// Things that are each on or off, with what switching one does.
     Switches(Vec<(&'static str, bool, Change)>),
@@ -231,12 +237,10 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
 
             new.name(&net.labels, id.as_str())
                 .text(texts().address, TextField::Address, net.address.to_string(), "")
-                .text(
-                    texts().data_type,
-                    TextField::DataType,
-                    net.dpt.as_deref().unwrap_or_default(),
-                    texts().not_chosen,
-                )
+                .push(Settings, texts().data_type, Value::DataType {
+                    chosen: net.dpt.clone(),
+                    suggested: linked_data_types(session, id),
+                })
                 .choice(texts().security, policies.into(), security_label(net.security))
                 .description_and_comment(&net.labels)
                 .shown(Information, texts().identifier, id.as_str())
@@ -338,7 +342,11 @@ fn object_properties(session: &Session, id: &ProjectDeviceId, number: u16) -> Op
         new.push(Settings, texts().flags, Value::Switches(flags.into()))
             .choice(texts().priority, priorities.into(), priority_label(&object.priority))
             .shown(Information, texts().device, device_node(device).label)
-            .shown(Information, texts().data_type, data_type_label(&object.dpt))
+            .shown(
+                Information,
+                texts().data_type,
+                data_types::label(session.datapoint_types(), &data_types::id_of_product(&object.dpt)),
+            )
             .shown(Information, texts().length, &object.size),
     )
 }
@@ -446,6 +454,11 @@ pub fn apply(session: &mut Session, item: &Item, change: Change) -> core::result
             Item::Device(id) => editor.edit_project((texts().moved_named)(id.as_str()), |project| {
                 project.render_device_location_update(std::slice::from_ref(id), room.as_ref())
             }),
+            _ => Ok(()),
+        },
+
+        Change::DataType(data_type) => match item {
+            Item::Net(id) => edit_net(editor, id, |net| net.dpt = data_type),
             _ => Ok(()),
         },
 
@@ -598,7 +611,6 @@ fn edit_text(editor: &mut ProjectEditor, item: &Item, field: TextField, text: &s
         Item::Range(range) => editor.edit_project((texts().renamed_named)(&range.to_string()), |project| {
             project.render_group_range_update(*range, given.as_deref())
         }),
-        Item::Net(id) if field == TextField::DataType => edit_net(editor, id, |net| net.dpt = given),
         Item::Net(id) => edit_net(editor, id, |net| relabel(&mut net.labels)),
 
         Item::Device(id) => {
@@ -624,6 +636,7 @@ fn edit_text(editor: &mut ProjectEditor, item: &Item, field: TextField, text: &s
 #[derive(Default)]
 pub struct Form {
     typed: Option<(Item, TextField, String)>,
+    data_type: DataTypePicker,
 }
 
 impl Form {
@@ -665,6 +678,11 @@ impl Form {
                     Value::Choice { options, chosen } => {
                         let edited = show_choice(ui, property.label, options, &chosen, label.id);
                         changes.extend(edited.map(|change| (item.clone(), change)));
+                    }
+                    Value::DataType { chosen, suggested } => {
+                        let types = session.datapoint_types();
+                        let edited = self.data_type.show(ui, label.id, types, &suggested, chosen.as_deref());
+                        changes.extend(edited.map(|data_type| (item.clone(), Change::DataType(data_type))));
                     }
                     Value::Switches(switches) => {
                         for (label, on, change) in switches {

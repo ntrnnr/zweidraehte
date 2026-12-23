@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use zweidraehte_editor::product::ComObjectRow;
 use zweidraehte_editor::{Session, dpt_bits};
-use zweidraehte_ets_files::runtime::{ProductDptReference, ProductDptReferences};
 use zweidraehte_project::{
     AuthoredProject, BuildingSpace, GroupRange, Labels, Medium, MembershipRole, Net, NetId, NetSecurityPolicy,
     ProjectDevice, ProjectDeviceId, SegmentRef, SpaceId, SpaceKind, TopologyArea, TopologyLine, format_serial,
@@ -16,6 +15,7 @@ use zweidraehte_project::{
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::columns::Column;
+use crate::data_types;
 use crate::expert::{Aspect, PlanView};
 use crate::home::project_name;
 use crate::icons::{self, Icon};
@@ -330,7 +330,7 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
         Item::Project => match view {
             View::Buildings => vec![device_tab(session, |_| true), space_tab(project.building_tree())],
             View::Topology => vec![device_tab(session, |_| true), line_tab(project, |_| true)],
-            View::GroupAddresses => vec![net_tab(project, |_| true)],
+            View::GroupAddresses => vec![net_tab(session, |_| true)],
         },
 
         Item::Space(id) => {
@@ -343,7 +343,7 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
         Item::SearchFolders => vec![search_folder_tab(project, view)],
         Item::Unlinked => {
             let unlinked: BTreeSet<&NetId> = unlinked_nets(project).collect();
-            vec![net_tab(project, |net| unlinked.contains(&net.id))]
+            vec![net_tab(session, |net| unlinked.contains(&net.id))]
         }
         Item::NoSpace => vec![device_tab(session, |device| device.location.is_none())],
 
@@ -356,7 +356,7 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
         }
         Item::Segment(at) => vec![device_tab(session, |device| device.segment_ref() == *at)],
 
-        Item::Range(range) => vec![net_tab(project, |net| {
+        Item::Range(range) => vec![net_tab(session, |net| {
             let of_net = range_of(net.address);
             of_net == *range || (range.middle().is_none() && of_net.main() == range.main())
         })],
@@ -631,13 +631,14 @@ fn segment_tab(project: &AuthoredProject, line: SegmentRef) -> Tab {
     }
 }
 
-fn net_tab(project: &AuthoredProject, is_shown: impl Fn(&Net) -> bool) -> Tab {
+fn net_tab(session: &Session, is_shown: impl Fn(&Net) -> bool) -> Tab {
+    let project = session.editor().project();
     let columns = vec![
         Column::of_icons(),
         Column::headed_by("security", texts().data_secure, icons::SECURITY),
         Column::new("address", texts().address, 80.0),
         Column::new("name", texts().name, 280.0),
-        Column::new("data_type", texts().data_type, 90.0),
+        Column::new("data_type", texts().data_type, 150.0),
         Column::new("length", texts().length, 70.0),
         Column::new("objects", texts().objects, 70.0),
         Column::new("description", texts().description, 160.0),
@@ -667,7 +668,7 @@ fn net_tab(project: &AuthoredProject, is_shown: impl Fn(&Net) -> bool) -> Tab {
                     Cell::icon(is_secured(project, net).then_some(icons::SECURED)),
                     group_address_cell(net.address),
                     Cell::text(name_or(&net.labels, net.id.as_str())),
-                    Cell::text(net.dpt.as_deref().unwrap_or_default()),
+                    data_types::cell(session.datapoint_types(), net.dpt.as_deref().unwrap_or_default()),
                     length_cell(net),
                     Cell::numbered(linked, linked.to_string()),
                     Cell::text(net.labels.description.as_deref().unwrap_or_default()),
@@ -724,14 +725,28 @@ pub fn addresses_of(nets: &[&Net]) -> String {
     nets.iter().map(|net| net.address.to_string()).collect::<Vec<_>>().join(", ")
 }
 
-/// How a project spells the data type that a product gives an object:
-/// `1.001` for `DPST-1-1`.
-pub fn data_type_label(product: &str) -> String {
-    match ProductDptReferences::parse(product).map(|references| references.preferred()) {
-        Some(ProductDptReference { main, subtype: Some(subtype) }) => format!("{main}.{subtype:03}"),
-        Some(ProductDptReference { main, subtype: None }) => format!("{main}.*"),
-        None => product.to_owned(),
-    }
+/// The data types of the objects linked with `net`, as far as their products
+/// are loaded and name any.
+pub fn linked_data_types(session: &Session, net: &NetId) -> Vec<String> {
+    let linked = |device: &ProjectDevice, number: u16| {
+        let object = device.objects.get(&number);
+        object.is_some_and(|object| object.memberships.iter().any(|membership| membership.net == *net))
+    };
+
+    let types: BTreeSet<String> = session
+        .editor()
+        .project()
+        .devices
+        .values()
+        .filter_map(|device| Some((device, session.editor().device(&device.id)?)))
+        .flat_map(|(device, product)| {
+            product.view().com_object_rows.iter().filter(|object| linked(device, object.number))
+        })
+        .map(|object| data_types::id_of_product(&object.dpt))
+        .collect();
+
+    // One with a main type alone cannot be given to a net.
+    types.into_iter().filter(|id| id.contains('.') && !id.ends_with(".*")).collect()
 }
 
 /// The group objects of `device`. What they are called and what they do is
@@ -755,7 +770,7 @@ fn object_tab(session: &Session, device: &ProjectDevice) -> Tab {
         Column::headed_by("transmit", texts().transmit, transmit),
         Column::headed_by("update", texts().update, update),
         Column::headed_by("read_on_init", texts().read_on_init, read_on_init).on_demand(),
-        Column::new("data_type", texts().data_type, 90.0),
+        Column::new("data_type", texts().data_type, 150.0),
         Column::new("priority", texts().priority, 90.0),
     ];
 
@@ -806,7 +821,10 @@ fn object_tab(session: &Session, device: &ProjectDevice) -> Tab {
                     flag(|object| object.flag_t).changed(own.transmit.is_some()),
                     flag(|object| object.flag_u).changed(own.update.is_some()),
                     flag(|object| object.flag_i).changed(own.read_on_init.is_some()),
-                    text(|object| data_type_label(&object.dpt)),
+                    object.map_or_else(
+                        || Cell::text(""),
+                        |object| data_types::cell(session.datapoint_types(), &data_types::id_of_product(&object.dpt)),
+                    ),
                     text(|object| priority_label(&object.priority).to_owned()).changed(own.priority.is_some()),
                 ],
             }

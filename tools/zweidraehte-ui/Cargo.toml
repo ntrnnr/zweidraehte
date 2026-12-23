@@ -20,7 +20,7 @@ sys-locale = "0.3.2"
 zweidraehte-client = { version = "0.1.0", path = "../../crates/zweidraehte-client" }
 zweidraehte-download = { version = "0.1.0", path = "../../crates/zweidraehte-download" }
 zweidraehte-editor = { version = "0.1.0", path = "../../crates/zweidraehte-editor" }
-zweidraehte-ets-files = { version = "0.1.0", path = "../../crates/zweidraehte-ets-files" }
+zweidraehte-ets-files = { version = "0.1.0", path = "../../crates/zweidraehte-ets-files", features = ["master-data-download"] }
 zweidraehte-project = { version = "0.1.0", path = "../../crates/zweidraehte-project" }
 zweidraehte-proto = { version = "0.1.0", path = "../../crates/zweidraehte-proto" }
 

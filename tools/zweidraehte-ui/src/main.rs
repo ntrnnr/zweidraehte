@@ -11,6 +11,7 @@ mod app;
 mod columns;
 mod connection;
 mod contents;
+mod data_types;
 mod expert;
 mod hex;
 mod highlight;
@@ -39,6 +40,7 @@ use clap::Parser;
 use eframe::egui::{Ui, ViewportBuilder};
 use eframe::{NativeOptions, Renderer, Storage};
 use sys_locale::get_locale;
+use zweidraehte_ets_files::master_data::cached_documents;
 
 use app::App;
 use language::Language;
@@ -88,6 +90,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |context| {
             let mut app = App::new(&context.egui_ctx, context.storage, language);
+            app.look_up_types_in(cached_documents());
             for path in &arguments.projects {
                 app.open(path);
             }

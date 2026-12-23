@@ -12,6 +12,7 @@ use eframe::egui::{Button, ComboBox, Grid, Id, Key, Modal, TextEdit, Ui, Widget}
 use zweidraehte_editor::identifier::identifier_for;
 use zweidraehte_editor::topology::{TopologyAction, TopologyDefaults, free_area, free_line};
 use zweidraehte_editor::{Session, error_message};
+use zweidraehte_ets_files::datapoint_types::DatapointTypes;
 use zweidraehte_project::{
     AuthoredProject, DraftNet, GroupRange, Labels, LineDraft, Medium, NetId, NetSecurityPolicy, ProjectDevice,
     SegmentRef, SpaceDraft, SpaceId, SpaceKind,
@@ -19,6 +20,7 @@ use zweidraehte_project::{
 use zweidraehte_proto::address::GroupAddress;
 
 use crate::contents::{medium_label, range_of, space_kind_label};
+use crate::data_types::DataTypePicker;
 use crate::icons;
 use crate::language::texts;
 use crate::navigation::{Item, View};
@@ -182,7 +184,8 @@ pub struct AddForm {
     number: String,
     space_kind: SpaceKind,
     medium: Medium,
-    data_type: String,
+    data_type: Option<String>,
+    data_types: DataTypePicker,
     problem: Option<String>,
     /// The name is what there is to type, so it has the focus at first.
     wants_focus: bool,
@@ -207,7 +210,8 @@ impl AddForm {
             name: String::new(),
             space_kind,
             medium: Medium::Tp1,
-            data_type: String::new(),
+            data_type: None,
+            data_types: DataTypePicker::default(),
             problem: None,
             wants_focus: true,
         }
@@ -225,7 +229,7 @@ impl AddForm {
         self.wants_focus = true;
     }
 
-    pub fn show(&mut self, ui: &mut Ui) -> Option<Answer> {
+    pub fn show(&mut self, ui: &mut Ui, types: Option<&DatapointTypes>) -> Option<Answer> {
         let palette = Palette::from_ui(ui);
         let mut answer = None;
 
@@ -234,7 +238,7 @@ impl AddForm {
             ui.label(strong(self.addition.label()));
             ui.add_space(8.0);
 
-            Grid::new("fields").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| self.show_fields(ui));
+            Grid::new("fields").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| self.show_fields(ui, types));
 
             if let Some(problem) = &self.problem {
                 ui.add_space(8.0);
@@ -265,7 +269,7 @@ impl AddForm {
         answer.or(modal.should_close().then_some(Answer::Cancel))
     }
 
-    fn show_fields(&mut self, ui: &mut Ui) {
+    fn show_fields(&mut self, ui: &mut Ui, types: Option<&DatapointTypes>) {
         let field = |ui: &mut Ui, label: &str, text: &mut String, hint: &str| {
             let label = ui.label(label);
             let response = TextEdit::singleline(text).hint_text(hint).desired_width(270.0).ui(ui).labelled_by(label.id);
@@ -312,7 +316,12 @@ impl AddForm {
                 ui.end_row();
             }
             Addition::Net(_) => {
-                field(ui, texts().data_type, &mut self.data_type, texts().not_chosen);
+                let label = ui.label(texts().data_type);
+                let picked = self.data_types.show(ui, label.id, types, &[], self.data_type.as_deref());
+                if let Some(data_type) = picked {
+                    self.data_type = data_type;
+                }
+                ui.end_row();
             }
             Addition::Area | Addition::MainGroup | Addition::MiddleGroup(_) => {}
         }
@@ -392,12 +401,11 @@ impl AddForm {
                 let address = parse_address(self.number.trim())?;
                 let id = identifier_for(&name, "net", |id| editor.project().nets.keys().any(|net| net.as_str() == id));
                 let id = NetId::new(id).expect("an identifier was made");
-                let data_type = self.data_type.trim();
                 let draft = DraftNet {
                     id: id.clone(),
                     labels: Labels { name: Some(name), ..Labels::default() },
                     address,
-                    dpt: (!data_type.is_empty()).then(|| data_type.to_owned()),
+                    dpt: self.data_type.clone(),
                     security: NetSecurityPolicy::Automatic,
                 };
 

@@ -1202,6 +1202,12 @@ node or a table row offers both.
 - Devices, and segments with their couplers, cannot be added here yet. Use
   `knxproj-tui` for that.
 
+The data type of a group address is chosen from a list, which can be searched
+by number, text, name or main type. The types come from the newest Master Data
+at hand: that of the project's products, or one that was downloaded before.
+Nothing is downloaded for the list. A type that is not in it, such as one of a
+manufacturer, can be typed as its number.
+
 A device has a tab for its group objects and one for its parameters. Its
 product is loaded for them when the device is first shown.
 
