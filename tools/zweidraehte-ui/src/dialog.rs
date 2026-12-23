@@ -156,6 +156,22 @@ pub struct Question {
     pub yes: &'static str,
 }
 
+impl Question {
+    /// Ask about both at once. What `other` says in the same words goes into
+    /// one list.
+    pub fn merge(&mut self, other: Self) {
+        for reason in other.reasons {
+            match self.reasons.iter_mut().find(|known| known.text == reason.text) {
+                Some(known) => {
+                    let new = reason.list.into_iter().filter(|name| !known.list.contains(name));
+                    known.list.extend(new.collect::<Vec<_>>());
+                }
+                None => self.reasons.push(reason),
+            }
+        }
+    }
+}
+
 /// A paragraph of a question, and the things that it is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reason {

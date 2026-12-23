@@ -193,6 +193,14 @@ pub fn label_of(session: &Session, item: &Item) -> (Icon, String) {
     View::ALL.into_iter().find_map(node_in).unwrap_or((icons::OBJECT, String::new()))
 }
 
+/// What several things are called together, and one by its name.
+pub fn label_of_all(session: &Session, items: &[Item]) -> String {
+    match items {
+        [item] => label_of(session, item).1,
+        _ => (texts().entries)(items.len()),
+    }
+}
+
 fn building_nodes(project: &AuthoredProject) -> Vec<Node<Item>> {
     fn space_node(project: &AuthoredProject, space: BuildingSpace) -> Node<Item> {
         let label = name_or(&space.labels, space.id.as_str()).to_owned();
@@ -273,7 +281,7 @@ fn range_nodes(project: &AuthoredProject) -> Vec<Node<Item>> {
 
 /// What a row of a table stands for: an item, or a group object linked with
 /// it. The number keeps two objects of a device apart.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Entry {
     pub item: Item,
     pub object: Option<u16>,
@@ -303,7 +311,7 @@ pub struct Tab {
 }
 
 pub enum Content {
-    Table(Table<Entry>),
+    Table(Box<Table<Entry>>),
     Parameters(Box<ParameterView>),
     Plan(Box<PlanView>),
 }
@@ -333,10 +341,18 @@ impl Tab {
         }
     }
 
+    /// All that is selected, where the tab is a table.
+    pub fn selection(&self) -> Vec<Entry> {
+        match &self.content {
+            Content::Table(table) => table.selection(),
+            Content::Parameters(_) | Content::Plan(_) => Vec::new(),
+        }
+    }
+
     /// Show what `old` does, which was made before the project changed.
     pub fn look_like(&mut self, old: Self, session: &Session) {
         match (&mut self.content, old.content) {
-            (Content::Table(table), Content::Table(old)) => table.look_like(old),
+            (Content::Table(table), Content::Table(old)) => table.look_like(*old),
             (Content::Parameters(parameters), Content::Parameters(old)) => parameters.look_like(*old, session),
             (Content::Plan(plan), Content::Plan(old)) => plan.look_like(*old, session),
             _ => {}
@@ -491,7 +507,7 @@ fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) -> T
     Tab {
         title: texts().devices,
         icon: icons::DEVICE,
-        content: Content::Table(Table::new("devices", columns, rows).sorted_by(2)),
+        content: Content::Table(Box::new(Table::new("devices", columns, rows).sorted_by(2))),
     }
 }
 
@@ -518,7 +534,7 @@ fn search_folder_tab(project: &AuthoredProject, view: View) -> Tab {
     Tab {
         title: texts().search_folders,
         icon: icons::SEARCH_FOLDER,
-        content: Content::Table(Table::new("search folders", columns, rows).sorted_by(1)),
+        content: Content::Table(Box::new(Table::new("search folders", columns, rows).sorted_by(1))),
     }
 }
 
@@ -557,7 +573,7 @@ fn space_tab(spaces: Vec<BuildingSpace>) -> Tab {
     Tab {
         title: texts().spaces,
         icon: icons::BUILDINGS,
-        content: Content::Table(Table::new("spaces", columns, rows).sorted_by(1)),
+        content: Content::Table(Box::new(Table::new("spaces", columns, rows).sorted_by(1))),
     }
 }
 
@@ -605,7 +621,7 @@ fn line_tab(project: &AuthoredProject, is_shown: impl Fn(&TopologyLine) -> bool)
     Tab {
         title: texts().lines,
         icon: icons::LINE,
-        content: Content::Table(Table::new("lines", columns, rows).sorted_by(1)),
+        content: Content::Table(Box::new(Table::new("lines", columns, rows).sorted_by(1))),
     }
 }
 
@@ -649,7 +665,7 @@ fn segment_tab(project: &AuthoredProject, line: SegmentRef) -> Tab {
     Tab {
         title: texts().segments,
         icon: icons::SEGMENT,
-        content: Content::Table(Table::new("segments", columns, rows).sorted_by(1)),
+        content: Content::Table(Box::new(Table::new("segments", columns, rows).sorted_by(1))),
     }
 }
 
@@ -705,7 +721,7 @@ fn net_tab(session: &Session, is_shown: impl Fn(&Net) -> bool) -> Tab {
     Tab {
         title: texts().group_addresses,
         icon: icons::GROUP_ADDRESSES,
-        content: Content::Table(Table::new("nets", columns, rows).sorted_by(2)),
+        content: Content::Table(Box::new(Table::new("nets", columns, rows).sorted_by(2))),
     }
 }
 
@@ -856,7 +872,7 @@ fn object_tab(session: &Session, device: &ProjectDevice) -> Tab {
     Tab {
         title: texts().group_objects,
         icon: icons::OBJECT,
-        content: Content::Table(Table::new("objects", columns, rows).sorted_by(2).with_switch()),
+        content: Content::Table(Box::new(Table::new("objects", columns, rows).sorted_by(2).with_switch())),
     }
 }
 
@@ -915,6 +931,6 @@ fn linked_devices_tab(session: &Session, net: &NetId) -> Tab {
     Tab {
         title: texts().linked_objects,
         icon: icons::LINK,
-        content: Content::Table(Table::new("linked devices", columns, rows).sorted_by(1)),
+        content: Content::Table(Box::new(Table::new("linked devices", columns, rows).sorted_by(1))),
     }
 }

@@ -36,7 +36,7 @@ use crate::network::AddressForm;
 use crate::parameters::{ParameterAction, ParameterView};
 use crate::properties::{self, Change, Form, Properties, Request, Section, TextField};
 use crate::secrets::{KeyForm, KeyringForm, KeyringUse, StoredKeys, removal_question};
-use crate::security::{assess, assess_step};
+use crate::security::{Assessment, assess, assess_all, assess_step};
 use crate::settings::expert_mode;
 use crate::structure::{self, Action, Addition};
 use crate::table::RowAction;
@@ -139,15 +139,18 @@ impl Pane {
     /// shows the device of it, which is not what is meant there: the object
     /// is unlinked.
     fn deletion(&self, project: &AuthoredProject) -> Option<Action> {
-        let row = self.tabs.get(self.active_tab).and_then(|tab| match &tab.content {
-            Content::Table(table) => table.selected(),
-            Content::Parameters(_) | Content::Plan(_) => None,
-        });
-        if let Some(entry) = row.filter(|entry| entry.object.is_some()) {
-            return structure::unlinking(project, &entry.stands_for(), linked_here(&self.place.item));
+        let rows = self.selection();
+        if rows.iter().any(|entry| entry.object.is_some()) {
+            return structure::unlinking(project, &stand_for(&rows), linked_here(&self.place.item));
         }
 
-        Some(self.subject()).filter(|item| structure::can_be_deleted(item)).cloned().map(Action::Delete)
+        let items = if rows.is_empty() { vec![self.place.item.clone()] } else { stand_for(&rows) };
+        items.iter().all(structure::can_be_deleted).then_some(Action::Delete(items))
+    }
+
+    /// The rows that are selected in the table.
+    fn selection(&self) -> Vec<Entry> {
+        self.tabs.get(self.active_tab).map(Tab::selection).unwrap_or_default()
     }
 
     fn is_typing(&self) -> bool {
@@ -199,6 +202,10 @@ fn linked_here(place: &Item) -> Option<&NetId> {
     if let Item::Net(net) = place { Some(net) } else { None }
 }
 
+fn stand_for(rows: &[Entry]) -> Vec<Item> {
+    rows.iter().map(Entry::stands_for).collect()
+}
+
 /// The items from the top of the tree down to `item`.
 fn items_to(nodes: &[Node<Item>], item: &Item) -> Vec<Item> {
     path_to(nodes, item).unwrap_or_default().into_iter().map(|node| node.key.clone()).collect()
@@ -217,7 +224,7 @@ enum PaneAction {
     /// Add something, or delete it.
     Change(Action),
     /// What was dropped onto something asks for this.
-    Edit(Item, Change),
+    Edit(Vec<(Item, Change)>),
     Split(Direction),
     Close,
 }
@@ -227,13 +234,12 @@ enum Dialog {
     /// What is added is shown in the pane it was asked for in.
     Add(PaneId, AddForm),
     Delete {
-        item: Item,
+        items: Vec<Item>,
         question: Question,
     },
-    /// The edit takes the protection of group addresses away.
+    /// The edits take the protection of group addresses away.
     Unprotect {
-        item: Item,
-        change: Change,
+        edits: Vec<(Item, Change)>,
         question: Question,
     },
     FixAddress(AddressForm),
@@ -243,6 +249,51 @@ enum Dialog {
         question: Question,
     },
     Keyring(KeyringForm),
+}
+
+/// Why edits were not made.
+enum Unmade {
+    Problem(String),
+    /// The user has to agree first.
+    Asks(Question),
+}
+
+/// Make `edits`, each in the project that those before it leave. Where that
+/// ends in an error, some of them may have been made.
+fn make(session: &mut Session, edits: &[(Item, Change)], agreed: Option<&Question>) -> Result<Assessment, Unmade> {
+    let before = session.editor().project().clone();
+    let mut asks: Option<Question> = None;
+    let mut last = Assessment::default();
+
+    for (index, (item, change)) in edits.iter().enumerate() {
+        let problem = |session: &Session, problem: String| {
+            Unmade::Problem(match edits {
+                [_] => problem,
+                _ => format!("{}: {problem}", contents::label_of(session, item).1),
+            })
+        };
+
+        let mut said = assess(session, item, change);
+        if let Some(refusal) = said.refusal {
+            return Err(problem(session, refusal));
+        }
+
+        // What there is to ask is only complete with the last edit.
+        match (&mut asks, said.question.take()) {
+            (Some(asks), Some(question)) => asks.merge(question),
+            (asks @ None, question) => *asks = question,
+            (Some(_), None) => {}
+        }
+        let is_last = index + 1 == edits.len();
+        if let Some(question) = asks.take_if(|question| is_last && agreed != Some(question)) {
+            return Err(Unmade::Asks(question));
+        }
+
+        properties::apply(session, item, change.clone(), &said.to_open).map_err(|error| problem(session, error))?;
+        last = said;
+    }
+
+    Ok(if edits.len() == 1 { last } else { assess_all(session, &before) })
 }
 
 // ================================================================================
@@ -497,27 +548,35 @@ impl Workspace {
         }
     }
 
-    /// Make an edit, or ask first. `agreed` is the question that the user has
-    /// said yes to. It is asked again if the project has changed so much in
-    /// the meantime that it would be another one.
     fn edit(&mut self, item: &Item, change: Change, agreed: Option<&Question>) {
-        let said = assess(&self.session, item, &change);
+        self.edit_all(vec![(item.clone(), change)], agreed);
+    }
 
-        if let Some(refusal) = said.refusal {
-            self.message = Some(Message::Problem(refusal));
-            return;
-        }
-        if let Some(question) = said.question
-            && agreed != Some(&question)
-        {
-            self.dialog = Some(Dialog::Unprotect { item: item.clone(), change, question });
-            return;
-        }
+    /// Make edits as one step, or ask first. `agreed` is the question that the
+    /// user has said yes to. It is asked again if the project has changed so
+    /// much in the meantime that it would be another one.
+    fn edit_all(&mut self, edits: Vec<(Item, Change)>, agreed: Option<&Question>) {
+        // One names its step itself, and better than it could be named here.
+        let made = match edits.as_slice() {
+            [] => return,
+            [_] => make(&mut self.session, &edits, agreed),
+            _ => {
+                let is_move = edits.iter().all(|(_, change)| matches!(change, Change::Room(_) | Change::Parent(_)));
+                let label = if is_move { texts().moved_named } else { texts().changed_named };
+                let label = label(&(texts().entries)(edits.len()));
 
-        let result = properties::apply(&mut self.session, item, change, &said.to_open);
+                self.session.in_one_step(label, |session| make(session, &edits, agreed))
+            }
+        };
 
-        let problem = result.err().or(said.problem).map(Message::Problem);
-        self.message = problem.or(said.notice.map(Message::Notice));
+        self.message = match made {
+            Ok(said) => said.problem.map(Message::Problem).or(said.notice.map(Message::Notice)),
+            Err(Unmade::Problem(problem)) => Some(Message::Problem(problem)),
+            Err(Unmade::Asks(question)) => {
+                self.dialog = Some(Dialog::Unprotect { edits, question });
+                return;
+            }
+        };
     }
 
     /// Returns whether the project is saved now.
@@ -690,31 +749,31 @@ impl Workspace {
         if !self.finish_typing() {
             return;
         }
-        let project = self.session.editor().project();
 
         match action {
             Action::Add(addition) => self.dialog = Some(Dialog::Add(pane, AddForm::new(&self.session, addition))),
-            Action::Delete(item) => {
-                if let Some(obstacle) = structure::obstacle(project, &item) {
-                    self.message = Some(Message::Problem(obstacle.to_owned()));
+            Action::Delete(items) => {
+                if let Some(obstacle) = structure::obstacle_among(&self.session, &items) {
+                    self.message = Some(Message::Problem(obstacle));
                     return;
                 }
 
-                match structure::deletion_question(project, &item, &contents::label_of(&self.session, &item).1) {
-                    Some(question) => self.dialog = Some(Dialog::Delete { item, question }),
-                    None => self.delete(&item),
+                match structure::deletion_question(&self.session, &items) {
+                    Some(question) => self.dialog = Some(Dialog::Delete { items, question }),
+                    None => self.delete(&items),
                 }
             }
-            Action::Unlink(object, nets) => self.edit(&object, Change::Unlink(nets), None),
+            Action::Unlink(links) => {
+                let edits = links.into_iter().map(|(object, nets)| (object, Change::Unlink(nets)));
+                self.edit_all(edits.collect(), None);
+            }
         }
     }
 
-    fn delete(&mut self, item: &Item) {
-        let (_, label) = contents::label_of(&self.session, item);
-
+    fn delete(&mut self, items: &[Item]) {
         let before = self.session.editor().project().clone();
 
-        self.message = Some(match structure::delete(&mut self.session, item, &label) {
+        self.message = Some(match structure::delete(&mut self.session, items) {
             Ok(done) => {
                 let said = assess_step(&self.session, &before);
 
@@ -749,16 +808,16 @@ impl Workspace {
                 self.dialog = Some(Dialog::Add(pane, form));
             }
 
-            Some(Dialog::Delete { item, question }) => match ask(ui, &question) {
-                Some(true) => self.delete(&item),
+            Some(Dialog::Delete { items, question }) => match ask(ui, &question) {
+                Some(true) => self.delete(&items),
                 Some(false) => {}
-                None => self.dialog = Some(Dialog::Delete { item, question }),
+                None => self.dialog = Some(Dialog::Delete { items, question }),
             },
 
-            Some(Dialog::Unprotect { item, change, question }) => match ask(ui, &question) {
-                Some(true) => self.edit(&item, change, Some(&question)),
+            Some(Dialog::Unprotect { edits, question }) => match ask(ui, &question) {
+                Some(true) => self.edit_all(edits, Some(&question)),
                 Some(false) => {}
-                None => self.dialog = Some(Dialog::Unprotect { item, change, question }),
+                None => self.dialog = Some(Dialog::Unprotect { edits, question }),
             },
 
             Some(Dialog::FixAddress(mut form)) => match (form.show(ui), form.assignment()) {
@@ -1204,6 +1263,15 @@ impl Workspace {
                 }
             });
         });
+        let count = self.panes[&self.focused].selection().len();
+        if count > 1 {
+            Frame::new().fill(palette.strip).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(strong((texts().selected_count)(count)));
+                ui.add(Label::new(RichText::new(texts().one_of_several).color(palette.text_weak)).wrap());
+            });
+        }
+
         // Most of what is in these two is up to the product, and a device can be
         // selected without having been opened.
         if matches!(self.section, Section::Security | Section::Network)
@@ -1385,9 +1453,9 @@ impl Workspace {
                 }
             }
             Some((pane, PaneAction::Change(action))) => self.change(pane, action),
-            Some((_, PaneAction::Edit(item, change))) => {
+            Some((_, PaneAction::Edit(edits))) => {
                 if self.finish_typing() {
-                    self.edit(&item, change, None);
+                    self.edit_all(edits, None);
                 }
             }
             Some((pane, PaneAction::Split(direction))) => self.split(pane, direction),
@@ -1411,11 +1479,12 @@ impl Workspace {
             let mut asked = None;
 
             let selected = pane.tree.show_with(ui, &pane.nodes, &pane.place.item, |response, node| {
-                let label = || (node.icon, node.label.clone());
-                let dropped = drag::handle_row(response, &self.session, view, &node.key, label);
-                let from_menu = row_menu(response, &self.session, view, &pane.nodes, &node.key);
+                let along = || vec![node.key.clone()];
+                let label = |_: &[Item]| (node.icon, node.label.clone());
+                let dropped = drag::handle_row(response, &self.session, view, &node.key, along, label);
+                let from_menu = row_menu(response, &self.session, view, &pane.nodes, &node.key, along);
 
-                asked = asked.take().or(dropped.map(|(item, change)| PaneAction::Edit(item, change))).or(from_menu);
+                asked = asked.take().or(dropped.map(PaneAction::Edit)).or(from_menu);
             });
 
             asked.or(selected.map(PaneAction::Select)).or(switched.map(PaneAction::Switch))
@@ -1515,26 +1584,32 @@ fn show_view_selector(ui: &mut Ui, view: View) -> Option<View> {
 }
 
 /// The menu of a row on the other mouse button, with what there is to do with
-/// `item`.
+/// `item` and the others of `about`, which is asked for once the menu is open.
 fn row_menu(
     response: &Response,
     session: &Session,
     view: View,
     nodes: &[Node<Item>],
     item: &Item,
+    about: impl FnOnce() -> Vec<Item>,
 ) -> Option<PaneAction> {
     let mut asked = None;
     response.context_menu(|ui| {
-        asked = structure::show_menu(ui, session.editor().project(), view, &items_to(nodes, item));
+        asked = structure::show_menu(ui, session, view, &items_to(nodes, item), &about());
     });
 
     asked.map(PaneAction::Change)
 }
 
-fn object_menu(response: &Response, session: &Session, object: &Item, net: Option<&NetId>) -> Option<PaneAction> {
+fn object_menu(
+    response: &Response,
+    session: &Session,
+    objects: impl FnOnce() -> Vec<Item>,
+    net: Option<&NetId>,
+) -> Option<PaneAction> {
     let mut asked = None;
     response.context_menu(|ui| {
-        asked = structure::show_object_menu(ui, session.editor().project(), object, net);
+        asked = structure::show_object_menu(ui, session.editor().project(), &objects(), net);
     });
 
     asked.map(PaneAction::Change)
@@ -1621,18 +1696,20 @@ fn show_tabs(ui: &mut Ui, session: &Session, pane: &mut Pane, size: Vec2, has_ot
             let view = pane.place.view;
             let mut asked = None;
             let opened = table
-                .show_with(ui, |response, entry| {
+                .show_with(ui, |response, entry, about| {
                     let item = entry.stands_for();
-                    let dropped =
-                        drag::handle_row(response, session, view, &item, || contents::label_of(session, &item));
+                    let along = || stand_for(about);
+                    let label =
+                        |items: &[Item]| (contents::label_of(session, &item).0, contents::label_of_all(session, items));
+                    let dropped = drag::handle_row(response, session, view, &item, along, label);
 
                     let from_menu = if entry.object.is_some() {
-                        object_menu(response, session, &item, linked_here(&pane.place.item))
+                        object_menu(response, session, along, linked_here(&pane.place.item))
                     } else {
-                        row_menu(response, session, view, &pane.nodes, &item)
+                        row_menu(response, session, view, &pane.nodes, &item, along)
                     };
 
-                    asked = asked.take().or(dropped.map(|(item, change)| PaneAction::Edit(item, change))).or(from_menu);
+                    asked = asked.take().or(dropped.map(PaneAction::Edit)).or(from_menu);
                 })
                 .and_then(open_row);
 

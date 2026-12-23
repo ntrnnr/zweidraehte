@@ -4,38 +4,78 @@
 //! [`drop_onto`] decides what a drop does, for the trees and the tables
 //! alike. Dragging a device to another line, or a group address to another
 //! group, is left out on purpose: both would change its address on the bus.
-//!
-//! TODO: Drag several rows at once, when a table can have them selected.
 
-use eframe::egui::{
-    Align2, Context, CursorIcon, DragAndDrop, FontId, Id, LayerId, Order, PointerButton, Rect, Response, Stroke,
-    StrokeKind, TextStyle, pos2, vec2,
-};
+use eframe::egui::{Context, CursorIcon, DragAndDrop, PointerButton, Response, Stroke, StrokeKind};
 use zweidraehte_editor::Session;
 use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId, SpaceId};
 
-use crate::contents::linked_nets;
+use crate::contents::{label_of, linked_nets};
 use crate::icons::Icon;
 use crate::language::texts;
 use crate::navigation::{Item, View};
 use crate::properties::Change;
 use crate::security::assess;
 use crate::theme::Palette;
+use crate::widgets::show_beside_pointer;
 
 /// What is under way with the pointer.
 #[derive(Debug, Clone)]
 pub struct Dragged {
-    item: Item,
+    /// All rows that were selected, in the order they were shown, where the
+    /// one under the pointer was among them.
+    items: Vec<Item>,
     icon: Icon,
     label: String,
 }
 
-/// What a drop would do: a change of an item, or why it cannot be made.
-type Outcome = Result<(Item, Change), String>;
+/// What dropping one thing onto another would do.
+enum Outcome {
+    Edit(Item, Change),
+    /// It is linked with it already.
+    IsLinked,
+    Refused(String),
+}
 
-/// What it means to drop `dragged` onto `target` in `view`; `None` where it
-/// means nothing.
-fn drop_onto(session: &Session, view: View, dragged: &Item, target: &Item) -> Option<Outcome> {
+/// What it means to drop `dragged` onto `target` in `view`: the edits to make,
+/// or why they cannot be made. `None` where it means nothing.
+///
+/// Of several things, those are left out that are where they should go. If one
+/// cannot go there none does.
+fn drop_onto(
+    session: &Session,
+    view: View,
+    dragged: &[Item],
+    target: &Item,
+) -> Option<Result<Vec<(Item, Change)>, String>> {
+    let mut edits = Vec::new();
+    let mut is_linked = false;
+
+    for item in dragged {
+        match drop_one(session, view, item, target) {
+            Some(Outcome::Edit(item, change)) => edits.push((item, change)),
+            Some(Outcome::IsLinked) => is_linked = true,
+            Some(Outcome::Refused(reason)) if dragged.len() == 1 => return Some(Err(reason)),
+            Some(Outcome::Refused(reason)) => {
+                return Some(Err(format!("{}: {reason}", label_of(session, item).1)));
+            }
+            None => {}
+        }
+    }
+
+    match edits.as_slice() {
+        [] => is_linked.then(|| Err(texts().is_linked.to_owned())),
+        // What an edit does to Data Secure takes a look at the whole project.
+        // For one it is done while the pointer is still on its way, and for
+        // several once they are dropped.
+        [(item, change)] => match assess(session, item, change).refusal {
+            Some(refusal) => Some(Err(refusal)),
+            None => Some(Ok(edits)),
+        },
+        _ => Some(Ok(edits)),
+    }
+}
+
+fn drop_one(session: &Session, view: View, dragged: &Item, target: &Item) -> Option<Outcome> {
     let project = session.editor().project();
 
     match (dragged, target) {
@@ -47,7 +87,7 @@ fn drop_onto(session: &Session, view: View, dragged: &Item, target: &Item) -> Op
             let room = if let Item::Space(space) = target { Some(space) } else { None };
             let is_elsewhere = project.devices.get(id)?.location.as_ref() != room;
 
-            is_elsewhere.then(|| Ok((dragged.clone(), Change::Room(room.cloned()))))
+            is_elsewhere.then(|| Outcome::Edit(dragged.clone(), Change::Room(room.cloned())))
         }
 
         // In the other views the root is not the building.
@@ -56,7 +96,7 @@ fn drop_onto(session: &Session, view: View, dragged: &Item, target: &Item) -> Op
             let is_elsewhere = project.spaces.get(id)?.parent.as_ref() != parent;
             let is_outside = parent.is_none_or(|parent| !is_in(project, parent, id));
 
-            (is_elsewhere && is_outside).then(|| Ok((dragged.clone(), Change::Parent(parent.cloned()))))
+            (is_elsewhere && is_outside).then(|| Outcome::Edit(dragged.clone(), Change::Parent(parent.cloned())))
         }
 
         _ => None,
@@ -72,29 +112,25 @@ fn is_in(project: &AuthoredProject, space: &SpaceId, outer: &SpaceId) -> bool {
 /// Link an object with one more group address. It sends to the first one it
 /// gets, and only listens to those after it.
 fn link(session: &Session, net: &NetId, id: &ProjectDeviceId, number: u16) -> Outcome {
+    let refused = |reason: &str| Outcome::Refused(reason.to_owned());
+
     let project = session.editor().project();
     let (Some(net), Some(device)) = (project.nets.get(net), project.devices.get(id)) else {
-        return Err(texts().is_gone.to_owned());
+        return refused(texts().is_gone);
     };
-    let product = session.editor().device(id).ok_or_else(|| texts().device_not_open.to_owned())?;
-    let object = product.view().com_object_rows.iter().find(|object| object.number == number);
+    let Some(product) = session.editor().device(id) else { return refused(texts().device_not_open) };
 
-    if object.is_none() {
-        return Err(texts().object_switched_off.to_owned());
+    if !product.view().com_object_rows.iter().any(|object| object.number == number) {
+        return refused(texts().object_switched_off);
     }
     if linked_nets(project, device, number).iter().any(|linked| linked.id == net.id) {
-        return Err(texts().is_linked.to_owned());
+        return Outcome::IsLinked;
     }
     if net.dpt.as_deref().is_some_and(|dpt| !product.accepts_dpt(number, dpt)) {
-        return Err(texts().data_type_does_not_fit.to_owned());
+        return refused(texts().data_type_does_not_fit);
     }
 
-    let (object, change) = (Item::Object(id.clone(), number), Change::Link(net.address));
-
-    match assess(session, &object, &change).refusal {
-        Some(refusal) => Err(refusal),
-        None => Ok((object, change)),
-    }
+    Outcome::Edit(Item::Object(id.clone(), number), Change::Link(net.address))
 }
 
 fn can_be_dragged(item: &Item) -> bool {
@@ -102,34 +138,37 @@ fn can_be_dragged(item: &Item) -> bool {
 }
 
 /// Let the row of `item` be dragged, and others be dropped onto it. Returns
-/// the change that a drop asks for. `label` says what the row is.
+/// the edits that a drop asks for. `along` is all that is dragged with the
+/// row, itself included, and `label` says what these are.
 pub fn handle_row(
     response: &Response,
     session: &Session,
     view: View,
     item: &Item,
-    label: impl FnOnce() -> (Icon, String),
-) -> Option<(Item, Change)> {
+    along: impl FnOnce() -> Vec<Item>,
+    label: impl FnOnce(&[Item]) -> (Icon, String),
+) -> Option<Vec<(Item, Change)>> {
     let context = &response.ctx;
 
     if response.drag_started_by(PointerButton::Primary) && can_be_dragged(item) {
-        let (icon, label) = label();
-        DragAndDrop::set_payload(context, Dragged { item: item.clone(), icon, label });
+        let items = along();
+        let (icon, label) = label(&items);
+        DragAndDrop::set_payload(context, Dragged { items, icon, label });
     }
 
     let dragged = response.dnd_hover_payload::<Dragged>()?;
-    if dragged.item == *item {
+    if dragged.items.contains(item) {
         return None;
     }
 
-    match drop_onto(session, view, &dragged.item, item) {
-        Some(Ok(change)) => {
+    match drop_onto(session, view, &dragged.items, item) {
+        Some(Ok(edits)) => {
             let palette = Palette::from_context(context);
             let painter = context.layer_painter(response.layer_id).with_clip_rect(response.interact_rect);
             let frame = Stroke::new(2.0, palette.accent);
             painter.rect_stroke(response.interact_rect, 2.0, frame, StrokeKind::Inside);
 
-            response.dnd_release_payload::<Dragged>().map(|_| change)
+            response.dnd_release_payload::<Dragged>().map(|_| edits)
         }
         Some(Err(reason)) => {
             context.set_cursor_icon(CursorIcon::NoDrop);
@@ -145,23 +184,7 @@ pub fn handle_row(
 
 /// Draw what is being dragged beside the pointer.
 pub fn show_dragged(context: &Context) {
-    let Some(dragged) = DragAndDrop::payload::<Dragged>(context) else { return };
-    let Some(pointer) = context.pointer_interact_pos() else { return };
-
-    let palette = Palette::from_context(context);
-    let layer = LayerId::new(Order::Tooltip, Id::unique("dragged"));
-    let painter = context.layer_painter(layer);
-    let font = TextStyle::Body.resolve(&context.global_style());
-    let text = painter.layout_no_wrap(dragged.label.clone(), font.clone(), palette.text);
-
-    // Above the pointer, since a tooltip goes below it.
-    let size = vec2(text.size().x + 38.0, 26.0);
-    let area = Rect::from_min_size(pos2(pointer.x + 14.0, pointer.y - size.y - 4.0), size);
-    painter.rect(area, 3.0, palette.panel, palette.border_stroke(), StrokeKind::Inside);
-
-    let icon = dragged.icon;
-    let icon_at = pos2(area.left() + 8.0, area.center().y);
-    let icon_font = FontId::new(font.size + 3.0, icon.family());
-    painter.text(icon_at, Align2::LEFT_CENTER, icon.glyph, icon_font, palette.tint(icon.tint));
-    painter.galley(pos2(area.left() + 30.0, area.center().y - text.size().y / 2.0), text, palette.text);
+    if let Some(dragged) = DragAndDrop::payload::<Dragged>(context) {
+        show_beside_pointer(context, Some(dragged.icon), &dragged.label);
+    }
 }

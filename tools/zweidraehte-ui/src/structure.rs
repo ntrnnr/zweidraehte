@@ -6,14 +6,14 @@
 //! TODO: A device is added from the catalogue, and a segment comes with its
 //! coupler, which is a device as well. Both wait for a view of the catalogue.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{Button, Ui};
 use zweidraehte_editor::topology::TopologyAction;
-use zweidraehte_editor::{Session, error_message};
+use zweidraehte_editor::{ProjectEditor, Session, error_message};
 use zweidraehte_project::{AuthoredProject, GroupRange, Net, NetId, ProjectDevice, SpaceId};
 
-use crate::contents::{linked_nets, name_or, range_of};
+use crate::contents::{label_of, label_of_all, linked_nets, name_or, range_of};
 use crate::dialog::{Question, Reason};
 use crate::icons;
 use crate::language::texts;
@@ -66,9 +66,9 @@ impl Addition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Add(Addition),
-    Delete(Item),
-    /// Take group addresses away from an object.
-    Unlink(Item, BTreeSet<NetId>),
+    Delete(Vec<Item>),
+    /// Take group addresses away from objects.
+    Unlink(Vec<(Item, BTreeSet<NetId>)>),
 }
 
 /// What there is to add at the end of `path`, which leads from a root to an
@@ -123,24 +123,34 @@ pub fn obstacle(project: &AuthoredProject, item: &Item) -> Option<&'static str> 
     }
 }
 
-/// The entries for the item at the end of `path`, in a menu that is open.
-pub fn show_menu(ui: &mut Ui, project: &AuthoredProject, view: View, path: &[Item]) -> Option<Action> {
+/// What keeps one of `items` from being deleted, with its name where there are
+/// several.
+pub fn obstacle_among(session: &Session, items: &[Item]) -> Option<String> {
+    let project = session.editor().project();
+    let (item, obstacle) = items.iter().find_map(|item| Some((item, obstacle(project, item)?)))?;
+
+    Some(if items.len() == 1 { obstacle.to_owned() } else { format!("{}: {obstacle}", label_of(session, item).1) })
+}
+
+/// The entries for `items`, in a menu that is open. `path` leads to the one it
+/// was opened on.
+pub fn show_menu(ui: &mut Ui, session: &Session, view: View, path: &[Item], items: &[Item]) -> Option<Action> {
     let mut chosen = None;
 
-    if let Some(addition) = addition(view, path) {
+    if let Some(addition) = addition(view, path).filter(|_| items.len() == 1) {
         if ui.button(format!("{}  {}", icons::ADD, addition.label())).clicked() {
             chosen = Some(Action::Add(addition));
         }
         ui.separator();
     }
 
-    let deletable = path.last().filter(|item| can_be_deleted(item));
-    let obstacle = deletable.and_then(|item| obstacle(project, item));
+    let is_deletable = !items.is_empty() && items.iter().all(can_be_deleted);
+    let obstacle = if is_deletable { obstacle_among(session, items) } else { None };
     let button = Button::new(format!("{}  {}", icons::DELETE, texts().delete));
-    let response = ui.add_enabled(deletable.is_some() && obstacle.is_none(), button);
+    let response = ui.add_enabled(is_deletable && obstacle.is_none(), button);
 
     if response.clicked() {
-        chosen = deletable.cloned().map(Action::Delete);
+        chosen = Some(Action::Delete(items.to_vec()));
     }
     if let Some(obstacle) = obstacle {
         response.on_disabled_hover_text(obstacle);
@@ -153,34 +163,48 @@ pub fn show_menu(ui: &mut Ui, project: &AuthoredProject, view: View, path: &[Ite
     chosen
 }
 
-/// The entries for a group object, which is not deleted but unlinked. `net`
-/// is the group address whose list of objects the row is in, if it is in one.
-pub fn show_object_menu(ui: &mut Ui, project: &AuthoredProject, object: &Item, net: Option<&NetId>) -> Option<Action> {
-    let linked = linked_with(project, object);
+/// The entries for group objects, which are not deleted but unlinked. `net` is
+/// the group address whose list of objects the rows are in, if they are in one.
+pub fn show_object_menu(
+    ui: &mut Ui,
+    project: &AuthoredProject,
+    objects: &[Item],
+    net: Option<&NetId>,
+) -> Option<Action> {
     let mut chosen = None;
 
-    match net {
-        Some(net) => {
+    let linked: BTreeMap<&NetId, &Net> =
+        objects.iter().flat_map(|object| linked_with(project, object)).map(|net| (&net.id, net)).collect();
+
+    match (net, objects) {
+        (Some(net), _) => {
             if ui.button(format!("{}  {}", icons::UNLINK, texts().unlink)).clicked() {
                 chosen = Some(BTreeSet::from([net.clone()]));
             }
         }
-        None if linked.is_empty() => {
+        _ if linked.is_empty() => {
             ui.add_enabled(false, Button::new(format!("{}  {}", icons::UNLINK, texts().unlink)));
         }
-        None => {
-            for net in &linked {
-                let name = format!("{} {}", net.address, name_or(&net.labels, net.id.as_str()));
-                if ui.button(format!("{}  {}", icons::UNLINK, (texts().unlink_from)(&name))).clicked() {
-                    chosen = Some(BTreeSet::from([net.id.clone()]));
+        (None, objects) => {
+            // The one it sends to comes first. Of several objects that would be
+            // a long list, with no telling whose they are.
+            if let [object] = objects {
+                for net in linked_with(project, object) {
+                    let name = format!("{} {}", net.address, name_or(&net.labels, net.id.as_str()));
+                    if ui.button(format!("{}  {}", icons::UNLINK, (texts().unlink_from)(&name))).clicked() {
+                        chosen = Some(BTreeSet::from([net.id.clone()]));
+                    }
                 }
             }
 
-            if linked.len() > 1 {
+            let is_single = objects.len() == 1;
+            if is_single && linked.len() > 1 {
                 ui.separator();
-                if ui.button(format!("{}  {}", icons::UNLINK, texts().unlink_from_all)).clicked() {
-                    chosen = Some(linked.iter().map(|net| net.id.clone()).collect());
-                }
+            }
+            if (!is_single || linked.len() > 1)
+                && ui.button(format!("{}  {}", icons::UNLINK, texts().unlink_from_all)).clicked()
+            {
+                chosen = Some(linked.keys().map(|net| (*net).clone()).collect());
             }
         }
     }
@@ -189,19 +213,35 @@ pub fn show_object_menu(ui: &mut Ui, project: &AuthoredProject, object: &Item, n
         ui.close();
     }
 
-    chosen.map(|nets| Action::Unlink(object.clone(), nets))
+    chosen.map(|nets| unlink(project, objects, &nets))
 }
 
-/// What "delete" means for a group object: to unlink it, where it is clear
+/// Take `nets` away from each of `objects` that has any of them.
+fn unlink(project: &AuthoredProject, objects: &[Item], nets: &BTreeSet<NetId>) -> Action {
+    let of_object = |object: &Item| -> BTreeSet<NetId> {
+        linked_with(project, object).into_iter().map(|net| &net.id).filter(|id| nets.contains(*id)).cloned().collect()
+    };
+    let links = objects.iter().map(|object| (object.clone(), of_object(object)));
+
+    Action::Unlink(links.filter(|(_, nets)| !nets.is_empty()).collect())
+}
+
+/// What "delete" means for group objects: to unlink them, where it is clear
 /// from what.
-pub fn unlinking(project: &AuthoredProject, object: &Item, net: Option<&NetId>) -> Option<Action> {
-    let net = match (net, linked_with(project, object).as_slice()) {
-        (Some(net), _) => net.clone(),
-        (None, [only]) => only.id.clone(),
-        (None, _) => return None,
+pub fn unlinking(project: &AuthoredProject, objects: &[Item], net: Option<&NetId>) -> Option<Action> {
+    let nets = match net {
+        Some(net) => BTreeSet::from([net.clone()]),
+        None => {
+            let linked: Vec<_> = objects.iter().map(|object| linked_with(project, object)).collect();
+            if linked.iter().any(|nets| nets.len() > 1) {
+                return None;
+            }
+
+            linked.into_iter().flatten().map(|net| net.id.clone()).collect()
+        }
     };
 
-    Some(Action::Unlink(object.clone(), BTreeSet::from([net])))
+    (!nets.is_empty()).then(|| unlink(project, objects, &nets))
 }
 
 fn linked_with<'a>(project: &'a AuthoredProject, object: &Item) -> Vec<&'a Net> {
@@ -214,18 +254,39 @@ fn linked_with<'a>(project: &'a AuthoredProject, object: &Item) -> Vec<&'a Net> 
 // Deleting
 // ================================================================================
 
-/// What to ask before `item` is deleted. Most things come back with one step
+/// What to ask before `items` are deleted. Most things come back with one step
 /// of undo and need no question. The keys of a device do not, once the
 /// project is saved.
-pub fn deletion_question(project: &AuthoredProject, item: &Item, label: &str) -> Option<Question> {
-    let text = match item {
-        Item::Device(_) => (texts().delete_device)(label),
-        Item::Segment(at) if !at.is_main() => (texts().delete_segment)(project.segment(*at)?.router?.as_str()),
-        _ => return None,
+pub fn deletion_question(session: &Session, items: &[Item]) -> Option<Question> {
+    let project = session.editor().project();
+    let coupler_of = |item: &Item| match item {
+        Item::Segment(at) if !at.is_main() => project.segment(*at)?.router,
+        _ => None,
     };
 
-    let reasons = vec![Reason { text, list: Vec::new() }];
-    Some(Question { title: (texts().delete_named)(label), reasons, yes: texts().delete })
+    let label = label_of_all(session, items);
+    let devices: Vec<&Item> = items.iter().filter(|item| matches!(item, Item::Device(_))).collect();
+    let couplers: Vec<_> = items.iter().filter_map(coupler_of).collect();
+
+    let of_devices = match devices.as_slice() {
+        [] => None,
+        [device] => Some(Reason { text: (texts().delete_device)(&label_of(session, device).1), list: Vec::new() }),
+        _ => Some(Reason {
+            text: texts().delete_devices.to_owned(),
+            list: devices.iter().map(|device| label_of(session, device).1).collect(),
+        }),
+    };
+    let of_couplers = match couplers.as_slice() {
+        [] => None,
+        [coupler] => Some(Reason { text: (texts().delete_segment)(coupler.as_str()), list: Vec::new() }),
+        _ => Some(Reason {
+            text: texts().delete_segments.to_owned(),
+            list: couplers.iter().map(ToString::to_string).collect(),
+        }),
+    };
+
+    let reasons: Vec<Reason> = of_devices.into_iter().chain(of_couplers).collect();
+    (!reasons.is_empty()).then(|| Question { title: (texts().delete_named)(&label), reasons, yes: texts().delete })
 }
 
 /// How many links go with `item`.
@@ -243,15 +304,24 @@ fn links_of(project: &AuthoredProject, item: &Item) -> usize {
     objects.flat_map(|object| &object.memberships).filter(|membership| is_gone(&membership.net)).count()
 }
 
-/// Delete `item`, which the user knows as `label`. Returns what was done.
-pub fn delete(session: &mut Session, item: &Item, label: &str) -> Result<String, String> {
-    let editor = session.editor_mut();
-    let done = (texts().deleted_named)(label, links_of(editor.project(), item));
+/// Delete `items` as one step, or none of them. Returns what was done.
+pub fn delete(session: &mut Session, items: &[Item]) -> Result<String, String> {
+    let project = session.editor().project();
+    let links = items.iter().map(|item| links_of(project, item)).sum();
+    let done = (texts().deleted_named)(&label_of_all(session, items), links);
 
+    session.in_one_step(done.clone(), |session| {
+        items.iter().try_for_each(|item| delete_one(session.editor_mut(), item, &done))
+    })?;
+
+    Ok(done)
+}
+
+fn delete_one(editor: &mut ProjectEditor, item: &Item, label: &str) -> Result<(), String> {
     match item {
-        Item::Space(id) => editor.edit_project(&done, |project| project.render_space_remove(id)),
-        Item::Range(range) => editor.edit_project(&done, |project| project.render_group_range_remove(*range)),
-        Item::Net(id) => editor.edit_project(&done, |project| project.render_net_remove(&BTreeSet::from([id.clone()]))),
+        Item::Space(id) => editor.edit_project(label, |project| project.render_space_remove(id)),
+        Item::Range(range) => editor.edit_project(label, |project| project.render_group_range_remove(*range)),
+        Item::Net(id) => editor.edit_project(label, |project| project.render_net_remove(&BTreeSet::from([id.clone()]))),
         Item::Area(number) => editor.apply_topology(&TopologyAction::RemoveArea(*number)),
         Item::Segment(at) if at.is_main() => {
             editor.apply_topology(&TopologyAction::RemoveLine { area: at.area, line: at.line })
@@ -265,7 +335,5 @@ pub fn delete(session: &mut Session, item: &Item, label: &str) -> Result<String,
             return Err(texts().is_gone.to_owned());
         }
     }
-    .map_err(|error| error_message(&error))?;
-
-    Ok(done)
+    .map_err(|error| error_message(&error))
 }

@@ -1,5 +1,5 @@
-//! The columns of a table, and what the user did to them: hid some, and made
-//! others wider.
+//! The columns of a table, and what the user did to them: hid some, made
+//! others wider, and dragged them into another order.
 //!
 //! That is kept by the ID of the table, so the list of devices looks the same
 //! in every pane and project, and after a restart.
@@ -60,6 +60,22 @@ impl Column {
     }
 }
 
+/// A column that is dragged by its header. It can go wherever its table is
+/// shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraggedColumn {
+    pub table: &'static str,
+    /// Its place among the columns as the program made them.
+    pub column: usize,
+}
+
+/// Where a dragged column goes: to one side of another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Beside {
+    Before(usize),
+    After(usize),
+}
+
 /// What the user changed about the columns of a table. Those not mentioned
 /// are as the program made them, new ones included.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -68,6 +84,8 @@ pub struct ColumnChoices {
     /// The columns that are shown or hidden other than they were made.
     shown: BTreeMap<String, bool>,
     widths: BTreeMap<String, f32>,
+    /// All columns but that of the icon, once one of them was moved.
+    order: Vec<String>,
     /// Counts the changes, so that a pane notices those made in another.
     revision: u64,
 }
@@ -90,7 +108,7 @@ impl ColumnChoices {
     }
 
     pub fn is_default(&self) -> bool {
-        self.shown.is_empty() && self.widths.is_empty()
+        self.shown.is_empty() && self.widths.is_empty() && self.order.is_empty()
     }
 
     pub fn is_shown(&self, column: &Column) -> bool {
@@ -114,6 +132,47 @@ impl ColumnChoices {
 
     pub fn can_hide_one(&self, columns: &[Column]) -> bool {
         columns.iter().filter(|column| column.can_be_hidden() && self.is_shown(column)).count() > 1
+    }
+
+    /// The places of `columns` in the order they are shown, with those that
+    /// are hidden. A column that the program got since the user moved one goes
+    /// behind the one it was made to follow.
+    pub fn arranged(&self, columns: &[Column]) -> Vec<usize> {
+        let place = |id: &String| columns.iter().position(|column| column.can_be_hidden() && column.id == id);
+        let mut arranged: Vec<usize> = self.order.iter().filter_map(place).collect();
+
+        for index in 0..columns.len() {
+            if !arranged.contains(&index) {
+                let before = arranged.iter().position(|&other| other + 1 == index);
+                arranged.insert(before.map_or(0, |place| place + 1), index);
+            }
+        }
+
+        arranged
+    }
+
+    /// Put a column beside another one. The icon of the row stays in front.
+    pub fn move_column(&mut self, columns: &[Column], moved: usize, target: Beside) {
+        let (Beside::Before(other) | Beside::After(other)) = target;
+        if moved == other || !columns[moved].can_be_hidden() {
+            return;
+        }
+
+        let before = self.arranged(columns);
+        let mut arranged = before.clone();
+        arranged.retain(|&index| index != moved);
+        let Some(place) = arranged.iter().position(|&index| index == other) else { return };
+        arranged.insert(if matches!(target, Beside::After(_)) { place + 1 } else { place }, moved);
+        arranged.sort_by_key(|&index| columns[index].can_be_hidden());
+
+        if arranged == before {
+            return;
+        }
+
+        let is_as_made = arranged.is_sorted();
+        let ids = arranged.into_iter().map(|index| columns[index]).filter(Column::can_be_hidden);
+        self.order = if is_as_made { Vec::new() } else { ids.map(|column| column.id.to_owned()).collect() };
+        self.revision += 1;
     }
 
     pub fn width(&self, column: &Column) -> f32 {
@@ -171,6 +230,38 @@ mod tests {
 
         choices.toggle(&columns, &comment);
         assert!(!choices.is_shown(&comment) && choices.is_default());
+    }
+
+    #[test]
+    fn a_moved_column_stays_beside_the_other_and_the_icon_in_front() {
+        let columns = [COLUMNS[0], COLUMNS[1], COLUMNS[2], Column::new("room", "Room", 80.0)];
+        let mut choices = ColumnChoices::default();
+
+        choices.move_column(&columns, 3, Beside::Before(1));
+        assert_eq!(choices.arranged(&columns), [0, 3, 1, 2]);
+
+        choices.move_column(&columns, 2, Beside::Before(0));
+        assert_eq!(choices.arranged(&columns), [0, 2, 3, 1]);
+
+        // Where it is already is no change, and as it was made is no choice.
+        let revision = choices.revision();
+        choices.move_column(&columns, 2, Beside::Before(3));
+        assert_eq!(choices.revision(), revision);
+        choices.move_column(&columns, 1, Beside::Before(2));
+        choices.move_column(&columns, 3, Beside::After(2));
+        assert!(choices.is_default());
+    }
+
+    #[test]
+    fn a_column_made_later_goes_behind_the_one_it_was_made_to_follow() {
+        let mut choices = ColumnChoices::default();
+        choices.move_column(&COLUMNS, 2, Beside::Before(1));
+
+        let room = Column::new("room", "Room", 80.0);
+        assert_eq!(choices.arranged(&[COLUMNS[0], COLUMNS[1], room, COLUMNS[2]]), [0, 3, 1, 2]);
+
+        // One that is gone is skipped.
+        assert_eq!(choices.arranged(&[COLUMNS[0], COLUMNS[1]]), [0, 1]);
     }
 
     #[test]

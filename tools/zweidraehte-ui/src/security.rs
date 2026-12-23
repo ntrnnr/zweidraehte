@@ -172,14 +172,23 @@ fn routers_without_data_secure(project: &AuthoredProject, at: SegmentRef) -> Vec
         .collect()
 }
 
+/// What to say after several edits that were assessed one by one, now that the
+/// project is no longer `before`. What one of them broke, a later one may have
+/// mended. What lost its protection is not said again, since the user was asked.
+pub fn assess_all(session: &Session, before: &AuthoredProject) -> Assessment {
+    let effect = session.editor().project().security_change_since(before);
+    let said = to_mend(describe(session, &effect, None));
+
+    Assessment { question: None, ..said }
+}
+
 /// What to say after a step that is made without a question, such as undo, now
 /// that the project is no longer `before`.
 pub fn assess_step(session: &Session, before: &AuthoredProject) -> Assessment {
     let project = session.editor().project();
     let effect = project.security_change_since(before);
 
-    let mut said = to_mend(describe(session, &effect, None));
-    said.question = None;
+    let mut said = assess_all(session, before);
     let opened = names(project, &effect.opened).map(|nets| (texts().opened_nets)(&nets));
     said.problem = match (opened, said.problem) {
         (Some(opened), Some(problem)) => Some(format!("{opened}\n{problem}")),

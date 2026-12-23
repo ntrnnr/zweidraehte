@@ -4,21 +4,24 @@
 //! caller's choice and one [`Cell`] for each [`Column`].
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::hash::Hash;
+use std::slice;
 
 use eframe::egui::containers::menu::menu_style;
 use eframe::egui::{
-    Align, Button, Checkbox, Color32, EventFilter, Id, Key, Label, Layout, Popup, PopupAnchor, PopupCloseBehavior,
-    PopupKind, Response, RichText, ScrollArea, Sense, SetOpenCommand, TextEdit, TextStyle, Ui, WidgetInfo, accesskit,
-    vec2,
+    Align, Button, Checkbox, Color32, DragAndDrop, EventFilter, Id, Key, Label, Layout, Modifiers, PointerButton,
+    Popup, PopupAnchor, PopupCloseBehavior, PopupKind, Response, RichText, ScrollArea, Sense, SetOpenCommand, Stroke,
+    TextEdit, TextStyle, Ui, WidgetInfo, accesskit, vec2,
 };
 use egui_extras::{Column as TableColumn, TableBuilder};
 
-use crate::columns::{Column, ColumnChoices, MIN_WIDTH};
+use crate::columns::{Beside, Column, ColumnChoices, DraggedColumn, MIN_WIDTH};
 use crate::highlight::{highlights_changes, show_switch};
 use crate::icons::{self, Icon};
 use crate::language::texts;
 use crate::theme::{Palette, strong};
-use crate::widgets::scroll_while_dragging;
+use crate::widgets::{scroll_while_dragging, scroll_while_dragging_column, show_beside_pointer};
 
 #[derive(Debug, Clone)]
 pub struct Cell {
@@ -87,7 +90,14 @@ pub struct Table<K> {
     /// where the rows, the filter or the order changed since.
     shown: Option<Vec<usize>>,
 
+    /// The row the user went to last, which the arrow keys go on from.
     selected: Option<K>,
+    /// All rows that are selected, with that one. Several are only selected
+    /// while they are in sight, or scrolled out of it: what the filter hides
+    /// is not to be deleted along with the rest.
+    selection: HashSet<K>,
+    /// Where a range starts that is selected with Shift.
+    anchor: Option<K>,
     reveal: bool,
     /// Whether to offer the switch that highlights changed cells.
     has_switch: bool,
@@ -112,7 +122,7 @@ pub enum RowAction<'a, K> {
 const ROW_HEIGHT: f32 = 22.0;
 const FILTER_WIDTH: f32 = 200.0;
 
-impl<K: Clone + PartialEq> Table<K> {
+impl<K: Clone + Eq + Hash> Table<K> {
     /// A table sorted by its first column.
     pub fn new(id: &'static str, columns: Vec<Column>, rows: Vec<Row<K>>) -> Self {
         debug_assert!(rows.iter().all(|row| row.cells.len() == columns.len()), "a cell for each column");
@@ -126,6 +136,8 @@ impl<K: Clone + PartialEq> Table<K> {
             descending: false,
             shown: None,
             selected: None,
+            selection: HashSet::new(),
+            anchor: None,
             reveal: false,
             has_switch: false,
             followed: 0,
@@ -154,8 +166,12 @@ impl<K: Clone + PartialEq> Table<K> {
         self.descending = other.descending;
         self.followed = other.followed;
         self.laid_out = other.laid_out;
-        self.selected = other.selected.filter(|key| self.rows.iter().any(|row| row.key == *key));
-        self.shown = None;
+
+        let keys: HashSet<&K> = self.rows.iter().map(|row| &row.key).collect();
+        self.selected = other.selected.filter(|key| keys.contains(key));
+        self.anchor = other.anchor.filter(|key| keys.contains(key));
+        self.selection = other.selection.into_iter().filter(|key| keys.contains(key)).collect();
+        self.arrange();
     }
 
     pub fn id(&self) -> &'static str {
@@ -168,12 +184,103 @@ impl<K: Clone + PartialEq> Table<K> {
 
     /// Select the row of `key` and scroll to it.
     pub fn select(&mut self, key: K) {
-        self.selected = Some(key);
+        self.select_only(key);
         self.reveal = true;
     }
 
+    /// The row the user went to last.
     pub fn selected(&self) -> Option<&K> {
         self.selected.as_ref()
+    }
+
+    /// All rows that are selected, in the order they are shown.
+    pub fn selection(&self) -> Vec<K> {
+        match &self.shown {
+            Some(shown) => self.selection_in(shown),
+            None => self.selection_in(&self.filtered_and_sorted()),
+        }
+    }
+
+    fn selection_in(&self, shown: &[usize]) -> Vec<K> {
+        // One alone counts also while the filter hides it.
+        if self.selection.len() <= 1 {
+            return self.selected.iter().cloned().collect();
+        }
+
+        let keys = shown.iter().map(|&row| &self.rows[row].key);
+        keys.filter(|key| self.selection.contains(*key)).cloned().collect()
+    }
+
+    // ================================================================================
+    // Selecting
+    // ================================================================================
+
+    fn select_only(&mut self, key: K) {
+        self.selection = HashSet::from([key.clone()]);
+        self.anchor = Some(key.clone());
+        self.selected = Some(key);
+    }
+
+    /// What a click does with `modifiers`: Ctrl adds the row or takes it away,
+    /// and Shift selects all from where the last click without it was.
+    fn click(&mut self, row: usize, shown: &[usize], modifiers: Modifiers) {
+        let key = self.rows[row].key.clone();
+
+        if modifiers.shift {
+            self.select_up_to(key, shown, modifiers.command);
+        } else if !modifiers.command {
+            self.select_only(key);
+        } else if self.selection.remove(&key) {
+            self.anchor = Some(key);
+            self.keep_one_selected(shown);
+        } else {
+            self.selection.insert(key.clone());
+            self.anchor = Some(key.clone());
+            self.selected = Some(key);
+        }
+    }
+
+    /// Select the rows between the anchor and `key`, and with `adds` leave the
+    /// others selected.
+    fn select_up_to(&mut self, key: K, shown: &[usize], adds: bool) {
+        let place = |key: &K| shown.iter().position(|&row| self.rows[row].key == *key);
+        let ends = self.anchor.as_ref().and_then(place).zip(place(&key));
+        let Some((from, to)) = ends else { return self.select_only(key) };
+
+        let range = shown[from.min(to)..=from.max(to)].iter().map(|&row| self.rows[row].key.clone());
+        let range: Vec<K> = range.collect();
+        if !adds {
+            self.selection.clear();
+        }
+        self.selection.extend(range);
+        self.selected = Some(key);
+    }
+
+    fn select_all(&mut self, shown: &[usize]) {
+        self.selection = shown.iter().map(|&row| self.rows[row].key.clone()).collect();
+        self.keep_one_selected(shown);
+    }
+
+    /// See to it that the row the user went to last is one of those selected.
+    fn keep_one_selected(&mut self, shown: &[usize]) {
+        if self.selected.as_ref().is_some_and(|key| self.selection.contains(key)) {
+            return;
+        }
+
+        self.selected = shown.iter().map(|&row| &self.rows[row].key).find(|key| self.selection.contains(*key)).cloned();
+    }
+
+    /// Filter and sort the rows. Of several that are selected, those that are
+    /// hidden now are no longer.
+    fn arrange(&mut self) {
+        let shown = self.filtered_and_sorted();
+
+        if self.selection.len() > 1 {
+            let in_sight: HashSet<&K> = shown.iter().map(|&row| &self.rows[row].key).collect();
+            self.selection.retain(|key| in_sight.contains(key));
+        }
+        self.keep_one_selected(&shown);
+        self.shown = Some(shown);
     }
 
     /// Show the rows that contain every word of `filter`, in any column. A
@@ -265,13 +372,21 @@ impl<K: Clone + PartialEq> Table<K> {
     }
 
     /// [`Self::show`], and hand each row that is drawn to `on_row`, to give it
-    /// a menu or to let it be dragged.
-    pub fn show_with(&mut self, ui: &mut Ui, mut on_row: impl FnMut(&Response, &K)) -> Option<RowAction<'_, K>> {
+    /// a menu or to let it be dragged. It also gets the rows that this is about:
+    /// all that are selected where the row is one of them, else the row alone.
+    ///
+    /// Several rows can only be selected here. A table that does nothing with
+    /// a row has no use for that.
+    pub fn show_with(&mut self, ui: &mut Ui, mut on_row: impl FnMut(&Response, &K, &[K])) -> Option<RowAction<'_, K>> {
         self.show_rows(ui, Some(&mut on_row))
     }
 
     fn show_rows(&mut self, ui: &mut Ui, on_row: Option<OnRow<'_, K>>) -> Option<RowAction<'_, K>> {
-        let shown = self.shown.take().unwrap_or_else(|| self.filtered_and_sorted());
+        if self.shown.is_none() {
+            self.arrange();
+        }
+        let shown = self.shown.take().unwrap_or_default();
+        let takes_several = on_row.is_some();
 
         if shown.is_empty() {
             let text = if self.rows.is_empty() { texts().nothing_here } else { texts().no_row_matches };
@@ -289,7 +404,7 @@ impl<K: Clone + PartialEq> Table<K> {
         }
 
         let focus = ui.scope_id().with("table");
-        let from_keys = self.handle_keys(ui, focus, &shown);
+        let from_keys = self.handle_keys(ui, focus, &shown, takes_several);
 
         let clicked = ScrollArea::horizontal()
             .auto_shrink(false)
@@ -300,41 +415,56 @@ impl<K: Clone + PartialEq> Table<K> {
         self.followed = choices.revision();
         let opens_menu = matches!(clicked, Some(Click::Menu(_)));
         self.show_header_menu(ui, &mut choices, opens_menu.then_some(SetOpenCommand::Bool(true)));
+        if let Some(Click::Drop(column, target)) = clicked {
+            choices.move_column(&self.columns, column, target);
+        }
 
         if choices.revision() != before {
             choices.store(ui, self.id);
             ui.ctx().request_repaint();
         }
-        self.shown = Some(shown);
 
         if clicked.is_some() {
             ui.memory_mut(|memory| memory.request_focus(focus));
         }
 
-        let action = match clicked {
-            Some(Click::Header(column)) => {
-                self.sort_by(column);
-                None
+        let modifiers = if takes_several { ui.input(|input| input.modifiers) } else { Modifiers::NONE };
+        let opens = match clicked {
+            Some(Click::Row(row)) => {
+                self.click(row, &shown, modifiers);
+                Some(false)
             }
-            Some(Click::Menu(column)) => {
-                self.menu_column = column;
-                None
+            // The menu is about all rows that are selected, if this is one.
+            Some(Click::RowMenu(row)) => {
+                if !self.selection.contains(&self.rows[row].key) {
+                    self.select_only(self.rows[row].key.clone());
+                }
+                Some(false)
             }
-            Some(Click::Row(row)) => Some((row, false)),
-            Some(Click::RowTwice(row)) => Some((row, true)),
+            Some(Click::RowTwice(row)) => {
+                self.select_only(self.rows[row].key.clone());
+                Some(true)
+            }
+            Some(Click::Header(_) | Click::Menu(_) | Click::Drop(..)) => None,
             None => from_keys,
         };
+        self.shown = Some(shown);
 
-        let (row, opens) = action?;
-        let key = &self.rows[row].key;
-        self.selected = Some(key.clone());
+        match clicked {
+            Some(Click::Header(column)) => self.sort_by(column),
+            Some(Click::Menu(column)) => self.menu_column = column,
+            _ => {}
+        }
+
+        let opens = opens?;
+        let key = self.selected.as_ref()?;
 
         Some(if opens { RowAction::Open(key) } else { RowAction::Select(key) })
     }
 
-    /// Up and down move the selection, Enter opens it. Returns the row, and
-    /// whether to open it.
-    fn handle_keys(&mut self, ui: &mut Ui, focus: Id, shown: &[usize]) -> Option<(usize, bool)> {
+    /// Up and down move the selection, or extend it with Shift, and Enter opens
+    /// it. Returns whether to open it, where one of them was pressed.
+    fn handle_keys(&mut self, ui: &mut Ui, focus: Id, shown: &[usize], takes_several: bool) -> Option<bool> {
         ui.interact(ui.max_rect(), focus, Sense::focusable_noninteractive());
 
         if !ui.memory(|memory| memory.has_focus(focus)) {
@@ -345,26 +475,40 @@ impl<K: Clone + PartialEq> Table<K> {
         let arrows = EventFilter { vertical_arrows: true, ..EventFilter::default() };
         ui.memory_mut(|memory| memory.set_focus_lock_filter(focus, arrows));
 
-        let current = self.position_of_selected(shown)?;
         // With Alt or Ctrl a key means something else.
-        let pressed = |key| ui.input(|input| input.modifiers.is_none() && input.key_pressed(key));
+        let pressed_with =
+            |modifiers, key| ui.input(|input| input.modifiers.matches_exact(modifiers) && input.key_pressed(key));
+        let pressed = |key| pressed_with(Modifiers::NONE, key);
 
-        if pressed(Key::Enter) {
-            return Some((shown[current], true));
+        if takes_several && pressed_with(Modifiers::COMMAND, Key::A) {
+            self.select_all(shown);
+            return Some(false);
         }
 
-        let target = if pressed(Key::ArrowDown) {
+        let current = self.position_of_selected(shown)?;
+        if pressed(Key::Enter) {
+            return Some(true);
+        }
+
+        let extends = |key| takes_several && pressed_with(Modifiers::SHIFT, key);
+        let is_extended = extends(Key::ArrowDown) || extends(Key::ArrowUp);
+
+        let target = if pressed(Key::ArrowDown) || extends(Key::ArrowDown) {
             current + 1
-        } else if pressed(Key::ArrowUp) {
+        } else if pressed(Key::ArrowUp) || extends(Key::ArrowUp) {
             current.checked_sub(1)?
         } else {
             return None;
         };
 
-        let row = *shown.get(target)?;
-        self.selected = Some(self.rows[row].key.clone());
+        let key = self.rows[*shown.get(target)?].key.clone();
+        if is_extended {
+            self.select_up_to(key, shown, false);
+        } else {
+            self.select_only(key);
+        }
         self.reveal = true;
-        Some((row, false))
+        Some(false)
     }
 
     /// Where the selected row stands among those shown.
@@ -383,8 +527,11 @@ impl<K: Clone + PartialEq> Table<K> {
     ) -> Option<Click> {
         let palette = Palette::from_ui(ui);
         let mut clicked = None;
-        let visible: Vec<usize> =
-            (0..self.columns.len()).filter(|&index| choices.is_shown(&self.columns[index])).collect();
+        let mut visible = choices.arranged(&self.columns);
+        visible.retain(|&index| choices.is_shown(&self.columns[index]));
+        let chosen = self.selection_in(shown);
+
+        scroll_while_dragging_column(ui);
 
         let highlights = highlights_changes(ui);
         let mut builder = TableBuilder::new(ui)
@@ -431,7 +578,9 @@ impl<K: Clone + PartialEq> Table<K> {
                 response
                     .widget_info(|| WidgetInfo::selected(accesskit::Role::ColumnHeader, true, is_sorted, column.title));
 
-                if response.clicked() {
+                if let Some(target) = drag_column(&response, self.id, index, column) {
+                    clicked = Some(target);
+                } else if response.clicked() {
                     clicked = Some(Click::Header(index));
                 } else if response.secondary_clicked() {
                     clicked = Some(Click::Menu(index));
@@ -456,7 +605,7 @@ impl<K: Clone + PartialEq> Table<K> {
             body.rows(ROW_HEIGHT, shown.len(), |mut drawn| {
                 let index = shown[drawn.index()];
                 let row = &self.rows[index];
-                let is_selected = self.selected.as_ref() == Some(&row.key);
+                let is_selected = self.selection.contains(&row.key);
                 drawn.set_selected(is_selected);
 
                 for cell in visible.iter().map(|&index| &row.cells[index]) {
@@ -482,14 +631,18 @@ impl<K: Clone + PartialEq> Table<K> {
                     WidgetInfo::selected(accesskit::Role::Row, true, is_selected, texts.join(" "))
                 });
 
-                if response.double_clicked() {
+                // Two clicks with Ctrl select a row and take it away again.
+                if response.double_clicked() && response.ctx.input(|input| input.modifiers.is_none()) {
                     clicked = Some(Click::RowTwice(index));
-                } else if response.clicked() || response.secondary_clicked() {
+                } else if response.clicked() {
                     clicked = Some(Click::Row(index));
+                } else if response.secondary_clicked() {
+                    clicked = Some(Click::RowMenu(index));
                 }
 
                 if let Some(on_row) = &mut on_row {
-                    on_row(&response, &row.key);
+                    let about = if is_selected { &chosen } else { slice::from_ref(&row.key) };
+                    on_row(&response, &row.key, about);
                 }
             });
         });
@@ -567,14 +720,50 @@ impl<K: Clone + PartialEq> Table<K> {
     }
 }
 
-type OnRow<'a, K> = &'a mut dyn FnMut(&Response, &K);
+/// Let a column be dragged by its header, and others be dropped beside it.
+/// Returns what a drop asks for.
+fn drag_column(response: &Response, table: &'static str, index: usize, column: &Column) -> Option<Click> {
+    let context = &response.ctx;
+    let this = DraggedColumn { table, column: index };
+
+    if response.drag_started_by(PointerButton::Primary) && column.can_be_hidden() {
+        DragAndDrop::set_payload(context, this);
+    }
+    if response.dragged() && DragAndDrop::payload::<DraggedColumn>(context).is_some_and(|dragged| *dragged == this) {
+        show_beside_pointer(context, None, column.title);
+    }
+
+    let dragged = response.dnd_hover_payload::<DraggedColumn>().filter(|dragged| dragged.table == table)?;
+    if *dragged == this {
+        return None;
+    }
+
+    // Nothing goes in front of the icon of the row.
+    let area = response.rect;
+    let is_before = column.can_be_hidden() && context.pointer_latest_pos().is_some_and(|at| at.x < area.center().x);
+    let (x, target) =
+        if is_before { (area.left() + 1.0, Beside::Before(index)) } else { (area.right() - 1.0, Beside::After(index)) };
+
+    let palette = Palette::from_context(context);
+    let painter = context.layer_painter(response.layer_id).with_clip_rect(response.interact_rect);
+    painter.vline(x, area.y_range(), Stroke::new(3.0, palette.accent));
+
+    response.dnd_release_payload::<DraggedColumn>().map(|dragged| Click::Drop(dragged.column, target))
+}
+
+type OnRow<'a, K> = &'a mut dyn FnMut(&Response, &K, &[K]);
 
 /// What was clicked: a column by its place in `columns`, or a row by its place in `rows`.
+#[derive(Clone, Copy)]
 enum Click {
     Header(usize),
     /// The other mouse button on a header.
     Menu(usize),
+    /// A column was dropped beside another one.
+    Drop(usize, Beside),
     Row(usize),
+    /// The other mouse button on a row.
+    RowMenu(usize),
     RowTwice(usize),
 }
 
@@ -655,8 +844,7 @@ mod tests {
         assert!(harness.query_by_label("1.1.500 Device").is_none());
 
         // Scrolled to the middle it still draws a window full, of other rows.
-        harness.state_mut().selected = Some(500);
-        harness.state_mut().reveal = true;
+        harness.state_mut().select(500);
         harness.run();
 
         let drawn = harness.query_all_by_role(accesskit::Role::Row).count();
@@ -684,6 +872,121 @@ mod tests {
         harness.key_press(Key::ArrowDown);
         harness.run();
         assert_eq!(harness.state().selected(), Some(&1));
+    }
+
+    /// A table whose rows can be acted upon, so that several can be selected.
+    fn harness_for_several<'a>(table: Table<u16>) -> Harness<'a, Table<u16>> {
+        Harness::builder()
+            .with_size([400.0, 300.0])
+            .with_context_setup(|context| install(context, DEFAULT_COLOUR))
+            .build_ui_state(
+                |ui: &mut egui::Ui, table: &mut Table<u16>| {
+                    table.show_with(ui, |_, _, _| {});
+                },
+                table,
+            )
+    }
+
+    fn click_with(harness: &mut Harness<'_, Table<u16>>, row: &str, modifiers: Modifiers) {
+        harness.get_by_label(row).click_modifiers(modifiers);
+        harness.run();
+    }
+
+    #[test]
+    fn several_rows_are_selected_with_ctrl_and_shift() {
+        let names: Vec<(u16, &str)> = (1..=6).map(|number| (number, "Lamp")).collect();
+        let mut harness = harness_for_several(devices(&names));
+        harness.run();
+        let selection = |harness: &Harness<'_, Table<u16>>| harness.state().selection();
+
+        click_with(&mut harness, "1.1.4 Lamp", Modifiers::NONE);
+        click_with(&mut harness, "1.1.2 Lamp", Modifiers::COMMAND);
+        assert_eq!(selection(&harness), [2, 4], "in the order shown");
+        assert_eq!(harness.state().selected(), Some(&2));
+
+        // From the last one that was clicked without Shift.
+        click_with(&mut harness, "1.1.3 Lamp", Modifiers::SHIFT);
+        assert_eq!(selection(&harness), [2, 3]);
+        click_with(&mut harness, "1.1.1 Lamp", Modifiers::SHIFT);
+        assert_eq!(selection(&harness), [1, 2]);
+
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::ArrowDown);
+        harness.run();
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::ArrowDown);
+        harness.run();
+        assert_eq!(selection(&harness), [2, 3]);
+
+        // The one the user went to last is taken away, another one steps in.
+        click_with(&mut harness, "1.1.3 Lamp", Modifiers::COMMAND);
+        assert_eq!((selection(&harness), harness.state().selected()), (vec![2], Some(&2)));
+
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        harness.run();
+        assert_eq!(selection(&harness), [1, 2, 3, 4, 5, 6]);
+
+        // The other mouse button leaves a selection it is used on.
+        harness.get_by_label("1.1.5 Lamp").click_secondary();
+        harness.run();
+        assert_eq!(selection(&harness).len(), 6);
+
+        click_with(&mut harness, "1.1.5 Lamp", Modifiers::NONE);
+        assert_eq!(selection(&harness), [5]);
+        harness.get_by_label("1.1.6 Lamp").click_secondary();
+        harness.run();
+        assert_eq!(selection(&harness), [6]);
+    }
+
+    #[test]
+    fn of_several_selected_rows_a_filter_leaves_only_those_it_shows() {
+        let mut table = devices(&[(1, "Lamp"), (2, "Blind"), (3, "Lamp")]);
+        table.arrange();
+        table.select_all(&[0, 1, 2]);
+        table.click(1, &[0, 1, 2], Modifiers::SHIFT);
+        table.select_all(&[0, 1, 2]);
+        assert_eq!(table.selected(), Some(&2));
+
+        table.set_filter("lamp");
+        table.arrange();
+        assert_eq!((table.selection(), table.selected()), (vec![1, 3], Some(&1)));
+
+        // The same after an edit that a row has gone with.
+        let mut edited = devices(&[(2, "Blind"), (3, "Lamp")]);
+        edited.look_like(table);
+        assert_eq!((edited.selection(), edited.selected()), (vec![3], Some(&3)));
+    }
+
+    #[test]
+    fn a_table_that_does_nothing_with_rows_selects_one() {
+        let mut harness = harness(devices(&[(1, "Relay"), (2, "Dimmer")]));
+        harness.run();
+
+        click_with(&mut harness, "1.1.1 Relay", Modifiers::NONE);
+        click_with(&mut harness, "1.1.2 Dimmer", Modifiers::COMMAND);
+        assert_eq!(harness.state().selection(), [2]);
+    }
+
+    #[test]
+    fn a_column_is_dragged_to_another_place() {
+        let mut harness = harness(devices(&[(1, "Relay"), (2, "Dimmer")]));
+        harness.run();
+        let header = |harness: &Harness<'_, Table<u16>>, title| {
+            harness.get_by_role_and_label(accesskit::Role::ColumnHeader, title).rect()
+        };
+
+        let (from, to) = (header(&harness, "Name"), header(&harness, "Address"));
+        let start = egui::pos2(from.left() + 20.0, from.center().y);
+        harness.drag_at(start);
+        harness.step();
+        for step in 1..=8 {
+            harness.hover_at(start + (egui::pos2(to.left() + 8.0, to.center().y) - start) * (step as f32 / 8.0));
+            harness.step();
+        }
+        harness.drop_at(egui::pos2(to.left() + 8.0, to.center().y));
+        harness.run();
+
+        assert!(header(&harness, "Name").left() < header(&harness, "Address").left());
+        harness.get_by_label("Relay 1.1.1");
+        assert_eq!(harness.state().sort_column, 0, "a drag does not sort");
     }
 
     #[test]

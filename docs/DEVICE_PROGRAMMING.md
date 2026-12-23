@@ -1185,6 +1185,14 @@ the selected item. A double click on a row, or `Enter`, goes to what the row
 stands for. `Alt+Left` and `Alt+Right` go back and forward, as do the side
 buttons of a mouse.
 
+Several rows of a table can be selected: `Ctrl` and a click add a row or take it
+away, `Shift` and a click select up to it, `Shift` with the up and down keys
+does the same from the keyboard, and `Ctrl+A` selects all. Deleting, unlinking
+and dragging then work on all of them, as one step to undo. If it cannot be done
+with one of them, nothing is done and the message names that one. A row that the
+filter hides is no longer selected along with others. The properties are those
+of one row, and say so.
+
 The plus in the toolbar adds spaces, areas, lines, groups or group addresses,
 whichever go into what is selected in the tree. Any number of them can be added
 as one step. Each row of the dialog has a name and a count: "Lamp" three times
@@ -1222,6 +1230,10 @@ from one pane to another. `Escape` ends it without a change.
   step to undo together with the link.
 - A device goes into a room, or into none on "In no room".
 - A space goes into another one, or on the root to the top of the building.
+- A selected row takes the others that are selected along. Several group
+  addresses are linked with an object in the order the table shows them, so the
+  first is the one it sends to if it had none. What is linked or in the room
+  already is left out.
 
 Something held over a closed node of a tree opens it.
 
@@ -1321,11 +1333,12 @@ close it. Every pane can be split again as long as there is room, and the
 bars between panes can be dragged. How the panes are arranged is not kept
 between runs.
 
-A click on the header of a table sorts by that column. The other mouse button
-opens a menu there, which hides and shows columns and fits their widths to the
-contents. Some columns, such as comments and identifiers, are hidden until they
-are chosen there. The choices are kept for each kind of table, and are the same
-in all panes and projects.
+A click on the header of a table sorts by that column, and dragging it puts the
+column in another place. The other mouse button opens a menu there, which hides
+and shows columns, fits their widths to the contents, and brings the default
+columns back. Some columns, such as comments and identifiers, are hidden until
+they are chosen there. The choices are kept for each kind of table, and are the
+same in all panes and projects.
 
 The arrow in the corner of the properties hides them. A narrow bar stays, with
 an arrow to bring them back and a button for each of their sections.

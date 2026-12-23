@@ -2,11 +2,12 @@
 
 use eframe::egui::style::ScrollAnimation;
 use eframe::egui::{
-    Align, Align2, Button, Color32, CornerRadius, DragAndDrop, FontId, Frame, Label, Layout, Panel, Pos2, Rect,
-    Response, RichText, Sense, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2, WidgetInfo, WidgetText,
-    accesskit, pos2, vec2,
+    Align, Align2, Button, Color32, Context, CornerRadius, DragAndDrop, FontId, Frame, Id, Label, LayerId, Layout,
+    Order, Panel, Pos2, Rect, Response, RichText, Sense, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2,
+    WidgetInfo, WidgetText, accesskit, pos2, vec2,
 };
 
+use crate::columns::DraggedColumn;
 use crate::icons::{self, Icon};
 use crate::language::texts;
 use crate::theme::Palette;
@@ -169,27 +170,65 @@ pub fn scroll_to_row(ui: &Ui, first: usize, row: usize, height: f32) {
 }
 
 /// Scroll from inside a scroll area while something is dragged along its
-/// upper or lower edge, to get to a row that is not in sight.
+/// upper or lower edge, to get to a row that is not in sight. A column has
+/// nothing to look for there.
 pub fn scroll_while_dragging(ui: &Ui) {
+    if DragAndDrop::has_any_payload(ui.ctx()) && !DragAndDrop::has_payload_of_type::<DraggedColumn>(ui.ctx()) {
+        scroll_at_edges(ui, Vec2::Y);
+    }
+}
+
+/// The same for a column, along the left and the right edge.
+pub fn scroll_while_dragging_column(ui: &Ui) {
+    if DragAndDrop::has_payload_of_type::<DraggedColumn>(ui.ctx()) {
+        scroll_at_edges(ui, Vec2::X);
+    }
+}
+
+/// Scroll along `axis` where the pointer is close to an edge of what is in
+/// sight.
+fn scroll_at_edges(ui: &Ui, axis: Vec2) {
     const EDGE: f32 = 26.0;
     /// Points in a second.
     const SPEED: f32 = 420.0;
 
     let in_sight = ui.clip_rect();
-    let pointer = ui.ctx().pointer_latest_pos().filter(|at| in_sight.contains(*at));
-    let Some(pointer) = pointer.filter(|_| DragAndDrop::has_any_payload(ui.ctx())) else { return };
+    let Some(pointer) = ui.ctx().pointer_latest_pos().filter(|at| in_sight.contains(*at)) else { return };
 
-    let direction = if pointer.y < in_sight.top() + EDGE {
+    let direction = if (pointer - in_sight.min).dot(axis) < EDGE {
         1.0
-    } else if pointer.y > in_sight.bottom() - EDGE {
+    } else if (in_sight.max - pointer).dot(axis) < EDGE {
         -1.0
     } else {
         return;
     };
 
     let distance = direction * SPEED * ui.input(|input| input.stable_dt.min(0.1));
-    ui.scroll_with_delta_animation(vec2(0.0, distance), ScrollAnimation::none());
+    ui.scroll_with_delta_animation(axis * distance, ScrollAnimation::none());
     ui.ctx().request_repaint();
+}
+
+/// Draw the name of what is being dragged beside the pointer.
+pub fn show_beside_pointer(context: &Context, icon: Option<Icon>, label: &str) {
+    let Some(pointer) = context.pointer_interact_pos() else { return };
+
+    let palette = Palette::from_context(context);
+    let painter = context.layer_painter(LayerId::new(Order::Tooltip, Id::unique("dragged")));
+    let font = TextStyle::Body.resolve(&context.global_style());
+    let text = painter.layout_no_wrap(label.to_owned(), font.clone(), palette.text);
+    let indent = if icon.is_some() { 30.0 } else { 8.0 };
+
+    // Above the pointer, since a tooltip goes below it.
+    let size = vec2(text.size().x + indent + 8.0, 26.0);
+    let area = Rect::from_min_size(pos2(pointer.x + 14.0, pointer.y - size.y - 4.0), size);
+    painter.rect(area, 3.0, palette.panel, palette.border_stroke(), StrokeKind::Inside);
+
+    if let Some(icon) = icon {
+        let icon_at = pos2(area.left() + 8.0, area.center().y);
+        let icon_font = FontId::new(font.size + 3.0, icon.family());
+        painter.text(icon_at, Align2::LEFT_CENTER, icon.glyph, icon_font, palette.tint(icon.tint));
+    }
+    painter.galley(pos2(area.left() + indent, area.center().y - text.size().y / 2.0), text, palette.text);
 }
 
 #[cfg(test)]

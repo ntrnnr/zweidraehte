@@ -262,6 +262,11 @@ pub struct Texts {
     pub add_middle_group: &'static str,
     pub add_group_address: &'static str,
     pub delete: &'static str,
+    /// What else goes with several devices, or segments and their couplers,
+    /// which are listed below.
+    pub delete_devices: &'static str,
+    pub delete_segments: &'static str,
+    pub one_of_several: &'static str,
     pub has_devices: &'static str,
     pub is_segment_coupler: &'static str,
     pub is_gone: &'static str,
@@ -428,6 +433,9 @@ pub struct Texts {
     pub too_many_addresses: fn(usize) -> String,
     pub added_named: fn(&str) -> String,
     pub added_count: fn(usize) -> String,
+    /// Several things of any kind, as one name.
+    pub entries: fn(usize) -> String,
+    pub selected_count: fn(usize) -> String,
     pub to_be_added: fn(usize) -> String,
     pub unlink_from: fn(&str) -> String,
     /// The number of the object, and its device.

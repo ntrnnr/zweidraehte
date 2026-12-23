@@ -1725,6 +1725,154 @@ fn escape_ends_a_drag_without_a_change() {
     assert_eq!(room_of(&mut harness, "actuator"), None);
 }
 
+/// Click a row where nothing is in front of it, `modifiers` held down.
+fn click_row(harness: &mut Harness<'_, App>, label: &str, modifiers: Modifiers) {
+    let pos = start_of(harness, Role::Row, label);
+    harness.hover_at(pos);
+    for pressed in [true, false] {
+        let button = egui::PointerButton::Primary;
+        harness.event_modifiers(egui::Event::PointerButton { pos, button, pressed, modifiers }, modifiers);
+    }
+    // Two in a row are not meant as a double click.
+    harness.run_steps(30);
+    harness.run();
+}
+
+fn undo(harness: &mut Harness<'_, App>) {
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run();
+}
+
+#[test]
+fn several_devices_go_into_a_room_as_one_step() {
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+    let rooms = |harness: &mut Harness<'_, App>| {
+        ["kitchen_button", "hall_button", "actuator"].map(|device| room_of(harness, device).unwrap_or_default())
+    };
+
+    click_row(&mut harness, "1.1.9 Hall button Hall", Modifiers::NONE);
+    click_row(&mut harness, "1.1.100 Actuator", Modifiers::SHIFT);
+    harness.get_by_label("3 entries selected");
+
+    // Also one that is there already.
+    let (device, floor) = ((Role::Row, "1.1.10 Kitchen button Kitchen"), (Role::TreeItem, "Ground floor"));
+    drag_and_drop(&mut harness, device, floor);
+    assert_eq!(rooms(&mut harness), ["ground_floor"; 3]);
+
+    undo(&mut harness);
+    assert_eq!(rooms(&mut harness), ["kitchen", "hall", ""]);
+
+    // A row that is not selected goes alone.
+    click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
+    click_row(&mut harness, "1.1.9 Hall button Hall", Modifiers::COMMAND);
+    drag_and_drop(&mut harness, device, floor);
+    assert_eq!(rooms(&mut harness), ["ground_floor", "hall", ""]);
+}
+
+#[test]
+fn several_group_addresses_are_linked_with_an_object_or_none() {
+    let project = plain_house();
+    let mut harness = dimmer(&project);
+
+    // The first one is linked with it already.
+    click_row(&mut harness, "1/0/1 Kitchen light 1.001 1 bit 2", Modifiers::NONE);
+    click_row(&mut harness, "2/1/10 Blind 0", Modifiers::SHIFT);
+    drag_and_drop(&mut harness, (Role::Row, "1/0/2 Hall light 1.001 1 bit 2"), FIRST_OBJECT);
+    assert_eq!(links(&mut harness, 0), ["1/0/1", "1/0/2", "2/1/10"]);
+
+    undo(&mut harness);
+    assert_eq!(links(&mut harness, 0), ["1/0/1"]);
+
+    let source = source_of(&mut harness);
+    fs::write(&project.path, source.replace("net blind {", "net blind : 9.001 {")).expect("it can be written again");
+    let mut harness = dimmer(&project);
+    click_row(&mut harness, "1/0/2 Hall light 1.001 1 bit 2", Modifiers::NONE);
+    click_row(&mut harness, "2/1/10 Blind 9.001 2 byte 0", Modifiers::COMMAND);
+    let end = drag(&mut harness, (Role::Row, "2/1/10 Blind 9.001 2 byte 0"), FIRST_OBJECT);
+    harness.get_by_label_contains("2/1/10 Blind: ");
+    harness.drop_at(end);
+    harness.run();
+    assert_eq!(links(&mut harness, 0), ["1/0/1"]);
+}
+
+/// Both the hall light, which is secured, and the blind go to an actuator
+/// without Data Secure.
+#[test]
+fn several_links_are_asked_about_at_once() {
+    let project = secured_hall();
+    let mut harness = dimmer(&project);
+
+    for _ in 0..2 {
+        click_row(&mut harness, HALL_LIGHT.1, Modifiers::NONE);
+        click_row(&mut harness, "2/1/10 Blind 0", Modifiers::COMMAND);
+        drag_and_drop(&mut harness, HALL_LIGHT, UNLINKED_OBJECT);
+        harness.get_by_label("1/0/2 Hall light");
+        assert!(links(&mut harness, 0).is_empty(), "nothing is done before the answer");
+
+        press(&mut harness, "Cancel");
+        assert!(links(&mut harness, 0).is_empty());
+    }
+
+    drag_and_drop(&mut harness, HALL_LIGHT, UNLINKED_OBJECT);
+    press(&mut harness, "Continue without Data Secure");
+    assert_eq!(links(&mut harness, 0), ["1/0/2", "2/1/10"]);
+
+    undo(&mut harness);
+    assert!(links(&mut harness, 0).is_empty());
+}
+
+#[test]
+fn several_rows_are_deleted_as_one_step() {
+    let project = plain_house();
+    let mut harness = window(Theme::Light, Some(&project));
+    let before = source_of(&mut harness);
+
+    click_row(&mut harness, "1/0/1 Kitchen light 1.001 1 bit 2", Modifiers::NONE);
+    click_row(&mut harness, "2/1/10 Blind 0", Modifiers::COMMAND);
+    harness.key_press(Key::Delete);
+    harness.run();
+    let source = source_of(&mut harness);
+    assert!(
+        !source.contains("net kitchen_light") && !source.contains("net blind") && source.contains("net hall_light")
+    );
+    assert!(harness.query_all_by_label_contains("Deleted 2 entries and 2 links").count() > 0);
+    undo(&mut harness);
+    assert_eq!(source_of(&mut harness), before);
+
+    // The question names the devices.
+    click_row(&mut harness, "1.1.9 Hall button Hall", Modifiers::NONE);
+    click_row(&mut harness, "1.1.100 Actuator", Modifiers::COMMAND);
+    harness.key_press(Key::Delete);
+    harness.run();
+    harness.get_by_label("Delete 2 entries?");
+    harness.get_by_role_and_label(Role::Label, "1.1.100 Actuator");
+    harness.get_all_by_role_and_label(Role::Button, "Delete").last().expect("the dialog has one").click();
+    harness.run();
+    let source = source_of(&mut harness);
+    assert!(!source.contains("device actuator") && !source.contains("device hall_button"));
+    assert!(source.contains("device kitchen_button"));
+}
+
+#[test]
+fn several_objects_are_unlinked_as_one_step() {
+    let project = plain_house();
+    let mut harness = dimmer(&project);
+    let second = harness
+        .query_all_by_role(Role::Row)
+        .filter_map(|row| row.accesskit_node().label())
+        .find(|label| label.starts_with("1 ") && label.contains("Hall light 1/0/2"));
+
+    click_row(&mut harness, FIRST_OBJECT.1, Modifiers::NONE);
+    click_row(&mut harness, &second.expect("the object is listed"), Modifiers::COMMAND);
+    harness.key_press(Key::Delete);
+    harness.run();
+    assert!(links(&mut harness, 0).is_empty() && links(&mut harness, 1).is_empty());
+
+    undo(&mut harness);
+    assert_eq!((links(&mut harness, 0).len(), links(&mut harness, 1).len()), (1, 1));
+}
+
 // ================================================================================
 // Security, KNX/IP and keys
 // ================================================================================
