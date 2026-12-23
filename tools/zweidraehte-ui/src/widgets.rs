@@ -1,5 +1,6 @@
 //! Small pieces that more than one part of the window uses.
 
+use eframe::egui::style::ScrollAnimation;
 use eframe::egui::{
     Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Panel, Pos2, Rect, Response, RichText, Sense,
     StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2, WidgetInfo, WidgetText, accesskit, pos2, vec2,
@@ -132,4 +133,25 @@ pub fn tab_button(ui: &mut Ui, is_active: bool, icon: Icon, title: &str, count: 
     }
 
     response
+}
+
+/// Scroll to `row` from inside [`ScrollArea::show_rows`], where the first row
+/// drawn is `first` and there is no space between the rows.
+///
+/// A row in sight stays where it is, and the one next to the edge comes in by
+/// itself, so walking through the rows moves them one at a time. Anything
+/// further away goes to the middle, to be seen with what is around it.
+///
+/// This leaves it to the scroll area to stop at the end of its contents. An
+/// offset set from outside can be past the end, and springs back from there.
+///
+/// [`ScrollArea::show_rows`]: eframe::egui::ScrollArea::show_rows
+pub fn scroll_to_row(ui: &Ui, first: usize, row: usize, height: f32) {
+    let in_sight = ui.clip_rect();
+    let top = ui.max_rect().top() + (row as f32 - first as f32) * height;
+    let area = Rect::from_x_y_ranges(in_sight.x_range(), top..=top + height);
+
+    let is_near = in_sight.expand2(vec2(0.0, height + 1.0)).contains_rect(area);
+    let align = if is_near { None } else { Some(Align::Center) };
+    ui.scroll_to_rect_animation(area, align, ScrollAnimation::none());
 }

@@ -14,7 +14,7 @@ use eframe::egui::{
 use crate::icons::{self, Icon};
 use crate::language::texts;
 use crate::theme::Palette;
-use crate::widgets::badge;
+use crate::widgets::{badge, scroll_to_row};
 
 #[derive(Debug, Clone)]
 pub struct Node<K> {
@@ -50,11 +50,13 @@ pub struct TreeState<K> {
     open: HashSet<K>,
     /// Scroll to the selected node the next time the tree is drawn.
     reveal: bool,
+    /// The node that was clicked when the tree was last drawn.
+    clicked: Option<K>,
 }
 
 impl<K> Default for TreeState<K> {
     fn default() -> Self {
-        Self { open: HashSet::new(), reveal: false }
+        Self { open: HashSet::new(), reveal: false, clicked: None }
     }
 }
 
@@ -82,11 +84,15 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
 
     /// Open everything above `key` and scroll to it, so a node selected
     /// somewhere else is in sight here.
+    ///
+    /// A node that was just clicked in this tree stays where it is, even if
+    /// the edge cuts it off: the second click of a double click has to find
+    /// it in the same place.
     pub fn reveal(&mut self, nodes: &[Node<K>], key: &K) {
         let Some(above) = path_to(nodes, key) else { return };
 
         self.open.extend(above.iter().rev().skip(1).map(|node| node.key.clone()));
-        self.reveal = true;
+        self.reveal = self.clicked.as_ref() != Some(key);
     }
 
     /// Draw the tree and return the key the user selected, if any. The caller
@@ -117,25 +123,25 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
         let selected_row = rows.iter().position(|row| row.node.key == *selected);
         let mut chosen = self.handle_keys(ui, focus, &rows, selected_row);
 
-        let mut scroll = ScrollArea::vertical().auto_shrink(false);
+        self.clicked = None;
         let to_reveal = if std::mem::take(&mut self.reveal) { selected_row } else { None };
-
-        if let Some(row) = to_reveal {
-            let middle = row as f32 * ROW_HEIGHT - (ui.available_height() - ROW_HEIGHT) / 2.0;
-            scroll = scroll.vertical_scroll_offset(middle.max(0.0));
-        }
 
         ui.spacing_mut().item_spacing.y = 0.0;
         let mut toggled = None;
 
-        scroll.show_rows(ui, ROW_HEIGHT, rows.len(), |ui, in_sight| {
+        ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_HEIGHT, rows.len(), |ui, in_sight| {
+            if let Some(row) = to_reveal {
+                scroll_to_row(ui, in_sight.start, row, ROW_HEIGHT);
+            }
+
             for index in in_sight {
                 let row = &rows[index];
 
                 match self.show_row(ui, row, Some(index) == selected_row, &mut menu) {
                     Some(Click::Select) => {
                         ui.memory_mut(|memory| memory.request_focus(focus));
-                        chosen = Some(row.node.key.clone());
+                        self.clicked = Some(row.node.key.clone());
+                        chosen = self.clicked.clone();
                     }
                     Some(Click::Toggle) => toggled = Some(row.node.key.clone()),
                     None => {}
@@ -404,5 +410,147 @@ mod tests {
         harness.run();
 
         assert!(harness.query_by_label("Node 4000").is_some());
+    }
+
+    /// The window goes to what was clicked, and reveals it like anything else
+    /// it goes to.
+    fn harness_that_reveals<'a>(nodes: Vec<Node<u32>>) -> Harness<'a, Example> {
+        let state = Example { nodes, tree: TreeState::default(), selected: 0 };
+
+        Harness::builder()
+            .with_size([300.0, 240.0])
+            // As fast as on a screen, to catch what moves for a frame only.
+            .with_step_dt(1.0 / 60.0)
+            .with_max_steps(120)
+            .with_context_setup(|context| install(context, DEFAULT_COLOUR))
+            .build_ui_state(
+                |ui: &mut egui::Ui, Example { nodes, tree, selected }: &mut Example| {
+                    if let Some(key) = tree.show(ui, nodes, selected) {
+                        tree.reveal(nodes, &key);
+                        *selected = key;
+                    }
+                },
+                state,
+            )
+    }
+
+    fn top_of(harness: &Harness<'_, Example>, label: &str) -> f32 {
+        harness.get_by_label(label).rect().top()
+    }
+
+    /// Click `label`, and check in each frame after it that nothing moved.
+    fn click_and_watch(harness: &mut Harness<'_, Example>, label: &str) {
+        let before = top_of(harness, label);
+        harness.get_by_label(label).click();
+
+        for frame in 0..30 {
+            harness.step();
+            assert_eq!(top_of(harness, label), before, "{label} moved in frame {frame}");
+        }
+    }
+
+    #[test]
+    fn a_clicked_row_stays_under_the_pointer() {
+        let numbered = |keys: std::ops::Range<u32>| {
+            keys.map(|key| Node::new(key, icons::DEVICE, format!("Node {key}"))).collect::<Vec<_>>()
+        };
+
+        // Eight rows fit, so there is nothing to scroll; with the branch open
+        // there is.
+        let mut nodes = numbered(0..8);
+        nodes[6].children = numbered(100..130);
+        let mut harness = harness_that_reveals(nodes);
+        harness.run();
+        click_and_watch(&mut harness, "Node 6");
+
+        harness.state_mut().tree.set_open(6, true);
+        harness.run();
+        click_and_watch(&mut harness, "Node 5");
+        // This one is cut off by the lower edge.
+        click_and_watch(&mut harness, "Node 101");
+    }
+
+    /// Press the mouse at `at` as often as `clicks` says, and check in each
+    /// frame that `label` does not move.
+    fn press_and_watch(harness: &mut Harness<'_, Example>, label: &str, at: egui::Pos2, clicks: usize) {
+        // Long enough after the last click to not continue it.
+        harness.run_steps(40);
+        let before = top_of(harness, label);
+
+        for is_down in [true, false].repeat(clicks) {
+            if is_down {
+                harness.drag_at(at);
+            } else {
+                harness.drop_at(at);
+            }
+            harness.step();
+            assert_eq!(top_of(harness, label), before, "{label} moved with the mouse button");
+        }
+
+        for frame in 0..30 {
+            harness.step();
+            assert_eq!(top_of(harness, label), before, "{label} moved in frame {frame}");
+        }
+    }
+
+    #[test]
+    fn opening_a_node_does_not_move_it() {
+        // The arrow opens with one click, the label with two. The rows fit
+        // before the first branch is open, and not after it.
+        for (x, clicks) in [(10.0, 1), (100.0, 2)] {
+            let mut nodes: Vec<_> = (0..8).map(|key| Node::new(key, icons::DEVICE, format!("Node {key}"))).collect();
+            for (node, first) in [(6, 100), (7, 200)] {
+                nodes[node].children =
+                    (first..first + 30).map(|key| Node::new(key, icons::DEVICE, format!("Child {key}"))).collect();
+            }
+
+            let mut harness = harness_that_reveals(nodes);
+            harness.run();
+            let at = |harness: &Harness<'_, Example>, label| {
+                let row = harness.get_by_label(label).rect();
+                egui::pos2(row.left() + x, row.center().y)
+            };
+
+            let first = at(&harness, "Node 6");
+            press_and_watch(&mut harness, "Node 6", first, clicks);
+            assert!(harness.query_by_label("Child 100").is_some());
+
+            // Now one at the end of a list that is scrolled all the way.
+            harness.hover_at(first);
+            harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Wheel,
+                delta: vec2(0.0, -5000.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run_steps(60);
+
+            let second = at(&harness, "Node 7");
+            press_and_watch(&mut harness, "Node 7", second, clicks);
+            assert!(harness.state().tree.open.contains(&7));
+        }
+    }
+
+    #[test]
+    fn the_arrow_keys_scroll_by_a_row_at_the_edge() {
+        let nodes = (0..50).map(|key| Node::new(key, icons::DEVICE, format!("Node {key}"))).collect();
+        let mut harness = harness_that_reveals(nodes);
+        harness.run();
+        harness.get_by_label("Node 1").click();
+        harness.run();
+
+        let mut last = top_of(&harness, "Node 1");
+        for number in 2..50 {
+            harness.key_press(Key::ArrowDown);
+            harness.run();
+
+            // The next row is one further down, or in the same place at the
+            // lower edge.
+            let top = top_of(&harness, &format!("Node {number}"));
+            assert!((0.0..=ROW_HEIGHT).contains(&(top - last)), "Node {number} went from {last} to {top}");
+            last = top;
+        }
+        assert!(last > 240.0 - 2.0 * ROW_HEIGHT, "the last row is at {last}, not at the lower edge");
     }
 }

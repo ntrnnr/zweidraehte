@@ -10,6 +10,7 @@ use eframe::egui::{
 use zweidraehte_editor::product::{MemorySegment, Recorded};
 
 use crate::theme::{Palette, Tint};
+use crate::widgets::scroll_to_row;
 
 /// What an octet belongs to. Of several, the last one here counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,8 +55,8 @@ impl Hex<'_> {
         self.hidden.iter().any(|octets| octets.contains(&(offset as u32)))
     }
 
-    /// Draw the octets, from the one at `reveal` where there is one. Returns
-    /// the octet that was clicked.
+    /// Draw the octets, and scroll to the one at `reveal` where there is one.
+    /// Returns the octet that was clicked.
     pub fn show(&self, ui: &mut Ui, reveal: Option<usize>) -> Option<usize> {
         let palette = Palette::from_ui(ui);
         let font = TextStyle::Monospace.resolve(ui.style());
@@ -69,16 +70,14 @@ impl Hex<'_> {
         let x_of = |column: usize| address + cell * column as f32 + if column >= IN_A_ROW / 2 { 8.0 } else { 0.0 };
 
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        let mut scroll = ScrollArea::both().auto_shrink(false);
-        if let Some(offset) = reveal {
-            let middle = (offset / IN_A_ROW) as f32 * ROW_HEIGHT - (ui.available_height() - ROW_HEIGHT) / 2.0;
-            scroll = scroll.vertical_scroll_offset(middle.max(0.0));
-        }
-
         let mut clicked = None;
         let rows = self.segment.data.len().div_ceil(IN_A_ROW);
 
-        scroll.show_rows(ui, ROW_HEIGHT, rows, |ui, in_sight| {
+        ScrollArea::both().auto_shrink(false).show_rows(ui, ROW_HEIGHT, rows, |ui, in_sight| {
+            if let Some(offset) = reveal {
+                scroll_to_row(ui, in_sight.start, offset / IN_A_ROW, ROW_HEIGHT);
+            }
+
             for row in in_sight {
                 let size = vec2(width.max(ui.available_width()), ROW_HEIGHT);
                 let (area, response) = ui.allocate_exact_size(size, Sense::click());
