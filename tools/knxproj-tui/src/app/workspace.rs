@@ -24,7 +24,7 @@ pub(super) enum Workspace {
 
 impl OpenProject {
     pub(super) fn new(mut session: Session, device: ProjectDeviceId) -> Self {
-        session.show_procedure_of(Some(device.clone()));
+        session.plan_downloads_of([device.clone()]);
         let navigation = ProjectNavigation::from_project(session.editor().project(), device);
 
         Self { session, navigation }
@@ -45,7 +45,7 @@ impl OpenProject {
         }
 
         self.navigation = ProjectNavigation::from_project(editor.project(), device.clone());
-        self.session.show_procedure_of(Some(device.clone()));
+        self.session.plan_downloads_of([device.clone()]);
 
         Ok(())
     }

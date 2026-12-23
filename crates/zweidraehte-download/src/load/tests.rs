@@ -8232,3 +8232,101 @@ fn a_device_gone_from_its_address_is_offered_its_address() {
     assert_eq!(by_serial.button_waits, 0, "nobody is asked to press the button");
     assert!(network.calls.contains(&format!("write {address} by serial")), "{:?}", network.calls);
 }
+
+// ================================================================================
+// What a build has where
+// ================================================================================
+
+/// The tables of a BCU 1, which keeps them one behind the other and says
+/// where the second and the third are.
+#[test]
+fn the_tables_of_a_build_are_found_with_what_their_rows_mean() {
+    use crate::build::{RowContent, TableKind, placed_tables};
+    use zweidraehte_proto::address::GroupAddress;
+
+    let mut data = vec![0; 0x40];
+    data[0x11..0x13].copy_from_slice(&[0x1D, 0x22]);
+    data[0x16..0x1D].copy_from_slice(&[3, 0x11, 0x17, 0x08, 0x01, 0x08, 0x02]);
+    data[0x1D..0x22].copy_from_slice(&[2, 2, 0, 1, 1]);
+    data[0x22..0x2A].copy_from_slice(&[2, 0xD0, 0x40, 0x5F, 0x00, 0x41, 0x4F, 0x07]);
+
+    let catalog = catalog("", TABLE_RESOURCES);
+    let device = device(&catalog);
+    let profile = crate::build::device_profile(&catalog, "MV-0012", &device).expect("the fixture mask resolves");
+    let input = BuildInput {
+        device: &device,
+        profile: &profile,
+        options: DownloadOptions::APPLICATION,
+        access: DeviceAccess::Remote,
+        online: &OnlineFacts::default(),
+    };
+
+    let mut image = crate::Image::new();
+    image
+        .add(crate::Segment::unmasked(crate::ResourceLocation::standard_memory(0x100), data))
+        .expect("one segment cannot overlap");
+    let build = crate::Build { image: Some(image), procedure: None, required_apdu_length: 15 };
+
+    let tables = placed_tables(&input, &build);
+    let places: Vec<_> = tables
+        .iter()
+        .map(|table| {
+            let pointers: Vec<_> = table.pointers.iter().map(|pointer| pointer.location.start()).collect();
+
+            (table.kind, table.range.location.start(), table.range.size, pointers)
+        })
+        .collect();
+    assert_eq!(places, [
+        (TableKind::GroupAddresses, 0x116, 7, vec![]),
+        (TableKind::Associations, 0x11D, 5, vec![0x111]),
+        (TableKind::GroupObjects, 0x122, 8, vec![0x112]),
+    ]);
+
+    let rows = |index: usize| -> Vec<_> { tables[index].rows.iter().map(|row| (row.offset, row.content)).collect() };
+    assert_eq!(rows(0), [
+        (1, RowContent::OwnAddress(IndividualAddress::new(1, 1, 23))),
+        (3, RowContent::GroupAddress(GroupAddress([8, 1]))),
+        (5, RowContent::GroupAddress(GroupAddress([8, 2]))),
+    ]);
+    assert_eq!(rows(1), [
+        (1, RowContent::Association { connection: 2, object: 0, sending: true, unused: false }),
+        (3, RowContent::Association { connection: 1, object: 1, sending: true, unused: false }),
+    ]);
+    assert!(matches!(rows(2)[..], [
+        (2, RowContent::Object { number: 0, size: Some(1), .. }),
+        (5, RowContent::Object { number: 1, size: Some(8), .. }),
+    ]));
+}
+
+/// A write says what it sends only where the octets come from the image.
+#[test]
+fn a_control_is_shown_with_the_octets_it_takes_from_the_image() {
+    use crate::build::transfers;
+
+    let built = |write: &str| {
+        let xml = MASTER_DATA
+            .replace("{features}", "")
+            .replace("{resources}", "")
+            .replace(r#"<LdCtrlWriteMem Address="256" Size="4" Verify="false" />"#, write);
+        let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+        let device = device(&catalog);
+        let profile = crate::build::device_profile(&catalog, "MV-0012", &device).expect("the fixture mask resolves");
+        let build = crate::build(&BuildInput {
+            device: &device,
+            profile: &profile,
+            options: DownloadOptions::APPLICATION,
+            access: DeviceAccess::Remote,
+            online: &OnlineFacts::default(),
+        })
+        .expect("the fixture builds");
+        let transfers = transfers(&build, &profile);
+        assert_eq!(transfers.len(), build.procedure.expect("the fixture has a procedure").controls().len());
+
+        let ranges = transfers.into_iter().flatten().map(|range| (range.location.start(), range.size));
+        ranges.collect::<Vec<_>>()
+    };
+
+    assert_eq!(built(r#"<LdCtrlWriteMem Address="256" Size="4" Verify="false" />"#), [(256, 4)]);
+    assert_eq!(built(r#"<LdCtrlWriteMem Address="257" Size="2" Verify="false" />"#), [(257, 2)]);
+    assert_eq!(built(r#"<LdCtrlWriteMem Address="256" Size="2" Verify="false" InlineData="0102" />"#), []);
+}

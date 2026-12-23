@@ -26,9 +26,12 @@ use crate::Result;
 use crate::document::{DeviceSettings, PreparedProduct, available};
 
 mod memory;
+mod plan;
+pub(crate) use memory::recorded_image;
 mod procedure;
 
 pub use memory::{MemoryAnnotation, MemorySegment, PreviewContext, Recorded};
+pub use plan::{DownloadPlan, PlannedPart, ProgramRegion};
 pub use procedure::{DetailField, ProcedureRow, ProcedureView};
 
 /// The runtime product and the views derived from it, borrowed together.

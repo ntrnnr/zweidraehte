@@ -110,18 +110,34 @@ pub(crate) struct Source<'a> {
     pub association_entry_size: Option<u8>,
 }
 
+/// What an image has from a location on.
+pub(super) struct Window<'a> {
+    pub(super) location: ResourceLocation,
+    pub(super) data: &'a [u8],
+    /// Which bits of `data` are valid; all of them without a mask.
+    pub(super) mask: Option<&'a [u8]>,
+}
+
 /// The rows of one table.
-struct Rows<'a> {
+pub(super) struct Rows<'a> {
+    /// Where the image has the table, which starts with its count unless it
+    /// is a property.
+    pub(super) location: ResourceLocation,
+    /// How far into the table the first row is.
+    pub(super) start: usize,
     /// The octets of the rows, a whole number of them.
     octets: &'a [u8],
-    width: usize,
+    pub(super) width: usize,
     /// Whether the table counts itself in one octet. Such an address
     /// table has the device's own address as its first row.
-    short_count: bool,
+    pub(super) short_count: bool,
+    /// Whether the image says how many rows there are. A partial download
+    /// has the room for a table it does not write, and no count in it.
+    pub(super) is_defined: bool,
 }
 
 impl<'a> Rows<'a> {
-    fn iter(&self) -> impl Iterator<Item = &'a [u8]> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &'a [u8]> {
         self.octets.chunks_exact(self.width)
     }
 }
@@ -142,7 +158,7 @@ impl<'a> Source<'a> {
         if self.profile.has_filter_table()
             && let Some(location) = self.locate(ResourceName::GroupFilterTable, ResourceName::GroupFilterTablePtr)
             && let Some(resource) = self.resource(ResourceName::GroupFilterTable)
-            && let Some((data, _)) = self.window(location)
+            && let Some(Window { data, .. }) = self.window(location)
             && let Some(filter) = data.get(..resource.length as usize)
         {
             tables.filter = Some(filter.to_vec());
@@ -166,25 +182,29 @@ impl<'a> Source<'a> {
         tables.ranges = ranges;
     }
 
-    fn object_flavour(&self) -> i32 {
+    pub(super) fn object_flavour(&self) -> i32 {
         self.profile.group_object_table_flavour()
     }
 
-    fn resource(&self, name: ResourceName) -> Option<ResourceInfo> {
+    pub(super) fn resource(&self, name: ResourceName) -> Option<ResourceInfo> {
         self.profile.resource(name, DeviceAccess::Remote, self.style)
     }
 
     /// The octets the image holds from `location` on, to the end of the
     /// segment that has them, and which of them are valid (all, without a
     /// mask). A property is found under either of the names an image may
-    /// hold it by.
-    fn window(&self, location: ResourceLocation) -> Option<(&'a [u8], Option<&'a [u8]>)> {
+    /// hold it by, and the name it was found by comes first.
+    pub(super) fn window(&self, location: ResourceLocation) -> Option<Window<'a>> {
         let first = u16::from(self.profile.first_app_object_index());
         [location, location.to_app_property(first), location.to_system_property(first)].into_iter().find_map(|view| {
             let segment = self.image.covering(view, 1)?;
             let at = view.start().checked_sub(segment.location().start())? as usize;
 
-            Some((segment.data().get(at..)?, segment.mask().and_then(|mask| mask.get(at..))))
+            Some(Window {
+                location: view,
+                data: segment.data().get(at..)?,
+                mask: segment.mask().and_then(|mask| mask.get(at..)),
+            })
         })
     }
 
@@ -192,7 +212,7 @@ impl<'a> Source<'a> {
     // Where a table lies
     // ============================================================================
 
-    fn locate(&self, table: ResourceName, pointer: ResourceName) -> Option<ResourceLocation> {
+    pub(super) fn locate(&self, table: ResourceName, pointer: ResourceName) -> Option<ResourceLocation> {
         // A location that names another resource, or none, is no place.
         let place = |location: Option<ResourceLocation>| {
             location.filter(|location| !matches!(location.space(), AddressSpace::None | AddressSpace::Pointer))
@@ -236,7 +256,7 @@ impl<'a> Source<'a> {
     /// pointer supplies no address.
     fn pointed(&self, pointer: ResourceName) -> Option<ResourceLocation> {
         let resource = self.resource(pointer)?;
-        let (data, mask) = self.window(resource.location?)?;
+        let Window { data, mask, .. } = self.window(resource.location?)?;
 
         let held = |length: usize| mask.is_none_or(|mask| mask.iter().take(length).any(|octet| *octet != 0));
 
@@ -260,10 +280,15 @@ impl<'a> Source<'a> {
 
     /// Decode the rows of `table` and add the image ranges occupied by the table and
     /// its pointer to `ranges`.
-    fn rows(&self, table: ResourceName, pointer: ResourceName, ranges: &mut Vec<ImageRange>) -> Option<Rows<'a>> {
+    pub(super) fn rows(
+        &self,
+        table: ResourceName,
+        pointer: ResourceName,
+        ranges: &mut Vec<ImageRange>,
+    ) -> Option<Rows<'a>> {
         let location = self.locate(table, pointer)?;
         let (count_width, header, width) = self.layout(self.resource(table)?.flavour?)?;
-        let (data, mask) = self.window(location)?;
+        let Window { location: found, data, mask } = self.window(location)?;
 
         // A table in a property is the property's elements and nothing
         // else. Its octets stay in a comparison by octets: a property's
@@ -271,7 +296,14 @@ impl<'a> Source<'a> {
         if location.space().is_property() {
             let length = data.len() / width * width;
 
-            return Some(Rows { octets: &data[..length], width, short_count: false });
+            return Some(Rows {
+                location: found,
+                start: 0,
+                octets: &data[..length],
+                width,
+                short_count: false,
+                is_defined: true,
+            });
         }
 
         // A count the image does not hold as valid is no count.
@@ -307,7 +339,7 @@ impl<'a> Source<'a> {
             }
         }
 
-        Some(Rows { octets, width, short_count: count_width == 1 })
+        Some(Rows { location: found, start, octets, width, short_count: count_width == 1, is_defined: valid })
     }
 
     /// The octets of a table's count, the octets between the count and
@@ -420,11 +452,11 @@ pub(crate) fn filter_table_in_use(image: &Image, profile: &DeviceProfile, style:
 
 /// The object table flavours whose tables count from object one, with no
 /// row for object zero (System B, and tables in properties).
-fn counts_from_one(object_flavour: i32) -> bool {
+pub(super) fn counts_from_one(object_flavour: i32) -> bool {
     matches!(object_flavour, 6 | 7)
 }
 
-fn decode_objects(rows: &Rows<'_>, flavour: i32) -> Vec<DecodedObject> {
+pub(super) fn decode_objects(rows: &Rows<'_>, flavour: i32) -> Vec<DecodedObject> {
     // Where a row has its flags and its type, and the flag bits that are
     // the device's own in this family: they say where the value lies, or
     // how the device was told to start, and no project sets them.
@@ -469,7 +501,7 @@ fn size_in_bits(code: u8) -> u16 {
     }
 }
 
-fn decode_addresses(rows: &Rows<'_>, object_flavour: i32) -> Vec<u16> {
+pub(super) fn decode_addresses(rows: &Rows<'_>, object_flavour: i32) -> Vec<u16> {
     rows.iter()
         // The device's own address leads a table that counts in one octet.
         .skip(usize::from(rows.short_count))
@@ -480,7 +512,7 @@ fn decode_addresses(rows: &Rows<'_>, object_flavour: i32) -> Vec<u16> {
         .collect()
 }
 
-fn decode_associations(rows: &Rows<'_>, flavour: i32, addresses: usize) -> Vec<DecodedAssociation> {
+pub(super) fn decode_associations(rows: &Rows<'_>, flavour: i32, addresses: usize) -> Vec<DecodedAssociation> {
     let mut associations: Vec<DecodedAssociation> = Vec::new();
 
     for (position, row) in rows.iter().enumerate() {
@@ -510,7 +542,7 @@ mod tests {
     use super::*;
 
     fn rows(octets: &[u8], width: usize, short_count: bool) -> Rows<'_> {
-        Rows { octets, width, short_count }
+        Rows { location: ResourceLocation::standard_memory(0), start: 0, octets, width, short_count, is_defined: true }
     }
 
     #[test]

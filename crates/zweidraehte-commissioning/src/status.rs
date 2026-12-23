@@ -6,8 +6,9 @@
 
 use super::inputs::{CatalogAcquisition, ProductInputs, ProjectResourceCache};
 use super::revision::FileRevision;
-use super::{BatchSelection, ProgrammingView, ProjectMasterData, ProjectPlanner, ProjectProduct};
+use super::{BatchSelection, DeviceBuilds, ProgrammingView, ProjectMasterData, ProjectPlanner, ProjectProduct};
 use crate::ErrorDetail;
+use crate::build;
 use crate::error::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -211,19 +212,20 @@ impl ProjectStatusInputs {
         Ok(snapshot)
     }
 
-    /// Build the full download of `device` from these inputs: the draft,
-    /// project keys, secure peers and programming record a download from
-    /// this project starts with. See
-    /// [`MaterializedDevice::download_build`].
+    /// Build each part of `device` from these inputs: the draft, project
+    /// keys, secure peers and programming record a download from this
+    /// project starts with. The part for the application is the full
+    /// download. As in [`MaterializedDevice::download_build`], nothing is
+    /// asked of the device.
     ///
     /// [`MaterializedDevice::download_build`]: crate::MaterializedDevice::download_build
-    pub fn download_build(&self, device: &ProjectDeviceId) -> Result<super::DownloadBuild> {
+    pub fn device_builds(&self, device: &ProjectDeviceId) -> Result<DeviceBuilds> {
         let plan =
             self.planner().plan(std::slice::from_ref(device), BatchSelection::Selected, super::ProjectTask::Update)?;
         let planned = plan.devices().first().expect("the selected device is planned");
-        planned
-            .device()
-            .download_build(device, self.store.state())
+        let entry_size = self.store.state().and_then(|state| state.association_entry_size(device.as_str()));
+
+        build::device_builds(planned.device(), entry_size)
             .map_err(|source| Error::DownloadBuild { device: device.clone(), source })
     }
 

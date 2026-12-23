@@ -276,6 +276,63 @@ impl MemorySegment {
     }
 }
 
+/// The segments of the image in `build`, by their address, with the
+/// parameters in them and compared with the image on record.
+pub(super) fn memory_segments(
+    build: &DownloadBuild,
+    annotations: &ParameterAnnotations,
+    recorded: Option<&Image>,
+) -> Vec<MemorySegment> {
+    let programs = || build.device.applications.iter().flat_map(|application| &application.segments);
+    let segments = build.build.image.iter().flat_map(|image| image.segments());
+
+    let mut segments: Vec<_> = segments
+        .map(|segment| {
+            let location = *segment.location();
+            let size = segment.size();
+            let program = programs().find(|program| program.location == location);
+
+            let mut shown = MemorySegment {
+                id: program.map_or_else(|| image_space_label(&location), |program| program.id.clone()),
+                placement: location,
+                address: location.start(),
+                size,
+                memory_type: program.and_then(|program| program.memory_type.clone()),
+                data: segment.data().to_vec(),
+                // An unmasked segment defines every bit.
+                mask: segment.mask().map_or_else(|| vec![0xFF; segment.data().len()], <[u8]>::to_vec),
+                annotations: annotations.for_region(&location, size),
+                annotation_index: Vec::new(),
+                recorded: Vec::new(),
+                recorded_mask: Vec::new(),
+            };
+            shown.rebuild_annotation_index();
+
+            // Without a record there is nothing to compare with, which is
+            // not the same as a record that holds none of a segment's bytes.
+            if let Some(recorded) = recorded {
+                shown.record(recorded);
+            }
+
+            shown
+        })
+        .collect();
+    segments.sort_by_key(|segment| segment.placement);
+
+    segments
+}
+
+/// The image the project has on record of the last download of `id`.
+///
+/// The record names its image by the hashes of its files; it comes back only
+/// with exactly those. Keys are not needed to read it.
+pub(crate) fn recorded_image(store: &ProjectStore, id: &ProjectDeviceId) -> Option<Image> {
+    let record = store.state()?.programming(id.as_str())?;
+    let state = DeviceProgrammingState::from_record(record, |_| None, |name| store.device_image(id.as_str(), name));
+
+    state.differential.map(|differential| differential.image)
+}
+
 impl ProductEditor {
     /// Rebuild memory segments from the builder's full-download image.
     pub(super) fn rebuild_memory_segments(&mut self, context: Option<PreviewContext<'_>>) {
@@ -293,49 +350,8 @@ impl ProductEditor {
             }
         };
 
-        // TODO: label the group tables, as the builder places them; the
-        // build exposes only the merged image.
-        for segment in preview.build.build.image.iter().flat_map(|image| image.segments()) {
-            let location = *segment.location();
-            let size = segment.size();
-            let program = preview
-                .build
-                .device
-                .applications
-                .iter()
-                .flat_map(|application| &application.segments)
-                .find(|program| program.location == location);
-            self.view.memory_segments.push(MemorySegment {
-                id: program.map_or_else(|| image_space_label(&location), |program| program.id.clone()),
-                placement: location,
-                address: location.start(),
-                size,
-                memory_type: program.and_then(|program| program.memory_type.clone()),
-                data: segment.data().to_vec(),
-                // An unmasked segment defines every bit.
-                mask: segment.mask().map_or_else(|| vec![0xFF; segment.data().len()], <[u8]>::to_vec),
-                annotations: preview.annotations.for_region(&location, size),
-                annotation_index: Vec::new(),
-                recorded: Vec::new(),
-                recorded_mask: Vec::new(),
-            });
-        }
-
-        // Without a record there is nothing to compare with, which is not
-        // the same as a record that holds none of a segment's bytes.
-        if let Some(recorded) = &preview.recorded {
-            self.view.memory_recorded = true;
-
-            for segment in &mut self.view.memory_segments {
-                segment.record(recorded);
-            }
-        }
-
-        self.view.memory_segments.sort_by_key(|segment| segment.placement);
-
-        for segment in &mut self.view.memory_segments {
-            segment.rebuild_annotation_index();
-        }
+        self.view.memory_recorded = preview.recorded.is_some();
+        self.view.memory_segments = memory_segments(&preview.build, &preview.annotations, preview.recorded.as_ref());
     }
 
     /// Materialize the editor's device as a download from its project would,
@@ -404,21 +420,8 @@ impl ProductEditor {
                     .map_err(|error| format!("opening project state: {error}"))?;
                 let state = store.state().cloned();
 
-                // The record names its image by the hashes of its files;
-                // it comes back only with exactly those. Keys are not
-                // needed to read it.
-                let recorded = state
-                    .as_ref()
-                    .and_then(|state| state.programming(id.as_str()))
-                    .and_then(|record| {
-                        DeviceProgrammingState::from_record(
-                            record,
-                            |_| None,
-                            |name| store.device_image(id.as_str(), name),
-                        )
-                        .differential
-                    })
-                    .map(|differential| differential.image);
+                let recorded = recorded_image(&store, &id);
+
                 (state, recorded)
             }
             None => (None, None),
@@ -436,26 +439,7 @@ impl ProductEditor {
             .product()
             .parameters()
             .iter()
-            .map(|location| {
-                let description = self.view.device.parameter_description(&location.id);
-                let name = description.as_ref().map_or_else(
-                    || location.id.clone(),
-                    |description| {
-                        if let Some(module) = description.module {
-                            let label = self
-                                .view
-                                .device
-                                .get_module_def(&module.module_def_id)
-                                .map(|definition| self.build_module_instance_label(module, definition))
-                                .unwrap_or_else(|| module.instance_id.clone());
-                            format!("[{label}] {}", self.view.device.interpolate_module_text(description.text, module))
-                        } else {
-                            self.view.device.interpolate_text(description.text)
-                        }
-                    },
-                );
-                (location.clone(), name)
-            })
+            .map(|location| (location.clone(), self.parameter_label(&location.id)))
             .collect::<Vec<(ParameterLocation, String)>>();
         let build = device.download_build(&id, state.as_ref()).map_err(|error| error_message(&error))?;
         let segments: Vec<ProgramSegment> =
@@ -464,6 +448,24 @@ impl ProductEditor {
         let annotations = ParameterAnnotations::new(&parameters, &segments);
 
         Ok(ConfigurationPreview { build, annotations, recorded })
+    }
+
+    /// What the product calls the parameter `id`, with the module instance
+    /// it belongs to. One that is not meant to be shown has no text and goes
+    /// by its internal name, and one the product does not have by `id`.
+    pub fn parameter_label(&self, id: &str) -> String {
+        let Some(description) = self.view.device.parameter_description(id) else { return id.to_owned() };
+        let text = if description.text.trim().is_empty() { &description.info.name } else { description.text };
+        let Some(module) = description.module else { return self.view.device.interpolate_text(text) };
+
+        let instance = self
+            .view
+            .device
+            .get_module_def(&module.module_def_id)
+            .map(|definition| self.build_module_instance_label(module, definition))
+            .unwrap_or_else(|| module.instance_id.clone());
+
+        format!("[{instance}] {}", self.view.device.interpolate_module_text(text, module))
     }
 
     /// Build a display label for a module instance.

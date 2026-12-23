@@ -793,7 +793,11 @@ impl App {
     /// The edited device's download procedure, once the status worker has
     /// compiled it from the current draft.
     pub fn procedure_view(&self) -> Option<&ProcedureView> {
-        self.workspace.editor()?.procedure()
+        let device = &self.project_navigation()?.active_device;
+        let plan = self.workspace.editor()?.download_plan(device)?;
+
+        // The first part is the full download.
+        plan.parts.first().map(|part| &part.procedure)
     }
 
     fn procedure_step_count(&self) -> usize {
@@ -1996,7 +2000,7 @@ impl App {
         if let Some(open) = self.workspace.open_project_mut() {
             open.session.editor_mut().replace(project);
             open.navigation = ProjectNavigation::from_project(open.session.editor().project(), device.clone());
-            open.session.show_procedure_of(Some(device));
+            open.session.plan_downloads_of([device]);
         }
 
         self.device_shown();
@@ -4128,7 +4132,6 @@ mod project_editor_tests {
         tx.send(StatusMessage::Done(Ok(Box::new(StatusOutcome {
             snapshot,
             cache: ProjectStatusCache::default(),
-            procedure: None,
             secured: Default::default(),
         }))))
         .expect("snapshot delivered");
@@ -4150,7 +4153,6 @@ mod project_editor_tests {
             tx.send(StatusMessage::Done(Ok(Box::new(StatusOutcome {
                 snapshot,
                 cache: ProjectStatusCache::default(),
-                procedure: None,
                 secured: secured.clone(),
             }))))
             .expect("result is delivered");
@@ -4220,7 +4222,6 @@ mod project_editor_tests {
         tx.send(StatusMessage::Done(Ok(Box::new(StatusOutcome {
             snapshot,
             cache: ProjectStatusCache::default(),
-            procedure: None,
             secured: Default::default(),
         }))))
         .expect("result is delivered");
@@ -4299,7 +4300,6 @@ mod project_editor_tests {
         tx.send(StatusMessage::Done(Ok(Box::new(StatusOutcome {
             snapshot,
             cache: ProjectStatusCache::default(),
-            procedure: None,
             secured: Default::default(),
         }))))
         .expect("result is delivered");
@@ -4352,7 +4352,6 @@ mod project_editor_tests {
             .send(StatusMessage::Done(Ok(Box::new(StatusOutcome {
                 snapshot: status_snapshot(&app, BTreeSet::from([button.clone()])),
                 cache: ProjectStatusCache::default(),
-                procedure: None,
                 secured: Default::default(),
             }))))
             .expect("queue result before language changes");
@@ -4372,7 +4371,6 @@ mod project_editor_tests {
             .send(StatusMessage::Done(Ok(Box::new(StatusOutcome {
                 snapshot: snapshot.clone(),
                 cache: ProjectStatusCache::default(),
-                procedure: None,
                 secured: Default::default(),
             }))))
             .expect("queued result");
@@ -4390,7 +4388,6 @@ mod project_editor_tests {
             .send(StatusMessage::Done(Ok(Box::new(StatusOutcome {
                 snapshot,
                 cache: ProjectStatusCache::default(),
-                procedure: None,
                 secured: Default::default(),
             }))))
             .expect("current calculation");
@@ -4420,7 +4417,6 @@ mod project_editor_tests {
         tx.send(StatusMessage::Done(Ok(Box::new(StatusOutcome {
             snapshot,
             cache: ProjectStatusCache::default(),
-            procedure: None,
             secured: Default::default(),
         }))))
         .expect("queued result");

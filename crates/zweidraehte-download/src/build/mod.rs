@@ -33,6 +33,7 @@ mod tables;
 mod transliteration;
 
 pub(crate) use tables::decode;
+pub use tables::placed::{PlacedRow, PlacedTable, RowContent, TableKind, key_octets, placed_tables, transfers};
 
 pub use expand::parameter_test_matches;
 

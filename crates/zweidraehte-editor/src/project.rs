@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use zweidraehte_client::cli::SecurityArgs;
 use zweidraehte_commissioning::{
@@ -18,7 +19,7 @@ use zweidraehte_project::{
 };
 
 use crate::document::{DeviceSettings, PreparedProduct};
-use crate::product::{PreviewContext, ProcedureView, ProductEditor};
+use crate::product::{DownloadPlan, PreviewContext, ProductEditor};
 use crate::status::StatusCalculation;
 use crate::{Error, Result};
 
@@ -63,7 +64,7 @@ pub struct ProjectEditor {
     status: Option<StatusCalculation>,
     cache: ProjectStatusCache,
     snapshot: Option<ProgrammingSnapshot>,
-    procedure: Option<ProcedureView>,
+    plans: BTreeMap<ProjectDeviceId, Arc<DownloadPlan>>,
     secured: BTreeSet<ProjectDeviceId>,
 }
 
@@ -92,7 +93,7 @@ impl ProjectEditor {
             status: None,
             cache: ProjectStatusCache::default(),
             snapshot: None,
-            procedure: None,
+            plans: BTreeMap::new(),
             secured: BTreeSet::new(),
         }
     }
@@ -512,9 +513,9 @@ impl ProjectEditor {
         self.secured.contains(id)
     }
 
-    /// The download procedure of the device the last calculation was asked
-    /// for.
-    pub fn procedure(&self) -> Option<&ProcedureView> {
-        self.procedure.as_ref()
+    /// What a download of the device would do, where the last calculation
+    /// was asked for it. An edit makes it out of date, and it is gone then.
+    pub fn download_plan(&self, id: &ProjectDeviceId) -> Option<&Arc<DownloadPlan>> {
+        self.plans.get(id)
     }
 }

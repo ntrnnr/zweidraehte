@@ -6,6 +6,7 @@
 //! before each operation, calculates no programming status beside one, and
 //! takes over what an operation stored once it is through.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use zweidraehte_client::cli::SecurityArgs;
@@ -72,7 +73,7 @@ pub struct Session {
     /// The finished ones, then the running one, then the queued ones.
     operations: Vec<Operation>,
     next_operation: u64,
-    procedure_device: Option<ProjectDeviceId>,
+    planned: BTreeSet<ProjectDeviceId>,
     /// Starts the worker of an operation; a test puts itself in its place.
     start_worker: Box<dyn FnMut(Job) -> Worker>,
     products: Products,
@@ -85,7 +86,7 @@ impl Session {
             settings,
             operations: Vec::new(),
             next_operation: 0,
-            procedure_device: None,
+            planned: BTreeSet::new(),
             start_worker: Box::new(spawn),
             products: Products::default(),
         }
@@ -131,10 +132,10 @@ impl Session {
         Ok(())
     }
 
-    /// Compile the download procedure of `device` with every status
+    /// Plan the downloads of `devices`, and of no others, with every status
     /// calculation from now on.
-    pub fn show_procedure_of(&mut self, device: Option<ProjectDeviceId>) {
-        self.procedure_device = device;
+    pub fn plan_downloads_of(&mut self, devices: impl IntoIterator<Item = ProjectDeviceId>) {
+        self.planned = devices.into_iter().collect();
     }
 
     /// Calculate the programming status of the draft. While an operation
@@ -148,7 +149,7 @@ impl Session {
         let inputs =
             StatusInputs { security: Some(&self.settings.security), master_data: self.settings.master_data.as_deref() };
 
-        self.editor.refresh_status(inputs, self.procedure_device.as_ref());
+        self.editor.refresh_status(inputs, &self.planned);
     }
 
     // ================================================================================

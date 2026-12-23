@@ -7,6 +7,7 @@
 
 use zweidraehte_commissioning::DownloadBuild;
 use zweidraehte_download::procedure::{Control, InternalAction};
+use zweidraehte_download::{ImageRange, ProcedureStep};
 
 /// The procedure tab's rows, or why none could be built.
 #[derive(Debug, Default)]
@@ -22,6 +23,10 @@ pub struct ProcedureView {
 #[derive(Debug, Clone)]
 pub struct ProcedureRow {
     pub operation: &'static str,
+    /// What the control does to the device.
+    pub step: ProcedureStep,
+    /// The octets of the image the control writes, where it writes any.
+    pub transfer: Option<ImageRange>,
     pub summary: String,
     /// The download kinds the control applies to.
     pub sections: String,
@@ -39,12 +44,9 @@ pub struct DetailField {
 }
 
 impl ProcedureView {
-    /// Present the status worker's build of the edited device.
-    pub(crate) fn from_build(build: Result<DownloadBuild, String>) -> Self {
-        match build {
-            Ok(build) => procedure_view(&build),
-            Err(error) => Self { message: Some(error), ..Self::default() },
-        }
+    /// Present the procedure of `build`.
+    pub(crate) fn new(build: &DownloadBuild) -> Self {
+        procedure_view(build)
     }
 }
 
@@ -67,10 +69,20 @@ fn procedure_view(build: &DownloadBuild) -> ProcedureView {
         return ProcedureView { header, ..ProcedureView::default() };
     };
 
-    ProcedureView { header, rows: procedure.controls().iter().map(row).collect(), message: None }
+    ProcedureView {
+        header,
+        rows: procedure
+            .controls()
+            .iter()
+            .zip(&build.transfers)
+            .map(|(control, transfer)| row(control, *transfer))
+            .collect(),
+        message: None,
+    }
 }
 
-fn row(control: &Control) -> ProcedureRow {
+fn row(control: &Control, transfer: Option<ImageRange>) -> ProcedureRow {
+    let step = ProcedureStep::of(control);
     let sections = control.applies_to().as_str().to_owned();
     let secure_only = control.secure_only();
 
@@ -85,6 +97,8 @@ fn row(control: &Control) -> ProcedureRow {
 
         return ProcedureRow {
             operation: "Internal",
+            step,
+            transfer,
             summary: description.clone(),
             sections,
             secure_only,
@@ -121,6 +135,8 @@ fn row(control: &Control) -> ProcedureRow {
 
     ProcedureRow {
         operation: element.strip_prefix("LdCtrl").unwrap_or(element),
+        step,
+        transfer,
         summary,
         sections,
         secure_only,

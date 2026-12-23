@@ -1,5 +1,6 @@
 //! Asking for the programming status of the draft and taking the answer.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -41,10 +42,10 @@ impl ProjectEditor {
         self.status.as_ref()
     }
 
-    /// Calculate the status of the draft on another thread, and the
-    /// download procedure of `procedure_of` with it. An answer to an
+    /// Calculate the status of the draft on another thread, and what a
+    /// download of each of the devices in `planned` would do. An answer to an
     /// earlier request is not waited for any more.
-    pub fn refresh_status(&mut self, inputs: StatusInputs<'_>, procedure_of: Option<&ProjectDeviceId>) {
+    pub fn refresh_status(&mut self, inputs: StatusInputs<'_>, planned: &BTreeSet<ProjectDeviceId>) {
         let total = self.draft.devices.values().filter(|device| device.active).count() + 1;
         let messages = spawn(StatusJob {
             project_path: self.path.clone(),
@@ -52,7 +53,7 @@ impl ProjectEditor {
             master_data: inputs.master_data.map(Path::to_owned),
             draft: (self.draft.clone(), self.saved.clone()),
             cache: self.cache.clone(),
-            procedure_device: procedure_of.cloned(),
+            planned: planned.clone(),
         });
 
         self.await_status(messages, total);
@@ -81,7 +82,7 @@ impl ProjectEditor {
     /// Forget the status and any calculation of it.
     pub fn invalidate_status(&mut self) {
         self.snapshot = None;
-        self.procedure = None;
+        self.plans.clear();
         self.status = None;
     }
 
@@ -110,6 +111,11 @@ impl ProjectEditor {
                     status.total = total;
                     poll = StatusPoll::Progress;
                 }
+                Ok(StatusMessage::Planned { plans, cache }) => {
+                    self.plans = plans;
+                    self.cache = cache;
+                    poll = StatusPoll::Progress;
+                }
                 Ok(StatusMessage::Done(result)) => break result,
                 Err(TryRecvError::Empty) => return poll,
                 Err(TryRecvError::Disconnected) => {
@@ -132,7 +138,6 @@ impl ProjectEditor {
 
                 self.cache = outcome.cache;
                 self.snapshot = Some(outcome.snapshot);
-                self.procedure = outcome.procedure;
                 self.secured = outcome.secured;
                 self.status = None;
 

@@ -35,9 +35,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use zweidraehte_client::security::Keyring;
-use zweidraehte_download::DownloadOptions;
+use zweidraehte_download::build::PlacedTable;
 use zweidraehte_download::provider::SecurePeer;
 use zweidraehte_download::provider::{GroupObjectProtection, ResolvedKeyMaterial};
+use zweidraehte_download::{DownloadOptions, ImageRange};
+use zweidraehte_ets_files::product::ParameterLocation;
 use zweidraehte_project::{
     AuthoredProject, CredentialCommitment, DeviceProgrammingRecord, DeviceProgrammingStatus, KeyEpoch, KeyId, KeyKind,
     KeyMaterialSource, KeyMetadata, KeyRecord, KeyScope, KeyStoreError, LoadedPart,
@@ -895,6 +897,20 @@ pub struct DownloadBuild {
     /// The mask the build targets, such as `MV-07B0`.
     pub mask_id: String,
     pub build: zweidraehte_download::Build,
+    /// The group communication and security tables in the image.
+    pub tables: Vec<PlacedTable>,
+    /// For each control of the procedure, the octets of the image it writes.
+    pub transfers: Vec<Option<ImageRange>>,
+}
+
+/// What each kind of download would do to one project device; see
+/// [`ProgrammingInputs::device_builds`].
+#[derive(Debug)]
+pub struct DeviceBuilds {
+    /// The stored parameters of the product with their places.
+    pub parameters: Vec<ParameterLocation>,
+    /// A part that has nothing to load is left out.
+    pub parts: Vec<(LoadedPart, std::result::Result<DownloadBuild, DownloadBuildError>)>,
 }
 
 /// Why [`MaterializedDevice::download_build`] built nothing.

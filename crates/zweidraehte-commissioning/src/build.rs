@@ -11,14 +11,16 @@
 
 use std::collections::BTreeMap;
 
+use zweidraehte_download::build::{placed_tables, transfers};
+use zweidraehte_download::profile::DeviceAccess;
 use zweidraehte_download::provider::Device;
-use zweidraehte_download::{DeviceProfile, DownloadOptions, OnlineFacts};
+use zweidraehte_download::{Build, BuildInput, DeviceProfile, DownloadOptions, OnlineFacts};
 use zweidraehte_project::{
     CredentialCommitment, DeviceProgrammingRecord, DeviceProgrammingStatus, KeyKind, LoadedPart, MutableProjectState,
 };
 use zweidraehte_proto::address::IndividualAddress;
 
-use super::{DownloadBuild, DownloadBuildError};
+use super::{DeviceBuilds, DownloadBuild, DownloadBuildError};
 use crate::MaterializedDevice;
 
 /// Each part a download loads on its own, and the options of its build.
@@ -58,10 +60,30 @@ pub(crate) fn build(
     association_entry_size: Option<u8>,
     options: DownloadOptions,
 ) -> Result<DownloadBuild, DownloadBuildError> {
-    let base = BuildBase::new(device, device.provider_device()?)?;
-    let build = base.build(association_entry_size, options)?;
+    BuildBase::new(device, device.provider_device()?)?.download(association_entry_size, options)
+}
 
-    Ok(DownloadBuild { device: base.provider, mask_id: base.mask_id, build })
+/// Build every part of `device` on its own. A part that has nothing to load
+/// is left out.
+pub(crate) fn device_builds(
+    device: &MaterializedDevice,
+    association_entry_size: Option<u8>,
+) -> Result<DeviceBuilds, DownloadBuildError> {
+    let base = BuildBase::new(device, device.provider_device()?)?;
+
+    let parts = PARTS
+        .into_iter()
+        .map(|(part, options)| (part, base.download(association_entry_size, options)))
+        .filter(|(_, download)| download.as_ref().map_or(true, |download| loads(&download.build)))
+        .collect();
+
+    Ok(DeviceBuilds { parameters: device.product().parameters().to_vec(), parts })
+}
+
+/// Whether a build writes or runs anything.
+fn loads(build: &Build) -> bool {
+    build.image.as_ref().is_some_and(|image| !image.is_empty())
+        || build.procedure.as_ref().is_some_and(|procedure| !procedure.controls().is_empty())
 }
 
 /// What every build of one device starts from: the engine's view of the
@@ -84,21 +106,34 @@ impl BuildBase {
         Ok(Self { provider, mask_id, profile })
     }
 
+    fn input<'a>(&'a self, online: &'a OnlineFacts, options: DownloadOptions) -> BuildInput<'a> {
+        BuildInput { device: &self.provider, profile: &self.profile, options, access: DeviceAccess::Remote, online }
+    }
+
     /// Build the parts `options` select.
-    fn build(
+    fn build(&self, association_entry_size: Option<u8>, options: DownloadOptions) -> Result<Build, DownloadBuildError> {
+        let online = OnlineFacts { association_entry_size, ..Default::default() };
+
+        Ok(zweidraehte_download::build(&self.input(&online, options))?)
+    }
+
+    /// The same, with what says how the result is laid out.
+    fn download(
         &self,
         association_entry_size: Option<u8>,
         options: DownloadOptions,
-    ) -> Result<zweidraehte_download::Build, DownloadBuildError> {
+    ) -> Result<DownloadBuild, DownloadBuildError> {
         let online = OnlineFacts { association_entry_size, ..Default::default() };
+        let input = self.input(&online, options);
+        let build = zweidraehte_download::build(&input)?;
 
-        Ok(zweidraehte_download::build(&zweidraehte_download::BuildInput {
-            device: &self.provider,
-            profile: &self.profile,
-            options,
-            access: zweidraehte_download::profile::DeviceAccess::Remote,
-            online: &online,
-        })?)
+        Ok(DownloadBuild {
+            device: self.provider.clone(),
+            mask_id: self.mask_id.clone(),
+            tables: placed_tables(&input, &build),
+            transfers: transfers(&build, &self.profile),
+            build,
+        })
     }
 }
 
@@ -126,10 +161,8 @@ pub(crate) fn part_digests(
     let mut digests = BTreeMap::new();
     for (part, options) in PARTS {
         let built = base.build(association_entry_size, options)?;
-        let loads = built.image.as_ref().is_some_and(|image| !image.is_empty())
-            || built.procedure.as_ref().is_some_and(|procedure| !procedure.controls().is_empty());
 
-        if loads {
+        if loads(&built) {
             digests.insert(part, built.digest());
         }
     }

@@ -1,8 +1,9 @@
 //! The programming status of a project's devices, calculated on a thread
 //! of its own: it loads every product and compiles every download.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use zweidraehte_client::cli::SecurityArgs;
@@ -10,7 +11,7 @@ use zweidraehte_commissioning::{ProgrammingSnapshot, ProjectStatusCache, Project
 use zweidraehte_project::{AuthoredProject, LoadedKeyRecord, ProjectDeviceId};
 
 use crate::error_message;
-use crate::product::ProcedureView;
+use crate::product::{DownloadPlan, recorded_image};
 
 pub(crate) struct StatusJob {
     pub project_path: PathBuf,
@@ -19,9 +20,9 @@ pub(crate) struct StatusJob {
     /// The edited project, and the saved source it started from.
     pub draft: (AuthoredProject, String),
     pub cache: ProjectStatusCache,
-    /// The device shown, whose download procedure is compiled from the
-    /// same inputs as the statuses.
-    pub procedure_device: Option<ProjectDeviceId>,
+    /// The devices shown, whose downloads are planned from the same inputs
+    /// as the statuses.
+    pub planned: BTreeSet<ProjectDeviceId>,
 }
 
 /// A calculation of the programming status, while it runs or after it
@@ -49,14 +50,24 @@ impl StatusCalculation {
 pub struct StatusOutcome {
     pub snapshot: ProgrammingSnapshot,
     pub cache: ProjectStatusCache,
-    pub procedure: Option<ProcedureView>,
     /// Devices whose last successful programming established Data Secure.
     pub secured: BTreeSet<ProjectDeviceId>,
 }
 
 /// What the thread of a calculation reports.
 pub enum StatusMessage {
-    Progress { label: String, completed: usize, total: usize },
+    Progress {
+        label: String,
+        completed: usize,
+        total: usize,
+    },
+    /// The downloads of the devices that were asked for. The products read
+    /// for them come along, so that a status that fails after this does not
+    /// have the next calculation read them again.
+    Planned {
+        plans: BTreeMap<ProjectDeviceId, Arc<DownloadPlan>>,
+        cache: ProjectStatusCache,
+    },
     Done(Result<Box<StatusOutcome>, String>),
 }
 
@@ -91,25 +102,33 @@ fn calculate(job: &mut StatusJob, tx: &Sender<StatusMessage>) -> Result<StatusOu
             },
         )
         .map_err(|error| error_message(&error))?;
+    // The editor's own preview device has no project keys, secure peers or
+    // topology, so it cannot know the desired security mode. Plan the
+    // downloads here, from the inputs a download uses. A failure is shown in
+    // place of the plan, and is never a failed status calculation.
+    //
+    // The plans are sent ahead of the status, which fails as a whole where
+    // one device lacks a key. That says nothing about the others.
+    let mut plans = BTreeMap::new();
+    for id in &job.planned {
+        let _ = tx.send(StatusMessage::Progress {
+            label: format!("Planning the download of {id}"),
+            completed: inputs.products().len(),
+            total: inputs.products().len() + 1,
+        });
+
+        let builds = inputs.device_builds(id).map_err(|error| error_message(&error));
+        let plan = DownloadPlan::new(builds, recorded_image(inputs.store(), id).as_ref());
+        plans.insert(id.clone(), Arc::new(plan));
+    }
+    let _ = tx.send(StatusMessage::Planned { plans, cache: job.cache.clone() });
+
     let _ = tx.send(StatusMessage::Progress {
         label: "Comparing desired and programmed data".into(),
         completed: inputs.products().len(),
         total: inputs.products().len() + 1,
     });
     let snapshot = inputs.snapshot().map_err(|error| error_message(&error))?;
-
-    // The editor's own preview device has no project keys, secure peers or
-    // topology, so it cannot know the desired security mode. Compile the
-    // procedure here, from the inputs a download uses. Its failure is the
-    // procedure tab's message, never a failed status calculation.
-    let procedure = job.procedure_device.as_ref().map(|id| {
-        let _ = tx.send(StatusMessage::Progress {
-            label: format!("Building download procedure for {id}"),
-            completed: inputs.products().len(),
-            total: inputs.products().len() + 1,
-        });
-        ProcedureView::from_build(inputs.download_build(id).map_err(|error| error_message(&error)))
-    });
 
     // Only a programming record says what the device runs. The project's
     // `data_secure` line is intent and may not have been programmed yet; a
@@ -127,5 +146,5 @@ fn calculate(job: &mut StatusJob, tx: &Sender<StatusMessage>) -> Result<StatusOu
         })
         .unwrap_or_default();
 
-    Ok(StatusOutcome { snapshot, cache: std::mem::take(&mut job.cache), procedure, secured })
+    Ok(StatusOutcome { snapshot, cache: std::mem::take(&mut job.cache), secured })
 }
