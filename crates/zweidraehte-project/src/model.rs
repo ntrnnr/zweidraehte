@@ -753,6 +753,8 @@ pub struct ProjectDevice {
     pub routing: Option<CouplerRoutingPolicy>,
     pub serial: Option<[u8; 6]>,
     pub(crate) address_decl_span: SourceSpan,
+    /// Where each of the additional addresses in [`Self::ip`] is written.
+    pub(crate) additional_address_spans: Vec<SourceSpan>,
     pub(crate) serial_decl_span: Option<SourceSpan>,
     pub(crate) serial_value_span: Option<SourceSpan>,
     pub max_apdu: Option<u16>,

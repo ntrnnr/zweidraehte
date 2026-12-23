@@ -28,6 +28,11 @@ pub enum TopologyAction {
         new_number: u8,
         name: String,
     },
+    /// Give an area another number, and the addresses in it along with it.
+    RenumberArea {
+        number: u8,
+        new_number: u8,
+    },
     RemoveArea(u8),
     AddLine {
         area: u8,
@@ -37,6 +42,12 @@ pub enum TopologyAction {
         area: u8,
         line: u8,
         draft: LineDraft,
+    },
+    /// Give a line another number, and the addresses on it along with it.
+    RenumberLine {
+        area: u8,
+        line: u8,
+        new_number: u8,
     },
     RemoveLine {
         area: u8,
@@ -71,9 +82,13 @@ impl TopologyAction {
         match self {
             Self::AddArea { number, .. } => format!("Added area {number}"),
             Self::UpdateArea { number, .. } => format!("Changed area {number}"),
+            Self::RenumberArea { number, new_number } => format!("Renumbered area {number} to {new_number}"),
             Self::RemoveArea(number) => format!("Deleted area {number}"),
             Self::AddLine { area, draft } => format!("Added line {area}.{}", draft.number),
             Self::UpdateLine { area, line, .. } => format!("Changed line {area}.{line}"),
+            Self::RenumberLine { area, line, new_number } => {
+                format!("Renumbered line {area}.{line} to {area}.{new_number}")
+            }
             Self::RemoveLine { area, line } => format!("Deleted line {area}.{line}"),
             Self::UpdateSegment { at, .. } => format!("Changed segment {}.{}/{}", at.area, at.line, at.segment),
             Self::RemoveSegment { at, coupler } => {
@@ -119,9 +134,11 @@ impl TopologyAction {
         Ok(match self {
             Self::AddArea { number, name } => project.render_area_add(*number, name)?,
             Self::UpdateArea { number, new_number, name } => project.render_area_update(*number, *new_number, name)?,
+            Self::RenumberArea { number, new_number } => project.render_area_renumber(*number, *new_number)?,
             Self::RemoveArea(number) => project.render_area_remove(*number)?,
             Self::AddLine { area, draft } => project.render_line_add(*area, draft)?,
             Self::UpdateLine { area, line, draft } => project.render_line_update(*area, *line, draft)?,
+            Self::RenumberLine { area, line, new_number } => project.render_line_renumber(*area, *line, *new_number)?,
             Self::RemoveLine { area, line } => project.render_line_remove(*area, *line)?,
             Self::UpdateSegment { at, draft } => project.render_segment_update(at.area, at.line, at.segment, draft)?,
             Self::RemoveSegment { at, .. } => project.render_segment_remove(at.area, at.line, at.segment)?,
@@ -229,12 +246,17 @@ impl TopologyDefaults {
 impl ProjectEditor {
     /// Refuse an edit that would put a device on a medium its product's
     /// hardware does not declare: a device moved onto another medium, or a
-    /// line whose devices stay while its medium changes.
+    /// line or segment whose devices stay while its medium changes.
     ///
     /// The project cannot tell; the product packages can, and are read
     /// here. That is why [`Self::apply_topology`] leaves it to the caller.
     pub fn check_media(&self, action: &TopologyAction) -> Result<()> {
         let project = self.project();
+
+        let on_segment = |at: SegmentRef, medium: Medium| {
+            let devices = project.devices.values().filter(move |device| device.segment_ref() == at);
+            devices.map(move |device| (device, medium)).collect()
+        };
 
         let affected: Vec<(&ProjectDevice, Medium)> = match action {
             TopologyAction::MoveDevice { device, address, segment } => {
@@ -248,12 +270,11 @@ impl ProjectEditor {
                     .into_iter()
                     .collect()
             }
-            TopologyAction::UpdateLine { area, line, draft } => project
-                .devices
-                .values()
-                .filter(|device| (device.area, device.line, device.segment) == (*area, *line, 0))
-                .map(|device| (device, draft.medium))
-                .collect(),
+            TopologyAction::UpdateLine { area, line, draft } => {
+                on_segment(SegmentRef::main(*area, *line), draft.medium)
+            }
+            // Its coupler is one of them.
+            TopologyAction::UpdateSegment { at, draft } => on_segment(*at, draft.medium),
             _ => Vec::new(),
         };
 

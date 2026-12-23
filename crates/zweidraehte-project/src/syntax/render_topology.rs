@@ -16,6 +16,8 @@
 //! time; deleting its keys and programming record is the store's business,
 //! not the source's.
 
+use std::collections::BTreeSet;
+
 use zweidraehte_proto::address::IndividualAddress;
 
 use super::render::{
@@ -167,6 +169,25 @@ impl AuthoredProject {
         Ok(apply(&self.source, replacements))
     }
 
+    /// Give an area another number, and every address in it the one that goes
+    /// with that; see [`Self::render_line_renumber`].
+    pub fn render_area_renumber(&self, number: u8, new_number: u8) -> Result<String, RenderError> {
+        let area = self.unique_area_for_edit(number)?;
+        if new_number > 15 {
+            return Err(RenderError::InvalidNumber);
+        }
+        if new_number != number && self.areas.iter().any(|other| other.number == new_number) {
+            return Err(RenderError::Duplicate(format!("area {new_number}")));
+        }
+
+        let mut replacements = self.renumbered_addresses(|address| {
+            (address.area() == number).then(|| IndividualAddress::new(new_number, address.line(), address.device()))
+        })?;
+        replacements.push((area.label.number_span, new_number.to_string()));
+
+        Ok(apply(&self.source, replacements))
+    }
+
     /// Delete an area with no device in it, together with its empty lines.
     pub fn render_area_remove(&self, number: u8) -> Result<String, RenderError> {
         let area = self.unique_area_for_edit(number)?;
@@ -247,6 +268,30 @@ impl AuthoredProject {
 
             replacements.push((authored.label.number_span, draft.number.to_string()));
         }
+
+        Ok(apply(&self.source, replacements))
+    }
+
+    /// Give a line another number, and every address on it the one that goes
+    /// with that: those of the devices and the additional ones of KNX/IP
+    /// devices.
+    ///
+    /// The address of an external sender stays. Its device is not programmed
+    /// from this project, so nothing here can change it.
+    pub fn render_line_renumber(&self, area: u8, line: u8, new_number: u8) -> Result<String, RenderError> {
+        let (authored_area, authored) = self.unique_line_for_edit(area, line)?;
+        if new_number > 15 {
+            return Err(RenderError::InvalidNumber);
+        }
+        if new_number != line && authored_area.lines.iter().any(|other| other.number == new_number) {
+            return Err(RenderError::Duplicate(format!("line {area}.{new_number}")));
+        }
+
+        let mut replacements = self.renumbered_addresses(|address| {
+            ((address.area(), address.line()) == (area, line))
+                .then(|| IndividualAddress::new(area, new_number, address.device()))
+        })?;
+        replacements.push((authored.label.number_span, new_number.to_string()));
 
         Ok(apply(&self.source, replacements))
     }
@@ -511,6 +556,39 @@ impl AuthoredProject {
         }
 
         Ok(())
+    }
+
+    /// The replacements that give each address of a device the one that
+    /// `renumber` makes of it; `None` leaves it. Refused where an address
+    /// that stays has one of the new ones.
+    fn renumbered_addresses(
+        &self,
+        renumber: impl Fn(IndividualAddress) -> Option<IndividualAddress>,
+    ) -> Result<Vec<(SourceSpan, String)>, RenderError> {
+        let mut replacements = Vec::new();
+        let mut new = BTreeSet::new();
+        let mut staying: BTreeSet<_> = self.external_senders.values().map(|sender| sender.address.0).collect();
+
+        for device in self.devices.values() {
+            let additional = device.ip.iter().flat_map(|ip| &ip.additional_individual_addresses);
+            let additional =
+                additional.zip(&device.additional_address_spans).map(|(address, span)| (*address, *span, ""));
+
+            for (address, span, keyword) in additional.chain([(device.address, device.address_decl_span, "address ")]) {
+                match renumber(address) {
+                    Some(address) => {
+                        new.insert(address.0);
+                        replacements.push((span, format!("{keyword}{address}")));
+                    }
+                    None => _ = staying.insert(address.0),
+                }
+            }
+        }
+
+        match new.intersection(&staying).next() {
+            Some(taken) => Err(RenderError::AddressInUse(IndividualAddress(*taken))),
+            None => Ok(replacements),
+        }
     }
 
     /// One indentation step: the difference between the first line's and
@@ -901,6 +979,52 @@ area 1 bench {
 
         let project = reparsed(bench().render_line_update(1, 2, &tp_line(5, "loft")).expect("an empty line renumbers"));
         assert!(project.source().contains("line 5 loft {"));
+    }
+
+    #[test]
+    fn a_line_and_an_area_are_renumbered_with_all_addresses_on_them() {
+        let interface = r#"        project_installation_id 1.0
+        device interface {
+            product package:"sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            catalog_item "M-00FA_H-1_P-1_CI-1"
+            address 1.0.1
+            ip_assignment dhcp
+            multicast_ttl 16
+            friendly_name "Interface"
+            additional_address 1.0.2 # the first tunnel
+        }
+"#;
+        let source = BENCH.replace("        project_installation_id 1.0\n", interface);
+        let project = reparsed(source.clone());
+
+        let on_line = project.render_line_renumber(1, 1, 5).expect("the number is free");
+        let expected = source.replace("line 1 lighting", "line 5 lighting").replace(" 1.1.", " 1.5.");
+        assert_eq!(on_line, expected);
+        assert_eq!(reparsed(on_line).devices[&id("sensor")].line, 5);
+
+        let tunnels = project.render_line_renumber(1, 0, 7).expect("the number is free");
+        assert_eq!(tunnels, source.replace("line 0 main", "line 7 main").replace(" 1.0.", " 1.7."));
+
+        let in_area = project.render_area_renumber(1, 4).expect("the number is free");
+        let expected =
+            source.replace("area 1 bench", "area 4 bench").replace(" 1.1.", " 4.1.").replace(" 1.0.", " 4.0.");
+        assert_eq!(in_area, expected);
+        assert_eq!(reparsed(in_area).devices[&id("interface")].area, 4);
+
+        assert_eq!(project.render_line_renumber(1, 1, 1).expect("it has the number already"), source);
+        assert!(matches!(project.render_line_renumber(1, 1, 2), Err(RenderError::Duplicate(_))));
+        assert!(matches!(project.render_line_renumber(1, 1, 16), Err(RenderError::InvalidNumber)));
+        assert!(matches!(project.render_area_renumber(1, 16), Err(RenderError::InvalidNumber)));
+        assert!(matches!(project.render_area_renumber(2, 3), Err(RenderError::UnknownArea(2))));
+    }
+
+    #[test]
+    fn a_line_does_not_take_an_address_that_something_else_has() {
+        let sender = "ga a = 1/0/1\nnet a : 1.001 { security automatic }\nexternal_sender legacy { address 1.5.10 data_secure disabled on a }\n";
+        let project = reparsed(BENCH.replace("area 1 bench", &format!("{sender}area 1 bench")));
+
+        assert!(matches!(project.render_line_renumber(1, 1, 5), Err(RenderError::AddressInUse(_))));
+        assert!(project.render_line_renumber(1, 1, 6).is_ok());
     }
 
     #[test]

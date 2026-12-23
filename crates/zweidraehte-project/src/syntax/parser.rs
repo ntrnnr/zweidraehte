@@ -752,6 +752,7 @@ fn parse_device(
     let mut friendly_name = None;
 
     let mut additional_individual_addresses = Vec::new();
+    let mut additional_address_spans = Vec::new();
     let mut ip_device_management = None;
     let mut ip_tunnelling = None;
 
@@ -924,6 +925,7 @@ fn parse_device(
             }
             Rule::additional_address_decl => {
                 let value = meaningful(item).next().expect("grammar supplies additional address");
+                additional_address_spans.push(span(&value));
                 additional_individual_addresses.push(parse_individual_address(value, source)?);
             }
             // Routing security was once a device's own declaration. It is
@@ -1194,6 +1196,7 @@ fn parse_device(
         routing,
         serial,
         address_decl_span: address_decl_span.expect("a parsed device has an address declaration"),
+        additional_address_spans,
         serial_decl_span,
         serial_value_span,
         max_apdu,
