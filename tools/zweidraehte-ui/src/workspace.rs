@@ -5,6 +5,8 @@
 //! devices and group addresses, or two lines, can be seen together.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use eframe::egui::containers::menu::MenuButton;
@@ -13,6 +15,8 @@ use eframe::egui::{
     Modifiers, Panel, PointerButton, Popup, Rect, Response, RichText, Sense, TextStyle, Ui, UiBuilder, Vec2,
     WidgetInfo, accesskit, pos2, vec2,
 };
+use rfd::AsyncFileDialog;
+use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::{DeviceLoad, ProjectEditor, Session, error_message};
 use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId};
 
@@ -22,12 +26,16 @@ use crate::contents::{self, Content, Entry, Tab, linked_nets};
 use crate::dialog::{Question, ask};
 use crate::drag;
 use crate::expert::{self, PlanView, ShowOctets};
+use crate::files::FilePicker;
+use crate::home::project_name;
 use crate::icons::{self, Icon};
 use crate::language::{Language, language, texts};
 use crate::layout::{Direction, Layout, PaneId, SPLITTER};
 use crate::navigation::{History, Item, Place, View};
+use crate::network::AddressForm;
 use crate::parameters::{ParameterAction, ParameterView};
-use crate::properties::{self, Change, Form, Section};
+use crate::properties::{self, Change, Form, Properties, Request, Section, TextField};
+use crate::secrets::{KeyForm, KeyringForm, KeyringUse, StoredKeys, removal_question};
 use crate::security::{assess, assess_step};
 use crate::settings::expert_mode;
 use crate::structure::{self, Action, Addition};
@@ -228,6 +236,13 @@ enum Dialog {
         change: Change,
         question: Question,
     },
+    FixAddress(AddressForm),
+    EnterKey(KeyForm),
+    RemoveKey {
+        key: EditableKey,
+        question: Question,
+    },
+    Keyring(KeyringForm),
 }
 
 // ================================================================================
@@ -258,6 +273,9 @@ pub struct Workspace {
     shows_properties: bool,
     section: Section,
     form: Form,
+    /// Those of the item that the properties are about.
+    keys: StoredKeys,
+    keyrings: FilePicker<KeyringUse>,
 
     /// What came of the last edit or save, until it is dismissed or the next
     /// one is made.
@@ -310,12 +328,20 @@ impl Workspace {
             shows_properties: true,
             section: Section::Settings,
             form: Form::default(),
+            keys: StoredKeys::default(),
+            keyrings: FilePicker::default(),
             message: None,
             dialog: None,
             is_changed_outside: false,
             had_focus: true,
             tree_width: 300.0,
         }
+    }
+
+    /// What comes of the file dialog, which a test has none of.
+    #[cfg(test)]
+    pub fn choose_keyring(&mut self, does: KeyringUse, file: PathBuf) {
+        self.dialog = Some(Dialog::Keyring(KeyringForm::new(file, does)));
     }
 
     #[cfg(test)]
@@ -338,6 +364,12 @@ impl Workspace {
     /// Take what other threads have read, and show the project as it is now.
     fn refresh(&mut self, ui: &Ui) {
         self.look_for_outside_edits(ui);
+        // Another question may have come up while the file was chosen.
+        if self.dialog.is_none()
+            && let Some((does, file)) = self.keyrings.take()
+        {
+            self.dialog = Some(Dialog::Keyring(KeyringForm::new(file, does)));
+        }
         self.session.editor_mut().poll_status();
         let has_news = self.session.poll_products();
 
@@ -496,6 +528,8 @@ impl Workspace {
 
         match self.session.save() {
             Ok(()) => {
+                // It makes the keys that are missing.
+                self.keys.forget();
                 self.message = self.session.editor_mut().take_notice().map(Message::Notice);
                 true
             }
@@ -543,6 +577,9 @@ impl Workspace {
         let has_focus = ui.input(|input| input.focused);
         let is_back = has_focus && !self.had_focus;
         self.had_focus = has_focus;
+        if is_back {
+            self.keys.forget();
+        }
 
         if !is_back || self.session.running().is_some() || !self.session.editor().saved_source_changed() {
             return;
@@ -560,6 +597,7 @@ impl Workspace {
         match ProjectEditor::open(self.session.editor().path()) {
             Ok(fresh) => {
                 self.session.editor_mut().replace(fresh);
+                self.keys.forget();
                 self.is_changed_outside = false;
                 self.message = Some(Message::Notice(texts().was_read_again.into()));
             }
@@ -568,6 +606,80 @@ impl Workspace {
                 self.message = Some(Message::Problem((texts().cannot_read_again)(&reason)));
             }
         }
+    }
+
+    // ================================================================================
+    // Settings and keys that need a dialog
+    // ================================================================================
+
+    /// Do what was asked for among the properties.
+    fn answer(&mut self, ui: &Ui, item: &Item, request: Request) {
+        // An edit comes after what was typed before it. Anything else needs a
+        // project without half an edit in it.
+        if let Request::Edit(change) = request {
+            return self.edit(item, change, None);
+        }
+        if !self.finish_typing() {
+            return;
+        }
+
+        match request {
+            Request::Edit(_) => {}
+            Request::FixAddress => self.dialog = Some(Dialog::FixAddress(AddressForm::new(item.clone()))),
+            Request::EnterKey { key, replaces } => {
+                self.dialog = KeyForm::new(&self.session, item, key, replaces).map(Dialog::EnterKey);
+            }
+            Request::RemoveKey(key) => {
+                let question = removal_question(&self.session, item, &key);
+                self.dialog = question.map(|question| Dialog::RemoveKey { key, question });
+            }
+            Request::Keyring(does) => self.pick_keyring(ui, does),
+        }
+    }
+
+    /// Ask which file to read the keys from, or to write them to.
+    fn pick_keyring(&mut self, ui: &Ui, does: KeyringUse) {
+        // The keys belong to the project as it is on disk.
+        if self.session.editor().has_unsaved_edits() {
+            self.message = Some(Message::Problem(texts().save_before_keyring.to_owned()));
+            return;
+        }
+
+        let dialog = AsyncFileDialog::new().add_filter(texts().keyring, &["knxkeys"]);
+        match does {
+            KeyringUse::Import => {
+                let dialog = dialog.set_title(texts().import_keyring).pick_file();
+                self.keyrings.show(ui.ctx(), does, dialog);
+            }
+            KeyringUse::Export => {
+                let name = format!("{}.knxkeys", project_name(self.session.editor().path()));
+                let dialog = dialog.set_title(texts().export_keyring).set_file_name(name).save_file();
+                self.keyrings.show(ui.ctx(), does, dialog);
+            }
+        }
+    }
+
+    /// Store the key that was typed. A certificate also says which device it
+    /// is of, where the project does not know that.
+    fn store_key(&mut self, mut form: KeyForm) {
+        let serial = form.new_serial(&self.session);
+        if !form.store(&mut self.session) {
+            self.dialog = Some(Dialog::EnterKey(form));
+            return;
+        }
+
+        self.keys.forget();
+        self.message = None;
+        if let Some(serial) = serial {
+            self.edit(&form.item, Change::Text(TextField::SerialNumber, serial), None);
+        }
+    }
+
+    fn remove_key(&mut self, key: &EditableKey) {
+        let removed = self.session.editor_mut().remove_key(key);
+
+        self.keys.forget();
+        self.message = removed.err().map(|error| Message::Problem(error_message(&error)));
     }
 
     // ================================================================================
@@ -647,6 +759,36 @@ impl Workspace {
                 Some(true) => self.edit(&item, change, Some(&question)),
                 Some(false) => {}
                 None => self.dialog = Some(Dialog::Unprotect { item, change, question }),
+            },
+
+            Some(Dialog::FixAddress(mut form)) => match (form.show(ui), form.assignment()) {
+                (Some(true), Ok(assignment)) => self.edit(&form.item, Change::Assignment(assignment), None),
+                (Some(false), _) => {}
+                _ => self.dialog = Some(Dialog::FixAddress(form)),
+            },
+
+            Some(Dialog::EnterKey(mut form)) => match form.show(ui, &self.session) {
+                Some(true) => self.store_key(form),
+                Some(false) => {}
+                None => self.dialog = Some(Dialog::EnterKey(form)),
+            },
+
+            Some(Dialog::RemoveKey { key, question }) => match ask(ui, &question) {
+                Some(true) => self.remove_key(&key),
+                Some(false) => {}
+                None => self.dialog = Some(Dialog::RemoveKey { key, question }),
+            },
+
+            Some(Dialog::Keyring(mut form)) => match form.show(ui) {
+                Some(true) => match form.apply(&mut self.session) {
+                    Some(done) => {
+                        self.keys.forget();
+                        self.message = Some(Message::Notice(done));
+                    }
+                    None => self.dialog = Some(Dialog::Keyring(form)),
+                },
+                Some(false) => {}
+                None => self.dialog = Some(Dialog::Keyring(form)),
             },
 
             None => {}
@@ -1062,15 +1204,32 @@ impl Workspace {
                 }
             });
         });
-        self.show_sections(ui);
+        // Most of what is in these two is up to the product, and a device can be
+        // selected without having been opened.
+        if matches!(self.section, Section::Security | Section::Network)
+            && let Item::Device(id) = &subject
+            && self.session.device_load(id) == DeviceLoad::Closed
+        {
+            self.prepare(&subject);
+        }
+        if self.section == Section::Security {
+            self.keys.read(&self.session, &subject);
+        }
+        let properties = properties::properties(&self.session, &subject, &self.keys);
+        let sections = properties.as_ref().map(Properties::sections).unwrap_or_default();
 
-        let changes = Frame::new()
+        // An item without the chosen section shows another one, and the chosen
+        // one is back with the next item that has it.
+        let section = if sections.contains(&self.section) { self.section } else { Section::Settings };
+        self.show_sections(ui, &sections, section);
+
+        let requests = Frame::new()
             .inner_margin(12)
-            .show(ui, |ui| self.form.show(ui, &self.session, &subject, self.section))
+            .show(ui, |ui| self.form.show(ui, &self.session, &subject, properties, section))
             .inner;
 
-        for (item, change) in changes {
-            self.edit(&item, change, None);
+        for (item, request) in requests {
+            self.answer(ui, &item, request);
         }
     }
 
@@ -1089,7 +1248,10 @@ impl Workspace {
             }
         });
 
-        for section in Section::ALL {
+        let subject = self.panes[&self.focused].subject();
+        let properties = properties::properties(&self.session, subject, &self.keys);
+
+        for section in properties.map(|properties| properties.sections()).unwrap_or_default() {
             let (icon, name) = section_label(section);
             let (area, response) = ui.allocate_exact_size(Vec2::splat(BAR_HEIGHT), Sense::click());
             response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, true, name));
@@ -1108,20 +1270,31 @@ impl Workspace {
     }
 
     /// The tabs of the properties: an icon with its name below.
-    fn show_sections(&mut self, ui: &mut Ui) {
+    fn show_sections(&mut self, ui: &mut Ui, sections: &[Section], active: Section) {
         const HEIGHT: f32 = 46.0;
 
         let palette = Palette::from_ui(ui);
-        let width = ui.available_width() / Section::ALL.len() as f32;
+        let font = TextStyle::Small.resolve(ui.style());
+
+        // What the names leave of the width is shared, so that a long one has
+        // room beside short ones.
+        let widths: Vec<f32> = sections
+            .iter()
+            .map(|section| {
+                let name = section_label(*section).1.to_owned();
+                ui.painter().layout_no_wrap(name, font.clone(), palette.text).size().x
+            })
+            .collect();
+        let gap = (ui.available_width() - widths.iter().sum::<f32>()) / sections.len().max(1) as f32;
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
 
-            for section in Section::ALL {
+            for (&section, width) in sections.iter().zip(widths) {
                 let (icon, name) = section_label(section);
-                let is_active = self.section == section;
+                let is_active = section == active;
 
-                let (area, response) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::click());
+                let (area, response) = ui.allocate_exact_size(vec2(width + gap, HEIGHT), Sense::click());
                 response.widget_info(|| WidgetInfo::selected(accesskit::Role::Tab, true, is_active, name));
 
                 if response.clicked() {
@@ -1141,7 +1314,7 @@ impl Workspace {
                     ui.painter().text(pos2(area.center().x, area.top() + y), Align2::CENTER_CENTER, text, font, colour);
                 };
                 text(ui, 15.0, icon, FontId::proportional(17.0));
-                text(ui, 33.0, name, TextStyle::Small.resolve(ui.style()));
+                text(ui, 33.0, name, font.clone());
             }
         });
         let bottom = ui.cursor().top();
@@ -1292,6 +1465,8 @@ fn splitter(ui: &Ui, name: (&str, usize), area: Rect, cursor: CursorIcon) -> Vec
 fn section_label(section: Section) -> (&'static str, &'static str) {
     match section {
         Section::Settings => (icons::SETTINGS, texts().settings),
+        Section::Security => (icons::SECURITY, texts().security),
+        Section::Network => (icons::NETWORK, texts().ip),
         Section::Comment => (icons::COMMENT, texts().comment),
         Section::Information => (icons::INFORMATION, texts().information),
     }

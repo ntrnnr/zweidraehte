@@ -6,14 +6,18 @@
 
 use std::collections::BTreeSet;
 
-use eframe::egui::{ComboBox, Frame, Id, Key, Label, Margin, ScrollArea, TextEdit, Ui, Widget};
+use eframe::egui::{
+    Align, ComboBox, Frame, Id, Key, Label, Layout, Margin, RichText, ScrollArea, TextEdit, TextStyle, Ui, Widget,
+    WidgetInfo, accesskit, vec2,
+};
+use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::topology::TopologyAction;
 use zweidraehte_editor::{Error, ObjectFlag, ProductEditor, ProjectEditor, Result, Session, error_message};
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
-    AuthoredProject, BuildingSpace, DomainAddress, DraftNet, Labels, LineDraft, NetId, NetSecurityPolicy,
-    ObjectPriority, ProductReference, ProjectDevice, ProjectDeviceId, RenderError, SegmentDraft, SegmentRef,
-    SpaceDraft, SpaceId, SpaceKind, TopologyLine, TopologySegment, format_serial, parse_serial,
+    AuthoredProject, BuildingSpace, CouplerRoutingPolicy, DraftNet, IpAssignment, Labels, NetId, NetSecurityPolicy,
+    ObjectPriority, ProductReference, ProjectDevice, ProjectDeviceId, RenderError, SecretBytes, SegmentRef, SpaceDraft,
+    SpaceId, SpaceKind, TopologyLine, TopologySegment, format_serial, parse_serial,
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
@@ -22,9 +26,13 @@ use crate::contents::{
     security_label, space_kind_label,
 };
 use crate::data_types::{self, DataTypePicker};
+use crate::icons;
 use crate::language::texts;
 use crate::navigation::Item;
+use crate::network::{self, IpField, IpService, LineField};
+use crate::secrets::{KeyringUse, StoredKeys, keys_of};
 use crate::theme::{Palette, strong};
+use crate::widgets::small_button;
 
 // ================================================================================
 // What there is to show
@@ -37,17 +45,28 @@ use crate::theme::{Palette, strong};
 pub enum Section {
     /// What the user decides about the item.
     Settings,
+    /// Data Secure and KNX IP Secure, with their keys.
+    Security,
+    /// The KNX/IP side of a device or a line.
+    Network,
     Comment,
     /// What else there is to know of it.
     Information,
 }
 
 impl Section {
-    pub const ALL: [Self; 3] = [Self::Settings, Self::Comment, Self::Information];
+    pub const ALL: [Self; 5] = [Self::Settings, Self::Security, Self::Network, Self::Comment, Self::Information];
+
+    /// Few items have a KNX/IP side, and only some have anything to protect.
+    /// The other sections are always there, so that their tabs stay in place
+    /// from one item to the next.
+    const fn is_optional(self) -> bool {
+        matches!(self, Self::Security | Self::Network)
+    }
 }
 
 /// A property that is typed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextField {
     Name,
     Description,
@@ -57,11 +76,19 @@ pub enum TextField {
     Language,
     /// All the addresses an object is linked with, the sending one first.
     GroupAddresses,
+    Ip(IpField),
+    Line(LineField),
 }
 
 impl TextField {
     const fn section(self) -> Section {
-        if matches!(self, Self::Comment) { Section::Comment } else { Section::Settings }
+        match self {
+            Self::Comment => Section::Comment,
+            Self::Ip(_) => Section::Network,
+            Self::Line(LineField::Domain) => Section::Settings,
+            Self::Line(_) => Section::Network,
+            _ => Section::Settings,
+        }
     }
 }
 
@@ -80,6 +107,16 @@ pub enum Change {
     DataType(Option<String>),
     Security(NetSecurityPolicy),
     DataSecure(bool),
+    SecureService(IpService, bool),
+    /// Secure the routing on a KNX/IP line.
+    SecureRouting(bool),
+    Assignment(IpAssignment),
+    /// Give a device all the additional addresses it takes.
+    FillAddresses,
+    /// What a coupler passes on.
+    Coupler(CouplerRoutingPolicy),
+    RetransmitRf(bool),
+    ResendRfSlowly(bool),
     Flag(ObjectFlag, bool),
     Priority(ObjectPriority),
     Parameter {
@@ -96,6 +133,21 @@ pub enum Change {
     },
 }
 
+/// What the user asks for among the properties.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    Edit(Change),
+    /// The rest are dialogs.
+    FixAddress,
+    EnterKey {
+        key: EditableKey,
+        /// Whether there is one already.
+        replaces: bool,
+    },
+    RemoveKey(EditableKey),
+    Keyring(KeyringUse),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Value {
     /// Nothing to edit, or nothing that can be edited here.
@@ -107,7 +159,7 @@ enum Value {
         hint: String,
     },
     Choice {
-        options: Vec<(String, Change)>,
+        options: Vec<(String, Request)>,
         chosen: String,
     },
     DataType {
@@ -117,38 +169,98 @@ enum Value {
     },
     /// Things that are each on or off, with what switching one does.
     Switches(Vec<(&'static str, bool, Change)>),
+    Key {
+        key: EditableKey,
+        stored: Option<SecretBytes>,
+        /// What to say while there is none.
+        missing: &'static str,
+    },
+    /// Buttons with an icon and a name.
+    Buttons(Vec<(&'static str, &'static str, Request)>),
 }
 
 #[derive(Debug)]
 struct Property {
     section: Section,
-    label: &'static str,
+    label: String,
     value: Value,
+    /// A button beside the label: its icon, its name and what it does.
+    action: Option<(&'static str, &'static str, Change)>,
 }
 
 /// What the properties pane says of one item, in the order it says it.
 #[derive(Debug, Default)]
-struct Properties(Vec<Property>);
+pub struct Properties(Vec<Property>);
 
 impl Properties {
-    fn push(mut self, section: Section, label: &'static str, value: Value) -> Self {
-        self.0.push(Property { section, label, value });
+    /// The sections to show a tab for.
+    pub fn sections(&self) -> Vec<Section> {
+        let has = |section| self.0.iter().any(|property| property.section == section);
+
+        Section::ALL.into_iter().filter(|section| !section.is_optional() || has(*section)).collect()
+    }
+
+    fn push(mut self, section: Section, label: impl Into<String>, value: Value) -> Self {
+        self.0.push(Property { section, label: label.into(), value, action: None });
+        self
+    }
+
+    /// Put a button beside the label of the last property.
+    pub fn with_action(mut self, icon: &'static str, name: &'static str, change: Change) -> Self {
+        if let Some(last) = self.0.last_mut() {
+            last.action = Some((icon, name, change));
+        }
         self
     }
 
     /// Something to know, left out where there is nothing to say.
-    fn shown(self, section: Section, label: &'static str, text: impl Into<String>) -> Self {
+    pub fn shown(self, section: Section, label: &'static str, text: impl Into<String>) -> Self {
         let text = text.into();
 
         if text.is_empty() { self } else { self.push(section, label, Value::Shown(text)) }
     }
 
-    fn text(self, label: &'static str, field: TextField, text: impl Into<String>, hint: &str) -> Self {
+    pub fn text(self, label: &'static str, field: TextField, text: impl Into<String>, hint: &str) -> Self {
         self.push(field.section(), label, Value::Text { field, text: text.into(), hint: hint.to_owned() })
     }
 
-    fn choice(self, label: &'static str, options: Vec<(String, Change)>, chosen: impl Into<String>) -> Self {
-        self.push(Section::Settings, label, Value::Choice { options, chosen: chosen.into() })
+    pub fn choice(
+        self,
+        section: Section,
+        label: &'static str,
+        options: Vec<(String, Change)>,
+        chosen: impl Into<String>,
+    ) -> Self {
+        let options = options.into_iter().map(|(text, change)| (text, Request::Edit(change))).collect();
+
+        self.requests(section, label, options, chosen)
+    }
+
+    /// A choice of which some options need a dialog.
+    pub fn requests(
+        self,
+        section: Section,
+        label: &'static str,
+        options: Vec<(String, Request)>,
+        chosen: impl Into<String>,
+    ) -> Self {
+        self.push(section, label, Value::Choice { options, chosen: chosen.into() })
+    }
+
+    /// The keys of `item`, or why they cannot be read.
+    fn keys(self, session: &Session, item: &Item, keys: &StoredKeys) -> Self {
+        if let Some(problem) = keys.problem() {
+            return self.shown(Section::Security, texts().keys, problem);
+        }
+
+        keys_of(session, item).into_iter().fold(self, |properties, row| {
+            let stored = keys.get(&row.key).map(|stored| stored.text.clone());
+            if !row.is_wanted && stored.is_none() {
+                return properties;
+            }
+
+            properties.push(Section::Security, row.label, Value::Key { key: row.key, stored, missing: row.missing })
+        })
     }
 
     /// The name goes first. Without one the identifier stands in for it.
@@ -163,8 +275,8 @@ impl Properties {
 }
 
 /// `None` for an item the project no longer has.
-fn properties(session: &Session, item: &Item) -> Option<Properties> {
-    use Section::{Information, Settings};
+pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<Properties> {
+    use Section::{Information, Security, Settings};
 
     let project = session.editor().project();
     let new = Properties::default();
@@ -176,6 +288,15 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
                 TextField::Language,
                 project.language.as_deref().unwrap_or_default(),
                 texts().as_in_product,
+            )
+            .keys(session, item, keys)
+            .push(
+                Security,
+                texts().keyring,
+                Value::Buttons(vec![
+                    (icons::IMPORT, texts().import, Request::Keyring(KeyringUse::Import)),
+                    (icons::EXPORT, texts().export, Request::Keyring(KeyringUse::Export)),
+                ]),
             )
             .shown(
                 Information,
@@ -196,7 +317,7 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
                 SpaceKind::ALL.iter().map(|kind| (space_kind_label(*kind).to_owned(), Change::SpaceKind(*kind)));
 
             new.name(&space.labels, id.as_str())
-                .choice(texts().kind, kinds.collect(), space_kind_label(space.kind))
+                .choice(Settings, texts().kind, kinds.collect(), space_kind_label(space.kind))
                 .description_and_comment(&space.labels)
                 .shown(Information, texts().identifier, id.as_str())
         }
@@ -212,15 +333,19 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
         Item::Segment(at) => {
             let topology = project.segment(*at)?;
             let address = if at.is_main() { format!("{}.{}", at.area, at.line) } else { at.to_string() };
-            let domain = topology.domain.map(|domain| domain.to_string()).unwrap_or_default();
             let coupler =
-                topology.router.and_then(|id| project.devices.get(&id)).map(|device| device_node(device).label);
+                topology.router.as_ref().and_then(|id| project.devices.get(id)).map(|device| device_node(device).label);
 
-            new.text(texts().name, TextField::Name, segment_name(project, *at)?, "")
+            let properties = new
+                .text(texts().name, TextField::Name, segment_name(project, *at)?, "")
                 .shown(Settings, texts().address, address)
-                .shown(Settings, texts().medium, medium_label(topology.medium))
-                .shown(Settings, domain_label(topology.domain), domain)
-                .shown(Information, texts().coupler, coupler.unwrap_or_default())
+                .shown(Settings, texts().medium, medium_label(topology.medium));
+
+            network::line_properties(properties, &topology).keys(session, item, keys).shown(
+                Information,
+                texts().coupler,
+                coupler.unwrap_or_default(),
+            )
         }
 
         Item::Range(range) => {
@@ -255,8 +380,9 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
                     chosen: net.dpt.clone(),
                     suggested: linked_data_types(session, id),
                 })
-                .choice(texts().security, policies.into(), security_label(net.security))
-                .shown(Settings, texts().currently, currently)
+                .choice(Security, texts().security, policies.into(), security_label(net.security))
+                .shown(Security, texts().currently, currently)
+                .keys(session, item, keys)
                 .description_and_comment(&net.labels)
                 .shown(Information, texts().identifier, id.as_str())
         }
@@ -272,11 +398,15 @@ fn properties(session: &Session, item: &Item) -> Option<Properties> {
             let properties = new
                 .name(&device.labels, id.as_str())
                 .text(texts().address, TextField::Address, device.address.to_string(), "")
-                .choice(texts().room, rooms(project), chosen)
+                .choice(Settings, texts().room, rooms(project), chosen)
                 .shown(Settings, texts().medium, medium_label(device.medium))
                 .text(texts().serial_number, TextField::SerialNumber, serial, texts().not_known)
-                .push(Settings, texts().data_secure, data_secure(session, device))
                 .shown(Settings, texts().left_out, if device.active { "" } else { texts().yes })
+                .push(Security, texts().data_secure, data_secure(session, device));
+            let properties = radio_properties(coupler_properties(properties, device), session, device);
+            let properties = network::device_properties(properties, session, device);
+            let properties = network::service_properties(properties, session, device)
+                .keys(session, item, keys)
                 .description_and_comment(&device.labels);
 
             let properties = match product {
@@ -308,9 +438,49 @@ fn data_secure(session: &Session, device: &ProjectDevice) -> Value {
 
     match session.editor().device(&device.id) {
         Some(product) if product.view().product_supports_data_secure() => {
-            Value::Choice { options: [false, true].map(|on| (label(on), Change::DataSecure(on))).into(), chosen }
+            let options = [false, true].map(|on| (label(on), Request::Edit(Change::DataSecure(on))));
+
+            Value::Choice { options: options.into(), chosen }
         }
         _ => Value::Shown(chosen),
+    }
+}
+
+/// What a coupler passes on. Only the one of a line or an area can choose.
+fn coupler_properties(properties: Properties, device: &ProjectDevice) -> Properties {
+    if device.coupler_role().is_none() {
+        return properties;
+    }
+
+    let label = |policy| match policy {
+        CouplerRoutingPolicy::Filter => texts().filter_telegrams,
+        CouplerRoutingPolicy::RouteAll => texts().pass_all,
+        CouplerRoutingPolicy::BlockAll => texts().block_all,
+    };
+    let policies = [CouplerRoutingPolicy::Filter, CouplerRoutingPolicy::RouteAll, CouplerRoutingPolicy::BlockAll];
+    let options = policies.map(|policy| (label(policy).to_owned(), Change::Coupler(policy)));
+    let chosen = device.routing.map_or(texts().not_chosen, label);
+
+    properties.choice(Section::Settings, texts().group_telegrams, options.into(), chosen)
+}
+
+/// What the hardware of an RF device can do for others.
+fn radio_properties(properties: Properties, session: &Session, device: &ProjectDevice) -> Properties {
+    let Some(product) = session.editor().device(&device.id).map(|product| product.view()) else { return properties };
+    let (retransmits, resends) = (device.rf.retransmitter, device.rf.slow_resender);
+
+    let mut switches = Vec::new();
+    if product.can_retransmit_rf() {
+        switches.push((texts().retransmitter, retransmits, Change::RetransmitRf(!retransmits)));
+    }
+    if product.can_resend_rf_slowly() {
+        switches.push((texts().slow_resender, resends, Change::ResendRfSlowly(!resends)));
+    }
+
+    if switches.is_empty() {
+        properties
+    } else {
+        properties.push(Section::Settings, texts().radio, Value::Switches(switches))
     }
 }
 
@@ -355,7 +525,7 @@ fn object_properties(session: &Session, id: &ProjectDeviceId, number: u16) -> Op
 
     Some(
         new.push(Settings, texts().flags, Value::Switches(flags.into()))
-            .choice(texts().priority, priorities.into(), priority_label(&object.priority))
+            .choice(Settings, texts().priority, priorities.into(), priority_label(&object.priority))
             .shown(Information, texts().device, device_node(device).label)
             .shown(
                 Information,
@@ -385,13 +555,13 @@ fn rooms(project: &AuthoredProject) -> Vec<(String, Change)> {
     rooms
 }
 
-fn find_line(project: &AuthoredProject, at: SegmentRef) -> Option<TopologyLine> {
+pub fn find_line(project: &AuthoredProject, at: SegmentRef) -> Option<TopologyLine> {
     let lines = project.topology_tree().into_iter().flat_map(|area| area.lines);
 
     lines.into_iter().find(|line| (line.area, line.number) == (at.area, at.line))
 }
 
-fn find_segment(project: &AuthoredProject, at: SegmentRef) -> Option<TopologySegment> {
+pub fn find_segment(project: &AuthoredProject, at: SegmentRef) -> Option<TopologySegment> {
     find_line(project, at)?.segments.into_iter().find(|segment| segment.at == at)
 }
 
@@ -400,14 +570,6 @@ fn segment_name(project: &AuthoredProject, at: SegmentRef) -> Option<String> {
         find_line(project, at).map(|line| line.name)
     } else {
         find_segment(project, at).map(|segment| segment.name)
-    }
-}
-
-/// What the domain of a segment is called on its medium.
-fn domain_label(domain: Option<DomainAddress>) -> &'static str {
-    match domain {
-        Some(DomainAddress::Ip(_)) => texts().multicast_address,
-        _ => texts().domain_address,
     }
 }
 
@@ -467,6 +629,10 @@ pub fn apply(
 
                     link_object(editor, id, *number, &addresses, to_open)
                 }
+                (Item::Device(id), TextField::Ip(field)) => return network::enter_for_device(editor, id, field, text),
+                (Item::Segment(at), TextField::Line(field)) => {
+                    return network::enter_for_line(editor, *at, field, text);
+                }
                 (_, field) => edit_text(editor, item, field, text),
             }
         }
@@ -520,15 +686,42 @@ pub fn apply(
         },
 
         Change::DataSecure(on) => match item {
-            Item::Device(id) => editor
-                .edit_device(id, (texts().changed_named)(id.as_str()), |product| {
-                    if product.view().data_secure_enabled() != on {
-                        product.toggle_data_secure();
-                    }
-                })
-                .map(drop),
+            Item::Device(id) => editor.set_data_secure(id, (texts().changed_named)(id.as_str()), on),
             _ => Ok(()),
         },
+
+        Change::SecureService(service, on) => match item {
+            Item::Device(id) => return network::secure_service(editor, id, service, on),
+            _ => Ok(()),
+        },
+
+        Change::SecureRouting(on) => match item {
+            Item::Segment(at) => network::secure_routing(editor, *at, on),
+            _ => Ok(()),
+        },
+
+        Change::Assignment(assignment) => match item {
+            Item::Device(id) => return network::assign(editor, id, assignment),
+            _ => Ok(()),
+        },
+
+        Change::FillAddresses => match item {
+            Item::Device(id) => return network::fill_addresses(editor, id),
+            _ => Ok(()),
+        },
+
+        Change::Coupler(policy) => match item {
+            Item::Device(id) => editor.set_routing(id, (texts().changed_named)(id.as_str()), policy),
+            _ => Ok(()),
+        },
+
+        Change::RetransmitRf(on) => edit_radio(editor, item, |product| {
+            product.view().rf.retransmitter != on && product.toggle_rf_retransmitter()
+        }),
+
+        Change::ResendRfSlowly(on) => edit_radio(editor, item, |product| {
+            product.view().rf.slow_resender != on && product.toggle_rf_slow_resender()
+        }),
 
         Change::Flag(flag, on) => match item {
             Item::Object(id, number) => {
@@ -561,6 +754,12 @@ pub fn apply(
         },
     }
     .map_err(|error| error_message(&error))
+}
+
+fn edit_radio(editor: &mut ProjectEditor, item: &Item, edit: impl FnOnce(&mut ProductEditor) -> bool) -> Result<()> {
+    let Item::Device(id) = item else { return Ok(()) };
+
+    editor.edit_device(id, (texts().changed_named)(id.as_str()), edit).map(drop)
 }
 
 fn link_object(
@@ -648,29 +847,8 @@ fn edit_text(editor: &mut ProjectEditor, item: &Item, field: TextField, text: &s
             new_number: *number,
             name: text.to_owned(),
         }),
-        Item::Segment(at) if at.is_main() => {
-            let line = find_line(editor.project(), *at).ok_or(Error::UnknownLine(at.area, at.line))?;
-            let draft = LineDraft {
-                number: line.number,
-                name: text.to_owned(),
-                medium: line.medium,
-                domain: line.domain,
-                ip: line.ip,
-            };
-
-            editor.apply_topology(&TopologyAction::UpdateLine { area: at.area, line: at.line, draft })
-        }
-        Item::Segment(at) => {
-            let segment = find_segment(editor.project(), *at).ok_or(Error::UnknownSegment(*at))?;
-            let draft = SegmentDraft {
-                number: at.segment,
-                name: text.to_owned(),
-                medium: segment.medium,
-                domain: segment.domain,
-            };
-
-            editor.apply_topology(&TopologyAction::UpdateSegment { at: *at, draft })
-        }
+        Item::Segment(at) if at.is_main() => network::edit_line(editor, *at, |line| line.name = text.to_owned()),
+        Item::Segment(at) => network::edit_segment(editor, *at, |segment| segment.name = text.to_owned()),
 
         Item::Range(range) => editor.edit_project((texts().renamed_named)(&range.to_string()), |project| {
             project.render_group_range_update(*range, given.as_deref())
@@ -701,6 +879,8 @@ fn edit_text(editor: &mut ProjectEditor, item: &Item, field: TextField, text: &s
 pub struct Form {
     typed: Option<(Item, TextField, String)>,
     data_type: DataTypePicker,
+    /// The key that is shown, until another item is.
+    revealed: Option<(Item, EditableKey)>,
 }
 
 impl Form {
@@ -716,14 +896,22 @@ impl Form {
     }
 
     /// Draw one section, and return the edits made in it.
-    pub fn show(&mut self, ui: &mut Ui, session: &Session, item: &Item, section: Section) -> Vec<(Item, Change)> {
-        let mut changes = Vec::new();
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &Session,
+        item: &Item,
+        properties: Option<Properties>,
+        section: Section,
+    ) -> Vec<(Item, Request)> {
+        let mut requests = Vec::new();
+        self.revealed.take_if(|(revealed, _)| revealed != item);
 
         if self.typed.as_ref().is_some_and(|(typed, field, _)| typed != item || field.section() != section) {
-            changes.extend(self.take());
+            requests.extend(self.take().map(|(item, change)| (item, Request::Edit(change))));
         }
 
-        let Some(Properties(properties)) = properties(session, item) else { return changes };
+        let Some(Properties(properties)) = properties else { return requests };
         let mut is_empty = true;
 
         ScrollArea::vertical().id_salt(section as usize).auto_shrink(false).show(ui, |ui| {
@@ -731,31 +919,58 @@ impl Form {
 
             for property in properties.into_iter().filter(|property| property.section == section) {
                 is_empty = false;
-                let label = ui.label(strong(property.label));
+                let mut wanted = None;
+
+                let label = match (&property.value, property.action) {
+                    (Value::Key { key, stored, .. }, _) => {
+                        let (label, request) = self.show_key_head(ui, item, &property.label, key, stored.as_ref());
+                        wanted = request;
+                        label
+                    }
+                    (_, Some((icon, name, change))) => head(ui, &property.label, |ui| {
+                        if small_button(ui, icon, name).clicked() {
+                            wanted = Some(Request::Edit(change));
+                        }
+                    }),
+                    (_, None) => ui.label(strong(&property.label)).id,
+                };
 
                 match property.value {
                     Value::Shown(text) => show_text(ui, &text),
                     Value::Text { field, text, hint } => {
-                        let edited = self.show_field(ui, item, field, text, &hint, label.id);
-                        changes.extend(edited.map(|text| (item.clone(), Change::Text(field, text))));
+                        let edited = self.show_field(ui, item, field, text, &hint, label);
+                        wanted = edited.map(|text| Request::Edit(Change::Text(field, text))).or(wanted);
                     }
                     Value::Choice { options, chosen } => {
-                        let edited = show_choice(ui, property.label, options, &chosen, label.id);
-                        changes.extend(edited.map(|change| (item.clone(), change)));
+                        wanted = show_choice(ui, &property.label, options, &chosen, label);
                     }
                     Value::DataType { chosen, suggested } => {
                         let types = session.datapoint_types();
-                        let edited = self.data_type.show(ui, label.id, types, &suggested, chosen.as_deref());
-                        changes.extend(edited.map(|data_type| (item.clone(), Change::DataType(data_type))));
+                        let edited = self.data_type.show(ui, label, types, &suggested, chosen.as_deref());
+                        wanted = edited.map(|data_type| Request::Edit(Change::DataType(data_type)));
                     }
                     Value::Switches(switches) => {
                         for (label, on, change) in switches {
                             if ui.checkbox(&mut { on }, label).clicked() {
-                                changes.push((item.clone(), change));
+                                wanted = Some(Request::Edit(change));
                             }
                         }
                     }
+                    Value::Key { key, stored, missing } => match stored {
+                        Some(stored) => show_secret(ui, &property.label, &stored, self.is_revealed(&key)),
+                        None => _ = ui.weak(missing),
+                    },
+                    Value::Buttons(buttons) => {
+                        ui.horizontal(|ui| {
+                            for (icon, name, request) in buttons {
+                                if ui.button(format!("{icon}  {name}")).clicked() {
+                                    wanted = Some(request);
+                                }
+                            }
+                        });
+                    }
                 }
+                requests.extend(wanted.map(|request| (item.clone(), request)));
                 ui.add_space(8.0);
             }
 
@@ -764,7 +979,58 @@ impl Form {
             }
         });
 
-        changes
+        requests
+    }
+
+    fn is_revealed(&self, key: &EditableKey) -> bool {
+        self.revealed.as_ref().is_some_and(|(_, revealed)| revealed == key)
+    }
+
+    /// The name of a key with what can be done with it. Returns the identifier
+    /// of the name too, for what is below it.
+    fn show_key_head(
+        &mut self,
+        ui: &mut Ui,
+        item: &Item,
+        label: &str,
+        key: &EditableKey,
+        stored: Option<&SecretBytes>,
+    ) -> (Id, Option<Request>) {
+        let mut wanted = None;
+
+        let id = head(ui, label, |ui| {
+            let Some(stored) = stored else {
+                if small_button(ui, icons::ENTER, &(texts().enter_named)(label)).clicked() {
+                    wanted = Some(Request::EnterKey { key: key.clone(), replaces: false });
+                }
+                return;
+            };
+
+            // From the right, so the last one comes first.
+            if key.is_removable() && small_button(ui, icons::DELETE, &(texts().remove_named)(label)).clicked() {
+                wanted = Some(Request::RemoveKey(key.clone()));
+            }
+            if key.is_replaceable() && small_button(ui, icons::ENTER, &(texts().replace_named)(label)).clicked() {
+                wanted = Some(Request::EnterKey { key: key.clone(), replaces: true });
+            }
+            if small_button(ui, icons::COPY, &(texts().copy_named)(label)).clicked()
+                && let Ok(text) = stored.as_str()
+            {
+                ui.ctx().copy_text(text.to_owned());
+            }
+
+            let is_revealed = self.is_revealed(key);
+            let (icon, name) = if is_revealed {
+                (icons::HIDE, (texts().hide_named)(label))
+            } else {
+                (icons::REVEAL, (texts().show_named)(label))
+            };
+            if small_button(ui, icon, &name).clicked() {
+                self.revealed = (!is_revealed).then(|| (item.clone(), key.clone()));
+            }
+        });
+
+        (id, wanted)
     }
 
     /// An input field. Returns the new text once it is finished.
@@ -789,7 +1055,7 @@ impl Form {
         } else {
             TextEdit::singleline(&mut shown)
         };
-        let edit = edit.id_salt((item, field as usize)).hint_text(hint).desired_width(f32::INFINITY);
+        let edit = edit.id_salt((item, field)).hint_text(hint).desired_width(f32::INFINITY);
         let response = edit.margin(Margin::symmetric(8, 5)).ui(ui).labelled_by(label);
 
         if response.changed() {
@@ -807,6 +1073,39 @@ impl Form {
     }
 }
 
+/// The name of a property, with buttons at the other end of the line.
+fn head(ui: &mut Ui, label: &str, buttons: impl FnOnce(&mut Ui)) -> Id {
+    let size = vec2(ui.available_width(), ui.text_style_height(&TextStyle::Body));
+
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        buttons(ui);
+
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(Label::new(strong(label)).truncate()).id).inner
+    })
+    .inner
+}
+
+/// A key, of which nobody sees more than that it is there until the user asks
+/// for it.
+fn show_secret(ui: &mut Ui, label: &str, secret: &SecretBytes, is_revealed: bool) {
+    /// As long for all of them, since the length of a password says something.
+    const HIDDEN: &str = "••••••••••••";
+
+    let palette = Palette::from_ui(ui);
+    let text = if is_revealed { secret.as_str().unwrap_or_default() } else { HIDDEN };
+
+    Frame::new().fill(palette.stripe).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let shown = ui.add(Label::new(RichText::new(text).monospace()).wrap().selectable(is_revealed));
+
+        if !is_revealed {
+            let name = (texts().hidden_named)(label);
+            shown.widget_info(|| WidgetInfo::labeled(accesskit::Role::Label, true, &name));
+        }
+    });
+}
+
 fn show_text(ui: &mut Ui, text: &str) {
     let palette = Palette::from_ui(ui);
 
@@ -817,8 +1116,8 @@ fn show_text(ui: &mut Ui, text: &str) {
     });
 }
 
-fn show_choice(ui: &mut Ui, name: &str, options: Vec<(String, Change)>, chosen: &str, label: Id) -> Option<Change> {
-    let mut change = None;
+fn show_choice(ui: &mut Ui, name: &str, options: Vec<(String, Request)>, chosen: &str, label: Id) -> Option<Request> {
+    let mut wanted = None;
 
     let combo = ComboBox::from_id_salt(name).selected_text(chosen).width(ui.available_width()).truncate();
     let shown = combo.show_ui(ui, |ui| {
@@ -826,11 +1125,11 @@ fn show_choice(ui: &mut Ui, name: &str, options: Vec<(String, Change)>, chosen: 
             let is_chosen = text == chosen;
 
             if ui.selectable_label(is_chosen, text).clicked() && !is_chosen {
-                change = Some(option);
+                wanted = Some(option);
             }
         }
     });
     shown.response.labelled_by(label);
 
-    change
+    wanted
 }

@@ -5,7 +5,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
-use zweidraehte_commissioning::{KeyringImportSummary, ProjectCommissioningSession};
+pub use zweidraehte_commissioning::KeyringImportSummary;
+use zweidraehte_commissioning::ProjectCommissioningSession;
 use zweidraehte_ets_files::keyring::Keyring;
 use zweidraehte_project::{KeyringExport, ProjectStore, build_project_keyring};
 

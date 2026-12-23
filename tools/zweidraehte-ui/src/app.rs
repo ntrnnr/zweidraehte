@@ -2,8 +2,6 @@
 //! page of the active tab below them.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
-use std::thread;
 
 use eframe::egui::{
     Align, Context, CornerRadius, FontId, Frame, Label, Layout, Margin, Panel, Rect, RichText, Sense, Stroke,
@@ -15,6 +13,7 @@ use zweidraehte_editor::{ProjectEditor, Session, SessionSettings, error_message}
 
 use crate::connection::Interfaces;
 use crate::dialog::{Choice, Heading};
+use crate::files::FilePicker;
 use crate::home::{self, HomeAction, RecentProject, RecentProjects, project_name};
 use crate::language::{Language, set_language, texts};
 use crate::logo;
@@ -57,9 +56,7 @@ pub struct App {
     recent: RecentProjects,
     settings: Settings,
     interfaces: Interfaces,
-    /// The file dialog while it is open. It runs beside the window, which
-    /// goes on drawing.
-    picked: Option<Receiver<Option<PathBuf>>>,
+    picker: FilePicker<()>,
     /// Master Data to look up datapoint types in.
     datapoint_types: Vec<PathBuf>,
     /// Why the last project could not be opened.
@@ -84,7 +81,7 @@ impl App {
             projects: Vec::new(),
             recent: storage.and_then(|storage| get_value(storage, RECENT_PROJECTS)).unwrap_or_default(),
             interfaces: Interfaces::default(),
-            picked: None,
+            picker: FilePicker::default(),
             datapoint_types: Vec::new(),
             problem: None,
             closing: None,
@@ -141,8 +138,13 @@ impl App {
 
     /// The project opened last.
     #[cfg(test)]
+    pub fn workspace_mut(&mut self) -> &mut Workspace {
+        self.projects.last_mut().expect("a project is open")
+    }
+
+    #[cfg(test)]
     pub fn session_mut(&mut self) -> &mut Session {
-        self.projects.last_mut().expect("a project is open").session_mut()
+        self.workspace_mut().session_mut()
     }
 
     #[cfg(test)]
@@ -227,37 +229,17 @@ impl App {
 
     /// Show the file dialog of the system.
     fn pick_project(&mut self, context: &Context) {
-        if self.picked.is_some() {
-            return;
-        }
-
-        // The dialog has to be made on the thread of the window on some
-        // systems, but may be waited for on another one.
         let dialog = AsyncFileDialog::new()
             .set_title(texts().open_project)
             .add_filter(texts().project_files, &["knx"])
             .pick_file();
-        let (sender, receiver) = channel();
-        let context = context.clone();
 
-        thread::spawn(move || {
-            let file = pollster::block_on(dialog).map(|file| file.path().to_path_buf());
-
-            // Without a receiver the window is gone, and nobody asks.
-            let _ = sender.send(file);
-            context.request_repaint();
-        });
-
-        self.picked = Some(receiver);
+        self.picker.show(context, (), dialog);
     }
 
     fn take_files(&mut self, context: &Context) {
-        if let Some(result) = self.picked.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
-            self.picked = None;
-
-            if let Some(path) = result {
-                self.open(&path);
-            }
+        if let Some(((), path)) = self.picker.take() {
+            self.open(&path);
         }
 
         let dropped = context.input(|input| input.raw.dropped_files.clone());

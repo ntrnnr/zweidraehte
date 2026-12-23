@@ -9,13 +9,17 @@
 use std::collections::BTreeSet;
 
 use zweidraehte_editor::Session;
-use zweidraehte_project::{AuthoredProject, DataSecureMode, ProjectDeviceId, SecurityEdit, SecurityEffect};
+use zweidraehte_project::{
+    AuthoredProject, DataSecureMode, IpServiceSecurity, ProjectDevice, ProjectDeviceId, SecurityEdit, SecurityEffect,
+    SegmentRef,
+};
 use zweidraehte_proto::address::GroupAddress;
 
 use crate::contents::{label_of, linked_nets, name_or};
 use crate::dialog::{Question, Reason};
 use crate::language::texts;
 use crate::navigation::Item;
+use crate::network::secured_services;
 use crate::properties::{Change, TextField, parse_addresses};
 
 /// How many group addresses a message names.
@@ -92,11 +96,29 @@ pub fn assess(session: &Session, item: &Item, change: &Change) -> Assessment {
             said
         }
 
-        (Item::Device(device), Change::DataSecure(on)) => {
+        (Item::Device(id), Change::DataSecure(on)) => {
             let mode = if *on { DataSecureMode::Enabled } else { DataSecureMode::Disabled };
-            let effect = project.security_effect(&SecurityEdit::DataSecure { device, mode });
+            let effect = project.security_effect(&SecurityEdit::DataSecure { device: id, mode });
+            let said = to_mend(describe(session, &effect, Some(id)));
 
-            to_mend(describe(session, &effect, Some(device)))
+            match project.devices.get(id).filter(|_| !on) {
+                Some(device) => without_ip_secure(device, said),
+                None => said,
+            }
+        }
+
+        // The keys of KNX IP Secure are only written to a device with Data
+        // Secure.
+        (Item::Device(id), Change::SecureService(_, true)) => {
+            let device = project.devices.get(id).filter(|device| !device.data_secure.is_enabled());
+
+            refuse(device.map(|_| texts().ip_secure_needs_data_secure.to_owned()))
+        }
+
+        (Item::Segment(at), Change::SecureRouting(true)) => {
+            let unable = routers_without_data_secure(project, *at);
+
+            refuse((!unable.is_empty()).then(|| (texts().routers_need_data_secure)(&unable.join(", "))))
         }
 
         (Item::Net(net), Change::Security(policy)) => {
@@ -107,6 +129,47 @@ pub fn assess(session: &Session, item: &Item, change: &Change) -> Assessment {
 
         _ => Assessment::default(),
     }
+}
+
+fn refuse(refusal: Option<String>) -> Assessment {
+    Assessment { refusal, ..Assessment::default() }
+}
+
+/// What else is lost when `device` stops using Data Secure: `said` is about
+/// its group addresses.
+fn without_ip_secure(device: &ProjectDevice, mut said: Assessment) -> Assessment {
+    let Some(ip) = &device.ip else { return said };
+
+    // That is up to the line, and the device would no longer be heard on it.
+    if ip.security.as_ref().is_some_and(|security| security.routing == IpServiceSecurity::Secure) {
+        return refuse(Some(texts().line_routes_securely.to_owned()));
+    }
+
+    let services: Vec<_> = secured_services(ip).into_iter().map(|service| service.label().to_owned()).collect();
+    if !services.is_empty() {
+        let question = said.question.get_or_insert_with(|| unprotect(Vec::new()));
+        question.title = texts().stop_encrypting.to_owned();
+        question.reasons.push(Reason { text: texts().opens_services.to_owned(), list: services });
+    }
+
+    said
+}
+
+/// The devices with KNX IP Secure on a line that cannot route securely.
+fn routers_without_data_secure(project: &AuthoredProject, at: SegmentRef) -> Vec<String> {
+    let is_on_line = |device: &&ProjectDevice| {
+        project.ip_line_of(device).is_some_and(|line| (line.area, line.line) == (at.area, at.line))
+    };
+    let has_ip_secure = |device: &&ProjectDevice| device.ip.as_ref().is_some_and(|ip| ip.security.is_some());
+
+    project
+        .devices
+        .values()
+        .filter(|device| device.active && !device.data_secure.is_enabled())
+        .filter(has_ip_secure)
+        .filter(is_on_line)
+        .map(|device| name_or(&device.labels, device.id.as_str()).to_owned())
+        .collect()
 }
 
 /// What to say after a step that is made without a question, such as undo, now

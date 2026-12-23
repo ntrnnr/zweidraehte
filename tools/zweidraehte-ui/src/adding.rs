@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use eframe::egui::{ComboBox, DragValue, Id, Key, RichText, TextEdit, Ui, Vec2, Widget, vec2};
+use eframe::egui::{ComboBox, DragValue, Id, RichText, TextEdit, Ui, Vec2, Widget, vec2};
 use zweidraehte_editor::identifier::identifier_for;
 use zweidraehte_editor::topology::{TopologyAction, TopologyDefaults};
 use zweidraehte_editor::{Session, error_message};
@@ -291,11 +291,7 @@ impl AddForm {
             self.show_plan(ui);
         });
 
-        // Enter in a field, and not on a button, which it presses.
-        let is_entered = ui.input(|input| input.key_pressed(Key::Enter));
-        let is_in_field = !ui.memory(|memory| memory.focused().is_some());
-
-        answer.or((can_add && is_entered && is_in_field).then_some(true))
+        answer.or((can_add && dialog::is_entered(ui)).then_some(true))
     }
 
     fn show_rows(&mut self, ui: &mut Ui, types: Option<&DatapointTypes>) {

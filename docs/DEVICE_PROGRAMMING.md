@@ -824,7 +824,8 @@ state = "active"
 origin = "manual"
 ```
 
-FDSKs accept 32 hexadecimal digits or a CRC-checked KNX label. Labels also
+FDSKs accept 32 hexadecimal digits or a CRC-checked KNX label, with or without
+its dashes and in either case. Labels also
 carry a serial number; disagreement with `project.knx` or an ETS keyring is an
 error. Tool and group keys contain 32 hexadecimal digits. Access keys
 contain 8; a device's own access key wins over the project's. Equal project and
@@ -1232,6 +1233,35 @@ such device leaves, a message names what is secured from then on. An edit after
 which the project cannot be saved, because other objects no longer fit, says so.
 Undo, redo and the deletion of a device are not asked about, but a message names
 what they secure or leave without protection.
+
+The properties have a tab for security where there is something to protect. A
+device has its Data Secure there and, if its product has KNX IP Secure, whether
+device management and tunnelling are secured. Both need Data Secure, so
+switching that off switches them off as well, after a question. Whether routing
+is secured is a property of the KNX/IP line, and needs Data Secure in every IP
+Secure device on it.
+
+Below that are the keys: certificate, tool key, BCU key, authentication code
+and passwords of a device, the group key of a group address, the backbone key
+of a KNX/IP line, and the BCU key of the project. They are hidden until the eye
+is clicked, and can be copied either way. Keys are stored at once and are not
+part of undo.
+
+- What is missing can be entered. Tunnels and the management get their
+  passwords with the next save where none were entered.
+- A certificate is the text on the label of the device. It has to have the
+  serial number of the device, which it fills in where the project has none.
+- Certificates, BCU keys, authentication codes and passwords can be replaced.
+  Tool keys, group keys and the backbone key cannot, since a device that has
+  one could no longer be reached or understood.
+- The project has buttons that import and export a keyring (`.knxkeys`). They
+  need a saved project.
+
+The tab "IP" is there for a line on KNX/IP, with the values its routers share,
+and for a device whose product leaves its KNX/IP side to the tool: how it gets
+its IP address, its name, and the additional individual addresses for tunnels,
+which can be filled up with free ones. The domain of an RF or power line, what
+a coupler passes on, and the RF functions of a device are in the settings.
 
 The data type of a group address is chosen from a list, which can be searched
 by number, text, name or main type. The types come from the newest Master Data

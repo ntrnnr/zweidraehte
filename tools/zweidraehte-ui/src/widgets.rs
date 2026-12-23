@@ -19,6 +19,13 @@ pub fn icon_button(ui: &mut Ui, enabled: bool, icon: &str, name: &str) -> Respon
     name_button(response, name)
 }
 
+/// The same in a line of text, which it makes no higher.
+pub fn small_button(ui: &mut Ui, icon: &str, name: &str) -> Response {
+    let icon = RichText::new(icon).size(15.0);
+
+    name_button(ui.add(Button::new(icon).small().frame_when_inactive(false)), name)
+}
+
 /// Say what a button of one icon does.
 pub fn name_button(response: Response, name: &str) -> Response {
     response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, response.enabled(), name));

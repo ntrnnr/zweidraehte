@@ -47,6 +47,15 @@ pub const PROPERTIES: &str = regular::FILE_TEXT;
 pub const SETTINGS: &str = regular::GEAR;
 pub const COMMENT: &str = regular::CHAT_TEXT;
 pub const INFORMATION: &str = regular::INFO;
+pub const NETWORK: &str = regular::NETWORK;
+pub const KEY: &str = regular::KEY;
+pub const REVEAL: &str = regular::EYE;
+pub const HIDE: &str = regular::EYE_SLASH;
+pub const COPY: &str = regular::COPY;
+pub const ENTER: &str = regular::PENCIL_SIMPLE;
+pub const FILL: &str = regular::MAGIC_WAND;
+pub const IMPORT: &str = regular::DOWNLOAD_SIMPLE;
+pub const EXPORT: &str = regular::UPLOAD_SIMPLE;
 pub const CONNECTION: &str = regular::PLUGS_CONNECTED;
 
 pub const FOLLOW_SYSTEM: &str = regular::CIRCLE_HALF;

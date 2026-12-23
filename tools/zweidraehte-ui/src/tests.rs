@@ -28,11 +28,12 @@ use zweidraehte_editor::status::StatusMessage;
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_ets_files::runtime::parser::parse_application_program;
-use zweidraehte_project::{LoadedPart, NetSecurityPolicy, ProjectDeviceId};
+use zweidraehte_project::{IpAssignment, LoadedPart, NetSecurityPolicy, ProjectDeviceId};
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::app::App;
 use crate::language::{Language, language, set_language, texts};
+use crate::secrets::KeyringUse;
 use crate::settings::{expert_mode, set_expert_mode};
 use crate::theme::{COLOURS, DEFAULT_COLOUR, Palette, install};
 
@@ -185,12 +186,17 @@ const DIMMER: &str = r#"<KNX CreatedBy="zweidraehte" ToolVersion="0.1.0" xmlns="
 
 /// Open the actuator of the house as the dimmer, without a package on disk.
 fn open_dimmer(app: &mut App) {
+    open_product(app, DIMMER);
+}
+
+/// The same as another product.
+fn open_product(app: &mut App, product: &str) {
     let editor = app.editor_mut();
     let id = ProjectDeviceId::new("actuator").expect("literal is an identifier");
     let settings = DeviceSettings::from_project(editor.project(), &editor.project().devices[&id]);
 
     let master = r#"<KNX xmlns="http://knx.org/xml/project/20"><MasterData Version="1"/></KNX>"#;
-    let selected = SelectedProduct::from_document(parse_application_program(DIMMER).expect("product"), None, None)
+    let selected = SelectedProduct::from_document(parse_application_program(product).expect("product"), None, None)
         .expect("fixture selection")
         .bind_master_data(Arc::new(master.parse().expect("fixture Master Data")))
         .expect("fixture Master Data binds");
@@ -492,7 +498,7 @@ fn a_property_becomes_an_edit_that_can_be_undone_and_saved() {
 }
 
 /// The house without the net that no device can secure, which would stand
-/// in the way of every edit of the topology.
+/// in the way of saving it.
 fn plain_house() -> Project {
     let project = house(0);
     let source = fs::read_to_string(&project.path).expect("the project is there");
@@ -1717,6 +1723,280 @@ fn escape_ends_a_drag_without_a_change() {
     harness.run();
 
     assert_eq!(room_of(&mut harness, "actuator"), None);
+}
+
+// ================================================================================
+// Security, KNX/IP and keys
+// ================================================================================
+
+const LABEL: &str = "AD5N5L-N654AA-CAQDAQ-CQMBYI-BEFAWD-ANBYHX";
+
+fn show_section(harness: &mut Harness<'_, App>, section: &str) {
+    harness.get_all_by_role_and_label(Role::Tab, section).last().expect("the item has it").click();
+    harness.run();
+}
+
+/// Choose one of the options of a property.
+fn choose(harness: &mut Harness<'_, App>, property: &str, option: &str) {
+    harness.get_by_role_and_label(Role::ComboBox, property).click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Button, option).click();
+    harness.run();
+}
+
+fn enter_property(harness: &mut Harness<'_, App>, label: &str, text: &str) {
+    type_property(harness, label, text);
+    harness.key_press(Key::Enter);
+    harness.run();
+}
+
+fn actuator() -> ProjectDeviceId {
+    ProjectDeviceId::new("actuator").expect("literal is an identifier")
+}
+
+fn has_text(harness: &Harness<'_, App>, text: &str) -> bool {
+    harness.query_all_by_label_contains(text).next().is_some()
+}
+
+#[test]
+fn a_certificate_is_checked_hidden_and_tells_the_serial_number() {
+    let project = plain_house();
+    let mut harness = dimmer(&project);
+    show_section(&mut harness, "Security");
+
+    press(&mut harness, "Enter: Device certificate");
+    type_property(&mut harness, "Device certificate", "AD5N5L-N654AA");
+    assert!(has_text(&harness, "The 36 characters on the label"));
+    assert!(harness.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled());
+
+    type_property(&mut harness, "Device certificate", LABEL);
+    harness.get_by_label("Serial number: 00FA:DEADBEEF");
+    harness.get_by_label("The device gets this serial number.");
+    harness.key_press(Key::Enter);
+    harness.run();
+
+    let serial = harness.state_mut().editor_mut().project().devices[&actuator()].serial;
+    assert_eq!(serial, Some([0x00, 0xFA, 0xDE, 0xAD, 0xBE, 0xEF]));
+    harness.get_by_label("Device certificate: hidden");
+    assert!(!has_text(&harness, LABEL));
+
+    press(&mut harness, "Show: Device certificate");
+    harness.get_by_label(LABEL);
+
+    // Whoever comes back to it does not find it open.
+    select(&mut harness, "Ground floor");
+    harness.key_press_modifiers(Modifiers::ALT, Key::ArrowLeft);
+    harness.run();
+    assert!(!has_text(&harness, LABEL));
+
+    press(&mut harness, "Delete: Device certificate");
+    assert!(has_text(&harness, "Keep the label"));
+    harness.get_all_by_role_and_label(Role::Button, "Delete").last().expect("the dialog has one").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Button, "Enter: Device certificate");
+}
+
+#[test]
+fn a_certificate_of_another_device_is_refused() {
+    let project = plain_house();
+    let mut harness = dimmer(&project);
+    enter_property(&mut harness, "Serial number", "00FA:00000001");
+    show_section(&mut harness, "Security");
+
+    press(&mut harness, "Enter: Device certificate");
+    type_property(&mut harness, "Device certificate", LABEL);
+    assert!(has_text(&harness, "This is the certificate of another device"));
+    assert!(harness.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled());
+}
+
+/// The house with a KNX/IP line that has the actuator on it, and a coupler to
+/// an RF line.
+fn networked_house() -> Project {
+    let project = plain_house();
+    let source = fs::read_to_string(&project.path).expect("the project is there");
+    let moved = source.lines().filter(|line| !line.contains("device actuator")).collect::<Vec<_>>().join("\n");
+
+    let actuator = device("actuator", "1.0.100", "name \"Actuator\"");
+    let coupler = device("coupler", "1.3.0", "name \"Coupler\" routing filter");
+    let lines = format!(
+        "area 1 house {{\nline 0 backbone {{ medium ip domain \"224.0.23.12\" project_installation_id 1.0\n{actuator}}}\n\
+         line 3 attic {{ medium rf domain \"00:FA:00:00:00:01\"\n{coupler}}}"
+    );
+    fs::write(&project.path, moved.replace("area 1 house {", &lines)).expect("it can be written again");
+
+    project
+}
+
+/// A window that shows the actuator of that house as a KNX IP Secure device.
+fn ip_device<'a>(project: &Project) -> Harness<'a, App> {
+    let product = DIMMER.replace(
+        "IsSecureEnabled=\"true\"",
+        "IsSecureEnabled=\"true\" IPConfig=\"Tool\" AdditionalAddressesCount=\"2\" MaxUserEntries=\"3\" \
+         MaxTunnelingUserEntries=\"2\"",
+    );
+    let mut harness = window_after(Theme::Light, Some(project), |app| open_product(app, &product));
+    harness.get_by_role_and_label(Role::TreeItem, "In no room").click();
+    harness.run();
+    double_click_row(&mut harness, "1.0.100 Actuator");
+    harness.run();
+
+    harness
+}
+
+#[test]
+fn a_device_gets_its_place_in_the_network() {
+    let project = networked_house();
+    let mut harness = ip_device(&project);
+    let ip_of = |harness: &mut Harness<'_, App>| {
+        harness.state_mut().editor_mut().project().devices[&actuator()].ip.clone().expect("it is set up")
+    };
+
+    show_section(&mut harness, "IP");
+    choose(&mut harness, "IP address assignment", "Automatic (DHCP)");
+    assert_eq!(ip_of(&mut harness).friendly_name, "Actuator");
+
+    press(&mut harness, "Fill up with free addresses");
+    let tunnels = [IndividualAddress::new(1, 0, 101), IndividualAddress::new(1, 0, 102)];
+    assert_eq!(ip_of(&mut harness).additional_individual_addresses, tunnels);
+    assert!(harness.query_by_label("Fill up with free addresses").is_none(), "there is no room left");
+    enter_property(&mut harness, "Additional addresses", "1.0.101, 1.0.102, 1.0.103");
+    assert!(has_text(&harness, "The device takes up to 2 additional addresses"));
+
+    choose(&mut harness, "IP address assignment", "Fixed");
+    type_property(&mut harness, "IP address", "192.168.1");
+    assert!(has_text(&harness, "“192.168.1” is no IP address"));
+    type_property(&mut harness, "IP address", "192.168.1.20");
+    type_property(&mut harness, "Default gateway", "192.168.1.1");
+    press(&mut harness, "Apply");
+    let fixed = IpAssignment::Fixed {
+        address: [192, 168, 1, 20],
+        subnet_mask: [255, 255, 255, 0],
+        default_gateway: [192, 168, 1, 1],
+    };
+    assert_eq!(ip_of(&mut harness).assignment, fixed);
+
+    enter_property(&mut harness, "Multicast TTL", "300");
+    assert!(has_text(&harness, "From 0 to 255"));
+}
+
+#[test]
+fn ip_secure_makes_passwords_and_does_not_end_without_a_question() {
+    let project = networked_house();
+    let mut harness = ip_device(&project);
+    show_section(&mut harness, "IP");
+    choose(&mut harness, "IP address assignment", "Automatic (DHCP)");
+    press(&mut harness, "Fill up with free addresses");
+
+    show_section(&mut harness, "Security");
+    choose(&mut harness, "Tunnelling", "Secured");
+    assert!(has_text(&harness, "KNX IP Secure needs Data Secure"));
+    choose(&mut harness, "Data Secure", "On");
+    choose(&mut harness, "Tunnelling", "Secured");
+    harness.get_by_label("Password for 1.0.102");
+    assert_eq!(harness.query_all_by_label("Is made when the project is saved").count(), 4);
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run();
+    harness.get_by_label("Password for 1.0.102: hidden");
+    press(&mut harness, "Replace: Commissioning password");
+    assert!(has_text(&harness, "The device keeps the one it has until"));
+    type_property(&mut harness, "Commissioning password", "open sesame");
+    press(&mut harness, "Replace");
+    press(&mut harness, "Show: Commissioning password");
+    harness.get_by_label("open sesame");
+
+    let is_on = |harness: &mut Harness<'_, App>| {
+        harness.state_mut().editor_mut().project().devices[&actuator()].data_secure.is_enabled()
+    };
+    choose(&mut harness, "Data Secure", "Off");
+    assert!(has_text(&harness, "without a password"));
+    press(&mut harness, "Cancel");
+    assert!(is_on(&mut harness));
+    choose(&mut harness, "Data Secure", "Off");
+    press(&mut harness, "Continue without Data Secure");
+    assert!(!is_on(&mut harness));
+}
+
+#[test]
+fn a_line_routes_securely_only_if_its_routers_can() {
+    let project = networked_house();
+    let mut harness = ip_device(&project);
+    show_section(&mut harness, "IP");
+    choose(&mut harness, "IP address assignment", "Automatic (DHCP)");
+
+    show_topology(&mut harness);
+    select(&mut harness, "1 house");
+    select(&mut harness, "1.0 backbone");
+    enter_property(&mut harness, "Synchronisation latency (%)", "20");
+    assert!(source_of(&mut harness).contains("sync_latency_fraction 51"));
+    enter_property(&mut harness, "Project and installation number", "1.16");
+    assert!(has_text(&harness, "“1.16” is not a project"));
+
+    show_section(&mut harness, "Security");
+    assert!(harness.query_by_label("Backbone key").is_none());
+    choose(&mut harness, "Routing", "Secured");
+    assert!(has_text(&harness, "Switch it on first for: Actuator"));
+
+    harness.state_mut().editor_mut().set_data_secure(&actuator(), "", true).expect("the product has it");
+    harness.run();
+    choose(&mut harness, "Routing", "Secured");
+    harness.get_by_label("Backbone key");
+    assert!(source_of(&mut harness).contains("ip_routing secure"));
+}
+
+#[test]
+fn the_domain_of_a_line_and_what_its_coupler_passes_on_are_edited() {
+    let project = networked_house();
+    let mut harness = window(Theme::Light, Some(&project));
+    show_topology(&mut harness);
+    select(&mut harness, "1 house");
+    select(&mut harness, "1.3 attic");
+
+    assert!(harness.query_by_role_and_label(Role::Tab, "IP").is_none());
+    enter_property(&mut harness, "Domain address", "00:FA");
+    assert!(has_text(&harness, "“00:FA” is no RF domain address"));
+    enter_property(&mut harness, "Domain address", "00:FA:12:34:56:78");
+    assert!(source_of(&mut harness).contains("00:FA:12:34:56:78"));
+
+    double_click_row(&mut harness, "1.3.0 Coupler");
+    harness.run();
+    choose(&mut harness, "Group telegrams", "Block all");
+    assert!(source_of(&mut harness).contains("routing block_all"));
+}
+
+#[test]
+fn a_keyring_is_written_and_read_with_its_password() {
+    let project = plain_house();
+    let file = project.path.with_file_name("house.knxkeys");
+    let mut harness = window(Theme::Light, Some(&project));
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run();
+
+    // The key store is made with the first key.
+    show_section(&mut harness, "Security");
+    press(&mut harness, "Enter: BCU key");
+    type_property(&mut harness, "BCU key", "0000BEEF");
+    press(&mut harness, "Apply");
+
+    harness.state_mut().workspace_mut().choose_keyring(KeyringUse::Export, file.clone());
+    harness.run();
+    type_property(&mut harness, "Password", "Käse");
+    assert!(has_text(&harness, "without umlauts"));
+    type_property(&mut harness, "Password", "secret");
+    press(&mut harness, "Export");
+    assert!(has_text(&harness, "The keys are in"));
+    assert!(file.exists());
+
+    harness.state_mut().workspace_mut().choose_keyring(KeyringUse::Import, file);
+    harness.run();
+    type_property(&mut harness, "Password", "wrong");
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_role_and_label(Role::TextInput, "Password");
+    type_property(&mut harness, "Password", "secret");
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(has_text(&harness, "Keyring imported"));
 }
 
 /// Draws real pictures, and leaves them in the directory named by

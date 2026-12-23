@@ -2,8 +2,8 @@
 //! it is about, and a row of buttons.
 
 use eframe::egui::{
-    Align, AsIdSalt, Button, Color32, CornerRadius, Frame, Id, Label, Layout, Margin, Modal, RichText, ScrollArea, Ui,
-    vec2,
+    Align, AsIdSalt, Button, Color32, CornerRadius, Frame, Id, Key, Label, Layout, Margin, Modal, Response, RichText,
+    ScrollArea, TextEdit, Ui, Widget, vec2,
 };
 
 use crate::icons;
@@ -107,6 +107,30 @@ pub fn show<T: Copy>(
     });
 
     answer.or(modal.should_close().then_some(cancel))
+}
+
+/// Whether Enter was pressed in a field, and not on a button, which it presses.
+pub fn is_entered(ui: &Ui) -> bool {
+    ui.input(|input| input.key_pressed(Key::Enter)) && !ui.memory(|memory| memory.focused().is_some())
+}
+
+/// A field with its name above it, and below it what is wrong with the text, or
+/// else what belongs there.
+pub fn field(ui: &mut Ui, label: &str, text: &mut String, rule: &str, problem: Option<&str>) -> Response {
+    let palette = Palette::from_ui(ui);
+
+    let name = ui.label(strong(label)).id;
+    let input = TextEdit::singleline(text).id_salt(label).desired_width(f32::INFINITY);
+    let input = input.margin(Margin::symmetric(8, 5)).ui(ui).labelled_by(name);
+
+    match problem {
+        Some(problem) => _ = ui.colored_label(palette.error, problem),
+        None if !rule.is_empty() => _ = ui.weak(rule),
+        None => {}
+    }
+    ui.add_space(4.0);
+
+    input
 }
 
 /// Something laid out from the right, in one line of the full width.
