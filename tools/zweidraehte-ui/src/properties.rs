@@ -16,7 +16,7 @@ use zweidraehte_editor::topology::TopologyAction;
 use zweidraehte_editor::{Error, ObjectFlag, ProductEditor, ProjectEditor, Result, Session, error_message};
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
-    AuthoredProject, BuildingSpace, CouplerRoutingPolicy, DraftNet, IpAssignment, Labels, Medium, NetId,
+    AuthoredProject, BuildingSpace, CouplerRoutingPolicy, DraftNet, GroupRange, IpAssignment, Labels, Medium, NetId,
     NetSecurityPolicy, ObjectPriority, ProductReference, ProjectDevice, ProjectDeviceId, RenderError, SecretBytes,
     SegmentRef, SpaceDraft, SpaceId, SpaceKind, TopologyLine, TopologySegment, format_serial, parse_serial,
 };
@@ -124,6 +124,10 @@ pub enum Change {
     Unlink(BTreeSet<NetId>),
     DataType(Option<String>),
     Security(NetSecurityPolicy),
+    /// Mark a group address as one that a whole house or floor shares.
+    Central(bool),
+    /// Have couplers always pass on a group address, or all of a group.
+    Unfiltered(bool),
     /// Of a line or a segment.
     Medium(Medium),
     DataSecure(bool),
@@ -522,13 +526,16 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
         }
 
         Item::Range(range) => {
-            let name = project.group_ranges.get(range).map(|named| named.name.as_str());
+            let name = project.group_ranges.get(range).and_then(|declared| declared.name.as_deref());
+            let unfiltered = project.is_range_unfiltered(*range);
+            let switch = Switch::new(texts().unfiltered, unfiltered, Change::Unfiltered(!unfiltered));
+            let by_main_group = GroupRange::new(range.main(), None)
+                .filter(|main| range.middle().is_some() && project.is_range_unfiltered(*main));
 
-            new.text(texts().name, TextField::Name, name.unwrap_or_default(), &range.to_string()).shown(
-                Settings,
-                texts().address,
-                range.to_string(),
-            )
+            new.text(texts().name, TextField::Name, name.unwrap_or_default(), &range.to_string())
+                .shown(Settings, texts().address, range.to_string())
+                .push(Settings, texts().special_function, Value::Switches(vec![switch]))
+                .shown(Settings, texts().also_unfiltered, by_group(by_main_group))
         }
 
         Item::Net(id) => {
@@ -554,6 +561,15 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
                     is_mixed: false,
                     suggested: linked_data_types(session, id),
                 })
+                .push(
+                    Settings,
+                    texts().special_function,
+                    Value::Switches(vec![
+                        Switch::new(texts().central, net.central, Change::Central(!net.central)),
+                        Switch::new(texts().unfiltered, net.unfiltered, Change::Unfiltered(!net.unfiltered)),
+                    ]),
+                )
+                .shown(Settings, texts().also_unfiltered, by_group(project.unfiltered_group_of(net.address)))
                 .choice(Security, texts().security, policies.into(), security_label(net.security))
                 .shown(Security, texts().currently, currently)
                 .keys(session, item, keys)
@@ -606,6 +622,12 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
         Item::Manufacturer(_) | Item::CatalogSection(_) => new,
         Item::Product(selector) => return catalog::properties(session, selector),
     })
+}
+
+/// Which group has the couplers pass an address on, so that its own switch
+/// makes no difference. Nothing where none does.
+fn by_group(range: Option<GroupRange>) -> String {
+    range.map(|range| (texts().by_group)(&range.to_string())).unwrap_or_default()
 }
 
 /// Whether the product has Data Secure is known once it is loaded, and until
@@ -865,6 +887,19 @@ pub fn apply(
             _ => Ok(()),
         },
 
+        Change::Central(on) => match item {
+            Item::Net(id) => edit_net(editor, id, |net| net.central = on),
+            _ => Ok(()),
+        },
+
+        Change::Unfiltered(on) => match item {
+            Item::Net(id) => edit_net(editor, id, |net| net.unfiltered = on),
+            Item::Range(range) => editor.edit_project((texts().changed_named)(&range.to_string()), |project| {
+                Ok(project.render_group_range_unfiltered_update(*range, on))
+            }),
+            _ => Ok(()),
+        },
+
         Change::Medium(medium) => match item {
             Item::Segment(at) => return set_medium(editor, *at, medium),
             _ => Ok(()),
@@ -1007,6 +1042,8 @@ fn edit_net(editor: &mut ProjectEditor, id: &NetId, edit: impl FnOnce(&mut Draft
         labels: net.labels.clone(),
         address: net.address,
         dpt: net.dpt.clone(),
+        central: net.central,
+        unfiltered: net.unfiltered,
         security: net.security,
     };
     edit(&mut draft);

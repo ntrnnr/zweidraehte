@@ -716,6 +716,8 @@ impl AddForm {
                             labels: labels(&planned.name),
                             address: GroupAddress::from_three_level(range.main(), middle, planned.number),
                             dpt: planned.row.data_type.clone(),
+                            central: false,
+                            unfiltered: false,
                             security: NetSecurityPolicy::Automatic,
                         }
                     })

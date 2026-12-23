@@ -274,8 +274,8 @@ fn range_nodes(project: &AuthoredProject) -> Vec<Node<Item>> {
     let mut ranges: BTreeSet<GroupRange> = project.group_ranges.keys().chain(nets.keys()).copied().collect();
     ranges.extend(ranges.iter().copied().map(main_group).collect::<Vec<_>>());
 
-    let label = |range: GroupRange| match project.group_ranges.get(&range) {
-        Some(named) => format!("{range} {}", named.name),
+    let label = |range: GroupRange| match project.group_ranges.get(&range).and_then(|declared| declared.name.as_ref()) {
+        Some(name) => format!("{range} {name}"),
         None => range.to_string(),
     };
 
@@ -711,6 +711,8 @@ fn net_tab(session: &Session, is_shown: impl Fn(&Net) -> bool) -> Tab {
         Column::new("description", texts().description, 160.0),
         Column::new("comment", texts().comment, 160.0).on_demand(),
         Column::new("security_policy", texts().security, 160.0).on_demand(),
+        Column::new("central", texts().central, 120.0).on_demand(),
+        Column::new("unfiltered", texts().unfiltered, 200.0).on_demand(),
         Column::new("identifier", texts().identifier, 160.0).on_demand(),
     ];
 
@@ -741,6 +743,8 @@ fn net_tab(session: &Session, is_shown: impl Fn(&Net) -> bool) -> Tab {
                     Cell::text(net.labels.description.as_deref().unwrap_or_default()),
                     Cell::text(net.labels.comment.as_deref().unwrap_or_default()),
                     Cell::text(security_label(net.security)),
+                    Cell::text(if net.central { texts().yes } else { "" }),
+                    unfiltered_cell(project, net),
                     Cell::text(net.id.as_str()),
                 ],
             }
@@ -758,6 +762,16 @@ fn net_tab(session: &Session, is_shown: impl Fn(&Net) -> bool) -> Tab {
 fn length_cell(net: &Net) -> Cell {
     match net.dpt.as_deref().and_then(dpt_bits) {
         Some(bits) => Cell::numbered(bits as u64, (texts().data_length)(bits)),
+        None => Cell::text(""),
+    }
+}
+
+/// Whether couplers always pass the net on, and which group sees to that where
+/// the net does not say so itself.
+fn unfiltered_cell(project: &AuthoredProject, net: &Net) -> Cell {
+    match project.unfiltered_group_of(net.address) {
+        _ if net.unfiltered => Cell::text(texts().yes),
+        Some(range) => Cell::text((texts().by_group)(&range.to_string())),
         None => Cell::text(""),
     }
 }

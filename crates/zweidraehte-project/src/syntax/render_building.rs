@@ -13,7 +13,7 @@ use super::render::{RenderError, append_block, appended, quote};
 use super::render_topology::{
     apply, insert_before_declaration, last_child, line_end, relocate, removals, remove_topology_declaration,
 };
-use crate::{GroupRange, Labels, NetId, ProjectDeviceId, SourceSpan, Space, SpaceId, SpaceKind};
+use crate::{AuthoredGroupRange, GroupRange, Labels, NetId, ProjectDeviceId, SourceSpan, Space, SpaceId, SpaceKind};
 
 /// What a space is to be. The identifier says which space it is and does
 /// not change; where the space is, [`AuthoredProject::render_space_move`]
@@ -24,6 +24,9 @@ pub struct SpaceDraft {
     pub kind: SpaceKind,
     pub labels: Labels,
 }
+
+/// The body of a range whose addresses couplers always pass on.
+const UNFILTERED: &str = "{ unfiltered true }";
 
 impl AuthoredProject {
     // ========================================================================
@@ -222,24 +225,65 @@ impl AuthoredProject {
             return Err(RenderError::EmptyName);
         }
 
-        let mut source = self.source.clone();
-
-        let (existing, name) = match (self.group_ranges.get(&range), name) {
-            (None, None) => return Ok(source),
-            (Some(existing), None) => {
-                remove_topology_declaration(&mut source, existing.span);
-                return Ok(source);
-            }
-            (existing, Some(name)) => (existing, name),
+        let Some(existing) = self.group_ranges.get(&range) else {
+            return Ok(name.map_or_else(|| self.source.clone(), |name| self.with_group_range(range, &quote(name))));
         };
 
-        if let Some(existing) = existing {
-            return Ok(apply(&self.source, vec![(existing.name_span, quote(name))]));
+        let after_range = SourceSpan { start: existing.range_span.end, end: existing.range_span.end };
+
+        Ok(match (existing.name_span, name) {
+            (Some(span), Some(name)) => apply(&self.source, vec![(span, quote(name))]),
+            (None, Some(name)) => apply(&self.source, vec![(after_range, format!(" {}", quote(name)))]),
+            (Some(span), None) if existing.unfiltered_spans.is_some() => {
+                apply(&self.source, vec![(SourceSpan { end: span.end, ..after_range }, String::new())])
+            }
+            (Some(_), None) => self.without_group_range(existing),
+            (None, None) => self.source.clone(),
+        })
+    }
+
+    /// Have couplers pass on every address of a main or middle group, or only
+    /// those that they have to.
+    ///
+    /// The couplers of the project are loaded with these addresses, so their
+    /// programming is out of date when this makes a difference to them.
+    pub fn render_group_range_unfiltered_update(&self, range: GroupRange, unfiltered: bool) -> String {
+        let Some(existing) = self.group_ranges.get(&range) else {
+            return if unfiltered { self.with_group_range(range, UNFILTERED) } else { self.source.clone() };
+        };
+
+        match (existing.unfiltered_spans, unfiltered) {
+            _ if existing.unfiltered == unfiltered => self.source.clone(),
+            (Some(spans), true) => apply(&self.source, vec![(spans.value, "true".to_owned())]),
+            (None, _) => {
+                let behind = SourceSpan { start: existing.span.end, end: existing.span.end };
+                apply(&self.source, vec![(behind, format!(" {UNFILTERED}"))])
+            }
+            (Some(spans), false) => match existing.name_span {
+                Some(name) => {
+                    let body = SourceSpan { start: name.end, end: spans.declaration.end };
+                    apply(&self.source, vec![(body, String::new())])
+                }
+                None => self.without_group_range(existing),
+            },
         }
+    }
+
+    fn without_group_range(&self, existing: &AuthoredGroupRange) -> String {
+        let mut source = self.source.clone();
+        remove_topology_declaration(&mut source, existing.span);
+
+        source
+    }
+
+    /// The source with a declaration of `range`, which it has none of. `says`
+    /// is what follows the range in it.
+    fn with_group_range(&self, range: GroupRange, says: &str) -> String {
+        let mut source = self.source.clone();
 
         // Ranges are kept in the order of their addresses, ahead of the
         // addresses themselves.
-        let declaration = format!("group_range {range} {}\n", quote(name));
+        let declaration = format!("group_range {range} {says}\n");
         let before = self.group_ranges.range(..range).next_back().map(|(_, named)| named.span);
         let after = self.group_ranges.range(range..).next().map(|(_, named)| named.span);
         let first_of = |spans: &mut dyn Iterator<Item = SourceSpan>| spans.min_by_key(|span| span.start);
@@ -257,12 +301,12 @@ impl AuthoredProject {
             (None, None, Some(first)) => insert_before_declaration(&source, first, &format!("{declaration}\n")),
             (None, None, None) => {
                 append_block(&mut source, &declaration);
-                return Ok(source);
+                return source;
             }
         };
         source.insert_str(at, &text);
 
-        Ok(source)
+        source
     }
 }
 
@@ -368,7 +412,8 @@ area 1 "Ground floor" {
             ("space room a { name \"x\" name \"y\" }", "only have one `name`"),
             ("group_range 32 \"x\"", "a group range is"),
             ("group_range 1/8 \"x\"", "a group range is"),
-            ("group_range 1 \"x\" group_range 1 \"y\"", "named twice"),
+            ("group_range 1 \"x\" group_range 1 \"y\"", "declared twice"),
+            ("group_range 1 { unfiltered maybe }", "unknown unfiltered value `maybe`"),
         ] {
             let error = AuthoredProject::parse(source).expect_err(source);
             assert!(error.message.contains(message), "{source}: {error}");
@@ -582,7 +627,7 @@ area 1 "Ground floor" {
         assert!(project.source().starts_with(named), "{}", project.source());
 
         project = parsed(project.render_group_range_update(range(1, None), Some("Lamps")).expect("range is renamed"));
-        assert_eq!(project.group_ranges[&range(1, None)].name, "Lamps");
+        assert_eq!(project.group_ranges[&range(1, None)].name.as_deref(), Some("Lamps"));
 
         for range in [range(1, Some(2)), range(1, None), range(3, None)] {
             project = parsed(project.render_group_range_update(range, None).expect("name goes"));
@@ -590,5 +635,41 @@ area 1 "Ground floor" {
         assert!(project.group_ranges.is_empty());
 
         assert!(matches!(project.render_group_range_update(range(1, None), Some(" ")), Err(RenderError::EmptyName)));
+    }
+
+    #[test]
+    fn a_group_range_is_unfiltered_with_and_without_a_name() {
+        let lights = GroupRange::new(1, None).expect("a valid range");
+        let unfiltered =
+            |project: &AuthoredProject, on| parsed(project.render_group_range_unfiltered_update(lights, on));
+        let named = |project: &AuthoredProject, name| {
+            parsed(project.render_group_range_update(lights, name).expect("a name can come and go"))
+        };
+        let starts = |project: &AuthoredProject, head: &str| {
+            let expected = format!("{head}# the house\nga light");
+            assert!(project.source().starts_with(&expected), "{}", project.source());
+        };
+        let house = parsed(HOUSE);
+
+        // Off is what it is without a word.
+        assert_eq!(house.render_group_range_unfiltered_update(lights, false), HOUSE);
+
+        let without_name = unfiltered(&house, true);
+        starts(&without_name, "group_range 1 { unfiltered true }\n\n");
+        starts(&unfiltered(&without_name, false), "\n");
+
+        let both = named(&without_name, Some("Lights"));
+        starts(&both, "group_range 1 \"Lights\" { unfiltered true }\n\n");
+        starts(&named(&both, Some("Lamps")), "group_range 1 \"Lamps\" { unfiltered true }\n\n");
+        starts(&named(&both, None), "group_range 1 { unfiltered true }\n\n");
+
+        let only_name = unfiltered(&both, false);
+        starts(&only_name, "group_range 1 \"Lights\"\n\n");
+        assert_eq!(unfiltered(&only_name, true).source(), both.source());
+
+        // One that says `false` keeps its braces.
+        let off = parsed(both.source().replace("unfiltered true", "unfiltered false"));
+        assert!(!off.is_range_unfiltered(lights));
+        assert_eq!(unfiltered(&off, true).source(), both.source());
     }
 }

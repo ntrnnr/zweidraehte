@@ -26,6 +26,8 @@ pub struct DraftNet {
     pub labels: Labels,
     pub address: GroupAddress,
     pub dpt: Option<String>,
+    pub central: bool,
+    pub unfiltered: bool,
     pub security: NetSecurityPolicy,
 }
 
@@ -584,7 +586,8 @@ pub(super) fn remove_declaration(source: &mut String, declaration: crate::Source
 }
 
 /// What goes with `declaration` when it is removed: its line where it has
-/// one to itself, else the declaration alone.
+/// one to itself, else the space behind it, so that what is left on the line
+/// does not stand two spaces apart.
 pub(super) fn removal_span(source: &str, declaration: crate::SourceSpan) -> crate::SourceSpan {
     let line_start = source[..declaration.start].rfind('\n').map_or(0, |newline| newline + 1);
     let line_end = source[declaration.end..].find('\n').map_or(source.len(), |offset| declaration.end + offset);
@@ -596,7 +599,9 @@ pub(super) fn removal_span(source: &str, declaration: crate::SourceSpan) -> crat
 
         crate::SourceSpan { start: line_start, end }
     } else {
-        declaration
+        let end = declaration.end + usize::from(prefix.ends_with(' ') && suffix.starts_with(' '));
+
+        crate::SourceSpan { end, ..declaration }
     }
 }
 
@@ -945,6 +950,8 @@ pub(super) mod tests {
             address: GroupAddress::from_three_level(1, 0, 1),
             labels: Labels::default(),
             dpt: Some("1.001".into()),
+            central: false,
+            unfiltered: false,
             security: NetSecurityPolicy::Automatic,
         };
 

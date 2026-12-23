@@ -4,12 +4,17 @@ COMMENT = _{ ("#" | "//") ~ (!NEWLINE ~ ANY)* }
 project = { SOI ~ declaration* ~ EOI }
 declaration = _{ language_decl | group_range_decl | ga_decl | net_decl | space_decl | area_decl | external_sender_decl }
 
-group_range_decl = { kw_group_range ~ group_range ~ quoted_string }
+// Spelled out rather than with optional parts: a rule that ends in one that is
+// absent would span the space and comments behind it.
+group_range_decl = { kw_group_range ~ group_range ~ (quoted_string ~ group_range_body | quoted_string | group_range_body) }
+group_range_body = { "{" ~ unfiltered_decl ~ "}" }
 ga_decl = { kw_ga ~ identifier ~ "=" ~ group_address }
-net_decl = { kw_net ~ identifier ~ (":" ~ dpt)? ~ "{" ~ name_decl? ~ description_decl? ~ comment_decl? ~ security_decl ~ "}" }
+net_decl = { kw_net ~ identifier ~ (":" ~ dpt)? ~ "{" ~ name_decl? ~ description_decl? ~ comment_decl? ~ central_decl? ~ unfiltered_decl? ~ security_decl ~ "}" }
 name_decl = { kw_name ~ quoted_string }
 description_decl = { kw_description ~ quoted_string }
 comment_decl = { kw_comment ~ quoted_string }
+central_decl = { kw_central ~ identifier }
+unfiltered_decl = { kw_unfiltered ~ identifier }
 security_decl = { kw_security ~ identifier }
 
 space_decl = { kw_space ~ identifier ~ identifier ~ "{" ~ space_item* ~ "}" }
@@ -88,6 +93,8 @@ kw_net = @{ "net" ~ !identifier_continue }
 kw_name = @{ "name" ~ !identifier_continue }
 kw_description = @{ "description" ~ !identifier_continue }
 kw_comment = @{ "comment" ~ !identifier_continue }
+kw_central = @{ "central" ~ !identifier_continue }
+kw_unfiltered = @{ "unfiltered" ~ !identifier_continue }
 kw_security = @{ "security" ~ !identifier_continue }
 kw_space = @{ "space" ~ !identifier_continue }
 kw_location = @{ "location" ~ !identifier_continue }

@@ -171,3 +171,48 @@ fn a_data_type_has_to_fit_the_objects_of_every_group_address() {
     assert!(has_text(&harness, "1/0/1 Kitchen light: Object 0 of Actuator has another data type."));
     assert_eq!(source_of(&mut harness), before);
 }
+
+#[test]
+fn group_addresses_are_passed_on_by_themselves_or_with_their_group() {
+    const UNFILTERED: &str = "Always passed on by couplers";
+
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+    let before = source_of(&mut harness);
+    let is_checked = |harness: &Harness<'_, App>, switch: &str| {
+        harness.get_by_role_and_label(Role::CheckBox, switch).accesskit_node().toggled()
+    };
+    let click = |harness: &mut Harness<'_, App>, switch: &str| {
+        harness.get_by_role_and_label(Role::CheckBox, switch).click();
+        harness.run();
+    };
+
+    // One, and then both.
+    select_rows(&mut harness, &["2/1/10 Blind 0"]);
+    click(&mut harness, UNFILTERED);
+    click(&mut harness, "Central function");
+    assert!(source_of(&mut harness).contains("name \"Blind\" central true unfiltered true security"));
+    select_rows(&mut harness, &["2/1/10 Blind 0", "1/0/2 Hall light 1.001 1 bit 2"]);
+    assert_eq!(is_checked(&harness, UNFILTERED), Some(Toggled::Mixed));
+    click(&mut harness, UNFILTERED);
+    assert_eq!(source_of(&mut harness).matches("unfiltered true").count(), 2);
+    click(&mut harness, UNFILTERED);
+    assert!(!source_of(&mut harness).contains("unfiltered"));
+
+    for _ in 0..4 {
+        undo(&mut harness);
+    }
+    assert_eq!(source_of(&mut harness), before);
+
+    // Of a whole group. What is in it says that its own switch does not count.
+    select(&mut harness, "1 Lights");
+    click(&mut harness, UNFILTERED);
+    assert!(source_of(&mut harness).contains("group_range 1 \"Lights\" { unfiltered true }"));
+    assert!(!has_text(&harness, "by group 1"));
+    select(&mut harness, "1/0 Switching");
+    assert_eq!(is_checked(&harness, UNFILTERED), Some(Toggled::False));
+    assert!(has_text(&harness, "by group 1"));
+    select_rows(&mut harness, &["1/0/2 Hall light 1.001 1 bit 2"]);
+    assert_eq!(is_checked(&harness, UNFILTERED), Some(Toggled::False));
+    assert!(has_text(&harness, "by group 1"));
+}

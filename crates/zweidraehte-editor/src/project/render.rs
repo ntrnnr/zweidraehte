@@ -25,6 +25,8 @@ pub(super) fn draft_net(net: &Net) -> DraftNet {
         labels: net.labels.clone(),
         address: net.address,
         dpt: net.dpt.clone(),
+        central: net.central,
+        unfiltered: net.unfiltered,
         security: net.security,
     }
 }
@@ -134,6 +136,8 @@ fn objects(product: &ProductView, nets: &mut BTreeMap<NetId, DraftNet>) -> BTree
                         dpt: shown.get(&number).and_then(|object| {
                             net_dpt(object.datapoint_type.as_deref().unwrap_or_default(), &object.object_size)
                         }),
+                        central: false,
+                        unfiltered: false,
                         security: NetSecurityPolicy::Automatic,
                     });
 

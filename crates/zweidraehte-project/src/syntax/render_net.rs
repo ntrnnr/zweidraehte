@@ -35,8 +35,7 @@ impl AuthoredProject {
         Ok(apply(&self.source, added_nets(self, drafts)))
     }
 
-    /// Change the address, DPT, security policy and labels of the net
-    /// `draft` names.
+    /// Change everything but the identifier of the net `draft` names.
     ///
     /// The devices on a net are loaded with its address, so their
     /// programming is out of date once it changes.
@@ -46,6 +45,8 @@ impl AuthoredProject {
 
         let mut replacements = AttributeEdit::new(net.span, &net.attributes)
             .labels(&net.labels, &draft.labels)
+            .central(net.central, draft.central)
+            .unfiltered(net.unfiltered, draft.unfiltered)
             .replacements(&self.source, &self.child_prefix(net.span));
 
         if net.address != draft.address {
@@ -238,10 +239,12 @@ fn is_dpt(dpt: &str) -> bool {
 /// A net's `net` declaration on one line.
 pub(super) fn net_declaration(net: &DraftNet) -> String {
     let dpt = net.dpt.as_ref().map_or_else(String::new, |dpt| format!(" : {dpt}"));
-    let labels: String =
-        label_declarations(&net.labels).into_iter().map(|declaration| format!("{declaration} ")).collect();
+    let switches = [("central", net.central), ("unfiltered", net.unfiltered)];
+    let switches = switches.into_iter().filter(|(_, on)| *on).map(|(keyword, _)| format!("{keyword} true"));
+    let attributes: String =
+        label_declarations(&net.labels).into_iter().chain(switches).map(|it| format!("{it} ")).collect();
 
-    format!("net {}{dpt} {{ {labels}security {} }}", net.id, policy_name(net.security))
+    format!("net {}{dpt} {{ {attributes}security {} }}", net.id, policy_name(net.security))
 }
 
 /// The insertions which add those of `nets` the project does not have:
@@ -324,6 +327,8 @@ area 1 house {
             labels: Labels::default(),
             address,
             dpt: dpt.map(str::to_owned),
+            central: false,
+            unfiltered: false,
             security: NetSecurityPolicy::Automatic,
         }
     }
@@ -472,7 +477,7 @@ area 1 house {
             .replace("hall 1 porch 2", "porch 2")
             .replace("                on hall\n                also on porch\n", "                on porch\n")
             .replace("\n            object 2 {\n                on hall\n            }\n", "")
-            .replace("{ on hall flags", "{  flags");
+            .replace("{ on hall flags", "{ flags");
         assert_eq!(source, expected);
 
         let project = parsed(source);
@@ -574,5 +579,34 @@ area 1 house {
         let project = parsed(LIGHTS.replace("1/0/2", "1/0/1"));
         let error = project.validate_download().expect_err("one address is one group");
         assert!(error.diagnostics().iter().any(|diagnostic| diagnostic.message.contains("both use 1/0/1")));
+    }
+
+    #[test]
+    fn a_net_is_central_and_unfiltered() {
+        let mut draft = net("attic", address(3), None);
+        (draft.central, draft.unfiltered) = (true, true);
+        draft.labels.name = Some("All off".into());
+
+        let project = parsed(LIGHTS);
+        let project = parsed(project.render_nets_add(&[draft.clone()]).expect("net is added"));
+        assert!(
+            project.source().contains("net attic { name \"All off\" central true unfiltered true security automatic }"),
+            "{}",
+            project.source()
+        );
+
+        // Each goes and comes back where it was.
+        let mut changed = draft.clone();
+        changed.central = false;
+        let only_unfiltered = parsed(project.render_net_update(&changed).expect("net is changed"));
+        assert!(!only_unfiltered.nets["attic"].central && only_unfiltered.nets["attic"].unfiltered);
+        assert_eq!(only_unfiltered.render_net_update(&draft).expect("net is changed"), project.source());
+
+        (changed.unfiltered, changed.labels.name) = (false, None);
+        let neither = parsed(project.render_net_update(&changed).expect("net is changed"));
+        assert!(neither.source().contains("net attic { security automatic }"), "{}", neither.source());
+        let both = Labels { name: None, ..draft.labels.clone() };
+        let again = neither.render_net_update(&DraftNet { labels: both, ..draft }).expect("net is changed");
+        assert!(again.contains("net attic { central true unfiltered true security automatic }"), "{again}");
     }
 }

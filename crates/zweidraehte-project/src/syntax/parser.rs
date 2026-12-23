@@ -17,12 +17,12 @@ use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use super::{AuthoredArea, AuthoredLabel, AuthoredLine, AuthoredProject, AuthoredSegment};
 use crate::model::{
-    AttributeSpans, CouplerRoutingPolicy, DataSecureMode, DeclarationSpans, DomainAddress, ExternalSender, GroupRange,
-    GroupRangeName, IpAssignment, IpDeviceConfiguration, IpLineConfiguration, IpSecurityIntent, IpServiceSecurity,
-    IpTunnellingUserBinding, Labels, Medium, MembershipRole, Net, NetId, NetSecurityPolicy, ObjectFlagOverrides,
-    ObjectMembership, ObjectPriority, ParamValue, ParameterAssignment, ProductReference, ProjectDevice,
-    ProjectDeviceId, ProjectDeviceRf, ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId, SourceSpan,
-    Space, SpaceId, SpaceKind,
+    AttributeSpans, AuthoredGroupRange, CouplerRoutingPolicy, DataSecureMode, DeclarationSpans, DomainAddress,
+    ExternalSender, GroupRange, IpAssignment, IpDeviceConfiguration, IpLineConfiguration, IpSecurityIntent,
+    IpServiceSecurity, IpTunnellingUserBinding, Labels, Medium, MembershipRole, Net, NetId, NetSecurityPolicy,
+    ObjectFlagOverrides, ObjectMembership, ObjectPriority, ParamValue, ParameterAssignment, ProductReference,
+    ProjectDevice, ProjectDeviceId, ProjectDeviceRf, ProjectInstallationId, ProjectObjectConfiguration,
+    ProjectPackageId, SourceSpan, Space, SpaceId, SpaceKind,
 };
 
 #[derive(Parser)]
@@ -78,11 +78,11 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
                 language_value_span = Some(value_span);
             }
             Rule::group_range_decl => {
-                let named = parse_group_range(declaration, &source)?;
-                let (range, declaration_span) = (named.range, named.span);
+                let declared = parse_group_range(declaration, &source)?;
+                let (range, declaration_span) = (declared.range, declared.span);
 
-                if group_ranges.insert(range, named).is_some() {
-                    return Err(error_at(&source, declaration_span, format!("group range {range} is named twice")));
+                if group_ranges.insert(range, declared).is_some() {
+                    return Err(error_at(&source, declaration_span, format!("group range {range} is declared twice")));
                 }
             }
             Rule::space_decl => parse_space(declaration, None, &mut spaces, &source)?,
@@ -141,6 +141,8 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
             labels: raw.labels,
             address: declared.address,
             dpt: raw.dpt,
+            central: raw.central,
+            unfiltered: raw.unfiltered,
             id_span: raw.id_span,
             dpt_span: raw.dpt_span,
             security: raw.security,
@@ -180,6 +182,8 @@ struct RawNet {
     id: NetId,
     labels: Labels,
     dpt: Option<String>,
+    central: bool,
+    unfiltered: bool,
     id_span: SourceSpan,
     dpt_span: Option<SourceSpan>,
     security: NetSecurityPolicy,
@@ -242,20 +246,35 @@ fn parse_net(pair: Pair<'_, Rule>, source: &str) -> Result<RawNet, ParseError> {
         "authentication_confidentiality" => NetSecurityPolicy::AuthenticationConfidentiality,
         other => return Err(error_at(source, span(&policy_pair), format!("unknown security policy `{other}`"))),
     };
-    let Attributes { labels, spans: attributes, .. } = body;
-    Ok(RawNet { id, labels, dpt, id_span, dpt_span, security, security_span, attributes, span: declaration_span })
+    let Attributes { labels, central, unfiltered, spans: attributes, .. } = body;
+
+    Ok(RawNet {
+        id,
+        labels,
+        dpt,
+        central,
+        unfiltered,
+        id_span,
+        dpt_span,
+        security,
+        security_span,
+        attributes,
+        span: declaration_span,
+    })
 }
 
 // ================================================================================
 // Labels, spaces and group ranges
 // ================================================================================
 
-/// The labels and the location of a declaration, collected as its body is
-/// read. Each may stand anywhere the grammar allows it, once.
+/// The attributes of a declaration, collected as its body is read. Each may
+/// stand anywhere the grammar allows it, once.
 #[derive(Default)]
 struct Attributes {
     labels: Labels,
     location: Option<SpaceId>,
+    central: bool,
+    unfiltered: bool,
     spans: AttributeSpans,
 }
 
@@ -265,7 +284,7 @@ impl Attributes {
         self.spans.first_item.get_or_insert(span(item));
     }
 
-    /// Record `item`, which is one of the label declarations or a location.
+    /// Record `item`, which declares one of the attributes.
     fn take(&mut self, item: Pair<'_, Rule>, enclosing: SourceSpan, source: &str) -> Result<(), ParseError> {
         let rule = item.as_rule();
         let declaration = span(&item);
@@ -289,6 +308,14 @@ impl Attributes {
                 self.location =
                     Some(SpaceId::new(value.as_str()).expect("the grammar's identifier rule is the space-id rule"));
                 ("location", &mut self.spans.location)
+            }
+            Rule::central_decl => {
+                self.central = parse_switch(&value, "central", source)?;
+                ("central", &mut self.spans.central)
+            }
+            Rule::unfiltered_decl => {
+                self.unfiltered = parse_switch(&value, "unfiltered", source)?;
+                ("unfiltered", &mut self.spans.unfiltered)
             }
             rule => unreachable!("the caller passes attributes only, not {rule:?}"),
         };
@@ -349,11 +376,23 @@ fn parse_space(
     Ok(())
 }
 
-fn parse_group_range(pair: Pair<'_, Rule>, source: &str) -> Result<GroupRangeName, ParseError> {
+/// The value of the declaration `keyword`, which is on or off.
+fn parse_switch(value: &Pair<'_, Rule>, keyword: &str, source: &str) -> Result<bool, ParseError> {
+    match value.as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => {
+            let message = format!("unknown {keyword} value `{other}`; expected `true` or `false`");
+            Err(error_at(source, span(value), message))
+        }
+    }
+}
+
+fn parse_group_range(pair: Pair<'_, Rule>, source: &str) -> Result<AuthoredGroupRange, ParseError> {
     let declaration_span = span(&pair);
-    let mut fields = meaningful(pair);
+    let mut fields = meaningful(pair).peekable();
     let range_pair = fields.next().expect("grammar supplies a group range");
-    let name_pair = fields.next().expect("grammar supplies a range name");
+    let name_pair = fields.next_if(|field| field.as_rule() == Rule::quoted_string);
 
     let number = |text: &str| text.parse::<u8>().ok();
     let range = match range_pair.as_str().split_once('/') {
@@ -366,10 +405,30 @@ fn parse_group_range(pair: Pair<'_, Rule>, source: &str) -> Result<GroupRangeNam
         error_at(source, span(&range_pair), "a group range is a main group 0..31, or main/middle with middle 0..7")
     })?;
 
-    let name_span = span(&name_pair);
-    let name = unquote(name_pair, source)?;
+    let name_span = name_pair.as_ref().map(span);
+    let name = name_pair.map(|name| unquote(name, source)).transpose()?;
 
-    Ok(GroupRangeName { range, name, name_span, span: declaration_span })
+    let mut attributes = Attributes::default();
+    let mut unfiltered_spans = None;
+    if let Some(body) = fields.next() {
+        let body_span = span(&body);
+        let item = meaningful(body).next().expect("grammar supplies what the range says");
+
+        attributes.take(item, declaration_span, source)?;
+        // The braces are there for this one item and go with it.
+        unfiltered_spans =
+            attributes.spans.unfiltered.map(|spans| DeclarationSpans { declaration: body_span, ..spans });
+    }
+
+    Ok(AuthoredGroupRange {
+        range,
+        name,
+        unfiltered: attributes.unfiltered,
+        range_span: span(&range_pair),
+        name_span,
+        unfiltered_spans,
+        span: declaration_span,
+    })
 }
 
 struct ParsedArea {
@@ -1015,17 +1074,7 @@ fn parse_device(
                     _ => ("rf_slow_resender", &mut rf_slow_resender),
                 };
 
-                let parsed = match value.as_str() {
-                    "true" => true,
-                    "false" => false,
-                    other => {
-                        return Err(error_at(
-                            source,
-                            span(&value),
-                            format!("unknown {name} value `{other}`; expected `true` or `false`"),
-                        ));
-                    }
-                };
+                let parsed = parse_switch(&value, name, source)?;
                 if target.replace(parsed).is_some() {
                     return Err(error_at(source, device_span, format!("a device may only declare one {name}")));
                 }
@@ -1362,6 +1411,8 @@ fn is_keyword(rule: Rule) -> bool {
             | Rule::kw_comment
             | Rule::kw_space
             | Rule::kw_location
+            | Rule::kw_central
+            | Rule::kw_unfiltered
             | Rule::kw_security
             | Rule::kw_area
             | Rule::kw_line

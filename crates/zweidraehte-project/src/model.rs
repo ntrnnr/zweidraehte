@@ -131,14 +131,16 @@ pub(crate) struct DeclarationSpans {
     pub value: SourceSpan,
 }
 
-/// Where the labels and the location of a declaration stand in its body, so
-/// an editor can change one of them and leave the rest as written.
+/// Where the attributes of a declaration stand in its body, so an editor can
+/// change one of them and leave the rest as written.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct AttributeSpans {
     pub name: Option<DeclarationSpans>,
     pub description: Option<DeclarationSpans>,
     pub comment: Option<DeclarationSpans>,
     pub location: Option<DeclarationSpans>,
+    pub central: Option<DeclarationSpans>,
+    pub unfiltered: Option<DeclarationSpans>,
     /// The first item of the body, whatever it is. `None` for an empty body.
     pub first_item: Option<SourceSpan>,
 }
@@ -243,13 +245,18 @@ impl std::fmt::Display for GroupRange {
     }
 }
 
-/// The name a project gives a range of group addresses. A range needs no
-/// address in it, and an address needs no named range around it.
+/// What a project says of a range of group addresses as such. A range needs
+/// no address in it, and an address needs no declared range around it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GroupRangeName {
+pub struct AuthoredGroupRange {
     pub range: GroupRange,
-    pub name: String,
-    pub(crate) name_span: SourceSpan,
+    pub name: Option<String>,
+    /// Whether couplers pass on every address in the range, as with
+    /// [`Net::unfiltered`].
+    pub unfiltered: bool,
+    pub(crate) range_span: SourceSpan,
+    pub(crate) name_span: Option<SourceSpan>,
+    pub(crate) unfiltered_spans: Option<DeclarationSpans>,
     pub span: SourceSpan,
 }
 
@@ -800,6 +807,17 @@ pub struct Net {
     /// the project does not say: nothing on the bus needs it, it only lets
     /// a check compare the net with the objects on it.
     pub dpt: Option<String>,
+    /// Whether the net is a central function, one that a whole house or floor
+    /// shares. It is a note for the reader and for an editor that copies
+    /// devices: a copy is linked with the same net, not with one of its own.
+    pub central: bool,
+    /// Whether every filtering coupler passes the address on, even where the
+    /// project knows of no device beyond it. That is for traffic the project
+    /// cannot see, such as that of a visualization.
+    ///
+    /// This is what the net itself says. It is unfiltered as well when its
+    /// group is; see `AuthoredProject::is_unfiltered`.
+    pub unfiltered: bool,
     pub(crate) id_span: SourceSpan,
     pub(crate) dpt_span: Option<SourceSpan>,
     pub security: NetSecurityPolicy,

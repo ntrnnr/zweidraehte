@@ -1,10 +1,11 @@
-//! Editing the labels and the location in a declaration's body.
+//! Editing the attributes in a declaration's body.
 //!
 //! A net, a device and a space each carry `name`, `description` and
-//! `comment`, and a device a `location`. They are changed the same way
+//! `comment`, a device a `location`, and a net can be `central` and
+//! `unfiltered`. They are changed the same way
 //! everywhere: a value is replaced where it stands, a value that goes takes
 //! its declaration with it, and a new one is put in the fixed order name,
-//! description, comment, location at the head of the body. Nothing else of
+//! description, comment, location, central, unfiltered at the head of the body. Nothing else of
 //! the body changes.
 
 use super::render::{declaration_indent, quote, removal_span};
@@ -30,7 +31,7 @@ struct Attribute {
 pub(super) struct AttributeEdit {
     container: SourceSpan,
     first_item: Option<SourceSpan>,
-    attributes: [Attribute; 4],
+    attributes: [Attribute; 6],
 }
 
 impl AttributeEdit {
@@ -46,6 +47,8 @@ impl AttributeEdit {
                 keep("description", spans.description),
                 keep("comment", spans.comment),
                 keep("location", spans.location),
+                keep("central", spans.central),
+                keep("unfiltered", spans.unfiltered),
             ],
         }
     }
@@ -75,6 +78,16 @@ impl AttributeEdit {
             None => Change::Remove,
         };
 
+        self
+    }
+
+    pub(super) fn central(mut self, current: bool, wanted: bool) -> Self {
+        self.attributes[4].change = switched(current, wanted);
+        self
+    }
+
+    pub(super) fn unfiltered(mut self, current: bool, wanted: bool) -> Self {
+        self.attributes[5].change = switched(current, wanted);
         self
     }
 
@@ -116,6 +129,15 @@ impl AttributeEdit {
 
     pub(super) fn render(&self, source: &str, prefix: &str) -> String {
         apply(source, self.replacements(source, prefix))
+    }
+}
+
+/// What is off is not written at all.
+fn switched(current: bool, wanted: bool) -> Change {
+    match wanted {
+        wanted if wanted == current => Change::Keep,
+        true => Change::Set("true".to_owned()),
+        false => Change::Remove,
     }
 }
 

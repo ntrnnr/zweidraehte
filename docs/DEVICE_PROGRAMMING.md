@@ -336,6 +336,34 @@ exist is a warning. `group_range` names a main group or a middle group and
 does not require any address in it. The name of an area, line or segment is
 quoted unless it is an identifier.
 
+### Addresses that every coupler passes on
+
+A coupler with `routing filter` passes on the group addresses that the project
+needs on both sides of it: those with an active device on each. It cannot know
+of traffic that the project does not describe, such as that of a visualization
+or of a device that is not in it. `unfiltered true` has every filtering coupler
+pass an address on, whoever is linked with it:
+
+```knx
+group_range 1/0 { unfiltered true }
+group_range 5 "Visualisierung" { unfiltered true }
+
+ga all_off = 1/2/1
+net all_off : 1.001 { name "Alles aus" central true unfiltered true security automatic }
+```
+
+On a main or middle group it counts for every address in it, and a net or a
+middle group cannot take itself out again. The filter tables and, on media
+couplers, the RF tables are built from it, so couplers that it makes a
+difference to have to be programmed again. `route_all` and `block_all` are not
+affected.
+
+`central true` marks a central function, which a whole house or floor shares.
+It is a note for the reader and for editors that copy devices, and never
+reaches a device. In a net, both stand between `comment` and `security`.
+
+### Values of the topology
+
 Topology values have scopes which match the KNX resources. An RF domain is a
 line value, while RF type and coupler routing policy are device values:
 
@@ -1315,6 +1343,11 @@ and for a device whose product leaves its KNX/IP side to the tool: how it gets
 its IP address, its name, and the additional individual addresses for tunnels,
 which can be filled up with free ones. The domain of an RF or power line, what
 a coupler passes on, and the RF functions of a device are in the settings.
+
+A group address can be marked as a central function, and couplers can be told
+to always pass it on, as they can for all addresses of a main or middle group.
+The address then says which group sees to that. Both are columns of the table
+that can be switched on.
 
 The data type of a group address is chosen from a list, which can be searched
 by number, text, name or main type. The types come from the newest Master Data

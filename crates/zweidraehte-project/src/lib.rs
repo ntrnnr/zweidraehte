@@ -40,8 +40,8 @@ pub use keys::{
     KeyEncoding, KeyEpoch, KeyId, KeyKind, KeyMetadata, KeyOrigin, KeyRecord, KeyScope, KeyState, format_serial,
 };
 pub use model::{
-    BuildingSpace, CouplerRole, CouplerRoutingPolicy, DataSecureMode, Diagnostic, DiagnosticLevel, DomainAddress,
-    ExternalSender, GroupRange, GroupRangeName, InvalidIdentifier, IpAssignment, IpDeviceConfiguration,
+    AuthoredGroupRange, BuildingSpace, CouplerRole, CouplerRoutingPolicy, DataSecureMode, Diagnostic, DiagnosticLevel,
+    DomainAddress, ExternalSender, GroupRange, InvalidIdentifier, IpAssignment, IpDeviceConfiguration,
     IpLineConfiguration, IpSecurityIntent, IpServiceSecurity, IpTunnellingUserBinding, Labels, LineTopology, Medium,
     MembershipRole, Net, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectMembership, ObjectPriority, ParamValue,
     ParameterAssignment, PathHop, ProductReference, ProjectDevice, ProjectDeviceId, ProjectDeviceRf,

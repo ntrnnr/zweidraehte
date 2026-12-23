@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::model::{
-    BuildingSpace, CouplerRole, CouplerRoutingPolicy, DomainAddress, ExternalSender, GroupRange, GroupRangeName,
+    AuthoredGroupRange, BuildingSpace, CouplerRole, CouplerRoutingPolicy, DomainAddress, ExternalSender, GroupRange,
     IpLineConfiguration, IpServiceSecurity, LineTopology, Medium, Net, NetId, PathHop, ProjectDevice, ProjectDeviceId,
     RouterRole, SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, Space, SpaceId, TopologyArea, TopologyError,
     TopologyLine, TopologySegment,
@@ -49,7 +49,7 @@ pub struct AuthoredProject {
     /// Every space of the building, whatever it is in.
     /// [`Self::building_tree`] arranges them.
     pub spaces: BTreeMap<SpaceId, Space>,
-    pub group_ranges: BTreeMap<GroupRange, GroupRangeName>,
+    pub group_ranges: BTreeMap<GroupRange, AuthoredGroupRange>,
     pub(crate) areas: Vec<AuthoredArea>,
 }
 
@@ -520,9 +520,9 @@ impl AuthoredProject {
 
     /// Group addresses which need to cross a filtering coupler's boundary.
     ///
-    /// A net crosses when at least one active member is on each side. This
-    /// common derivation feeds both deployment fingerprints and filter-table
-    /// compilation, preventing those two views of topology from drifting.
+    /// This common derivation feeds both deployment fingerprints and
+    /// filter-table compilation, preventing those two views of topology from
+    /// drifting. See [`Self::coupled_addresses`] for what crosses.
     pub fn coupler_filter_addresses(
         &self,
         device_id: &ProjectDeviceId,
@@ -537,7 +537,8 @@ impl AuthoredProject {
 
     /// Group addresses that cross the boundary of the coupler `device_id`,
     /// whatever it is told to route: a net crosses when at least one active
-    /// member is on each side.
+    /// member is on each side, and one that is not to be filtered crosses
+    /// every coupler, whoever is linked with it.
     ///
     /// A line or backbone coupler (address zero) has its line or area on
     /// the far side; the coupler of a sub-segment has the devices of that
@@ -600,9 +601,28 @@ impl AuthoredProject {
         )))
     }
 
-    /// The addresses of the nets with an active member on each side of
-    /// `coupler`, the far side told apart by `device_beyond` and
-    /// `sender_beyond`. The coupler itself is on neither.
+    /// Whether couplers pass `net` on without regard to who is linked with it,
+    /// because it says so itself or because its middle or main group does.
+    pub fn is_unfiltered(&self, net: &Net) -> bool {
+        net.unfiltered || self.unfiltered_group_of(net.address).is_some()
+    }
+
+    /// The outermost group that makes `address` unfiltered.
+    pub fn unfiltered_group_of(&self, address: GroupAddress) -> Option<GroupRange> {
+        let main = GroupRange::new(address.main_group(), None);
+        let middle = GroupRange::new(address.main_group(), Some(address.middle_group()));
+
+        [main, middle].into_iter().flatten().find(|range| self.is_range_unfiltered(*range))
+    }
+
+    /// Whether `range` itself is declared unfiltered.
+    pub fn is_range_unfiltered(&self, range: GroupRange) -> bool {
+        self.group_ranges.get(&range).is_some_and(|declared| declared.unfiltered)
+    }
+
+    /// The addresses of the unfiltered nets and of those with an active
+    /// member on each side of `coupler`, the far side told apart by
+    /// `device_beyond` and `sender_beyond`. The coupler itself is on neither.
     fn crossing_nets(
         &self,
         coupler: &ProjectDevice,
@@ -639,7 +659,7 @@ impl AuthoredProject {
                 }
             }
 
-            if secondary_member && primary_member {
+            if (secondary_member && primary_member) || self.is_unfiltered(net) {
                 filtered.insert(net.address);
             }
         }
@@ -870,5 +890,45 @@ mod tests {
 
         // A device that couples nothing passes nothing.
         assert_eq!(project.coupled_addresses(&id("light")).expect("known device"), None);
+    }
+
+    #[test]
+    fn an_unfiltered_address_crosses_every_coupler() {
+        let source = topology().source().replacen(
+            "area 0",
+            r#"group_range 2 "Central" { unfiltered true }
+group_range 3/1 { unfiltered true }
+ga all_off = 1/0/1
+ga light = 1/0/2
+ga storm = 2/3/4
+ga scene = 3/1/1
+ga blind = 3/2/1
+net all_off { central true unfiltered true security plain }
+net light { central true security plain }
+net storm { security plain }
+net scene { security plain }
+net blind { security plain }
+area 0"#,
+            1,
+        );
+        let project = AuthoredProject::parse(source).expect("project parses");
+        let address = GroupAddress::from_three_level;
+        let unfiltered = BTreeSet::from([address(1, 0, 1), address(2, 3, 4), address(3, 1, 1)]);
+
+        // Nothing is linked with any of them. The ones that pass do so
+        // because of themselves, their main group or their middle group, and
+        // on couplers of every kind.
+        for coupler in ["router", "line_coupler", "media_coupler", "coupler_2"] {
+            assert_eq!(project.coupled_addresses(&id(coupler)).expect("known device"), Some(unfiltered.clone()));
+        }
+
+        // They do not make a coupler of a device that is none.
+        assert_eq!(project.coupled_addresses(&id("light")).expect("known device"), None);
+        // One that is told to pass everything has no filter table to put them in.
+        assert_eq!(project.coupler_filter_addresses(&id("line_coupler")).expect("known device"), None);
+
+        assert_eq!(project.unfiltered_group_of(address(2, 3, 4)), GroupRange::new(2, None));
+        assert_eq!(project.unfiltered_group_of(address(3, 1, 1)), GroupRange::new(3, Some(1)));
+        assert_eq!(project.unfiltered_group_of(address(1, 0, 1)), None);
     }
 }
