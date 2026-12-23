@@ -21,8 +21,8 @@ use zweidraehte_download::{
 use zweidraehte_ets_files::product::ProductData;
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
-    KeyOrigin, Medium, ProjectDeviceId, ProjectEvent, ProjectKeys, ProjectStore, ProjectWriter, SenderIdentity,
-    format_serial,
+    KeyId, KeyKind, KeyMaterialSource, KeyOrigin, KeyScope, KeyStoreError, Medium, ProjectDeviceId, ProjectEvent,
+    ProjectKeys, ProjectStore, ProjectWriter, SenderIdentity, format_serial,
 };
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_util::secret::SecretBytes;
@@ -450,8 +450,7 @@ impl ProjectCommissioningSession {
                 observer.started(&id, planned.options);
 
                 let job = self.job(planned, &inputs, bus, below)?;
-                let replace = |device: &ProjectDeviceId| self.replace_device_keys(device);
-                let (outcome, finding) = job.run(bus, observer, &replace).await?;
+                let (outcome, finding) = job.run(bus, observer, self).await?;
 
                 // The coupler the tool is registered at was itself the
                 // device: a restart has dropped the tool's address, and
@@ -578,6 +577,15 @@ impl ProjectCommissioningSession {
         let mut keys = store.keys_mut().ok_or(zweidraehte_project::ProjectStoreError::NotInitialized)?;
 
         Ok(keys.replace_device(device.as_str())?)
+    }
+
+    /// The FDSK in the certificate that the project has for `serial`.
+    pub(super) fn certificate(&self, serial: [u8; 6]) -> Result<Option<[u8; 16]>> {
+        let store = self.store.lock().map_err(|_| Error::ProjectStorePoisoned)?;
+        let Some(keys) = store.keys() else { return Ok(None) };
+        let id = KeyId { scope: KeyScope::SerialNumber(serial), kind: KeyKind::Fdsk };
+
+        Ok(keys.read(&id, None)?.map(|record| record.value.key16()).transpose().map_err(KeyStoreError::from)?)
     }
 
     /// Store the operator-supplied FDSK after the device authenticates with it. The
@@ -743,7 +751,7 @@ impl DeviceJob<'_> {
         &self,
         bus: &KnxBus,
         observer: &mut impl ProgrammingObserver,
-        replace: &(dyn Fn(&ProjectDeviceId) -> Result<[u8; 16]> + Sync),
+        session: &ProjectCommissioningSession,
     ) -> Result<(LoadOutcome, Option<Finding>)> {
         let Self { planned, path, registration, inputs, .. } = self;
         let registration = *registration;
@@ -810,7 +818,7 @@ impl DeviceJob<'_> {
 
         let mut network = BusNetworkConfiguration::new(bus).below(registration);
 
-        let mut callbacks = DeviceCallbacks { device: &planned.id, observer, replace };
+        let mut callbacks = DeviceCallbacks { device: &planned.id, observer, session };
 
         // The tool's interface: its medium, and no domain yet (see `Interface`
         // above).
@@ -945,9 +953,9 @@ fn serial_number_property() -> zweidraehte_client::PropertyAddress {
 struct DeviceCallbacks<'a, Observer> {
     device: &'a ProjectDeviceId,
     observer: &'a mut Observer,
-    /// Gives the device a new tool key in the project and forgets its FDSK,
-    /// for a device that replaces it ([`ProjectCommissioningSession::replace_device_keys`]).
-    replace: &'a (dyn Fn(&ProjectDeviceId) -> Result<[u8; 16]> + Sync),
+    /// Has the certificates of the project, and gives the device a new tool
+    /// key when another one replaces it.
+    session: &'a ProjectCommissioningSession,
 }
 
 impl<Observer: ProgrammingObserver> LoadCallbacks for DeviceCallbacks<'_, Observer> {
@@ -972,7 +980,7 @@ impl<Observer: ProgrammingObserver> LoadCallbacks for DeviceCallbacks<'_, Observ
             return zweidraehte_download::Replacement::Declined;
         }
 
-        match (self.replace)(self.device) {
+        match self.session.replace_device_keys(self.device) {
             Ok(tool_key) => zweidraehte_download::Replacement::Accepted { tool_key: Some(tool_key) },
             Err(error) => {
                 log::error!("could not give the replacement of `{}` a new tool key: {error}", self.device);
@@ -993,7 +1001,15 @@ impl<Observer: ProgrammingObserver> LoadCallbacks for DeviceCallbacks<'_, Observ
         self.observer.load_address(self.device, address, answers_at).await
     }
 
+    // The project may have the certificate without knowing which device it is
+    // for. The operator is asked only where it does not.
     async fn device_certificate(&mut self, serial: [u8; 6]) -> Option<[u8; 16]> {
+        match self.session.certificate(serial) {
+            Ok(Some(fdsk)) => return Some(fdsk),
+            Ok(None) => {}
+            Err(error) => log::warn!("could not look up the certificate of {}: {error}", format_serial(&serial)),
+        }
+
         self.observer.device_certificate(self.device, serial).await
     }
 

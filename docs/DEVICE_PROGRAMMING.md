@@ -852,6 +852,24 @@ state = "active"
 origin = "manual"
 ```
 
+A certificate can be there before its device, or before the project knows the
+serial number of the device. It is then stored by the serial number on the
+label, and the device that has this number uses it, unless it has a certificate
+of its own:
+
+```toml
+[certificate.00FA12345678]
+kind = "fdsk"
+encoding = "knx_fdsk"
+value = "..."
+origin = "device_label"
+```
+
+The label is the only form that such a certificate can have, since the serial
+number in it has to be the one it is stored by. A keyring lists devices, so
+`export-keyring` includes the certificates that a device of the project uses
+and no others.
+
 FDSKs accept 32 hexadecimal digits or a CRC-checked KNX label, with or without
 its dashes and in either case. Labels also
 carry a serial number; disagreement with `project.knx` or an ETS keyring is an

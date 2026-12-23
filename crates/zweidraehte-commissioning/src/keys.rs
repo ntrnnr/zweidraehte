@@ -212,11 +212,9 @@ impl<'a> KeyResolver<'a> {
     ) -> Result<(ResolvedKeyMaterial, Option<&'a KeyringDevice>)> {
         let Self { source, keyring } = *self;
         let mut serial = serial;
-        let project_device_scope = KeyScope::Device(device_id.to_string());
-        let fdsk_id = KeyId { scope: project_device_scope.clone(), kind: KeyKind::Fdsk };
-        let tool_id = KeyId { scope: project_device_scope, kind: KeyKind::ToolKey };
+        let tool_id = KeyId { scope: KeyScope::Device(device_id.to_string()), kind: KeyKind::ToolKey };
 
-        let fdsk_record = source.read(&fdsk_id, None)?;
+        let fdsk_record = source.device_fdsk(device_id.as_str(), serial)?;
         let tool_record = source.read(&tool_id, None)?;
 
         let mut provenance = Vec::new();
@@ -591,6 +589,29 @@ mod tests {
         assert_eq!(security.group_keys().len(), 1);
         assert_eq!(security.siat(), [(IndividualAddress::new(1, 1, 10), 44)]);
         assert_eq!(security.group_objects()[0].com_object, 0);
+    }
+
+    #[test]
+    fn a_device_without_a_certificate_of_its_own_gets_the_one_for_its_serial_number() {
+        let button = ProjectDeviceId::new("button").expect("literal is an identifier");
+        let mut source = project_source();
+        source.0.retain(|record| record.metadata.id.kind != KeyKind::Fdsk);
+        source.add(KeyScope::SerialNumber([0, 0xFA, 0, 0, 0, 2]), KeyKind::Fdsk, [0x99; 16], KeyOrigin::DeviceLabel);
+        let resolve = |source: &TestSource| {
+            KeyResolver::new(source).material(&device(&configuration()), &button, &net_ids(), &[], true)
+        };
+
+        // The one there is belongs to another device.
+        assert!(resolve(&source).is_err());
+
+        let serial = KeyScope::SerialNumber([0, 0xFA, 0, 0, 0, 1]);
+        source.add(serial, KeyKind::Fdsk, [0x77; 16], KeyOrigin::DeviceLabel);
+        let resolved = resolve(&source).expect("the certificate is found by the serial number");
+        assert_eq!(resolved.fdsk(), Some(&[0x77; 16]));
+        assert!(resolved.needs_tool_key_generation());
+
+        source.add(KeyScope::Device("button".into()), KeyKind::Fdsk, FDSK, KeyOrigin::DeviceLabel);
+        assert_eq!(resolve(&source).expect("its own comes first").fdsk(), Some(&FDSK));
     }
 
     #[test]

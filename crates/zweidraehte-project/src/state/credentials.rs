@@ -4,7 +4,7 @@
 //! revealing it, so a project can tell whether the group key a device holds
 //! is the one it would load now.
 
-use crate::keys::{KeyEpoch, KeyId, KeyKind, KeyMetadata, KeyScope};
+use crate::keys::{KeyEpoch, KeyId, KeyKind, KeyMetadata, KeyScope, format_serial};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -44,6 +44,7 @@ impl CredentialCommitment {
         let scope = match &self.id.scope {
             KeyScope::Project => "project".into(),
             KeyScope::Device(id) => format!("device:{id}"),
+            KeyScope::SerialNumber(serial) => format!("serial-number:{}", format_serial(serial)),
             KeyScope::Group(id) => format!("group:{id}"),
             KeyScope::IpBackbone => "ip-backbone".into(),
             KeyScope::IpInterface(id) => format!("ip-interface:{id}"),

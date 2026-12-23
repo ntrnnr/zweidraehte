@@ -153,7 +153,7 @@ pub fn build_project_keyring(
     let mut occupied_addresses = BTreeSet::new();
     for device in project.devices.values().filter(|device| device.active) {
         let scope = KeyScope::Device(device.id.to_string());
-        let fdsk = keys.read(&KeyId { scope: scope.clone(), kind: KeyKind::Fdsk }, None)?;
+        let fdsk = keys.device_fdsk(device.id.as_str(), device.serial)?;
         let tool_key = keys.read(&KeyId { scope, kind: KeyKind::ToolKey }, None)?;
         let mut serial = device.serial;
         if let Some(embedded) = fdsk.as_ref().and_then(|record| record.embedded_serial) {

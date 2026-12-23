@@ -85,8 +85,9 @@ pub trait ProgrammingObserver {
 
     /// Request the FDSK from the certificate for serial number `serial`. This
     /// callback runs when secure programming requires a factory key, the project has
-    /// none, and its other keys failed. The project stores a key that authenticates
-    /// successfully. The default supplies no key.
+    /// none for the device and no certificate for `serial`, and its other keys failed.
+    /// The project stores a key that authenticates successfully. The default supplies
+    /// no key.
     async fn device_certificate(&mut self, _device: &ProjectDeviceId, _serial: [u8; 6]) -> Option<[u8; 16]> {
         None
     }

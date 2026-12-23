@@ -831,6 +831,20 @@ fn a_device_access_key_wins_over_the_projects_and_a_granted_key_is_kept() {
         })
         .expect("store");
 
+    // One that the project has by its serial number needs no operator.
+    let serial = [0x00, 0xFA, 0x12, 0x34, 0x56, 0x78];
+    let label = fdsk_label::label(&serial, &[0x55; 16]);
+    {
+        let mut store = session.store.lock().expect("no other thread");
+        store
+            .keys_mut()
+            .expect("initialized keys")
+            .put_certificates([label.as_str()], zweidraehte_project::KeyOrigin::DeviceLabel)
+            .expect("the label is valid");
+    }
+    assert_eq!(session.certificate(serial).expect("the store is valid"), Some([0x55; 16]));
+    assert_eq!(session.certificate([0; 6]).expect("the store is valid"), None);
+
     // What a coupler reported it passes on is kept with the project device
     // at its address, without a programming record of its own, and its
     // last report stands. A report from an address the project places no

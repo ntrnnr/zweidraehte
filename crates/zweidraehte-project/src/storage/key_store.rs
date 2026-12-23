@@ -21,11 +21,25 @@ use zweidraehte_proto::crypto::ip_secure_password::{
 };
 use zweidraehte_util::secret::{SecretBytes, SecretLengthError};
 
-use crate::keys::{KeyEncoding, KeyEpoch, KeyId, KeyKind, KeyMetadata, KeyOrigin, KeyRecord, KeyScope, KeyState};
+use crate::keys::{
+    KeyEncoding, KeyEpoch, KeyId, KeyKind, KeyMetadata, KeyOrigin, KeyRecord, KeyScope, KeyState, format_serial,
+};
 
 pub trait KeyMaterialSource {
     fn list(&self) -> Result<Vec<KeyMetadata>, KeyStoreError>;
     fn read(&self, id: &KeyId, epoch: Option<KeyEpoch>) -> Result<Option<KeyRecord>, KeyStoreError>;
+
+    /// The FDSK of the logical device `device`: the one stored for it, or else
+    /// the certificate for its `serial` number, where that is known.
+    fn device_fdsk(&self, device: &str, serial: Option<[u8; 6]>) -> Result<Option<KeyRecord>, KeyStoreError> {
+        let by_device = KeyId { scope: KeyScope::Device(device.to_owned()), kind: KeyKind::Fdsk };
+        if let Some(record) = self.read(&by_device, None)? {
+            return Ok(Some(record));
+        }
+
+        let Some(serial) = serial else { return Ok(None) };
+        self.read(&KeyId { scope: KeyScope::SerialNumber(serial), kind: KeyKind::Fdsk }, None)
+    }
 }
 
 pub trait KeyMaterialStore: KeyMaterialSource {
@@ -107,6 +121,18 @@ impl fmt::Debug for DecodedFdsk {
     }
 }
 
+/// The certificate of a device, and who has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StoredCertificate {
+    /// The logical device, or the serial number where that is all there is.
+    pub scope: KeyScope,
+    /// The serial number on the label. A key that was stored as its digits
+    /// has none.
+    pub serial: Option<[u8; 6]>,
+    pub spelled: SpelledCredential,
+}
+
 /// A credential in the spelling `keys.toml` has it in: the text of a password,
 /// the label of a certificate, or hexadecimal digits.
 ///
@@ -166,6 +192,10 @@ struct KeyFile {
     state_id: String,
     #[serde(default)]
     device: BTreeMap<String, DeviceKeys>,
+    /// The certificates of devices that are not known by more than their
+    /// serial number, by its hexadecimal digits.
+    #[serde(default)]
+    certificate: BTreeMap<String, StoredKey>,
     #[serde(default)]
     group: BTreeMap<String, GroupKeys>,
     #[serde(default)]
@@ -187,6 +217,7 @@ impl KeyFile {
             (KeyScope::Device(name), KeyKind::Fdsk) => device(name)?.fdsk.as_ref(),
             (KeyScope::Device(name), KeyKind::ToolKey) => device(name)?.tool_key.as_ref(),
             (KeyScope::Device(name), KeyKind::AccessKey) => device(name)?.access_key.as_ref(),
+            (KeyScope::SerialNumber(serial), KeyKind::Fdsk) => self.certificate.get(&serial_digits(serial)),
             (KeyScope::Project, KeyKind::AccessKey) => self.project.access_key.as_ref(),
             (KeyScope::Group(name), KeyKind::GroupKey) => {
                 let keys = self.group.get(name)?;
@@ -325,6 +356,28 @@ impl ProjectKeyStore {
         };
 
         Ok(ids.into_iter().map(|id| file.stored(id, None).map(|(stored, _)| spelled(stored))).collect())
+    }
+
+    /// Every certificate of the project, those of its devices first.
+    pub fn certificates(&self) -> Result<Vec<StoredCertificate>, KeyStoreError> {
+        let file = self.decoded()?;
+        let of_devices =
+            file.device.iter().filter_map(|(id, keys)| Some((KeyScope::Device(id.clone()), keys.fdsk.as_ref()?)));
+        let mut others = Vec::new();
+        for (digits, stored) in &file.certificate {
+            others.push((KeyScope::SerialNumber(parse_serial(digits)?), stored));
+        }
+
+        of_devices
+            .chain(others)
+            .map(|(scope, stored)| {
+                Ok(StoredCertificate {
+                    scope,
+                    serial: parse_fdsk(&stored.value)?.serial,
+                    spelled: SpelledCredential { text: SecretBytes::from(stored.value.clone()), origin: stored.origin },
+                })
+            })
+            .collect()
     }
 
     pub fn path(&self) -> &Path {
@@ -516,6 +569,27 @@ impl<'a> ProjectKeys<'a> {
         let id = KeyId { scope: KeyScope::Device(device.to_string()), kind: KeyKind::Fdsk };
 
         self.enter(id, None, encoded, origin, false)
+    }
+
+    /// Store the certificates of devices that the project knows only by the
+    /// serial numbers on their `labels`, all of them or none.
+    pub fn put_certificates<'l>(
+        &mut self,
+        labels: impl IntoIterator<Item = &'l str>,
+        origin: KeyOrigin,
+    ) -> Result<(), KeyStoreError> {
+        let records: Vec<_> = labels
+            .into_iter()
+            .map(|label| {
+                let serial = parse_fdsk(label)?.serial.ok_or_else(|| {
+                    KeyStoreError::Malformed("a certificate without a device needs a label with a serial number".into())
+                })?;
+
+                typed_record(KeyId { scope: KeyScope::SerialNumber(serial), kind: KeyKind::Fdsk }, None, label, origin)
+            })
+            .collect::<Result<_, _>>()?;
+
+        self.transaction(|transaction| records.into_iter().try_for_each(|record| transaction.put(record)))
     }
 
     /// Store an explicitly supplied tool key. Tool-key generation remains a
@@ -821,6 +895,11 @@ impl KeyMaterialSource for ProjectKeyStore {
             }
         }
 
+        for (digits, key) in file.certificate {
+            let scope = KeyScope::SerialNumber(parse_serial(&digits)?);
+            result.push(decode_record(KeyId { scope, kind: KeyKind::Fdsk }, None, key)?.metadata);
+        }
+
         if let Some(key) = file.project.access_key {
             result
                 .push(decode_record(KeyId { scope: KeyScope::Project, kind: KeyKind::AccessKey }, None, key)?.metadata);
@@ -975,6 +1054,12 @@ impl KeyMaterialTransaction for DocumentTransaction<'_> {
         }
 
         let owner = match &id.scope {
+            // It is a table of its own, not one entry among several.
+            KeyScope::SerialNumber(serial) => {
+                explicit_table(&mut self.document["certificate"])?.remove(&serial_digits(serial));
+
+                return Ok(());
+            }
             KeyScope::Device(device) => &mut explicit_table(&mut self.document["device"])?[device.as_str()],
             _ => &mut self.document["project"],
         };
@@ -1056,6 +1141,13 @@ fn key_table_mut<'a>(
         (KeyScope::Device(device), KeyKind::Fdsk) => device_key_table_mut(document, device, "fdsk"),
         (KeyScope::Device(device), KeyKind::ToolKey) => device_key_table_mut(document, device, "tool_key"),
         (KeyScope::Device(device), KeyKind::AccessKey) => device_key_table_mut(document, device, "access_key"),
+        (KeyScope::SerialNumber(serial), KeyKind::Fdsk) => {
+            let certificates = explicit_table(&mut document["certificate"])?;
+            let item = certificates.entry(&serial_digits(serial)).or_insert(Item::Table(Table::new()));
+            explicit_table(item)?;
+
+            Ok(item)
+        }
         (KeyScope::Project, KeyKind::AccessKey) => {
             let project = explicit_table(&mut document["project"])?;
             let item = project.entry("access_key").or_insert(Item::Table(Table::new()));
@@ -1204,6 +1296,17 @@ fn decode_record(id: KeyId, epoch: Option<KeyEpoch>, stored: StoredKey) -> Resul
         }
     };
 
+    // The serial number is what the certificate is found by, so it has to be
+    // the one that the certificate is for.
+    if let KeyScope::SerialNumber(serial) = &id.scope
+        && embedded_serial != Some(*serial)
+    {
+        return Err(KeyStoreError::Malformed(format!(
+            "the certificate stored for serial number {} is not for it",
+            format_serial(serial)
+        )));
+    }
+
     let value = SecretBytes::new(bytes);
 
     let expected = if id.kind == KeyKind::AccessKey { 4 } else { 16 };
@@ -1329,6 +1432,11 @@ fn encode_record(record: &KeyRecord) -> Result<(KeyEncoding, String), KeyStoreEr
     }
 }
 
+/// A serial number as the key of a table.
+fn serial_digits(serial: &[u8; 6]) -> String {
+    serial.iter().map(|byte| format!("{byte:02X}")).collect()
+}
+
 fn encode_fdsk_label(serial: [u8; 6], key: [u8; 16]) -> String {
     String::from_utf8(fdsk_string(&serial, &key).to_vec()).expect("FDSK labels are ASCII")
 }
@@ -1441,6 +1549,7 @@ fn is_singleton_key(id: &KeyId) -> bool {
     matches!(
         (&id.scope, id.kind),
         (KeyScope::Device(_), KeyKind::Fdsk | KeyKind::ToolKey | KeyKind::AccessKey)
+            | (KeyScope::SerialNumber(_), KeyKind::Fdsk)
             | (KeyScope::Project, KeyKind::AccessKey)
             | (KeyScope::IpBackbone, KeyKind::BackboneKey)
             | (KeyScope::IpInterface(_), KeyKind::DeviceAuthenticationCode)
@@ -1558,6 +1667,50 @@ mod tests {
         assert!(
             !format!("{store:?}").contains(&generated.iter().map(|byte| format!("{byte:02X}")).collect::<String>())
         );
+    }
+
+    #[test]
+    fn a_certificate_without_a_device_is_stored_by_its_serial_number() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("keys.toml");
+        fs::write(&path, "version = 1\nstate_id = \"state\"\n").expect("fixture writes");
+        let mut document = ProjectKeyStore::open(&path).expect("key store opens");
+        let mut store = ProjectKeys::new(&mut document);
+
+        let serial = [0x00, 0xFA, 0x12, 0x34, 0x56, 0x78];
+        let (label, other) = (encode_fdsk_label(serial, [0x11; 16]), encode_fdsk_label(serial, [0x22; 16]));
+        let id = KeyId { scope: KeyScope::SerialNumber(serial), kind: KeyKind::Fdsk };
+
+        let mut put = |labels: &[&str]| store.put_certificates(labels.iter().copied(), KeyOrigin::DeviceLabel);
+
+        put(&[&label]).expect("the label is valid");
+        // The same one again is no change, but another one for the device is.
+        put(&[&label]).expect("it is there already");
+        assert!(matches!(put(&[&other]), Err(KeyStoreError::Conflict(conflict)) if conflict == id));
+        // Digits do not say which device they are for, and then the one before
+        // them is not stored either.
+        let unstored = encode_fdsk_label([0x00, 0xFA, 0, 0, 0, 1], [0x33; 16]);
+        assert!(put(&[&unstored, "00112233445566778899AABBCCDDEEFF"]).is_err());
+        store.put_device_fdsk("button", "00112233445566778899AABBCCDDEEFF", KeyOrigin::Manual).expect("a device can");
+
+        let reopened = ProjectKeyStore::open(&path).expect("what was written is valid");
+        let read = reopened.read(&id, None).expect("the store is valid").expect("the certificate is there");
+        assert_eq!(read.value.as_slice(), [0x11; 16]);
+        assert!(reopened.list().expect("the store is valid").iter().any(|key| key.id == id));
+        let listed = reopened.certificates().expect("the store is valid");
+        let listed: Vec<_> = listed.into_iter().map(|certificate| (certificate.scope, certificate.serial)).collect();
+        assert_eq!(listed, [(KeyScope::Device("button".into()), None), (id.scope.clone(), Some(serial))]);
+
+        // One that is stored for another serial number would never be right.
+        let wrong = fs::read_to_string(&path).expect("key store reads").replace("00FA12345678", "00FA12345679");
+        let wrong_path = directory.path().join("wrong.toml");
+        fs::write(&wrong_path, wrong).expect("fixture writes");
+        assert!(ProjectKeyStore::open(&wrong_path).expect("the syntax is right").list().is_err());
+
+        let mut document = ProjectKeyStore::open(&path).expect("key store opens");
+        ProjectKeys::new(&mut document).remove(&id).expect("a certificate can go");
+        assert_eq!(document.read(&id, None).expect("the store is valid"), None);
+        assert!(!fs::read_to_string(&path).expect("key store reads").contains("00FA12345678"));
     }
 
     #[test]

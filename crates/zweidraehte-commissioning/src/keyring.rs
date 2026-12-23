@@ -130,7 +130,7 @@ impl KeyringImportPlan {
 
             if (imported.tool_key().is_some() || held(KeyKind::ToolKey)?)
                 && imported.fdsk().is_none()
-                && !held(KeyKind::Fdsk)?
+                && keys.device_fdsk(device.id.as_str(), device.serial)?.is_none()
             {
                 uncertified_devices.push(device.id.clone());
             }

@@ -50,10 +50,16 @@ impl KeyKind {
 pub enum KeyScope {
     Project,
     Device(String),
+    /// A device that the project knows by its serial number only: it has the
+    /// certificate and does not say yet which of its devices this is.
+    SerialNumber([u8; 6]),
     Group(String),
     IpBackbone,
     IpInterface(String),
-    IpUser { interface: String, user_id: NonZeroU8 },
+    IpUser {
+        interface: String,
+        user_id: NonZeroU8,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
