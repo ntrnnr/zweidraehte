@@ -309,6 +309,23 @@ impl ProjectEditor {
         self.commit(label, next, Follow::default())
     }
 
+    /// [`Self::edit_project`] for edits that build on each other, as one step.
+    pub fn edit_project_in_turn<E>(
+        &mut self,
+        label: impl Into<String>,
+        edits: impl IntoIterator<Item = E>,
+    ) -> Result<()>
+    where
+        E: FnOnce(&AuthoredProject) -> core::result::Result<String, RenderError>,
+    {
+        let mut next = self.draft.clone();
+        for edit in edits {
+            next = next.reparse(edit(&next)?)?;
+        }
+
+        self.commit(label, next, Follow::default())
+    }
+
     pub fn rename_net(&mut self, net: &NetId, name: &str) -> Result<()> {
         self.edit_project(format!("Renamed {net}"), |project| project.render_net_name_update(net, name))
     }

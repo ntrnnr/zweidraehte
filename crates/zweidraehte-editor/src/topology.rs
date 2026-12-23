@@ -279,4 +279,23 @@ impl ProjectEditor {
 
         self.commit_topology(action.done(), next)
     }
+
+    /// [`Self::apply_topology`] for several actions, as one step that `label`
+    /// names. Each is made for the project that the ones before it leave.
+    pub fn apply_topology_in_turn<A>(
+        &mut self,
+        label: impl Into<String>,
+        actions: impl IntoIterator<Item = A>,
+    ) -> Result<()>
+    where
+        A: FnOnce(&AuthoredProject) -> TopologyAction,
+    {
+        let mut next = self.project().clone();
+        for action in actions {
+            next = next.reparse(action(&next).render(&next)?)?;
+        }
+        next.validate_download()?;
+
+        self.commit_topology(label.into(), next)
+    }
 }

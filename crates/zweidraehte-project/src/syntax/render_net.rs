@@ -17,15 +17,22 @@ use crate::{
 };
 
 impl AuthoredProject {
-    /// Add a net with nothing on it.
-    pub fn render_net_add(&self, draft: &DraftNet) -> Result<String, RenderError> {
-        if self.nets.contains_key(&draft.id) {
-            return Err(RenderError::Duplicate(format!("net `{}`", draft.id)));
+    /// Add nets with nothing on them.
+    pub fn render_nets_add(&self, drafts: &[DraftNet]) -> Result<String, RenderError> {
+        let (mut ids, mut addresses) = (BTreeSet::new(), BTreeSet::new());
+
+        for draft in drafts {
+            if self.nets.contains_key(&draft.id) || !ids.insert(&draft.id) {
+                return Err(RenderError::Duplicate(format!("net `{}`", draft.id)));
+            }
+
+            self.check_net_draft(draft)?;
+            if !addresses.insert(draft.address) {
+                return Err(RenderError::GroupAddressInUse(draft.address));
+            }
         }
 
-        self.check_net_draft(draft)?;
-
-        Ok(apply(&self.source, added_nets(self, [draft])))
+        Ok(apply(&self.source, added_nets(self, drafts)))
     }
 
     /// Change the address, DPT, security policy and labels of the net
@@ -277,6 +284,8 @@ pub(super) fn added_nets<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use zweidraehte_proto::address::GroupAddress;
 
     use super::*;
@@ -335,7 +344,7 @@ area 1 house {
         let mut draft = net("attic", address(3), None);
         draft.labels.name = Some("Dachboden".into());
 
-        let source = parsed(LIGHTS).render_net_add(&draft).expect("net is added");
+        let source = parsed(LIGHTS).render_nets_add(from_ref(&draft)).expect("net is added");
         assert!(source.contains("ga porch = 1/0/2 # north side\nga attic = 1/0/3\n\nnet hall"), "{source}");
         assert!(
             source.contains("# no DPT known\nnet attic { name \"Dachboden\" security automatic }\n\narea 1"),
@@ -345,12 +354,28 @@ area 1 house {
     }
 
     #[test]
+    fn several_nets_are_added_in_their_order() {
+        let drafts = [net("attic", address(4), None), net("cellar", address(3), None)];
+        let source = parsed(LIGHTS).render_nets_add(&drafts).expect("nets are added");
+        assert!(source.contains("ga attic = 1/0/4\nga cellar = 1/0/3\n\nnet hall"), "{source}");
+        assert_eq!(parsed(source).nets.len(), 4);
+
+        let twice = [net("attic", address(3), None), net("attic", address(4), None)];
+        assert!(matches!(parsed(LIGHTS).render_nets_add(&twice), Err(RenderError::Duplicate(_))));
+        let same = [net("attic", address(3), None), net("cellar", address(3), None)];
+        assert!(matches!(parsed(LIGHTS).render_nets_add(&same), Err(RenderError::GroupAddressInUse(_))));
+    }
+
+    #[test]
     fn a_first_net_goes_ahead_of_the_building() {
         let draft = net("attic", address(3), Some("1.001"));
         let expected = "ga attic = 1/0/3\n\nnet attic : 1.001 { security automatic }\n\n";
 
         for source in ["space room hall {}\n\narea 1 a {}\n", "area 1 a {}\n", ""] {
-            assert_eq!(parsed(source).render_net_add(&draft).expect("net is added"), format!("{expected}{source}"));
+            assert_eq!(
+                parsed(source).render_nets_add(from_ref(&draft)).expect("net is added"),
+                format!("{expected}{source}")
+            );
         }
     }
 
@@ -365,7 +390,7 @@ area 1 house {
             "ga hall = 1/0/1 net hall { security plain } area 1 a {\n}\n",
             "net hall { security plain } ga hall = 1/0/1",
         ] {
-            let project = parsed(parsed(source).render_net_add(&draft).expect("net is added"));
+            let project = parsed(parsed(source).render_nets_add(from_ref(&draft)).expect("net is added"));
             assert_eq!(project.nets.len(), 2);
             assert_eq!(project.nets["attic"].address, address(3));
         }
@@ -507,9 +532,12 @@ area 1 house {
     fn taken_identifiers_addresses_and_malformed_dpts_are_refused() {
         let project = parsed(LIGHTS);
 
-        assert!(matches!(project.render_net_add(&net("hall", address(3), None)), Err(RenderError::Duplicate(_))));
         assert!(matches!(
-            project.render_net_add(&net("attic", address(1), None)),
+            project.render_nets_add(from_ref(&net("hall", address(3), None))),
+            Err(RenderError::Duplicate(_))
+        ));
+        assert!(matches!(
+            project.render_nets_add(from_ref(&net("attic", address(1), None))),
             Err(RenderError::GroupAddressInUse(_))
         ));
         assert!(matches!(
@@ -519,7 +547,10 @@ area 1 house {
 
         for dpt in ["1", "1.1", "1.0001", "01.001", "+1.001", "65536.001", "1.65536", "1.001 {"] {
             assert!(
-                matches!(project.render_net_add(&net("attic", address(3), Some(dpt))), Err(RenderError::InvalidDpt(_))),
+                matches!(
+                    project.render_nets_add(from_ref(&net("attic", address(3), Some(dpt)))),
+                    Err(RenderError::InvalidDpt(_))
+                ),
                 "{dpt}"
             );
         }
@@ -532,7 +563,8 @@ area 1 house {
         let project = parsed(LIGHTS);
 
         for dpt in ["12.1200", "60000.001", "1.60000", "65535.65535"] {
-            let source = project.render_net_add(&net("attic", address(3), Some(dpt))).expect("the net can be added");
+            let source =
+                project.render_nets_add(from_ref(&net("attic", address(3), Some(dpt)))).expect("the net can be added");
             assert_eq!(parsed(source).nets["attic"].dpt.as_deref(), Some(dpt));
         }
     }
