@@ -26,7 +26,7 @@ use crate::layout::{Direction, Layout, PaneId, SPLITTER};
 use crate::navigation::{History, Item, Place, View};
 use crate::parameters::{ParameterAction, ParameterView};
 use crate::properties::{self, Change, Form, Section};
-use crate::security::assess;
+use crate::security::{assess, assess_step};
 use crate::settings::expert_mode;
 use crate::structure::{self, Action, AddForm, Addition, Answer};
 use crate::table::RowAction;
@@ -436,7 +436,7 @@ impl Workspace {
     /// project has it all now: there can be a question to answer first.
     pub fn finish_typing(&mut self) -> bool {
         if let Some((item, change)) = self.form.take() {
-            self.edit(&item, change);
+            self.edit(&item, change, None);
         }
 
         let typed: Vec<_> = self
@@ -458,27 +458,29 @@ impl Workspace {
     /// Make an edit of what was typed, or say why it is none.
     fn edit_or_explain(&mut self, item: &Item, change: Result<Change, String>) {
         match change {
-            Ok(change) => self.edit(item, change),
+            Ok(change) => self.edit(item, change, None),
             Err(problem) => self.message = Some(Message::Problem(problem)),
         }
     }
 
-    fn edit(&mut self, item: &Item, change: Change) {
+    /// Make an edit, or ask first. `agreed` is the question that the user has
+    /// said yes to. It is asked again if the project has changed so much in
+    /// the meantime that it would be another one.
+    fn edit(&mut self, item: &Item, change: Change, agreed: Option<&str>) {
         let said = assess(&self.session, item, &change);
 
         if let Some(refusal) = said.refusal {
             self.message = Some(Message::Problem(refusal));
-        } else if let Some(question) = said.question {
-            self.dialog = Some(Dialog::Unprotect { item: item.clone(), change, question });
-        } else {
-            self.edit_unasked(item, change);
+            return;
         }
-    }
+        if let Some(question) = said.question
+            && agreed != Some(question.as_str())
+        {
+            self.dialog = Some(Dialog::Unprotect { item: item.clone(), change, question });
+            return;
+        }
 
-    /// Make an edit that the user has agreed to, or does not have to.
-    fn edit_unasked(&mut self, item: &Item, change: Change) {
-        let said = assess(&self.session, item, &change);
-        let result = properties::apply(&mut self.session, item, change);
+        let result = properties::apply(&mut self.session, item, change, &said.to_open);
 
         let problem = result.err().or(said.problem).map(Message::Problem);
         self.message = problem.or(said.notice.map(Message::Notice));
@@ -507,8 +509,7 @@ impl Workspace {
             return;
         }
 
-        let result = self.session.editor_mut().undo();
-        self.message = result.err().map(|error| Message::Problem(error_message(&error)));
+        self.step(ProjectEditor::undo);
     }
 
     fn redo(&mut self) {
@@ -516,8 +517,21 @@ impl Workspace {
             return;
         }
 
-        let result = self.session.editor_mut().redo();
-        self.message = result.err().map(|error| Message::Problem(error_message(&error)));
+        self.step(ProjectEditor::redo);
+    }
+
+    /// Go through the history. There is no question here, since the way back
+    /// is one key away, but what loses its protection is named.
+    fn step(&mut self, step: impl FnOnce(&mut ProjectEditor) -> zweidraehte_editor::Result<Option<String>>) {
+        let before = self.session.editor().project().clone();
+
+        self.message = match step(self.session.editor_mut()) {
+            Ok(_) => {
+                let said = assess_step(&self.session, &before);
+                said.problem.map(Message::Problem).or(said.notice.map(Message::Notice))
+            }
+            Err(error) => Some(Message::Problem(error_message(&error))),
+        };
     }
 
     /// Whoever edits the file in another program comes back to this window
@@ -577,15 +591,25 @@ impl Workspace {
                     None => self.delete(&item),
                 }
             }
-            Action::Unlink(object, nets) => self.edit(&object, Change::Unlink(nets)),
+            Action::Unlink(object, nets) => self.edit(&object, Change::Unlink(nets), None),
         }
     }
 
     fn delete(&mut self, item: &Item) {
         let (_, label) = contents::label_of(&self.session, item);
 
+        let before = self.session.editor().project().clone();
+
         self.message = Some(match structure::delete(&mut self.session, item, &label) {
-            Ok(done) => Message::Notice(done),
+            Ok(done) => {
+                let said = assess_step(&self.session, &before);
+
+                match (said.problem, said.notice) {
+                    (Some(problem), _) => Message::Problem(format!("{done}\n{problem}")),
+                    (None, Some(notice)) => Message::Notice(format!("{done}\n{notice}")),
+                    (None, None) => Message::Notice(done),
+                }
+            }
             Err(problem) => Message::Problem(problem),
         });
     }
@@ -626,7 +650,7 @@ impl Workspace {
             },
 
             Some(Dialog::Unprotect { item, change, question }) => match ask(ui, &question, texts().go_on_unsecured) {
-                Some(true) => self.edit_unasked(&item, change),
+                Some(true) => self.edit(&item, change, Some(&question)),
                 Some(false) => {}
                 None => self.dialog = Some(Dialog::Unprotect { item, change, question }),
             },
@@ -1052,7 +1076,7 @@ impl Workspace {
             .inner;
 
         for (item, change) in changes {
-            self.edit(&item, change);
+            self.edit(&item, change, None);
         }
     }
 
@@ -1196,7 +1220,7 @@ impl Workspace {
             Some((pane, PaneAction::Change(action))) => self.change(pane, action),
             Some((_, PaneAction::Edit(item, change))) => {
                 if self.finish_typing() {
-                    self.edit(&item, change);
+                    self.edit(&item, change, None);
                 }
             }
             Some((pane, PaneAction::Split(direction))) => self.split(pane, direction),

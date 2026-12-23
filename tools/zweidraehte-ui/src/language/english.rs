@@ -268,6 +268,12 @@ pub const TEXTS: Texts = Texts {
         "" => format!("Not every device uses Data Secure. This would no longer be secured: {nets}"),
         _ => format!("{device} does not use Data Secure. This would no longer be secured for any device: {nets}"),
     },
+    switches_nets_off: |nets| {
+        format!(
+            "All group addresses of an object need the same protection. These would be set to \"Off\" and no longer be secured for any device: {nets}"
+        )
+    },
+    opened_nets: |nets| format!("No longer secured: {nets}"),
     secures_nets: |nets| format!("Secured from now on: {nets}"),
     and_more: |names, more| format!("{names} and {more} more"),
     unknown_data_type: |id| format!("Use {id}, which is not in the list"),

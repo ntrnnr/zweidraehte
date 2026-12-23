@@ -417,7 +417,15 @@ fn domain_label(domain: Option<DomainAddress>) -> &'static str {
 
 /// Make `change` to `item`, as one step to undo. What is wrong with it comes
 /// back as a line for the user, and the project stays as it was.
-pub fn apply(session: &mut Session, item: &Item, change: Change) -> core::result::Result<(), String> {
+///
+/// `to_open` are the group addresses that a new link needs to be plain, and
+/// that the user has agreed to have so.
+pub fn apply(
+    session: &mut Session,
+    item: &Item,
+    change: Change,
+    to_open: &BTreeSet<GroupAddress>,
+) -> core::result::Result<(), String> {
     let editor = session.editor_mut();
 
     match change {
@@ -457,7 +465,7 @@ pub fn apply(session: &mut Session, item: &Item, change: Change) -> core::result
                 (Item::Object(id, number), TextField::GroupAddresses) => {
                     let addresses = parse_addresses(text)?;
 
-                    edit_object(editor, id, *number, |product| product.set_group_addresses(*number, &addresses))
+                    link_object(editor, id, *number, &addresses, to_open)
                 }
                 (_, field) => edit_text(editor, item, field, text),
             }
@@ -486,7 +494,7 @@ pub fn apply(session: &mut Session, item: &Item, change: Change) -> core::result
                 let mut addresses: Vec<_> = linked.into_iter().flatten().map(|net| net.address).collect();
                 addresses.push(address);
 
-                edit_object(editor, id, *number, |product| product.set_group_addresses(*number, &addresses))
+                link_object(editor, id, *number, &addresses, to_open)
             }
             _ => Ok(()),
         },
@@ -553,6 +561,18 @@ pub fn apply(session: &mut Session, item: &Item, change: Change) -> core::result
         },
     }
     .map_err(|error| error_message(&error))
+}
+
+fn link_object(
+    editor: &mut ProjectEditor,
+    id: &ProjectDeviceId,
+    number: u16,
+    addresses: &[GroupAddress],
+    to_open: &BTreeSet<GroupAddress>,
+) -> Result<()> {
+    let label = (texts().changed_object)(&number.to_string(), id.as_str());
+
+    editor.link_object(id, label, number, addresses, to_open)
 }
 
 fn edit_object(

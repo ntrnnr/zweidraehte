@@ -27,7 +27,7 @@ use zweidraehte_editor::status::StatusMessage;
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_ets_files::runtime::parser::parse_application_program;
-use zweidraehte_project::{LoadedPart, ProjectDeviceId};
+use zweidraehte_project::{LoadedPart, NetSecurityPolicy, ProjectDeviceId};
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::app::App;
@@ -1429,6 +1429,78 @@ fn an_object_does_not_take_secured_and_unsecured_addresses() {
     harness.run();
 
     assert_eq!(links(&mut harness, 0), ["1/0/1"]);
+}
+
+/// The house with an actuator and a hall button that use Data Secure, so that
+/// the hall light is secured and the kitchen light is not.
+fn half_secured_house() -> Project {
+    let project = plain_house();
+    let source = fs::read_to_string(&project.path).expect("the project was written");
+
+    let secured = source
+        .lines()
+        .map(|line| match line {
+            line if line.contains("device hall_button") || line.contains("device actuator") => {
+                line.replace("data_secure disabled", "data_secure enabled")
+            }
+            line => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&project.path, secured).expect("it can be written again");
+
+    project
+}
+
+#[test]
+fn a_link_that_needs_another_address_to_be_plain_offers_that() {
+    let project = half_secured_house();
+    let mut harness = dimmer(&project);
+    let hall_light = (Role::Row, "1/0/2 Hall light 1.001 1 bit 2");
+    let policy =
+        |harness: &mut Harness<'_, App>| harness.state_mut().editor_mut().project().nets["hall_light"].security;
+
+    drag_and_drop(&mut harness, hall_light, FIRST_OBJECT);
+    harness.get_by_label(
+        "All group addresses of an object need the same protection. These would be set to \"Off\" and no longer be \
+         secured for any device: 1/0/2 Hall light",
+    );
+    press(&mut harness, "Cancel");
+    assert_eq!(links(&mut harness, 0), ["1/0/1"]);
+    assert_eq!(policy(&mut harness), NetSecurityPolicy::Automatic);
+
+    drag_and_drop(&mut harness, hall_light, FIRST_OBJECT);
+    press(&mut harness, "Go on without protection");
+    assert_eq!(links(&mut harness, 0), ["1/0/1", "1/0/2"]);
+    assert_eq!(policy(&mut harness), NetSecurityPolicy::Plain);
+
+    // The link and the policy are one step. What that does is said.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run();
+    assert_eq!(links(&mut harness, 0), ["1/0/1"]);
+    assert_eq!(policy(&mut harness), NetSecurityPolicy::Automatic);
+    harness.get_by_label("Secured from now on: 1/0/2 Hall light");
+
+    harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    harness.run();
+    harness.get_by_label("No longer secured: 1/0/2 Hall light");
+}
+
+#[test]
+fn deleting_the_last_unsecured_device_says_what_is_secured() {
+    let project = half_secured_house();
+    let mut harness = window(Theme::Light, Some(&project));
+
+    let start = start_of(&harness, Role::Row, "1.1.10 Kitchen button Kitchen");
+    harness.drag_at(start);
+    harness.drop_at(start);
+    harness.run();
+    harness.key_press(Key::Delete);
+    harness.run();
+    harness.get_all_by_role_and_label(Role::Button, "Delete").last().expect("the dialog has one").click();
+    harness.run();
+
+    harness.get_by_label_contains("Secured from now on: 1/0/1 Kitchen light");
 }
 
 /// The kitchen button has a product that is not there, which does not matter.

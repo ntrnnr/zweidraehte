@@ -1212,7 +1212,10 @@ from one pane to another. `Escape` ends it without a change.
   The product of the device has to be loaded, and the data types have to fit.
   All group addresses of an object need the same protection, and one that has to
   be secured takes only devices with Data Secure. A link against that is refused,
-  whether it is dragged or typed.
+  whether it is dragged or typed, unless it is enough to switch the security of
+  automatic addresses off. That is offered in a question that names them,
+  also those that have to follow because another object has both, and it is one
+  step to undo together with the link.
 - A device goes into a room, or into none on "In no room".
 - A space goes into another one, or on the root to the top of the building.
 
@@ -1224,6 +1227,8 @@ would take the protection away from such an address, by linking a device without
 Data Secure or by switching it off, is made only after a question. When the last
 such device leaves, a message names what is secured from then on. An edit after
 which the project cannot be saved, because other objects no longer fit, says so.
+Undo, redo and the deletion of a device are not asked about, but a message names
+what they secure or leave without protection.
 
 The data type of a group address is chosen from a list, which can be searched
 by number, text, name or main type. The types come from the newest Master Data

@@ -338,6 +338,9 @@ pub struct Texts {
     /// The group addresses, and the device that is to blame where there is
     /// one.
     pub opens_nets: fn(&str, &str) -> String,
+    /// The question of a link that needs them all to be plain.
+    pub switches_nets_off: fn(&str) -> String,
+    pub opened_nets: fn(&str) -> String,
     pub secures_nets: fn(&str) -> String,
     pub and_more: fn(&str, usize) -> String,
     pub unknown_data_type: fn(&str) -> String,

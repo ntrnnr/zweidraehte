@@ -2,8 +2,9 @@
 //!
 //! A group address with an automatic policy is secured while every device on
 //! it uses Data Secure. One link can therefore take the protection away from
-//! devices that nobody is looking at, and that is asked about first. What no
-//! device could be programmed with is refused instead.
+//! devices that nobody is looking at, and that is asked about first. So is a
+//! link that only works once other addresses give up their protection as well.
+//! What no device could be programmed with is refused instead.
 
 use std::collections::BTreeSet;
 
@@ -16,8 +17,12 @@ use crate::language::texts;
 use crate::navigation::Item;
 use crate::properties::{Change, TextField, parse_addresses};
 
-/// How many group addresses a question or a message names.
+/// How many group addresses a message names.
 const NAMED: usize = 5;
+
+/// How many a question names. Whoever agrees to something should see what it
+/// is, but the dialog has to fit into the window.
+const ASKED: usize = 20;
 
 /// What there is to say about one edit.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -26,6 +31,9 @@ pub struct Assessment {
     pub refusal: Option<String>,
     /// What the user has to agree to first.
     pub question: Option<String>,
+    /// The group addresses to switch the protection off for with the edit,
+    /// which the question names.
+    pub to_open: BTreeSet<GroupAddress>,
     /// What has to be mended after the edit, before the project can be saved.
     pub problem: Option<String>,
     /// What is good to know after it.
@@ -57,17 +65,31 @@ pub fn assess(session: &Session, item: &Item, change: &Change) -> Assessment {
                 },
                 _ => return Assessment::default(),
             };
-            let effect =
+            let mut effect =
                 project.security_effect(&SecurityEdit::Links { device, object: *number, addresses: &addresses });
-            let mut said = describe(session, &effect, Some(device));
 
-            // Only a new link is refused. To take one away can be the first
-            // of the steps that mend the rest.
-            if addresses.iter().any(|address| !linked.contains(address)) {
-                said.refusal = said.problem.take();
-            } else {
-                said.problem = said.problem.map(|problem| (texts().cannot_be_saved)(&problem));
+            // Only a new link has to fit at once. To take one away can be the
+            // first of the steps that mend the rest.
+            if addresses.iter().all(|address| linked.contains(address)) {
+                return to_mend(describe(session, &effect, Some(device)));
             }
+
+            // It may do so if other addresses give up their protection, which
+            // is not done without asking.
+            let to_open = std::mem::take(&mut effect.to_open);
+            if !effect.unprotected.is_empty() || to_open.is_empty() {
+                let mut said = describe(session, &effect, Some(device));
+                said.refusal = said.problem.take();
+
+                return said;
+            }
+
+            effect.mixed.clear();
+            effect.secured.retain(|address| !to_open.contains(address));
+            let mut said = describe(session, &effect, Some(device));
+            let switched = names(project, &to_open, ASKED).map(|nets| (texts().switches_nets_off)(&nets));
+            said.question = join(said.question, switched, "\n\n");
+            said.to_open = to_open;
 
             said
         }
@@ -86,6 +108,27 @@ pub fn assess(session: &Session, item: &Item, change: &Change) -> Assessment {
         }
 
         _ => Assessment::default(),
+    }
+}
+
+/// What to say after a step that is made without a question, such as undo, now
+/// that the project is no longer `before`.
+pub fn assess_step(session: &Session, before: &AuthoredProject) -> Assessment {
+    let project = session.editor().project();
+    let effect = project.security_change_since(before);
+
+    let mut said = to_mend(describe(session, &effect, None));
+    said.question = None;
+    let opened = names(project, &effect.opened, NAMED).map(|nets| (texts().opened_nets)(&nets));
+    said.problem = join(opened, said.problem, "\n");
+
+    said
+}
+
+fn join(one: Option<String>, other: Option<String>, between: &str) -> Option<String> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(format!("{one}{between}{other}")),
+        (one, other) => one.or(other),
     }
 }
 
@@ -117,10 +160,11 @@ fn describe(session: &Session, effect: &SecurityEffect, device: Option<&ProjectD
 
     Assessment {
         refusal: None,
-        question: names(project, &effect.opened)
+        question: names(project, &effect.opened, ASKED)
             .map(|nets| (texts().opens_nets)(&nets, &device.map(device_name).unwrap_or_default())),
+        to_open: BTreeSet::new(),
         problem: unprotected.or(mixed),
-        notice: names(project, &effect.secured).map(|nets| (texts().secures_nets)(&nets)),
+        notice: names(project, &effect.secured, NAMED).map(|nets| (texts().secures_nets)(&nets)),
     }
 }
 
@@ -130,8 +174,9 @@ fn net_name(project: &AuthoredProject, address: GroupAddress) -> String {
     net.map_or_else(|| address.to_string(), |net| format!("{address} {}", name_or(&net.labels, net.id.as_str())))
 }
 
-fn names(project: &AuthoredProject, addresses: &BTreeSet<GroupAddress>) -> Option<String> {
-    let named: Vec<_> = addresses.iter().take(NAMED).map(|address| net_name(project, *address)).collect();
+/// The first `limit` of `addresses`, and how many more there are.
+fn names(project: &AuthoredProject, addresses: &BTreeSet<GroupAddress>, limit: usize) -> Option<String> {
+    let named: Vec<_> = addresses.iter().take(limit).map(|address| net_name(project, *address)).collect();
     let more = addresses.len() - named.len();
 
     match (named.is_empty(), more) {
