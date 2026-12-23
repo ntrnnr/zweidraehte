@@ -135,6 +135,14 @@ impl ProjectStore {
         Ok(Self { root, project_path, authored, keys, state, state_identity_matches })
     }
 
+    /// The keys of the project in `project_path` alone, without reading the
+    /// rest of it. `None` where it was never initialized.
+    pub fn open_keys(project_path: &Path) -> Result<Option<ProjectKeyStore>, ProjectStoreError> {
+        let path = project_path.with_file_name("keys.toml");
+
+        Ok(path.exists().then(|| ProjectKeyStore::open(path)).transpose()?)
+    }
+
     /// Initialize keys and state explicitly. Merely opening or checking a
     /// project never calls this, which keeps dry-run side-effect free.
     pub fn initialize(self) -> Result<Self, ProjectStoreError> {

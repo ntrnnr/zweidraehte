@@ -24,6 +24,27 @@ pub enum KeyKind {
     AccessKey,
 }
 
+impl KeyKind {
+    /// Whether another credential can take the place of a stored one.
+    ///
+    /// A certificate or an access key only says what a device has, so a wrong
+    /// one is put right. An IP Secure password is written by the next load.
+    /// The other keys are in use between devices and tools: a new tool key
+    /// would lock the project out of its own device, and a new group key would
+    /// silence every device that is not loaded with it.
+    // TODO: changing the group keys and the backbone key of loaded devices,
+    // which needs an order in which all of them are loaded.
+    pub const fn is_replaceable(self) -> bool {
+        matches!(self, Self::Fdsk | Self::AccessKey | Self::DeviceAuthenticationCode | Self::IpPasswordHash)
+    }
+
+    /// Whether a stored one can be forgotten. What saving a project generates
+    /// where it is missing would only come back as another one.
+    pub const fn is_removable(self) -> bool {
+        matches!(self, Self::Fdsk | Self::AccessKey)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum KeyScope {
