@@ -5,10 +5,10 @@
 
 use std::path::Path;
 
-use zweidraehte_editor::catalog::{CatalogPlacement, NewDevice};
+use zweidraehte_editor::catalog::{CatalogPlacement, CatalogProduct, NewDevice};
 use zweidraehte_editor::topology::{TopologyAction, TopologyDefaults, free_area, free_line, free_segment};
-use zweidraehte_ets_files::archive::PackageCatalogSelector;
-use zweidraehte_project::{AuthoredProject, ProjectDeviceId, SegmentRef};
+use zweidraehte_ets_files::archive::{PackageCatalogSelector, PackageStore};
+use zweidraehte_project::{AuthoredProject, Labels, ProjectDeviceId, SegmentRef};
 
 use super::App;
 use crate::catalog_view::CatalogAddRequest;
@@ -246,11 +246,16 @@ impl App {
     pub fn add_catalog_device(&mut self, request: CatalogAddRequest<PackageCatalogSelector>) -> Result<(), String> {
         let id = request.device_id;
         let open = self.workspace.open_project_mut().ok_or("no project is open")?;
-        open.session
-            .editor_mut()
+        let editor = open.session.editor_mut();
+        let packages = editor.project().package_store_directory().ok_or("the project has no package store")?;
+        let product =
+            CatalogProduct::read(&PackageStore::new(packages), &request.selector).map_err(|error| error.to_string())?;
+        editor
             .add_device(NewDevice {
-                selector: request.selector,
+                product,
                 id: id.clone(),
+                labels: Labels::default(),
+                location: None,
                 address: request.address,
                 placement: self.catalog_placement.clone(),
             })

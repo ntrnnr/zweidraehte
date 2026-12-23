@@ -18,12 +18,15 @@ use crate::operation::{Operation, OperationId, OperationState, WorkerPoll};
 use crate::worker::{Job, JobTarget, OperationRequest, Worker, WorkerOutcome, spawn};
 use crate::{Error, ProjectEditor, Result, StatusInputs};
 
+mod catalog;
 mod products;
 #[cfg(test)]
 mod tests;
 
+pub use catalog::{CatalogLoad, ImportedProducts, PackageImport};
 pub use products::{DeviceLoad, ProductLabel};
 
+use catalog::Catalog;
 use products::Products;
 
 /// How many finished operations are kept.
@@ -80,6 +83,7 @@ pub struct Session {
     /// Starts the worker of an operation; a test puts itself in its place.
     start_worker: Box<dyn FnMut(Job) -> Worker>,
     products: Products,
+    catalog: Catalog,
 }
 
 impl Session {
@@ -92,6 +96,7 @@ impl Session {
             planned: BTreeSet::new(),
             start_worker: Box::new(spawn),
             products: Products::default(),
+            catalog: Catalog::default(),
         }
     }
 

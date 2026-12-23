@@ -19,7 +19,7 @@ tokio = { version = "1", features = ["macros", "rt", "sync"] }
 zweidraehte-client = { version = "0.1.0", path = "../zweidraehte-client", features = ["cli", "javascript", "master-data-download"] }
 zweidraehte-commissioning = { version = "0.1.0", path = "../zweidraehte-commissioning", features = ["cli"] }
 zweidraehte-download = { version = "0.1.0", path = "../zweidraehte-download" }
-zweidraehte-ets-files = { version = "0.1.0", path = "../zweidraehte-ets-files" }
+zweidraehte-ets-files = { version = "0.1.0", path = "../zweidraehte-ets-files", features = ["signing"] }
 zweidraehte-project = { version = "0.1.0", path = "../zweidraehte-project", features = ["keyring"] }
 zweidraehte-proto = { version = "0.1.0", path = "../zweidraehte-proto" }
 

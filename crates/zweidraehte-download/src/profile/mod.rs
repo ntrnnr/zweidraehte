@@ -55,6 +55,12 @@ pub(crate) fn mask_id(descriptor: u16, management_descriptor: Option<&[u8]>) -> 
     family::mask_id(Descriptor::from(descriptor), management_descriptor)
 }
 
+/// Whether a device that reports `descriptor` is a coupler, whatever its
+/// medium, firmware version and management model.
+pub fn is_coupler_mask(descriptor: u16) -> bool {
+    family::is_coupler(Descriptor::from(descriptor))
+}
+
 /// The entry of Master Data a product means by `mask_id`.
 pub(crate) fn master_data_mask_id(mask_id: &str) -> &str {
     family::master_data_id(mask_id)
@@ -360,7 +366,7 @@ impl DeviceProfile {
     /// Whether the mask is a coupler's, whatever its medium, firmware
     /// version and management model.
     pub fn is_coupler(&self) -> bool {
-        family::is_coupler(Descriptor::from(self.mask_version))
+        is_coupler_mask(self.mask_version)
     }
 
     /// Whether the mask is a KNXnet/IP router's, whose main side is the IP

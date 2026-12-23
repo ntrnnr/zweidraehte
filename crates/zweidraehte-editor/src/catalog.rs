@@ -3,11 +3,12 @@
 use std::collections::BTreeMap;
 
 use zweidraehte_commissioning::ProjectProduct;
+use zweidraehte_download::profile::is_coupler_mask;
 use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::archive::{PackageCatalogIndex, PackageCatalogLeaf, PackageCatalogSelector, PackageStore};
 use zweidraehte_project::{
-    CouplerRoutingPolicy, DataSecureMode, Medium, ProductReference, ProjectDeviceDraft, ProjectDeviceId,
-    ProjectPackageId, SegmentDraft, SegmentRef,
+    CouplerRoutingPolicy, DataSecureMode, Labels, Medium, ProductReference, ProjectDeviceDraft, ProjectDeviceId,
+    ProjectPackageId, SegmentDraft, SegmentRef, SpaceId,
 };
 use zweidraehte_proto::address::IndividualAddress;
 
@@ -24,26 +25,80 @@ pub enum CatalogPlacement {
     Segment(SegmentRef),
 }
 
+/// A product of the project's packages that a device can be made of: it is
+/// known to load, which its entry in the catalogue does not promise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogProduct {
+    leaf: PackageCatalogLeaf,
+}
+
+impl CatalogProduct {
+    /// Read the product `selector` names from `packages`. That takes as long as
+    /// opening a device of it, so a window does it on another thread.
+    pub fn read(packages: &PackageStore, selector: &PackageCatalogSelector) -> Result<Self> {
+        let leaf = packages.resolve_catalog_item(selector)?;
+        if !leaf.instantiable {
+            return Err(Error::NotInstantiable {
+                item: leaf.selector.catalog_item_id.clone(),
+                registration: leaf.effective_registration.status.to_string(),
+            });
+        }
+
+        ProjectProduct::load(packages, selector)?;
+
+        Ok(Self { leaf })
+    }
+
+    pub fn leaf(&self) -> &PackageCatalogLeaf {
+        &self.leaf
+    }
+}
+
 /// A device to add, with the default settings of its product.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewDevice {
-    pub selector: PackageCatalogSelector,
+    pub product: CatalogProduct,
     pub id: ProjectDeviceId,
+    pub labels: Labels,
+    /// The space it is in.
+    pub location: Option<SpaceId>,
     pub address: IndividualAddress,
     /// `None` for the main segment of the line.
     pub placement: Option<CatalogPlacement>,
 }
 
-/// Whether the product's hardware declares `medium`.
-pub(crate) fn check_medium(leaf: &PackageCatalogLeaf, medium: Medium) -> Result<()> {
-    let required = match medium {
+/// What a product's hardware calls `medium`.
+fn medium_type(medium: Medium) -> &'static str {
+    match medium {
         Medium::Tp1 => "MT-0",
         Medium::Pl110 => "MT-1",
         Medium::Rf => "MT-2",
         Medium::Ip => "MT-5",
-    };
+    }
+}
 
-    if leaf.medium_types.split_whitespace().any(|candidate| candidate == required) {
+/// The media that the product's hardware declares. For a coupler that is the
+/// medium of the line it belongs to, not the one on its other side.
+pub fn media(leaf: &PackageCatalogLeaf) -> Vec<Medium> {
+    let declares =
+        |medium: &Medium| leaf.medium_types.split_whitespace().any(|declared| declared == medium_type(*medium));
+
+    [Medium::Tp1, Medium::Pl110, Medium::Rf, Medium::Ip].into_iter().filter(declares).collect()
+}
+
+/// Whether the product is a line, backbone, segment or media coupler, by the
+/// mask of its application program.
+pub fn is_coupler(leaf: &PackageCatalogLeaf) -> bool {
+    let digits = leaf.mask_version.as_deref().and_then(|mask| mask.strip_prefix("MV-"));
+    // What follows the four digits tells variants of one mask apart.
+    let descriptor = digits.and_then(|digits| u16::from_str_radix(digits.get(..4)?, 16).ok());
+
+    descriptor.is_some_and(is_coupler_mask)
+}
+
+/// Whether the product's hardware declares `medium`.
+pub(crate) fn check_medium(leaf: &PackageCatalogLeaf, medium: Medium) -> Result<()> {
+    if media(leaf).contains(&medium) {
         return Ok(());
     }
 
@@ -51,7 +106,7 @@ pub(crate) fn check_medium(leaf: &PackageCatalogLeaf, medium: Medium) -> Result<
         item: leaf.selector.catalog_item_id.clone(),
         declared: leaf.medium_types.clone(),
         medium,
-        required,
+        required: medium_type(medium),
     })
 }
 
@@ -70,27 +125,16 @@ pub fn override_manufacturer_names(catalog: &mut PackageCatalogIndex, master_dat
 }
 
 impl ProjectEditor {
-    /// Add a device from the project's packages, as one edit. The package
-    /// is only read, and the device is not opened.
+    /// Add a device from the project's packages, as one edit. The device is
+    /// not opened. If the result has a problem that stops a download and that
+    /// the project did not have before, nothing changes.
     pub fn add_device(&mut self, device: NewDevice) -> Result<()> {
-        let NewDevice { selector, id, address, placement } = device;
+        let NewDevice { product: CatalogProduct { leaf }, id, labels, location, address, placement } = device;
         let project = self.project();
 
         if project.devices.contains_key(&id) {
             return Err(Error::DeviceExists(id));
         }
-
-        let packages = PackageStore::new(project.package_store_directory().ok_or(Error::NoPackageStore)?);
-        let leaf = packages.resolve_catalog_item(&selector)?;
-        if !leaf.instantiable {
-            return Err(Error::NotInstantiable {
-                item: leaf.selector.catalog_item_id.clone(),
-                registration: leaf.effective_registration.status.to_string(),
-            });
-        }
-
-        // The catalogue entry alone does not say that its product loads.
-        ProjectProduct::load(&packages, &selector)?;
 
         let line = project
             .line_topology(address.area(), address.line())
@@ -108,12 +152,12 @@ impl ProjectEditor {
 
         let mut draft = ProjectDeviceDraft {
             id: id.clone(),
-            labels: Default::default(),
-            location: None,
+            labels,
+            location,
             active: true,
             product: ProductReference::Package {
-                package: ProjectPackageId::from_bytes(*selector.package.as_bytes()),
-                catalog_item: selector.catalog_item_id,
+                package: ProjectPackageId::from_bytes(*leaf.selector.package.as_bytes()),
+                catalog_item: leaf.selector.catalog_item_id,
             },
             address,
             medium: line.medium,
@@ -151,7 +195,7 @@ impl ProjectEditor {
         };
 
         let next = project.reparse(source)?;
-        next.validate_download()?;
+        self.check_for_new_problems(&next)?;
 
         self.commit_topology(format!("Added {id}"), next)
     }

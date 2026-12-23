@@ -11,11 +11,14 @@ use std::fs;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 
-use zweidraehte_ets_files::archive::{PackageDigest, PackageStore, PackageStoreError, StoredPackage};
+use zweidraehte_ets_files::archive::{
+    PackageCatalogIndex, PackageCatalogSelector, PackageDigest, PackageStore, PackageStoreError, StoredPackage,
+};
 use zweidraehte_ets_files::datapoint_types::DatapointTypes;
 use zweidraehte_project::{ProductReference, ProjectDevice, ProjectDeviceId, ProjectPackageId};
 
 use super::Session;
+use crate::document::package_selector;
 use crate::{Error, PreparedProduct, Result, error_message};
 
 /// What a package says of a product without reading its whole application
@@ -103,18 +106,20 @@ fn labels(package: &StoredPackage) -> core::result::Result<Labels, PackageStoreE
 }
 
 impl Session {
-    /// Read the packages of the project's devices that were not read yet,
-    /// on another thread. Cheap where there are none, so it can follow every
-    /// edit.
+    /// Read the packages of the project's devices, and those of the catalogue
+    /// once that is there, on another thread. Those that were read are left
+    /// out. It is cheap where none is left, so it can follow every edit.
     pub fn load_product_labels(&mut self) {
         let project = self.editor.project();
-        let wanted: BTreeSet<_> = project
-            .devices
-            .values()
-            .map(|device| {
-                let ProductReference::Package { package, .. } = &device.product;
-                *package
-            })
+        let of_devices = project.devices.values().map(|device| {
+            let ProductReference::Package { package, .. } = &device.product;
+            *package
+        });
+        let leaves = self.catalog.index().into_iter().flat_map(PackageCatalogIndex::leaves);
+        let of_catalog = leaves.map(|leaf| ProjectPackageId::from_bytes(*leaf.selector.package.as_bytes()));
+
+        let wanted: BTreeSet<_> = of_devices
+            .chain(of_catalog)
             .filter(|package| !self.products.packages.contains_key(package) && !self.products.reading.contains(package))
             .collect();
 
@@ -187,9 +192,14 @@ impl Session {
     /// What the packages say of the product of `device`; `None` while its
     /// package is not read, or could not be.
     pub fn product_label(&self, device: &ProjectDevice) -> Option<&ProductLabel> {
-        let ProductReference::Package { package, catalog_item } = &device.product;
+        self.catalog_label(&package_selector(device))
+    }
 
-        self.products.packages.get(package)?.as_ref().ok()?.get(catalog_item)
+    /// The same for an entry of the catalogue.
+    pub fn catalog_label(&self, selector: &PackageCatalogSelector) -> Option<&ProductLabel> {
+        let package = ProjectPackageId::from_bytes(*selector.package.as_bytes());
+
+        self.products.packages.get(&package)?.as_ref().ok()?.get(&selector.catalog_item_id)
     }
 
     /// The packages that could not be read, with the reasons.
@@ -239,15 +249,16 @@ impl Session {
     /// Whether a thread still reads, so that [`Self::poll_products`] will
     /// have something to take.
     pub fn is_loading_products(&self) -> bool {
-        !self.products.answers.is_empty() || !self.products.loads.is_empty()
+        !self.products.answers.is_empty() || !self.products.loads.is_empty() || self.catalog.is_loading()
     }
 
     /// Take what the threads have read. Returns whether there was anything.
     pub fn poll_products(&mut self) -> bool {
+        let catalog = self.poll_catalog();
         let answers = self.poll_answers();
         let devices = self.poll_devices();
 
-        answers || devices
+        catalog || answers || devices
     }
 
     fn poll_answers(&mut self) -> bool {
@@ -334,7 +345,7 @@ impl Session {
     }
 }
 
-const STOPPED: &str = "the thread reading the product stopped without a result";
+pub(super) const STOPPED: &str = "the thread reading the product stopped without a result";
 
 #[cfg(test)]
 mod tests {
