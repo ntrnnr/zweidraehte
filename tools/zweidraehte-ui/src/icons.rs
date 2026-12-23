@@ -98,6 +98,7 @@ pub const PROJECT: Icon = Icon::filled(fill::BUILDINGS, Tint::Slate);
 pub const BUILDINGS: Icon = Icon::filled(fill::BUILDINGS, Tint::Slate);
 pub const TOPOLOGY: Icon = Icon::outline(regular::TREE_STRUCTURE, Tint::Blue);
 pub const GROUP_ADDRESSES: Icon = Icon::outline(regular::SQUARES_FOUR, Tint::Blue);
+pub const CATALOG: Icon = Icon::filled(fill::BOOK_OPEN, Tint::Brown);
 pub const SEARCH_FOLDER: Icon = Icon::filled(fill::FOLDER, Tint::Amber);
 
 pub const AREA: Icon = Icon::outline(regular::TREE_STRUCTURE, Tint::Blue);
@@ -105,6 +106,12 @@ pub const LINE: Icon = Icon::outline(regular::TREE_STRUCTURE, Tint::Green);
 pub const SEGMENT: Icon = Icon::outline(regular::PATH, Tint::Green);
 pub const DEVICE: Icon = Icon::outline(regular::CPU, Tint::Green);
 pub const COUPLER: Icon = Icon::outline(regular::CPU, Tint::Blue);
+
+pub const MANUFACTURER: Icon = Icon::filled(fill::FACTORY, Tint::Slate);
+pub const CATALOG_SECTION: Icon = Icon::filled(fill::FOLDER, Tint::Amber);
+pub const PRODUCT: Icon = Icon::outline(regular::CPU, Tint::Slate);
+/// A product that no device can be made of.
+pub const UNUSABLE_PRODUCT: Icon = Icon::outline(regular::PROHIBIT, Tint::Slate);
 
 /// The three levels of a group address each have a colour.
 pub const MAIN_GROUP: Icon = Icon::outline(regular::SQUARES_FOUR, Tint::Violet);

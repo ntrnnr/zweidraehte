@@ -238,13 +238,23 @@ impl App {
     }
 
     fn take_files(&mut self, context: &Context) {
-        if let Some(((), path)) = self.picker.take() {
+        for path in self.picker.take().map(|((), files)| files).unwrap_or_default() {
             self.open(&path);
         }
 
+        // Products go into the project that is in front.
         let dropped = context.input(|input| input.raw.dropped_files.clone());
-        for file in dropped {
-            self.open(file.path());
+        let is_product = |path: &Path| path.extension().is_some_and(|end| end.eq_ignore_ascii_case("knxprod"));
+        let (products, projects): (Vec<_>, Vec<_>) =
+            dropped.iter().map(|file| file.path().to_path_buf()).partition(|path| is_product(path));
+
+        match self.page {
+            _ if products.is_empty() => {}
+            Page::Project(index) => self.projects[index].import_products(products),
+            _ => self.problem = Some(texts().open_project_first.to_owned()),
+        }
+        for path in projects {
+            self.open(&path);
         }
     }
 

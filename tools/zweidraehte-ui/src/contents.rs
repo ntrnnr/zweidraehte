@@ -14,6 +14,7 @@ use zweidraehte_project::{
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
+use crate::catalog;
 use crate::columns::Column;
 use crate::data_types;
 use crate::expert::{Aspect, PlanView};
@@ -33,6 +34,28 @@ use crate::tree::{Node, path_to};
 /// The name to show: the one given, or else the identifier.
 pub fn name_or<'a>(labels: &'a Labels, id: &'a str) -> &'a str {
     labels.name.as_deref().unwrap_or(id)
+}
+
+/// A line or a segment as it is listed, with its medium: `1.1 Hall (TP)`.
+fn segment_label(at: SegmentRef, name: &str, medium: Medium) -> String {
+    let address = if at.is_main() { format!("{}.{}", at.area, at.line) } else { at.to_string() };
+
+    format!("{address} {name} ({})", medium_label(medium))
+}
+
+/// All lines, each with the segments on it.
+pub fn segments(project: &AuthoredProject) -> Vec<(String, SegmentRef)> {
+    let lines = project.topology_tree().into_iter().flat_map(|area| area.lines);
+
+    lines
+        .flat_map(|line| {
+            let main = SegmentRef::main(line.area, line.number);
+            let below = line.segments.into_iter().map(|segment| (segment.at, segment.name, segment.medium));
+
+            std::iter::once((main, line.name, line.medium)).chain(below).collect::<Vec<_>>()
+        })
+        .map(|(at, name, medium)| (segment_label(at, &name, medium), at))
+        .collect()
 }
 
 pub fn medium_label(medium: Medium) -> &'static str {
@@ -106,15 +129,17 @@ fn nets_by_address(project: &AuthoredProject) -> Vec<&Net> {
 
 /// The tree of `view`: the search folders where it has any, and beside them
 /// the root with everything else under it.
-pub fn tree(project: &AuthoredProject, view: View) -> Vec<Node<Item>> {
+pub fn tree(session: &Session, view: View) -> Vec<Node<Item>> {
+    let project = session.editor().project();
     let below = match view {
         View::Buildings => building_nodes(project),
         View::Topology => project.topology_tree().into_iter().map(|area| area_node(project, area)).collect(),
         View::GroupAddresses => range_nodes(project),
+        View::Catalog => catalog::nodes(session),
     };
 
     // What the buildings are in is the project, which has a name. The other
-    // two roots are what the view is called.
+    // roots are what the view is called.
     let root = match (view, project.project_path()) {
         (View::Buildings, Some(path)) => Node::new(Item::Project, icons::PROJECT, project_name(path)),
         _ => Node::new(Item::Project, view.icon(), view.label()),
@@ -142,7 +167,7 @@ fn search_folders(project: &AuthoredProject, view: View) -> Vec<Node<Item>> {
 
             vec![folder(Item::NoSpace, texts().in_no_room, count).with_children(devices)]
         }
-        View::Topology => Vec::new(),
+        View::Topology | View::Catalog => Vec::new(),
         // The nets are in the tree already, each below its middle group, and
         // a second node for the same one would be selected along with it.
         View::GroupAddresses => {
@@ -173,11 +198,13 @@ fn device_nodes(project: &AuthoredProject, ids: Vec<ProjectDeviceId>) -> impl It
     devices(project, ids).map(device_node)
 }
 
-/// What the trees call `item`, and what stands for a group object, which is
-/// in none of them.
+/// What the trees call `item`, and what stands for a group object or a
+/// product, which are in none of them.
 pub fn label_of(session: &Session, item: &Item) -> (Icon, String) {
-    let project = session.editor().project();
-
+    if let Item::Product(selector) = item {
+        let name = catalog::leaf(session, selector).map(|leaf| leaf.name.clone());
+        return (icons::PRODUCT, name.unwrap_or_default());
+    }
     if let Item::Object(id, number) = item {
         let object = session
             .editor()
@@ -188,7 +215,7 @@ pub fn label_of(session: &Session, item: &Item) -> (Icon, String) {
         return (icons::OBJECT, format!("{number} {name}"));
     }
 
-    let node_in = |view| path_to(&tree(project, view), item)?.last().map(|node| (node.icon, node.label.clone()));
+    let node_in = |view| path_to(&tree(session, view), item)?.last().map(|node| (node.icon, node.label.clone()));
 
     View::ALL.into_iter().find_map(node_in).unwrap_or((icons::OBJECT, String::new()))
 }
@@ -369,6 +396,7 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
             View::Buildings => vec![device_tab(session, |_| true), space_tab(project.building_tree())],
             View::Topology => vec![device_tab(session, |_| true), line_tab(project, |_| true)],
             View::GroupAddresses => vec![net_tab(session, |_| true)],
+            View::Catalog => vec![catalog::product_tab(session, item)],
         },
 
         Item::Space(id) => {
@@ -424,7 +452,8 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
 
             tabs
         }
-        Item::Object(..) => Vec::new(),
+        Item::Manufacturer(_) | Item::CatalogSection(_) => vec![catalog::product_tab(session, item)],
+        Item::Object(..) | Item::Product(_) => Vec::new(),
     }
 }
 

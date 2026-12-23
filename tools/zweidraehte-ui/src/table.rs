@@ -101,6 +101,8 @@ pub struct Table<K> {
     reveal: bool,
     /// Whether to offer the switch that highlights changed cells.
     has_switch: bool,
+    /// What stands there while the table has no rows.
+    empty_note: Option<String>,
 
     /// The revision of the choices that are drawn, and the one the grid was
     /// last laid out anew for. They part when the user drags a column here,
@@ -140,6 +142,7 @@ impl<K: Clone + Eq + Hash> Table<K> {
             anchor: None,
             reveal: false,
             has_switch: false,
+            empty_note: None,
             followed: 0,
             laid_out: 0,
             menu_column: 0,
@@ -155,6 +158,12 @@ impl<K: Clone + Eq + Hash> Table<K> {
     /// Offer to highlight the cells that are changed.
     pub fn with_switch(mut self) -> Self {
         self.has_switch = true;
+        self
+    }
+
+    /// Say `note` while there is no row, where that takes explaining.
+    pub fn with_empty_note(mut self, note: impl Into<String>) -> Self {
+        self.empty_note = Some(note.into());
         self
     }
 
@@ -397,7 +406,8 @@ impl<K: Clone + Eq + Hash> Table<K> {
         let takes_several = on_row.is_some();
 
         if shown.is_empty() {
-            let text = if self.rows.is_empty() { texts().nothing_here } else { texts().no_row_matches };
+            let note = self.empty_note.as_deref().unwrap_or(texts().nothing_here);
+            let text = if self.rows.is_empty() { note } else { texts().no_row_matches };
             ui.centered_and_justified(|ui| ui.weak(text));
 
             self.shown = Some(shown);

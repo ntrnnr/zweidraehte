@@ -1,5 +1,6 @@
 //! Where the user is in a project, and the way back.
 
+use zweidraehte_ets_files::archive::PackageCatalogSelector;
 use zweidraehte_project::{GroupRange, NetId, ProjectDeviceId, SegmentRef, SpaceId};
 
 use crate::icons::{self, Icon};
@@ -13,16 +14,19 @@ pub enum View {
     Buildings,
     Topology,
     GroupAddresses,
+    /// The products that devices can be added of.
+    Catalog,
 }
 
 impl View {
-    pub const ALL: [Self; 3] = [Self::Buildings, Self::Topology, Self::GroupAddresses];
+    pub const ALL: [Self; 4] = [Self::Buildings, Self::Topology, Self::GroupAddresses, Self::Catalog];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Buildings => texts().buildings,
             Self::Topology => texts().topology,
             Self::GroupAddresses => texts().group_addresses,
+            Self::Catalog => texts().catalog,
         }
     }
 
@@ -31,6 +35,7 @@ impl View {
             Self::Buildings => icons::BUILDINGS,
             Self::Topology => icons::TOPOLOGY,
             Self::GroupAddresses => icons::GROUP_ADDRESSES,
+            Self::Catalog => icons::CATALOG,
         }
     }
 }
@@ -60,6 +65,11 @@ pub enum Item {
     /// A group object of a device. It is in tables only, and is no place to
     /// go to.
     Object(ProjectDeviceId, u16),
+    /// By its ID, as are the sections of the catalogue below it.
+    Manufacturer(String),
+    CatalogSection(String),
+    /// An entry of the catalogue. It is in tables only, too.
+    Product(PackageCatalogSelector),
 }
 
 /// What one pane shows.

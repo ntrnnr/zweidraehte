@@ -1180,8 +1180,8 @@ like in the properties at the right. Nothing can be programmed yet. `Ctrl+S`
 saves, `Ctrl+Z` and `Ctrl+Shift+Z` undo and redo.
 
 Each project is a tab with one or more panes. A pane shows the buildings, the
-topology or the group addresses as a tree, and beside it a table of what is in
-the selected item. A double click on a row, or `Enter`, goes to what the row
+topology, the group addresses or the catalog as a tree, and beside it a table of
+what is in the selected item. A double click on a row, or `Enter`, goes to what the row
 stands for. `Alt+Left` and `Alt+Right` go back and forward, as do the side
 buttons of a mouse.
 
@@ -1193,9 +1193,10 @@ with one of them, nothing is done and the message names that one. A row that the
 filter hides is no longer selected along with others. The properties are those
 of one row, and say so.
 
-The plus in the toolbar adds spaces, areas, lines, groups or group addresses,
-whichever go into what is selected in the tree. Any number of them can be added
-as one step. Each row of the dialog has a name and a count: "Lamp" three times
+The plus in the toolbar adds spaces, areas, lines, segments, devices, groups or
+group addresses, whichever go into what is selected in the tree. Where that is
+more than one kind, it opens a menu. Any number of them can be added as one
+step. Each row of the dialog has a name and a count: "Lamp" three times
 becomes "Lamp 1" to "Lamp 3", and "Lamp 08" counts on from there. The numbers
 fill the gaps, go behind the highest one, or start at one that is typed. A list
 shows what will be added. The identifier in the project file is made from the
@@ -1213,8 +1214,25 @@ group addresses or from all. `Delete` does so where there is only one.
 - An area or a line can be deleted once no device is on it.
 - A device is deleted after a question, since its keys and its programming
   record go with the next save. The coupler of a segment goes with the segment.
-- Devices, and segments with their couplers, cannot be added here yet. Use
-  `knxproj-tui` for that.
+
+The catalog has the products of the packages in the project's
+`.zweidraehte/packages`, by manufacturer and by the sections of their catalogs.
+"Import" copies `.knxprod` files there, and so does dropping them onto the
+window. That is not part of undo, and packages cannot be removed here. A product
+without an application program, or whose registration has ended, is listed but
+cannot be added.
+
+- Devices are added from a line, a segment or a room, where the dialog asks for
+  the product, or from the catalog by a double click, `Enter`, the plus, or by
+  dragging products onto a line, a segment or a room. The dialog has the line
+  and the room that the panes show, and both can be changed there.
+- A product goes only onto a line or segment of a medium that its hardware is
+  made for. Nothing is added until all products in the dialog have been read.
+- The first coupler on a line without one gets device address 0 when gaps are
+  filled.
+- A segment is added with its coupler, which gives it its medium. A coupler
+  whose product data does not say that it can connect a segment is not refused,
+  but there is a warning.
 
 The number of an area, a line or a segment and the medium of a line or a segment
 are among their properties.
@@ -1241,6 +1259,8 @@ from one pane to another. `Escape` ends it without a change.
   also those that have to follow because another object has both, and it is one
   step to undo together with the link.
 - A device goes into a room, or into none on "In no room".
+- A product of the catalog that goes onto a line, a segment or a room opens the
+  dialog that adds devices.
 - A space goes into another one, or on the root to the top of the building.
 - A selected row takes the others that are selected along. Several group
   addresses are linked with an object in the order the table shows them, so the

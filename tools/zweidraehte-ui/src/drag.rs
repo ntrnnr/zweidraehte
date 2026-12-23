@@ -1,5 +1,6 @@
 //! Dragging things onto others: a group address onto a group object or the
-//! other way round, a device into a room, and a room into another one.
+//! other way round, a device into a room, and a room into another one. A
+//! product becomes a device on the line or in the room it is dropped onto.
 //!
 //! [`drop_onto`] decides what a drop does, for the trees and the tables
 //! alike. Dragging a device to another line, or a group address to another
@@ -15,6 +16,7 @@ use crate::language::texts;
 use crate::navigation::{Item, View};
 use crate::properties::Change;
 use crate::security::assess;
+use crate::structure::{Addition, DevicePlace, devices_of};
 use crate::theme::Palette;
 use crate::widgets::show_beside_pointer;
 
@@ -28,12 +30,31 @@ pub struct Dragged {
     label: String,
 }
 
+/// What a drop asks for.
+pub enum Dropped {
+    Edit(Vec<(Item, Change)>),
+    /// The dialog asks for the rest.
+    Add(Addition),
+}
+
 /// What dropping one thing onto another would do.
 enum Outcome {
     Edit(Item, Change),
     /// It is linked with it already.
     IsLinked,
     Refused(String),
+}
+
+/// Where devices of the products `dragged` go when they are dropped onto
+/// `target`. `None` where that is no place for a device.
+fn add_onto(session: &Session, dragged: &[Item], target: &Item) -> Option<Addition> {
+    let devices = devices_of(session, dragged)?;
+
+    Some(Addition::Devices(match target {
+        Item::Segment(at) => DevicePlace { at: Some(*at), ..devices },
+        Item::Space(room) => DevicePlace { room: Some(room.clone()), ..devices },
+        _ => return None,
+    }))
 }
 
 /// What it means to drop `dragged` onto `target` in `view`: the edits to make,
@@ -134,11 +155,11 @@ fn link(session: &Session, net: &NetId, id: &ProjectDeviceId, number: u16) -> Ou
 }
 
 fn can_be_dragged(item: &Item) -> bool {
-    matches!(item, Item::Net(_) | Item::Object(..) | Item::Device(_) | Item::Space(_))
+    matches!(item, Item::Net(_) | Item::Object(..) | Item::Device(_) | Item::Space(_) | Item::Product(_))
 }
 
 /// Let the row of `item` be dragged, and others be dropped onto it. Returns
-/// the edits that a drop asks for. `along` is all that is dragged with the
+/// what a drop asks for. `along` is all that is dragged with the
 /// row, itself included, and `label` says what these are.
 pub fn handle_row(
     response: &Response,
@@ -147,7 +168,7 @@ pub fn handle_row(
     item: &Item,
     along: impl FnOnce() -> Vec<Item>,
     label: impl FnOnce(&[Item]) -> (Icon, String),
-) -> Option<Vec<(Item, Change)>> {
+) -> Option<Dropped> {
     let context = &response.ctx;
 
     if response.drag_started_by(PointerButton::Primary) && can_be_dragged(item) {
@@ -161,14 +182,18 @@ pub fn handle_row(
         return None;
     }
 
-    match drop_onto(session, view, &dragged.items, item) {
-        Some(Ok(edits)) => {
+    let outcome = match add_onto(session, &dragged.items, item) {
+        Some(addition) => Some(Ok(Dropped::Add(addition))),
+        None => drop_onto(session, view, &dragged.items, item).map(|edits| edits.map(Dropped::Edit)),
+    };
+    match outcome {
+        Some(Ok(dropped)) => {
             let palette = Palette::from_context(context);
             let painter = context.layer_painter(response.layer_id).with_clip_rect(response.interact_rect);
             let frame = Stroke::new(2.0, palette.accent);
             painter.rect_stroke(response.interact_rect, 2.0, frame, StrokeKind::Inside);
 
-            response.dnd_release_payload::<Dragged>().map(|_| edits)
+            response.dnd_release_payload::<Dragged>().map(|_| dropped)
         }
         Some(Err(reason)) => {
             context.set_cursor_icon(CursorIcon::NoDrop);

@@ -21,6 +21,7 @@ use zweidraehte_project::{
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
+use crate::catalog;
 use crate::contents::{
     addresses_of, device_node, linked_data_types, linked_nets, medium_label, name_or, place_of, priority_label,
     security_label, space_kind_label,
@@ -201,6 +202,11 @@ impl Properties {
     /// The sections to show a tab for.
     pub fn sections(&self) -> Vec<Section> {
         let has = |section| self.0.iter().any(|property| property.section == section);
+
+        // Of a product there is nothing to set, only things to know.
+        if has(Section::Information) && !Section::ALL.into_iter().any(|it| it != Section::Information && has(it)) {
+            return vec![Section::Information];
+        }
 
         Section::ALL.into_iter().filter(|section| !section.is_optional() || has(*section)).collect()
     }
@@ -399,12 +405,13 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
             let product = session.product_label(device);
             let serial = device.serial.map(|serial| format_serial(&serial)).unwrap_or_default();
 
+            let rooms = rooms(project).into_iter().map(|(name, room)| (name, Change::Room(room))).collect();
             let chosen =
                 if device.location.is_some() { place_of(project, device) } else { texts().in_no_room.to_owned() };
             let properties = new
                 .name(&device.labels, id.as_str())
                 .text(texts().address, TextField::Address, device.address.to_string(), "")
-                .choice(Settings, texts().room, rooms(project), chosen)
+                .choice(Settings, texts().room, rooms, chosen)
                 .shown(Settings, texts().medium, medium_label(device.medium))
                 .text(texts().serial_number, TextField::SerialNumber, serial, texts().not_known)
                 .shown(Settings, texts().left_out, if device.active { "" } else { texts().yes })
@@ -433,6 +440,8 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
         }
 
         Item::Object(device, number) => return object_properties(session, device, *number),
+        Item::Manufacturer(_) | Item::CatalogSection(_) => new,
+        Item::Product(selector) => return catalog::properties(session, selector),
     })
 }
 
@@ -544,18 +553,18 @@ fn object_properties(session: &Session, id: &ProjectDeviceId, number: u16) -> Op
 
 /// Every place a device can be put. An inner one is named with what it is
 /// in, since every floor may have a corridor.
-fn rooms(project: &AuthoredProject) -> Vec<(String, Change)> {
-    fn add(spaces: Vec<BuildingSpace>, outside: &str, rooms: &mut Vec<(String, Change)>) {
+pub fn rooms(project: &AuthoredProject) -> Vec<(String, Option<SpaceId>)> {
+    fn add(spaces: Vec<BuildingSpace>, outside: &str, rooms: &mut Vec<(String, Option<SpaceId>)>) {
         for space in spaces {
             let name = format!("{outside}{}", name_or(&space.labels, space.id.as_str()));
             let inside = format!("{name} / ");
 
-            rooms.push((name, Change::Room(Some(space.id))));
+            rooms.push((name, Some(space.id)));
             add(space.spaces, &inside, rooms);
         }
     }
 
-    let mut rooms = vec![(texts().in_no_room.to_owned(), Change::Room(None))];
+    let mut rooms = vec![(texts().in_no_room.to_owned(), None)];
     add(project.building_tree(), "", &mut rooms);
 
     rooms
@@ -853,6 +862,7 @@ fn edit_text(editor: &mut ProjectEditor, item: &Item, field: TextField, text: &s
     match item {
         Item::Project => editor.set_language(given.as_deref()),
         Item::SearchFolders | Item::NoSpace | Item::Unlinked | Item::Object(..) => Ok(()),
+        Item::Manufacturer(_) | Item::CatalogSection(_) | Item::Product(_) => Ok(()),
         Item::Space(_) => edit_space(editor, item, |space| relabel(&mut space.labels)),
 
         Item::Area(number) => editor.apply_topology(&TopologyAction::UpdateArea {

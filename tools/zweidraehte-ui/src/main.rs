@@ -9,6 +9,7 @@
 
 mod adding;
 mod app;
+mod catalog;
 mod columns;
 mod connection;
 mod contents;
@@ -27,6 +28,7 @@ mod logo;
 mod navigation;
 mod network;
 mod parameters;
+mod picker;
 mod properties;
 mod renumber;
 mod secrets;

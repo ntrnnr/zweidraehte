@@ -1,18 +1,17 @@
 //! Adding things to a project and deleting them.
 //!
 //! What can be done with an item is the same in the trees, in the tables and
-//! in the toolbar, so [`show_menu`] and [`addition`] decide it for all three.
-//!
-//! TODO: A device is added from the catalogue, and a segment comes with its
-//! coupler, which is a device as well. Both wait for a view of the catalogue.
+//! in the toolbar, so [`show_menu`] and [`additions`] decide it for all three.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{Button, Ui};
 use zweidraehte_editor::topology::TopologyAction;
 use zweidraehte_editor::{ProjectEditor, Session, error_message};
-use zweidraehte_project::{AuthoredProject, GroupRange, Net, NetId, ProjectDevice, SpaceId};
+use zweidraehte_ets_files::archive::PackageCatalogSelector;
+use zweidraehte_project::{AuthoredProject, GroupRange, Net, NetId, ProjectDevice, SegmentRef, SpaceId};
 
+use crate::catalog;
 use crate::contents::{label_of, label_of_all, linked_nets, name_or, range_of};
 use crate::dialog::{Question, Reason};
 use crate::icons;
@@ -35,6 +34,18 @@ pub enum Addition {
     MainGroup,
     MiddleGroup(u8),
     Net(GroupRange),
+    Devices(DevicePlace),
+    /// On a line, each with its coupler.
+    Segments(SegmentRef),
+}
+
+/// Where new devices go, and what they are, as far as that is said yet. The
+/// dialog asks for the rest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DevicePlace {
+    pub products: Vec<PackageCatalogSelector>,
+    pub at: Option<SegmentRef>,
+    pub room: Option<SpaceId>,
 }
 
 impl Addition {
@@ -46,14 +57,18 @@ impl Addition {
             Self::MainGroup => texts().add_main_group,
             Self::MiddleGroup(_) => texts().add_middle_group,
             Self::Net(_) => texts().add_group_address,
+            Self::Devices(_) => texts().add_devices,
+            Self::Segments(_) => texts().add_segments,
         }
     }
 
-    /// What it goes into, as the trees show it.
+    /// What it goes into, as the trees show it. The place of a device is chosen
+    /// in the dialog, so it is not said ahead of that.
     pub fn parent(&self) -> Item {
         match self {
             Self::Space(Some(space)) => Item::Space(space.clone()),
-            Self::Space(None) | Self::Area | Self::MainGroup => Item::Project,
+            Self::Space(None) | Self::Area | Self::MainGroup | Self::Devices(_) => Item::Project,
+            Self::Segments(line) => Item::Segment(*line),
             Self::Line(area) => Item::Area(*area),
             Self::MiddleGroup(main) => {
                 Item::Range(GroupRange::new(*main, None).expect("the number is that of a main group"))
@@ -74,27 +89,56 @@ pub enum Action {
 /// What there is to add at the end of `path`, which leads from a root to an
 /// item. Where nothing goes into the item itself it is what goes beside it,
 /// or beside what it is in.
-pub fn addition(view: View, path: &[Item]) -> Option<Addition> {
-    path.iter().rev().find_map(|item| {
-        Some(match (view, item) {
-            (View::Buildings, Item::Project) => Addition::Space(None),
-            (View::Buildings, Item::Space(id)) => Addition::Space(Some(id.clone())),
-            (View::Topology, Item::Project) => Addition::Area,
-            (View::Topology, Item::Area(number)) => Addition::Line(*number),
-            (View::GroupAddresses, Item::Project) => Addition::MainGroup,
-            (View::GroupAddresses, Item::Range(range)) if range.middle().is_none() => {
-                Addition::MiddleGroup(range.main())
-            }
-            (View::GroupAddresses, Item::Range(range)) => Addition::Net(*range),
-            _ => return None,
-        })
-    })
+///
+/// Of the catalogue it is the products among `items`, which are selected.
+pub fn additions(session: &Session, view: View, path: &[Item], items: &[Item]) -> Vec<Addition> {
+    if view == View::Catalog {
+        return devices_of(session, items).map(Addition::Devices).into_iter().collect();
+    }
+
+    let of_item = |item: &Item| match (view, item) {
+        (View::Buildings, Item::Project) => vec![Addition::Space(None)],
+        (View::Buildings, Item::Space(id)) => {
+            let devices = DevicePlace { room: Some(id.clone()), ..DevicePlace::default() };
+            vec![Addition::Devices(devices), Addition::Space(Some(id.clone()))]
+        }
+        (View::Buildings, Item::NoSpace) => vec![Addition::Devices(DevicePlace::default())],
+        (View::Topology, Item::Project) => vec![Addition::Area],
+        (View::Topology, Item::Area(number)) => vec![Addition::Line(*number)],
+        (View::Topology, Item::Segment(at)) => {
+            let devices = Addition::Devices(DevicePlace { at: Some(*at), ..DevicePlace::default() });
+            // A segment has no others below it.
+            if at.is_main() { vec![devices, Addition::Segments(*at)] } else { vec![devices] }
+        }
+        (View::GroupAddresses, Item::Project) => vec![Addition::MainGroup],
+        (View::GroupAddresses, Item::Range(range)) if range.middle().is_none() => {
+            vec![Addition::MiddleGroup(range.main())]
+        }
+        (View::GroupAddresses, Item::Range(range)) => vec![Addition::Net(*range)],
+        _ => Vec::new(),
+    };
+
+    path.iter().rev().map(of_item).find(|additions| !additions.is_empty()).unwrap_or_default()
+}
+
+/// Devices of the products `items`. `None` where one of them is no product, or
+/// is one that no device can be made of.
+pub fn devices_of(session: &Session, items: &[Item]) -> Option<DevicePlace> {
+    let product = |item: &Item| match item {
+        Item::Product(selector) => catalog::leaf(session, selector)?.instantiable.then(|| selector.clone()),
+        _ => None,
+    };
+    let products: Vec<_> = items.iter().map(product).collect::<Option<_>>()?;
+
+    (!products.is_empty()).then(|| DevicePlace { products, ..DevicePlace::default() })
 }
 
 pub fn can_be_deleted(item: &Item) -> bool {
     match item {
         Item::Space(_) | Item::Area(_) | Item::Segment(_) | Item::Range(_) | Item::Net(_) | Item::Device(_) => true,
         Item::Project | Item::SearchFolders | Item::NoSpace | Item::Unlinked | Item::Object(..) => false,
+        // TODO: Take a package out of the project that no device is made of.
+        Item::Manufacturer(_) | Item::CatalogSection(_) | Item::Product(_) => false,
     }
 }
 
@@ -137,10 +181,28 @@ pub fn obstacle_among(session: &Session, items: &[Item]) -> Option<String> {
 pub fn show_menu(ui: &mut Ui, session: &Session, view: View, path: &[Item], items: &[Item]) -> Option<Action> {
     let mut chosen = None;
 
-    if let Some(addition) = addition(view, path).filter(|_| items.len() == 1) {
+    // Several things have no place in common, but several products can be
+    // added at once.
+    let is_one_place = items.len() == 1 || view == View::Catalog;
+    let additions = if is_one_place { additions(session, view, path, items) } else { Vec::new() };
+    let has_additions = !additions.is_empty();
+    for addition in additions {
         if ui.button(format!("{}  {}", icons::ADD, addition.label())).clicked() {
             chosen = Some(Action::Add(addition));
         }
+    }
+
+    if view == View::Catalog {
+        if !has_additions {
+            ui.add_enabled(false, Button::new(format!("{}  {}", icons::ADD, texts().add_devices)));
+        }
+        if chosen.is_some() {
+            ui.close();
+        }
+
+        return chosen;
+    }
+    if has_additions {
         ui.separator();
     }
 
@@ -331,9 +393,7 @@ fn delete_one(editor: &mut ProjectEditor, item: &Item, label: &str) -> Result<()
             None => return Err(texts().is_gone.to_owned()),
         },
         Item::Device(id) => editor.apply_topology(&TopologyAction::RemoveDevice(id.clone())),
-        Item::Project | Item::SearchFolders | Item::NoSpace | Item::Unlinked | Item::Object(..) => {
-            return Err(texts().is_gone.to_owned());
-        }
+        _ => return Err(texts().is_gone.to_owned()),
     }
     .map_err(|error| error_message(&error))
 }

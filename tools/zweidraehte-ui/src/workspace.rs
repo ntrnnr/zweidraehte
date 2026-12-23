@@ -5,7 +5,6 @@
 //! devices and group addresses, or two lines, can be seen together.
 
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(test)]
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -18,13 +17,14 @@ use eframe::egui::{
 use rfd::AsyncFileDialog;
 use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::{DeviceLoad, ProjectEditor, Session, error_message};
-use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId};
+use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId, SegmentRef};
 
 use crate::adding::AddForm;
+use crate::catalog::import_report;
 use crate::connection::Interfaces;
-use crate::contents::{self, Content, Entry, Tab, linked_nets};
+use crate::contents::{self, Content, Entry, Tab, linked_nets, segments};
 use crate::dialog::{Question, ask};
-use crate::drag;
+use crate::drag::{self, Dropped};
 use crate::expert::{self, PlanView, ShowOctets};
 use crate::files::FilePicker;
 use crate::home::project_name;
@@ -43,7 +43,7 @@ use crate::structure::{self, Action, Addition};
 use crate::table::RowAction;
 use crate::theme::{Palette, bold_family, strong};
 use crate::tree::{Node, TreeState, path_to};
-use crate::widgets::{BAR_HEIGHT, ROUND_BUTTON, bar, icon_button, message_bar, round_button, tab_button};
+use crate::widgets::{BAR_HEIGHT, ROUND_BUTTON, bar, icon_button, message_bar, name_button, round_button, tab_button};
 
 // ================================================================================
 // One pane
@@ -64,15 +64,14 @@ struct Pane {
 
 impl Pane {
     fn new(session: &Session, view: View) -> Self {
-        let project = session.editor().project();
         let place = Place::start(view);
-        let nodes = contents::tree(project, view);
+        let nodes = contents::tree(session, view);
 
         // Every view starts with its root open and one level more, which is
         // enough to see how the project is laid out. What a search folder
         // has found can be long, and is in the table as well.
         let mut tree = TreeState::default();
-        for root in View::ALL.into_iter().flat_map(|view| contents::tree(project, view)) {
+        for root in View::ALL.into_iter().flat_map(|view| contents::tree(session, view)) {
             for node in &root.children {
                 tree.set_open(node.key.clone(), root.key == Item::Project);
             }
@@ -91,7 +90,7 @@ impl Pane {
 
     fn go_to(&mut self, session: &Session, place: Place) {
         if self.place.view != place.view {
-            self.nodes = contents::tree(session.editor().project(), place.view);
+            self.nodes = contents::tree(session, place.view);
         }
 
         // From one line to the next, stay on the tab for the devices.
@@ -107,7 +106,7 @@ impl Pane {
     /// there, or else in the closest thing it was in.
     fn refresh(&mut self, session: &Session) {
         let above = self.path();
-        self.nodes = contents::tree(session.editor().project(), self.place.view);
+        self.nodes = contents::tree(session, self.place.view);
 
         if path_to(&self.nodes, &self.place.item).is_none() {
             let left =
@@ -207,8 +206,10 @@ impl Pane {
         nodes.into_iter().map(|node| (node.icon, node.label.clone(), node.key.clone())).collect()
     }
 
-    fn addition(&self) -> Option<Addition> {
-        structure::addition(self.place.view, &items_to(&self.nodes, &self.place.item))
+    fn additions(&self, session: &Session) -> Vec<Addition> {
+        let path = items_to(&self.nodes, &self.place.item);
+
+        structure::additions(session, self.place.view, &path, &stand_for(&self.selection()))
     }
 }
 
@@ -240,8 +241,19 @@ enum PaneAction {
     Change(Action),
     /// What was dropped onto something asks for this.
     Edit(Vec<(Item, Change)>),
+    /// Ask for product files to import.
+    Import,
     Split(Direction),
     Close,
+}
+
+impl From<Dropped> for PaneAction {
+    fn from(dropped: Dropped) -> Self {
+        match dropped {
+            Dropped::Edit(edits) => Self::Edit(edits),
+            Dropped::Add(addition) => Self::Change(Action::Add(addition)),
+        }
+    }
 }
 
 /// What the user is asked before anything else can be done.
@@ -343,6 +355,9 @@ pub struct Workspace {
     /// Those of the item that the properties are about.
     keys: StoredKeys,
     keyrings: FilePicker<KeyringUse>,
+    products: FilePicker<()>,
+    /// The line that devices were last added to.
+    last_line: Option<SegmentRef>,
 
     /// What came of the last edit or save, until it is dismissed or the next
     /// one is made.
@@ -372,6 +387,7 @@ impl Workspace {
         session.settings_mut().language = Some(language().product_tag().to_owned());
         session.load_product_labels();
         session.load_datapoint_types();
+        session.load_catalog();
         let project = session.editor().project();
 
         // A project without rooms has nothing to show under buildings yet.
@@ -397,6 +413,8 @@ impl Workspace {
             form: Form::default(),
             keys: StoredKeys::default(),
             keyrings: FilePicker::default(),
+            products: FilePicker::default(),
+            last_line: None,
             message: None,
             dialog: None,
             is_changed_outside: false,
@@ -433,12 +451,22 @@ impl Workspace {
         self.look_for_outside_edits(ui);
         // Another question may have come up while the file was chosen.
         if self.dialog.is_none()
-            && let Some((does, file)) = self.keyrings.take()
+            && let Some((does, files)) = self.keyrings.take()
+            && let Some(file) = files.into_iter().next()
         {
             self.dialog = Some(Dialog::Keyring(KeyringForm::new(file, does)));
         }
+        if let Some(((), files)) = self.products.take() {
+            self.import_products(files);
+        }
         self.session.editor_mut().poll_status();
         let has_news = self.session.poll_products();
+
+        let imports = self.session.take_imports();
+        if !imports.is_empty() {
+            let (report, has_failed) = import_report(&imports);
+            self.message = Some(if has_failed { Message::Problem(report) } else { Message::Notice(report) });
+        }
 
         if self.session.is_loading_products() {
             ui.ctx().request_repaint_after(PRODUCT_POLL);
@@ -780,7 +808,10 @@ impl Workspace {
         }
 
         match action {
-            Action::Add(addition) => self.dialog = Some(Dialog::Add(pane, AddForm::new(&self.session, addition))),
+            Action::Add(addition) => {
+                let addition = self.with_place(addition);
+                self.dialog = Some(Dialog::Add(pane, AddForm::new(&self.session, addition)));
+            }
             Action::Delete(items) => {
                 if let Some(obstacle) = structure::obstacle_among(&self.session, &items) {
                     self.message = Some(Message::Problem(obstacle));
@@ -797,6 +828,50 @@ impl Workspace {
                 self.edit_all(edits.collect(), None);
             }
         }
+    }
+
+    /// Where devices go that were asked for without saying so: to the line that
+    /// a pane shows, or else where the last ones went. A room is only filled in
+    /// where a pane shows one.
+    fn with_place(&self, mut addition: Addition) -> Addition {
+        let Addition::Devices(devices) = &mut addition else { return addition };
+        let project = self.session.editor().project();
+
+        let others = self.layout.panes().into_iter().filter(|pane| *pane != self.focused);
+        let paths: Vec<_> = std::iter::once(self.focused)
+            .chain(others)
+            .map(|pane| &self.panes[&pane])
+            .map(|pane| (pane.place.view, items_to(&pane.nodes, &pane.place.item)))
+            .collect();
+
+        if devices.at.is_none() {
+            let line_of = |item: &Item| if let Item::Segment(at) = item { Some(*at) } else { None };
+            let shown = paths.iter().find_map(|(_, path)| path.iter().rev().find_map(line_of));
+            let first = || segments(project).first().map(|(_, at)| *at);
+
+            devices.at = shown.or(self.last_line).filter(|at| project.segment(*at).is_some()).or_else(first);
+        }
+        if devices.room.is_none() && !devices.products.is_empty() {
+            let room_of = |item: &Item| if let Item::Space(room) = item { Some(room.clone()) } else { None };
+            devices.room = paths.iter().find_map(|(_, path)| path.iter().rev().find_map(room_of));
+        }
+
+        addition
+    }
+
+    fn pick_products(&mut self, ui: &Ui) {
+        let dialog = AsyncFileDialog::new()
+            .set_title(texts().import_products)
+            .add_filter(texts().product_files, &["knxprod"])
+            .pick_files();
+
+        self.products.show_for_several(ui.ctx(), (), dialog);
+    }
+
+    /// Copy the packages in `files` into the project directory. That is no edit
+    /// of the project, so it is not undone.
+    pub fn import_products(&mut self, files: Vec<PathBuf>) {
+        self.session.import_packages(files);
     }
 
     fn delete(&mut self, items: &[Item]) {
@@ -819,7 +894,7 @@ impl Workspace {
     fn show_dialog(&mut self, ui: &mut Ui) {
         match self.dialog.take() {
             Some(Dialog::Add(pane, mut form)) => {
-                let answer = form.show(ui, self.session.datapoint_types());
+                let answer = form.show(ui, &mut self.session);
                 if answer == Some(false) {
                     return;
                 }
@@ -828,9 +903,16 @@ impl Workspace {
                     && let Some(item) = form.apply(&mut self.session)
                 {
                     self.message = None;
+                    self.last_line = form.line().or(self.last_line);
                     self.refresh(ui);
 
+                    // Whoever adds from the catalogue may go on with that.
                     let view = self.panes[&pane].place.view;
+                    if view == View::Catalog {
+                        let done = self.session.editor().undo_label().map(str::to_owned);
+                        self.message = done.map(Message::Notice);
+                        return;
+                    }
                     return self.go_to(pane, Place { view, item });
                 }
 
@@ -969,7 +1051,7 @@ impl Workspace {
 
     /// Whether what was visited is still in the project.
     fn is_there(&self, place: &Place) -> bool {
-        path_to(&contents::tree(self.session.editor().project(), place.view), &place.item).is_some()
+        path_to(&contents::tree(&self.session, place.view), &place.item).is_some()
     }
 
     /// Go to `item` in the pane itself if its view has it, else in the first
@@ -986,6 +1068,8 @@ impl Workspace {
                 let Some(net) = net else { return };
                 Item::Net(net.id.clone())
             }
+            // It is in the table alone, and there is nothing in it.
+            Item::Product(_) => return,
             item => item,
         };
 
@@ -1000,6 +1084,7 @@ impl Workspace {
         let view = match item {
             Item::Range(_) | Item::Net(_) | Item::Unlinked => View::GroupAddresses,
             Item::Space(_) | Item::NoSpace => View::Buildings,
+            Item::Manufacturer(_) | Item::CatalogSection(_) | Item::Product(_) => View::Catalog,
             // The search folders are in whichever view they were opened from.
             Item::Project
             | Item::SearchFolders
@@ -1158,7 +1243,7 @@ impl Workspace {
     /// Delete and add, from the right, for what is selected.
     fn show_change_buttons(&mut self, ui: &mut Ui) {
         let pane = &self.panes[&self.focused];
-        let (deletion, addition) = (pane.deletion(self.session.editor().project()), pane.addition());
+        let (deletion, additions) = (pane.deletion(self.session.editor().project()), pane.additions(&self.session));
 
         let (icon, name) = match &deletion {
             Some(Action::Unlink(..)) => (icons::UNLINK, texts().unlink),
@@ -1170,10 +1255,30 @@ impl Workspace {
             self.change(self.focused, deletion);
         }
 
-        let name = addition.as_ref().map_or(texts().add, Addition::label);
-        if icon_button(ui, addition.is_some(), icons::ADD, name).clicked()
-            && let Some(addition) = addition
-        {
+        let chosen = match additions.as_slice() {
+            [] | [_] => {
+                let name = additions.first().map_or(texts().add, Addition::label);
+                let is_clicked = icon_button(ui, !additions.is_empty(), icons::ADD, name).clicked();
+
+                additions.first().filter(|_| is_clicked)
+            }
+            several => {
+                let button = MenuButton::from_button(Button::new(icons::ADD));
+                let (response, shown) = button.ui(ui, |ui| {
+                    let is_clicked = |addition: &&Addition| ui.button(addition.label()).clicked();
+                    let clicked = several.iter().filter(is_clicked).last();
+                    if clicked.is_some() {
+                        ui.close();
+                    }
+
+                    clicked
+                });
+                name_button(response, texts().add);
+
+                shown.and_then(|shown| shown.inner)
+            }
+        };
+        if let Some(addition) = chosen.cloned() {
             self.change(self.focused, Action::Add(addition));
         }
     }
@@ -1317,7 +1422,11 @@ impl Workspace {
 
         // An item without the chosen section shows another one, and the chosen
         // one is back with the next item that has it.
-        let section = if sections.contains(&self.section) { self.section } else { Section::Settings };
+        let section = if sections.contains(&self.section) {
+            self.section
+        } else {
+            sections.first().copied().unwrap_or(Section::Settings)
+        };
         self.show_sections(ui, &sections, section);
 
         let requests = Frame::new()
@@ -1482,6 +1591,7 @@ impl Workspace {
                 }
             }
             Some((pane, PaneAction::Change(action))) => self.change(pane, action),
+            Some((_, PaneAction::Import)) => self.pick_products(ui),
             Some((_, PaneAction::Edit(edits))) => {
                 if self.finish_typing() {
                     self.edit_all(edits, None);
@@ -1513,7 +1623,7 @@ impl Workspace {
                 let dropped = drag::handle_row(response, &self.session, view, &node.key, along, label);
                 let from_menu = row_menu(response, &self.session, view, &pane.nodes, &node.key, along);
 
-                asked = asked.take().or(dropped.map(PaneAction::Edit)).or(from_menu);
+                asked = asked.take().or(dropped.map(PaneAction::from)).or(from_menu);
             });
 
             asked.or(selected.map(PaneAction::Select)).or(switched.map(PaneAction::Switch))
@@ -1644,8 +1754,13 @@ fn object_menu(
     asked.map(PaneAction::Change)
 }
 
-fn open_row(action: RowAction<'_, Entry>) -> Option<PaneAction> {
+/// There is nothing to see in a product, but devices to make of it.
+fn open_row(session: &Session, action: RowAction<'_, Entry>) -> Option<PaneAction> {
     match action {
+        RowAction::Open(Entry { item: item @ Item::Product(_), .. }) => {
+            let devices = structure::devices_of(session, std::slice::from_ref(item))?;
+            Some(PaneAction::Change(Action::Add(Addition::Devices(devices))))
+        }
         RowAction::Open(entry) => Some(PaneAction::Open(entry.item.clone())),
         RowAction::Select(_) => None,
     }
@@ -1720,10 +1835,19 @@ fn show_tabs(ui: &mut Ui, session: &Session, pane: &mut Pane, size: Vec2, has_ot
                     return asked;
                 }
             };
-            bar(ui, palette.panel, |ui| table.show_bar(ui, &title));
-
             let view = pane.place.view;
             let mut asked = None;
+            bar(ui, palette.panel, |ui| {
+                ui.with_layout(Arrangement::right_to_left(Align::Center), |ui| {
+                    let import = format!("{}  {}", icons::IMPORT, texts().import);
+                    if view == View::Catalog && ui.button(import).on_hover_text(texts().import_products).clicked() {
+                        asked = Some(PaneAction::Import);
+                    }
+
+                    table.show_bar(ui, &title);
+                });
+            });
+
             let opened = table
                 .show_with(ui, |response, entry, about| {
                     let item = entry.stands_for();
@@ -1738,9 +1862,9 @@ fn show_tabs(ui: &mut Ui, session: &Session, pane: &mut Pane, size: Vec2, has_ot
                         row_menu(response, session, view, &pane.nodes, &item, along)
                     };
 
-                    asked = asked.take().or(dropped.map(PaneAction::Edit)).or(from_menu);
+                    asked = asked.take().or(dropped.map(PaneAction::from)).or(from_menu);
                 })
-                .and_then(open_row);
+                .and_then(|action| open_row(session, action));
 
             asked.or(opened)
         })

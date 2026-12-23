@@ -274,6 +274,35 @@ pub struct Texts {
     pub is_segment_coupler: &'static str,
     pub is_gone: &'static str,
 
+    // The catalog
+    pub catalog: &'static str,
+    pub products: &'static str,
+    pub package: &'static str,
+    pub registration: &'static str,
+    pub certified: &'static str,
+    pub registered: &'static str,
+    pub not_registered: &'static str,
+    pub ended: &'static str,
+    pub no: &'static str,
+    pub cannot_be_added: &'static str,
+    pub no_application: &'static str,
+    pub registration_ended: &'static str,
+    pub import_products: &'static str,
+    pub product_files: &'static str,
+    pub open_project_first: &'static str,
+    pub reading_catalog: &'static str,
+    pub catalog_is_empty: &'static str,
+    pub signatures_do_not_match: &'static str,
+    pub add_devices: &'static str,
+    pub add_segments: &'static str,
+    pub choose_product: &'static str,
+    pub search_product: &'static str,
+    pub no_products: &'static str,
+    pub no_couplers: &'static str,
+    pub no_line_yet: &'static str,
+    pub reading_product: &'static str,
+    pub may_not_couple: &'static str,
+
     // Data types and dragging
     pub search_data_type: &'static str,
     pub of_linked_objects: &'static str,
@@ -414,6 +443,16 @@ pub struct Texts {
     pub decimal_point: &'static str,
 
     // With something in them
+    pub catalog_not_read: fn(&str) -> String,
+    /// How many, and the name of the file.
+    pub imported_products: fn(usize, &str) -> String,
+    pub imported_before: fn(usize, &str) -> String,
+    pub not_imported: fn(&str, &str) -> String,
+    /// The product, its media, and that of the line it is to go onto.
+    pub made_for: fn(&str, &str, &str) -> String,
+    pub not_for_segments: fn(&str) -> String,
+    /// The address of the coupler, and its name.
+    pub with_coupler: fn(&str, &str) -> String,
     pub show_named: fn(&str) -> String,
     pub hide_named: fn(&str) -> String,
     pub hidden_named: fn(&str) -> String,

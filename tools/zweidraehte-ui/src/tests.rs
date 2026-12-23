@@ -38,6 +38,8 @@ use crate::secrets::KeyringUse;
 use crate::settings::{expert_mode, set_expert_mode};
 use crate::theme::{COLOURS, DEFAULT_COLOUR, Palette, install};
 
+mod catalog;
+
 /// Two rooms on one floor, two lines, and nets of which one is secured.
 const HOUSE: &str = r#"
 group_range 1 "Lights"
@@ -368,13 +370,20 @@ fn panes_split_again_and_again_and_close() {
     }
     assert_eq!(open_panes(&harness), 4);
 
-    // The first split brought the view that was missing. With every view on
-    // screen, the second one shows the same place twice.
-    assert_eq!(harness.query_all_by_role_and_label(Role::Button, "View: Topology").count(), 2);
+    // Each split brought a view that was missing.
+    for view in ["Buildings", "Group addresses", "Topology", "Catalog"] {
+        harness.get_by_role_and_label(Role::Button, &format!("View: {view}"));
+    }
 
-    harness.get_all_by_role_and_label(Role::Button, "Close pane").next().expect("there are four").click();
+    // With every view on screen, the next one shows the same place twice.
+    harness.get_all_by_role_and_label(Role::Button, "Split pane below").next().expect("every pane has it").click();
     harness.run();
-    assert_eq!(open_panes(&harness), 3);
+    assert_eq!(open_panes(&harness), 5);
+    assert_eq!(harness.query_all_by_label_contains("View: ").count(), 5);
+
+    harness.get_all_by_role_and_label(Role::Button, "Close pane").next().expect("there are five").click();
+    harness.run();
+    assert_eq!(open_panes(&harness), 4);
 
     harness.get_by_label_contains("Split view").click();
     harness.run();
@@ -548,6 +557,8 @@ fn what_is_added_goes_where_it_belongs_and_is_shown() {
 
     // The dialog is ready for the name, and Enter adds.
     select(&mut harness, "Ground floor");
+    // A device could go there as well, so the button has a menu.
+    press(&mut harness, "Add");
     press(&mut harness, "Add rooms or other spaces");
     name_it(&mut harness, "Küche 2");
     harness.key_press(Key::Enter);
