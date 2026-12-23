@@ -274,6 +274,11 @@ pub struct Texts {
     pub go_on_unsecured: &'static str,
     pub currently: &'static str,
 
+    // Finding parameters
+    pub find_parameters: &'static str,
+    pub nothing_found: &'static str,
+    pub whole_tree: &'static str,
+
     // The expert mode
     pub expert_mode: &'static str,
     pub expert_help: &'static str,

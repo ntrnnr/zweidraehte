@@ -1496,6 +1496,39 @@ fn a_filter_is_typed_letter_by_letter() {
     assert_eq!(drawn_rows(&harness), 4, "one device and three group addresses");
 }
 
+#[test]
+fn a_parameter_is_found_by_its_name() {
+    let project = house(0);
+    let mut harness = dimmer_parameters(&project);
+    change_both_pages(&mut harness);
+    select(&mut harness, "First");
+
+    let search = |harness: &mut Harness<'_, App>, text: &str| {
+        harness.get_by_role_and_label(Role::TextInput, "Find parameters").focus();
+        harness.run();
+        // Letter by letter, as the field must not lose the focus on the way.
+        for letter in text.chars() {
+            harness.event(egui::Event::Text(letter.into()));
+            harness.run();
+        }
+    };
+
+    // It is on the other page, which is shown.
+    search(&mut harness, "curve");
+    assert!(is_selected(&harness, "Second"));
+    assert!(!has_tree_item(&harness, "First"));
+
+    // The way back keeps the page.
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(has_tree_item(&harness, "First"));
+    assert!(is_selected(&harness, "Second"));
+
+    search(&mut harness, "dishwasher");
+    harness.get_by_label("Nothing found");
+    assert!(!has_tree_item(&harness, "Second"));
+}
+
 fn room_of(harness: &mut Harness<'_, App>, device: &str) -> Option<String> {
     let project = harness.state_mut().editor_mut().project();
 

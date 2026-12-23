@@ -1249,6 +1249,10 @@ product is loaded for them when the device is first shown.
   resets it. On a page it resets everything on that page and the pages in it.
   "Default values" resets the page in sight or the whole device.
   Each of these is one step to undo.
+- The field above the pages finds parameters by their names and those of their
+  pages: every word has to be in one of them. The tree then has only the pages
+  with something in them and how many, and the parameters have a frame. `Escape`
+  brings the whole tree back.
 - A number or a text is entered when its field is
   left or with `Enter`; `Escape` drops what was typed.
 - The texts of a product come in the language of the project. Where the project

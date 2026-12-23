@@ -12,8 +12,8 @@ use eframe::egui::containers::menu::{MenuButton, menu_style};
 use eframe::egui::epaint::RectShape;
 use eframe::egui::{
     Align, Button, CentralPanel, ColorImage, ComboBox, Frame, Grid, Key, Label, Layout, Margin, Panel, Popup,
-    PopupAnchor, PopupKind, RichText, ScrollArea, SetOpenCommand, Shape, TextEdit, TextWrapMode, TextureHandle,
-    TextureOptions, Ui, Widget, WidgetInfo, accesskit, vec2,
+    PopupAnchor, PopupKind, Rect, RichText, ScrollArea, SetOpenCommand, Shape, StrokeKind, TextEdit, TextWrapMode,
+    TextureHandle, TextureOptions, Ui, Widget, WidgetInfo, accesskit, vec2,
 };
 use image::ImageReader;
 use zweidraehte_editor::{DeviceLoad, ProductEditor, Session};
@@ -65,16 +65,46 @@ pub struct ParameterView {
     tree: TreeState<String>,
     page: Option<String>,
     content: Vec<ContentItem>,
-    /// The parameters of each page that are not at their default and can be
-    /// reset. It takes a look at every page, so it waits until it is needed.
-    changed: Option<HashMap<String, Vec<String>>>,
+    /// It takes a look at every page, so it waits until it is needed.
+    pages: Option<Pages>,
     /// Whether the nodes have their marks.
     is_marked: bool,
+    search: Search,
 
     typed: Option<Typed>,
     /// The pictures of the product seen so far; `None` for one that cannot
     /// be drawn.
     pictures: HashMap<String, Option<TextureHandle>>,
+}
+
+/// What is on the pages of a device, by the key of the page.
+struct Pages {
+    /// The parameters that are not at their default and can be reset.
+    changed: HashMap<String, Vec<String>>,
+    /// All of them with their names, which are in lower case.
+    names: HashMap<String, Vec<(String, String)>>,
+}
+
+/// A search for parameters by their names and those of their pages.
+#[derive(Default)]
+struct Search {
+    text: String,
+    /// `None` where the text or the pages changed since.
+    found: Option<Found>,
+    /// Which nodes are open among those found.
+    tree: TreeState<String>,
+    /// Whether to scroll to the first parameter found on the page.
+    reveals: bool,
+    /// Where that parameter was drawn.
+    first_at: Option<Rect>,
+}
+
+/// The pages with something that was searched for and what they are in, and
+/// the parameters.
+#[derive(Default)]
+struct Found {
+    nodes: Vec<Node<String>>,
+    parameters: HashSet<String>,
 }
 
 const TREE_WIDTH: f32 = 230.0;
@@ -97,8 +127,9 @@ impl ParameterView {
             tree: TreeState::default(),
             page: None,
             content: Vec::new(),
-            changed: None,
+            pages: None,
             is_marked: false,
+            search: Search::default(),
             typed: None,
             pictures: HashMap::new(),
         };
@@ -124,6 +155,7 @@ impl ParameterView {
 
         self.typed = other.typed;
         self.pictures = other.pictures;
+        self.search = Search { found: None, ..other.search };
 
         let Some(product) = session.editor().device(&self.device) else { return };
         if self.nodes.is_empty() || other.nodes.is_empty() {
@@ -163,12 +195,23 @@ impl ParameterView {
     // What differs from the defaults
     // ================================================================================
 
-    fn changed(&mut self, product: &ProductEditor) -> &HashMap<String, Vec<String>> {
-        self.changed.get_or_insert_with(|| {
+    fn pages(&mut self, product: &ProductEditor) -> &Pages {
+        self.pages.get_or_insert_with(|| {
             let mut form = FormPresentation::new(&product.view().device);
+            let mut pages = Pages { changed: HashMap::new(), names: HashMap::new() };
 
-            self.kinds.iter().map(|(page, kind)| (page.clone(), changed_in(&form.page(kind)))).collect()
+            for (page, kind) in &self.kinds {
+                let content = form.page(kind);
+                pages.changed.insert(page.clone(), changed_in(&content));
+                pages.names.insert(page.clone(), names_in(&content));
+            }
+
+            pages
         })
+    }
+
+    fn changed(&mut self, product: &ProductEditor) -> &HashMap<String, Vec<String>> {
+        &self.pages(product).changed
     }
 
     /// The changed parameters of `node` and everything in it, in the order of
@@ -218,6 +261,8 @@ impl ParameterView {
             mark(&mut nodes, &HashMap::new());
         }
         self.nodes = nodes;
+        // What was found has the marks as well.
+        self.search.found = None;
     }
 
     fn reset(&mut self, ids: Vec<String>, name: &str) -> ParameterAction {
@@ -225,6 +270,77 @@ impl ParameterView {
         self.typed.take_if(|typed| ids.contains(&typed.id));
 
         ParameterAction::Edit(Ok(Change::ResetParameters { ids, name: clean(name) }))
+    }
+
+    // ================================================================================
+    // Finding parameters
+    // ================================================================================
+
+    /// Look for the text that was typed. Every word has to be in the name of
+    /// the parameter, or in the names of the pages it is on.
+    fn find(&mut self, product: &ProductEditor) {
+        let text = self.search.text.to_lowercase();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.is_empty() {
+            self.search.found = None;
+            return;
+        }
+        if self.search.found.is_some() {
+            return;
+        }
+
+        let nodes = std::mem::take(&mut self.nodes);
+        let mut found = Found::default();
+        let names = &self.pages(product).names;
+        found.nodes = nodes.iter().filter_map(|node| find_in(node, "", &words, names, &mut found.parameters)).collect();
+        self.nodes = nodes;
+
+        self.search.found = Some(found);
+    }
+
+    /// After typing: open what was found, and go to the first page with a
+    /// parameter that was, unless this is one.
+    fn follow_search(&mut self, product: &ProductEditor) {
+        fn pages_of<'a>(nodes: &'a [Node<String>], pages: &mut Vec<&'a Node<String>>) {
+            for node in nodes {
+                pages.push(node);
+                pages_of(&node.children, pages);
+            }
+        }
+
+        self.search.reveals = true;
+        self.find(product);
+
+        let Some(found) = &self.search.found else {
+            // Back to the whole tree, with the page in sight.
+            if let Some(page) = self.page.clone() {
+                self.tree.reveal(&self.nodes, &page);
+            }
+            return;
+        };
+        let mut nodes = Vec::new();
+        pages_of(&found.nodes, &mut nodes);
+
+        let names = self.pages.as_ref().map(|pages| &pages.names);
+        let has_parameter = |page: &String| {
+            let on_page = names.and_then(|names| names.get(page)).into_iter().flatten();
+            on_page.into_iter().any(|(id, _)| found.parameters.contains(id))
+        };
+
+        for node in nodes.iter().filter(|node| node.count.is_some()) {
+            self.search.tree.set_open(node.key.clone(), true);
+        }
+
+        // Where only pages were found, any of them will do.
+        let is_wanted = |node: &&Node<String>| {
+            if found.parameters.is_empty() { node.children.is_empty() } else { has_parameter(&node.key) }
+        };
+        let is_here = nodes.iter().copied().filter(is_wanted).any(|node| Some(&node.key) == self.page.as_ref());
+        let first = nodes.iter().copied().find(is_wanted);
+        let page = first.and_then(|node| self.first_page(node));
+        if let Some(page) = page.filter(|_| !is_here) {
+            self.go_to(product, page);
+        }
     }
 
     pub fn is_typing(&self) -> bool {
@@ -323,6 +439,8 @@ impl ParameterView {
         if let Some(chosen) = chosen {
             actions.extend(self.take().map(ParameterAction::Edit));
             self.tree.set_open(chosen.clone(), true);
+            self.search.tree.set_open(chosen.clone(), true);
+            self.search.reveals = true;
 
             let node = find_node(&self.nodes, &chosen);
             if let Some(page) = node.and_then(|node| self.first_page(node)) {
@@ -342,6 +460,15 @@ impl ParameterView {
                         ui.push_id(index, |ui| self.show_item(ui, product, item, &mut actions));
                     }
                     self.content = content;
+
+                    // The page scrolls, and not whatever the parameter is in: a
+                    // table scrolls sideways, and would keep the wish to
+                    // itself.
+                    let first_at = self.search.first_at.take();
+                    if let Some(area) = first_at.filter(|_| self.search.reveals) {
+                        ui.scroll_to_rect(area, None);
+                    }
+                    self.search.reveals = false;
                 });
             });
         });
@@ -356,22 +483,61 @@ impl ParameterView {
         page: &String,
         actions: &mut Vec<ParameterAction>,
     ) -> Option<String> {
+        Frame::new().inner_margin(Margin::symmetric(6, 4)).show(ui, |ui| self.show_search(ui, product));
+        self.find(product);
+
         // The menu needs the rest of the view, so the tree is taken out.
         let nodes = std::mem::take(&mut self.nodes);
-        let mut tree = std::mem::take(&mut self.tree);
+        let found = self.search.found.take();
+        let is_searching = found.is_some();
+        let mut tree = std::mem::take(if is_searching { &mut self.search.tree } else { &mut self.tree });
+        let shown = found.as_ref().map_or(&nodes, |found| &found.nodes);
 
-        let chosen = tree.show_with(ui, &nodes, page, |response, node| {
+        if shown.is_empty() {
+            ui.weak(texts().nothing_found);
+        }
+
+        let chosen = tree.show_with(ui, shown, page, |response, node| {
             response.context_menu(|ui| {
-                let ids = self.changed_below(product, node);
+                // All of the node, not only what was found in it.
+                let ids = self.changed_below(product, find_node(&nodes, &node.key).unwrap_or(node));
                 if reset_button(ui, (texts().reset_page)(ids.len()), !ids.is_empty()) {
                     actions.push(self.reset(ids, &node.label));
                 }
             });
         });
+        *if is_searching { &mut self.search.tree } else { &mut self.tree } = tree;
+        self.search.found = found;
         self.nodes = nodes;
-        self.tree = tree;
 
         chosen
+    }
+
+    fn show_search(&mut self, ui: &mut Ui, product: &ProductEditor) {
+        // One line of the panel, or the tree would have no room below.
+        let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+
+        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+            let is_searching = !self.search.text.is_empty();
+            let is_cleared = is_searching && ui.button(icons::CLOSE).on_hover_text(texts().whole_tree).clicked();
+
+            let hint = format!("{} {}", icons::SEARCH, texts().find_parameters);
+            // The button above comes and goes, so the field needs a name of
+            // its own to keep the focus.
+            let field = TextEdit::singleline(&mut self.search.text).id_salt("search").hint_text(hint);
+            let field = field.desired_width(f32::INFINITY).ui(ui);
+            ui.ctx().accesskit_node_builder(field.id, |node| node.set_label(texts().find_parameters));
+
+            let is_left = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Escape));
+            if is_cleared || is_left {
+                self.search.text.clear();
+            }
+
+            if field.changed() || is_cleared || is_left {
+                self.search.found = None;
+                self.follow_search(product);
+            }
+        });
     }
 
     fn show_item(
@@ -535,6 +701,13 @@ impl ParameterView {
             ui.painter().set(ground, RectShape::filled(area, 3.0, Palette::from_ui(ui).highlight));
         }
 
+        let is_found = self.search.found.as_ref().is_some_and(|found| found.parameters.contains(control.id));
+        if is_found {
+            ui.painter().rect_stroke(area, 3.0, (1.5, Palette::from_ui(ui).accent), StrokeKind::Inside);
+
+            self.search.first_at.get_or_insert(area);
+        }
+
         if matches!(control.widget, WidgetType::ReadOnly { .. }) {
             return;
         }
@@ -673,6 +846,78 @@ fn changed_in(content: &[ContentItem]) -> Vec<String> {
     }
 
     ids
+}
+
+/// Every parameter of a page with its name in lower case. One in a table is
+/// named by its row and its column.
+fn names_in(content: &[ContentItem]) -> Vec<(String, String)> {
+    let mut names = Vec::new();
+
+    for item in content {
+        match item {
+            ContentItem::Parameter { param_id, text, .. } => names.push((param_id.clone(), text.to_lowercase())),
+            ContentItem::Table(table) => {
+                for row in &table.rows {
+                    for (cell, column) in row.cells.iter().zip(&table.columns) {
+                        if let Some(ParameterTableCell::Parameter { param_id, .. }) = cell {
+                            let name = format!("{} {}", row.text, column.text);
+                            names.push((param_id.clone(), name.to_lowercase()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    names
+}
+
+/// What is left of `node` when only things with all of `words` are kept, and
+/// `None` for nothing. The names of what a thing is in, which are in `above`,
+/// count as well, but it has to add at least one of the words itself. The
+/// parameters go into `parameters`, and are counted on the nodes.
+fn find_in(
+    node: &Node<String>,
+    above: &str,
+    words: &[&str],
+    names: &HashMap<String, Vec<(String, String)>>,
+    parameters: &mut HashSet<String>,
+) -> Option<Node<String>> {
+    let is_found = |above: &str, name: &str| {
+        words.iter().all(|word| above.contains(word) || name.contains(word))
+            && words.iter().any(|word| name.contains(word))
+    };
+
+    let label = node.label.to_lowercase();
+    let is_node_found = is_found(above, &label);
+    let path = format!("{above} {label}");
+
+    let on_page = names.get(&node.key).into_iter().flatten().filter(|(_, name)| is_found(&path, name));
+    let mut count = 0;
+    for (id, _) in on_page {
+        parameters.insert(id.clone());
+        count += 1;
+    }
+
+    let mut children = Vec::new();
+    for child in &node.children {
+        match find_in(child, &path, words, names, parameters) {
+            Some(found) => {
+                count += found.count.unwrap_or_default();
+                children.push(found);
+            }
+            // All of a page that was found itself can be looked at.
+            None if is_node_found => children.push(child.clone()),
+            None => {}
+        }
+    }
+
+    if !is_node_found && children.is_empty() && count == 0 {
+        return None;
+    }
+
+    Some(Node { count: (count > 0).then_some(count), children, ..node.clone() })
 }
 
 /// A default as the control of its parameter would show it.
@@ -830,6 +1075,39 @@ mod tests {
         assert_eq!(read("Level", "060", &level), None, "it has that value");
         assert_eq!(read("Level", "101", &level), Some(Err("Level: From 0 to 100".into())));
         assert_eq!(read("Level", "bright", &level), Some(Err("“bright” is no number".into())));
+    }
+
+    #[test]
+    fn a_search_goes_by_the_names_of_the_pages_as_well() {
+        let node = |key: &str, label: &str| Node::new(key.to_owned(), icons::PARAMETER_PAGE, label);
+        let times = |key: &str| (key.to_owned(), vec![(format!("{key}-time"), "switch-off time".to_owned())]);
+        let channel = |key: &str, label: &str| node(key, label).with_children(vec![node(&format!("{key}1"), "Times")]);
+        let root = node("root", "Channels").with_children(vec![channel("a", "Channel A"), channel("b", "Channel B")]);
+        let names = HashMap::from([times("a1"), times("b1")]);
+
+        let find = |text: &str| {
+            let words: Vec<&str> = text.split_whitespace().collect();
+            let mut parameters = HashSet::new();
+            let found = find_in(&root, "", &words, &names, &mut parameters);
+            let mut parameters: Vec<_> = parameters.into_iter().collect();
+            parameters.sort();
+            (found, parameters)
+        };
+
+        let (found, parameters) = find("switch-off");
+        assert_eq!(parameters, ["a1-time", "b1-time"]);
+        assert_eq!(found.expect("two are found").count, Some(2));
+
+        let (found, parameters) = find("off b");
+        assert_eq!(parameters, ["b1-time"]);
+        assert_eq!(found.expect("one is found").children.len(), 1);
+
+        // A page comes with what is in it, though that is no parameter found.
+        let (found, parameters) = find("channel a");
+        assert!(parameters.is_empty());
+        assert_eq!(found.expect("a page is found").children[0].children.len(), 1);
+
+        assert!(find("dimming").0.is_none());
     }
 
     #[test]

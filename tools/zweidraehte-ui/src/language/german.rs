@@ -202,6 +202,11 @@ pub const TEXTS: Texts = Texts {
     go_on_unsecured: "Ohne Schutz fortfahren",
     currently: "Zurzeit",
 
+    // Finding parameters
+    find_parameters: "Parameter suchen",
+    nothing_found: "Nichts gefunden",
+    whole_tree: "Alle Seiten zeigen",
+
     // The expert mode
     expert_mode: "Expertenmodus",
     expert_help: "Für den Blick in die Werkzeuge selbst: was ein Download schreiben würde, und wie.",
