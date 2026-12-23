@@ -318,6 +318,11 @@ impl ProductEditor {
             .find(|object| object.number == number)
     }
 
+    /// Whether the parameters show the object.
+    pub(crate) fn has_object(&self, number: u16) -> bool {
+        self.view.com_object_rows.iter().any(|object| object.number == number)
+    }
+
     /// Whether a visible object can be linked with a net of data type `dpt`,
     /// spelled as in a project.
     pub fn accepts_dpt(&self, number: u16, dpt: &str) -> bool {

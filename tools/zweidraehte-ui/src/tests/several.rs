@@ -152,3 +152,22 @@ fn data_secure_that_only_some_devices_use_keeps_its_tab() {
     show_section(&mut harness, "Security");
     assert!(has_text(&harness, "Different values"));
 }
+
+#[test]
+fn a_data_type_has_to_fit_the_objects_of_every_group_address() {
+    let project = plain_house();
+    let mut harness = dimmer(&project);
+    let before = source_of(&mut harness);
+
+    // Nothing is linked with the blind.
+    select_rows(&mut harness, &["2/1/10 Blind 0", "1/0/1 Kitchen light 1.001 1 bit 2"]);
+    assert_eq!(value_of(&harness, "Data type").as_deref(), Some("Different values"));
+    harness.get_by_role_and_label(Role::ComboBox, "Data type").click();
+    harness.run();
+    name_it(&mut harness, "9.001");
+    harness.get_by_role_and_label(Role::ListBoxOption, "Use 9.001, which is not in the list").click();
+    harness.run();
+
+    assert!(has_text(&harness, "1/0/1 Kitchen light: Object 0 of Actuator has another data type."));
+    assert_eq!(source_of(&mut harness), before);
+}

@@ -54,6 +54,35 @@ fn an_edit_of_a_net_reaches_every_open_device_on_it() {
 }
 
 #[test]
+fn a_link_needs_a_data_type_that_the_object_has() {
+    let (_directory, mut editor) = bench();
+    let net = NetId::new("lights").expect("literal is an identifier");
+    let mut lights = draft_net(&editor.project().nets[&net]);
+    let mut change = |editor: &mut ProjectEditor, data_type: Option<&str>| {
+        lights.dpt = data_type.map(str::to_owned);
+        editor.edit_project("Changed lights", |project| project.render_net_update(&lights))
+    };
+
+    // The objects switch, and a temperature is more than one bit.
+    let before = editor.project().source().to_owned();
+    let refused = change(&mut editor, Some("9.001")).expect_err("two objects of one bit are linked");
+    assert!(matches!(refused, Error::DataTypeMismatch { object: 0, .. }), "{refused}");
+    assert_eq!(editor.project().source(), before);
+    change(&mut editor, Some("1.002")).expect("one bit as well");
+    change(&mut editor, None).expect("anything goes without a type");
+
+    // Without its links the type is free, and then the link is refused.
+    let lights = [GroupAddress::from_three_level(1, 0, 1)];
+    for device in ["button", "relay"] {
+        editor.link_object(&id(device), "Unlinked", 0, &[], &BTreeSet::new()).expect("it is unlinked");
+    }
+    change(&mut editor, Some("9.001")).expect("nothing is linked");
+    let refused = editor.link_object(&id("button"), "Linked", 0, &lights, &BTreeSet::new());
+    assert!(matches!(refused, Err(Error::DataTypeMismatch { .. })));
+    assert_eq!(links(&editor, "button"), "", "the device is put back");
+}
+
+#[test]
 fn a_link_and_the_nets_it_opens_are_one_step() {
     let (_directory, mut editor) = bench();
     let policies = |editor: &ProjectEditor| -> Vec<_> {

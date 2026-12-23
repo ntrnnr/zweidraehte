@@ -499,6 +499,7 @@ pub struct Texts {
     pub renumber: fn(&str, &str) -> String,
     /// The device, and the medium.
     pub not_on_medium: fn(&str, &str) -> String,
+    pub object_has_other_type: fn(u16, &str) -> String,
     pub exists_already: fn(&str) -> String,
     pub delete_named: fn(&str) -> String,
     /// What else goes with a device, and with a segment and its coupler.

@@ -53,6 +53,10 @@ pub enum Error {
     )]
     MediumMismatch { item: String, declared: String, medium: Medium, required: &'static str },
 
+    /// The device could not be programmed with the link.
+    #[error("object {object} of `{device}` has another data type than the group address, which has {data_type}")]
+    DataTypeMismatch { device: ProjectDeviceId, object: u16, data_type: String },
+
     #[error("{device}: {error}")]
     Device { device: ProjectDeviceId, error: Box<Error> },
 

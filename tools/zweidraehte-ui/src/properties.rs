@@ -938,7 +938,19 @@ pub fn apply(
             _ => Ok(()),
         },
     }
-    .map_err(|error| error_message(&error))
+    .map_err(|error| explain(editor, &error))
+}
+
+/// The error as a line for the user, in the language of the window where it is
+/// one that is to be expected.
+fn explain(editor: &ProjectEditor, error: &Error) -> String {
+    if let Error::DataTypeMismatch { device, object, .. } = error
+        && let Some(device) = editor.project().devices.get(device)
+    {
+        return (texts().object_has_other_type)(*object, name_or(&device.labels, device.id.as_str()));
+    }
+
+    error_message(error)
 }
 
 fn edit_radio(editor: &mut ProjectEditor, item: &Item, edit: impl FnOnce(&mut ProductEditor) -> bool) -> Result<()> {

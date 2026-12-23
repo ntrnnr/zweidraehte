@@ -428,6 +428,7 @@ pub const TEXTS: Texts = Texts {
     and_more: |names, more| format!("{names} and {more} more"),
     unknown_data_type: |id| format!("Use {id}, which is not in the list"),
     renumber: |old, new| format!("Change {old} to {new}?"),
+    object_has_other_type: |object, device| format!("Object {object} of {device} has another data type."),
     not_on_medium: |device, medium| format!("{device} does not work on {medium}. Move or delete it first."),
     exists_already: |name| format!("{name} exists already"),
     delete_named: |name| format!("Delete {name}?"),

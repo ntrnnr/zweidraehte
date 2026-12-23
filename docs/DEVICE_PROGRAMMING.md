@@ -1258,6 +1258,9 @@ from one pane to another. `Escape` ends it without a change.
 - A group address and a group object are linked by dragging either onto the
   other. The object sends to its first address and only listens to the others.
   The product of the device has to be loaded, and the data types have to fit.
+  They also have to where an address is typed, and where a group address that
+  has links gets another type. An object of a device whose product is not loaded
+  is not checked then; a download refuses it.
   All group addresses of an object need the same protection, and one that has to
   be secured takes only devices with Data Secure. A link against that is refused,
   whether it is dragged or typed, unless it is enough to switch the security of

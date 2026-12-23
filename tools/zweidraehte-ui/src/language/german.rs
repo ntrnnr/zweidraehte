@@ -437,6 +437,7 @@ pub const TEXTS: Texts = Texts {
     and_more: |names, more| format!("{names} und {more} weitere"),
     unknown_data_type: |id| format!("{id} verwenden, obwohl es nicht in der Liste ist"),
     renumber: |old, new| format!("{old} in {new} ändern?"),
+    object_has_other_type: |object, device| format!("Objekt {object} von {device} hat einen anderen Datentyp."),
     not_on_medium: |device, medium| {
         format!("{device} ist nicht für {medium} geeignet. Verschiebe oder lösche es zuerst.")
     },

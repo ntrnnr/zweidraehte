@@ -430,8 +430,48 @@ impl ProjectEditor {
         Ok(())
     }
 
+    /// Refuse a link between a group address and an object of another data
+    /// type, which a load would refuse later.
+    ///
+    /// Only what is new counts: a link, or the type of the address. A parameter
+    /// can give an object another type, and is not refused for the links that
+    /// have to follow. What a device that is not open would accept is not known
+    /// without its product, so the load has the last word there.
+    fn check_data_types(&mut self, next: &AuthoredProject) -> Result<()> {
+        for (id, editor) in &mut self.devices {
+            let Some(device) = next.devices.get(id) else { continue };
+            let before = self.draft.devices.get(id);
+            let was_there = |number: u16, net: &NetId| {
+                let object = before.and_then(|device| device.objects.get(&number));
+                let is_linked = object.is_some_and(|object| object.memberships.iter().any(|link| link.net == *net));
+
+                is_linked && self.draft.nets.get(net).map(|net| &net.dpt) == next.nets.get(net).map(|net| &net.dpt)
+            };
+
+            for (&number, object) in &device.objects {
+                let new = object.memberships.iter().filter(|link| !was_there(number, &link.net));
+
+                for data_type in new.filter_map(|link| next.nets.get(&link.net)?.dpt.as_deref()) {
+                    editor.ensure_com_objects();
+
+                    if editor.has_object(number) && !editor.accepts_dpt(number, data_type) {
+                        return Err(Error::DataTypeMismatch {
+                            device: id.clone(),
+                            object: number,
+                            data_type: data_type.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Make `next` the draft as one step of the history.
     fn commit(&mut self, label: impl Into<String>, next: AuthoredProject, follow: Follow<'_>) -> Result<()> {
+        self.check_data_types(&next)?;
+
         let step = self.step(label.into());
         let changed = next.source() != self.draft.source();
 
