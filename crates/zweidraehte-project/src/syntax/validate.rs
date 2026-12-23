@@ -143,6 +143,18 @@ impl AuthoredProject {
         }
 
         for device in self.devices.values() {
+            // Where a device is in the building changes nothing it is
+            // loaded with, so a place that does not exist stops no download.
+            if let Some(location) = &device.location
+                && !self.spaces.contains_key(location)
+            {
+                warning(
+                    &mut diagnostics,
+                    device.attributes.location.map_or(device.span, |spans| spans.value),
+                    format!("device `{}` is in unknown space `{location}`", device.id),
+                );
+            }
+
             let mut disabled_secure_nets = BTreeSet::new();
             let ProductReference::Package { catalog_item, .. } = &device.product;
             if catalog_item.is_empty() {

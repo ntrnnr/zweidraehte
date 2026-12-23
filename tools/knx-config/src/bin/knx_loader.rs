@@ -1028,6 +1028,8 @@ fn run_add(
 
     let draft = ProjectDeviceDraft {
         id: ProjectDeviceId::new(device).context("while attempting to name the new device")?,
+        labels: Default::default(),
+        location: None,
         active: true,
         product: ProductReference::Package {
             package: ProjectPackageId::from_bytes(*leaf.selector.package.as_bytes()),

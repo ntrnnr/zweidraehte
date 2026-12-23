@@ -100,6 +100,159 @@ project_identifier!(
     NetId
 );
 
+project_identifier!(
+    /// The authored name of one space of the building, unique within a
+    /// project. A device names its place by it, so the space can be renamed
+    /// for the reader or moved in the building without touching its devices.
+    SpaceId
+);
+
+// ================================================================================
+// What a project says for its reader
+// ================================================================================
+//
+// Names, descriptions, comments, the building and the names of group-address
+// ranges document an installation. None of them reaches a device, so none may
+// enter a device image, a programming record or a programming status.
+
+/// The free text a project keeps of one of its parts. The identifier stays
+/// the key everywhere else, so changing a label orphans nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Labels {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub comment: Option<String>,
+}
+
+/// Where one `keyword value` declaration stands, and its value within it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeclarationSpans {
+    pub declaration: SourceSpan,
+    pub value: SourceSpan,
+}
+
+/// Where the labels and the location of a declaration stand in its body, so
+/// an editor can change one of them and leave the rest as written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AttributeSpans {
+    pub name: Option<DeclarationSpans>,
+    pub description: Option<DeclarationSpans>,
+    pub comment: Option<DeclarationSpans>,
+    pub location: Option<DeclarationSpans>,
+    /// The first item of the body, whatever it is. `None` for an empty body.
+    pub first_item: Option<SourceSpan>,
+}
+
+macro_rules! space_kinds {
+    ($($variant:ident = $spelling:literal),+ $(,)?) => {
+        /// What a space of the building is: the kinds the KNX project schema
+        /// has (`SpaceType_t`).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum SpaceKind {
+            $($variant),+
+        }
+
+        impl SpaceKind {
+            pub const ALL: &[Self] = &[$(Self::$variant),+];
+
+            /// The spelling in the project language.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $spelling),+
+                }
+            }
+
+            pub(crate) fn from_spelling(spelling: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|kind| kind.as_str() == spelling)
+            }
+        }
+    };
+}
+
+space_kinds! {
+    Building = "building",
+    BuildingPart = "building_part",
+    Floor = "floor",
+    Room = "room",
+    DistributionBoard = "distribution_board",
+    Stairway = "stairway",
+    Corridor = "corridor",
+    Area = "area",
+    Ground = "ground",
+    Segment = "segment",
+}
+
+/// One space as authored. Spaces nest in any order: a distribution board
+/// stands in a room as well as in a building.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Space {
+    pub id: SpaceId,
+    pub kind: SpaceKind,
+    pub labels: Labels,
+    /// The space this one is in; `None` at the top of the building.
+    pub parent: Option<SpaceId>,
+    pub(crate) kind_span: SourceSpan,
+    pub(crate) attributes: AttributeSpans,
+    pub span: SourceSpan,
+}
+
+/// One space with everything in it, as an editor shows the building.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildingSpace {
+    pub id: SpaceId,
+    pub kind: SpaceKind,
+    pub labels: Labels,
+    /// The devices in this space itself, by address.
+    pub devices: Vec<ProjectDeviceId>,
+    pub spaces: Vec<BuildingSpace>,
+}
+
+/// A main group (`1`) or a middle group (`1/2`) of group addresses. A main
+/// group orders before its middle groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GroupRange {
+    main: u8,
+    middle: Option<u8>,
+}
+
+impl GroupRange {
+    /// `None` for a main group above 31 or a middle group above 7.
+    pub const fn new(main: u8, middle: Option<u8>) -> Option<Self> {
+        match middle {
+            _ if main > 31 => None,
+            Some(middle) if middle > 7 => None,
+            _ => Some(Self { main, middle }),
+        }
+    }
+
+    pub const fn main(self) -> u8 {
+        self.main
+    }
+
+    pub const fn middle(self) -> Option<u8> {
+        self.middle
+    }
+}
+
+impl std::fmt::Display for GroupRange {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.middle {
+            Some(middle) => write!(formatter, "{}/{middle}", self.main),
+            None => write!(formatter, "{}", self.main),
+        }
+    }
+}
+
+/// The name a project gives a range of group addresses. A range needs no
+/// address in it, and an address needs no named range around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRangeName {
+    pub range: GroupRange,
+    pub name: String,
+    pub(crate) name_span: SourceSpan,
+    pub span: SourceSpan,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Medium {
     Tp1,
@@ -577,7 +730,10 @@ pub enum ProductReference {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectDevice {
     pub id: ProjectDeviceId,
-    pub name: Option<String>,
+    pub labels: Labels,
+    /// The space of the building the device is in.
+    pub location: Option<SpaceId>,
+    pub(crate) attributes: AttributeSpans,
     /// Whether automatic project operations and topology derivation include
     /// this device. Explicit single-device operations may still select it.
     pub active: bool,
@@ -633,10 +789,10 @@ pub struct ProjectDeviceRf {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Net {
     pub id: NetId,
-    /// Human-readable label. The stable identifier remains the key and
+    /// Text for the reader. The stable identifier remains the key and
     /// mutable-state namespace, so changing this does not orphan security
     /// material or rewrite memberships.
-    pub name: Option<String>,
+    pub labels: Labels,
     pub address: GroupAddress,
     /// Canonical main/sub DPT spelling, for example `1.001`.
     pub dpt: String,
@@ -644,12 +800,9 @@ pub struct Net {
     /// Exact policy token, retained so an editor can change security without
     /// normalising the declaration or discarding its comments.
     pub security_span: SourceSpan,
-    /// Complete `security ...` declaration, used as the insertion anchor for
-    /// a name added to an existing losslessly parsed net.
-    pub(crate) security_decl_span: SourceSpan,
-    /// Quoted name token, when authored, so a rename changes no surrounding
-    /// comments or formatting.
-    pub(crate) name_span: Option<SourceSpan>,
+    pub(crate) attributes: AttributeSpans,
+    /// The net's `ga` declaration.
+    pub(crate) address_decl_span: SourceSpan,
     pub span: SourceSpan,
 }
 

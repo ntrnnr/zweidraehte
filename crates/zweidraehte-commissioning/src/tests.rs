@@ -161,6 +161,43 @@ fn shared_product_definitions_keep_device_edits_independent() {
     assert_eq!(sender_device.get_parameter_value("mode-choice"), Some(&ParameterValue::Integer(3)));
 }
 
+/// A project's names and its building are for the reader. What a device is
+/// loaded with, and so whether it counts as programmed, is the same with
+/// and without them.
+#[test]
+fn labels_and_locations_leave_the_loaded_parts_as_they_are() {
+    let SecureFixture { project, products, catalogs, keyring, state, .. } = secure_fixture();
+    let id = ProjectDeviceId::new("receiver").expect("literal is an identifier");
+
+    let labelled = project
+        .source()
+        .replace(
+            "area 1 bench {",
+            "group_range 1 \"Licht\"\nspace room kitchen { name \"Küche\" }\narea 1 \"Haus Süd\" {",
+        )
+        .replace(
+            "device receiver {",
+            "device receiver { name \"Leuchte\" description \"Decke\" comment \"neu\" location kitchen",
+        )
+        .replace("net lighting : 1.001 {", "net lighting : 1.001 { name \"Licht\"");
+    let labelled = AuthoredProject::parse(labelled).expect("labelled project parses");
+    assert!(labelled.devices[&id].location.is_some());
+
+    let digests = |project: &AuthoredProject| {
+        let batch = ProjectPlanner::new(project, &products)
+            .with_state(&state)
+            .with_keyring(&keyring)
+            .with_master_data(&catalogs)
+            .plan(std::slice::from_ref(&id), BatchSelection::Selected, ProjectTask::Update)
+            .expect("batch evaluates");
+        batch.devices[0].digests().clone()
+    };
+
+    let plain = digests(&project);
+    assert!(plain.contains_key(&zweidraehte_project::LoadedPart::Application));
+    assert_eq!(digests(&labelled), plain);
+}
+
 #[test]
 fn status_and_batch_share_evaluation_and_secure_peer_scope() {
     let SecureFixture { project, products, catalog: _, catalogs, keyring, state, sender } = secure_fixture();

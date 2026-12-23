@@ -40,13 +40,14 @@ pub use keys::{
     KeyEncoding, KeyEpoch, KeyId, KeyKind, KeyMetadata, KeyOrigin, KeyRecord, KeyScope, KeyState, format_serial,
 };
 pub use model::{
-    CouplerRole, CouplerRoutingPolicy, DataSecureMode, Diagnostic, DiagnosticLevel, DomainAddress, ExternalSender,
-    InvalidIdentifier, IpAssignment, IpDeviceConfiguration, IpLineConfiguration, IpSecurityIntent, IpServiceSecurity,
-    IpTunnellingUserBinding, LineTopology, Medium, MembershipRole, Net, NetId, NetSecurityPolicy, ObjectFlagOverrides,
-    ObjectMembership, ObjectPriority, ParamValue, ParameterAssignment, PathHop, ProductReference, ProjectDevice,
-    ProjectDeviceId, ProjectDeviceRf, ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId,
-    ProjectPackageIdError, RouterRole, SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, TopologyArea,
-    TopologyError, TopologyLine, TopologySegment,
+    BuildingSpace, CouplerRole, CouplerRoutingPolicy, DataSecureMode, Diagnostic, DiagnosticLevel, DomainAddress,
+    ExternalSender, GroupRange, GroupRangeName, InvalidIdentifier, IpAssignment, IpDeviceConfiguration,
+    IpLineConfiguration, IpSecurityIntent, IpServiceSecurity, IpTunnellingUserBinding, Labels, LineTopology, Medium,
+    MembershipRole, Net, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectMembership, ObjectPriority, ParamValue,
+    ParameterAssignment, PathHop, ProductReference, ProjectDevice, ProjectDeviceId, ProjectDeviceRf,
+    ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId, ProjectPackageIdError, RouterRole,
+    SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, Space, SpaceId, SpaceKind, TopologyArea, TopologyError,
+    TopologyLine, TopologySegment,
 };
 pub use state::{
     CredentialCommitment, DeviceProgrammingRecord, DeviceProgrammingStatus, DeviceSequenceObservation,
@@ -62,7 +63,7 @@ pub use storage::{
 #[cfg(feature = "syntax")]
 pub use syntax::{
     AuthoredProject, Download, DraftNet, LineDraft, ParseError, ProjectDeviceDraft, RenderError, SegmentDraft,
-    ValidatedProject, ValidationError, render_single_device_project,
+    SpaceDraft, ValidatedProject, ValidationError, render_single_device_project,
 };
 pub use topology_input::{
     IpAssignmentKind, IpDeviceInput, STANDARD_ROUTING_MULTICAST, TopologyInputError, check_routing, ip_line,

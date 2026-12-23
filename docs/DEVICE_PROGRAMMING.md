@@ -288,6 +288,54 @@ the same model used when ETS normalizes products imported from mixed source
 schemas and performs per-device application and mask lookups against one
 project Master Data provider.
 
+### Names, rooms and group ranges
+
+A project can also say what its parts are called and where its devices are.
+This text is for the reader. It never reaches a device, and changing it does
+not alter a device's programming status.
+
+```knx
+group_range 1 "Beleuchtung"
+group_range 1/2 "Erdgeschoß"
+
+space building house {
+    name "Haus"
+
+    space floor ground {
+        name "Erdgeschoß"
+        space room kitchen { name "Küche" }
+    }
+}
+
+area 1 "Wohnhaus" {
+    line 1 main {
+        medium tp1
+
+        device button {
+            name "Taster Küche"
+            description "Neben der Tür"
+            location kitchen
+            product package:"sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            catalog_item "example-button"
+            address 1.1.10
+        }
+    }
+}
+```
+
+Nets, devices and spaces take an optional `name`, `description` and
+`comment`. In a net they stand in this order, before `security`. The
+identifier after the keyword stays the key by which the rest of the project,
+the key store and the mutable state refer to a declaration.
+
+A space is a `building`, `building_part`, `floor`, `room`,
+`distribution_board`, `stairway`, `corridor`, `area`, `ground` or `segment`,
+and spaces nest in any order. Their identifiers are unique in the whole
+project. A device has at most one `location`; naming a space that does not
+exist is a warning. `group_range` names a main group or a middle group and
+does not require any address in it. The name of an area, line or segment is
+quoted unless it is an identifier.
+
 Topology values have scopes which match the KNX resources. An RF domain is a
 line value, while RF type and coupler routing policy are device values:
 

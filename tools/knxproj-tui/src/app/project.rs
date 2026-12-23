@@ -570,6 +570,8 @@ impl ProjectEditor {
 
         Ok(zweidraehte_project::ProjectDeviceDraft {
             id: context.device.clone(),
+            labels: existing.labels.clone(),
+            location: existing.location.clone(),
             active: existing.active,
             product: existing.product.clone(),
             address: existing.address,

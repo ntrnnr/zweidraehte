@@ -1,0 +1,586 @@
+//! Edits of what a project says for its reader: the building, where its
+//! devices are in it, and the names of devices, nets and group ranges.
+//!
+//! Like the topology edits, these return new source and write nothing, and
+//! touch only the declarations they are about. None of them changes what a
+//! device is loaded with.
+
+use std::collections::BTreeSet;
+
+use super::AuthoredProject;
+use super::attributes::{AttributeEdit, label_declarations};
+use super::render::{RenderError, append_block, quote};
+use super::render_topology::{
+    apply, insert_before_declaration, last_child, line_end, relocate, remove_topology_declaration,
+};
+use crate::{GroupRange, Labels, NetId, ProjectDeviceId, SourceSpan, Space, SpaceId, SpaceKind};
+
+/// What a space is to be. The identifier says which space it is and does
+/// not change; where the space is, [`AuthoredProject::render_space_move`]
+/// changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceDraft {
+    pub id: SpaceId,
+    pub kind: SpaceKind,
+    pub labels: Labels,
+}
+
+impl AuthoredProject {
+    // ========================================================================
+    // Spaces
+    // ========================================================================
+
+    /// Add an empty space as the last one in `parent`, or at the top of the
+    /// building.
+    pub fn render_space_add(&self, parent: Option<&SpaceId>, draft: &SpaceDraft) -> Result<String, RenderError> {
+        if self.spaces.contains_key(&draft.id) {
+            return Err(RenderError::Duplicate(format!("space `{}`", draft.id)));
+        }
+
+        let prefix = self.space_prefix(parent)?;
+        let step = self.indent_step();
+        let mut block = format!("{prefix}space {} {} {{\n", draft.kind.as_str(), draft.id);
+
+        for declaration in label_declarations(&draft.labels) {
+            block.push_str(&format!("{prefix}{step}{declaration}\n"));
+        }
+
+        block.push_str(&format!("{prefix}}}\n"));
+
+        let (at, text) = self.last_space_in(parent, &block)?;
+        let mut source = self.source.clone();
+        source.insert_str(at, &text);
+
+        Ok(source)
+    }
+
+    /// Change the kind and the labels of the space `draft` names.
+    pub fn render_space_update(&self, draft: &SpaceDraft) -> Result<String, RenderError> {
+        let space = self.space_for_edit(&draft.id)?;
+
+        let mut replacements = AttributeEdit::new(space.span, &space.attributes)
+            .labels(&space.labels, &draft.labels)
+            .replacements(&self.source, &self.child_prefix(space.span));
+
+        if space.kind != draft.kind {
+            replacements.push((space.kind_span, draft.kind.as_str().to_owned()));
+        }
+
+        Ok(apply(&self.source, replacements))
+    }
+
+    /// Put a space, with everything in it, last in `parent` or at the top
+    /// of the building.
+    pub fn render_space_move(&self, id: &SpaceId, parent: Option<&SpaceId>) -> Result<String, RenderError> {
+        let space = self.space_for_edit(id)?;
+
+        let mut above = parent;
+        while let Some(ancestor) = above {
+            if ancestor == id {
+                return Err(RenderError::SpaceInItself(id.clone()));
+            }
+
+            above = self.space_for_edit(ancestor)?.parent.as_ref();
+        }
+
+        if space.parent.as_ref() == parent {
+            return Ok(self.source.clone());
+        }
+
+        relocate(&self.source, space.span, &[], &self.space_prefix(parent)?, |block| self.last_space_in(parent, block))
+    }
+
+    /// Delete a space with no device and no other space in it.
+    pub fn render_space_remove(&self, id: &SpaceId) -> Result<String, RenderError> {
+        let space = self.space_for_edit(id)?;
+
+        let holds_space = self.spaces.values().any(|other| other.parent.as_ref() == Some(id));
+        let holds_device = self.devices.values().any(|device| device.location.as_ref() == Some(id));
+        if holds_space || holds_device {
+            return Err(RenderError::NotEmpty(format!("space `{id}`")));
+        }
+
+        let mut source = self.source.clone();
+        remove_topology_declaration(&mut source, space.span);
+
+        Ok(source)
+    }
+
+    pub(super) fn space_for_edit(&self, id: &SpaceId) -> Result<&Space, RenderError> {
+        self.spaces.get(id).ok_or_else(|| RenderError::UnknownSpace(id.clone()))
+    }
+
+    /// The indentation of a space in `parent`.
+    fn space_prefix(&self, parent: Option<&SpaceId>) -> Result<String, RenderError> {
+        Ok(match parent {
+            Some(parent) => self.child_prefix(self.space_for_edit(parent)?.span),
+            None => String::new(),
+        })
+    }
+
+    /// Where `block` goes as the last space in `parent`, and the text to
+    /// insert there. At the top of the building that is behind the last
+    /// space, and before the topology in a project that has none.
+    fn last_space_in(&self, parent: Option<&SpaceId>, block: &str) -> Result<(usize, String), RenderError> {
+        if let Some(parent) = parent {
+            return Ok(last_child(&self.source, self.space_for_edit(parent)?.span, block));
+        }
+
+        let last = self.spaces.values().filter(|space| space.parent.is_none()).map(|space| space.span.end).max();
+        if let Some(end) = last {
+            let at = line_end(&self.source, end);
+            let newline = if self.source[..at].ends_with('\n') { "" } else { "\n" };
+
+            return Ok((at, format!("{newline}\n{block}")));
+        }
+
+        if let Some(first) = self.areas.iter().map(|area| area.span).min_by_key(|span| span.start) {
+            return Ok(insert_before_declaration(&self.source, first, &format!("{block}\n")));
+        }
+
+        let mut source = self.source.clone();
+        append_block(&mut source, block);
+
+        Ok((self.source.len(), source.split_off(self.source.len())))
+    }
+
+    // ========================================================================
+    // Labels and locations
+    // ========================================================================
+
+    /// Change what a device is called and how it is described.
+    pub fn render_device_labels_update(&self, id: &ProjectDeviceId, labels: &Labels) -> Result<String, RenderError> {
+        let device = self.devices.get(id).ok_or_else(|| RenderError::UnknownDevice(id.clone()))?;
+
+        Ok(AttributeEdit::new(device.span, &device.attributes)
+            .labels(&device.labels, labels)
+            .render(&self.source, &self.child_prefix(device.span)))
+    }
+
+    /// Put every device in `devices` in the space `location`, or in none.
+    pub fn render_device_location_update(
+        &self,
+        devices: &[ProjectDeviceId],
+        location: Option<&SpaceId>,
+    ) -> Result<String, RenderError> {
+        if let Some(location) = location {
+            self.space_for_edit(location)?;
+        }
+
+        let mut replacements = Vec::new();
+
+        // A device named twice would be given two locations.
+        for id in devices.iter().collect::<BTreeSet<_>>() {
+            let device = self.devices.get(id).ok_or_else(|| RenderError::UnknownDevice(id.clone()))?;
+
+            replacements.extend(
+                AttributeEdit::new(device.span, &device.attributes)
+                    .location(device.location.as_ref(), location)
+                    .replacements(&self.source, &self.child_prefix(device.span)),
+            );
+        }
+
+        Ok(apply(&self.source, replacements))
+    }
+
+    /// Change what a net is called and how it is described. Memberships,
+    /// keys and mutable state name a net by its identifier, which stays.
+    pub fn render_net_labels_update(&self, id: &NetId, labels: &Labels) -> Result<String, RenderError> {
+        let net = self.nets.get(id).ok_or_else(|| RenderError::UnknownNet(id.clone()))?;
+
+        Ok(AttributeEdit::new(net.span, &net.attributes)
+            .labels(&net.labels, labels)
+            .render(&self.source, &self.child_prefix(net.span)))
+    }
+
+    /// Change a net's name only. A net that has a name keeps one.
+    pub fn render_net_name_update(&self, id: &NetId, name: &str) -> Result<String, RenderError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(RenderError::EmptyName);
+        }
+
+        let net = self.nets.get(id).ok_or_else(|| RenderError::UnknownNet(id.clone()))?;
+
+        self.render_net_labels_update(id, &Labels { name: Some(name.to_owned()), ..net.labels.clone() })
+    }
+
+    // ========================================================================
+    // Group ranges
+    // ========================================================================
+
+    /// Name a main or middle group, or take its name away. The addresses in
+    /// it are not affected.
+    pub fn render_group_range_update(&self, range: GroupRange, name: Option<&str>) -> Result<String, RenderError> {
+        let name = name.map(str::trim);
+        if name.is_some_and(str::is_empty) {
+            return Err(RenderError::EmptyName);
+        }
+
+        let mut source = self.source.clone();
+
+        let (existing, name) = match (self.group_ranges.get(&range), name) {
+            (None, None) => return Ok(source),
+            (Some(existing), None) => {
+                remove_topology_declaration(&mut source, existing.span);
+                return Ok(source);
+            }
+            (existing, Some(name)) => (existing, name),
+        };
+
+        if let Some(existing) = existing {
+            return Ok(apply(&self.source, vec![(existing.name_span, quote(name))]));
+        }
+
+        // Ranges are kept in the order of their addresses, ahead of the
+        // addresses themselves.
+        let declaration = format!("group_range {range} {}\n", quote(name));
+        let before = self.group_ranges.range(..range).next_back().map(|(_, named)| named.span);
+        let after = self.group_ranges.range(range..).next().map(|(_, named)| named.span);
+        let first_of = |spans: &mut dyn Iterator<Item = SourceSpan>| spans.min_by_key(|span| span.start);
+        let first_address = first_of(&mut self.nets.values().map(|net| net.address_decl_span));
+        let first_container =
+            first_of(&mut self.spaces.values().map(|space| space.span).chain(self.areas.iter().map(|area| area.span)));
+
+        let (at, text) = match (before, after, first_address.or(first_container)) {
+            (Some(before), _, _) => {
+                let at = line_end(&source, before.end);
+                let newline = if source[..at].ends_with('\n') { "" } else { "\n" };
+                (at, format!("{newline}{declaration}"))
+            }
+            (None, Some(after), _) => insert_before_declaration(&source, after, &declaration),
+            (None, None, Some(first)) => insert_before_declaration(&source, first, &format!("{declaration}\n")),
+            (None, None, None) => {
+                append_block(&mut source, &declaration);
+                return Ok(source);
+            }
+        };
+        source.insert_str(at, &text);
+
+        Ok(source)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A house with a building, one device that has a place in it and one
+    /// that has none.
+    const HOUSE: &str = r#"# the house
+ga light = 1/0/1
+net light : 1.001 { security automatic } # both ends
+
+space building house {
+    name "House"
+
+    # everything at street level
+    space floor ground {
+        name "Ground floor"
+        space room kitchen { name "Küche" }
+        space room hall {}
+    }
+}
+
+area 1 "Ground floor" {
+    line 1 main {
+        medium tp1
+
+        device switch {
+            # the switch by the door
+            product package:"sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            catalog_item "M-00FA_H-1_P-1_CI-1"
+            address 1.1.10
+        }
+
+        device relay {
+            name "Relay" # in the board
+            location kitchen
+            product package:"sha256:1111111111111111111111111111111111111111111111111111111111111111"
+            catalog_item "M-00FA_H-1_P-1_CI-1"
+            address 1.1.20
+        }
+    }
+}
+"#;
+
+    fn parsed(source: impl Into<String>) -> AuthoredProject {
+        let source = source.into();
+        AuthoredProject::parse(source.clone()).unwrap_or_else(|error| panic!("{error}\n{source}"))
+    }
+
+    fn space(id: &str) -> SpaceId {
+        id.parse().expect("test identifier")
+    }
+
+    fn device(id: &str) -> ProjectDeviceId {
+        id.parse().expect("test identifier")
+    }
+
+    fn named(name: &str) -> Labels {
+        Labels { name: Some(name.into()), ..Labels::default() }
+    }
+
+    /// The lines `after` has and `before` lacks, and the other way round,
+    /// to show that an edit touched nothing else.
+    fn changed_lines<'a>(before: &'a str, after: &'a str) -> (Vec<&'a str>, Vec<&'a str>) {
+        let missing = |from: &'a str, other: &str| {
+            let mut other: Vec<_> = other.lines().collect();
+            from.lines()
+                .filter(|line| match other.iter().position(|candidate| candidate == line) {
+                    Some(at) => {
+                        other.remove(at);
+                        false
+                    }
+                    None => true,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        (missing(after, before), missing(before, after))
+    }
+
+    #[test]
+    fn the_building_lists_its_spaces_in_source_order_with_their_devices() {
+        let project = parsed(HOUSE);
+        let tree = project.building_tree();
+
+        assert_eq!(tree.len(), 1);
+        assert_eq!((tree[0].kind, tree[0].labels.name.as_deref()), (SpaceKind::Building, Some("House")));
+
+        let rooms: Vec<_> = tree[0].spaces[0].spaces.iter().map(|room| (room.id.as_str(), &room.devices[..])).collect();
+        assert_eq!(rooms, [("kitchen", &[device("relay")][..]), ("hall", &[][..])]);
+        assert_eq!(project.devices_without_location(), [device("switch")]);
+        assert_eq!(project.topology_tree()[0].name, "Ground floor");
+    }
+
+    #[test]
+    fn malformed_spaces_and_ranges_are_rejected_where_they_stand() {
+        for (source, message) in [
+            ("space cupboard a {}", "unknown kind of space `cupboard`"),
+            ("space room a {} space floor b { space room a {} }", "duplicate space identifier `a`"),
+            ("space room a { space room a {} }", "duplicate space identifier `a`"),
+            ("space room a { name \"x\" name \"y\" }", "only have one `name`"),
+            ("group_range 32 \"x\"", "a group range is"),
+            ("group_range 1/8 \"x\"", "a group range is"),
+            ("group_range 1 \"x\" group_range 1 \"y\"", "named twice"),
+        ] {
+            let error = AuthoredProject::parse(source).expect_err(source);
+            assert!(error.message.contains(message), "{source}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_device_in_an_unknown_space_is_a_warning() {
+        let project = parsed(HOUSE.replace("location kitchen", "location attic"));
+        let validated = project.validate_download().expect("a place in the building stops no download");
+
+        assert!(validated.diagnostics().iter().any(|diagnostic| diagnostic.message.contains("unknown space `attic`")));
+        assert_eq!(project.devices_without_location(), [device("switch"), device("relay")]);
+    }
+
+    #[test]
+    fn spaces_are_added_at_the_top_inside_another_and_into_an_empty_one() {
+        let project = parsed(HOUSE);
+        let garden = SpaceDraft { id: space("garden"), kind: SpaceKind::Ground, labels: named("Garden") };
+
+        let top = project.render_space_add(None, &garden).expect("space is added");
+        assert!(top.contains("    }\n}\n\nspace ground garden {\n    name \"Garden\"\n}\n\narea 1"), "{top}");
+        assert_eq!(parsed(top).building_tree().len(), 2);
+
+        let board = SpaceDraft { id: space("board"), kind: SpaceKind::DistributionBoard, labels: Labels::default() };
+        let inside = project.render_space_add(Some(&space("hall")), &board).expect("space is added");
+        assert!(
+            inside.contains(
+                "        space room hall {\n            space distribution_board board {\n            }\n        }\n    }\n"
+            ),
+            "{inside}"
+        );
+        assert_eq!(parsed(inside).spaces[&space("board")].parent, Some(space("hall")));
+
+        // A project without a building gets it ahead of its topology, one
+        // without anything gets it all the same.
+        let bare = parsed("area 1 a {\n}\n").render_space_add(None, &garden).expect("space is added");
+        assert_eq!(bare, "space ground garden {\n    name \"Garden\"\n}\n\narea 1 a {\n}\n");
+        assert_eq!(
+            parsed("").render_space_add(None, &garden).expect("space is added"),
+            "space ground garden {\n    name \"Garden\"\n}\n"
+        );
+
+        assert!(matches!(
+            project.render_space_add(None, &SpaceDraft { id: space("hall"), ..garden.clone() }),
+            Err(RenderError::Duplicate(_))
+        ));
+        assert!(matches!(project.render_space_add(Some(&space("attic")), &garden), Err(RenderError::UnknownSpace(_))));
+    }
+
+    #[test]
+    fn a_space_changes_its_kind_and_labels_in_place() {
+        let project = parsed(HOUSE);
+        let draft = SpaceDraft {
+            id: space("ground"),
+            kind: SpaceKind::BuildingPart,
+            labels: Labels { name: None, description: Some("Street level".into()), comment: Some("a\nb".into()) },
+        };
+        let source = project.render_space_update(&draft).expect("space changes");
+
+        let (added, removed) = changed_lines(HOUSE, &source);
+        assert_eq!(added, [
+            "    space building_part ground {",
+            "        description \"Street level\"",
+            "        comment \"a\\nb\"",
+        ]);
+        assert_eq!(removed, ["    space floor ground {", "        name \"Ground floor\""]);
+        assert_eq!(parsed(source).spaces[&space("ground")].labels, draft.labels);
+    }
+
+    #[test]
+    fn a_space_moves_with_its_contents_but_not_into_itself() {
+        let project = parsed(HOUSE);
+        let source = project.render_space_move(&space("ground"), None).expect("space moves");
+
+        assert!(
+            source.contains(
+                "}\n\n# everything at street level\nspace floor ground {\n    name \"Ground floor\"\n    space room kitchen"
+            ),
+            "{source}"
+        );
+
+        let moved = parsed(source);
+        assert_eq!(moved.building_tree().len(), 2);
+        assert_eq!(moved.spaces[&space("kitchen")].parent, Some(space("ground")));
+
+        // And back again, which restores the indentation it had.
+        let back = moved.render_space_move(&space("ground"), Some(&space("house"))).expect("space moves back");
+        assert!(back.contains("\n    space floor ground {\n        name \"Ground floor\"\n"), "{back}");
+        assert_eq!(parsed(back).spaces[&space("ground")].parent, Some(space("house")));
+
+        for inside in ["ground", "kitchen"] {
+            assert!(matches!(
+                project.render_space_move(&space("ground"), Some(&space(inside))),
+                Err(RenderError::SpaceInItself(_))
+            ));
+        }
+    }
+
+    /// The text of a string that spans lines is not indentation.
+    #[test]
+    fn a_move_leaves_a_string_over_several_lines_alone() {
+        let source = "space building house {\n    space room hall { # 1\" pipe\n        comment \"first\n        second \\\" third\n    fourth\"\n        name \"Hall\"\n    }\n}\n";
+        let project = parsed(source);
+        let comment = project.spaces[&space("hall")].labels.comment.clone();
+        assert!(comment.is_some());
+
+        let moved = parsed(project.render_space_move(&space("hall"), None).expect("space moves"));
+        assert_eq!(moved.spaces[&space("hall")].labels.comment, comment);
+        assert!(moved.source().contains("\n    name \"Hall\"\n}\n"), "{}", moved.source());
+    }
+
+    #[test]
+    fn only_an_empty_space_is_deleted() {
+        let project = parsed(HOUSE);
+
+        for occupied in ["house", "ground", "kitchen"] {
+            assert!(matches!(project.render_space_remove(&space(occupied)), Err(RenderError::NotEmpty(_))));
+        }
+
+        let source = project.render_space_remove(&space("hall")).expect("the hall is empty");
+        assert_eq!(changed_lines(HOUSE, &source), (vec![], vec!["        space room hall {}"]));
+    }
+
+    #[test]
+    fn devices_are_placed_moved_and_taken_out_together() {
+        let project = parsed(HOUSE);
+        let both = [device("switch"), device("relay"), device("switch")];
+
+        let placed = project.render_device_location_update(&both, Some(&space("hall"))).expect("devices are placed");
+        assert_eq!(
+            changed_lines(HOUSE, &placed),
+            (vec!["            location hall"; 2], vec!["            location kitchen"])
+        );
+        assert!(placed.contains("device switch {\n            location hall\n            # the switch by the door\n"));
+
+        let placed = parsed(placed);
+        assert!(placed.devices_without_location().is_empty());
+
+        let out = placed.render_device_location_update(&both, None).expect("devices are taken out");
+        assert!(!out.contains("location"));
+        assert_eq!(parsed(out).devices_without_location().len(), 2);
+
+        assert!(matches!(
+            project.render_device_location_update(&both, Some(&space("attic"))),
+            Err(RenderError::UnknownSpace(_))
+        ));
+    }
+
+    #[test]
+    fn device_labels_keep_their_order_and_the_comments_beside_them() {
+        let project = parsed(HOUSE);
+        let labels = Labels {
+            name: Some("Relay \"A\"".into()),
+            description: Some("Lights".into()),
+            comment: Some("Checked".into()),
+        };
+        let source = project.render_device_labels_update(&device("relay"), &labels).expect("labels change");
+
+        assert!(
+            source.contains(concat!(
+                "            name \"Relay \\\"A\\\"\" # in the board\n",
+                "            description \"Lights\"\n",
+                "            comment \"Checked\"\n",
+                "            location kitchen\n",
+            )),
+            "{source}"
+        );
+        assert_eq!(parsed(source).devices[&device("relay")].labels, labels);
+
+        // A blank label is none.
+        let blank = project.render_device_labels_update(&device("relay"), &named("  ")).expect("labels change");
+        assert_eq!(parsed(blank).devices[&device("relay")].labels, Labels::default());
+    }
+
+    #[test]
+    fn labels_on_one_line_stay_on_it() {
+        let project = parsed(HOUSE);
+        let light = NetId::new("light").expect("test identifier");
+        let labels = Labels { description: Some("Ceiling".into()), ..named("Light") };
+        let source = project.render_net_labels_update(&light, &labels).expect("labels change");
+
+        assert!(
+            source.contains(
+                "net light : 1.001 { name \"Light\" description \"Ceiling\" security automatic } # both ends\n"
+            ),
+            "{source}"
+        );
+
+        let project = parsed(source);
+        let source = project
+            .render_net_labels_update(&light, &Labels { comment: Some("x".into()), ..Labels::default() })
+            .expect("labels change");
+        assert_eq!(parsed(source).nets[&light].labels.comment.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn group_ranges_are_named_in_order_and_unnamed_again() {
+        let range = |main, middle| GroupRange::new(main, middle).expect("a valid range");
+        let mut project = parsed(HOUSE);
+
+        for (range, name) in [(range(1, Some(2)), "Upstairs"), (range(1, None), "Light"), (range(3, None), "Heating")] {
+            project = parsed(project.render_group_range_update(range, Some(name)).expect("range is named"));
+        }
+
+        let named =
+            "group_range 1 \"Light\"\ngroup_range 1/2 \"Upstairs\"\ngroup_range 3 \"Heating\"\n\n# the house\nga light";
+        assert!(project.source().starts_with(named), "{}", project.source());
+
+        project = parsed(project.render_group_range_update(range(1, None), Some("Lamps")).expect("range is renamed"));
+        assert_eq!(project.group_ranges[&range(1, None)].name, "Lamps");
+
+        for range in [range(1, Some(2)), range(1, None), range(3, None)] {
+            project = parsed(project.render_group_range_update(range, None).expect("name goes"));
+        }
+        assert!(project.group_ranges.is_empty());
+
+        assert!(matches!(project.render_group_range_update(range(1, None), Some(" ")), Err(RenderError::EmptyName)));
+    }
+}

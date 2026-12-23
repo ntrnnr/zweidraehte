@@ -1,12 +1,15 @@
 //! Lossless authored documents, their syntax and topology validation.
 
+mod attributes;
 mod parser;
 mod render;
+mod render_building;
 mod render_topology;
 mod validate;
 
 pub use parser::ParseError;
 pub use render::{DraftNet, ProjectDeviceDraft, RenderError, render_single_device_project};
+pub use render_building::SpaceDraft;
 pub use render_topology::{LineDraft, SegmentDraft};
 pub use validate::{Download, ValidatedProject, ValidationError};
 
@@ -16,9 +19,10 @@ use std::path::PathBuf;
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::model::{
-    CouplerRole, CouplerRoutingPolicy, DomainAddress, ExternalSender, IpLineConfiguration, IpServiceSecurity,
-    LineTopology, Medium, Net, NetId, NetSecurityPolicy, PathHop, ProjectDevice, ProjectDeviceId, RouterRole,
-    SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, TopologyArea, TopologyError, TopologyLine, TopologySegment,
+    BuildingSpace, CouplerRole, CouplerRoutingPolicy, DomainAddress, ExternalSender, GroupRange, GroupRangeName,
+    IpLineConfiguration, IpServiceSecurity, LineTopology, Medium, Net, NetId, NetSecurityPolicy, PathHop,
+    ProjectDevice, ProjectDeviceId, RouterRole, SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, Space, SpaceId,
+    TopologyArea, TopologyError, TopologyLine, TopologySegment,
 };
 use parser::parse_project;
 
@@ -39,6 +43,10 @@ pub struct AuthoredProject {
     pub nets: BTreeMap<NetId, Net>,
     pub devices: BTreeMap<ProjectDeviceId, ProjectDevice>,
     pub external_senders: BTreeMap<String, ExternalSender>,
+    /// Every space of the building, whatever it is in.
+    /// [`Self::building_tree`] arranges them.
+    pub spaces: BTreeMap<SpaceId, Space>,
+    pub group_ranges: BTreeMap<GroupRange, GroupRangeName>,
     pub(crate) areas: Vec<AuthoredArea>,
 }
 
@@ -420,13 +428,7 @@ impl AuthoredProject {
     /// named apart from its other devices.
     pub fn topology_tree(&self) -> Vec<TopologyArea> {
         let devices_at = |at: SegmentRef, except: Option<&ProjectDeviceId>| {
-            let mut devices: Vec<&ProjectDevice> = self
-                .devices
-                .values()
-                .filter(|device| device.segment_ref() == at && Some(&device.id) != except)
-                .collect();
-            devices.sort_by(|left, right| (left.address, &left.id).cmp(&(right.address, &right.id)));
-            devices.into_iter().map(|device| device.id.clone()).collect::<Vec<_>>()
+            self.devices_by_address(|device| device.segment_ref() == at && Some(&device.id) != except)
         };
 
         self.areas
@@ -464,6 +466,41 @@ impl AuthoredProject {
                     .collect(),
             })
             .collect()
+    }
+
+    /// The building in source order, every space with the devices in it.
+    pub fn building_tree(&self) -> Vec<BuildingSpace> {
+        self.spaces_in(None)
+    }
+
+    fn spaces_in(&self, parent: Option<&SpaceId>) -> Vec<BuildingSpace> {
+        let mut spaces: Vec<&Space> = self.spaces.values().filter(|space| space.parent.as_ref() == parent).collect();
+        spaces.sort_by_key(|space| space.span.start);
+
+        spaces
+            .into_iter()
+            .map(|space| BuildingSpace {
+                id: space.id.clone(),
+                kind: space.kind,
+                labels: space.labels.clone(),
+                devices: self.devices_by_address(|device| device.location.as_ref() == Some(&space.id)),
+                spaces: self.spaces_in(Some(&space.id)),
+            })
+            .collect()
+    }
+
+    /// The devices without a place in the building, by address: those that
+    /// name none, and those that name a space the project does not have.
+    pub fn devices_without_location(&self) -> Vec<ProjectDeviceId> {
+        self.devices_by_address(|device| {
+            device.location.as_ref().is_none_or(|location| !self.spaces.contains_key(location))
+        })
+    }
+
+    fn devices_by_address(&self, wanted: impl Fn(&ProjectDevice) -> bool) -> Vec<ProjectDeviceId> {
+        let mut devices: Vec<&ProjectDevice> = self.devices.values().filter(|device| wanted(device)).collect();
+        devices.sort_by_key(|device| (device.address, &device.id));
+        devices.into_iter().map(|device| device.id.clone()).collect()
     }
 
     pub fn topology_lines(&self) -> impl Iterator<Item = LineTopology> + '_ {

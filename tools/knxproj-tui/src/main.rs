@@ -534,6 +534,8 @@ fn add_placed_catalog_device(
     let device_id = request.device_id;
     let mut draft = ProjectDeviceDraft {
         id: device_id.clone(),
+        labels: Default::default(),
+        location: None,
         active: true,
         product: ProductReference::Package {
             package: ProjectPackageId::from_bytes(*request.selector.package.as_bytes()),

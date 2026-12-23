@@ -1784,7 +1784,7 @@ impl App {
                                 self.navigation.status_message = Some(format!(
                                     "Net {}{}: {}, DPT {}, {:?}",
                                     entry.id,
-                                    entry.name.as_ref().map_or_else(String::new, |name| format!(" ({name})")),
+                                    entry.labels.name.as_ref().map_or_else(String::new, |name| format!(" ({name})")),
                                     entry.address,
                                     entry.dpt,
                                     entry.security
@@ -1868,7 +1868,7 @@ impl App {
             .context()
             .and_then(|context| context.authored.as_ref())
             .and_then(|project| project.nets.get(&net))
-            .and_then(|entry| entry.name.clone())
+            .and_then(|entry| entry.labels.name.clone())
             .unwrap_or_else(|| net.to_string());
         let cursor = name.len();
         self.navigation.edit_mode = EditMode::NetNameInput { net, buffer: name, cursor };
@@ -4095,7 +4095,7 @@ mod project_editor_tests {
         app.answer_topology_deletion(true);
         let action = app.take_pending_topology_action().expect("a deletion");
         let error = app.apply_topology_action(action).expect_err("the line is not empty");
-        assert!(error.contains("still holds devices"), "{error}");
+        assert!(error.contains("is not empty"), "{error}");
     }
 
     #[test]
@@ -4554,7 +4554,7 @@ mod project_editor_tests {
                 .context()
                 .and_then(|context| context.authored.as_ref())
                 .and_then(|project| project.nets.get(&net))
-                .and_then(|entry| entry.name.as_deref()),
+                .and_then(|entry| entry.labels.name.as_deref()),
             Some("Ceiling lights")
         );
     }

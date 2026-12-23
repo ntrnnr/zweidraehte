@@ -144,7 +144,7 @@ impl ProjectNavigation {
                 targets.push(ProjectNavigationTarget::Net(net.id.clone()));
 
                 let identity =
-                    net.name.as_ref().map_or_else(|| net.id.to_string(), |name| format!("{name}  [{}]", net.id));
+                    net.labels.name.as_ref().map_or_else(|| net.id.to_string(), |name| format!("{name}  [{}]", net.id));
 
                 ProjectNetRow {
                     id: net.id.clone(),
@@ -362,7 +362,7 @@ impl ProjectOverview {
                 members.sort();
 
                 let identity =
-                    net.name.as_ref().map_or_else(|| net.id.to_string(), |name| format!("{name} [{}]", net.id));
+                    net.labels.name.as_ref().map_or_else(|| net.id.to_string(), |name| format!("{name} [{}]", net.id));
                 format!("{identity}  {}  {}  {:?}  [{}]", net.address, net.dpt, net.security, members.join(", "))
             })
             .collect();

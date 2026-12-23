@@ -17,11 +17,12 @@ use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use super::{AuthoredArea, AuthoredLabel, AuthoredLine, AuthoredProject, AuthoredSegment};
 use crate::model::{
-    CouplerRoutingPolicy, DataSecureMode, DomainAddress, ExternalSender, IpAssignment, IpDeviceConfiguration,
-    IpLineConfiguration, IpSecurityIntent, IpServiceSecurity, IpTunnellingUserBinding, Medium, MembershipRole, Net,
-    NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectMembership, ObjectPriority, ParamValue, ParameterAssignment,
-    ProductReference, ProjectDevice, ProjectDeviceId, ProjectDeviceRf, ProjectInstallationId,
-    ProjectObjectConfiguration, ProjectPackageId, SourceSpan,
+    AttributeSpans, CouplerRoutingPolicy, DataSecureMode, DeclarationSpans, DomainAddress, ExternalSender, GroupRange,
+    GroupRangeName, IpAssignment, IpDeviceConfiguration, IpLineConfiguration, IpSecurityIntent, IpServiceSecurity,
+    IpTunnellingUserBinding, Labels, Medium, MembershipRole, Net, NetId, NetSecurityPolicy, ObjectFlagOverrides,
+    ObjectMembership, ObjectPriority, ParamValue, ParameterAssignment, ProductReference, ProjectDevice,
+    ProjectDeviceId, ProjectDeviceRf, ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId, SourceSpan,
+    Space, SpaceId, SpaceKind,
 };
 
 #[derive(Parser)]
@@ -46,6 +47,8 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
     let mut devices = BTreeMap::new();
     let mut external_senders = BTreeMap::new();
     let mut areas = Vec::new();
+    let mut spaces = BTreeMap::new();
+    let mut group_ranges = BTreeMap::new();
     let mut language = None;
     let mut language_decl_span = None;
     let mut language_value_span = None;
@@ -74,6 +77,15 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
                 language_decl_span = Some(declaration_span);
                 language_value_span = Some(value_span);
             }
+            Rule::group_range_decl => {
+                let named = parse_group_range(declaration, &source)?;
+                let (range, declaration_span) = (named.range, named.span);
+
+                if group_ranges.insert(range, named).is_some() {
+                    return Err(error_at(&source, declaration_span, format!("group range {range} is named twice")));
+                }
+            }
+            Rule::space_decl => parse_space(declaration, None, &mut spaces, &source)?,
             Rule::ga_decl => {
                 let (id, address, declaration_span) = parse_group_address_declaration(declaration, &source)?;
                 if group_addresses.insert(id.clone(), (address, declaration_span)).is_some() {
@@ -118,19 +130,19 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
 
     let mut nets = BTreeMap::new();
     for (id, raw) in raw_nets {
-        let Some((address, _)) = group_addresses.remove(&id) else {
+        let Some((address, address_decl_span)) = group_addresses.remove(&id) else {
             return Err(error_at(&source, raw.span, format!("net `{id}` has no matching `ga` declaration")));
         };
 
         nets.insert(id.clone(), Net {
             id,
-            name: raw.name,
+            labels: raw.labels,
             address,
             dpt: raw.dpt,
             security: raw.security,
             security_span: raw.security_span,
-            security_decl_span: raw.security_decl_span,
-            name_span: raw.name_span,
+            attributes: raw.attributes,
+            address_decl_span,
             span: raw.span,
         });
     }
@@ -152,6 +164,8 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
         nets,
         devices,
         external_senders,
+        spaces,
+        group_ranges,
         areas,
     })
 }
@@ -159,12 +173,11 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
 #[derive(Debug, Clone)]
 struct RawNet {
     id: NetId,
-    name: Option<String>,
+    labels: Labels,
     dpt: String,
     security: NetSecurityPolicy,
     security_span: SourceSpan,
-    security_decl_span: SourceSpan,
-    name_span: Option<SourceSpan>,
+    attributes: AttributeSpans,
     span: SourceSpan,
 }
 
@@ -187,16 +200,19 @@ fn parse_net(pair: Pair<'_, Rule>, source: &str) -> Result<RawNet, ParseError> {
         .expect("the grammar's identifier rule is the net-id rule");
     let dpt_pair = fields.next().expect("grammar supplies DPT");
     let dpt = canonical_dpt(dpt_pair.as_str(), span(&dpt_pair), source)?;
-    let next = fields.next().expect("grammar supplies net contents");
-    let (name, name_span, security) = if next.as_rule() == Rule::name_decl {
-        let name_pair = meaningful(next).next().expect("grammar supplies net name");
-        let name_span = span(&name_pair);
-        let name = unquote(name_pair, source)?;
-        (Some(name), Some(name_span), fields.next().expect("grammar supplies security declaration"))
-    } else {
-        (None, None, next)
+
+    let mut body = Attributes::default();
+    let security = loop {
+        let field = fields.next().expect("the grammar ends a net with its security declaration");
+        body.saw(&field);
+
+        if field.as_rule() == Rule::security_decl {
+            break field;
+        }
+
+        body.take(field, declaration_span, source)?;
     };
-    let security_decl_span = span(&security);
+
     let policy_pair = meaningful(security).next().expect("grammar supplies security policy");
     let security_span = span(&policy_pair);
     let security = match policy_pair.as_str() {
@@ -206,7 +222,134 @@ fn parse_net(pair: Pair<'_, Rule>, source: &str) -> Result<RawNet, ParseError> {
         "authentication_confidentiality" => NetSecurityPolicy::AuthenticationConfidentiality,
         other => return Err(error_at(source, span(&policy_pair), format!("unknown security policy `{other}`"))),
     };
-    Ok(RawNet { id, name, dpt, security, security_span, security_decl_span, name_span, span: declaration_span })
+    let Attributes { labels, spans: attributes, .. } = body;
+    Ok(RawNet { id, labels, dpt, security, security_span, attributes, span: declaration_span })
+}
+
+// ================================================================================
+// Labels, spaces and group ranges
+// ================================================================================
+
+/// The labels and the location of a declaration, collected as its body is
+/// read. Each may stand anywhere the grammar allows it, once.
+#[derive(Default)]
+struct Attributes {
+    labels: Labels,
+    location: Option<SpaceId>,
+    spans: AttributeSpans,
+}
+
+impl Attributes {
+    /// Note `item` as the first of the body, where it is.
+    fn saw(&mut self, item: &Pair<'_, Rule>) {
+        self.spans.first_item.get_or_insert(span(item));
+    }
+
+    /// Record `item`, which is one of the label declarations or a location.
+    fn take(&mut self, item: Pair<'_, Rule>, enclosing: SourceSpan, source: &str) -> Result<(), ParseError> {
+        let rule = item.as_rule();
+        let declaration = span(&item);
+        let value = meaningful(item).next().expect("grammar supplies a value");
+        let spans = DeclarationSpans { declaration, value: span(&value) };
+
+        let (keyword, slot) = match rule {
+            Rule::name_decl => {
+                self.labels.name = Some(unquote(value, source)?);
+                ("name", &mut self.spans.name)
+            }
+            Rule::description_decl => {
+                self.labels.description = Some(unquote(value, source)?);
+                ("description", &mut self.spans.description)
+            }
+            Rule::comment_decl => {
+                self.labels.comment = Some(unquote(value, source)?);
+                ("comment", &mut self.spans.comment)
+            }
+            Rule::location_decl => {
+                self.location =
+                    Some(SpaceId::new(value.as_str()).expect("the grammar's identifier rule is the space-id rule"));
+                ("location", &mut self.spans.location)
+            }
+            rule => unreachable!("the caller passes attributes only, not {rule:?}"),
+        };
+
+        if slot.replace(spans).is_some() {
+            return Err(error_at(source, enclosing, format!("a declaration may only have one `{keyword}`")));
+        }
+
+        Ok(())
+    }
+}
+
+/// Read a space and the spaces in it into `spaces`, which is flat: an
+/// identifier is unique in the whole building, not within its parent, so
+/// that a device can name its place without a path.
+fn parse_space(
+    pair: Pair<'_, Rule>,
+    parent: Option<&SpaceId>,
+    spaces: &mut BTreeMap<SpaceId, Space>,
+    source: &str,
+) -> Result<(), ParseError> {
+    let space_span = span(&pair);
+    let mut fields = meaningful(pair);
+
+    let kind_pair = fields.next().expect("grammar supplies the kind of space");
+    let kind_span = span(&kind_pair);
+    let kind = SpaceKind::from_spelling(kind_pair.as_str()).ok_or_else(|| {
+        let known = SpaceKind::ALL.iter().map(|kind| format!("`{}`", kind.as_str())).collect::<Vec<_>>().join(", ");
+        error_at(source, kind_span, format!("unknown kind of space `{}`; expected {known}", kind_pair.as_str()))
+    })?;
+
+    let id = SpaceId::new(required_text(fields.next(), Rule::identifier))
+        .expect("the grammar's identifier rule is the space-id rule");
+
+    let mut body = Attributes::default();
+    for item in fields {
+        body.saw(&item);
+
+        match item.as_rule() {
+            Rule::space_decl => parse_space(item, Some(&id), spaces, source)?,
+            _ => body.take(item, space_span, source)?,
+        }
+    }
+
+    let space = Space {
+        id: id.clone(),
+        kind,
+        labels: body.labels,
+        parent: parent.cloned(),
+        kind_span,
+        attributes: body.spans,
+        span: space_span,
+    };
+    if spaces.insert(id.clone(), space).is_some() {
+        return Err(error_at(source, space_span, format!("duplicate space identifier `{id}`")));
+    }
+
+    Ok(())
+}
+
+fn parse_group_range(pair: Pair<'_, Rule>, source: &str) -> Result<GroupRangeName, ParseError> {
+    let declaration_span = span(&pair);
+    let mut fields = meaningful(pair);
+    let range_pair = fields.next().expect("grammar supplies a group range");
+    let name_pair = fields.next().expect("grammar supplies a range name");
+
+    let number = |text: &str| text.parse::<u8>().ok();
+    let range = match range_pair.as_str().split_once('/') {
+        Some((main, middle)) => {
+            number(main).zip(number(middle)).and_then(|(main, middle)| GroupRange::new(main, Some(middle)))
+        }
+        None => number(range_pair.as_str()).and_then(|main| GroupRange::new(main, None)),
+    }
+    .ok_or_else(|| {
+        error_at(source, span(&range_pair), "a group range is a main group 0..31, or main/middle with middle 0..7")
+    })?;
+
+    let name_span = span(&name_pair);
+    let name = unquote(name_pair, source)?;
+
+    Ok(GroupRangeName { range, name, name_span, span: declaration_span })
 }
 
 struct ParsedArea {
@@ -224,7 +367,7 @@ fn parse_area(pair: Pair<'_, Rule>, ip_lines: &IpLines, source: &str) -> Result<
     let mut fields = meaningful(pair);
     let area_pair = fields.next().expect("grammar supplies area number");
     let area = bounded_u8(&area_pair, 15, "area must be 0..15", source)?;
-    let label = label(&area_pair, fields.next().expect("grammar supplies area name"));
+    let label = label(&area_pair, fields.next().expect("grammar supplies area name"), source)?;
 
     let mut devices = Vec::new();
     let mut lines = Vec::new();
@@ -239,8 +382,14 @@ fn parse_area(pair: Pair<'_, Rule>, ip_lines: &IpLines, source: &str) -> Result<
 }
 
 /// The number and name of an area, line or segment declaration.
-fn label(number: &Pair<'_, Rule>, name: Pair<'_, Rule>) -> AuthoredLabel {
-    AuthoredLabel { number_span: span(number), name: name.as_str().to_owned(), name_span: span(&name) }
+fn label(number: &Pair<'_, Rule>, name: Pair<'_, Rule>, source: &str) -> Result<AuthoredLabel, ParseError> {
+    let name_span = span(&name);
+    let name = match name.as_rule() {
+        Rule::quoted_string => unquote(name, source)?,
+        _ => name.as_str().to_owned(),
+    };
+
+    Ok(AuthoredLabel { number_span: span(number), name, name_span })
 }
 
 // ================================================================================
@@ -420,7 +569,7 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, ip_lines: &IpLines, source: &str) 
     let mut fields = meaningful(pair).peekable();
     let line_pair = fields.next().expect("grammar supplies line number");
     let line = bounded_u8(&line_pair, 15, "line must be 0..15", source)?;
-    let line_label = label(&line_pair, fields.next().expect("grammar supplies line name"));
+    let line_label = label(&line_pair, fields.next().expect("grammar supplies line name"), source)?;
 
     let header = parse_line_header(&mut fields, line_span, source)?;
     let medium = header.medium;
@@ -507,7 +656,7 @@ fn parse_segment(
         return Err(error_at(source, span(&number_pair), "segment 0 is the line itself; sub-segments count from 1"));
     }
 
-    let segment_label = label(&number_pair, fields.next().expect("grammar supplies segment name"));
+    let segment_label = label(&number_pair, fields.next().expect("grammar supplies segment name"), source)?;
     let medium_pair = fields.next().expect("grammar supplies medium");
     let mut header_span = span(&medium_pair);
     let medium = parse_medium(medium_pair, source)?;
@@ -601,9 +750,15 @@ fn parse_device(
 
     let mut parameters = Vec::new();
     let mut objects = BTreeMap::new();
+    let mut body = Attributes::default();
 
     for item in fields {
+        body.saw(&item);
+
         match item.as_rule() {
+            Rule::name_decl | Rule::description_decl | Rule::comment_decl | Rule::location_decl => {
+                body.take(item, device_span, source)?;
+            }
             Rule::product_decl => {
                 let value = meaningful(item).next().expect("grammar supplies package ID");
                 let value_span = span(&value);
@@ -1005,7 +1160,9 @@ fn parse_device(
 
     Ok(ProjectDevice {
         id,
-        name: None,
+        labels: body.labels,
+        location: body.location,
+        attributes: body.spans,
         active: active.unwrap_or(true),
         area,
         line,
@@ -1176,7 +1333,12 @@ fn is_keyword(rule: Rule) -> bool {
         rule,
         Rule::kw_ga
             | Rule::kw_net
+            | Rule::kw_group_range
             | Rule::kw_name
+            | Rule::kw_description
+            | Rule::kw_comment
+            | Rule::kw_space
+            | Rule::kw_location
             | Rule::kw_security
             | Rule::kw_area
             | Rule::kw_line
@@ -1436,7 +1598,7 @@ external_sender visualisation {
             GroupAddress::from_three_level(1, 0, 1)
         );
         assert_eq!(
-            project.nets[&NetId::new("kitchen_switch").expect("literal is an identifier")].name.as_deref(),
+            project.nets[&NetId::new("kitchen_switch").expect("literal is an identifier")].labels.name.as_deref(),
             Some("Kitchen switch")
         );
         assert_eq!(project.devices["button"].serial, Some([0x00, 0xFA, 0, 0, 0, 1]));

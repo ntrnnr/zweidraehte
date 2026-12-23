@@ -20,7 +20,7 @@ use zweidraehte_proto::address::IndividualAddress;
 
 use super::render::{
     DeviceKeyword, ProjectDeviceDraft, RenderError, append_block, declaration_indent, header_declarations,
-    insert_new_nets, remove_declaration, render_declaration, validate_domain, validate_draft,
+    insert_new_nets, quote, remove_declaration, render_declaration, validate_domain, validate_draft,
 };
 use super::{AuthoredArea, AuthoredLine, AuthoredProject, AuthoredSegment};
 use crate::{DomainAddress, IpLineConfiguration, Medium, ProjectDevice, ProjectDeviceId, SourceSpan};
@@ -92,10 +92,14 @@ impl SegmentDraft {
     }
 }
 
-/// Names follow the grammar's `identifier`, the same rule device
-/// identifiers follow.
 fn validate_name(name: &str) -> Result<(), RenderError> {
-    ProjectDeviceId::new(name).map(drop).map_err(|_| RenderError::InvalidName(name.to_owned()))
+    if name.trim().is_empty() { Err(RenderError::EmptyName) } else { Ok(()) }
+}
+
+/// The name of an area, line or segment as it is written: bare where it is
+/// an identifier, quoted otherwise.
+fn container_name(name: &str) -> String {
+    if ProjectDeviceId::new(name).is_ok() { name.to_owned() } else { quote(name) }
 }
 
 impl AuthoredProject {
@@ -116,7 +120,7 @@ impl AuthoredProject {
         }
 
         let mut source = self.source.clone();
-        let block = format!("area {number} {name} {{\n}}\n");
+        let block = format!("area {number} {} {{\n}}\n", container_name(name));
         let before = self.areas.iter().filter(|area| area.number < number).max_by_key(|area| area.span.end);
 
         match (before, self.areas.first()) {
@@ -145,7 +149,7 @@ impl AuthoredProject {
 
         validate_name(name)?;
 
-        let mut replacements = vec![(area.label.name_span, name.to_owned())];
+        let mut replacements = vec![(area.label.name_span, container_name(name))];
 
         if new_number != number {
             if self.areas.iter().any(|other| other.number == new_number) {
@@ -190,7 +194,7 @@ impl AuthoredProject {
 
         let prefix = self.child_prefix(authored.span);
         let step = self.indent_step();
-        let mut block = format!("{prefix}line {} {} {{\n", draft.number, draft.name);
+        let mut block = format!("{prefix}line {} {} {{\n", draft.number, container_name(&draft.name));
 
         for declaration in draft.header() {
             block.push_str(&format!("{prefix}{step}{declaration}\n"));
@@ -227,7 +231,7 @@ impl AuthoredProject {
 
         let (authored_area, authored) = self.unique_line_for_edit(area, line)?;
         let mut replacements = vec![
-            (authored.label.name_span, draft.name.clone()),
+            (authored.label.name_span, container_name(&draft.name)),
             (authored.header_span, self.header_text(authored.header_span, &draft.header())),
         ];
 
@@ -303,7 +307,7 @@ impl AuthoredProject {
 
         let prefix = self.child_prefix(authored.span);
         let step = self.indent_step();
-        let mut block = format!("{prefix}segment {} {} {{\n", draft.number, draft.name);
+        let mut block = format!("{prefix}segment {} {} {{\n", draft.number, container_name(&draft.name));
 
         for declaration in draft.header() {
             block.push_str(&format!("{prefix}{step}{declaration}\n"));
@@ -338,7 +342,7 @@ impl AuthoredProject {
 
         let replacements = vec![
             (authored.label.number_span, draft.number.to_string()),
-            (authored.label.name_span, draft.name.clone()),
+            (authored.label.name_span, container_name(&draft.name)),
             (authored.header_span, self.header_text(authored.header_span, &draft.header())),
         ];
 
@@ -415,44 +419,15 @@ impl AuthoredProject {
             return Ok(apply(&self.source, vec![(device.address_decl_span, new_address)]));
         }
 
-        // The declaration as written, with the comments that describe it
-        // and the address replaced, then re-indented line by line to the
-        // indentation of its new place.
-        let moved = with_leading_comments(&self.source, device.span);
-        let mut declaration = self.source[moved.start..moved.end].to_owned();
-        let address_at = device.address_decl_span.start - moved.start;
-        let address_end = device.address_decl_span.end - moved.start;
-        declaration.replace_range(address_at..address_end, &new_address);
-
-        let old_prefix = declaration_indent(&self.source, device.span).map_or("", |(_, prefix)| prefix);
         let container = target_segment.map_or(target_line.span, |segment| segment.span);
-        let new_prefix = self.child_prefix(container);
-        let block = declaration
-            .lines()
-            .enumerate()
-            .map(|(index, text)| match (index, text.strip_prefix(old_prefix)) {
-                (0, _) => format!("{new_prefix}{text}\n"),
-                (_, Some(rest)) if !text.trim().is_empty() => format!("{new_prefix}{rest}\n"),
-                _ => format!("{text}\n"),
-            })
-            .collect::<String>();
 
-        let (insert_at, inserted) = last_child(&self.source, container, &block);
-        let mut source = self.source.clone();
-
-        // Edit the later place first, so the earlier one's offsets stay
-        // valid. The removal takes the comments and a blank line above the
-        // declaration, all of which lie after a container that ends
-        // before it.
-        if insert_at >= moved.end {
-            source.insert_str(insert_at, &inserted);
-            remove_topology_declaration(&mut source, device.span);
-        } else {
-            remove_topology_declaration(&mut source, device.span);
-            source.insert_str(insert_at, &inserted);
-        }
-
-        Ok(source)
+        relocate(
+            &self.source,
+            device.span,
+            &[(device.address_decl_span, new_address)],
+            &self.child_prefix(container),
+            |block| Ok(last_child(&self.source, container, block)),
+        )
     }
 
     /// Delete a device's declaration and the comments directly above it.
@@ -540,7 +515,7 @@ impl AuthoredProject {
 
     /// One indentation step: the difference between the first line's and
     /// its area's indentation, four spaces where the source shows none.
-    fn indent_step(&self) -> String {
+    pub(super) fn indent_step(&self) -> String {
         self.areas
             .iter()
             .find_map(|area| {
@@ -554,7 +529,7 @@ impl AuthoredProject {
 
     /// The indentation of a declaration inside the container at `span`: the
     /// container's own indentation and one step.
-    fn child_prefix(&self, span: SourceSpan) -> String {
+    pub(super) fn child_prefix(&self, span: SourceSpan) -> String {
         let own = declaration_indent(&self.source, span).map_or("", |(_, prefix)| prefix);
         format!("{own}{}", self.indent_step())
     }
@@ -572,8 +547,12 @@ impl AuthoredProject {
 
 /// Apply replacements from the end of the source towards its start, so
 /// earlier spans stay valid.
-fn apply(source: &str, mut replacements: Vec<(SourceSpan, String)>) -> String {
-    replacements.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+///
+/// An empty span inserts. Texts inserted at one place keep the order they
+/// were given in, and stand before a replacement that starts there.
+pub(super) fn apply(source: &str, mut replacements: Vec<(SourceSpan, String)>) -> String {
+    replacements.reverse();
+    replacements.sort_by_key(|(span, _)| std::cmp::Reverse((span.start, span.end)));
 
     let mut source = source.to_owned();
 
@@ -589,12 +568,12 @@ fn starts_own_line(source: &str, span: SourceSpan) -> bool {
     declaration_indent(source, span).is_some()
 }
 
-fn line_start(source: &str, at: usize) -> usize {
+pub(super) fn line_start(source: &str, at: usize) -> usize {
     source[..at].rfind('\n').map_or(0, |newline| newline + 1)
 }
 
 /// The start of the line after the one `at` is on.
-fn line_end(source: &str, at: usize) -> usize {
+pub(super) fn line_end(source: &str, at: usize) -> usize {
     source[at..].find('\n').map_or(source.len(), |offset| at + offset + 1)
 }
 
@@ -602,7 +581,7 @@ fn line_end(source: &str, at: usize) -> usize {
 /// above it, which describe it: from the first such comment (after its
 /// indentation) to the end of the declaration. A blank line ends the
 /// comments, and a declaration that shares its line owns none.
-fn with_leading_comments(source: &str, span: SourceSpan) -> SourceSpan {
+pub(super) fn with_leading_comments(source: &str, span: SourceSpan) -> SourceSpan {
     if !starts_own_line(source, span) {
         return span;
     }
@@ -626,11 +605,87 @@ fn with_leading_comments(source: &str, span: SourceSpan) -> SourceSpan {
     SourceSpan { start, end: span.end }
 }
 
+/// Cut the declaration at `span` out, with the comments that describe it,
+/// and paste it where `place` says for its text. `changes` are made in it on
+/// the way, and it is indented anew with `prefix`.
+pub(super) fn relocate(
+    source: &str,
+    span: SourceSpan,
+    changes: &[(SourceSpan, String)],
+    prefix: &str,
+    place: impl FnOnce(&str) -> Result<(usize, String), RenderError>,
+) -> Result<String, RenderError> {
+    let moved = with_leading_comments(source, span);
+    let within = |span: SourceSpan| SourceSpan { start: span.start - moved.start, end: span.end - moved.start };
+    let changes = changes.iter().map(|(span, text)| (within(*span), text.clone())).collect();
+    let declaration = apply(&source[moved.start..moved.end], changes);
+
+    let old_prefix = declaration_indent(source, span).map_or("", |(_, prefix)| prefix);
+    let (insert_at, inserted) = place(&reindent(&declaration, old_prefix, prefix))?;
+    let mut source = source.to_owned();
+
+    // Edit the later place first, so the earlier one's offsets stay valid.
+    // The removal takes the comments and a blank line above the
+    // declaration, all of which lie after a container that ends before it.
+    if insert_at >= moved.end {
+        source.insert_str(insert_at, &inserted);
+        remove_topology_declaration(&mut source, span);
+    } else {
+        remove_topology_declaration(&mut source, span);
+        source.insert_str(insert_at, &inserted);
+    }
+
+    Ok(source)
+}
+
+/// `declaration` as whole lines, each with `old` at its start replaced by
+/// `new`. The first line has lost its indentation already. A line that
+/// begins inside a quoted string is part of the string and stays as it is.
+fn reindent(declaration: &str, old: &str, new: &str) -> String {
+    let mut output = String::new();
+    let mut in_string = false;
+
+    for (index, text) in declaration.split_inclusive('\n').enumerate() {
+        match text.strip_prefix(old) {
+            _ if in_string => output.push_str(text),
+            _ if index == 0 => output.push_str(&format!("{new}{text}")),
+            Some(rest) if !text.trim().is_empty() => output.push_str(&format!("{new}{rest}")),
+            _ => output.push_str(text),
+        }
+
+        // Follow the strings of the line. A quote in a comment opens none,
+        // and an escaped one closes none.
+        let mut characters = text.chars().peekable();
+        while let Some(character) = characters.next() {
+            match character {
+                '\\' if in_string => drop(characters.next()),
+                '"' => in_string = !in_string,
+                '#' if !in_string => break,
+                '/' if !in_string && characters.peek() == Some(&'/') => break,
+                _ => {}
+            }
+        }
+    }
+
+    output.push('\n');
+    output
+}
+
+/// Where the whole lines `block` go to stand before the declaration at
+/// `span` and the comments that describe it, and the text to insert there.
+pub(super) fn insert_before_declaration(source: &str, span: SourceSpan, block: &str) -> (usize, String) {
+    if starts_own_line(source, span) {
+        (line_start(source, with_leading_comments(source, span).start), block.to_owned())
+    } else {
+        (span.start, format!("\n{block}"))
+    }
+}
+
 /// Delete a topology declaration with the comments that describe it, and
 /// the blank line that separated it from what came before where nothing
 /// follows it to separate: a blank line or the container's closing brace.
 /// A declaration's own lines are all it leaves behind.
-fn remove_topology_declaration(source: &mut String, span: SourceSpan) {
+pub(super) fn remove_topology_declaration(source: &mut String, span: SourceSpan) {
     let span = with_leading_comments(source, span);
     let first_line = line_start(source, span.start);
     let own_lines = starts_own_line(source, span) && source[span.end..line_end(source, span.end)].trim().is_empty();
@@ -654,14 +709,15 @@ fn remove_topology_declaration(source: &mut String, span: SourceSpan) {
 /// container at `span`, and the text to insert there: before the closing
 /// brace's line where the brace stands alone, else before the brace on
 /// lines of its own.
-fn last_child(source: &str, span: SourceSpan, block: &str) -> (usize, String) {
+pub(super) fn last_child(source: &str, span: SourceSpan, block: &str) -> (usize, String) {
     let closing = span.end - 1;
     let start = line_start(source, closing);
 
     if start > span.start && source[start..closing].trim().is_empty() {
         (start, block.to_owned())
     } else {
-        (closing, format!("\n{block}"))
+        let indent = declaration_indent(source, span).map_or("", |(_, prefix)| prefix);
+        (closing, format!("\n{block}{indent}"))
     }
 }
 
@@ -748,11 +804,22 @@ area 1 bench {
         assert!(project.source().contains("area 3 shed {"));
         assert!(matches!(project.render_area_update(1, 4, "bench"), Err(RenderError::NotEmpty(_))));
         assert!(matches!(project.render_area_add(1, "again"), Err(RenderError::Duplicate(_))));
-        assert!(matches!(project.render_area_add(5, "9lives"), Err(RenderError::InvalidName(_))));
+        assert!(matches!(project.render_area_add(5, " "), Err(RenderError::EmptyName)));
 
         let project = reparsed(project.render_area_remove(3).expect("an empty area goes"));
         assert!(!project.source().contains("shed"));
         assert!(matches!(project.render_area_remove(1), Err(RenderError::NotEmpty(_))));
+    }
+
+    #[test]
+    fn a_container_name_is_free_text_and_quoted_only_where_it_must_be() {
+        let project = reparsed(bench().render_area_update(1, 1, "Haus \"Süd\"").expect("area is renamed"));
+        assert!(project.source().contains(r#"area 1 "Haus \"Süd\"" {"#));
+        assert_eq!(project.topology_tree()[0].name, "Haus \"Süd\"");
+
+        let project = reparsed(project.render_line_add(1, &tp_line(3, "1. OG")).expect("line is added"));
+        let project = reparsed(project.render_line_update(1, 3, &tp_line(3, "attic_3")).expect("line is renamed"));
+        assert!(project.source().contains("line 3 attic_3 {"));
     }
 
     #[test]

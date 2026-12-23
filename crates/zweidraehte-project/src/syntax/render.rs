@@ -9,11 +9,13 @@ use std::fmt::Write as _;
 use thiserror::Error;
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
+use super::attributes::label_declarations;
 use super::{AuthoredLine, AuthoredProject};
 use crate::{
     CouplerRoutingPolicy, DataSecureMode, DomainAddress, IpAssignment, IpDeviceConfiguration, IpLineConfiguration,
-    IpServiceSecurity, Medium, MembershipRole, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority,
+    IpServiceSecurity, Labels, Medium, MembershipRole, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority,
     ParamValue, ParameterAssignment, ProductReference, ProjectDeviceId, ProjectDeviceRf, ProjectObjectConfiguration,
+    SpaceId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +29,11 @@ pub struct DraftNet {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectDeviceDraft {
     pub id: ProjectDeviceId,
+    pub labels: Labels,
+    /// The space of the building the device is in. An editor that rewrites
+    /// a device carries this and the labels over, as it does everything
+    /// else the project says about it.
+    pub location: Option<SpaceId>,
     pub active: bool,
     /// Complete immutable package selector. A draft cannot name a package
     /// without also naming its exact `CatalogItem` leaf.
@@ -67,8 +74,12 @@ pub enum RenderError {
     NetConflict(NetId),
     #[error("the project has no net `{0}`")]
     UnknownNet(NetId),
-    #[error("a group-address name cannot be empty")]
-    EmptyNetName,
+    #[error("a name cannot be empty")]
+    EmptyName,
+    #[error("the project has no space `{0}`")]
+    UnknownSpace(SpaceId),
+    #[error("space `{0}` cannot be moved into itself")]
+    SpaceInItself(SpaceId),
     #[error("area {area}, line {line} uses {existing:?}, not {requested:?}")]
     MediumConflict { area: u8, line: u8, existing: Medium, requested: Medium },
     #[error("area {area}, line {line} uses domain {existing:?}, not {requested:?}")]
@@ -101,20 +112,24 @@ pub enum RenderError {
     UnknownSegment { area: u8, line: u8, segment: u8 },
     #[error("the project already has {0}")]
     Duplicate(String),
-    #[error("{0} still holds devices; move or delete them first")]
+    #[error("{0} is not empty; move or delete what is in it first")]
     NotEmpty(String),
     #[error("`{0}` is the coupler of its segment; delete the segment instead")]
     CouplerOfSegment(ProjectDeviceId),
     #[error("individual address {0} is already in use")]
     AddressInUse(IndividualAddress),
-    #[error("`{0}` is not a name: use a letter or `_`, then letters, digits, `_` or `-`")]
-    InvalidName(String),
     #[error("area and line numbers are 0..15, segment numbers 1..255")]
     InvalidNumber,
 }
 
 /// Render a complete minimal one-device project.
+///
+/// The project has no building, so the draft names no location.
 pub fn render_single_device_project(draft: &ProjectDeviceDraft) -> Result<String, RenderError> {
+    if let Some(location) = &draft.location {
+        return Err(RenderError::UnknownSpace(location.clone()));
+    }
+
     validate_product_reference(&draft.product)?;
     validate_topology_draft(draft)?;
 
@@ -238,44 +253,6 @@ impl AuthoredProject {
                 (None, None) => {}
             }
         }
-
-        Ok(source)
-    }
-
-    /// Change a net's human-readable name without changing its stable ID.
-    ///
-    /// Net IDs are referenced by memberships, keys and mutable deployment
-    /// state. A presentation rename must therefore edit only this label. When
-    /// the declaration already has a name, only its quoted token is replaced;
-    /// adding the first name uses the security declaration as a local anchor
-    /// and preserves every other authored byte.
-    pub fn render_net_name_update(&self, id: &NetId, name: &str) -> Result<String, RenderError> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(RenderError::EmptyNetName);
-        }
-
-        let net = self.nets.get(id).ok_or_else(|| RenderError::UnknownNet(id.clone()))?;
-        let quoted = quote(name);
-        let mut source = self.source.clone();
-
-        if let Some(span) = net.name_span {
-            source.replace_range(span.start..span.end, &quoted);
-
-            return Ok(source);
-        }
-
-        let at = net.security_decl_span.start;
-        let line_start = source[..at].rfind('\n').map_or(0, |newline| newline + 1);
-        let prefix = &source[line_start..at];
-
-        let insertion = if prefix.chars().all(|character| matches!(character, ' ' | '\t')) {
-            format!("name {quoted}\n{prefix}")
-        } else {
-            format!("name {quoted} ")
-        };
-
-        source.insert_str(at, &insertion);
 
         Ok(source)
     }
@@ -481,6 +458,13 @@ pub(super) fn validate_draft(project: &AuthoredProject, draft: &ProjectDeviceDra
     validate_product_reference(&draft.product)?;
     validate_topology_draft(draft)?;
 
+    // A device may already name a space the project lacks, which validation
+    // reports. An unrelated edit of the device must not fail over it.
+    let current = project.devices.get(&draft.id).and_then(|device| device.location.as_ref());
+    if let Some(location) = draft.location.as_ref().filter(|location| Some(*location) != current) {
+        project.space_for_edit(location)?;
+    }
+
     for (id, net) in &draft.nets {
         if let Some(existing) = project.nets.get(id)
             && (existing.address != net.address || existing.dpt != net.dpt)
@@ -630,6 +614,13 @@ fn insert_declaration_after(source: &mut String, anchor: crate::SourceSpan, decl
 }
 
 pub(super) fn remove_declaration(source: &mut String, declaration: crate::SourceSpan) {
+    let removed = removal_span(source, declaration);
+    source.replace_range(removed.start..removed.end, "");
+}
+
+/// What goes with `declaration` when it is removed: its line where it has
+/// one to itself, else the declaration alone.
+pub(super) fn removal_span(source: &str, declaration: crate::SourceSpan) -> crate::SourceSpan {
     let line_start = source[..declaration.start].rfind('\n').map_or(0, |newline| newline + 1);
     let line_end = source[declaration.end..].find('\n').map_or(source.len(), |offset| declaration.end + offset);
     let prefix = &source[line_start..declaration.start];
@@ -638,9 +629,9 @@ pub(super) fn remove_declaration(source: &mut String, declaration: crate::Source
     if prefix.chars().all(|character| matches!(character, ' ' | '\t')) && suffix.trim().is_empty() {
         let end = if line_end < source.len() { line_end + 1 } else { line_end };
 
-        source.replace_range(line_start..end, "");
+        crate::SourceSpan { start: line_start, end }
     } else {
-        source.replace_range(declaration.start..declaration.end, "");
+        declaration
     }
 }
 
@@ -756,6 +747,14 @@ pub(super) fn render_declaration(draft: &ProjectDeviceDraft, prefix: &str, keywo
     };
 
     writeln!(output, "{prefix}{keyword} {} {{", draft.id).expect("String writes cannot fail");
+
+    for declaration in label_declarations(&draft.labels) {
+        writeln!(output, "{nested}{declaration}").expect("String writes cannot fail");
+    }
+
+    if let Some(location) = &draft.location {
+        writeln!(output, "{nested}location {location}").expect("String writes cannot fail");
+    }
 
     if !draft.active {
         writeln!(output, "{nested}active false").expect("String writes cannot fail");
@@ -886,8 +885,26 @@ fn render_flags(output: &mut String, prefix: &str, flags: ObjectFlagOverrides) {
     }
 }
 
+/// `value` as a quoted string on one line. The grammar takes a line break
+/// inside a string as it stands, but an edit that indents a declaration
+/// anew works line by line.
 pub(super) fn quote(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+
+    for character in value.chars() {
+        match character {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            other => quoted.push(other),
+        }
+    }
+
+    quoted.push('"');
+    quoted
 }
 
 fn render_value(value: &ParamValue) -> String {
@@ -960,6 +977,8 @@ pub(super) mod tests {
 
         ProjectDeviceDraft {
             id: ProjectDeviceId::new("button").expect("literal is an identifier"),
+            labels: Labels::default(),
+            location: None,
             active: true,
             product: ProductReference::Package {
                 package: crate::ProjectPackageId::from_bytes([0x11; 32]),
@@ -1156,7 +1175,7 @@ pub(super) mod tests {
         );
         let parsed = AuthoredProject::parse(renamed.clone()).expect("renamed project parses");
         assert_eq!(
-            parsed.nets[&NetId::new("switch").expect("literal is an identifier")].name.as_deref(),
+            parsed.nets[&NetId::new("switch").expect("literal is an identifier")].labels.name.as_deref(),
             Some("Kitchen button")
         );
 
@@ -1182,6 +1201,26 @@ pub(super) mod tests {
             &source[..source.find("# topology comment").expect("comment exists")],
             &updated[..updated.find("# topology comment").expect("comment exists")]
         );
+    }
+
+    #[test]
+    fn a_device_update_carries_its_labels_and_location() {
+        let source =
+            format!("space room kitchen {{}}\n{}", render_single_device_project(&draft()).expect("draft renders"));
+        let project = AuthoredProject::parse(source).expect("project parses");
+
+        let mut placed = draft();
+        placed.labels =
+            Labels { name: Some("Taster Küche".into()), description: None, comment: Some("a\tb\r\nc".into()) };
+        placed.location = Some(SpaceId::new("kitchen").expect("literal is an identifier"));
+
+        let updated = project.render_device_update(&placed).expect("device updates");
+        let device = &AuthoredProject::parse(updated).expect("updated project parses").devices[&placed.id];
+        assert_eq!((&device.labels, &device.location), (&placed.labels, &placed.location));
+
+        placed.location = Some(SpaceId::new("attic").expect("literal is an identifier"));
+        assert!(matches!(project.render_device_update(&placed), Err(RenderError::UnknownSpace(_))));
+        assert!(matches!(render_single_device_project(&placed), Err(RenderError::UnknownSpace(_))));
     }
 
     #[test]
