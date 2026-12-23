@@ -115,6 +115,16 @@ impl<K: Clone + PartialEq> Table<K> {
         self
     }
 
+    /// Filter, sort and select as `other` does, which showed the same thing
+    /// before the project changed.
+    pub fn look_like(&mut self, other: Self) {
+        self.filter = other.filter;
+        self.sort_column = other.sort_column;
+        self.descending = other.descending;
+        self.selected = other.selected.filter(|key| self.rows.iter().any(|row| row.key == *key));
+        self.shown = None;
+    }
+
     pub fn len(&self) -> usize {
         self.rows.len()
     }

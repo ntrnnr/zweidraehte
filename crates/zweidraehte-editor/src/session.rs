@@ -17,8 +17,13 @@ use crate::operation::{Operation, OperationId, OperationState, WorkerPoll};
 use crate::worker::{Job, JobTarget, OperationRequest, Worker, WorkerOutcome, spawn};
 use crate::{Error, ProjectEditor, Result, StatusInputs};
 
+mod products;
 #[cfg(test)]
 mod tests;
+
+pub use products::{DeviceLoad, ProductLabel};
+
+use products::Products;
 
 /// How many finished operations are kept.
 const HISTORY_LIMIT: usize = 100;
@@ -67,6 +72,7 @@ pub struct Session {
     procedure_device: Option<ProjectDeviceId>,
     /// Starts the worker of an operation; a test puts itself in its place.
     start_worker: Box<dyn FnMut(Job) -> Worker>,
+    products: Products,
 }
 
 impl Session {
@@ -78,6 +84,7 @@ impl Session {
             next_operation: 0,
             procedure_device: None,
             start_worker: Box::new(spawn),
+            products: Products::default(),
         }
     }
 

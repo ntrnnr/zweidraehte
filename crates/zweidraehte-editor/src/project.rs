@@ -52,6 +52,7 @@ pub struct ProjectEditor {
     /// overwrite any other.
     saved: String,
     draft: AuthoredProject,
+    revision: u64,
     devices: BTreeMap<ProjectDeviceId, ProductEditor>,
     /// Devices a save has taken out of the project, but whose keys and
     /// records it could not delete. The next save tries again.
@@ -83,6 +84,7 @@ impl ProjectEditor {
             path: path.into(),
             saved: project.source().to_owned(),
             draft: project,
+            revision: 0,
             devices: BTreeMap::new(),
             forget: BTreeSet::new(),
             history: History::default(),
@@ -109,6 +111,7 @@ impl ProjectEditor {
         // Products do not change with the project, so what the last
         // calculations loaded of them stays good.
         fresh.cache = std::mem::take(&mut self.cache);
+        fresh.revision = self.revision + 1;
         *self = fresh;
     }
 
@@ -119,6 +122,12 @@ impl ProjectEditor {
     /// The project with its unsaved edits.
     pub fn project(&self) -> &AuthoredProject {
         &self.draft
+    }
+
+    /// Counts up whenever [`Self::project`] changes, so that a front end
+    /// knows when to derive its views again.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// The source on disk the draft started from.
@@ -146,15 +155,23 @@ impl ProjectEditor {
     /// enough to do it on another thread; an edit made in the meantime is
     /// caught up with here.
     pub fn open_device(&mut self, id: &ProjectDeviceId, product: PreparedProduct) -> Result<()> {
+        let language = product.language.clone();
+
+        self.open_device_in(id, product, language.as_deref())
+    }
+
+    /// Open `id` as [`Self::open_device`] does, but in `language`.
+    pub(crate) fn open_device_in(
+        &mut self,
+        id: &ProjectDeviceId,
+        product: PreparedProduct,
+        language: Option<&str>,
+    ) -> Result<()> {
         let device = self.draft.devices.get(id).ok_or_else(|| Error::UnknownDevice(id.clone()))?;
         let settings = DeviceSettings::from_project(&self.draft, device);
         let prepared = product.settings.clone();
-        let language = product.language.clone();
         let mut editor = ProductEditor::new(product);
-
-        if prepared != settings {
-            editor.install(editor.follow(&prepared, settings, language.as_deref())?);
-        }
+        editor.install(editor.follow(&prepared, settings, language)?);
 
         self.devices.insert(id.clone(), editor);
 
@@ -341,6 +358,7 @@ impl ProjectEditor {
         }
 
         self.draft = next;
+        self.revision += 1;
 
         // A device's preview also shows its address and its nets.
         self.invalidate_memory();

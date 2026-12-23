@@ -30,4 +30,4 @@ pub use error::{Error, Result, error_message};
 pub use operation::{Operation, OperationId, OperationState, Prompt, PromptError};
 pub use product::{ProductEditor, ProductView};
 pub use project::{ProjectEditor, StatusInputs, StatusPoll};
-pub use session::{OperationPoll, Session, SessionSettings, TakenOver};
+pub use session::{DeviceLoad, OperationPoll, ProductLabel, Session, SessionSettings, TakenOver};

@@ -1,0 +1,372 @@
+//! Reading the product packages beside the thread that draws.
+//!
+//! A package is an archive of up to some hundred megabytes, and a product in
+//! it a document of which every reference is resolved. Neither may hold up a
+//! window. There are two things to read: what the packages say of all the
+//! devices, for a list of them, and the whole product of one device, to
+//! edit it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::thread;
+
+use zweidraehte_ets_files::archive::{PackageDigest, PackageStore, StoredPackage};
+use zweidraehte_project::{ProductReference, ProjectDevice, ProjectDeviceId, ProjectPackageId};
+
+use super::Session;
+use crate::{Error, PreparedProduct, Result, error_message};
+
+/// What a package says of a product without reading its application program.
+/// Exhaustive by design: it is the label of a product.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductLabel {
+    /// The manufacturer's name, or its ID where the package has no name.
+    pub manufacturer: String,
+    pub name: String,
+    pub order_number: String,
+}
+
+/// How far a device is on its way to being open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeviceLoad<'a> {
+    /// Nobody asked for it.
+    Closed,
+    Loading,
+    Open,
+    /// Why its product could not be loaded.
+    Failed(&'a str),
+}
+
+/// The labels of one package by CatalogItem.
+type Labels = BTreeMap<String, ProductLabel>;
+
+/// One answer of a thread that reads packages.
+type LabelMessage = (ProjectPackageId, core::result::Result<Labels, String>);
+
+struct Load {
+    product: ProductReference,
+    result: Receiver<core::result::Result<PreparedProduct, String>>,
+}
+
+#[derive(Default)]
+pub(super) struct Products {
+    /// The packages read so far, a failed one with its reason.
+    packages: BTreeMap<ProjectPackageId, core::result::Result<Labels, String>>,
+    reading: BTreeSet<ProjectPackageId>,
+    answers: Vec<Receiver<LabelMessage>>,
+    loads: BTreeMap<ProjectDeviceId, Load>,
+    failed: BTreeMap<ProjectDeviceId, String>,
+}
+
+fn labels(package: &StoredPackage) -> Labels {
+    let names: BTreeMap<&str, &str> = package
+        .catalog()
+        .iter()
+        .filter_map(|manufacturer| Some((manufacturer.id.as_str(), manufacturer.name.as_deref()?)))
+        .collect();
+
+    package
+        .leaves()
+        .map(|leaf| {
+            let id = leaf.manufacturer_id.as_str();
+            let label = ProductLabel {
+                manufacturer: names.get(id).copied().unwrap_or(id).to_owned(),
+                name: leaf.name.clone(),
+                order_number: leaf.order_number.clone(),
+            };
+
+            (leaf.selector.catalog_item_id.clone(), label)
+        })
+        .collect()
+}
+
+impl Session {
+    /// Read the packages of the project's devices that were not read yet,
+    /// on another thread. Cheap where there are none, so it can follow every
+    /// edit.
+    pub fn load_product_labels(&mut self) {
+        let project = self.editor.project();
+        let wanted: BTreeSet<_> = project
+            .devices
+            .values()
+            .map(|device| {
+                let ProductReference::Package { package, .. } = &device.product;
+                *package
+            })
+            .filter(|package| !self.products.packages.contains_key(package) && !self.products.reading.contains(package))
+            .collect();
+
+        if wanted.is_empty() {
+            return;
+        }
+
+        let Some(directory) = project.package_store_directory() else {
+            let reason = error_message(&Error::NoPackageStore);
+            self.products.packages.extend(wanted.into_iter().map(|package| (package, Err(reason.clone()))));
+
+            return;
+        };
+
+        let store = PackageStore::new(directory);
+        let (sender, receiver) = channel();
+        self.products.reading.extend(wanted.iter().copied());
+        self.products.answers.push(receiver);
+
+        // One package that cannot be read takes no other with it.
+        thread::spawn(move || {
+            for package in wanted {
+                let opened = store.open(PackageDigest::from_bytes(*package.as_bytes()));
+                let result = opened.map(|package| labels(&package)).map_err(|error| error_message(&error));
+
+                // Without a receiver the project is closed.
+                if sender.send((package, result)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// What the packages say of the product of `device`; `None` while its
+    /// package is not read, or could not be.
+    pub fn product_label(&self, device: &ProjectDevice) -> Option<&ProductLabel> {
+        let ProductReference::Package { package, catalog_item } = &device.product;
+
+        self.products.packages.get(package)?.as_ref().ok()?.get(catalog_item)
+    }
+
+    /// The packages that could not be read, with the reasons.
+    pub fn unreadable_packages(&self) -> impl Iterator<Item = (&ProjectPackageId, &str)> {
+        self.products.packages.iter().filter_map(|(id, result)| Some((id, result.as_ref().err()?.as_str())))
+    }
+
+    /// Open `id` once its product is loaded, which happens on another
+    /// thread. A device that is open or on its way stays as it is, and one
+    /// that failed is tried again.
+    pub fn load_device(&mut self, id: &ProjectDeviceId) -> Result<()> {
+        if matches!(self.device_load(id), DeviceLoad::Open | DeviceLoad::Loading) {
+            return Ok(());
+        }
+
+        let project = self.editor.project().clone();
+        let device = project.devices.get(id).cloned().ok_or_else(|| Error::UnknownDevice(id.clone()))?;
+        let master_data = self.settings.master_data.clone();
+        let product = device.product.clone();
+        let (sender, result) = channel();
+
+        thread::spawn(move || {
+            let prepared = PreparedProduct::from_project(&project, &device, None, master_data.as_deref());
+
+            // Without a receiver nobody waits for the device any more.
+            let _ = sender.send(prepared.map_err(|error| error_message(&error)));
+        });
+
+        self.products.failed.remove(id);
+        self.products.loads.insert(id.clone(), Load { product, result });
+
+        Ok(())
+    }
+
+    pub fn device_load(&self, id: &ProjectDeviceId) -> DeviceLoad<'_> {
+        if self.editor.device(id).is_some() {
+            DeviceLoad::Open
+        } else if self.products.loads.contains_key(id) {
+            DeviceLoad::Loading
+        } else if let Some(reason) = self.products.failed.get(id) {
+            DeviceLoad::Failed(reason)
+        } else {
+            DeviceLoad::Closed
+        }
+    }
+
+    /// Whether a thread still reads, so that [`Self::poll_products`] will
+    /// have something to take.
+    pub fn is_loading_products(&self) -> bool {
+        !self.products.answers.is_empty() || !self.products.loads.is_empty()
+    }
+
+    /// Take what the threads have read. Returns whether there was anything.
+    pub fn poll_products(&mut self) -> bool {
+        let labels = self.poll_labels();
+        let devices = self.poll_devices();
+
+        labels || devices
+    }
+
+    fn poll_labels(&mut self) -> bool {
+        let Products { packages, reading, answers, .. } = &mut self.products;
+        let mut has_news = false;
+
+        answers.retain(|answer| {
+            loop {
+                match answer.try_recv() {
+                    Ok((package, result)) => {
+                        reading.remove(&package);
+                        packages.insert(package, result);
+                        has_news = true;
+                    }
+                    Err(TryRecvError::Empty) => return true,
+                    Err(TryRecvError::Disconnected) => return false,
+                }
+            }
+        });
+
+        // A thread that died has left packages out. They count as failed, or
+        // the next edit would start it all over.
+        if answers.is_empty() {
+            for package in std::mem::take(reading) {
+                packages.insert(package, Err(STOPPED.into()));
+                has_news = true;
+            }
+        }
+
+        has_news
+    }
+
+    fn poll_devices(&mut self) -> bool {
+        let mut done = Vec::new();
+
+        self.products.loads.retain(|id, load| {
+            let result = match load.result.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => Err(STOPPED.into()),
+            };
+            done.push((id.clone(), load.product.clone(), result));
+
+            false
+        });
+
+        let has_news = !done.is_empty();
+        for (id, product, result) in done {
+            // The device may be gone by now, or be another one of the name.
+            let project = self.editor.project();
+            if project.devices.get(&id).is_none_or(|device| device.product != product) {
+                continue;
+            }
+
+            // The language may have changed since, too.
+            let language = project.language.clone();
+            let opened = result.and_then(|prepared| {
+                self.editor.open_device_in(&id, prepared, language.as_deref()).map_err(|error| error_message(&error))
+            });
+
+            if let Err(reason) = opened {
+                self.products.failed.insert(id, reason);
+            }
+        }
+
+        has_news
+    }
+
+    /// Put a prepared product in the place of the thread that loads it.
+    #[cfg(test)]
+    pub(crate) fn await_fixture_product(
+        &mut self,
+        id: &ProjectDeviceId,
+        result: Receiver<core::result::Result<PreparedProduct, String>>,
+    ) {
+        let product = self.editor.project().devices[id].product.clone();
+        self.products.loads.insert(id.clone(), Load { product, result });
+    }
+}
+
+const STOPPED: &str = "the thread reading the product stopped without a result";
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+    use std::thread;
+    use std::time::Duration;
+
+    use zweidraehte_ets_files::runtime::model::ParameterValue;
+
+    use super::{DeviceLoad, Session};
+    use crate::document::DeviceSettings;
+    use crate::fixture::{bench, id, level, product, set_level};
+    use crate::{PreparedProduct, SessionSettings};
+
+    fn session() -> (tempfile::TempDir, Session) {
+        let (directory, editor) = bench();
+
+        (directory, Session::new(editor, SessionSettings::default()))
+    }
+
+    fn prepared(session: &Session, name: &str) -> PreparedProduct {
+        let project = session.editor().project();
+
+        product(DeviceSettings::from_project(project, &project.devices[&id(name)]))
+    }
+
+    fn wait(session: &mut Session) {
+        while session.is_loading_products() {
+            session.poll_products();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn packages_that_cannot_be_read_are_named_and_not_read_again() {
+        let (_directory, mut session) = session();
+
+        session.load_product_labels();
+        assert!(session.is_loading_products());
+        wait(&mut session);
+
+        assert_eq!(session.unreadable_packages().count(), 2);
+        assert_eq!(session.product_label(&session.editor().project().devices["relay"]), None);
+
+        session.load_product_labels();
+        assert!(!session.is_loading_products());
+    }
+
+    #[test]
+    fn a_product_that_does_not_load_says_why() {
+        let (_directory, mut session) = session();
+        session.editor_mut().close_device(&id("relay"));
+        assert_eq!(session.device_load(&id("relay")), DeviceLoad::Closed);
+
+        session.load_device(&id("relay")).expect("the project has the device");
+        assert_eq!(session.device_load(&id("relay")), DeviceLoad::Loading);
+        wait(&mut session);
+
+        assert!(matches!(session.device_load(&id("relay")), DeviceLoad::Failed(_)));
+    }
+
+    #[test]
+    fn a_product_catches_up_with_an_edit_made_while_it_loaded() {
+        let (_directory, mut session) = session();
+        let before = prepared(&session, "relay");
+        set_level(session.editor_mut(), "relay", 7).expect("the edit is taken");
+        session.editor_mut().close_device(&id("relay"));
+
+        let (sender, result) = channel();
+        session.await_fixture_product(&id("relay"), result);
+        assert!(!session.poll_products(), "the thread is not done");
+
+        sender.send(Ok(before)).expect("the session listens");
+        assert!(session.poll_products());
+
+        assert_eq!(session.device_load(&id("relay")), DeviceLoad::Open);
+        assert_eq!(level(session.editor(), "relay"), Some(ParameterValue::Integer(7)));
+    }
+
+    #[test]
+    fn a_product_for_a_device_that_is_gone_is_dropped() {
+        let (_directory, mut session) = session();
+        let relay = id("relay");
+        let late = prepared(&session, "relay");
+
+        let (sender, result) = channel();
+        session.await_fixture_product(&relay, result);
+        session
+            .editor_mut()
+            .edit_project("Removed relay", |project| project.render_device_remove(&relay))
+            .expect("the device can go");
+        sender.send(Ok(late)).expect("the session listens");
+        session.poll_products();
+
+        assert_eq!(session.device_load(&relay), DeviceLoad::Closed);
+        assert!(!session.is_loading_products());
+    }
+}

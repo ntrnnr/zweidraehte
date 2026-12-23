@@ -5,6 +5,7 @@
 //! devices and group addresses, or two lines, can be seen together.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use eframe::egui::containers::menu::MenuButton;
 use eframe::egui::{
@@ -13,7 +14,6 @@ use eframe::egui::{
     WidgetInfo, accesskit, pos2, vec2,
 };
 use zweidraehte_editor::Session;
-use zweidraehte_project::AuthoredProject;
 
 use crate::connection::Interfaces;
 use crate::contents::{self, Section, Tab};
@@ -41,7 +41,8 @@ struct Pane {
 }
 
 impl Pane {
-    fn new(project: &AuthoredProject, view: View) -> Self {
+    fn new(session: &Session, view: View) -> Self {
+        let project = session.editor().project();
         let place = Place::start(view);
         let nodes = contents::tree(project, view);
 
@@ -52,21 +53,41 @@ impl Pane {
             tree.set_open(node.key.clone(), node.key != Item::NoSpace);
         }
 
-        Self { nodes, tabs: contents::tabs(project, view, &place.item), tree, active_tab: 0, place }
+        Self { nodes, tabs: contents::tabs(session, view, &place.item), tree, active_tab: 0, place }
     }
 
-    fn go_to(&mut self, project: &AuthoredProject, place: Place) {
+    fn go_to(&mut self, session: &Session, place: Place) {
         if self.place.view != place.view {
-            self.nodes = contents::tree(project, place.view);
+            self.nodes = contents::tree(session.editor().project(), place.view);
         }
 
         // From one line to the next, stay on the tab for the devices.
         let title = self.tabs.get(self.active_tab).map(|tab| tab.title);
-        self.tabs = contents::tabs(project, place.view, &place.item);
+        self.tabs = contents::tabs(session, place.view, &place.item);
         self.active_tab = self.tabs.iter().position(|tab| Some(tab.title) == title).unwrap_or(0);
 
         self.tree.reveal(&self.nodes, &place.item);
         self.place = place;
+    }
+
+    /// Show the project as it is now, in the same place if that is still
+    /// there.
+    fn refresh(&mut self, session: &Session) {
+        self.nodes = contents::tree(session.editor().project(), self.place.view);
+
+        if path_to(&self.nodes, &self.place.item).is_none() {
+            return self.go_to(session, Place::start(self.place.view));
+        }
+
+        let title = self.tabs.get(self.active_tab).map(|tab| tab.title);
+        let before = std::mem::replace(&mut self.tabs, contents::tabs(session, self.place.view, &self.place.item));
+
+        for old in before {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.title == old.title) {
+                tab.table.look_like(old.table);
+            }
+        }
+        self.active_tab = self.tabs.iter().position(|tab| Some(tab.title) == title).unwrap_or(0);
     }
 
     /// What the properties are about: the row selected in the table, or
@@ -110,6 +131,8 @@ enum PaneAction {
 
 pub struct Workspace {
     session: Session,
+    /// The revision of the project that the panes show.
+    shown_revision: u64,
     panes: BTreeMap<PaneId, Pane>,
     layout: Layout,
     /// The pane last clicked. The toolbar and the properties are about it.
@@ -133,18 +156,23 @@ const MIN_PANE: Vec2 = vec2(300.0, 150.0);
 
 const BAR_HEIGHT: f32 = 32.0;
 
+/// How often to look whether a product package is read.
+const PRODUCT_POLL: Duration = Duration::from_millis(100);
+
 impl Workspace {
-    pub fn new(session: Session) -> Self {
+    pub fn new(mut session: Session) -> Self {
+        session.load_product_labels();
         let project = session.editor().project();
 
         // A project without rooms has nothing to show under buildings yet.
         let first = if project.spaces.is_empty() { View::Topology } else { View::Buildings };
-        let panes = [Pane::new(project, first), Pane::new(project, View::GroupAddresses)];
+        let panes = [Pane::new(&session, first), Pane::new(&session, View::GroupAddresses)];
 
         let mut layout = Layout::new(0);
         layout.split(0, Direction::Below, 0.6, 1);
 
         Self {
+            shown_revision: session.editor().revision(),
             session,
             next_pane: panes.len(),
             panes: panes.into_iter().enumerate().collect(),
@@ -169,12 +197,34 @@ impl Workspace {
         views.join(", ")
     }
 
+    /// Take what other threads have read, and show the project as it is now.
+    fn refresh(&mut self, ui: &Ui) {
+        let has_news = self.session.poll_products();
+
+        if self.session.is_loading_products() {
+            ui.ctx().request_repaint_after(PRODUCT_POLL);
+        }
+
+        let revision = self.session.editor().revision();
+        if revision == self.shown_revision && !has_news {
+            return;
+        }
+
+        if revision != self.shown_revision {
+            self.shown_revision = revision;
+            self.session.load_product_labels();
+        }
+
+        for pane in self.panes.values_mut() {
+            pane.refresh(&self.session);
+        }
+    }
+
     // ================================================================================
     // Splitting and closing panes
     // ================================================================================
 
     fn split(&mut self, pane: PaneId, direction: Direction) {
-        let project = self.session.editor().project();
         let new = self.next_pane;
         self.next_pane += 1;
 
@@ -186,8 +236,8 @@ impl Workspace {
             .find(|view| !is_shown(view))
             .map_or_else(|| self.panes[&pane].place.clone(), Place::start);
 
-        let mut added = Pane::new(project, place.view);
-        added.go_to(project, place);
+        let mut added = Pane::new(&self.session, place.view);
+        added.go_to(&self.session, place);
 
         self.panes.insert(new, added);
         self.layout.split(pane, direction, 0.5, new);
@@ -230,7 +280,7 @@ impl Workspace {
         self.focused = pane;
 
         if let Some(pane) = self.panes.get_mut(&pane) {
-            pane.go_to(self.session.editor().project(), place);
+            pane.go_to(&self.session, place);
         }
     }
 
@@ -271,6 +321,8 @@ impl Workspace {
     // ================================================================================
 
     pub fn show(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) {
+        self.refresh(ui);
+
         let palette = Palette::from_ui(ui);
         let bar = Frame::new().fill(palette.panel).inner_margin(Margin::symmetric(8, 6));
 
@@ -401,7 +453,7 @@ impl Workspace {
     fn show_properties(&mut self, ui: &mut Ui) {
         let palette = Palette::from_ui(ui);
         let subject = self.panes[&self.focused].subject();
-        let properties = contents::properties(self.session.editor().project(), subject);
+        let properties = contents::properties(&self.session, subject);
 
         ui.spacing_mut().item_spacing.y = 0.0;
         bar(ui, palette.panel, |ui| {

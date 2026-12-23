@@ -63,7 +63,7 @@ pub(crate) fn id(name: &str) -> ProjectDeviceId {
     ProjectDeviceId::new(name).expect("literal is an identifier")
 }
 
-fn product(settings: DeviceSettings) -> PreparedProduct {
+pub(crate) fn product(settings: DeviceSettings) -> PreparedProduct {
     let master = r#"<KNX xmlns="http://knx.org/xml/project/20"><MasterData Version="1"/></KNX>"#;
     let selected = SelectedProduct::from_document(parse_application_program(PRODUCT).expect("product"), None, None)
         .expect("fixture selection")

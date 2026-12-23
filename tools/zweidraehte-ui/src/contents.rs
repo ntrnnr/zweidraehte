@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use zweidraehte_editor::Session;
 use zweidraehte_project::{
     AuthoredProject, BuildingSpace, DomainAddress, GroupRange, Labels, Medium, MembershipRole, Net, NetId,
     NetSecurityPolicy, ProductReference, ProjectDevice, ProjectDeviceId, SegmentRef, SpaceId, SpaceKind, TopologyArea,
@@ -237,11 +238,13 @@ pub struct Tab {
 }
 
 /// The tabs of `item`: what is in it, or is linked with it.
-pub fn tabs(project: &AuthoredProject, view: View, item: &Item) -> Vec<Tab> {
+pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
+    let project = session.editor().project();
+
     match item {
         Item::Project => match view {
-            View::Buildings => vec![device_tab(project, |_| true), space_tab(project.building_tree())],
-            View::Topology => vec![device_tab(project, |_| true), line_tab(project, |_| true)],
+            View::Buildings => vec![device_tab(session, |_| true), space_tab(project.building_tree())],
+            View::Topology => vec![device_tab(session, |_| true), line_tab(project, |_| true)],
             View::GroupAddresses => vec![net_tab(project, |_| true)],
         },
 
@@ -250,18 +253,18 @@ pub fn tabs(project: &AuthoredProject, view: View, item: &Item) -> Vec<Tab> {
             let mut inside = BTreeSet::new();
             collect_devices(&space, &mut inside);
 
-            vec![device_tab(project, |device| inside.contains(&device.id)), space_tab(space.spaces)]
+            vec![device_tab(session, |device| inside.contains(&device.id)), space_tab(space.spaces)]
         }
-        Item::NoSpace => vec![device_tab(project, |device| device.location.is_none())],
+        Item::NoSpace => vec![device_tab(session, |device| device.location.is_none())],
 
         Item::Area(area) => {
-            vec![device_tab(project, |device| device.area == *area), line_tab(project, |line| line.area == *area)]
+            vec![device_tab(session, |device| device.area == *area), line_tab(project, |line| line.area == *area)]
         }
         Item::Segment(at) if at.is_main() => {
             let on_line = |device: &ProjectDevice| (device.area, device.line) == (at.area, at.line);
-            vec![device_tab(project, on_line), segment_tab(project, *at)]
+            vec![device_tab(session, on_line), segment_tab(project, *at)]
         }
-        Item::Segment(at) => vec![device_tab(project, |device| device.segment_ref() == *at)],
+        Item::Segment(at) => vec![device_tab(session, |device| device.segment_ref() == *at)],
 
         Item::Range(range) => vec![net_tab(project, |net| {
             let of_net = range_of(net.address);
@@ -296,28 +299,32 @@ fn place_of(project: &AuthoredProject, device: &ProjectDevice) -> String {
         .unwrap_or_default()
 }
 
-/// The devices that `is_shown` takes, by address.
+/// The devices that `is_shown` takes, by address. What is known of their
+/// products comes later, once the packages are read.
 ///
-/// TODO: The product, its manufacturer and the programming status belong
-/// here as well. They need the product packages, which take too long to read
-/// on the thread that draws.
-fn device_tab(project: &AuthoredProject, is_shown: impl Fn(&ProjectDevice) -> bool) -> Tab {
+/// TODO: The programming status belongs here as well.
+fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) -> Tab {
     const COLUMNS: &[Column] = &[
         Column { title: "", width: 24.0 },
         Column { title: "", width: 24.0 },
         Column { title: "Address", width: 80.0 },
         Column { title: "Name", width: 220.0 },
         Column { title: "Room", width: 150.0 },
+        Column { title: "Product", width: 260.0 },
+        Column { title: "Manufacturer", width: 150.0 },
+        Column { title: "Order number", width: 120.0 },
         Column { title: "Serial number", width: 120.0 },
         Column { title: "Description", width: 160.0 },
     ];
 
+    let project = session.editor().project();
     let mut shown: Vec<&ProjectDevice> = project.devices.values().filter(|device| is_shown(device)).collect();
     shown.sort_by_key(|device| *device.address.as_bytes().first_chunk::<2>().expect("an address is two octets"));
 
     let rows = shown
         .into_iter()
-        .map(|device| Row {
+        .map(|device| (device, session.product_label(device)))
+        .map(|(device, product)| Row {
             key: Item::Device(device.id.clone()).into(),
             cells: vec![
                 Cell::icon(Some(device_icon(device))),
@@ -325,6 +332,9 @@ fn device_tab(project: &AuthoredProject, is_shown: impl Fn(&ProjectDevice) -> bo
                 individual_address_cell(device.address),
                 Cell::text(name_or(&device.labels, device.id.as_str())),
                 Cell::text(place_of(project, device)),
+                Cell::text(product.map(|product| product.name.as_str()).unwrap_or_default()),
+                Cell::text(product.map(|product| product.manufacturer.as_str()).unwrap_or_default()),
+                Cell::text(product.map(|product| product.order_number.as_str()).unwrap_or_default()),
                 Cell::text(device.serial.map(|serial| format_serial(&serial)).unwrap_or_default()),
                 Cell::text(device.labels.description.as_deref().unwrap_or_default()),
             ],
@@ -630,7 +640,9 @@ impl Properties {
 }
 
 /// `None` for an item the project no longer has.
-pub fn properties(project: &AuthoredProject, item: &Item) -> Option<Properties> {
+pub fn properties(session: &Session, item: &Item) -> Option<Properties> {
+    let project = session.editor().project();
+
     let properties = match item {
         Item::Project => Properties::titled("Project")
             .with_information("File", project.project_path().map(|path| path.display().to_string()).unwrap_or_default())
@@ -700,6 +712,7 @@ pub fn properties(project: &AuthoredProject, item: &Item) -> Option<Properties> 
         Item::Device(id) => {
             let device = project.devices.get(id)?;
             let ProductReference::Package { catalog_item, .. } = &device.product;
+            let product = session.product_label(device);
 
             Properties::titled(name_or(&device.labels, id.as_str()))
                 .with("Address", device.address.to_string())
@@ -708,6 +721,15 @@ pub fn properties(project: &AuthoredProject, item: &Item) -> Option<Properties> 
                 .with("Serial number", device.serial.map(|serial| format_serial(&serial)).unwrap_or_default())
                 .with("Data Secure", if device.data_secure.is_enabled() { "On" } else { "Off" })
                 .with("Left out of project operations", if device.active { "" } else { "Yes" })
+                .with_information("Product", product.map(|product| product.name.as_str()).unwrap_or_default())
+                .with_information(
+                    "Manufacturer",
+                    product.map(|product| product.manufacturer.as_str()).unwrap_or_default(),
+                )
+                .with_information(
+                    "Order number",
+                    product.map(|product| product.order_number.as_str()).unwrap_or_default(),
+                )
                 .with_information("Catalog item", catalog_item)
                 .with_information("Identifier", id.as_str())
                 .with_labels(&device.labels)
