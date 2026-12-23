@@ -51,6 +51,9 @@ pub const COMMENT: &str = regular::CHAT_TEXT;
 pub const INFORMATION: &str = regular::INFO;
 pub const NETWORK: &str = regular::NETWORK;
 pub const KEY: &str = regular::KEY;
+pub const PASTE: &str = regular::CLIPBOARD_TEXT;
+pub const IMAGE: &str = regular::QR_CODE;
+pub const CERTIFICATE_BUTTON: &str = regular::CERTIFICATE;
 pub const REVEAL: &str = regular::EYE;
 pub const HIDE: &str = regular::EYE_SLASH;
 pub const COPY: &str = regular::COPY;
@@ -132,6 +135,7 @@ pub const PROCEDURE: Icon = Icon::outline(regular::LIST_NUMBERS, Tint::Brown);
 /// A flag that is set.
 pub const ON: Icon = Icon::outline(regular::CHECK, Tint::Slate);
 pub const LINK: Icon = Icon::outline(regular::ARROWS_LEFT_RIGHT, Tint::Blue);
+pub const CERTIFICATE: Icon = Icon::filled(fill::CERTIFICATE, Tint::Amber);
 pub const SECURED: Icon = Icon::filled(fill::SHIELD_CHECK, Tint::Slate);
 
 pub const fn space(kind: SpaceKind) -> Icon {

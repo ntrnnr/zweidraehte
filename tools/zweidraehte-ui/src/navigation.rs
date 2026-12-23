@@ -1,5 +1,6 @@
 //! Where the user is in a project, and the way back.
 
+use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_ets_files::archive::PackageCatalogSelector;
 use zweidraehte_project::{GroupRange, NetId, ProjectDeviceId, SegmentRef, SpaceId};
 
@@ -70,6 +71,8 @@ pub enum Item {
     CatalogSection(String),
     /// An entry of the catalogue. It is in tables only, too.
     Product(PackageCatalogSelector),
+    /// The certificate of a device, in tables only as well.
+    Certificate(EditableKey),
 }
 
 /// What one pane shows.

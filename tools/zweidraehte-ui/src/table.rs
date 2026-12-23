@@ -197,6 +197,13 @@ impl<K: Clone + Eq + Hash> Table<K> {
         self.reveal = true;
     }
 
+    /// Have no row selected.
+    pub fn deselect(&mut self) {
+        self.selected = None;
+        self.anchor = None;
+        self.selection.clear();
+    }
+
     /// Call the selected rows by the keys that `rename` gives them, which the
     /// table will have once it is made anew.
     pub fn rename_selected(&mut self, rename: impl Fn(&K) -> K) {

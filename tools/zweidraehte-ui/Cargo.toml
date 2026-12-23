@@ -12,9 +12,10 @@ clap = { workspace = true, features = ["derive"] }
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "persistence", "system_fonts", "wayland", "x11"] }
 egui-phosphor = { version = "0.15.0", features = ["regular", "fill"] }
 egui_extras = { version = "0.38.1", default-features = false }
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 pollster = "1.0.3"
 rfd = "0.18.0"
+rqrr = { version = "0.11", default-features = false }
 serde = { workspace = true, features = ["derive"] }
 sys-locale = "0.3.2"
 zweidraehte-client = { version = "0.1.0", path = "../../crates/zweidraehte-client" }
@@ -26,6 +27,8 @@ zweidraehte-proto = { version = "0.1.0", path = "../../crates/zweidraehte-proto"
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["wgpu"] }
+qrcode = { version = "0.14", default-features = false }
 tempfile = "=3.25.0"
 zweidraehte-commissioning = { path = "../../crates/zweidraehte-commissioning" }
 zweidraehte-editor = { path = "../../crates/zweidraehte-editor", features = ["test-fixtures"] }
+zweidraehte-fdsk-label = { path = "../../crates/zweidraehte-fdsk-label" }

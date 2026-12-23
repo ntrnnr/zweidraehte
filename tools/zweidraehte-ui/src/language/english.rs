@@ -326,6 +326,17 @@ pub const TEXTS: Texts = Texts {
     replaces_password: "The device keeps the one it has until it is programmed again. This cannot be undone.",
     removes_certificate: "After a factory reset the device can only be reached with its certificate. Keep the label. This cannot be undone.",
     removes_access_key: "Devices that were programmed with this key still need it. Write it down first. This cannot be undone.",
+    certificates: "Device certificates",
+    add_certificates: "Add certificates",
+    certificates_help: "Scan the QR codes on the labels of the devices, or type what is printed below them. Each device gets its certificate by the serial number, also when it is added to the project later.",
+    certificate_label_rule: "The 36 characters on the label of the device",
+    from_images: "Read from images",
+    image_files: "Images",
+    pasted_image: "The pasted image",
+    paste: "Paste",
+    no_device_yet: "No device yet",
+    known_certificate: "Already in the project",
+    differing_certificate: "Differs from the known certificate",
     keyring: "Keyring (.knxkeys)",
     import: "Import",
     export: "Export",
@@ -391,6 +402,12 @@ pub const TEXTS: Texts = Texts {
     password_for: |address| format!("Password for {address}"),
     other_certificate: |typed, known| {
         format!("This is the certificate of another device: its serial number is {typed}, and not {known}.")
+    },
+    no_certificate_in: |name| format!("{name}: no device certificate found"),
+    cannot_read_image: |name, reason| format!("{name} cannot be read: {reason}"),
+    added_certificates: |count| match count {
+        1 => "Added 1 certificate".into(),
+        _ => format!("Added {count} certificates"),
     },
     exported_to: |file| format!("The keys are in {file}"),
     imported_keys: |devices, groups| {

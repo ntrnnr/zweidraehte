@@ -10,6 +10,7 @@
 mod adding;
 mod app;
 mod catalog;
+mod certificates;
 mod columns;
 mod connection;
 mod contents;

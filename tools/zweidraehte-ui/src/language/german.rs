@@ -326,6 +326,17 @@ pub const TEXTS: Texts = Texts {
     replaces_password: "Bis zur nächsten Programmierung gilt im Gerät noch das bisherige. Das Ersetzen lässt sich nicht rückgängig machen.",
     removes_certificate: "Nach dem Zurücksetzen auf Werkseinstellungen ist das Gerät nur noch mit seinem Zertifikat erreichbar. Bewahre den Aufkleber auf. Das Löschen lässt sich nicht rückgängig machen.",
     removes_access_key: "Geräte, die mit diesem Schlüssel programmiert wurden, verlangen ihn weiterhin. Notiere ihn vorher. Das Löschen lässt sich nicht rückgängig machen.",
+    certificates: "Gerätezertifikate",
+    add_certificates: "Zertifikate hinzufügen",
+    certificates_help: "Scanne die QR-Codes auf den Aufklebern der Geräte oder tippe die Zeichen ein, die darunter stehen. Die Zuordnung erfolgt über die Seriennummer, auch wenn ein Gerät erst später ins Projekt kommt.",
+    certificate_label_rule: "Die 36 Zeichen vom Aufkleber des Geräts",
+    from_images: "Aus Bildern lesen",
+    image_files: "Bilder",
+    pasted_image: "Das eingefügte Bild",
+    paste: "Einfügen",
+    no_device_yet: "Noch kein Gerät",
+    known_certificate: "Schon im Projekt",
+    differing_certificate: "Weicht vom bekannten Zertifikat ab",
     keyring: "Schlüsselbund (.knxkeys)",
     import: "Importieren",
     export: "Exportieren",
@@ -391,6 +402,12 @@ pub const TEXTS: Texts = Texts {
     password_for: |address| format!("Passwort für {address}"),
     other_certificate: |typed, known| {
         format!("Das Zertifikat gehört zu einem anderen Gerät: Es enthält die Seriennummer {typed} statt {known}.")
+    },
+    no_certificate_in: |name| format!("{name}: kein Gerätezertifikat gefunden"),
+    cannot_read_image: |name, reason| format!("{name} kann nicht gelesen werden: {reason}"),
+    added_certificates: |count| match count {
+        1 => "1 Zertifikat hinzugefügt".into(),
+        _ => format!("{count} Zertifikate hinzugefügt"),
     },
     exported_to: |file| format!("Schlüssel nach {file} exportiert"),
     imported_keys: |devices, groups| {

@@ -23,6 +23,7 @@ use zweidraehte_project::{
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::catalog;
+use crate::certificates;
 use crate::contents::{
     addresses_of, device_node, linked_data_types, linked_nets, medium_label, name_or, priority_label, security_label,
     space_kind_label,
@@ -170,6 +171,7 @@ pub enum Request {
     },
     RemoveKey(EditableKey),
     Keyring(KeyringUse),
+    AddCertificates,
 }
 
 /// Something that is on or off.
@@ -468,6 +470,11 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
             .keys(session, item, keys)
             .push(
                 Security,
+                texts().certificates,
+                Value::Buttons(vec![(icons::CERTIFICATE_BUTTON, texts().add_certificates, Request::AddCertificates)]),
+            )
+            .push(
+                Security,
                 texts().keyring,
                 Value::Buttons(vec![
                     (icons::IMPORT, texts().import, Request::Keyring(KeyringUse::Import)),
@@ -621,6 +628,18 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
         Item::Object(device, number) => return object_properties(session, device, *number),
         Item::Manufacturer(_) | Item::CatalogSection(_) => new,
         Item::Product(selector) => return catalog::properties(session, selector),
+        Item::Certificate(key) => {
+            let device = certificates::device_of(project, key).and_then(|id| project.devices.get(id));
+            let serial = certificates::serial_of(project, key).map(|serial| format_serial(&serial));
+
+            new.shown(Settings, texts().serial_number, serial.unwrap_or_default())
+                .shown(
+                    Settings,
+                    texts().device,
+                    device.map_or(texts().no_device_yet.to_owned(), |_| certificates::name(project, key)),
+                )
+                .keys(session, item, keys)
+        }
     })
 }
 
@@ -1074,7 +1093,7 @@ fn edit_text(editor: &mut ProjectEditor, item: &Item, field: TextField, text: &s
     match item {
         Item::Project => editor.set_language(given.as_deref()),
         Item::SearchFolders | Item::NoSpace | Item::Unlinked | Item::Object(..) => Ok(()),
-        Item::Manufacturer(_) | Item::CatalogSection(_) | Item::Product(_) => Ok(()),
+        Item::Manufacturer(_) | Item::CatalogSection(_) | Item::Product(_) | Item::Certificate(_) => Ok(()),
         Item::Space(_) => edit_space(editor, item, |space| relabel(&mut space.labels)),
 
         Item::Area(number) => editor.apply_topology(&TopologyAction::UpdateArea {

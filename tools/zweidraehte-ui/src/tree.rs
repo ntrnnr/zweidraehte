@@ -106,8 +106,9 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
         self.reveal = self.clicked.as_ref() != Some(key);
     }
 
-    /// Draw the tree and return the key the user selected, if any. The caller
-    /// owns the selection, since other parts of the window change it as well.
+    /// Draw the tree and return the key the user selected, if any, which can be
+    /// the one that is selected already. The caller owns the selection, since
+    /// other parts of the window change it as well.
     pub fn show(&mut self, ui: &mut Ui, nodes: &[Node<K>], selected: &K) -> Option<K> {
         self.show_nodes(ui, nodes, selected, None)
     }
@@ -183,7 +184,7 @@ impl<K: Clone + Eq + Hash> TreeState<K> {
         }
         self.open_held_over(ui, held_over);
 
-        chosen.filter(|key| key != selected)
+        chosen
     }
 
     /// Open a node that something is held over for a while, since what it is

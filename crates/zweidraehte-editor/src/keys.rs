@@ -14,9 +14,11 @@ use crate::{Error, Result};
 
 /// A key that can be entered. It names the destination only: the secret
 /// goes from the front end's input straight into the key store.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EditableKey {
     DeviceFdsk(ProjectDeviceId),
+    /// The certificate for a serial number, whichever device that is.
+    Certificate([u8; 6]),
     DeviceToolKey(ProjectDeviceId),
     /// A device's access key; `None` is the key every device without its
     /// own shares.
@@ -42,6 +44,7 @@ impl EditableKey {
 
         match self {
             Self::DeviceFdsk(device) => of_device(device, KeyKind::Fdsk),
+            Self::Certificate(serial) => KeyId { scope: KeyScope::SerialNumber(*serial), kind: KeyKind::Fdsk },
             Self::DeviceToolKey(device) => of_device(device, KeyKind::ToolKey),
             Self::AccessKey(Some(device)) => of_device(device, KeyKind::AccessKey),
             Self::AccessKey(None) => KeyId { scope: KeyScope::Project, kind: KeyKind::AccessKey },
@@ -74,7 +77,12 @@ impl EditableKey {
     /// Check what an operator typed, before it is stored.
     pub fn check(&self, input: &str) -> core::result::Result<(), KeyStoreError> {
         match self.id().kind {
-            KeyKind::Fdsk => parse_fdsk(input).map(drop),
+            KeyKind::Fdsk => match (self, parse_fdsk(input)?.serial) {
+                (Self::Certificate(wanted), serial) if serial != Some(*wanted) => {
+                    Err(KeyStoreError::Malformed("this is not the certificate for the serial number".into()))
+                }
+                _ => Ok(()),
+            },
             KeyKind::AccessKey => parse_access_key(input).map(drop),
             KeyKind::DeviceAuthenticationCode | KeyKind::IpPasswordHash => parse_password(input),
             KeyKind::ToolKey | KeyKind::GroupKey | KeyKind::BackboneKey | KeyKind::TunnellingKey => {
@@ -153,6 +161,20 @@ fn masked_record(metadata: &KeyMetadata) -> String {
     )
 }
 
+/// A certificate of the project, and the device it is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProjectCertificate {
+    /// What it is stored as.
+    pub key: EditableKey,
+    /// `None` where no device of the project has the serial number.
+    pub device: Option<ProjectDeviceId>,
+    /// `None` for a key that was entered as its digits for a device whose
+    /// serial number is not known either.
+    pub serial: Option<[u8; 6]>,
+    pub spelled: SpelledCredential,
+}
+
 impl ProjectEditor {
     /// The keys of the saved project. A device or net that is not saved
     /// yet has none.
@@ -165,8 +187,75 @@ impl ProjectEditor {
     pub fn stored_keys(&self, targets: &[EditableKey]) -> Result<Vec<Option<SpelledCredential>>> {
         let Some(keys) = ProjectStore::open_keys(self.path())? else { return Ok(vec![None; targets.len()]) };
         let ids: Vec<_> = targets.iter().map(EditableKey::id).collect();
+        let mut stored = keys.spelled(&ids)?;
 
-        Ok(keys.spelled(&ids)?)
+        // A device without a certificate of its own has the one for its serial
+        // number.
+        for (stored, target) in stored.iter_mut().zip(targets).filter(|(stored, _)| stored.is_none()) {
+            if let Some(certificate) = self.certificate_of(target) {
+                *stored = keys.spelled(&[certificate.id()])?.pop().flatten();
+            }
+        }
+
+        Ok(stored)
+    }
+
+    /// The certificate that stands in for `target` by the serial number of the
+    /// device, where it is known.
+    fn certificate_of(&self, target: &EditableKey) -> Option<EditableKey> {
+        let EditableKey::DeviceFdsk(device) = target else { return None };
+
+        self.project().devices.get(device)?.serial.map(EditableKey::Certificate)
+    }
+
+    /// Every certificate of the project, with a device or without one. A
+    /// project that was never saved here has none.
+    pub fn certificates(&self) -> Result<Vec<ProjectCertificate>> {
+        let Some(keys) = ProjectStore::open_keys(self.path())? else { return Ok(Vec::new()) };
+        let devices = &self.project().devices;
+        let mut certificates: Vec<ProjectCertificate> = Vec::new();
+
+        // Those of devices come first, so one that is there both ways is known
+        // by the time that the one without a device comes up.
+        for stored in keys.certificates()? {
+            let certificate = match stored.scope {
+                KeyScope::Device(id) => {
+                    // A key can be left of a device that was deleted by hand.
+                    let Some(device) = devices.get(id.as_str()) else { continue };
+
+                    ProjectCertificate {
+                        key: EditableKey::DeviceFdsk(device.id.clone()),
+                        device: Some(device.id.clone()),
+                        serial: stored.serial.or(device.serial),
+                        spelled: stored.spelled,
+                    }
+                }
+                KeyScope::SerialNumber(serial) => {
+                    if certificates.iter().any(|known| known.serial == Some(serial)) {
+                        continue;
+                    }
+
+                    ProjectCertificate {
+                        key: EditableKey::Certificate(serial),
+                        device: devices.values().find(|it| it.serial == Some(serial)).map(|it| it.id.clone()),
+                        serial: Some(serial),
+                        spelled: stored.spelled,
+                    }
+                }
+                _ => continue,
+            };
+            certificates.push(certificate);
+        }
+
+        Ok(certificates)
+    }
+
+    /// Store the certificates on `labels`, all of them or none. A device gets
+    /// its one by the serial number, now or when the project comes to know it.
+    ///
+    /// Another certificate for the same serial number is a conflict.
+    pub fn add_certificates<'l>(&mut self, labels: impl IntoIterator<Item = &'l str>) -> Result<()> {
+        self.edit_keys(|keys| keys.put_certificates(labels, KeyOrigin::DeviceLabel))
     }
 
     /// Store a key the operator entered. Keys are not part of the
@@ -186,12 +275,16 @@ impl ProjectEditor {
     fn store_key(&mut self, target: &EditableKey, input: &str, replaces: bool) -> Result<()> {
         let mut origin = KeyOrigin::Manual;
 
-        if let EditableKey::DeviceFdsk(device) = target
+        if let EditableKey::DeviceFdsk(_) | EditableKey::Certificate(_) = target
             && let Some(embedded) = parse_fdsk(input)?.serial
         {
             origin = KeyOrigin::DeviceLabel;
 
-            let configured = self.project().devices.get(device).and_then(|device| device.serial);
+            let configured = match target {
+                EditableKey::DeviceFdsk(device) => self.project().devices.get(device).and_then(|device| device.serial),
+                EditableKey::Certificate(serial) => Some(*serial),
+                _ => None,
+            };
             if let Some(configured) = configured.filter(|configured| *configured != embedded) {
                 return Err(Error::SerialMismatch { embedded, configured });
             }
@@ -203,7 +296,12 @@ impl ProjectEditor {
     /// Take a stored key away, where the project can do without it: see
     /// [`EditableKey::is_removable`].
     pub fn remove_key(&mut self, target: &EditableKey) -> Result<()> {
-        self.edit_keys(|keys| keys.remove(&target.id()))
+        // Otherwise the one that stands in for it would show up instead.
+        let certificate = self.certificate_of(target);
+
+        self.edit_keys(|keys| {
+            [Some(target), certificate.as_ref()].into_iter().flatten().try_for_each(|key| keys.remove(&key.id()))
+        })
     }
 
     /// Edit the keys on disk. A project that has none yet gets its key store.

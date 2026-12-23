@@ -1350,6 +1350,10 @@ part of undo.
   passwords with the next save where none were entered.
 - A certificate is the text on the label of the device. It has to have the
   serial number of the device, which it fills in where the project has none.
+- "Add certificates" among the properties of the project takes many labels at
+  once: typed, from a handheld scanner that types, or from the QR codes in image
+  files or in a pasted image. No device has to be there for them. The table
+  "Device certificates" of the project lists all, with the device of each.
 - Certificates, BCU keys, authentication codes and passwords can be replaced.
   Tool keys, group keys and the backbone key cannot, since a device that has
   one could no longer be reached or understood.

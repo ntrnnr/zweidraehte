@@ -17,6 +17,7 @@ use zweidraehte_project::{
     parse_fdsk, parse_password,
 };
 
+use crate::certificates;
 use crate::contents::{label_of, name_or};
 use crate::dialog::{self, Choice, Heading, Question, Reason, field};
 use crate::icons;
@@ -117,6 +118,8 @@ pub fn keys_of(session: &Session, item: &Item) -> Vec<KeyRow> {
 
         Item::Device(id) => project.devices.get(id).map(|device| keys_of_device(session, device)).unwrap_or_default(),
 
+        Item::Certificate(key) => vec![KeyRow::new(key.clone(), texts().certificate, true, texts().not_set)],
+
         _ => Vec::new(),
     }
 }
@@ -156,7 +159,7 @@ fn keys_of_device(session: &Session, device: &ProjectDevice) -> Vec<KeyRow> {
 
 /// The dialog for one key.
 pub struct KeyForm {
-    pub item: Item,
+    item: Item,
     key: EditableKey,
     /// Whether another one is there, which this one replaces.
     replaces: bool,
@@ -177,7 +180,7 @@ impl KeyForm {
 
     /// The serial number in the certificate that is typed.
     fn serial(&self) -> Option<[u8; 6]> {
-        if !matches!(self.key, EditableKey::DeviceFdsk(_)) {
+        if !matches!(self.key, EditableKey::DeviceFdsk(_) | EditableKey::Certificate(_)) {
             return None;
         }
 
@@ -185,9 +188,7 @@ impl KeyForm {
     }
 
     fn device_serial(&self, session: &Session) -> Option<[u8; 6]> {
-        let Item::Device(id) = &self.item else { return None };
-
-        session.editor().project().devices.get(id)?.serial
+        certificates::serial_of(session.editor().project(), &self.key)
     }
 
     /// What is wrong with the text, if anything is.
@@ -206,6 +207,7 @@ impl KeyForm {
     fn rule(&self) -> &'static str {
         match self.key {
             EditableKey::DeviceFdsk(_) => texts().certificate_rule,
+            EditableKey::Certificate(_) => texts().certificate_label_rule,
             EditableKey::AccessKey(_) => texts().access_key_rule,
             EditableKey::AuthenticationCode(_) | EditableKey::IpPassword { .. } => texts().password_rule,
             EditableKey::DeviceToolKey(_) | EditableKey::GroupKey { .. } | EditableKey::BackboneKey => texts().key_rule,
@@ -274,10 +276,13 @@ impl KeyForm {
         self.problem.is_none()
     }
 
-    /// The serial number that the device gets from the certificate, where the
-    /// project does not know it yet.
-    pub fn new_serial(&self, session: &Session) -> Option<String> {
-        self.serial().filter(|_| self.device_serial(session).is_none()).map(|serial| format_serial(&serial))
+    /// The device that gets its serial number from the certificate, and that
+    /// number, where the project does not know it yet.
+    pub fn new_serial(&self, session: &Session) -> Option<(Item, String)> {
+        let EditableKey::DeviceFdsk(device) = &self.key else { return None };
+        let serial = self.serial().filter(|_| self.device_serial(session).is_none())?;
+
+        Some((Item::Device(device.clone()), format_serial(&serial)))
     }
 }
 

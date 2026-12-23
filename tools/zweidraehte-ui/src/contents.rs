@@ -15,6 +15,7 @@ use zweidraehte_project::{
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::catalog;
+use crate::certificates;
 use crate::columns::Column;
 use crate::data_types;
 use crate::expert::{Aspect, PlanView};
@@ -99,7 +100,7 @@ fn devices(
     ids.into_iter().filter_map(|id| project.devices.get(&id))
 }
 
-fn individual_address_cell(address: IndividualAddress) -> Cell {
+pub fn individual_address_cell(address: IndividualAddress) -> Cell {
     Cell::numbered(u16::from_be_bytes([address.as_bytes()[0], address.as_bytes()[1]]), address.to_string())
 }
 
@@ -198,12 +199,15 @@ fn device_nodes(project: &AuthoredProject, ids: Vec<ProjectDeviceId>) -> impl It
     devices(project, ids).map(device_node)
 }
 
-/// What the trees call `item`, and what stands for a group object or a
-/// product, which are in none of them.
+/// What the trees call `item`, and what stands for a group object, a product
+/// or a certificate, which are in none of them.
 pub fn label_of(session: &Session, item: &Item) -> (Icon, String) {
     if let Item::Product(selector) = item {
         let name = catalog::leaf(session, selector).map(|leaf| leaf.name.clone());
         return (icons::PRODUCT, name.unwrap_or_default());
+    }
+    if let Item::Certificate(key) = item {
+        return (icons::CERTIFICATE, certificates::name(session.editor().project(), key));
     }
     if let Item::Object(id, number) = item {
         let object = session
@@ -393,8 +397,14 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
 
     match item {
         Item::Project => match view {
-            View::Buildings => vec![device_tab(session, |_| true), space_tab(project.building_tree())],
-            View::Topology => vec![device_tab(session, |_| true), line_tab(project, |_| true)],
+            View::Buildings => {
+                let tabs = [device_tab(session, |_| true), space_tab(project.building_tree())];
+                tabs.into_iter().chain(certificates::tab(session)).collect()
+            }
+            View::Topology => {
+                let tabs = [device_tab(session, |_| true), line_tab(project, |_| true)];
+                tabs.into_iter().chain(certificates::tab(session)).collect()
+            }
             View::GroupAddresses => vec![net_tab(session, |_| true)],
             View::Catalog => vec![catalog::product_tab(session, item)],
         },
@@ -453,7 +463,7 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
             tabs
         }
         Item::Manufacturer(_) | Item::CatalogSection(_) => vec![catalog::product_tab(session, item)],
-        Item::Object(..) | Item::Product(_) => Vec::new(),
+        Item::Object(..) | Item::Product(_) | Item::Certificate(_) => Vec::new(),
     }
 }
 

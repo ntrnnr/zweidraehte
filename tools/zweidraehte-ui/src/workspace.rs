@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[cfg(test)]
+use eframe::egui::Context;
 use eframe::egui::containers::menu::MenuButton;
 use eframe::egui::{
     Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Key, Label, Layout as Arrangement, Margin,
@@ -21,6 +23,7 @@ use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId, SegmentRef};
 
 use crate::adding::AddForm;
 use crate::catalog::import_report;
+use crate::certificates::{CertificateForm, IMAGE_FILES, device_of};
 use crate::connection::Interfaces;
 use crate::contents::{self, Content, Entry, Tab, linked_nets, segments};
 use crate::dialog::{Question, ask};
@@ -172,6 +175,14 @@ impl Pane {
         items.iter().all(structure::can_be_deleted).then_some(Action::Delete(items))
     }
 
+    fn deselect(&mut self) {
+        for tab in &mut self.tabs {
+            if let Content::Table(table) = &mut tab.content {
+                table.deselect();
+            }
+        }
+    }
+
     /// The rows that are selected in the table.
     fn selection(&self) -> Vec<Entry> {
         self.tabs.get(self.active_tab).map(Tab::selection).unwrap_or_default()
@@ -287,6 +298,7 @@ enum Dialog {
         question: Question,
     },
     Keyring(KeyringForm),
+    Certificates(CertificateForm),
 }
 
 /// Why edits were not made.
@@ -369,6 +381,7 @@ pub struct Workspace {
     keys: StoredKeys,
     keyrings: FilePicker<KeyringUse>,
     products: FilePicker<()>,
+    certificate_images: FilePicker<()>,
     /// The line that devices were last added to.
     last_line: Option<SegmentRef>,
 
@@ -428,6 +441,7 @@ impl Workspace {
             keys: StoredKeys::default(),
             keyrings: FilePicker::default(),
             products: FilePicker::default(),
+            certificate_images: FilePicker::default(),
             last_line: None,
             message: None,
             dialog: None,
@@ -441,6 +455,12 @@ impl Workspace {
     #[cfg(test)]
     pub fn choose_keyring(&mut self, does: KeyringUse, file: PathBuf) {
         self.dialog = Some(Dialog::Keyring(KeyringForm::new(file, does)));
+    }
+
+    #[cfg(test)]
+    pub fn choose_certificate_images(&mut self, context: &Context, files: Vec<PathBuf>) {
+        let Some(Dialog::Certificates(form)) = &mut self.dialog else { panic!("the dialog is open") };
+        form.read_files(context, files);
     }
 
     #[cfg(test)]
@@ -469,6 +489,12 @@ impl Workspace {
             && let Some(file) = files.into_iter().next()
         {
             self.dialog = Some(Dialog::Keyring(KeyringForm::new(file, does)));
+        }
+        // Nobody waits for them once the dialog is closed.
+        if let Some(((), files)) = self.certificate_images.take()
+            && let Some(Dialog::Certificates(form)) = &mut self.dialog
+        {
+            form.read_files(ui.ctx(), files);
         }
         if let Some(((), files)) = self.products.take() {
             self.import_products(files);
@@ -683,7 +709,7 @@ impl Workspace {
         match self.session.save() {
             Ok(()) => {
                 // It makes the keys that are missing.
-                self.keys.forget();
+                self.keys_changed();
                 self.message = self.session.editor_mut().take_notice().map(Message::Notice);
                 true
             }
@@ -732,7 +758,7 @@ impl Workspace {
         let is_back = has_focus && !self.had_focus;
         self.had_focus = has_focus;
         if is_back {
-            self.keys.forget();
+            self.keys_changed();
         }
 
         if !is_back || self.session.running().is_some() || !self.session.editor().saved_source_changed() {
@@ -790,7 +816,31 @@ impl Workspace {
                 self.dialog = question.map(|question| Dialog::RemoveKey { key, question });
             }
             Request::Keyring(does) => self.pick_keyring(ui, does),
+            Request::AddCertificates => match CertificateForm::new(&self.session) {
+                Ok(form) => self.dialog = Some(Dialog::Certificates(form)),
+                Err(problem) => self.message = Some(Message::Problem(problem)),
+            },
         }
+    }
+
+    /// Show the keys as they are now. They are no part of the project's source,
+    /// so its revision does not tell.
+    fn keys_changed(&mut self) {
+        self.keys.forget();
+        self.shared = None;
+
+        for pane in self.panes.values_mut() {
+            pane.refresh(&self.session);
+        }
+    }
+
+    fn pick_certificate_images(&mut self, ui: &Ui) {
+        let dialog = AsyncFileDialog::new()
+            .set_title(texts().from_images)
+            .add_filter(texts().image_files, &IMAGE_FILES)
+            .pick_files();
+
+        self.certificate_images.show_for_several(ui.ctx(), (), dialog);
     }
 
     /// Ask which file to read the keys from, or to write them to.
@@ -824,17 +874,17 @@ impl Workspace {
             return;
         }
 
-        self.keys.forget();
+        self.keys_changed();
         self.message = None;
-        if let Some(serial) = serial {
-            self.edit(&form.item, Change::Text(TextField::SerialNumber, serial), None);
+        if let Some((device, serial)) = serial {
+            self.edit(&device, Change::Text(TextField::SerialNumber, serial), None);
         }
     }
 
     fn remove_key(&mut self, key: &EditableKey) {
         let removed = self.session.editor_mut().remove_key(key);
 
-        self.keys.forget();
+        self.keys_changed();
         self.message = removed.err().map(|error| Message::Problem(error_message(&error)));
     }
 
@@ -992,7 +1042,7 @@ impl Workspace {
             Some(Dialog::Keyring(mut form)) => match form.show(ui) {
                 Some(true) => match form.apply(&mut self.session) {
                     Some(done) => {
-                        self.keys.forget();
+                        self.keys_changed();
                         self.message = Some(Message::Notice(done));
                     }
                     None => self.dialog = Some(Dialog::Keyring(form)),
@@ -1000,6 +1050,25 @@ impl Workspace {
                 Some(false) => {}
                 None => self.dialog = Some(Dialog::Keyring(form)),
             },
+
+            Some(Dialog::Certificates(mut form)) => {
+                match form.show(ui, &self.session) {
+                    Some(false) => return,
+                    Some(true) => {
+                        if let Some(done) = form.store(&mut self.session) {
+                            self.keys_changed();
+                            self.message = Some(Message::Notice(done));
+                            return;
+                        }
+                    }
+                    None => {}
+                }
+
+                if form.takes_files() {
+                    self.pick_certificate_images(ui);
+                }
+                self.dialog = Some(Dialog::Certificates(form));
+            }
 
             None => {}
         }
@@ -1110,6 +1179,10 @@ impl Workspace {
             }
             // It is in the table alone, and there is nothing in it.
             Item::Product(_) => return,
+            Item::Certificate(key) => {
+                let Some(device) = device_of(self.session.editor().project(), &key) else { return };
+                Item::Device(device.clone())
+            }
             item => item,
         };
 
@@ -1131,6 +1204,7 @@ impl Workspace {
             | Item::Area(_)
             | Item::Segment(_)
             | Item::Device(_)
+            | Item::Certificate(_)
             | Item::Object(..) => View::Topology,
         };
         self.go_to(pane, Place { view, item });
@@ -1622,6 +1696,12 @@ impl Workspace {
         }
 
         match action {
+            // The way back from a row to what the table is about.
+            Some((pane, PaneAction::Select(item))) if item == self.panes[&pane].place.item => {
+                self.finish_typing();
+                self.focused = pane;
+                self.panes.get_mut(&pane).into_iter().for_each(Pane::deselect);
+            }
             Some((pane, PaneAction::Select(item))) => {
                 let view = self.panes[&pane].place.view;
                 self.go_to(pane, Place { view, item });

@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use zweidraehte_ets_files::runtime::model::ParameterValue;
-use zweidraehte_project::{IpServiceSecurity, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority};
+use zweidraehte_project::{
+    AuthoredProject, IpServiceSecurity, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority,
+};
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use super::render::draft_net;
@@ -277,6 +279,38 @@ fn a_certificate_has_to_be_that_of_the_device_and_can_be_put_right() {
     editor.remove_key(&certificate).expect("it can go");
     assert_eq!(stored(&editor), None);
     editor.remove_key(&EditableKey::DeviceToolKey(id("button"))).expect_err("it is needed");
+}
+
+#[test]
+fn a_certificate_waits_for_the_device_with_its_serial_number() {
+    let (_directory, mut editor) = bench();
+    let of_button = EditableKey::DeviceFdsk(id("button"));
+    let by_serial = EditableKey::Certificate(LABEL_SERIAL);
+    let known = |editor: &ProjectEditor| {
+        let certificates = editor.certificates().expect("the keys read").into_iter();
+        certificates.map(|it| (it.key, it.device, it.serial)).collect::<Vec<_>>()
+    };
+    let stored = |editor: &ProjectEditor| {
+        editor.stored_keys(std::slice::from_ref(&of_button)).expect("the keys read").remove(0).is_some()
+    };
+
+    editor.add_certificates([LABEL]).expect("no device is needed");
+    assert_eq!(known(&editor), [(by_serial.clone(), None, Some(LABEL_SERIAL))]);
+    assert!(!stored(&editor));
+
+    // Now the project comes to know which device it is.
+    let serial = |project: &AuthoredProject| project.render_device_serial_update(&id("button"), Some(LABEL_SERIAL));
+    editor.edit_project("Changed", serial).expect("the serial is set");
+    assert_eq!(known(&editor), [(by_serial, Some(id("button")), Some(LABEL_SERIAL))]);
+    assert!(stored(&editor));
+
+    // The device can have its own copy as well. It is still one certificate,
+    // and both go together.
+    editor.persist_key(&of_button, LABEL).expect("it is the same");
+    assert_eq!(known(&editor), [(of_button.clone(), Some(id("button")), Some(LABEL_SERIAL))]);
+    editor.remove_key(&of_button).expect("it can go");
+    assert_eq!(known(&editor), []);
+    assert!(!stored(&editor));
 }
 
 #[test]
