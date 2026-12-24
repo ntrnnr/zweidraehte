@@ -1417,8 +1417,22 @@ Each tab can show the full download or one of the partial ones.
   written. An octet that differs from the last download is underlined.
 - **Tables** has the address, association and group object tables, the filter
   table of a coupler and the Data Secure tables, with the meaning of each row.
-- **Load procedure** has the steps in their order, each with its attributes and
-  the octets it sends. The services a step takes on the bus are not shown.
+- **Load procedure** has the steps in their order, each with its attributes, the
+  octets it sends and the services it takes on the bus.
+
+The services come from running the load procedure against an assumed device
+instead of the real one. The assumed device accepts everything, holds none of
+the data yet, and has what the procedure compares it with. Where frames may be
+long, they are taken to be as long as those of the last connection to the
+device, or as long as they can be if there was none. A real load can differ:
+
+- It leaves out what the device turns out to hold already.
+- It splits a service that does not fit a telegram, and reads a verified write
+  back where the device does not check it by itself.
+- It identifies and checks the device before the procedure, which is not shown.
+- An object can have another index than the assumed one. The address of memory
+  that the device allocates is never known, so such memory is shown by its load
+  state machine and the offset in it.
 
 A double click on a table row or a step goes to its octets in the memory. Keys
 are hidden until "Show keys" is ticked. A plan is made again after each edit,

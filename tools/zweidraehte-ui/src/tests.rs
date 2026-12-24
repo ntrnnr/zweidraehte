@@ -17,7 +17,11 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use tempfile::TempDir;
 use zweidraehte_commissioning::ProjectStatusCache;
+use zweidraehte_download::access::{MemorySpace, ObjectSelector};
 use zweidraehte_download::build::{PlacedRow, PlacedTable, RowContent, TableKind};
+use zweidraehte_download::interp::{
+    ExecutionError, ExecutionErrorKind, MemoryPlace, PropertyPlace, Rehearsal, RehearsedStep, Service,
+};
 use zweidraehte_download::{ImageRange, ProcedureStep, ResourceLocation};
 use zweidraehte_editor::ProductDocument;
 use zweidraehte_editor::document::DeviceSettings;
@@ -1129,9 +1133,45 @@ fn dimmer_plan() -> DownloadPlan {
         message: None,
     };
 
+    // The keys go out as a property, which the memory does not show.
+    let services = vec![
+        Service::Wait { milliseconds: 100 },
+        Service::ReadProperty {
+            property: PropertyPlace { object: ObjectSelector::Index(4), object_type: Some(4), property: 7 },
+            start: 1,
+            count: 1,
+        },
+        Service::WriteMemory {
+            memory: MemoryPlace {
+                space: MemorySpace::Standard,
+                address: 0x43F0,
+                extended: false,
+                relative: Some((4, 0x10)),
+            },
+            data: vec![60, 0],
+            verify: true,
+        },
+        Service::WriteProperty {
+            property: PropertyPlace {
+                object: ObjectSelector::Type { object_type: 17, occurrence: 0 },
+                object_type: Some(17),
+                property: 53,
+            },
+            start: 1,
+            count: 1,
+            data: key_row.clone(),
+        },
+    ];
+    let rehearsal = Rehearsal {
+        steps: vec![RehearsedStep::default(), RehearsedStep { services, is_skipped: false }],
+        stopped: None,
+        max_apdu: 55,
+    };
+
     let part = PlannedPart {
         part: LoadedPart::Application,
         procedure,
+        rehearsal: Some(rehearsal),
         mask_id: "MV-0705".into(),
         required_apdu_length: 15,
         segments: vec![segment(table, memory, vec![level]), segment(keys, key_row, Vec::new())],
@@ -1145,16 +1185,18 @@ fn dimmer_plan() -> DownloadPlan {
 
 /// The dimmer in the expert mode, with `tab` in front.
 fn expert_dimmer<'a>(project: &Project, tab: &str) -> Harness<'a, App> {
+    planned_dimmer(project, tab, dimmer_plan())
+}
+
+fn planned_dimmer<'a>(project: &Project, tab: &str, plan: DownloadPlan) -> Harness<'a, App> {
     let mut harness = window_after(Theme::Light, Some(project), |app| {
         open_dimmer(app);
 
         // The status after it fails, as with a key that is missing, which
         // leaves the plans to be looked at.
         let (worker, messages) = channel();
-        let plans = BTreeMap::from([(
-            ProjectDeviceId::new("actuator").expect("literal is an identifier"),
-            Arc::new(dimmer_plan()),
-        )]);
+        let plans =
+            BTreeMap::from([(ProjectDeviceId::new("actuator").expect("literal is an identifier"), Arc::new(plan))]);
         let planned = StatusMessage::Planned { plans, cache: ProjectStatusCache::default() };
         app.editor_mut().await_fixture_status(messages, 1);
         worker.send(planned).expect("the editor listens");
@@ -1239,11 +1281,65 @@ fn a_row_of_a_table_and_a_step_lead_to_their_octets() {
 
     harness.get_by_role_and_label(Role::Tab, "Load procedure").click();
     harness.run();
-    double_click_row(&mut harness, "2 WriteMem writing memory 43F0h (16 octets) 16 all");
+    double_click_row(&mut harness, "2 WriteMem writing memory 43F0h (16 octets) 16 4 all");
     harness.run();
 
     assert!(is_in_front(&harness, "Memory"));
     assert!(shows_octets(&harness, "43F0 3C 00"));
+}
+
+#[test]
+fn a_step_shows_its_services_on_the_bus() {
+    let project = house(0);
+    let mut harness = expert_dimmer(&project, "Load procedure");
+
+    harness.get_by_role_and_label(Role::Row, "1 Connect connecting 0 all").click();
+    harness.run();
+    harness.get_by_label("This step sends nothing.");
+
+    harness.get_by_role_and_label(Role::Row, "2 WriteMem writing memory 43F0h (16 octets) 16 4 all").click();
+    harness.run();
+    for text in [
+        "Wait",
+        "100 ms",
+        "A_PropertyValue_Read",
+        "Object 4, PID 7, element 1",
+        "A_Memory_Write",
+        "LSM 4 +0010h",
+        "2 octets, verified",
+        "3C 00",
+        "A_PropertyExtValue_WriteCon",
+        "OT 17, PID 53, element 1",
+        "18 octets",
+    ] {
+        harness.get_by_label(text);
+    }
+    assert!(has_text(&harness, "for APDUs of up to 55 octets"));
+
+    // The number of the group address is no secret, the key behind it is.
+    harness.get_by_label(&format!("00 01{}", " ••".repeat(16)));
+}
+
+#[test]
+fn a_step_says_why_its_services_are_not_known() {
+    let project = house(0);
+    let mut plan = dimmer_plan();
+    let rehearsal = plan.parts[0].rehearsal.as_mut().expect("the plan has services");
+    rehearsal.steps.truncate(1);
+    rehearsal.stopped = Some(ExecutionError {
+        kind: ExecutionErrorKind::Unsupported,
+        control: 0,
+        message: "a control nobody knows".into(),
+    });
+    let mut harness = planned_dimmer(&project, "Load procedure", plan);
+
+    harness.get_by_role_and_label(Role::Row, "1 Connect connecting 0 all").click();
+    harness.run();
+    harness.get_by_label("a control nobody knows");
+
+    harness.get_by_role_and_label(Role::Row, "2 WriteMem writing memory 43F0h (16 octets) 16 all").click();
+    harness.run();
+    assert!(has_text(&harness, "ended at an earlier step"));
 }
 
 #[test]

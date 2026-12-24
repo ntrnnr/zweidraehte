@@ -270,6 +270,14 @@ pub const TEXTS: Texts = Texts {
     choose_octet: "Klicke auf ein Oktett, um zu sehen, wozu es gehört.",
     differences_are_underlined: "Unterstrichene Oktette unterscheiden sich vom letzten Download.",
     choose_step: "Klicke auf einen Schritt, um alles darüber zu sehen.",
+    bus_services: "Dienste auf dem Bus",
+    services: "Dienste",
+    nothing_sent: "Dieser Schritt sendet nichts.",
+    step_left_out: "Entfällt, weil das Gerät ohne Data Secure geladen wird.",
+    services_not_known: "Nicht bekannt, weil die Planung der Dienste bei einem früheren Schritt endet.",
+    verified: "mit Prüfung",
+    waiting: "Warten",
+    element_count: "Anzahl der Elemente",
     not_written: "Wird nicht geschrieben",
     written_bits: "geschriebene Bits",
     last_download: "Letzter Download:",
@@ -480,6 +488,16 @@ pub const TEXTS: Texts = Texts {
         _ => format!("{name} und {links} Verknüpfungen gelöscht"),
     },
     octet_count: |count| if count == 1 { "1 Oktett".into() } else { format!("{count} Oktette") },
+    about_services: |apdu| {
+        format!(
+            "Ohne das Gerät geplant, für APDUs mit bis zu {apdu} Oktetten. Angenommen wird, dass es alles annimmt \
+             und noch keine der Daten enthält. Ein Dienst, der nicht in ein Telegramm passt, wird aufgeteilt."
+        )
+    },
+    elements: |first, last| {
+        if first == last { format!("Element {first}") } else { format!("Elemente {first} bis {last}") }
+    },
+    erase_code: |code| format!("Löschcode {code}"),
     changed_parameter: |parameter, device| format!("„{parameter}“ von {device} geändert"),
     reset: |what, device| match what {
         "" => format!("Alle Parameter von {device} zurückgesetzt"),

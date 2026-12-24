@@ -270,6 +270,14 @@ pub const TEXTS: Texts = Texts {
     choose_octet: "Click an octet to see what it belongs to.",
     differences_are_underlined: "Underlined octets differ from the last download.",
     choose_step: "Click a step to see all about it.",
+    bus_services: "Services on the bus",
+    services: "Services",
+    nothing_sent: "This step sends nothing.",
+    step_left_out: "Left out, because the device is loaded without Data Secure.",
+    services_not_known: "Not known, because planning the services ended at an earlier step.",
+    verified: "verified",
+    waiting: "Wait",
+    element_count: "number of elements",
     not_written: "Not written",
     written_bits: "written bits",
     last_download: "Last download:",
@@ -469,6 +477,16 @@ pub const TEXTS: Texts = Texts {
         _ => format!("Deleted {name} and {links} links"),
     },
     octet_count: |count| if count == 1 { "1 octet".into() } else { format!("{count} octets") },
+    about_services: |apdu| {
+        format!(
+            "Planned without the device, for APDUs of up to {apdu} octets. It is assumed to accept everything and to \
+             hold none of the data yet. A service that does not fit a telegram is split."
+        )
+    },
+    elements: |first, last| {
+        if first == last { format!("element {first}") } else { format!("elements {first} to {last}") }
+    },
+    erase_code: |code| format!("erase code {code}"),
     changed_parameter: |parameter, device| format!("Changed “{parameter}” of {device}"),
     reset: |what, device| match what {
         "" => format!("Reset all parameters of {device}"),

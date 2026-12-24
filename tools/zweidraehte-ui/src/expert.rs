@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use eframe::egui::{Align, Button, CentralPanel, Frame, Grid, Label, Layout, Panel, RichText, ScrollArea, Ui};
 use zweidraehte_download::build::{PlacedRow, PlacedTable, RowContent, TableKind, key_octets};
+use zweidraehte_download::interp::{Rehearsal, Service};
 use zweidraehte_download::{AddressSpace, ImageRange, ResourceLocation};
 use zweidraehte_editor::Session;
 use zweidraehte_editor::product::{ComObjectRow, DownloadPlan, MemoryAnnotation, MemorySegment, PlannedPart, Recorded};
@@ -542,6 +543,10 @@ impl PlanView {
                             ui.end_row();
                         }
                     });
+
+                    if let Some(rehearsal) = &part.rehearsal {
+                        show_services(ui, rehearsal, index);
+                    }
                 });
             });
 
@@ -554,6 +559,48 @@ impl PlanView {
         });
 
         target.map(|range| ShowOctets { part: part.part, range })
+    }
+}
+
+/// What step `index` of the procedure does on the bus.
+fn show_services(ui: &mut Ui, rehearsal: &Rehearsal, index: usize) {
+    ui.add_space(10.0);
+    ui.label(strong(texts().bus_services));
+
+    let Some(step) = rehearsal.steps.get(index) else {
+        ui.weak(texts().services_not_known);
+        return;
+    };
+
+    if step.is_skipped {
+        ui.weak(texts().step_left_out);
+        return;
+    }
+
+    let failure = rehearsal.stopped.as_ref().filter(|stopped| stopped.control == index);
+    if step.services.is_empty() && failure.is_none() {
+        ui.weak(texts().nothing_sent);
+        return;
+    }
+
+    ui.add(Label::new(RichText::new((texts().about_services)(rehearsal.max_apdu)).weak()).wrap());
+    ui.add_space(4.0);
+
+    Grid::new("services").num_columns(4).spacing([16.0, 4.0]).show(ui, |ui| {
+        for service in &step.services {
+            let name = service.name().unwrap_or(texts().waiting).to_owned();
+
+            // Level with the first line of octets that take several.
+            for text in [name, service_target(service), service_amount(service)] {
+                ui.with_layout(Layout::top_down(Align::Min), |ui| ui.add(Label::new(text).extend()));
+            }
+            show_value(ui, &service_octets(service, 64));
+            ui.end_row();
+        }
+    });
+
+    if let Some(failure) = failure {
+        ui.colored_label(Palette::from_ui(ui).warning, &failure.message);
     }
 }
 
@@ -629,6 +676,52 @@ fn place_label(location: &ResourceLocation) -> String {
         AddressSpace::Property => format!("OT {object}, PID {property}{from}"),
         space => format!("{} {start:04X}h", space.name()),
     }
+}
+
+/// What of the device a service is about.
+fn service_target(service: &Service) -> String {
+    let place = service.location().map(|location| place_label(&location)).unwrap_or_default();
+
+    match service {
+        Service::ReadProperty { start, count, .. } | Service::WriteProperty { start, count, .. } => {
+            let elements = match start {
+                0 => texts().element_count.to_owned(),
+                start => (texts().elements)(*start, start.saturating_add(count.saturating_sub(1))),
+            };
+
+            format!("{place}, {elements}")
+        }
+        Service::MasterReset { erase_code, .. } => (texts().erase_code)(*erase_code),
+        Service::Wait { milliseconds } => format!("{milliseconds} ms"),
+        _ => place,
+    }
+}
+
+/// How much a service carries.
+fn service_amount(service: &Service) -> String {
+    match service {
+        Service::ReadMemory { length, .. } => octet_count(*length),
+        Service::WriteMemory { data, verify: true, .. } => {
+            format!("{}, {}", octet_count(data.len() as u32), texts().verified)
+        }
+        service => service.data().map(|data| octet_count(data.len() as u32)).unwrap_or_default(),
+    }
+}
+
+/// At most `most` of the octets a service sends. Keys stay hidden.
+fn service_octets(service: &Service, most: usize) -> String {
+    let data = service.data().unwrap_or_default();
+    let keys = service.key_octets();
+
+    let shown = data.iter().zip(0u32..).take(most).map(|(octet, offset)| {
+        if keys.iter().any(|keys| keys.contains(&offset)) { "••".to_owned() } else { format!("{octet:02X}") }
+    });
+    let mut text = shown.collect::<Vec<_>>().join(" ");
+
+    if data.len() > most {
+        text += " …";
+    }
+    text
 }
 
 fn octet_count(count: u32) -> String {
@@ -1078,6 +1171,7 @@ fn step_rows(part: &PlannedPart) -> Table<usize> {
         Column::new("operation", texts().operation, 150.0),
         Column::new("effect", texts().effect, 340.0),
         Column::new("octets", texts().octets, 80.0),
+        Column::new("services", texts().services, 80.0),
         Column::new("applies_to", texts().applies_to, 100.0),
         Column::new("attributes", texts().attributes, 400.0),
     ];
@@ -1090,6 +1184,10 @@ fn step_rows(part: &PlannedPart) -> Table<usize> {
             Cell::text(step.step.to_string()),
             match step.transfer {
                 Some(range) => Cell::numbered(range.size, range.size.to_string()),
+                None => Cell::text(""),
+            },
+            match part.rehearsal.as_ref().and_then(|rehearsal| rehearsal.steps.get(index)) {
+                Some(step) => Cell::numbered(step.services.len() as u64, step.services.len().to_string()),
                 None => Cell::text(""),
             },
             Cell::text(&step.sections),

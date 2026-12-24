@@ -347,6 +347,18 @@ pub struct Texts {
     pub choose_octet: &'static str,
     pub differences_are_underlined: &'static str,
     pub choose_step: &'static str,
+    /// The requests of the tool to the device that carry a step out.
+    pub bus_services: &'static str,
+    /// The same as a column with their number.
+    pub services: &'static str,
+    pub nothing_sent: &'static str,
+    pub step_left_out: &'static str,
+    /// The planning of the services ended at a step before.
+    pub services_not_known: &'static str,
+    pub verified: &'static str,
+    /// A time in which nothing is sent.
+    pub waiting: &'static str,
+    pub element_count: &'static str,
     pub not_written: &'static str,
     pub written_bits: &'static str,
     pub last_download: &'static str,
@@ -527,6 +539,11 @@ pub struct Texts {
     /// What was deleted, and how many links went with it.
     pub deleted_named: fn(&str, usize) -> String,
     pub octet_count: fn(usize) -> String,
+    /// What the services are worth, given the longest APDU they are for.
+    pub about_services: fn(u16) -> String,
+    /// Elements of a property, from the first to the last.
+    pub elements: fn(u16, u16) -> String,
+    pub erase_code: fn(u8) -> String,
     pub changed_parameter: fn(&str, &str) -> String,
     /// What was reset, or nothing for all parameters, and of which device.
     pub reset: fn(&str, &str) -> String,
