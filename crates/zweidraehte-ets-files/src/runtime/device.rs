@@ -1447,7 +1447,7 @@ impl Device {
         // expose them. Keep that fixpoint state separate from the public,
         // user-visible set. Derived values participate in the same fixpoint:
         // an `Assign` can feed a later choose or parameter calculation.
-        let mut active_param_refs = HashSet::new();
+        let mut open_selectors = HashSet::new();
         let mut expanded_with = no_derived_values;
 
         // The cap must cover the deepest selector chain: converted BCU2
@@ -1510,7 +1510,7 @@ impl Device {
                     assignments: &mut assignments,
                 };
                 if let Some(dynamic) = &self.definition.program.dynamic {
-                    traverse_dynamic_section(dynamic, &ctx, &mut output, &active_param_refs);
+                    traverse_dynamic_section(dynamic, &ctx, &mut output, &open_selectors);
                 }
 
                 (
@@ -1533,11 +1533,21 @@ impl Device {
                     break;
                 }
             };
-            let stable = next_active_param_refs == active_param_refs
+            // A product that shows a parameter through one reference and
+            // assigns it to another has its choices on the other, which it
+            // places nowhere. So an assignment opens the choices on its
+            // target. The target does not become active by that: whether a
+            // load treats it so is another question.
+            let targets = assignments.iter().map(|active| {
+                self.qualify_parameter_ref(active.module_instance.as_deref(), &active.assignment.target_param_ref_ref)
+            });
+            let next_open_selectors: HashSet<String> = next_active_param_refs.iter().cloned().chain(targets).collect();
+
+            let stable = next_open_selectors == open_selectors
                 && next_derived_refs == self.derived_param_ref_values
                 && next_derived_module_refs == self.derived_module_param_values;
-            active_param_refs = next_active_param_refs;
-            self.active_param_refs = active_param_refs.clone();
+            open_selectors = next_open_selectors;
+            self.active_param_refs = next_active_param_refs;
             self.derived_param_ref_values = next_derived_refs;
             self.derived_module_param_values = next_derived_module_refs;
             self.visible_param_refs = visible_param_refs;
@@ -2200,7 +2210,7 @@ fn traverse_dynamic_section(
     dynamic: &DynamicSection,
     ctx: &VisibilityReadCtx<'_>,
     output: &mut VisibilityOutput<'_>,
-    previously_active: &HashSet<String>,
+    open_selectors: &HashSet<String>,
 ) {
     for item in &dynamic.items {
         match item {
@@ -2208,38 +2218,38 @@ fn traverse_dynamic_section(
                 for item in &cib.items {
                     match item {
                         ChannelIndependentItem::ParameterBlock(pb) => {
-                            traverse_parameter_block(pb, None, true, ctx, output, previously_active);
+                            traverse_parameter_block(pb, None, true, ctx, output, open_selectors);
                         }
                         ChannelIndependentItem::ComObjectRefRef(reference) => {
                             mark_com_object_ref(&reference.ref_id, None, output);
                         }
                         ChannelIndependentItem::Choose(choose) => {
-                            traverse_choose(choose, None, true, ctx, output, previously_active);
+                            traverse_choose(choose, None, true, ctx, output, open_selectors);
                         }
                         ChannelIndependentItem::ParameterBlockRename(rename) => {
                             output.renames.insert(rename.ref_id.clone(), rename.text.clone().unwrap_or_default());
                         }
                         ChannelIndependentItem::Module(module) => {
-                            traverse_module(module, true, ctx, output, previously_active);
+                            traverse_module(module, true, ctx, output, open_selectors);
                         }
                         ChannelIndependentItem::Repeat(repeat) => {
-                            traverse_repeat(repeat, true, ctx, output, previously_active);
+                            traverse_repeat(repeat, true, ctx, output, open_selectors);
                         }
                     }
                 }
             }
             DynamicItem::Channel(channel) => {
-                traverse_channel(channel, None, true, ctx, output, previously_active);
+                traverse_channel(channel, None, true, ctx, output, open_selectors);
             }
             // ETS6 programs gate whole channels on an enable parameter
             // via a Dynamic-level choose; the gate works exactly like
             // any other choose, and the channels sit in its when
             // branches (WhenItem::Channel).
             DynamicItem::Choose(choose) => {
-                traverse_choose(choose, None, true, ctx, output, previously_active);
+                traverse_choose(choose, None, true, ctx, output, open_selectors);
             }
-            DynamicItem::Module(module) => traverse_module(module, true, ctx, output, previously_active),
-            DynamicItem::Repeat(repeat) => traverse_repeat(repeat, true, ctx, output, previously_active),
+            DynamicItem::Module(module) => traverse_module(module, true, ctx, output, open_selectors),
+            DynamicItem::Repeat(repeat) => traverse_repeat(repeat, true, ctx, output, open_selectors),
         }
     }
 }
@@ -2250,24 +2260,24 @@ fn traverse_channel(
     parameters_visible: bool,
     ctx: &VisibilityReadCtx<'_>,
     output: &mut VisibilityOutput<'_>,
-    previously_active: &HashSet<String>,
+    open_selectors: &HashSet<String>,
 ) {
     for item in &channel.items {
         match item {
             ChannelItem::ParameterBlock(pb) => {
-                traverse_parameter_block(pb, module_ctx, parameters_visible, ctx, output, previously_active);
+                traverse_parameter_block(pb, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             ChannelItem::ComObjectRefRef(reference) => {
                 mark_com_object_ref(&reference.ref_id, module_ctx, output);
             }
             ChannelItem::Choose(choose) => {
-                traverse_choose(choose, module_ctx, parameters_visible, ctx, output, previously_active);
+                traverse_choose(choose, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             ChannelItem::Module(module) => {
-                traverse_module(module, parameters_visible, ctx, output, previously_active);
+                traverse_module(module, parameters_visible, ctx, output, open_selectors);
             }
             ChannelItem::Repeat(repeat) => {
-                traverse_repeat(repeat, parameters_visible, ctx, output, previously_active);
+                traverse_repeat(repeat, parameters_visible, ctx, output, open_selectors);
             }
             ChannelItem::ParameterBlockRename(rename) => {
                 output.renames.insert(rename.ref_id.clone(), rename.text.clone().unwrap_or_default());
@@ -2282,7 +2292,7 @@ fn traverse_parameter_block(
     parameters_visible: bool,
     ctx: &VisibilityReadCtx<'_>,
     output: &mut VisibilityOutput<'_>,
-    previously_active: &HashSet<String>,
+    open_selectors: &HashSet<String>,
 ) {
     // `Access="None"` removes the parameter controls, not the block's
     // dynamic logic. In particular, real products put communication-object
@@ -2302,7 +2312,7 @@ fn traverse_parameter_block(
     for item in &pb.items {
         match item {
             ParameterBlockItem::ParameterBlock(block) => {
-                traverse_parameter_block(block, module_ctx, parameters_visible, ctx, output, previously_active);
+                traverse_parameter_block(block, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             ParameterBlockItem::ParameterRefRef(prr) => {
                 mark_parameter_ref(&prr.ref_id, module_ctx, parameters_visible, output);
@@ -2311,13 +2321,13 @@ fn traverse_parameter_block(
                 mark_com_object_ref(&corr.ref_id, module_ctx, output);
             }
             ParameterBlockItem::Choose(choose) => {
-                traverse_choose(choose, module_ctx, parameters_visible, ctx, output, previously_active);
+                traverse_choose(choose, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             ParameterBlockItem::Module(module) => {
-                traverse_module(module, parameters_visible, ctx, output, previously_active);
+                traverse_module(module, parameters_visible, ctx, output, open_selectors);
             }
             ParameterBlockItem::Repeat(repeat) => {
-                traverse_repeat(repeat, parameters_visible, ctx, output, previously_active);
+                traverse_repeat(repeat, parameters_visible, ctx, output, open_selectors);
             }
             ParameterBlockItem::ParameterBlockRename(rename) => {
                 output.renames.insert(rename.ref_id.clone(), rename.text.clone().unwrap_or_default());
@@ -2329,7 +2339,7 @@ fn traverse_parameter_block(
                 assignment: assignment.clone(),
             }),
             ParameterBlockItem::Channel(channel) => {
-                traverse_channel(channel, module_ctx, parameters_visible, ctx, output, previously_active);
+                traverse_channel(channel, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             ParameterBlockItem::ParameterSeparator(_)
             | ParameterBlockItem::Button(_)
@@ -2345,15 +2355,16 @@ fn traverse_choose(
     parameters_visible: bool,
     ctx: &VisibilityReadCtx<'_>,
     output: &mut VisibilityOutput<'_>,
-    previously_active: &HashSet<String>,
+    open_selectors: &HashSet<String>,
 ) {
     // ETS scopes a choose to an active placement of its selector ref. A ref
     // in an `Access="None"` block is active for this purpose, although it is
     // absent from the user-visible parameter set. The MDT LED pages rely on
     // the other side of this distinction: their dynamic-brightness selector
-    // is inactive until another choose places it in the tree. Evaluate that
-    // activity against the previous fixpoint iteration's set.
-    if !previously_active.contains(&scoped_parameter_ref(&choose.param_ref_id, module_ctx)) {
+    // is inactive until another choose places it in the tree. The target of an
+    // active assignment counts as well. Evaluate that against the previous
+    // fixpoint iteration's set.
+    if !open_selectors.contains(&scoped_parameter_ref(&choose.param_ref_id, module_ctx)) {
         return;
     }
 
@@ -2373,13 +2384,13 @@ fn traverse_choose(
                 (Some(v), Some(cond)) if cond.matches(v)
             )
         {
-            traverse_when_items(&when.items, module_ctx, parameters_visible, ctx, output, previously_active);
+            traverse_when_items(&when.items, module_ctx, parameters_visible, ctx, output, open_selectors);
             any_matched = true;
         }
     }
 
     if !any_matched && let Some(items) = default_items {
-        traverse_when_items(items, module_ctx, parameters_visible, ctx, output, previously_active);
+        traverse_when_items(items, module_ctx, parameters_visible, ctx, output, open_selectors);
     }
 }
 
@@ -2389,7 +2400,7 @@ fn traverse_when_items(
     parameters_visible: bool,
     ctx: &VisibilityReadCtx<'_>,
     output: &mut VisibilityOutput<'_>,
-    previously_active: &HashSet<String>,
+    open_selectors: &HashSet<String>,
 ) {
     for item in items {
         match item {
@@ -2400,22 +2411,22 @@ fn traverse_when_items(
                 mark_com_object_ref(&corr.ref_id, module_ctx, output);
             }
             WhenItem::ParameterBlock(pb) => {
-                traverse_parameter_block(pb, module_ctx, parameters_visible, ctx, output, previously_active);
+                traverse_parameter_block(pb, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             WhenItem::Choose(nested_choose) => {
-                traverse_choose(nested_choose, module_ctx, parameters_visible, ctx, output, previously_active);
+                traverse_choose(nested_choose, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             WhenItem::Module(module) => {
-                traverse_module(module, parameters_visible, ctx, output, previously_active);
+                traverse_module(module, parameters_visible, ctx, output, open_selectors);
             }
             WhenItem::Repeat(repeat) => {
-                traverse_repeat(repeat, parameters_visible, ctx, output, previously_active);
+                traverse_repeat(repeat, parameters_visible, ctx, output, open_selectors);
             }
             WhenItem::ParameterBlockRename(rename) => {
                 output.renames.insert(rename.ref_id.clone(), rename.text.clone().unwrap_or_default());
             }
             WhenItem::Channel(channel) => {
-                traverse_channel(channel, module_ctx, parameters_visible, ctx, output, previously_active);
+                traverse_channel(channel, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             WhenItem::Assign(assignment) => output.assignments.push(ActiveAssignment {
                 module_instance: module_ctx.map(|module_ctx| module_ctx.instance_id.clone()),
@@ -2431,7 +2442,7 @@ fn traverse_repeat(
     parameters_visible: bool,
     ctx: &VisibilityReadCtx<'_>,
     output: &mut VisibilityOutput<'_>,
-    previously_active: &HashSet<String>,
+    open_selectors: &HashSet<String>,
 ) {
     for item in &repeat.items {
         match item {
@@ -2445,14 +2456,14 @@ fn traverse_repeat(
                     .collect::<Vec<_>>();
                 modules.sort_by(|left, right| left.instance_id.cmp(&right.instance_id));
                 for expanded in modules {
-                    traverse_module(&expanded.module, parameters_visible, ctx, output, previously_active);
+                    traverse_module(&expanded.module, parameters_visible, ctx, output, open_selectors);
                 }
             }
             RepeatItem::Choose(choose) => {
-                traverse_choose(choose, None, parameters_visible, ctx, output, previously_active);
+                traverse_choose(choose, None, parameters_visible, ctx, output, open_selectors);
             }
             RepeatItem::Repeat(nested) => {
-                traverse_repeat(nested, parameters_visible, ctx, output, previously_active);
+                traverse_repeat(nested, parameters_visible, ctx, output, open_selectors);
             }
         }
     }
@@ -2463,7 +2474,7 @@ fn traverse_module(
     parameters_visible: bool,
     ctx: &VisibilityReadCtx<'_>,
     output: &mut VisibilityOutput<'_>,
-    previously_active: &HashSet<String>,
+    open_selectors: &HashSet<String>,
 ) {
     if parameters_visible {
         output.modules.insert(module.id.clone());
@@ -2477,10 +2488,10 @@ fn traverse_module(
         for item in &dynamic.items {
             match item {
                 ModuleDefDynamicItem::ParameterBlock(pb) => {
-                    traverse_parameter_block(pb, Some(&module_ctx), parameters_visible, ctx, output, previously_active);
+                    traverse_parameter_block(pb, Some(&module_ctx), parameters_visible, ctx, output, open_selectors);
                 }
                 ModuleDefDynamicItem::Choose(choose) => {
-                    traverse_choose(choose, Some(&module_ctx), parameters_visible, ctx, output, previously_active);
+                    traverse_choose(choose, Some(&module_ctx), parameters_visible, ctx, output, open_selectors);
                 }
                 ModuleDefDynamicItem::ChannelIndependentBlock(cib) => {
                     for item in &cib.items {
@@ -2491,7 +2502,7 @@ fn traverse_module(
                                 parameters_visible,
                                 ctx,
                                 output,
-                                previously_active,
+                                open_selectors,
                             ),
                             ChannelIndependentItem::Choose(choose) => traverse_choose(
                                 choose,
@@ -2499,13 +2510,13 @@ fn traverse_module(
                                 parameters_visible,
                                 ctx,
                                 output,
-                                previously_active,
+                                open_selectors,
                             ),
                             ChannelIndependentItem::Module(module) => {
-                                traverse_module(module, parameters_visible, ctx, output, previously_active);
+                                traverse_module(module, parameters_visible, ctx, output, open_selectors);
                             }
                             ChannelIndependentItem::Repeat(repeat) => {
-                                traverse_repeat(repeat, parameters_visible, ctx, output, previously_active);
+                                traverse_repeat(repeat, parameters_visible, ctx, output, open_selectors);
                             }
                             ChannelIndependentItem::ComObjectRefRef(reference) => {
                                 mark_com_object_ref(&reference.ref_id, Some(&module_ctx), output);
@@ -2517,13 +2528,13 @@ fn traverse_module(
                     }
                 }
                 ModuleDefDynamicItem::Channel(channel) => {
-                    traverse_channel(channel, Some(&module_ctx), parameters_visible, ctx, output, previously_active);
+                    traverse_channel(channel, Some(&module_ctx), parameters_visible, ctx, output, open_selectors);
                 }
                 ModuleDefDynamicItem::Module(module) => {
-                    traverse_module(module, parameters_visible, ctx, output, previously_active);
+                    traverse_module(module, parameters_visible, ctx, output, open_selectors);
                 }
                 ModuleDefDynamicItem::Repeat(repeat) => {
-                    traverse_repeat(repeat, parameters_visible, ctx, output, previously_active);
+                    traverse_repeat(repeat, parameters_visible, ctx, output, open_selectors);
                 }
             }
         }
@@ -3564,6 +3575,37 @@ mod tests {
         device.set_parameter_value("M-00FA_A-2_P-1_R-1", ParameterValue::Integer(0));
         assert!(!device.is_param_ref_active("M-00FA_A-2_P-2_R-2"));
         assert_eq!(device.get_parameter_value("M-00FA_A-2_P-3_R-3"), Some(&ParameterValue::Integer(20)));
+    }
+
+    /// The product shows the mode read-only through `R-2` and assigns it to
+    /// `R-3`, which the choice around the object is on. `M-0083_A-013A` does
+    /// this for the objects of its controller.
+    #[test]
+    fn an_assignment_opens_the_choices_on_its_target() {
+        let source = PRE_ETS4_FIXTURE
+            .replace(r#"                    <ComObjectRefRef RefId="M-00FA_A-2_O-1_R-1" />"#, "")
+            .replace(
+                r#"            <ParameterRefRef RefId="M-00FA_A-2_P-3_R-3" />"#,
+                r#"            <choose ParamRefId="M-00FA_A-2_P-3_R-3">
+              <when test="10"><ComObjectRefRef RefId="M-00FA_A-2_O-1_R-1" /></when>
+            </choose>"#,
+            );
+        let knx = parse_application_program(&source).expect("the fixture parses");
+        let program =
+            knx.manufacturer_data.manufacturer.application_programs.programs.into_iter().next().expect("one program");
+        let mut device = Device::new(program, None);
+        let shown = |device: &Device| device.is_com_object_ref_visible("M-00FA_A-2_O-1_R-1");
+
+        assert!(shown(&device));
+        assert!(!device.is_param_ref_visible("M-00FA_A-2_P-3_R-3"), "it is placed nowhere");
+        assert!(!device.is_param_ref_active("M-00FA_A-2_P-3_R-3"));
+
+        // The assigned value decides, and without the assignment nothing does.
+        device.set_parameter_value("M-00FA_A-2_P-2_R-2", ParameterValue::Integer(11));
+        assert!(!shown(&device));
+        device.set_parameter_value("M-00FA_A-2_P-2_R-2", ParameterValue::Integer(10));
+        device.set_parameter_value("M-00FA_A-2_P-1_R-1", ParameterValue::Integer(0));
+        assert!(!shown(&device));
     }
 
     /// `ChannelIndependentBlock_t` and `ComObjectParameterBlock_t` allow a
