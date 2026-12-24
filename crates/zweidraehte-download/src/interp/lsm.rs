@@ -102,7 +102,7 @@ fn event(control: &Control, record: &LoadControl) -> Outcome<Event> {
 
 /// The state a transition must reach: 1 and 3 loading, 2 loaded,
 /// 4 unloaded.
-fn expected(transition: u8) -> u8 {
+pub(super) fn expected(transition: u8) -> u8 {
     match transition {
         1 | 3 => 2,
         2 => 1,

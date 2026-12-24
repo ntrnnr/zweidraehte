@@ -5,8 +5,9 @@
 //! Nothing of it is asked of the device, which may turn a download into less
 //! than is here.
 
-use zweidraehte_commissioning::{DeviceBuilds, DownloadBuild};
+use zweidraehte_commissioning::{DeviceBuilds, PlannedDownload};
 use zweidraehte_download::build::PlacedTable;
+use zweidraehte_download::interp::Rehearsal;
 use zweidraehte_download::{Image, ImageRange};
 use zweidraehte_ets_files::product::ParameterLocation;
 use zweidraehte_project::LoadedPart;
@@ -28,6 +29,9 @@ pub struct PlannedPart {
     pub part: LoadedPart,
     /// Has the reason where nothing could be built. The rest is empty then.
     pub procedure: ProcedureView,
+    /// The management services that carry the procedure out, for each of its
+    /// rows, found without the device. `None` where nothing could be built.
+    pub rehearsal: Option<Rehearsal>,
     /// The mask the build is for, as in `MV-07B0`.
     pub mask_id: String,
     pub required_apdu_length: u16,
@@ -59,7 +63,7 @@ impl DownloadPlan {
                 // the product is shown in then.
                 let parameters: Vec<_> =
                     builds.parameters.into_iter().map(|location| (location.clone(), location.id)).collect();
-                let plan = |(part, build): (LoadedPart, Result<DownloadBuild, _>)| {
+                let plan = |(part, build): (LoadedPart, Result<PlannedDownload, _>)| {
                     let build = build.map_err(|error| error_message(&error));
 
                     PlannedPart::new(part, build, &parameters, recorded)
@@ -83,6 +87,7 @@ impl PlannedPart {
         Self {
             part,
             procedure: ProcedureView { message: Some(error), ..ProcedureView::default() },
+            rehearsal: None,
             mask_id: String::new(),
             required_apdu_length: 0,
             segments: Vec::new(),
@@ -94,12 +99,12 @@ impl PlannedPart {
 
     fn new(
         part: LoadedPart,
-        build: Result<DownloadBuild, String>,
+        planned: Result<PlannedDownload, String>,
         parameters: &[(ParameterLocation, String)],
         recorded: Option<&Image>,
     ) -> Self {
-        let build = match build {
-            Ok(build) => build,
+        let PlannedDownload { download: build, rehearsal } = match planned {
+            Ok(planned) => planned,
             Err(error) => return Self::failed(part, error),
         };
 
@@ -110,6 +115,7 @@ impl PlannedPart {
         Self {
             part,
             procedure: ProcedureView::new(&build),
+            rehearsal: Some(rehearsal),
             segments: memory_segments(&build, &annotations, recorded),
             is_recorded: recorded.is_some(),
             programs: programs

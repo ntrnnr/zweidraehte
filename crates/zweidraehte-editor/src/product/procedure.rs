@@ -3,7 +3,9 @@
 //!
 //! The rows are the builder's load controls, in the product schema's own
 //! vocabulary. An interpreter resolves them against the device while
-//! executing, so the management traffic of a download is not visible here.
+//! executing, so the management traffic of a download is not visible here. A
+//! [`PlannedPart`](super::PlannedPart) has it beside the rows, as far as it
+//! can be known without the device.
 
 use zweidraehte_commissioning::DownloadBuild;
 use zweidraehte_download::procedure::{Control, InternalAction};

@@ -499,7 +499,10 @@ impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
             FactoryProof::None => Ok(true),
             FactoryProof::Checksums(stamp) => {
                 self.target.connect().await?;
-                Ok(crate::load::holds_stamp(self.target.device, stamp).await)
+
+                // TODO: a rehearsal shows the read of the first object only,
+                // as the check ends with the first that differs.
+                Ok(crate::load::holds_stamp(self.target.device, stamp).await || self.comparisons_hold)
             }
             FactoryProof::Values(values) => {
                 self.target.connect().await?;
@@ -518,7 +521,7 @@ impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
                         (4, _) => true,
                         _ => read == *expected,
                     };
-                    if !proven {
+                    if !proven && !self.comparisons_hold {
                         return Ok(false);
                     }
                 }

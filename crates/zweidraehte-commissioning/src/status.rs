@@ -225,7 +225,7 @@ impl ProjectStatusInputs {
         let planned = plan.devices().first().expect("the selected device is planned");
         let entry_size = self.store.state().and_then(|state| state.association_entry_size(device.as_str()));
 
-        build::device_builds(planned.device(), entry_size)
+        build::device_builds(planned, entry_size)
             .map_err(|source| Error::DownloadBuild { device: device.clone(), source })
     }
 

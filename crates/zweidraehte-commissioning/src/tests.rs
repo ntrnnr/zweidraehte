@@ -286,6 +286,15 @@ fn status_and_batch_share_evaluation_and_secure_peer_scope() {
             .all(|segment| !segment.data().windows(16).any(|bytes| bytes == [0x33; 16]))
     );
 
+    // Its load is rehearsed as the secured one it is, every control of it.
+    let builds = build::device_builds(planned, None).expect("the parts build offline");
+    let (part, application) = &builds.parts[0];
+    let application = application.as_ref().expect("the application builds");
+    assert_eq!(*part, LoadedPart::Application);
+    assert_eq!(application.rehearsal.stopped, None);
+    assert_eq!(application.rehearsal.steps.len(), elements.len());
+    assert!(application.rehearsal.steps.iter().all(|step| !step.is_skipped));
+
     // A parameter load previews a build of its own options. This product
     // has one segment, so its partial download equals the full one.
     let parameters = planner

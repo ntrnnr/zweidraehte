@@ -16,9 +16,11 @@ mod lsm;
 mod memory;
 mod property;
 mod readback;
+mod rehearsal;
 
 pub use readback::OctetDifference;
 pub(crate) use readback::differing_octets;
+pub use rehearsal::{MemoryPlace, PropertyPlace, Rehearsal, RehearsalConditions, RehearsedStep, Service, rehearse};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -551,6 +553,10 @@ pub(crate) struct ProcedureRun<'a, 't, D: DeviceManagement> {
     /// count. Only controls that permit cached reads may reuse an entry.
     /// [`COMPARED_KEPT`] bounds the cache.
     pub(crate) compared: Vec<(crate::location::ResourceLocation, u32, Vec<u8>)>,
+    /// Whether the device is taken to hold whatever the procedure compares
+    /// it with. Only a rehearsal says so, which has no device to ask: the
+    /// range is read as ever, and the comparison then holds.
+    pub(crate) comparisons_hold: bool,
 }
 
 /// How many comparison reads a procedure run remembers.
@@ -1110,15 +1116,7 @@ impl<D: DeviceManagement> Target<'_, D> {
         image: &mut Image,
         progress: &mut dyn FnMut(usize, usize, crate::ProcedureStep),
     ) -> Result<Executed, ExecutionError> {
-        let mut run = ProcedureRun {
-            target: self,
-            image,
-            variables: Variables::default(),
-            tolerances: Vec::new(),
-            fills: Vec::new(),
-            held: Vec::new(),
-            compared: Vec::new(),
-        };
+        let mut run = ProcedureRun::new(self, image);
         let length = procedure.controls().len();
 
         for (index, control) in procedure.controls().iter().enumerate() {
@@ -1128,21 +1126,42 @@ impl<D: DeviceManagement> Target<'_, D> {
 
             progress(index, length, crate::ProcedureStep::of(control));
 
-            let Err(failure) = run.run_control(control).await else { continue };
-
-            let handlers = control.as_record().map(LoadControl::on_errors).unwrap_or_default();
-            if run.handled(handlers, control, &failure) {
-                continue;
-            }
-
-            return Err(ExecutionError { kind: failure.kind, control: index, message: failure.message });
+            run.attempt(index, control).await?;
         }
 
         Ok(Executed { connection_open: run.target.session.is_connected() })
     }
 }
 
+impl<'a, 't, D: DeviceManagement> ProcedureRun<'a, 't, D> {
+    fn new(target: &'a mut Target<'t, D>, image: &'a mut Image) -> Self {
+        Self {
+            target,
+            image,
+            variables: Variables::default(),
+            tolerances: Vec::new(),
+            fills: Vec::new(),
+            held: Vec::new(),
+            compared: Vec::new(),
+            comparisons_hold: false,
+        }
+    }
+}
+
 impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
+    /// Run `control`, the one at `index`. A failure the procedure handles is
+    /// none.
+    async fn attempt(&mut self, index: usize, control: &Control) -> Result<(), ExecutionError> {
+        let Err(failure) = self.run_control(control).await else { return Ok(()) };
+
+        let handlers = control.as_record().map(LoadControl::on_errors).unwrap_or_default();
+        if self.handled(handlers, control, &failure) {
+            return Ok(());
+        }
+
+        Err(ExecutionError { kind: failure.kind, control: index, message: failure.message })
+    }
+
     /// Whether the control's handlers or the legacy error map absorb `failure`.
     fn handled(&self, handlers: &[OnError], control: &Control, failure: &Failure) -> bool {
         if !handlers.is_empty() {

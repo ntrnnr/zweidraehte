@@ -244,7 +244,7 @@ impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
 
             allow_cached = false;
 
-            if check.holds(&live, comparison.invert) {
+            if self.comparisons_hold || check.holds(&live, comparison.invert) {
                 return Ok(());
             }
 

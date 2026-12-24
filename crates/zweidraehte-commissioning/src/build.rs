@@ -10,8 +10,10 @@
 //! program and falls back to a full download if necessary.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use zweidraehte_download::build::{placed_tables, transfers};
+use zweidraehte_download::interp::{PropertyTypes, RehearsalConditions, rehearse};
 use zweidraehte_download::profile::DeviceAccess;
 use zweidraehte_download::provider::Device;
 use zweidraehte_download::{Build, BuildInput, DeviceProfile, DownloadOptions, OnlineFacts};
@@ -20,7 +22,7 @@ use zweidraehte_project::{
 };
 use zweidraehte_proto::address::IndividualAddress;
 
-use super::{DeviceBuilds, DownloadBuild, DownloadBuildError};
+use super::{DeviceBuilds, DownloadBuild, DownloadBuildError, PlannedDownload, PlannedProjectDevice};
 use crate::MaterializedDevice;
 
 /// Each part a download loads on its own, and the options of its build.
@@ -63,18 +65,32 @@ pub(crate) fn build(
     BuildBase::new(device, device.provider_device()?)?.download(association_entry_size, options)
 }
 
-/// Build every part of `device` on its own. A part that has nothing to load
-/// is left out.
+/// Build every part of `planned` on its own, and rehearse its load. A part
+/// that has nothing to load is left out.
 pub(crate) fn device_builds(
-    device: &MaterializedDevice,
+    planned: &PlannedProjectDevice,
     association_entry_size: Option<u8>,
 ) -> Result<DeviceBuilds, DownloadBuildError> {
+    let device = planned.device();
     let base = BuildBase::new(device, device.provider_device()?)?;
 
+    let master_data = device.product().master_data().ok_or(DownloadBuildError::MissingMasterData)?;
+    let property_types = Arc::new(PropertyTypes::from_master_data(master_data));
+    let conditions = RehearsalConditions {
+        secure: planned.data_secure_enabled(),
+        has_access_key: planned.has_access_key(),
+        max_apdu: planned.record().and_then(|record| record.used_max_apdu),
+    };
+
+    let rehearsed = |download: DownloadBuild| PlannedDownload {
+        rehearsal: rehearse(&base.provider, &download.build, &base.profile, property_types.clone(), conditions),
+        download,
+    };
     let parts = PARTS
         .into_iter()
         .map(|(part, options)| (part, base.download(association_entry_size, options)))
         .filter(|(_, download)| download.as_ref().map_or(true, |download| loads(&download.build)))
+        .map(|(part, download)| (part, download.map(rehearsed)))
         .collect();
 
     Ok(DeviceBuilds { parameters: device.product().parameters().to_vec(), parts })

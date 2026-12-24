@@ -36,6 +36,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use zweidraehte_client::security::Keyring;
 use zweidraehte_download::build::PlacedTable;
+use zweidraehte_download::interp::Rehearsal;
 use zweidraehte_download::provider::SecurePeer;
 use zweidraehte_download::provider::{GroupObjectProtection, ResolvedKeyMaterial};
 use zweidraehte_download::{DownloadOptions, ImageRange};
@@ -911,7 +912,16 @@ pub struct DeviceBuilds {
     /// The stored parameters of the product with their places.
     pub parameters: Vec<ParameterLocation>,
     /// A part that has nothing to load is left out.
-    pub parts: Vec<(LoadedPart, std::result::Result<DownloadBuild, DownloadBuildError>)>,
+    pub parts: Vec<(LoadedPart, std::result::Result<PlannedDownload, DownloadBuildError>)>,
+}
+
+/// The download of one part of a device, and how it would go on the bus.
+#[derive(Debug)]
+pub struct PlannedDownload {
+    pub download: DownloadBuild,
+    /// The management services of the procedure, as an assumed device takes
+    /// them.
+    pub rehearsal: Rehearsal,
 }
 
 /// Why [`MaterializedDevice::download_build`] built nothing.
