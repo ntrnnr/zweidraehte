@@ -36,6 +36,7 @@ mod renumber;
 mod secrets;
 mod security;
 mod settings;
+mod status;
 mod structure;
 mod table;
 mod theme;

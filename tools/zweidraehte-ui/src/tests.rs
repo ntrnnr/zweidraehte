@@ -46,6 +46,7 @@ mod catalog;
 mod certificates;
 mod operations;
 mod several;
+mod status;
 
 /// Two rooms on one floor, two lines, and nets of which one is secured.
 const HOUSE: &str = r#"

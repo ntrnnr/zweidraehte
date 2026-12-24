@@ -81,6 +81,7 @@ pub const TEXTS: Texts = Texts {
     search_folders: "Suchordner",
     in_no_room: "Keinem Raum zugewiesen",
     linked_with_nothing: "Nicht verknüpft",
+    needs_programming: "Zu programmieren",
     devices: "Geräte",
     spaces: "Räume",
     lines: "Linien",
@@ -112,6 +113,20 @@ pub const TEXTS: Texts = Texts {
     file: "Datei",
     shows: "Zeigt",
     shows_unlinked: "Gruppenadressen, mit denen kein Objekt verknüpft ist",
+    shows_outdated: "Geräte, die nicht auf dem Stand des Projekts sind",
+    programming_status: "Programmierstatus",
+    is_up_to_date: "Aktuell",
+    not_calculated_yet: "Noch nicht ermittelt",
+    last_loaded: "Letzter Download",
+    loaded_parts: [
+        "Adresse programmiert",
+        "Applikation programmiert",
+        "Parameter programmiert",
+        "Gruppenkommunikation programmiert",
+        "Medieneinstellungen programmiert",
+    ],
+    parts: ["Adresse", "Applikation", "Parameter", "Gruppenkommunikation", "Medieneinstellungen"],
+    date_format: "%d.%m.%Y %H:%M",
     identifier: "Bezeichner",
     application: "Applikationsprogramm",
     mask_version: "Maskenversion",
@@ -559,6 +574,9 @@ pub const TEXTS: Texts = Texts {
         format!("{device} ist nicht für {medium} geeignet. Verschiebe oder lösche es zuerst.")
     },
     exists_already: |name| format!("{name} gibt es schon"),
+    is_outdated: |parts| format!("Zu programmieren: {parts}"),
+    cannot_be_built: |reason| format!("Nicht bekannt: {reason}"),
+    status_failed: |reason| format!("Kann nicht ermittelt werden: {reason}"),
     delete_named: |name| format!("{name} löschen?"),
     delete_device: |name| {
         format!(

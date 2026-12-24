@@ -35,6 +35,7 @@ use crate::navigation::Item;
 use crate::network::{self, IpField, IpService, LineField};
 use crate::renumber::{explain_medium, media, set_medium, set_number};
 use crate::secrets::{KeyringUse, StoredKeys, keys_of};
+use crate::status;
 use crate::theme::{Palette, strong};
 use crate::widgets::small_button;
 
@@ -492,6 +493,7 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
 
         Item::SearchFolders => new,
         Item::Unlinked => new.shown(Information, texts().shows, texts().shows_unlinked),
+        Item::Outdated => new.shown(Information, texts().shows, texts().shows_outdated),
         Item::NoSpace => new.shown(Information, texts().devices, project.devices_without_location().len().to_string()),
 
         Item::Space(id) => {
@@ -607,6 +609,10 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
             let properties = network::service_properties(properties, session, device)
                 .keys(session, item, keys)
                 .description_and_comment(&device.labels);
+
+            let properties = properties
+                .shown(Information, texts().programming_status, status::summary(session, device))
+                .shown(Information, texts().last_loaded, status::last_download(session, id).unwrap_or_default());
 
             let properties = match product {
                 Some(product) => properties
@@ -1092,7 +1098,7 @@ fn edit_text(editor: &mut ProjectEditor, item: &Item, field: TextField, text: &s
 
     match item {
         Item::Project => editor.set_language(given.as_deref()),
-        Item::SearchFolders | Item::NoSpace | Item::Unlinked | Item::Object(..) => Ok(()),
+        Item::SearchFolders | Item::NoSpace | Item::Unlinked | Item::Outdated | Item::Object(..) => Ok(()),
         Item::Manufacturer(_) | Item::CatalogSection(_) | Item::Product(_) | Item::Certificate(_) => Ok(()),
         Item::Space(_) => edit_space(editor, item, |space| relabel(&mut space.labels)),
 

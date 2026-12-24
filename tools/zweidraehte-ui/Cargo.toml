@@ -8,6 +8,7 @@ description = "Desktop editor for KNX projects"
 publish = false
 
 [dependencies]
+chrono.workspace = true
 clap = { workspace = true, features = ["derive"] }
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "persistence", "system_fonts", "wayland", "x11"] }
 egui-phosphor = { version = "0.15.0", features = ["regular", "fill"] }

@@ -143,6 +143,11 @@ pub const TABLE: Icon = Icon::outline(regular::TABLE, Tint::Violet);
 pub const PROGRAM: Icon = Icon::outline(regular::BINARY, Tint::Slate);
 pub const POINTER: Icon = Icon::outline(regular::ARROW_ELBOW_DOWN_RIGHT, Tint::Green);
 pub const PROCEDURE: Icon = Icon::outline(regular::LIST_NUMBERS, Tint::Brown);
+/// A part that a device holds as the project says it.
+pub const LOADED: Icon = Icon::outline(regular::CHECK, Tint::Green);
+pub const NOT_LOADED: Icon = Icon::outline(regular::MINUS, Tint::Slate);
+/// Whether it does is not known.
+pub const NOT_KNOWN: Icon = Icon::outline(regular::QUESTION, Tint::Slate);
 /// A flag that is set.
 pub const ON: Icon = Icon::outline(regular::CHECK, Tint::Slate);
 pub const LINK: Icon = Icon::outline(regular::ARROWS_LEFT_RIGHT, Tint::Blue);

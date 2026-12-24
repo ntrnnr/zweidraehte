@@ -57,6 +57,8 @@ pub enum Item {
     NoSpace,
     /// The nets that no object is linked with.
     Unlinked,
+    /// The devices that do not hold what the project says.
+    Outdated,
     Area(u8),
     /// A line, as its main segment, or a segment of one.
     Segment(SegmentRef),

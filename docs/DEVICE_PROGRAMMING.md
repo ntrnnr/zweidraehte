@@ -1484,6 +1484,18 @@ loaded cannot be stopped from the window: an operation ends early only where it
 asks something. Closing the project or the window meanwhile is asked about,
 since the device may be left without a working application.
 
+The columns `Adr`, `Prg`, `Par`, `Grp` and `Cfg` in the table of devices say
+which parts a device holds as the project says them: its individual address, its
+application program, its parameters, its group communication and the settings of
+its medium. A tick stands for one it does, a dash for one that is to be
+programmed, and a question mark for one that is not known. This compares the
+project with what was recorded when devices were loaded, and asks no device. It
+is calculated again in the background after each edit, and the last status stays
+until then. The search folder "Needs programming" in the topology has the
+devices with a dash. Their properties say the same in words, or why the status
+cannot be calculated, and when a load of the device last went through. Loads
+made before that was recorded have no date.
+
 Its tests run without a screen. Two of them draw the themes in every colour
 offered and need a graphics adapter, so they have to be asked for. They leave
 their pictures in the directory given:

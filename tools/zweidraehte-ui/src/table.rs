@@ -63,6 +63,11 @@ impl Cell {
         Self { text: String::new(), order, icon, is_changed: false }
     }
 
+    /// An icon that sorts as `number`.
+    pub fn numbered_icon(number: u64, icon: Icon) -> Self {
+        Self { order: Order::Number(number), ..Self::icon(Some(icon)) }
+    }
+
     pub fn changed(mut self, is_changed: bool) -> Self {
         self.is_changed = is_changed;
         self
@@ -602,6 +607,8 @@ impl<K: Clone + Eq + Hash> Table<K> {
 
                 response
                     .widget_info(|| WidgetInfo::selected(accesskit::Role::ColumnHeader, true, is_sorted, column.title));
+
+                let response = if column.icon.is_some() { response.on_hover_text(column.title) } else { response };
 
                 if let Some(target) = drag_column(&response, self.id, index, column) {
                     clicked = Some(target);

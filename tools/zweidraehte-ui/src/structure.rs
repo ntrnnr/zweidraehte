@@ -136,7 +136,9 @@ pub fn devices_of(session: &Session, items: &[Item]) -> Option<DevicePlace> {
 pub fn can_be_deleted(item: &Item) -> bool {
     match item {
         Item::Space(_) | Item::Area(_) | Item::Segment(_) | Item::Range(_) | Item::Net(_) | Item::Device(_) => true,
-        Item::Project | Item::SearchFolders | Item::NoSpace | Item::Unlinked | Item::Object(..) => false,
+        Item::Project | Item::SearchFolders | Item::NoSpace | Item::Unlinked | Item::Outdated | Item::Object(..) => {
+            false
+        }
         // Its properties delete it, after a question: that cannot be undone.
         Item::Certificate(_) => false,
         // TODO: Take a package out of the project that no device is made of.

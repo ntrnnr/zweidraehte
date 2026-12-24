@@ -16,7 +16,8 @@ pub struct Column {
     /// Empty for the icon of the row, which is part of the row more than a
     /// column, and stays where it is.
     pub title: &'static str,
-    /// Stands in the header where the title has no room.
+    /// Stands in the header where the title has no room: an icon, or an
+    /// abbreviation.
     pub icon: Option<&'static str>,
     /// The width to start with; the user can drag it.
     pub width: f32,
@@ -43,6 +44,12 @@ impl Column {
     /// A column of icons, with one in its header.
     pub const fn headed_by(id: &'static str, title: &'static str, icon: &'static str) -> Self {
         Self { id, title, icon: Some(icon), width: MIN_WIDTH, is_shown: true }
+    }
+
+    /// A narrow column with an abbreviation in its header, which explains it
+    /// while the pointer is on it.
+    pub const fn abbreviated(id: &'static str, title: &'static str, short: &'static str) -> Self {
+        Self { width: 32.0, ..Self::headed_by(id, title, short) }
     }
 
     /// A column for some users only, which the menu of the header offers.

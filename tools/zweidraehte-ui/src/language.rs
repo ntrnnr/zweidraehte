@@ -153,6 +153,7 @@ pub struct Texts {
     pub search_folders: &'static str,
     pub in_no_room: &'static str,
     pub linked_with_nothing: &'static str,
+    pub needs_programming: &'static str,
     pub devices: &'static str,
     pub spaces: &'static str,
     pub lines: &'static str,
@@ -184,6 +185,18 @@ pub struct Texts {
     pub file: &'static str,
     pub shows: &'static str,
     pub shows_unlinked: &'static str,
+    pub shows_outdated: &'static str,
+    pub programming_status: &'static str,
+    pub is_up_to_date: &'static str,
+    pub not_calculated_yet: &'static str,
+    pub last_loaded: &'static str,
+    /// The address, the application, the parameters, the group communication
+    /// and the medium of a device, as the columns of their status are called.
+    pub loaded_parts: [&'static str; 5],
+    /// The same, in a list.
+    pub parts: [&'static str; 5],
+    /// A date and time of day, for `chrono`.
+    pub date_format: &'static str,
     pub identifier: &'static str,
     pub application: &'static str,
     pub mask_version: &'static str,
@@ -593,6 +606,10 @@ pub struct Texts {
     pub object_has_other_type: fn(u16, &str) -> String,
     pub exists_already: fn(&str) -> String,
     pub delete_named: fn(&str) -> String,
+    /// The parts a device does not hold as the project says them.
+    pub is_outdated: fn(&str) -> String,
+    pub cannot_be_built: fn(&str) -> String,
+    pub status_failed: fn(&str) -> String,
     /// What else goes with a device, and with a segment and its coupler.
     pub delete_device: fn(&str) -> String,
     pub delete_segment: fn(&str) -> String,

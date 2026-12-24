@@ -17,7 +17,7 @@ use eframe::egui::{
 use rfd::AsyncFileDialog;
 use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::worker::OperationRequest;
-use zweidraehte_editor::{DeviceLoad, OperationId, OperationPoll, ProjectEditor, Session, error_message};
+use zweidraehte_editor::{DeviceLoad, OperationId, OperationPoll, ProjectEditor, Session, StatusPoll, error_message};
 use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId, SegmentRef};
 
 use crate::adding::AddForm;
@@ -376,10 +376,12 @@ pub struct Workspace {
     session: Session,
     /// The revision of the project that the panes show.
     shown_revision: u64,
+    /// When the panes began to show it, in seconds of the window.
+    edited_at: f64,
     /// The language of the texts in the panes.
     shown_language: Language,
     shown_expert_mode: bool,
-    /// What plans were asked for last, and at which revision.
+    /// What status and plans were asked for last, and at which revision.
     planned: Option<(u64, BTreeSet<ProjectDeviceId>)>,
     panes: BTreeMap<PaneId, Pane>,
     layout: Layout,
@@ -427,6 +429,9 @@ const MIN_PANE: Vec2 = vec2(300.0, 150.0);
 
 /// How often to look what a running operation says.
 const OPERATION_POLL: Duration = Duration::from_millis(100);
+/// How long after the last edit, in seconds, the programming status is
+/// calculated.
+const STATUS_DELAY: f64 = 0.5;
 /// How often to look whether a product package is read.
 const PRODUCT_POLL: Duration = Duration::from_millis(100);
 
@@ -447,6 +452,7 @@ impl Workspace {
 
         Self {
             shown_revision: session.editor().revision(),
+            edited_at: 0.0,
             shown_language: language(),
             shown_expert_mode: expert_mode(),
             planned: None,
@@ -523,8 +529,9 @@ impl Workspace {
         if let Some(((), files)) = self.products.take() {
             self.import_products(files);
         }
-        self.session.editor_mut().poll_status();
-        let has_news = self.session.poll_products();
+        let has_status =
+            matches!(self.session.editor_mut().poll_status(), StatusPoll::Calculated { .. } | StatusPoll::Failed);
+        let has_news = self.session.poll_products() || has_status;
 
         let imports = self.session.take_imports();
         if !imports.is_empty() {
@@ -546,6 +553,7 @@ impl Workspace {
 
         if revision != self.shown_revision {
             self.shown_revision = revision;
+            self.edited_at = ui.input(|input| input.time);
             self.session.load_product_labels();
         }
 
@@ -563,10 +571,15 @@ impl Workspace {
         }
     }
 
-    /// Have the downloads planned that are in sight. That goes with the
-    /// calculation of the programming status, which reads every product the
-    /// first time, so nothing is planned that nobody looks at.
-    fn plan_downloads(&mut self, ui: &Ui) {
+    /// Have the programming status calculated once the project has changed,
+    /// and with it the downloads planned that are in sight.
+    fn calculate_status(&mut self, ui: &Ui) {
+        // It would find the records changed under it. The end of the operation
+        // makes up for it.
+        if self.has_running_operation() {
+            return;
+        }
+
         let wanted = expert::devices(self.panes.values().filter_map(Pane::plan));
         let status = self.session.editor().status();
 
@@ -578,7 +591,18 @@ impl Workspace {
         // What failed is not tried again until something is different.
         let request = (self.session.editor().revision(), wanted);
         let is_planned = request.1.iter().all(|id| self.session.editor().download_plan(id).is_some());
-        if is_planned || self.planned.as_ref() == Some(&request) {
+        // One that failed counts as well. An edit forgets it.
+        let has_answer = self.session.editor().has_programming_status() || self.session.editor().status().is_some();
+        let is_known = is_planned && has_answer;
+        if is_known || self.planned.as_ref() == Some(&request) {
+            return;
+        }
+
+        // Somebody looks at a plan and waits for it. The status can wait until
+        // a series of edits is over: it is about every device.
+        let is_due_in = self.edited_at + STATUS_DELAY - ui.input(|input| input.time);
+        if is_planned && is_due_in > 0.0 {
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(is_due_in));
             return;
         }
 
@@ -1323,6 +1347,7 @@ impl Workspace {
             // The search folders are in whichever view they were opened from.
             Item::Project
             | Item::SearchFolders
+            | Item::Outdated
             | Item::Area(_)
             | Item::Segment(_)
             | Item::Device(_)
@@ -1370,7 +1395,7 @@ impl Workspace {
         } else {
             self.handle_shortcuts(ui);
         }
-        self.plan_downloads(ui);
+        self.calculate_status(ui);
         drag::show_dragged(ui.ctx());
 
         // The panes show an edit or a product in the next frame.

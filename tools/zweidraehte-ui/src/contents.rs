@@ -25,6 +25,7 @@ use crate::language::texts;
 use crate::navigation::{Item, View};
 use crate::parameters::ParameterView;
 use crate::settings::expert_mode;
+use crate::status;
 use crate::table::{Cell, Row, Table};
 use crate::tree::{Node, path_to};
 
@@ -146,7 +147,7 @@ pub fn tree(session: &Session, view: View) -> Vec<Node<Item>> {
         _ => Node::new(Item::Project, view.icon(), view.label()),
     }
     .with_children(below);
-    let folders = search_folders(project, view);
+    let folders = search_folders(session, view);
 
     if folders.is_empty() {
         return vec![root];
@@ -155,9 +156,8 @@ pub fn tree(session: &Session, view: View) -> Vec<Node<Item>> {
     vec![Node::new(Item::SearchFolders, icons::SEARCH_FOLDER, texts().search_folders).with_children(folders), root]
 }
 
-/// TODO: One with the devices that need programming, once the programming
-/// status is shown.
-fn search_folders(project: &AuthoredProject, view: View) -> Vec<Node<Item>> {
+fn search_folders(session: &Session, view: View) -> Vec<Node<Item>> {
+    let project = session.editor().project();
     let folder = |item, label, count| Node::new(item, icons::SEARCH_FOLDER, label).with_count(count);
 
     match view {
@@ -168,7 +168,16 @@ fn search_folders(project: &AuthoredProject, view: View) -> Vec<Node<Item>> {
 
             vec![folder(Item::NoSpace, texts().in_no_room, count).with_children(devices)]
         }
-        View::Topology | View::Catalog => Vec::new(),
+        // These are in the tree already, as the nets below are.
+        View::Topology => {
+            let folder = Node::new(Item::Outdated, icons::SEARCH_FOLDER, texts().needs_programming);
+            // None would be a number, too.
+            let is_known = project.devices.values().any(|device| status::is_outdated(session, device).is_some());
+            let count = project.devices.values().filter(|device| status::is_outdated(session, device) == Some(true));
+
+            vec![if is_known { folder.with_count(count.count()) } else { folder }]
+        }
+        View::Catalog => Vec::new(),
         // The nets are in the tree already, each below its middle group, and
         // a second node for the same one would be selected along with it.
         View::GroupAddresses => {
@@ -416,12 +425,13 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
 
             vec![device_tab(session, |device| inside.contains(&device.id)), space_tab(space.spaces)]
         }
-        Item::SearchFolders => vec![search_folder_tab(project, view)],
+        Item::SearchFolders => vec![search_folder_tab(session, view)],
         Item::Unlinked => {
             let unlinked: BTreeSet<&NetId> = unlinked_nets(project).collect();
             vec![net_tab(session, |net| unlinked.contains(&net.id))]
         }
         Item::NoSpace => vec![device_tab(session, |device| device.location.is_none())],
+        Item::Outdated => vec![device_tab(session, |device| status::is_outdated(session, device) == Some(true))],
 
         Item::Area(area) => {
             vec![device_tab(session, |device| device.area == *area), line_tab(project, |line| line.area == *area)]
@@ -490,21 +500,29 @@ pub fn place_of(project: &AuthoredProject, device: &ProjectDevice) -> String {
 }
 
 /// The devices that `is_shown` takes, by address. What is known of their
-/// products comes later, once the packages are read.
-///
-/// TODO: The programming status belongs here as well.
+/// products comes later, once the packages are read, and their programming
+/// status after that.
 fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) -> Tab {
+    let [address, application, parameters, group_communication, medium] = texts().loaded_parts;
+
     let columns = vec![
         Column::of_icons(),
         Column::headed_by("security", texts().data_secure, icons::SECURITY),
         Column::new("address", texts().address, 80.0),
         Column::new("name", texts().name, 220.0),
         Column::new("room", texts().room, 150.0),
+        // Named as they are for short wherever devices are programmed.
+        Column::abbreviated("loaded_address", address, "Adr"),
+        Column::abbreviated("loaded_application", application, "Prg"),
+        Column::abbreviated("loaded_parameters", parameters, "Par"),
+        Column::abbreviated("loaded_group_communication", group_communication, "Grp"),
+        Column::abbreviated("loaded_medium", medium, "Cfg"),
         Column::new("application", texts().application, 260.0),
         Column::new("product", texts().product, 260.0),
         Column::new("manufacturer", texts().manufacturer, 150.0),
         Column::new("order_number", texts().order_number, 120.0),
         Column::new("serial_number", texts().serial_number, 120.0),
+        Column::new("last_download", texts().last_loaded, 130.0),
         Column::new("description", texts().description, 160.0),
         Column::new("comment", texts().comment, 160.0).on_demand(),
         Column::new("medium", texts().medium, 70.0).on_demand(),
@@ -520,26 +538,36 @@ fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) -> T
     let rows = shown
         .into_iter()
         .map(|device| (device, session.product_label(device)))
-        .map(|(device, product)| Row {
-            key: Item::Device(device.id.clone()).into(),
-            cells: vec![
-                Cell::icon(Some(device_icon(device))),
-                Cell::icon(device.data_secure.is_enabled().then_some(icons::SECURED)),
-                individual_address_cell(device.address),
-                Cell::text(name_or(&device.labels, device.id.as_str())),
-                Cell::text(place_of(project, device)),
-                Cell::text(product.map(|product| product.application.as_str()).unwrap_or_default()),
-                Cell::text(product.map(|product| product.name.as_str()).unwrap_or_default()),
-                Cell::text(product.map(|product| product.manufacturer.as_str()).unwrap_or_default()),
-                Cell::text(product.map(|product| product.order_number.as_str()).unwrap_or_default()),
-                Cell::text(device.serial.map(|serial| format_serial(&serial)).unwrap_or_default()),
-                Cell::text(device.labels.description.as_deref().unwrap_or_default()),
-                Cell::text(device.labels.comment.as_deref().unwrap_or_default()),
-                Cell::text(medium_label(device.medium)),
-                Cell::text(product.map(|product| product.mask_version.as_str()).unwrap_or_default()),
-                Cell::text(if device.active { "" } else { texts().yes }),
-                Cell::text(device.id.as_str()),
-            ],
+        .map(|(device, product)| {
+            let [address, application, parameters, group_communication, medium] = status::cells(session, device);
+
+            Row {
+                key: Item::Device(device.id.clone()).into(),
+                cells: vec![
+                    Cell::icon(Some(device_icon(device))),
+                    Cell::icon(device.data_secure.is_enabled().then_some(icons::SECURED)),
+                    individual_address_cell(device.address),
+                    Cell::text(name_or(&device.labels, device.id.as_str())),
+                    Cell::text(place_of(project, device)),
+                    address,
+                    application,
+                    parameters,
+                    group_communication,
+                    medium,
+                    Cell::text(product.map(|product| product.application.as_str()).unwrap_or_default()),
+                    Cell::text(product.map(|product| product.name.as_str()).unwrap_or_default()),
+                    Cell::text(product.map(|product| product.manufacturer.as_str()).unwrap_or_default()),
+                    Cell::text(product.map(|product| product.order_number.as_str()).unwrap_or_default()),
+                    Cell::text(device.serial.map(|serial| format_serial(&serial)).unwrap_or_default()),
+                    status::last_download_cell(session, &device.id),
+                    Cell::text(device.labels.description.as_deref().unwrap_or_default()),
+                    Cell::text(device.labels.comment.as_deref().unwrap_or_default()),
+                    Cell::text(medium_label(device.medium)),
+                    Cell::text(product.map(|product| product.mask_version.as_str()).unwrap_or_default()),
+                    Cell::text(if device.active { "" } else { texts().yes }),
+                    Cell::text(device.id.as_str()),
+                ],
+            }
         })
         .collect();
 
@@ -550,23 +578,19 @@ fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) -> T
     }
 }
 
-fn search_folder_tab(project: &AuthoredProject, view: View) -> Tab {
+fn search_folder_tab(session: &Session, view: View) -> Tab {
     let columns =
         vec![Column::of_icons(), Column::new("name", texts().name, 240.0), Column::new("found", texts().found, 80.0)];
 
-    let rows = search_folders(project, view)
+    let rows = search_folders(session, view)
         .into_iter()
         .map(|folder| {
-            let count = folder.count.unwrap_or_default();
+            let count = match folder.count {
+                Some(count) => Cell::numbered(count as u64, count.to_string()),
+                None => Cell::text(""),
+            };
 
-            Row {
-                key: folder.key.into(),
-                cells: vec![
-                    Cell::icon(Some(folder.icon)),
-                    Cell::text(folder.label),
-                    Cell::numbered(count as u64, count.to_string()),
-                ],
-            }
+            Row { key: folder.key.into(), cells: vec![Cell::icon(Some(folder.icon)), Cell::text(folder.label), count] }
         })
         .collect();
 
