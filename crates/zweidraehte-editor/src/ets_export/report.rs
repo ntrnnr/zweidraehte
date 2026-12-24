@@ -31,6 +31,9 @@ pub enum ExportNote {
     PasswordUnknown { device: ProjectDeviceId },
     /// ETS has no place for the setting.
     NoSuchSetting { owner: String, setting: ProjectSetting },
+    /// The devices could not be compared with what they hold, so ETS shows each
+    /// of them as one to be loaded. `reason` is an English error text.
+    ProgrammingUnknown { reason: String },
     /// The order of `character` in the signature of the file is unknown, and
     /// ETS rejects a file with a wrong one.
     FileSkipped { path: String, character: char },
@@ -77,6 +80,9 @@ impl fmt::Display for ExportNote {
                     ProjectSetting::ExternalSender => "the external sender",
                 };
                 write!(formatter, "{owner}: ETS has no place for {setting}")
+            }
+            Self::ProgrammingUnknown { reason } => {
+                write!(formatter, "which devices are up to date is not known: {reason}")
             }
             Self::FileSkipped { path, character } => {
                 write!(formatter, "the file {path:?} is left out: a name with {character:?} cannot be signed")

@@ -7,9 +7,12 @@ use zweidraehte_ets_files::archive::{KnxprojArchive, RawArchive};
 use zweidraehte_ets_files::installation::Secret;
 use zweidraehte_ets_files::signing::verify_directory_signature;
 
+use zweidraehte_project::ProjectEvent;
+
 use super::*;
 use crate::ets_import::import_ets_project;
-use crate::ets_import::tests::file;
+use crate::ets_import::tests::{file, master_data_beside, sound_file};
+use crate::ets_rest::description;
 
 fn converter_key() -> ConverterKey {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../converter_key.xml");
@@ -20,9 +23,16 @@ fn converter_key() -> ConverterKey {
 fn import(file: &Path, password: Option<&str>, directory: &tempfile::TempDir, name: &str) -> PathBuf {
     let project = directory.path().join(name).join("project.knx");
     std::fs::create_dir(project.parent().expect("it is in a directory")).expect("directory is made");
-    import_ets_project(file, password, None, &project).expect("the file can be imported");
+    import_ets_project(file, password, None, &project, Some(&master_data_beside(directory.path())))
+        .expect("the file can be imported");
 
     project
+}
+
+fn export(project: &Path, file: &Path, password: Option<&str>) -> Result<ExportReport> {
+    let directory = file.parent().expect("it is in the directory of the test");
+
+    export_ets_project(project, file, password, &converter_key(), Some(&master_data_beside(directory)))
 }
 
 /// The project in the file at `path`, without its products.
@@ -66,9 +76,11 @@ fn a_project_comes_back_as_the_same_one() {
     let first = import(&original, None, &directory, "first");
     let exported = directory.path().join("exported.knxproj");
 
-    let report = export_ets_project(&first, &exported, None, &converter_key()).expect("the project can be exported");
+    let report = export(&first, &exported, None).expect("the project can be exported");
     assert_eq!((report.devices, report.nets, report.spaces, report.links), (7, 2, 3, 4));
-    assert_eq!(report.notes, []);
+    // The project has a mistake that stops a download, so nothing can be
+    // compared. The marks of ETS are kept all the same.
+    assert!(matches!(report.notes.as_slice(), [ExportNote::ProgrammingUnknown { .. }]), "{:?}", report.notes);
     check_signatures(&exported);
 
     let second = import(&exported, None, &directory, "second");
@@ -98,7 +110,7 @@ fn a_device_keeps_what_ets_knows_it_by() {
     let (directory, original) = file();
     let project = import(&original, None, &directory, "project");
     let exported = directory.path().join("exported.knxproj");
-    export_ets_project(&project, &exported, None, &converter_key()).expect("the project can be exported");
+    export(&project, &exported, None).expect("the project can be exported");
 
     let project = read(&exported, None);
     assert_eq!(project.number, 1);
@@ -115,6 +127,7 @@ fn a_device_keeps_what_ets_knows_it_by() {
     assert_eq!(button.id, "DI-1");
     assert_eq!(button.loaded_tool_key, button.tool_key, "without it ETS tries the key of the factory");
     assert_eq!(button.sequence_number, Some(4711));
+    assert_eq!(marks(button), [true; 5]);
 
     // One address is set and the other one was only seen. Both have the MAC
     // address that ETS has seen.
@@ -158,7 +171,7 @@ fn a_password_protects_the_project() {
     let (directory, original) = file();
     let project = import(&original, None, &directory, "project");
     let exported = directory.path().join("exported.knxproj");
-    export_ets_project(&project, &exported, Some("hidden"), &converter_key()).expect("the project can be exported");
+    export(&project, &exported, Some("hidden")).expect("the project can be exported");
 
     let bytes = std::fs::read(&exported).expect("the file is there");
     for password in [None, Some("wrong")] {
@@ -185,7 +198,8 @@ fn a_hidden_object_keeps_its_links_in_ets() {
     let source = changed.replace(level, &hidden).replace('\u{0}', "::");
     std::fs::write(&project, source).expect("the project is written");
 
-    let report = export_ets_project(&project, &exported, None, &converter_key()).expect("the project can be exported");
+    let mut report = export(&project, &exported, None).expect("the project can be exported");
+    report.notes.retain(|note| !matches!(note, ExportNote::ProgrammingUnknown { .. }));
     let button = ProjectDeviceId::new("kuechentaster").expect("literal is an identifier");
     // The status is in a module that the page now has none of, and ETS has no
     // name for it. The project keeps it.
@@ -204,7 +218,7 @@ fn passwords_that_are_not_in_use_come_back() {
     let (directory, original) = file();
     let project = import(&original, None, &directory, "project");
     let exported = directory.path().join("exported.knxproj");
-    export_ets_project(&project, &exported, None, &converter_key()).expect("the project can be exported");
+    export(&project, &exported, None).expect("the project can be exported");
 
     let project = read(&exported, None);
     let devices = &project.installations[0].areas[0].lines[0].segments[0].devices;
@@ -222,4 +236,94 @@ fn passwords_that_are_not_in_use_come_back() {
 fn a_date_gets_the_time_that_ets_writes_with_it() {
     assert_eq!(date_time("2026-01-31"), "2026-01-31T00:00:00Z");
     assert_eq!(date_time("2026-01-31T10:00:00Z"), "2026-01-31T10:00:00Z");
+}
+
+/// The push button in the kitchen, as the project at `project` is exported.
+fn exported_button(project: &Path, directory: &tempfile::TempDir) -> EtsDevice {
+    let exported = directory.path().join("exported.knxproj");
+    let report = export(project, &exported, None).expect("the project can be exported");
+    let unknown = report.notes.iter().find(|note| matches!(note, ExportNote::ProgrammingUnknown { .. }));
+    assert_eq!(unknown, None);
+
+    let mut project = read(&exported, None);
+    let mut lines = project.installations[0].areas[0].lines.iter_mut();
+    let devices = &mut lines.find(|line| line.number == 1).expect("it is there").segments[0].devices;
+    let button = devices.iter().position(|device| device.address == Some(2)).expect("it is at 1.1.2");
+
+    devices.remove(button)
+}
+
+fn marks(device: &EtsDevice) -> [bool; 5] {
+    let programming = &device.programming;
+
+    [
+        programming.individual_address,
+        programming.application_program,
+        programming.parameters,
+        programming.group_communication,
+        programming.medium_configuration,
+    ]
+}
+
+#[test]
+fn a_device_that_ets_has_loaded_is_up_to_date_until_it_is_changed() {
+    let (directory, original) = sound_file();
+    let project = import(&original, None, &directory, "project");
+
+    let store = ProjectStore::open(&project).expect("the project opens");
+    let state = store.state().expect("it has a state");
+    let record = state.programming("kuechentaster").expect("ETS has loaded it");
+    assert!(record.is_imported && record.is_completely_loaded(), "{record:?}");
+    assert!(matches!(record.loaded_key, LoadedKeyRecord::Key { .. }));
+    assert_eq!(state.programming.len(), 1, "the others were never loaded");
+    assert_eq!(
+        EtsRemains::load(&project).expect("loads").expect("it was in ETS").devices["kuechentaster"].unbuilt,
+        None
+    );
+
+    let button = exported_button(&project, &directory);
+    assert_eq!(marks(&button), [true; 5]);
+    let programming = &button.programming;
+    assert_eq!((programming.last_download, programming.used_max_apdu), (Some(1_767_261_600), Some(55)));
+    assert_eq!(programming.max_apdu, Some(240));
+    assert_eq!((programming.checksums.as_deref(), programming.image.as_deref()), (Some("AQ=="), Some("Ag==")));
+
+    // Without one of its links the device is to be loaded again, and with it
+    // everything is as it was.
+    let source = std::fs::read_to_string(&project).expect("the project is there");
+    let changed = source.replacen("also on kitchen\n", "\n", 1);
+    assert_ne!(changed, source);
+    std::fs::write(&project, changed).expect("the project is written");
+    let [address, application, parameters, groups, _] = marks(&exported_button(&project, &directory));
+    assert_eq!([address, application, parameters, groups], [true, true, true, false]);
+
+    std::fs::write(&project, source).expect("the project is written");
+    assert_eq!(marks(&exported_button(&project, &directory)), [true; 5]);
+}
+
+/// The project has no build to compare the device with later, as with a product
+/// that only a plug-in can load.
+#[test]
+fn a_device_without_a_build_is_up_to_date_while_the_project_says_the_same() {
+    let (directory, original) = sound_file();
+    let project = import(&original, None, &directory, "project");
+
+    let mut remains = EtsRemains::load(&project).expect("loads").expect("it was in ETS");
+    let id = ProjectDeviceId::new("kuechentaster").expect("literal is an identifier");
+    let store = ProjectStore::open(&project).expect("the project opens");
+    let mut record = store.state().and_then(|state| state.programming("kuechentaster")).expect("it is loaded").clone();
+    record.loaded_builds.clear();
+    remains.devices.get_mut("kuechentaster").expect("it is there").unbuilt = description(store.authored(), &id);
+    remains.save_document(&project).expect("saves");
+    let mut writer = store.into_writer().expect("nobody else writes");
+    writer.begin_mutation().expect("the state can be written");
+    let event = ProjectEvent::RecordProgrammingState { device: "kuechentaster".into(), record };
+    writer.record(event).expect("the record is written");
+    drop(writer);
+
+    assert_eq!(marks(&exported_button(&project, &directory)), [true; 5]);
+
+    let source = std::fs::read_to_string(&project).expect("the project is there");
+    std::fs::write(&project, source.replacen("= 5", "= 6", 1)).expect("the project is written");
+    assert_eq!(marks(&exported_button(&project, &directory)), [false; 5]);
 }

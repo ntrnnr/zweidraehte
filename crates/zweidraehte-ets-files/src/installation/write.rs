@@ -13,10 +13,11 @@ use std::net::Ipv4Addr;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use chrono::DateTime;
 
 use super::{
     EtsDevice, EtsFunction, EtsGroupAddress, EtsGroupRange, EtsInformation, EtsInstallation, EtsLabels, EtsLine,
-    EtsModule, EtsObject, EtsRest, EtsSegment, EtsSpace, EtsTrade, Secret,
+    EtsModule, EtsObject, EtsProgramming, EtsRest, EtsSegment, EtsSpace, EtsTrade, Secret,
 };
 use crate::element::Element;
 use crate::schema::KnxSchemaVersion;
@@ -206,6 +207,7 @@ impl Writer<'_> {
             .maybe("InstallationHints", source.installation_hints.as_ref())
             .maybe("Broken", source.is_broken.then_some(true))
             .maybe("IsRFRetransmitter", source.is_rf_retransmitter.then_some(true));
+        let element = programming(element, &source.programming);
 
         let parameters = source.parameters.iter().map(|parameter| {
             Element::named("ParameterInstanceRef").with("RefId", &parameter.reference).with("Value", &parameter.value)
@@ -340,6 +342,24 @@ impl Writer<'_> {
             .maybe("Central", source.is_central.then_some(true))
             .maybe("Unfiltered", source.is_unfiltered.then_some(true))
     }
+}
+
+/// Add what the device holds. A part that it does not hold is not mentioned.
+fn programming(element: Element, source: &EtsProgramming) -> Element {
+    let time = source.last_download.and_then(|seconds| DateTime::from_timestamp(seconds, 0));
+
+    element
+        .maybe("IndividualAddressLoaded", source.individual_address.then_some(true))
+        .maybe("ApplicationProgramLoaded", source.application_program.then_some(true))
+        .maybe("ParametersLoaded", source.parameters.then_some(true))
+        .maybe("CommunicationPartLoaded", source.group_communication.then_some(true))
+        .maybe("MediumConfigLoaded", source.medium_configuration.then_some(true))
+        .maybe("LastDownload", time.map(|time| time.format("%Y-%m-%dT%H:%M:%SZ")))
+        .maybe("LastUsedAPDULength", source.used_max_apdu)
+        .maybe("ReadMaxAPDULength", source.max_apdu)
+        .maybe("ReadMaxRoutingAPDULength", source.max_routing_apdu)
+        .maybe("CheckSums", source.checksums.as_ref())
+        .maybe("LoadedImage", source.image.as_ref())
 }
 
 fn object(source: &EtsObject) -> Element {

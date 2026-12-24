@@ -143,6 +143,8 @@ pub struct Texts {
     pub export_inactive_value: &'static str,
     pub export_password_unknown: &'static str,
     pub export_file_skipped: &'static str,
+    /// In the report of an import or an export.
+    pub programming_unknown: &'static str,
     pub export_inactive_device: &'static str,
     pub export_routing: &'static str,
     pub export_max_apdu: &'static str,
@@ -259,6 +261,8 @@ pub struct Texts {
     pub shows_outdated: &'static str,
     pub programming_status: &'static str,
     pub is_up_to_date: &'static str,
+    /// Added to a status that only the imported file vouches for.
+    pub says_ets: &'static str,
     pub not_calculated_yet: &'static str,
     pub last_loaded: &'static str,
     /// The address, the application, the parameters, the group communication

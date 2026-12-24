@@ -333,6 +333,43 @@ pub(crate) fn record_load(
     }
 }
 
+/// Complete `record`, which says what another tool loaded into a device at
+/// `address`, with the builds that this makes current.
+///
+/// The other tool keeps a part marked as loaded for as long as its project has
+/// what the device holds. So the digest of such a part is the one that a load
+/// would have recorded. It is of the build as this project makes it: that the
+/// device holds those very bytes is what the other tool says, and not something
+/// anybody has compared.
+pub(crate) fn record_import(
+    record: &mut DeviceProgrammingRecord,
+    address: IndividualAddress,
+    digests: &BTreeMap<LoadedPart, [u8; 32]>,
+    credentials: Vec<CredentialCommitment>,
+) {
+    record.is_imported = true;
+    record.individual_address = record.individual_address_loaded.then_some(address.0);
+
+    let is_whole = record.parameters_loaded && record.communication_part_loaded;
+    for (part, is_loaded) in [
+        (LoadedPart::Application, record.application_program_loaded),
+        (LoadedPart::Parameters, record.parameters_loaded),
+        (LoadedPart::GroupCommunication, record.communication_part_loaded),
+        (LoadedPart::MediumConfiguration, record.medium_config_loaded),
+    ] {
+        let Some(digest) = digests.get(&part).filter(|_| is_loaded) else { continue };
+        let is_known = part != LoadedPart::Application || is_whole;
+
+        record.loaded_builds.insert(part, if is_known { *digest } else { DeviceProgrammingRecord::UNKNOWN_BUILD });
+    }
+
+    // Without its last group communication the device may still have older
+    // keys, which nobody knows here.
+    if record.communication_part_loaded {
+        record.loaded_credentials = credentials;
+    }
+}
+
 /// Update `record` after an unload with `options`: the unloaded parts are
 /// no longer loaded with any build.
 pub(crate) fn record_unload(record: &mut DeviceProgrammingRecord, options: DownloadOptions) {
@@ -444,6 +481,48 @@ mod tests {
         record_load(&mut record, ADDRESS, DownloadOptions::GROUP_COMMUNICATION, false, &digests(1, 1, 1), carried);
 
         assert_eq!(record.loaded_credentials, [blind, light]);
+    }
+
+    #[test]
+    fn what_another_tool_marked_as_loaded_is_current_until_it_changes() {
+        let marked = DeviceProgrammingRecord {
+            individual_address_loaded: true,
+            application_program_loaded: true,
+            parameters_loaded: true,
+            communication_part_loaded: true,
+            ..Default::default()
+        };
+        let import = |mut record: DeviceProgrammingRecord| {
+            record_import(&mut record, ADDRESS, &digests(1, 2, 3), Vec::new());
+            state(record)
+        };
+
+        let whole = import(marked.clone());
+        assert_eq!(status("relay", Some(&whole), ADDRESS, &digests(1, 2, 3)), DeviceProgrammingStatus::ALL);
+        assert_eq!(
+            update_options(status("relay", Some(&whole), ADDRESS, &digests(9, 8, 3))),
+            DownloadOptions::PARAMETERS
+        );
+
+        // The parameters were changed before the import. The program is there
+        // all the same, and only they are to be loaded.
+        let partly = import(DeviceProgrammingRecord { parameters_loaded: false, ..marked.clone() });
+        assert_eq!(
+            update_options(status("relay", Some(&partly), ADDRESS, &digests(1, 2, 3))),
+            DownloadOptions::PARAMETERS
+        );
+
+        let mut record = partly.programming["relay"].clone();
+        record.parameters_loaded = true;
+        record_load(&mut record, ADDRESS, DownloadOptions::PARAMETERS, true, &digests(1, 2, 3), Vec::new());
+        assert_eq!(status("relay", Some(&state(record)), ADDRESS, &digests(1, 2, 3)), DeviceProgrammingStatus::ALL);
+
+        // Without its program there is nothing for the other parts to be in.
+        let empty = import(DeviceProgrammingRecord { application_program_loaded: false, ..marked });
+        assert_eq!(
+            update_options(status("relay", Some(&empty), ADDRESS, &digests(1, 2, 3))),
+            DownloadOptions::APPLICATION
+        );
     }
 
     #[test]

@@ -1221,8 +1221,12 @@ fn planned_dimmer<'a>(project: &Project, tab: &str, plan: DownloadPlan) -> Harne
         let (worker, messages) = channel();
         let plans =
             BTreeMap::from([(ProjectDeviceId::new("actuator").expect("literal is an identifier"), Arc::new(plan))]);
-        let planned =
-            StatusMessage::Planned { plans, cache: ProjectStatusCache::default(), loaded_at: BTreeMap::new() };
+        let planned = StatusMessage::Planned {
+            plans,
+            cache: ProjectStatusCache::default(),
+            loaded_at: BTreeMap::new(),
+            imported: BTreeSet::new(),
+        };
         app.editor_mut().await_fixture_status(messages, 1);
         worker.send(planned).expect("the editor listens");
         worker.send(StatusMessage::Done(Err("a key is missing".into()))).expect("the editor listens");

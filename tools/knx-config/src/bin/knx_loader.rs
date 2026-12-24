@@ -551,10 +551,22 @@ async fn main() -> Result<()> {
         }
         Command::Init => return run_init(&args.project),
         Command::ImportEts { file, password_file, installation } => {
-            return run_import_ets(&args.project, file, password_file.as_deref(), *installation);
+            return run_import_ets(
+                &args.project,
+                file,
+                password_file.as_deref(),
+                *installation,
+                args.master_data.as_deref(),
+            );
         }
         Command::ExportEts { file, converter_key, password_file } => {
-            return run_export_ets(&args.project, file, converter_key, password_file.as_deref());
+            return run_export_ets(
+                &args.project,
+                file,
+                converter_key,
+                password_file.as_deref(),
+                args.master_data.as_deref(),
+            );
         }
         Command::ImportProduct { product } => return run_import_product(&args.project, product),
         Command::Add { device, product, address, serial, fdsk, max_apdu, data_secure, topology, catalog_item } => {
@@ -817,10 +829,16 @@ fn run_init(project_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_import_ets(project: &Path, file: &Path, password_file: Option<&Path>, installation: Option<u8>) -> Result<()> {
+fn run_import_ets(
+    project: &Path,
+    file: &Path,
+    password_file: Option<&Path>,
+    installation: Option<u8>,
+    master_data: Option<&Path>,
+) -> Result<()> {
     let password = password_file.map(first_line).transpose()?;
 
-    let report = import_ets_project(file, password.as_deref(), installation, project)
+    let report = import_ets_project(file, password.as_deref(), installation, project, master_data)
         .with_context(|| format!("while attempting to import {}", file.display()))?;
 
     println!(
@@ -834,12 +852,18 @@ fn run_import_ets(project: &Path, file: &Path, password_file: Option<&Path>, ins
     Ok(())
 }
 
-fn run_export_ets(project: &Path, file: &Path, converter_key: &Path, password_file: Option<&Path>) -> Result<()> {
+fn run_export_ets(
+    project: &Path,
+    file: &Path,
+    converter_key: &Path,
+    password_file: Option<&Path>,
+    master_data: Option<&Path>,
+) -> Result<()> {
     let key = ConverterKey::from_file(converter_key)
         .with_context(|| format!("while attempting to read the key in {}", converter_key.display()))?;
     let password = password_file.map(first_line).transpose()?;
 
-    let report = export_ets_project(project, file, password.as_deref(), &key)
+    let report = export_ets_project(project, file, password.as_deref(), &key, master_data)
         .with_context(|| format!("while attempting to export {}", project.display()))?;
 
     println!(

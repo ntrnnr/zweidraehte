@@ -15,10 +15,6 @@
 //! it calculates when it opens the project.
 //!
 //! What a project has and ETS does not is in the [`ExportReport`].
-//!
-//! TODO: ETS shows every device as one that is still to be loaded. The state
-//! of the project could tell which parts are not, once it was compared with
-//! the project as it is now.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU8;
@@ -50,9 +46,10 @@ use zweidraehte_proto::address::GroupAddress;
 use crate::ets_rest::{DeviceRemains, EtsRemains};
 use crate::ip::{MANAGEMENT, ip_side, tunnel_user};
 use crate::keyring::write_private;
-use crate::{Error, Result};
+use crate::{Error, Result, error_message};
 
 mod product;
+mod programming;
 mod report;
 #[cfg(test)]
 mod tests;
@@ -70,12 +67,17 @@ pub use report::{ExportNote, ExportReport, ProjectSetting};
 /// What has no identifier in ETS yet gets one, which is stored beside the
 /// project: the next export then has the same project with the same devices.
 ///
+/// `master_data` is the document that the project is programmed with, where one
+/// was chosen. ETS shows what is up to date in each device, which is compared
+/// with it.
+///
 /// This reads every product, which takes seconds for a large project.
 pub fn export_ets_project(
     project: &Path,
     file: &Path,
     password: Option<&str>,
     key: &ConverterKey,
+    master_data: Option<&Path>,
 ) -> Result<ExportReport> {
     let store = ProjectStore::open(project)?;
     let packages = PackageStore::new(AuthoredProject::package_store_beside(project));
@@ -88,6 +90,10 @@ pub fn export_ets_project(
     });
 
     let mut export = Export::new(&store, &packages, &index, remains)?;
+    match programming::statuses(project, master_data) {
+        Ok(statuses) => export.statuses = statuses,
+        Err(error) => export.report.notes.push(ExportNote::ProgrammingUnknown { reason: error_message(&error) }),
+    }
     let installation = export.installation()?;
     let information = export.information()?;
     let Export { leaves, devices, mut remains, mut report, .. } = export;
@@ -146,6 +152,8 @@ struct Export<'p> {
     devices: BTreeMap<String, DeviceRemains>,
     /// The users of each device whose password the project has.
     password_users: BTreeMap<String, Vec<NonZeroU8>>,
+    /// Which parts each device holds as the project has them now.
+    statuses: programming::Statuses,
     report: ExportReport,
 }
 
@@ -198,6 +206,7 @@ impl<'p> Export<'p> {
             lines,
             devices,
             password_users,
+            statuses: programming::Statuses::new(),
             report: ExportReport::default(),
         })
     }
@@ -555,6 +564,7 @@ impl<'p> Export<'p> {
         result.is_rf_retransmitter = source.rf.retransmitter;
         result.installation_hints.clone_from(&source.details.installation_hints);
         result.is_broken = source.details.is_broken;
+        result.programming = self.programming(source, &remains);
 
         let side = ip_side(selected.product(), source.medium);
         let mut device = Device::from_product(selected, None, None);
@@ -751,7 +761,8 @@ impl<'p> Export<'p> {
     /// Whether the code and the management password are still the ones that came
     /// with the import, and nothing was loaded since.
     fn has_passwords_of_import(&self, device: &ProjectDevice) -> Result<bool> {
-        let was_loaded_here = self.store.state().is_some_and(|state| state.programming(device.id.as_str()).is_some());
+        let record = self.store.state().and_then(|state| state.programming(device.id.as_str()));
+        let was_loaded_here = record.is_some_and(|record| !record.is_imported);
         let Some(keys) = self.store.keys().filter(|_| !was_loaded_here) else { return Ok(false) };
 
         let interface = || device.id.as_str().to_owned();

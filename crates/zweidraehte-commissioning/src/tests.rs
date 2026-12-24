@@ -58,6 +58,11 @@ fn an_unloaded_application_removes_a_sender_from_regenerated_siat() {
     state.programming.insert(sender.to_string(), DeviceProgrammingRecord::default());
 
     assert!(!application_may_send(&sender, Some(&state)));
+
+    let imported = DeviceProgrammingRecord { is_imported: true, ..Default::default() };
+    state.programming.insert(sender.to_string(), imported);
+
+    assert!(application_may_send(&sender, Some(&state)), "it was never loaded, and not unloaded");
 }
 
 pub(crate) struct SecureFixture {
@@ -448,6 +453,7 @@ fn a_journaled_load_makes_the_device_current_and_an_unload_makes_it_stale_again(
     let current = state(&session);
     assert_eq!(build::status(id.as_str(), Some(&current), address, planned.digests()), DeviceProgrammingStatus::ALL);
     assert_eq!(current.programming(id.as_str()).expect("record").individual_address, Some(address.0));
+    assert!(!current.programming(id.as_str()).expect("record").is_imported, "the project loaded it itself");
     let loaded_at = current.programming(id.as_str()).expect("record").loaded_at;
     assert!(loaded_at.is_some());
 

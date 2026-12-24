@@ -10,6 +10,10 @@
 //! ets/project.toml   what the documents of the project say
 //! ets/files/         the other files of the project directory
 //! ```
+//!
+//! The memory that ETS last wrote to a device can have keys in it. It is with
+//! the private images of the project's own downloads, as [`CHECKSUMS`] and
+//! [`IMAGE`], and the next one of those replaces it.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -17,12 +21,17 @@ use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
 use zweidraehte_ets_files::installation::new_guid;
+use zweidraehte_project::{AuthoredProject, ObjectMembership, ProductReference, ProjectDeviceId, semantic_fingerprint};
 
 use crate::{Error, Result};
 
 const DIRECTORY: &str = "ets";
 const DOCUMENT: &str = "project.toml";
 const FILES: &str = "files";
+
+/// The names of what ETS keeps of its last download, as its file spells it.
+pub(crate) const CHECKSUMS: &str = "ets-checksums";
+pub(crate) const IMAGE: &str = "ets-image";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EtsRemains {
@@ -53,9 +62,47 @@ pub(crate) struct DeviceRemains {
     /// key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub are_passwords_loaded: bool,
+    /// The longest telegram that the device takes, and that it passes on as a
+    /// coupler. ETS has asked the device for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_apdu: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_routing_apdu: Option<u16>,
+    /// ETS loaded the device, and there is no build here to compare it with
+    /// later. This is its [`description`] at the import instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unbuilt: Option<String>,
     /// The data of its plug-in, as XML.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rest: Option<String>,
+}
+
+/// The hash of what `project` says about the device `id` that can reach the
+/// device. It has nothing of the other devices, which a build would know.
+///
+/// It is made of the `Debug` text of the model. A version of this program that
+/// spells it otherwise takes the device for a changed one, which costs a
+/// download that was not needed and nothing else.
+pub(crate) fn description(project: &AuthoredProject, id: &ProjectDeviceId) -> Option<String> {
+    let device = project.devices.get(id)?;
+    let ProductReference::Package { catalog_item, .. } = &device.product;
+    let links = |memberships: &[ObjectMembership]| -> Vec<_> {
+        let nets = memberships.iter().filter_map(|membership| project.nets.get(&membership.net));
+        nets.map(|net| (net.address, net.security)).collect()
+    };
+
+    let parameters: Vec<_> = device.parameters.iter().map(|parameter| (&parameter.id, &parameter.value)).collect();
+    let hidden: Vec<_> = device.inactive_parameters.iter().map(|parameter| (&parameter.id, &parameter.value)).collect();
+    let objects: Vec<_> =
+        device.objects.iter().map(|(number, object)| (number, &object.flags, links(&object.memberships))).collect();
+    let described = (
+        (catalog_item, device.address, device.serial, device.medium, &device.ip, device.routing),
+        (device.data_secure, device.max_apdu, device.rf.retransmitter, device.rf.slow_resender, &device.rf.ack_slots),
+        (parameters, hidden, objects),
+    );
+    let hash = semantic_fingerprint("ets-device", id.as_str(), format!("{described:?}").as_bytes());
+
+    Some(hash.iter().map(|octet| format!("{octet:02x}")).collect())
 }
 
 impl EtsRemains {
@@ -176,6 +223,9 @@ mod tests {
             id: "DI-7".into(),
             is_tool_key_loaded: true,
             are_passwords_loaded: true,
+            max_apdu: Some(55),
+            max_routing_apdu: Some(254),
+            unbuilt: Some("00ff".into()),
             rest: Some("<A B=\"1\" />".into()),
         };
         remains.devices.insert("lamp".into(), device);

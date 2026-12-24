@@ -88,7 +88,14 @@ pub fn summary(session: &Session, device: &ProjectDevice) -> String {
     let outdated: Vec<&str> =
         parts.iter().zip(texts().parts).filter(|(part, _)| **part == Some(false)).map(|(_, name)| name).collect();
 
-    if outdated.is_empty() { texts().is_up_to_date.to_owned() } else { (texts().is_outdated)(&outdated.join(", ")) }
+    let summary = if outdated.is_empty() {
+        texts().is_up_to_date.to_owned()
+    } else {
+        (texts().is_outdated)(&outdated.join(", "))
+    };
+
+    // Nobody asked the device yet, so it says whose word this is.
+    if editor.is_imported_status(&device.id) { format!("{summary} ({})", texts().says_ets) } else { summary }
 }
 
 /// When the device was last loaded, by the clock of the user.

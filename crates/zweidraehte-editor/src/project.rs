@@ -73,6 +73,7 @@ pub struct ProjectEditor {
     outdated: Option<ProgrammingSnapshot>,
     /// When each device was last loaded, in seconds since the Unix epoch.
     loaded_at: BTreeMap<ProjectDeviceId, i64>,
+    imported: BTreeSet<ProjectDeviceId>,
     plans: BTreeMap<ProjectDeviceId, Arc<DownloadPlan>>,
     secured: BTreeSet<ProjectDeviceId>,
 }
@@ -104,6 +105,7 @@ impl ProjectEditor {
             snapshot: None,
             outdated: None,
             loaded_at: BTreeMap::new(),
+            imported: BTreeSet::new(),
             plans: BTreeMap::new(),
             secured: BTreeSet::new(),
         }
@@ -782,6 +784,13 @@ impl ProjectEditor {
     /// of older versions, which did not record it.
     pub fn loaded_at(&self, id: &ProjectDeviceId) -> Option<i64> {
         self.loaded_at.get(id).copied()
+    }
+
+    /// Whether what is known of the device's loads is what the project said that
+    /// it was imported from. Nothing was loaded here since, and nobody asked the
+    /// device.
+    pub fn is_imported_status(&self, id: &ProjectDeviceId) -> bool {
+        self.imported.contains(id)
     }
 
     /// Why the device's offline build failed, usually a fact only the

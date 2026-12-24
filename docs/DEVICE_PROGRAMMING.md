@@ -237,6 +237,23 @@ loaded completely once.
 The sequence number of a device is the one of the last secured telegram that came
 from it. It is kept for the device and exported again, as in a keyring.
 
+ETS ticks the parts of a device that it has loaded, and takes a tick away when
+something is changed that the part is made of. A project keeps the hash of what
+was loaded instead. A ticked part is what the device holds, so the import
+records the hash of its build at that moment, with the time of the last download.
+The status then changes with the project as after a download of its own.
+
+- Nobody has asked the device. The status says that it is according to the
+  imported project until the device is loaded or unloaded here. `compare` finds
+  out what the device really holds.
+- A device that cannot be built offline has no status here. Its ticks are kept
+  for an export, for as long as its settings and links stay the same.
+- A project with a mistake that stops a download cannot be compared. All its
+  devices are then treated like the ones that cannot be built, and the import
+  says so.
+- A download with ETS after the import is unknown to the project, and one from
+  the project is unknown to ETS, until the project is imported or exported anew.
+
 ## Exporting to ETS
 
 `export-ets` writes the saved project to a `.knxproj`:
@@ -273,7 +290,12 @@ What ETS has no place for is listed after the export:
 | Links and settings of an object whose module is switched off | left out |
 | KNX/IP password that only its hash is known of | left out |
 
-ETS shows every device as one that is still to be loaded.
+ETS gets a tick for each part of a device that is up to date, with the time of the
+last download, whoever made it. If the devices cannot be compared, because
+of a mistake that stops a download for example, the export says so and has no ticks.
+What ETS keeps of a device's memory to send only differences goes back to it as well,
+until the project loads the device itself. It can have keys in it, so it is among
+the private files in `.zweidraehte/`.
 
 ## Project language
 

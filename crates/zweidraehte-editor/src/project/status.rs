@@ -112,9 +112,10 @@ impl ProjectEditor {
                     status.total = total;
                     poll = StatusPoll::Progress;
                 }
-                Ok(StatusMessage::Planned { plans, cache, loaded_at }) => {
+                Ok(StatusMessage::Planned { plans, cache, loaded_at, imported }) => {
                     self.plans = plans;
                     self.loaded_at = loaded_at;
+                    self.imported = imported;
                     self.cache = cache;
                     poll = StatusPoll::Progress;
                 }

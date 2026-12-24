@@ -142,7 +142,7 @@ const TOPOLOGY: &str = r#"<Area Address="1" Name="Ground">
   </Segment></Line>
   <Line Id="P-0001-0_L-2" Address="1" Name="Living" Description="Upstairs" CompletionStatus="Tested">
     <Segment Number="0" MediumTypeRefId="MT-0">
-      <DeviceInstance Id="P-0001-0_DI-1" Address="2" Name="Küchentaster" ProductRefId="M-00FA_H-1_P-1" Hardware2ProgramRefId="M-00FA_H-1_HP-1" SerialNumber="APoAAAAB">
+      <DeviceInstance Id="P-0001-0_DI-1" Address="2" Name="Küchentaster" ProductRefId="M-00FA_H-1_P-1" Hardware2ProgramRefId="M-00FA_H-1_HP-1" SerialNumber="APoAAAAB" IndividualAddressLoaded="true" ApplicationProgramLoaded="true" ParametersLoaded="true" CommunicationPartLoaded="true" MediumConfigLoaded="true" LastDownload="2026-01-01T10:00:00.1234567Z" LastUsedAPDULength="55" ReadMaxAPDULength="240" CheckSums="AQ==" LoadedImage="Ag==">
         <ParameterInstanceRefs>
           <ParameterInstanceRef RefId="M-00FA_A-1_MD-1_M-1_MI-2_P-1_R-1" Value="5"/>
           <ParameterInstanceRef RefId="M-00FA_A-1_MD-1_M-1_MI-1_P-1_R-1" Value="0"/>
@@ -187,14 +187,59 @@ const GROUPS: &str = r#"<GroupRange RangeStart="1" RangeEnd="2047" Name="Lights"
   <GroupAddress Id="P-0001-0_GA-2" Address="2" Name="Kitchen" DatapointType="DPT-1" Security="Off"/>
 </GroupRange><GroupRange RangeStart="300" RangeEnd="310" Name="Odd"/></GroupRange>"#;
 
-/// The file, in a directory of its own.
+/// The masks of both products, as far as their downloads need them.
+fn master_data() -> String {
+    // The group communication of a device is what its download has to write.
+    let tables = ["Address", "Association", "Object"].into_iter().zip(1..).map(|(name, object)| {
+        format!(
+            r#"<Resource Name="Group{name}Table" Access="remote" MgmtStyle="lsm"><Location AddressSpace="RelativeMemory" InterfaceObjectRef="{object}" PropertyID="7" StartAddress="0"/><ResourceType Length="2" Flavour="{flavour}Table_SystemB"/><AccessRights Read="Configuration" Write="Configuration"/></Resource>"#,
+            flavour = if name == "Object" { "GroupObject" } else { name }
+        )
+    });
+    let tables: String = tables.collect();
+    let mask = |id: &str, number: u16, medium: &str| {
+        format!(
+            r#"<MaskVersion Id="{id}" MaskVersion="{number}" Name="System B" ManagementModel="SystemB" MediumTypeRefId="{medium}"><HawkConfigurationData>
+              <Features><Feature Name="PropertyMappedLsms" Value="1"/><Feature Name="FirstAppObjectIdx" Value="6"/></Features><Resources>{tables}</Resources>
+            </HawkConfigurationData></MaskVersion>"#
+        )
+    };
+
+    format!(
+        r#"{HEAD}<MasterData Id="MD" Version="7"><MaskVersions>{}{}</MaskVersions></MasterData></KNX>"#,
+        mask("MV-07B0", 1968, "MT-0"),
+        mask("MV-57B0", 22448, "MT-5")
+    )
+}
+
+/// Where [`file`] puts the Master Data, so that no test looks for a newer one.
+pub(crate) fn master_data_beside(directory: &Path) -> PathBuf {
+    directory.join("knx_master.xml")
+}
+
+/// The file, in a directory of its own. ETS has loaded the push button in the
+/// kitchen and nothing else. An object of it is linked with a secured and an
+/// open group address, which stops a download.
 pub(crate) fn file() -> (tempfile::TempDir, PathBuf) {
+    file_with(TOPOLOGY, GROUPS)
+}
+
+/// The file without that mistake, and without the KNX/IP interfaces: to derive
+/// the keys of their passwords takes a test seconds.
+pub(crate) fn sound_file() -> (tempfile::TempDir, PathBuf) {
+    let (_, living) = TOPOLOGY.split_once("</Line>").expect("the backbone is the first line");
+    let topology = format!(r#"<Area Address="1" Name="Ground">{living}"#);
+
+    file_with(&topology, &GROUPS.replace(r#"Key="AAECAwQFBgcICQoLDA0ODw==""#, r#"Security="Off""#))
+}
+
+fn file_with(topology: &str, groups: &str) -> (tempfile::TempDir, PathBuf) {
     let installation = format!(
         r#"<Project Id="P-0001"><Installations>
           <Installation Name="" BCUKey="305419896" IPRoutingMulticastAddress="224.0.23.12" IPRoutingBackboneKey="AAECAwQFBgcICQoLDA0ODw==" IPRoutingLatencyTolerance="1000" MulticastTTL="4" CompletionStatus="Editing">
-            <Topology>{TOPOLOGY}</Topology><Locations>{BUILDING}</Locations>
+            <Topology>{topology}</Topology><Locations>{BUILDING}</Locations>
             <Trades><Trade Name="Electric" Number="4"><Trade Name="Light"><DeviceInstanceRef RefId="P-0001-0_DI-1"/><DeviceInstanceRef RefId="P-0001-0_DI-6"/></Trade></Trade></Trades>
-            <GroupAddresses><GroupRanges>{GROUPS}</GroupRanges></GroupAddresses>
+            <GroupAddresses><GroupRanges>{groups}</GroupRanges></GroupAddresses>
           </Installation>
           <Installation InstallationId="1" Name="Garage"/>
         </Installations></Project>"#
@@ -203,7 +248,7 @@ pub(crate) fn file() -> (tempfile::TempDir, PathBuf) {
         ("P-0001/project.xml", format!("{HEAD}{INFORMATION}</KNX>")),
         ("P-0001/0.xml", format!("{HEAD}{installation}</KNX>")),
         ("P-0001/UserFiles/Plan.txt", "The plan".to_owned()),
-        ("knx_master.xml", format!(r#"{HEAD}<MasterData Id="MD" Version="7"/></KNX>"#)),
+        ("knx_master.xml", master_data()),
         ("M-00FA/Hardware.xml", hardware()),
         ("M-00FA/Catalog.xml", catalogue()),
         ("M-00FA/M-00FA_A-1.xml", button_program()),
@@ -217,6 +262,7 @@ pub(crate) fn file() -> (tempfile::TempDir, PathBuf) {
     }
 
     let directory = tempfile::tempdir().expect("temporary directory");
+    std::fs::write(master_data_beside(directory.path()), master_data()).expect("file is written");
     let path = directory.path().join("house.knxproj");
     std::fs::write(&path, writer.finish().expect("archive finishes").into_inner()).expect("file is written");
 
@@ -236,7 +282,8 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
     let target = directory.path().join("imported").join("project.knx");
     std::fs::create_dir(target.parent().expect("it is in a directory")).expect("directory is made");
 
-    let report = import_ets_project(&file, None, None, &target).expect("the file can be imported");
+    let report = import_ets_project(&file, None, None, &target, Some(&master_data_beside(directory.path())))
+        .expect("the file can be imported");
     assert_eq!((report.devices, report.nets, report.spaces, report.links), (7, 2, 3, 4));
 
     let editor = ProjectEditor::open(target.clone()).expect("the project opens");
@@ -350,7 +397,12 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
     let open = device("open_interface").ip.as_ref().expect("it is set up");
     assert_eq!(open.security, None, "settings of any kind take a key");
 
-    let mut notes: Vec<_> = report.notes.iter().map(ToString::to_string).collect();
+    // The mistake below also keeps the devices from being compared. The reason
+    // for that lists it once more.
+    let is_about_loads = |note: &&ImportNote| matches!(note, ImportNote::ProgrammingNotCompared { .. });
+    assert_eq!(report.notes.iter().filter(is_about_loads).count(), 1);
+    let others = report.notes.iter().filter(|note| !is_about_loads(note));
+    let mut notes: Vec<_> = others.map(ToString::to_string).collect();
     notes.sort();
     assert_eq!(notes, [
         "Stranger: not taken over: the file does not have its product M-00FA_H-9_P-1",
@@ -371,7 +423,8 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
 fn the_keys_and_passwords_come_along() {
     let (directory, file) = file();
     let target = directory.path().join("project.knx");
-    import_ets_project(&file, None, None, &target).expect("the file can be imported");
+    import_ets_project(&file, None, None, &target, Some(&master_data_beside(directory.path())))
+        .expect("the file can be imported");
 
     let store = ProjectStore::open(&target).expect("the project opens");
     let key = "000102030405060708090A0B0C0D0E0F";
@@ -423,15 +476,16 @@ fn an_import_takes_the_place_of_nothing() {
     let (directory, file) = file();
     let target = directory.path().join("project.knx");
 
-    let missing = import_ets_project(&file, None, Some(7), &target);
+    let missing = import_ets_project(&file, None, Some(7), &target, Some(&master_data_beside(directory.path())));
     assert!(matches!(missing, Err(Error::NoInstallation(Some(7)))), "{missing:?}");
     assert!(!target.exists());
 
-    let garage = import_ets_project(&file, None, Some(1), &target).expect("the other installation is empty");
+    let garage = import_ets_project(&file, None, Some(1), &target, Some(&master_data_beside(directory.path())))
+        .expect("the other installation is empty");
     assert_eq!((garage.devices, garage.nets), (0, 0));
 
     let before = std::fs::read(&target).expect("the project is there");
-    let again = import_ets_project(&file, None, None, &target);
+    let again = import_ets_project(&file, None, None, &target, Some(&master_data_beside(directory.path())));
     assert!(matches!(&again, Err(Error::ProjectExists(path)) if *path == target), "{again:?}");
     assert_eq!(std::fs::read(&target).expect("the project is there"), before);
 }

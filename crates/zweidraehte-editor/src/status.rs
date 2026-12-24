@@ -70,6 +70,8 @@ pub enum StatusMessage {
         /// When each device was last loaded, as its record says it. This does
         /// not wait for the status either.
         loaded_at: BTreeMap<ProjectDeviceId, i64>,
+        /// The devices whose record is of the project they were imported from.
+        imported: BTreeSet<ProjectDeviceId>,
     },
     Done(Result<Box<StatusOutcome>, String>),
 }
@@ -128,11 +130,15 @@ fn calculate(job: &mut StatusJob, tx: &Sender<StatusMessage>) -> Result<StatusOu
     let loaded_at = records()
         .filter_map(|(id, record)| Some((ProjectDeviceId::new(id.as_str()).ok()?, record.loaded_at?)))
         .collect();
+    let imported = records()
+        .filter(|(_, record)| record.is_imported)
+        .filter_map(|(id, _)| ProjectDeviceId::new(id.as_str()).ok())
+        .collect();
 
     // Each edit starts a calculation, and the answer to an older one is not
     // waited for. The compilation below is most of the work, so it is not
     // done for nobody.
-    if tx.send(StatusMessage::Planned { plans, cache: job.cache.clone(), loaded_at }).is_err() {
+    if tx.send(StatusMessage::Planned { plans, cache: job.cache.clone(), loaded_at, imported }).is_err() {
         return Err("nobody waits for this status any more".into());
     }
 

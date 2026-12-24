@@ -340,6 +340,8 @@ pub struct PlannedProjectDevice {
     /// Association-entry width used for planning. Prefer the last observed width,
     /// then the user's selection.
     association_entry_size: Option<u8>,
+    /// The width that [`Self::digests`] were built with.
+    digest_entry_size: Option<u8>,
     /// The width the offline builds assumed, where the rows may be two or
     /// four octets wide and the device has not said which.
     assumed_association_entry_size: Option<u8>,
@@ -454,6 +456,10 @@ impl PlannedProjectDevice {
 
     pub(crate) fn access_key(&self) -> Option<u32> {
         self.access_key
+    }
+
+    pub(crate) fn digest_entry_size(&self) -> Option<u8> {
+        self.digest_entry_size
     }
 
     pub(crate) fn digests(&self) -> &BTreeMap<LoadedPart, [u8; 32]> {
@@ -835,8 +841,14 @@ impl ProjectPlanner<'_> {
                 (includes_application && said.is_none() && build::entry_width_varies(&device))
                     .then(|| association_entry_size.unwrap_or(build::ASSUMED_ASSOCIATION_ENTRY_SIZE));
 
+            // The builds of an imported record were made without asking the
+            // device. What is learned of its width later says nothing against
+            // them, so they are compared as they were made.
+            let is_imported = record.as_ref().is_some_and(|record| record.is_imported);
+            let digest_entry_size = association_entry_size.filter(|_| !is_imported);
+
             let (digests, unbuildable) = if includes_application {
-                match build::part_digests(&device, association_entry_size) {
+                match build::part_digests(&device, digest_entry_size) {
                     Ok(digests) => (digests, None),
                     Err(error) => (BTreeMap::new(), Some(error.to_string())),
                 }
@@ -884,6 +896,7 @@ impl ProjectPlanner<'_> {
                 status,
                 record,
                 association_entry_size,
+                digest_entry_size,
                 assumed_association_entry_size,
                 warnings: lowered.warnings,
             })
@@ -1111,9 +1124,13 @@ fn derive_senders(
 }
 
 /// Whether a device's record allows it to send secure group telegrams: it
-/// has none yet, or its application is loaded.
+/// has none yet, or its application is loaded. An imported record counts as
+/// none here: a device that was not loaded before the import is still to be
+/// loaded for the first time, and was not unloaded.
 fn application_may_send(id: &ProjectDeviceId, state: Option<&MutableProjectState>) -> bool {
-    state.and_then(|state| state.programming(id.as_str())).is_none_or(|record| record.application_program_loaded)
+    state
+        .and_then(|state| state.programming(id.as_str()))
+        .is_none_or(|record| record.application_program_loaded || record.is_imported)
 }
 
 impl PlacedDevice<'_> {

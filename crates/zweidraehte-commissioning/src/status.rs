@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use zweidraehte_client::security::Keyring;
-use zweidraehte_project::{AuthoredProject, ProjectDeviceId, ProjectStore};
+use zweidraehte_project::{AuthoredProject, DeviceProgrammingRecord, ProjectDeviceId, ProjectStore};
 
 /// Identifies the actual immutable inputs, including credentials and evidence.
 /// Only a digest is retained; neither source text nor key bytes are exposed.
@@ -227,6 +227,51 @@ impl ProjectStatusInputs {
 
         build::device_builds(planned, entry_size)
             .map_err(|source| Error::DownloadBuild { device: device.clone(), source })
+    }
+
+    /// Complete the records of devices that another tool loaded, for an import
+    /// of its project. Each of `records` says which parts that tool has marked
+    /// as loaded. A device it says that of holds what the project has now, so
+    /// the part is recorded with the build of these inputs.
+    ///
+    /// Call this before anything in the project is changed, and with the inputs
+    /// that the status is calculated from later: another build of the same
+    /// device would show it as changed.
+    ///
+    /// The answer says of which devices there is no build, and why. Their
+    /// records only have what the other tool said.
+    pub fn complete_imported_records(
+        &self,
+        records: &mut BTreeMap<ProjectDeviceId, DeviceProgrammingRecord>,
+    ) -> Result<BTreeMap<ProjectDeviceId, String>> {
+        let task = super::ProjectTask::Update;
+        let selected: Vec<_> = records.keys().cloned().collect();
+        let scope = super::product_scope(&self.authored, &selected, BatchSelection::Selected, task);
+        let evaluated = self.planner().evaluate(&scope, task)?;
+
+        let mut unbuildable = BTreeMap::new();
+        for (id, record) in records {
+            let Some(address) = self.authored.devices.get(id).and_then(|device| device.address) else {
+                unbuildable.insert(id.clone(), Error::NoAddress(id.clone()).to_string());
+                continue;
+            };
+
+            let planned = evaluated.devices.get(id);
+            let reason = match planned {
+                Some(planned) => planned.unbuildable.clone(),
+                None => Some(evaluated.failed.get(id).map(ToString::to_string).unwrap_or_default()),
+            };
+            let nothing = BTreeMap::new();
+            let digests = planned.map_or(&nothing, |planned| planned.digests());
+            let credentials = planned
+                .map(|planned| super::credential_commitments(planned.device().key_material()))
+                .unwrap_or_default();
+
+            build::record_import(record, address, digests, credentials);
+            unbuildable.extend(reason.map(|reason| (id.clone(), reason)));
+        }
+
+        Ok(unbuildable)
     }
 
     /// Check again after another operation using these captured inputs, e.g. a

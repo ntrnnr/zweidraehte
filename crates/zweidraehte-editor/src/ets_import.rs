@@ -9,6 +9,7 @@
 //!     draft --> source[project.knx]
 //!     reader --> keys[keys.toml]
 //!     reader --> remains[ets/]
+//!     reader --> loads[what is loaded] --> state[.zweidraehte/]
 //! ```
 //!
 //! The two formats do not say the same things. What the file has and the
@@ -53,6 +54,7 @@ use crate::{Error, Result, error_message};
 
 mod keys;
 mod product;
+mod programming;
 mod report;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -67,12 +69,17 @@ pub use report::{ImportNote, ImportReport, IpProblem, ParameterProblem};
 /// package store first; a failure after that leaves them there, where a second
 /// attempt finds them.
 ///
+/// `master_data` is the document that the status of the project is calculated
+/// with later. What ETS has loaded is compared with it. Without one it is the
+/// newest that is known.
+///
 /// This reads every product, which takes seconds for a large project.
 pub fn import_ets_project(
     file: &Path,
     password: Option<&str>,
     installation: Option<u8>,
     target: &Path,
+    master_data: Option<&Path>,
 ) -> Result<ImportReport> {
     let mut files = ProjectStore::input_files(target).chain([EtsRemains::directory(target)]);
     let existing = files.find(|path| path.exists());
@@ -100,7 +107,9 @@ pub fn import_ets_project(
     let text = render_project(&draft)?;
     ProjectStore::write_authored(target, None, &text)?;
     import.store_keys(&mut draft, ProjectStore::open(target)?.initialize()?)?;
-    import.remains().save(target)?;
+    let mut remains = import.remains();
+    import.store_programming(target, master_data, &mut remains)?;
+    remains.save(target)?;
 
     // The project is there, whatever is still wrong with it: the operator puts
     // that right in the editor.
@@ -194,6 +203,9 @@ impl<'s> Import<'s> {
                     id: source.id.clone(),
                     is_tool_key_loaded: source.tool_key.is_some() && source.loaded_tool_key == source.tool_key,
                     are_passwords_loaded: source.are_passwords_loaded,
+                    max_apdu: source.programming.max_apdu,
+                    max_routing_apdu: source.programming.max_routing_apdu,
+                    unbuilt: None,
                     rest: (!source.rest.is_empty()).then(|| source.rest.to_xml()),
                 };
                 (id.as_str().to_owned(), device)

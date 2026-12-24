@@ -71,6 +71,7 @@ pub const TEXTS: Texts = Texts {
     export_inactive_value: "Werte von Parametern, deren Modul abgeschaltet ist",
     export_password_unknown: "KNX/IP-Passwörter, von denen nur der Hash bekannt ist",
     export_file_skipped: "Dateien, deren Name nicht signiert werden kann",
+    programming_unknown: "Welche Geräte aktuell sind, ist nicht bekannt. Sie erscheinen als nicht programmiert.",
     export_inactive_device: "ETS kennt keine inaktiven Geräte. Diese sind dort gewöhnliche Geräte.",
     export_routing: "Koppler, die nicht nach ihrer Filtertabelle arbeiten. ETS hat dafür keine Einstellung.",
     export_max_apdu: "Von Hand eingestellte Telegrammlängen. ETS hat dafür keine Einstellung.",
@@ -185,6 +186,7 @@ pub const TEXTS: Texts = Texts {
     shows_outdated: "Geräte, die nicht auf dem Stand des Projekts sind",
     programming_status: "Programmierstatus",
     is_up_to_date: "Aktuell",
+    says_ets: "laut importiertem ETS-Projekt",
     not_calculated_yet: "Noch nicht ermittelt",
     last_loaded: "Letzter Download",
     loaded_parts: [

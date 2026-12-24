@@ -63,6 +63,10 @@ pub enum ImportNote {
     /// A key or password could not be stored. `reason` is an English error
     /// text, which does not have the secret in it.
     KeySkipped { owner: String, reason: String },
+    /// The marks for what ETS has loaded could not be compared with the project,
+    /// so it only shows which devices have their address. `reason` is an English
+    /// error text.
+    ProgrammingNotCompared { reason: String },
     /// The project is saved, and this stops a download.
     Problem(Diagnostic),
 }
@@ -156,6 +160,9 @@ impl fmt::Display for ImportNote {
                 write!(formatter, "{device}: {reason}")
             }
             Self::KeySkipped { owner, reason } => write!(formatter, "{owner}: the key is not taken over: {reason}"),
+            Self::ProgrammingNotCompared { reason } => {
+                write!(formatter, "which devices are up to date is not known: {reason}")
+            }
             Self::Problem(diagnostic) => formatter.write_str(&diagnostic.message),
         }
     }

@@ -94,7 +94,7 @@ impl Import {
 
         thread::spawn(move || {
             // Without a receiver the window is gone, and nobody asks.
-            let _ = sender.send(import_ets_project(&file, password.as_deref(), None, &target));
+            let _ = sender.send(import_ets_project(&file, password.as_deref(), None, &target, None));
             context.request_repaint();
         });
 
@@ -212,6 +212,7 @@ fn describe(note: &ImportNote) -> Described {
 
     match note {
         ImportNote::Problem(diagnostic) => (STOPS, texts.import_problem, diagnostic.message.clone()),
+        ImportNote::ProgrammingNotCompared { reason } => (LOST, texts.programming_unknown, reason.clone()),
         ImportNote::DeviceSkipped { device, reason } => (STOPS, texts.import_device, format!("{device}: {reason}")),
         ImportNote::KeySkipped { owner, reason } => (STOPS, texts.import_key, format!("{owner}: {reason}")),
 

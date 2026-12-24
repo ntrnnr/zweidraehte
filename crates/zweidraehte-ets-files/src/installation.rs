@@ -17,6 +17,7 @@ use std::fmt;
 use crate::element::{DocumentError, Element};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use chrono::{DateTime, NaiveDateTime};
 
 mod order;
 mod write;
@@ -182,9 +183,52 @@ pub struct EtsDevice {
     /// The number of the last secured telegram that came from the device. The
     /// devices that receive from it are given it when they are loaded.
     pub sequence_number: Option<u64>,
+    pub programming: EtsProgramming,
     /// What the plug-in of its product stored with it, and the IP and MAC
     /// address that ETS last saw it with.
     pub rest: EtsRest,
+}
+
+/// What a device holds after its last download, as ETS shows it with its ticks.
+///
+/// ETS takes a tick away as soon as something is changed that the part is made
+/// of. So a tick says that the file has what the device holds.
+#[derive(Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EtsProgramming {
+    pub individual_address: bool,
+    pub application_program: bool,
+    pub parameters: bool,
+    pub group_communication: bool,
+    pub medium_configuration: bool,
+    /// When the last download ended, in seconds since the Unix epoch.
+    pub last_download: Option<i64>,
+    /// The longest telegram of the last download.
+    pub used_max_apdu: Option<u16>,
+    /// The longest telegram that the device itself takes.
+    pub max_apdu: Option<u16>,
+    /// The longest telegram that the device passes on, as a coupler.
+    pub max_routing_apdu: Option<u16>,
+    /// The checksums of the memory that the last download wrote, and that
+    /// memory. ETS sends only the differences with them. They are kept as the
+    /// file spells them, in a format of its own.
+    pub checksums: Option<String>,
+    pub image: Option<String>,
+}
+
+/// The memory of a device can have keys in it, so it is not printed.
+impl fmt::Debug for EtsProgramming {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EtsProgramming")
+            .field("individual_address", &self.individual_address)
+            .field("application_program", &self.application_program)
+            .field("parameters", &self.parameters)
+            .field("group_communication", &self.group_communication)
+            .field("medium_configuration", &self.medium_configuration)
+            .field("last_download", &self.last_download)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -596,42 +640,30 @@ const SILENT_ELEMENTS: &[&str] = &["Arguments", "GroupObjectTree", "BusAccess"];
 /// What `project.xml` says of itself, which is not true of another file.
 const OUTDATED_INFORMATION: &[&str] = &["ArchivedVersion", "DeviceCount", "LastModified", "LastUsedPuid"];
 
-/// Bookkeeping: identifiers, when something was changed or loaded, and what
-/// follows from the product. Whether a device is loaded is among it, since
-/// what an import makes has no record of a load.
+/// Bookkeeping: identifiers, when something was changed, and what follows from
+/// the product.
 const SILENT_ATTRIBUTES: &[&str] = &[
-    "ApplicationProgramLoaded",
     "ArchivedVersion",
     "ChannelId",
-    "CheckSums",
     "CodePage",
-    "CommunicationPartLoaded",
     "DeviceCount",
     "DeviceAuthenticationCodeHash",
     "DeviceManagementPasswordHash",
     "Guid",
     "Id",
-    "IndividualAddressLoaded",
     "InstallationId",
     "IsActive",
     "IsActivityCalculated",
     "IsCommunicationObjectVisibilityCalculated",
-    "LastDownload",
     "LastModified",
-    "LastUsedAPDULength",
     "LastUsedPuid",
     "LoadedDeviceAuthenticationCodeHash",
     "LoadedDeviceManagementPasswordHash",
     "LoadedIPRoutingBackboneKey",
-    "LoadedImage",
     "MACAddress",
-    "MediumConfigLoaded",
-    "ParametersLoaded",
     "PasswordHash",
     "ProjectType",
     "Puid",
-    "ReadMaxAPDULength",
-    "ReadMaxRoutingAPDULength",
     "SequenceNumberTimestamp",
 ];
 
@@ -818,6 +850,35 @@ fn read_segment(mut element: Element, not_read: &mut BTreeMap<String, usize>) ->
     Ok(segment)
 }
 
+fn read_programming(element: &mut Element) -> Result<EtsProgramming, InstallationError> {
+    let mut is_loaded = |part| Ok::<_, InstallationError>(element.take_switch(part)?.unwrap_or(false));
+
+    Ok(EtsProgramming {
+        individual_address: is_loaded("IndividualAddressLoaded")?,
+        application_program: is_loaded("ApplicationProgramLoaded")?,
+        parameters: is_loaded("ParametersLoaded")?,
+        group_communication: is_loaded("CommunicationPartLoaded")?,
+        medium_configuration: is_loaded("MediumConfigLoaded")?,
+        last_download: element.take_with("LastDownload", read_time)?,
+        // ETS has 0 for a length that nobody asked for.
+        used_max_apdu: element.take_number("LastUsedAPDULength")?.filter(|length| *length != 0),
+        max_apdu: element.take_number("ReadMaxAPDULength")?.filter(|length| *length != 0),
+        max_routing_apdu: element.take_number("ReadMaxRoutingAPDULength")?.filter(|length| *length != 0),
+        checksums: element.take("CheckSums"),
+        image: element.take("LoadedImage"),
+    })
+}
+
+/// The seconds since the Unix epoch of a time such as
+/// `2026-01-31T10:00:00.1234567Z`. One without a zone is in UTC as well.
+fn read_time(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let time = DateTime::parse_from_rfc3339(text).map(|time| time.timestamp());
+
+    time.or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f").map(|time| time.and_utc().timestamp()))
+        .ok()
+}
+
 fn read_device(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> Result<EtsDevice, InstallationError> {
     let mut device = EtsDevice {
         id: element.take_reference("Id").unwrap_or_default(),
@@ -829,6 +890,7 @@ fn read_device(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> 
         is_rf_retransmitter: element.take_switch("IsRFRetransmitter")?.unwrap_or(false),
         installation_hints: element.take("InstallationHints").map(|hints| plain_text(&hints)),
         is_broken: element.take_switch("Broken")?.unwrap_or(false),
+        programming: read_programming(&mut element)?,
         ..EtsDevice::default()
     };
 
@@ -1204,12 +1266,19 @@ mod tests {
     }
 
     #[test]
+    fn a_time_without_a_zone_is_in_utc() {
+        assert_eq!(read_time("1970-01-01T00:01:00"), Some(60));
+        assert_eq!(read_time("1970-01-01T01:01:00.5+01:00"), Some(60));
+        assert_eq!(read_time("yesterday"), None);
+    }
+
+    #[test]
     fn a_project_is_read_with_its_segments_modules_and_links() {
         let installation = read(
             r#"<Installation Name="House" BCUKey="4294967295" IPRoutingBackboneKey="" IPRoutingLatencyTolerance="400" IPSyncLatencyFraction="0.5">
   <Topology><Area Id="P-0001-0_A-1" Address="1" Name="Ground"><Line Id="P-0001-0_L-1" Address="2" Name="Living">
     <Segment Id="P-0001-0_S-1" Number="0" MediumTypeRefId="MT-0" Puid="5">
-      <DeviceInstance Id="P-0001-0_DI-7" Address="10" Name="Push button" Comment="" ProductRefId="M-00FA_H-1-1_P-1" Hardware2ProgramRefId="M-00FA_H-1-1_HP-1" SerialNumber="APoAAAAB" LastModified="2026-01-01T00:00:00Z">
+      <DeviceInstance Id="P-0001-0_DI-7" Address="10" Name="Push button" Comment="" ProductRefId="M-00FA_H-1-1_P-1" Hardware2ProgramRefId="M-00FA_H-1-1_HP-1" SerialNumber="APoAAAAB" LastModified="2026-01-01T00:00:00Z" IndividualAddressLoaded="true" ApplicationProgramLoaded="1" ParametersLoaded="false" LastDownload="2026-01-01T10:00:00.1234567Z" LastUsedAPDULength="55" ReadMaxAPDULength="0" CheckSums="AQ==" LoadedImage="Ag==">
         <ParameterInstanceRefs><ParameterInstanceRef RefId="M-00FA_A-1_P-1_R-1" Value="" /></ParameterInstanceRefs>
         <ComObjectInstanceRefs>
           <ComObjectInstanceRef RefId="O-1_R-2" Links="GA-2 GA-1" ReadFlag="Disabled" Priority="Alert" ChannelId="CH-1" />
@@ -1234,6 +1303,16 @@ mod tests {
 
         assert_eq!(installation.bcu_key, None);
         assert_eq!(installation.backbone_key, None);
+        let expected = EtsProgramming {
+            individual_address: true,
+            application_program: true,
+            last_download: Some(1_767_261_600),
+            used_max_apdu: Some(55),
+            checksums: Some("AQ==".into()),
+            image: Some("Ag==".into()),
+            ..EtsProgramming::default()
+        };
+        assert_eq!(installation.areas[0].lines[0].segments[0].devices[0].programming, expected);
         assert_eq!((installation.latency_tolerance_ms, installation.sync_latency_fraction), (Some(400), Some(0.5)));
 
         let line = &installation.areas[0].lines[0];

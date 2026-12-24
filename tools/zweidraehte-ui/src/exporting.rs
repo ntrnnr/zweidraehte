@@ -121,10 +121,11 @@ impl Export {
 
         thread::spawn(move || {
             let password = Some(asked.password.as_str()).filter(|password| !password.is_empty());
-            let result =
-                ConverterKey::from_file(asked.key()).map_err(|error| Failure::Key(error_message(&error))).and_then(
-                    |key| export_ets_project(&asked.project, asked.file(), password, &key).map_err(Failure::Project),
-                );
+            let result = ConverterKey::from_file(asked.key())
+                .map_err(|error| Failure::Key(error_message(&error)))
+                .and_then(|key| {
+                    export_ets_project(&asked.project, asked.file(), password, &key, None).map_err(Failure::Project)
+                });
 
             // Without a receiver the window is gone, and nobody asks.
             let _ = sender.send(result);
@@ -240,6 +241,7 @@ fn describe(note: &ExportNote) -> Described {
             (LOST, texts.export_inactive_value, format!("{device}, {parameter}"))
         }
         ExportNote::PasswordUnknown { device } => (LOST, texts.export_password_unknown, device.to_string()),
+        ExportNote::ProgrammingUnknown { reason } => (LOST, texts.programming_unknown, reason.clone()),
         ExportNote::FileSkipped { path, .. } => (LOST, texts.export_file_skipped, path.clone()),
         ExportNote::NoSuchSetting { owner, setting } => {
             let text = match setting {

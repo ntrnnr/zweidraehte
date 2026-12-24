@@ -75,6 +75,7 @@ fn calculate(harness: &mut Harness<'_, App>) {
         plans: BTreeMap::new(),
         cache: ProjectStatusCache::default(),
         loaded_at: BTreeMap::from([(device("hall_button"), LOADED_AT)]),
+        imported: BTreeSet::from([device("hall_button")]),
     };
     let outcome = StatusOutcome { snapshot, cache: ProjectStatusCache::default(), secured: BTreeSet::new() };
     worker.send(planned).expect("the editor listens");
@@ -103,7 +104,10 @@ fn a_device_says_what_is_to_be_programmed_and_when_it_was_last() {
 
     calculate(&mut harness);
 
-    assert!(has_text(&harness, "To be programmed: application, parameters, group communication"));
+    assert!(has_text(
+        &harness,
+        "To be programmed: application, parameters, group communication (according to the imported ETS project)"
+    ));
     assert!(harness.query_all_by_label_contains("2026-06-15 ").next().is_some());
 }
 

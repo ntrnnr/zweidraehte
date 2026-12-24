@@ -141,6 +141,11 @@ pub struct DeviceProgrammingRecord {
     /// Records made before it existed do not have it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loaded_at: Option<i64>,
+    /// The record is what the file said that the project was imported from.
+    /// Another tool loaded the device, and this project has not since. Its
+    /// first load or unload here makes the record one of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_imported: bool,
 }
 
 /// A download's stamp and where the image that goes with it is kept.
@@ -188,6 +193,11 @@ pub struct ImageFileRecord {
 }
 
 impl DeviceProgrammingRecord {
+    /// Stands in [`Self::loaded_builds`] for a build that nobody can make
+    /// again: another tool loaded the application, and the project has changed
+    /// since. It is no hash of a build, so it never equals one.
+    pub const UNKNOWN_BUILD: [u8; 32] = [0; 32];
+
     /// Whether the device holds its address and a completely loaded
     /// application with a known build. A record of nothing loaded does not
     /// count: a load that failed early records the same.

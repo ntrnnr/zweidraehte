@@ -50,14 +50,25 @@ pub(super) fn record_outcome(
     let mut store = shared.lock().map_err(|_| Error::ProjectStorePoisoned)?;
     let mut record = planned.record().cloned().unwrap_or_default();
     outcome.state.update_record(&mut record);
+    record.is_imported = false;
 
     // A first load learns the association row width a System B build needs,
     // so the plan could not digest its parts. Digest them again with what
     // the device reported, as the next status computation will.
     let learned;
 
-    let digests = if record.association_entry_size != planned.association_entry_size() {
+    let digests = if record.association_entry_size != planned.digest_entry_size() {
         learned = build::part_digests(planned.device(), record.association_entry_size).unwrap_or_default();
+
+        // The same for the parts that this load leaves as they are: one that
+        // was current is that with every width.
+        for (part, recorded) in &mut record.loaded_builds {
+            if planned.digests().get(part) == Some(&*recorded)
+                && let Some(digest) = learned.get(part)
+            {
+                *recorded = *digest;
+            }
+        }
         &learned
     } else {
         planned.digests()
