@@ -462,6 +462,7 @@ mod tests {
                 com_object_refs: None,
                 allocators: None,
             },
+            sub_module_defs: None,
             dynamic: None,
         };
 

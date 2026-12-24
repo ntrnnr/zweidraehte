@@ -23,7 +23,7 @@ use std::collections::HashMap;
 
 use crate::schema::{
     ApplicationProgram, Channel, ChannelIndependentItem, ChannelItem, Choose, DynamicItem, Knx, ModuleDef,
-    ModuleDefDynamicItem, ParameterBlock, ParameterBlockItem, ParameterItem, WhenItem,
+    ModuleDefDynamicItem, ModuleDefs, ParameterBlock, ParameterBlockItem, ParameterItem, WhenItem,
 };
 
 /// All of a document's translations, indexed for application.
@@ -168,9 +168,7 @@ impl Applier<'_> {
         // vocabulary as the application. In particular, real MDT products put
         // translated table headers inside repeated page modules.
         if let Some(module_defs) = &mut program.module_defs {
-            for module_def in &mut module_defs.module_defs {
-                self.module_def(module_def);
-            }
+            self.module_defs(module_defs);
         }
 
         // Dynamic: channel, block, separator and rename titles.
@@ -269,6 +267,16 @@ impl Applier<'_> {
             | ParameterBlockItem::Button(_)
             | ParameterBlockItem::Assign(_) => {}
             ParameterBlockItem::Repeat(repeat) => self.repeat(repeat),
+        }
+    }
+
+    fn module_defs(&mut self, module_defs: &mut ModuleDefs) {
+        for module_def in &mut module_defs.module_defs {
+            self.module_def(module_def);
+
+            if let Some(inner) = &mut module_def.sub_module_defs {
+                self.module_defs(inner);
+            }
         }
     }
 

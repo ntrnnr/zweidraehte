@@ -16,12 +16,13 @@ use crate::runtime::configuration::{
     EffectiveFlagSources, ParameterDescription, ProductConfiguration, effective_com_objects,
 };
 use crate::runtime::model::{
-    Condition, DynamicVisitor, ExpandedModule, ModuleArgValue, ParameterValue, VisitorModuleContext, walk_dynamic,
+    Condition, ConditionEvaluator, DynamicVisitor, ExpandedModule, ModuleArgValue, ParameterValue,
+    VisitorModuleContext, walk_dynamic,
 };
 use crate::schema::{
     Channel, ChannelIndependentBlock, ChannelIndependentItem, ChannelItem, Choose, DynamicSection, Module, ModuleDef,
     ModuleDefDynamicItem, ParameterBlock, ParameterBlockItem, ParameterRefRef, ParameterSeparator, ParameterTypeDef,
-    WhenItem,
+    Repeat, RepeatItem, WhenItem,
 };
 
 /// One visible navigation entry, including children regardless of UI expansion.
@@ -850,28 +851,31 @@ impl<'device> FormPresentation<'device> {
         }
     }
 
-    fn add_inline_module(&mut self, instance_id: &str, module_def_id: &str) {
-        if self.device.get_module_def(module_def_id).is_some_and(module_definition_is_inline) {
-            self.build_module_content(instance_id);
+    /// Add what the instances of `prototype` in `outer`, or in the program,
+    /// have to show within the current page.
+    fn add_inline_modules(&mut self, prototype: &Module, outer: Option<&ExpandedModule>) {
+        if !self.device.get_module_def(&prototype.ref_id).is_some_and(module_definition_is_inline) {
+            return;
+        }
+
+        let outer = outer.map(|outer| outer.instance_id.as_str());
+        for module in self.device.module_instances(outer, prototype) {
+            self.build_module_content(&module.id);
         }
     }
 
-    fn add_inline_repeat_modules(&mut self, repeat_id: &str) {
-        // Cloning the stable identities releases the immutable device borrow
-        // before content construction mutates the view.
-        let mut instances = self
-            .device
-            .all_expanded_modules()
-            .filter(|expanded| expanded.repeat_id.as_deref() == Some(repeat_id))
-            .filter(|expanded| {
-                self.device.get_module_def(&expanded.module_def_id).is_some_and(module_definition_is_inline)
-            })
-            .map(|expanded| (expanded.instance_id.clone(), expanded.module_def_id.clone()))
-            .collect::<Vec<_>>();
-        instances.sort();
-
-        for (instance_id, module_def_id) in instances {
-            self.add_inline_module(&instance_id, &module_def_id);
+    /// The same for what is in a repeat. The rounds are in the instances, so
+    /// its items are gone through once.
+    fn add_repeat_items(&mut self, repeat: &Repeat, outer: Option<&ExpandedModule>) {
+        for item in &repeat.items {
+            match item {
+                RepeatItem::Module(module) => self.add_inline_modules(module, outer),
+                RepeatItem::Repeat(nested) => self.add_repeat_items(nested, outer),
+                RepeatItem::Choose(choose) => match outer {
+                    Some(outer) => self.add_module_choose_items(choose, outer),
+                    None => self.add_choose_items(choose),
+                },
+            }
         }
     }
 
@@ -921,10 +925,10 @@ impl<'device> FormPresentation<'device> {
                     self.content_items.push(ContentItem::Separator { text, ui_hint: sep.ui_hint.clone() });
                 }
                 ParameterBlockItem::Module(module) => {
-                    self.add_inline_module(&module.id, &module.ref_id);
+                    self.add_inline_modules(module, Some(expanded));
                 }
                 ParameterBlockItem::Repeat(repeat) => {
-                    self.add_inline_repeat_modules(&repeat.id);
+                    self.add_repeat_items(repeat, Some(expanded));
                 }
                 ParameterBlockItem::Button(_) => {
                     // Buttons are ETS UI elements, not displayed in TUI
@@ -1022,8 +1026,8 @@ impl<'device> FormPresentation<'device> {
                 WhenItem::Assign(_) => {}
                 // Modules cannot nest channels.
                 WhenItem::Channel(_) => {}
-                WhenItem::Module(module) => self.add_inline_module(&module.id, &module.ref_id),
-                WhenItem::Repeat(repeat) => self.add_inline_repeat_modules(&repeat.id),
+                WhenItem::Module(module) => self.add_inline_modules(module, Some(expanded)),
+                WhenItem::Repeat(repeat) => self.add_repeat_items(repeat, Some(expanded)),
             }
         }
     }
@@ -1557,10 +1561,10 @@ impl<'device> FormPresentation<'device> {
                     // Skip comm objects in parameters view
                 }
                 ParameterBlockItem::Module(module) => {
-                    self.add_inline_module(&module.id, &module.ref_id);
+                    self.add_inline_modules(module, None);
                 }
                 ParameterBlockItem::Repeat(repeat) => {
-                    self.add_inline_repeat_modules(&repeat.id);
+                    self.add_repeat_items(repeat, None);
                 }
                 ParameterBlockItem::Button(_) => {
                     // Buttons are ETS UI elements, not displayed in TUI
@@ -1633,8 +1637,8 @@ impl<'device> FormPresentation<'device> {
                 // Channels inside whens exist only at Dynamic level;
                 // page content is built per block, never through them.
                 WhenItem::Channel(_) => {}
-                WhenItem::Module(module) => self.add_inline_module(&module.id, &module.ref_id),
-                WhenItem::Repeat(repeat) => self.add_inline_repeat_modules(&repeat.id),
+                WhenItem::Module(module) => self.add_inline_modules(module, None),
+                WhenItem::Repeat(repeat) => self.add_repeat_items(repeat, None),
                 WhenItem::ComObjectRefRef(_) | WhenItem::Assign(_) => {
                     // Skip comm objects and assignments in parameters view.
                 }

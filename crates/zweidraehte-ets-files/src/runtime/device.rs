@@ -35,6 +35,8 @@
 //! ```
 
 use std::collections::{HashMap, HashSet};
+use std::iter;
+use std::mem;
 use std::sync::Arc;
 
 use super::configuration::{
@@ -53,10 +55,11 @@ use crate::runtime::model::{
     Condition, ExpandedModule, GroupAddressBinding, ModuleArgValue, ParameterInfo, ParameterValue,
 };
 use crate::schema::{
-    Allocator, ApplicationProgram, Assign, CalculationParameterRef, Channel, ChannelIndependentBlock,
+    Allocators, ApplicationProgram, Assign, CalculationParameterRef, Channel, ChannelIndependentBlock,
     ChannelIndependentItem, ChannelItem, Choose, ComObject, ComObjectRef, DynamicItem, DynamicSection, Module,
-    ModuleArg, ModuleDef, ModuleDefDynamicItem, ParameterBlock, ParameterBlockItem, ParameterCalculation, ParameterRef,
-    ParameterType, ParameterTypeDef, ParameterValidation, Repeat, RepeatItem, WhenItem,
+    ModuleArg, ModuleDef, ModuleDefDynamic, ModuleDefDynamicItem, ModuleDefs, ParameterBlock, ParameterBlockItem,
+    ParameterCalculation, ParameterRef, ParameterType, ParameterTypeDef, ParameterValidation, Repeat, RepeatItem,
+    WhenItem,
 };
 
 /// Parameter values keyed by parameter or parameter-reference ID.
@@ -244,13 +247,26 @@ impl DeviceDefinition {
     }
 }
 
-/// Context for processing a module's dynamic section.
-#[derive(Clone)]
-pub struct ModuleContext {
-    /// The module instance ID
-    pub instance_id: String,
-    /// The module definition
-    pub module_def: ModuleDef,
+/// The module instance whose dynamic section is processed, and the ones that it
+/// is in: a module inside another one can refer to the parameters of both.
+#[derive(Clone, Copy)]
+struct ModuleContext<'a> {
+    instance_id: &'a str,
+    module_def: &'a ModuleDef,
+    outer: Option<&'a ModuleContext<'a>>,
+}
+
+impl<'a> ModuleContext<'a> {
+    /// This instance, then the one that it is in, and so on.
+    fn outwards(&'a self) -> impl Iterator<Item = &'a ModuleContext<'a>> {
+        iter::successors(Some(self), |scope| scope.outer)
+    }
+
+    /// The innermost instance whose definition has the parameter reference
+    /// `ref_id`; `None` for one of the program.
+    fn owner_of(&'a self, ref_id: &str) -> Option<&'a ModuleContext<'a>> {
+        self.outwards().find(|scope| scope.module_def.has_parameter_ref(ref_id))
+    }
 }
 
 /// One visible communication object from a concrete module instance.
@@ -990,6 +1006,15 @@ impl Device {
         self.expanded_modules.get(instance_id)
     }
 
+    /// The current instances of the authored `Module` `prototype_id` within the
+    /// instance `outer`, or within the program, in no particular order.
+    fn instances_of(&self, outer: Option<&str>, prototype_id: &str) -> Vec<&ExpandedModule> {
+        self.expanded_modules
+            .values()
+            .filter(|module| module.outer.as_deref() == outer && module.prototype_id == prototype_id)
+            .collect()
+    }
+
     /// Get a module definition by ID.
     pub fn get_module_def(&self, def_id: &str) -> Option<&ModuleDef> {
         self.definition.module_defs.get(def_id)
@@ -1420,27 +1445,20 @@ impl Device {
     /// Rebuild the active module instance roster with `derived` root values
     /// taking precedence, as they do during traversal, and give new instances
     /// their initial values. Returns an expansion error.
-    // TODO: derived module-local values do not feed nested module expansion
-    // yet; no catalog product needs it.
-    fn expand_modules(&mut self, derived: &HashMap<String, ParameterValue>) -> Option<String> {
-        let (expanded_modules, expansion_error) = expand_active_modules(
-            &self.definition.program,
-            &self.definition.module_defs,
-            &self.definition.param_refs,
-            &self.param_values,
-            &self.param_ref_values,
-            derived,
-            &self.touched_params,
-            &self.touched_param_refs,
-        );
+    fn expand_modules(&mut self, derived: &ParameterValues, derived_module: &ParameterValues) -> Option<String> {
+        let values = SelectorValues {
+            param_refs: &self.definition.param_refs,
+            param_values: &self.param_values,
+            param_ref_values: &self.param_ref_values,
+            derived_param_ref_values: derived,
+            derived_module_param_values: derived_module,
+            touched_params: &self.touched_params,
+            touched_param_refs: &self.touched_param_refs,
+            touched_module_params: &self.touched_module_params,
+        };
+        let (expanded_modules, expansion_error) =
+            expand_active_modules(&self.definition, values, &mut self.module_param_values);
         self.expanded_modules = expanded_modules;
-        initialize_module_param_values(
-            &mut self.module_param_values,
-            &self.expanded_modules,
-            &self.definition.module_defs,
-            &self.definition.module_parameters,
-            &self.definition.param_types,
-        );
 
         expansion_error
     }
@@ -1452,7 +1470,7 @@ impl Device {
         // but retain values of temporarily inactive instances so reducing and
         // restoring a count does not discard the user's edits.
         let no_derived_values = HashMap::new();
-        let expansion_error = self.expand_modules(&no_derived_values);
+        let expansion_error = self.expand_modules(&no_derived_values, &no_derived_values);
 
         self.visible_param_refs.clear();
         self.active_param_refs.clear();
@@ -1489,7 +1507,7 @@ impl Device {
         // user-visible set. Derived values participate in the same fixpoint:
         // an `Assign` can feed a later choose or parameter calculation.
         let mut open_selectors = HashSet::new();
-        let mut expanded_with = no_derived_values;
+        let mut expanded_with = (HashMap::new(), HashMap::new());
 
         // The cap must cover the deepest selector chain: converted BCU2
         // programs alternate block-header refs and nested selectors up to
@@ -1500,10 +1518,11 @@ impl Device {
             // root assignments do for the function-block instances of
             // M-0004_A-A01A. Traversal already honours derived selectors, so
             // the instance roster must follow them before the module's own
-            // assignments are qualified.
-            if self.derived_param_ref_values != expanded_with {
-                expanded_with = self.derived_param_ref_values.clone();
-                if let Some(error) = self.expand_modules(&expanded_with) {
+            // assignments are qualified. What a module assigns to itself does
+            // the same for the modules inside it.
+            if self.derived_param_ref_values != expanded_with.0 || self.derived_module_param_values != expanded_with.1 {
+                expanded_with = (self.derived_param_ref_values.clone(), self.derived_module_param_values.clone());
+                if let Some(error) = self.expand_modules(&expanded_with.0, &expanded_with.1) {
                     self.derivation_error = Some(error);
                     break;
                 }
@@ -1528,17 +1547,19 @@ impl Device {
                 let mut renames = HashMap::new();
                 let mut assignments = Vec::new();
                 let ctx = VisibilityReadCtx {
-                    param_refs: &self.definition.param_refs,
-                    param_values: &self.param_values,
-                    param_ref_values: &self.param_ref_values,
+                    values: SelectorValues {
+                        param_refs: &self.definition.param_refs,
+                        param_values: &self.param_values,
+                        param_ref_values: &self.param_ref_values,
+                        derived_param_ref_values: &self.derived_param_ref_values,
+                        derived_module_param_values: &self.derived_module_param_values,
+                        touched_params: &self.touched_params,
+                        touched_param_refs: &self.touched_param_refs,
+                        touched_module_params: &self.touched_module_params,
+                    },
                     module_param_values: &self.module_param_values,
-                    derived_param_ref_values: &self.derived_param_ref_values,
-                    derived_module_param_values: &self.derived_module_param_values,
-                    touched_params: &self.touched_params,
-                    touched_param_refs: &self.touched_param_refs,
-                    touched_module_params: &self.touched_module_params,
                     module_defs: &self.definition.module_defs,
-                    expanded_modules: &self.expanded_modules,
+                    instances: index_instances(&self.expanded_modules),
                 };
                 let mut output = VisibilityOutput {
                     active_params: &mut next_active_param_refs,
@@ -1717,23 +1738,21 @@ impl Device {
             })
         };
 
-        // Module IDs differ from root IDs, so a module definition's own
-        // references can only match through an instance; a root reference
-        // can be named by any calculation, including a module's.
-        if let Some((instance, ref_id)) = id.split_once("::") {
-            return self
-                .expanded_modules
-                .get(instance)
-                .and_then(|module| self.definition.module_defs.get(&module.module_def_id))
-                .is_some_and(|module_def| mentions(module_def.static_section.parameter_calculations.as_ref(), ref_id));
-        }
+        // References have IDs of their own in the whole program, and a module
+        // can calculate with those of the module or the program around it. So
+        // the one in question is looked for in every calculation.
+        let ref_id = match id.split_once("::") {
+            Some((instance, _)) if !self.expanded_modules.contains_key(instance) => return false,
+            Some((_, ref_id)) => ref_id,
+            None => id,
+        };
 
-        mentions(self.definition.program.static_section.parameter_calculations.as_ref(), id)
+        mentions(self.definition.program.static_section.parameter_calculations.as_ref(), ref_id)
             || self
                 .definition
                 .module_defs
                 .values()
-                .any(|module_def| mentions(module_def.static_section.parameter_calculations.as_ref(), id))
+                .any(|module_def| mentions(module_def.static_section.parameter_calculations.as_ref(), ref_id))
     }
 
     /// Edited values of references which are active but not shown, as
@@ -1782,17 +1801,10 @@ impl Device {
 
     /// The `ParameterRef` behind a scoped calculation or validation reference.
     fn scoped_parameter_ref(&self, scope: Option<&str>, ref_id: &str) -> Option<&ParameterRef> {
-        if let Some(module) = scope.and_then(|instance| self.expanded_modules.get(instance))
-            && let Some(reference) = self
-                .definition
-                .module_defs
-                .get(&module.module_def_id)
-                .and_then(|module_def| module_def.static_section.parameter_refs.as_ref())
-                .and_then(|references| references.refs.iter().find(|reference| reference.id == ref_id))
-        {
-            return Some(reference);
+        match self.parameter_ref_owner(scope, ref_id) {
+            Some((_, reference)) => Some(reference),
+            None => self.definition.param_refs.get(ref_id),
         }
-        self.definition.param_refs.get(ref_id)
     }
 
     fn script_binding(
@@ -1962,23 +1974,31 @@ impl Device {
         }
     }
 
-    /// A module's dynamic program may refer both to parameters declared by
-    /// that module and to application-wide parameters. Qualify only references
-    /// actually owned by the module definition; otherwise the invented
+    /// The innermost instance, from `module_instance` outwards, whose
+    /// definition has the reference `ref_id`. `None` for one of the program.
+    fn parameter_ref_owner(
+        &self,
+        module_instance: Option<&str>,
+        ref_id: &str,
+    ) -> Option<(&ExpandedModule, &ParameterRef)> {
+        let instance = |id: Option<&str>| self.expanded_modules.get(id?);
+
+        iter::successors(instance(module_instance), |module| instance(module.outer.as_deref())).find_map(|module| {
+            let module_def = self.definition.module_defs.get(&module.module_def_id)?;
+
+            Some((module, module_def.parameter_ref(ref_id)?))
+        })
+    }
+
+    /// A module's dynamic program may refer to parameters declared by that
+    /// module, by the ones that it is in, and by the application. Qualify only references
+    /// that a module definition has; otherwise the invented
     /// `instance::root-ref` ID can neither be read nor persisted.
     fn qualify_parameter_ref(&self, module_instance: Option<&str>, ref_id: &str) -> String {
-        let Some(instance_id) = module_instance else { return ref_id.to_string() };
-        let Some(expanded) = self.expanded_modules.get(instance_id) else { return ref_id.to_string() };
-        let Some(module_def) = self.definition.module_defs.get(&expanded.module_def_id) else {
-            return ref_id.to_string();
-        };
-        let owns_reference = module_def
-            .static_section
-            .parameter_refs
-            .as_ref()
-            .is_some_and(|references| references.refs.iter().any(|reference| reference.id == ref_id));
-
-        if owns_reference { format!("{instance_id}::{ref_id}") } else { ref_id.to_string() }
+        match self.parameter_ref_owner(module_instance, ref_id) {
+            Some((owner, _)) => format!("{}::{ref_id}", owner.instance_id),
+            None => ref_id.to_string(),
+        }
     }
 
     fn derivation_value<'a>(
@@ -2081,11 +2101,8 @@ impl crate::runtime::model::ConditionEvaluator for Device {
         module_ctx: Option<&crate::runtime::model::VisitorModuleContext>,
     ) -> Option<i64> {
         // If module context is provided, first try module parameter lookup
-        if let Some(ctx) = module_ctx
-            && let Some(param_refs) = &ctx.module_def.static_section.parameter_refs
-            && let Some(param_ref) = param_refs.refs.iter().find(|pr| pr.id == param_ref_id)
-        {
-            let composite_id = format!("{}::{}", ctx.instance_id, param_ref.id);
+        if let Some(owner) = module_ctx.and_then(|scope| scope.owner_of(param_ref_id)) {
+            let composite_id = format!("{}::{param_ref_id}", owner.instance_id);
             if let Some(value) = self.get_module_parameter_value_by_composite_id(&composite_id) {
                 return match value {
                     ParameterValue::Integer(v) => Some(*v),
@@ -2099,17 +2116,11 @@ impl crate::runtime::model::ConditionEvaluator for Device {
         Device::get_selector_value(self, param_ref_id)
     }
 
-    fn repeat_modules(&self, repeat_id: &str, prototype_id: &str) -> Vec<Module> {
-        let mut modules = self
-            .expanded_modules
-            .values()
-            .filter(|expanded| {
-                expanded.repeat_id.as_deref() == Some(repeat_id) && expanded.prototype_id == prototype_id
-            })
-            .map(|expanded| expanded.module.clone())
-            .collect::<Vec<_>>();
-        modules.sort_by(|left, right| left.id.cmp(&right.id));
-        modules
+    fn module_instances(&self, outer: Option<&str>, prototype: &Module) -> Vec<Module> {
+        let mut modules = self.instances_of(outer, &prototype.id);
+        modules.sort_by(|left, right| left.rounds.cmp(&right.rounds));
+
+        modules.into_iter().map(|expanded| expanded.module.clone()).collect()
     }
 }
 
@@ -2123,17 +2134,40 @@ impl crate::runtime::model::ConditionEvaluator for Device {
 /// `program.dynamic` (read) and the `visible_*` sets (write) are independent
 /// fields, removing the need to clone the entire `DynamicSection`.
 struct VisibilityReadCtx<'a> {
+    values: SelectorValues<'a>,
+    module_param_values: &'a ParameterValues,
+    module_defs: &'a HashMap<String, ModuleDef>,
+    instances: InstanceIndex<'a>,
+}
+
+/// The instances of every authored `Module`: by the instance that it is in, and
+/// by its own ID, in the order of the rounds that made them.
+type InstanceIndex<'a> = HashMap<(Option<&'a str>, &'a str), Vec<&'a ExpandedModule>>;
+
+fn index_instances(expanded: &HashMap<String, ExpandedModule>) -> InstanceIndex<'_> {
+    let mut index: InstanceIndex<'_> = HashMap::new();
+    for module in expanded.values() {
+        index.entry((module.outer.as_deref(), module.prototype_id.as_str())).or_default().push(module);
+    }
+    for modules in index.values_mut() {
+        modules.sort_by(|left, right| left.rounds.cmp(&right.rounds));
+    }
+
+    index
+}
+
+/// What the selectors of choices and the counts of repeats read, without the
+/// values of modules: those are written while modules are expanded.
+#[derive(Clone, Copy)]
+struct SelectorValues<'a> {
     param_refs: &'a HashMap<String, ParameterRef>,
-    param_values: &'a HashMap<String, ParameterValue>,
-    param_ref_values: &'a HashMap<String, ParameterValue>,
-    module_param_values: &'a HashMap<String, ParameterValue>,
-    derived_param_ref_values: &'a HashMap<String, ParameterValue>,
-    derived_module_param_values: &'a HashMap<String, ParameterValue>,
+    param_values: &'a ParameterValues,
+    param_ref_values: &'a ParameterValues,
+    derived_param_ref_values: &'a ParameterValues,
+    derived_module_param_values: &'a ParameterValues,
     touched_params: &'a HashSet<String>,
     touched_param_refs: &'a HashSet<String>,
     touched_module_params: &'a HashMap<String, bool>,
-    module_defs: &'a HashMap<String, ModuleDef>,
-    expanded_modules: &'a HashMap<String, ExpandedModule>,
 }
 
 /// Mutable products of one visibility fixpoint iteration.
@@ -2158,24 +2192,15 @@ struct ActiveAssignment {
     assignment: Assign,
 }
 
-fn scoped_parameter_ref(ref_id: &str, module_ctx: Option<&ModuleContext>) -> String {
+fn scoped_parameter_ref(ref_id: &str, module_ctx: Option<&ModuleContext<'_>>) -> String {
     module_ctx
-        .filter(|module_ctx| module_owns_parameter_ref(module_ctx, ref_id))
-        .map_or_else(|| ref_id.to_string(), |module_ctx| format!("{}::{ref_id}", module_ctx.instance_id))
-}
-
-fn module_owns_parameter_ref(module_ctx: &ModuleContext, ref_id: &str) -> bool {
-    module_ctx
-        .module_def
-        .static_section
-        .parameter_refs
-        .as_ref()
-        .is_some_and(|references| references.refs.iter().any(|reference| reference.id == ref_id))
+        .and_then(|module_ctx| module_ctx.owner_of(ref_id))
+        .map_or_else(|| ref_id.to_string(), |owner| format!("{}::{ref_id}", owner.instance_id))
 }
 
 fn mark_parameter_ref(
     ref_id: &str,
-    module_ctx: Option<&ModuleContext>,
+    module_ctx: Option<&ModuleContext<'_>>,
     parameters_visible: bool,
     output: &mut VisibilityOutput<'_>,
 ) {
@@ -2185,14 +2210,14 @@ fn mark_parameter_ref(
         return;
     }
 
-    if let Some(module_ctx) = module_ctx.filter(|module_ctx| module_owns_parameter_ref(module_ctx, ref_id)) {
-        output.module_params.insert(format!("{}::{ref_id}", module_ctx.instance_id));
+    if let Some(owner) = module_ctx.and_then(|module_ctx| module_ctx.owner_of(ref_id)) {
+        output.module_params.insert(format!("{}::{ref_id}", owner.instance_id));
     } else {
         output.visible_params.insert(ref_id.to_string());
     }
 }
 
-fn mark_com_object_ref(ref_id: &str, module_ctx: Option<&ModuleContext>, output: &mut VisibilityOutput<'_>) {
+fn mark_com_object_ref(ref_id: &str, module_ctx: Option<&ModuleContext<'_>>, output: &mut VisibilityOutput<'_>) {
     if let Some(module_ctx) = module_ctx {
         output.module_objects.insert(format!("{}::{ref_id}", module_ctx.instance_id));
     } else {
@@ -2200,32 +2225,30 @@ fn mark_com_object_ref(ref_id: &str, module_ctx: Option<&ModuleContext>, output:
     }
 }
 
-impl VisibilityReadCtx<'_> {
-    fn selector_value(&self, param_ref_id: &str, module_ctx: Option<&ModuleContext>) -> Option<i64> {
-        if let Some(ctx) = module_ctx
-            && let Some(param_refs) = &ctx.module_def.static_section.parameter_refs
-            && let Some(param_ref) = param_refs.refs.iter().find(|pr| pr.id == param_ref_id)
+impl SelectorValues<'_> {
+    fn integer(
+        &self,
+        param_ref_id: &str,
+        module_ctx: Option<&ModuleContext<'_>>,
+        module_param_values: &ParameterValues,
+    ) -> Option<i64> {
+        if let Some(owner) = module_ctx.and_then(|module_ctx| module_ctx.owner_of(param_ref_id))
+            && let Some(param_ref) = owner.module_def.parameter_ref(param_ref_id)
         {
-            let ref_composite_id = format!("{}::{}", ctx.instance_id, param_ref.id);
-            let base_composite_id = format!("{}::{}", ctx.instance_id, param_ref.ref_id);
+            let ref_composite_id = format!("{}::{}", owner.instance_id, param_ref.id);
+            let base_composite_id = format!("{}::{}", owner.instance_id, param_ref.ref_id);
 
             let value = if let Some(value) = self.derived_module_param_values.get(&ref_composite_id) {
                 Some(value)
             } else if self.touched_module_params.contains_key(&ref_composite_id) {
-                self.module_param_values.get(&ref_composite_id)
+                module_param_values.get(&ref_composite_id)
             } else if self.touched_module_params.contains_key(&base_composite_id) {
-                self.module_param_values.get(&base_composite_id)
+                module_param_values.get(&base_composite_id)
             } else {
-                self.module_param_values
-                    .get(&ref_composite_id)
-                    .or_else(|| self.module_param_values.get(&base_composite_id))
+                module_param_values.get(&ref_composite_id).or_else(|| module_param_values.get(&base_composite_id))
             };
             if let Some(value) = value {
-                return match value {
-                    ParameterValue::Integer(v) => Some(*v),
-                    ParameterValue::Float(v) => Some(*v as i64),
-                    _ => None,
-                };
+                return selector_integer(value);
             }
         }
 
@@ -2239,11 +2262,15 @@ impl VisibilityReadCtx<'_> {
             self.param_values.get(&param_ref.ref_id)?
         };
 
-        match value {
-            ParameterValue::Integer(v) => Some(*v),
-            ParameterValue::Float(v) => Some(*v as i64),
-            _ => None,
-        }
+        selector_integer(value)
+    }
+}
+
+fn selector_integer(value: &ParameterValue) -> Option<i64> {
+    match value {
+        ParameterValue::Integer(value) => Some(*value),
+        ParameterValue::Float(value) => Some(*value as i64),
+        ParameterValue::Text(_) | ParameterValue::Bytes(_) => None,
     }
 }
 
@@ -2256,28 +2283,7 @@ fn traverse_dynamic_section(
     for item in &dynamic.items {
         match item {
             DynamicItem::ChannelIndependentBlock(cib) => {
-                for item in &cib.items {
-                    match item {
-                        ChannelIndependentItem::ParameterBlock(pb) => {
-                            traverse_parameter_block(pb, None, true, ctx, output, open_selectors);
-                        }
-                        ChannelIndependentItem::ComObjectRefRef(reference) => {
-                            mark_com_object_ref(&reference.ref_id, None, output);
-                        }
-                        ChannelIndependentItem::Choose(choose) => {
-                            traverse_choose(choose, None, true, ctx, output, open_selectors);
-                        }
-                        ChannelIndependentItem::ParameterBlockRename(rename) => {
-                            output.renames.insert(rename.ref_id.clone(), rename.text.clone().unwrap_or_default());
-                        }
-                        ChannelIndependentItem::Module(module) => {
-                            traverse_module(module, true, ctx, output, open_selectors);
-                        }
-                        ChannelIndependentItem::Repeat(repeat) => {
-                            traverse_repeat(repeat, true, ctx, output, open_selectors);
-                        }
-                    }
-                }
+                traverse_channel_independent_block(cib, None, true, ctx, output, open_selectors);
             }
             DynamicItem::Channel(channel) => {
                 traverse_channel(channel, None, true, ctx, output, open_selectors);
@@ -2289,15 +2295,47 @@ fn traverse_dynamic_section(
             DynamicItem::Choose(choose) => {
                 traverse_choose(choose, None, true, ctx, output, open_selectors);
             }
-            DynamicItem::Module(module) => traverse_module(module, true, ctx, output, open_selectors),
-            DynamicItem::Repeat(repeat) => traverse_repeat(repeat, true, ctx, output, open_selectors),
+            DynamicItem::Module(module) => traverse_module(module, None, true, ctx, output, open_selectors),
+            DynamicItem::Repeat(repeat) => traverse_repeat(repeat, None, true, ctx, output, open_selectors),
+        }
+    }
+}
+
+fn traverse_channel_independent_block(
+    cib: &ChannelIndependentBlock,
+    module_ctx: Option<&ModuleContext<'_>>,
+    parameters_visible: bool,
+    ctx: &VisibilityReadCtx<'_>,
+    output: &mut VisibilityOutput<'_>,
+    open_selectors: &HashSet<String>,
+) {
+    for item in &cib.items {
+        match item {
+            ChannelIndependentItem::ParameterBlock(pb) => {
+                traverse_parameter_block(pb, module_ctx, parameters_visible, ctx, output, open_selectors);
+            }
+            ChannelIndependentItem::ComObjectRefRef(reference) => {
+                mark_com_object_ref(&reference.ref_id, module_ctx, output);
+            }
+            ChannelIndependentItem::Choose(choose) => {
+                traverse_choose(choose, module_ctx, parameters_visible, ctx, output, open_selectors);
+            }
+            ChannelIndependentItem::ParameterBlockRename(rename) => {
+                output.renames.insert(rename.ref_id.clone(), rename.text.clone().unwrap_or_default());
+            }
+            ChannelIndependentItem::Module(module) => {
+                traverse_module(module, module_ctx, parameters_visible, ctx, output, open_selectors);
+            }
+            ChannelIndependentItem::Repeat(repeat) => {
+                traverse_repeat(repeat, module_ctx, parameters_visible, ctx, output, open_selectors);
+            }
         }
     }
 }
 
 fn traverse_channel(
     channel: &Channel,
-    module_ctx: Option<&ModuleContext>,
+    module_ctx: Option<&ModuleContext<'_>>,
     parameters_visible: bool,
     ctx: &VisibilityReadCtx<'_>,
     output: &mut VisibilityOutput<'_>,
@@ -2315,10 +2353,10 @@ fn traverse_channel(
                 traverse_choose(choose, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             ChannelItem::Module(module) => {
-                traverse_module(module, parameters_visible, ctx, output, open_selectors);
+                traverse_module(module, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             ChannelItem::Repeat(repeat) => {
-                traverse_repeat(repeat, parameters_visible, ctx, output, open_selectors);
+                traverse_repeat(repeat, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             ChannelItem::ParameterBlockRename(rename) => {
                 output.renames.insert(rename.ref_id.clone(), rename.text.clone().unwrap_or_default());
@@ -2329,7 +2367,7 @@ fn traverse_channel(
 
 fn traverse_parameter_block(
     pb: &ParameterBlock,
-    module_ctx: Option<&ModuleContext>,
+    module_ctx: Option<&ModuleContext<'_>>,
     parameters_visible: bool,
     ctx: &VisibilityReadCtx<'_>,
     output: &mut VisibilityOutput<'_>,
@@ -2365,10 +2403,10 @@ fn traverse_parameter_block(
                 traverse_choose(choose, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             ParameterBlockItem::Module(module) => {
-                traverse_module(module, parameters_visible, ctx, output, open_selectors);
+                traverse_module(module, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             ParameterBlockItem::Repeat(repeat) => {
-                traverse_repeat(repeat, parameters_visible, ctx, output, open_selectors);
+                traverse_repeat(repeat, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             ParameterBlockItem::ParameterBlockRename(rename) => {
                 output.renames.insert(rename.ref_id.clone(), rename.text.clone().unwrap_or_default());
@@ -2376,7 +2414,7 @@ fn traverse_parameter_block(
             // Both are active exactly while the enclosing block is reached,
             // which is the same rule that applies inside a `when` branch.
             ParameterBlockItem::Assign(assignment) => output.assignments.push(ActiveAssignment {
-                module_instance: module_ctx.map(|module_ctx| module_ctx.instance_id.clone()),
+                module_instance: module_ctx.map(|module_ctx| module_ctx.instance_id.to_owned()),
                 assignment: assignment.clone(),
             }),
             ParameterBlockItem::Channel(channel) => {
@@ -2392,7 +2430,7 @@ fn traverse_parameter_block(
 
 fn traverse_choose(
     choose: &Choose,
-    module_ctx: Option<&ModuleContext>,
+    module_ctx: Option<&ModuleContext<'_>>,
     parameters_visible: bool,
     ctx: &VisibilityReadCtx<'_>,
     output: &mut VisibilityOutput<'_>,
@@ -2409,7 +2447,7 @@ fn traverse_choose(
         return;
     }
 
-    let selector_value = ctx.selector_value(&choose.param_ref_id, module_ctx);
+    let selector_value = ctx.values.integer(&choose.param_ref_id, module_ctx, ctx.module_param_values);
 
     let mut any_matched = false;
     let mut default_items: Option<&[WhenItem]> = None;
@@ -2437,7 +2475,7 @@ fn traverse_choose(
 
 fn traverse_when_items(
     items: &[WhenItem],
-    module_ctx: Option<&ModuleContext>,
+    module_ctx: Option<&ModuleContext<'_>>,
     parameters_visible: bool,
     ctx: &VisibilityReadCtx<'_>,
     output: &mut VisibilityOutput<'_>,
@@ -2458,10 +2496,10 @@ fn traverse_when_items(
                 traverse_choose(nested_choose, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             WhenItem::Module(module) => {
-                traverse_module(module, parameters_visible, ctx, output, open_selectors);
+                traverse_module(module, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             WhenItem::Repeat(repeat) => {
-                traverse_repeat(repeat, parameters_visible, ctx, output, open_selectors);
+                traverse_repeat(repeat, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             WhenItem::ParameterBlockRename(rename) => {
                 output.renames.insert(rename.ref_id.clone(), rename.text.clone().unwrap_or_default());
@@ -2470,7 +2508,7 @@ fn traverse_when_items(
                 traverse_channel(channel, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             WhenItem::Assign(assignment) => output.assignments.push(ActiveAssignment {
-                module_instance: module_ctx.map(|module_ctx| module_ctx.instance_id.clone()),
+                module_instance: module_ctx.map(|module_ctx| module_ctx.instance_id.to_owned()),
                 assignment: assignment.clone(),
             }),
             WhenItem::ParameterSeparator(_) | WhenItem::Button(_) => {}
@@ -2480,6 +2518,7 @@ fn traverse_when_items(
 
 fn traverse_repeat(
     repeat: &Repeat,
+    module_ctx: Option<&ModuleContext<'_>>,
     parameters_visible: bool,
     ctx: &VisibilityReadCtx<'_>,
     output: &mut VisibilityOutput<'_>,
@@ -2487,95 +2526,68 @@ fn traverse_repeat(
 ) {
     for item in &repeat.items {
         match item {
-            RepeatItem::Module(prototype) => {
-                let mut modules = ctx
-                    .expanded_modules
-                    .values()
-                    .filter(|expanded| {
-                        expanded.repeat_id.as_deref() == Some(&repeat.id) && expanded.prototype_id == prototype.id
-                    })
-                    .collect::<Vec<_>>();
-                modules.sort_by(|left, right| left.instance_id.cmp(&right.instance_id));
-                for expanded in modules {
-                    traverse_module(&expanded.module, parameters_visible, ctx, output, open_selectors);
-                }
+            RepeatItem::Module(module) => {
+                traverse_module(module, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             RepeatItem::Choose(choose) => {
-                traverse_choose(choose, None, parameters_visible, ctx, output, open_selectors);
+                traverse_choose(choose, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
             RepeatItem::Repeat(nested) => {
-                traverse_repeat(nested, parameters_visible, ctx, output, open_selectors);
+                traverse_repeat(nested, module_ctx, parameters_visible, ctx, output, open_selectors);
             }
         }
     }
 }
 
+/// Traverse every instance that `prototype` has within the instance around it.
+/// So the repeats around a module need no rounds of their own here, and one in
+/// a choice inside a repeat is found like any other.
 fn traverse_module(
-    module: &Module,
+    prototype: &Module,
+    outer: Option<&ModuleContext<'_>>,
     parameters_visible: bool,
     ctx: &VisibilityReadCtx<'_>,
     output: &mut VisibilityOutput<'_>,
     open_selectors: &HashSet<String>,
 ) {
-    if parameters_visible {
-        output.modules.insert(module.id.clone());
-    }
+    let instances = ctx.instances.get(&(outer.map(|outer| outer.instance_id), prototype.id.as_str()));
 
-    if let Some(module_def) = ctx.module_defs.get(&module.ref_id)
-        && let Some(dynamic) = &module_def.dynamic
-    {
-        let module_ctx = ModuleContext { instance_id: module.id.clone(), module_def: module_def.clone() };
+    for expanded in instances.into_iter().flatten() {
+        if parameters_visible {
+            output.modules.insert(expanded.instance_id.clone());
+        }
+
+        let Some(module_def) = ctx.module_defs.get(&expanded.module_def_id) else { continue };
+        let Some(dynamic) = &module_def.dynamic else { continue };
+        let module_ctx = ModuleContext { instance_id: &expanded.instance_id, module_def, outer };
+        let module_ctx = Some(&module_ctx);
 
         for item in &dynamic.items {
             match item {
                 ModuleDefDynamicItem::ParameterBlock(pb) => {
-                    traverse_parameter_block(pb, Some(&module_ctx), parameters_visible, ctx, output, open_selectors);
+                    traverse_parameter_block(pb, module_ctx, parameters_visible, ctx, output, open_selectors);
                 }
                 ModuleDefDynamicItem::Choose(choose) => {
-                    traverse_choose(choose, Some(&module_ctx), parameters_visible, ctx, output, open_selectors);
+                    traverse_choose(choose, module_ctx, parameters_visible, ctx, output, open_selectors);
                 }
                 ModuleDefDynamicItem::ChannelIndependentBlock(cib) => {
-                    for item in &cib.items {
-                        match item {
-                            ChannelIndependentItem::ParameterBlock(pb) => traverse_parameter_block(
-                                pb,
-                                Some(&module_ctx),
-                                parameters_visible,
-                                ctx,
-                                output,
-                                open_selectors,
-                            ),
-                            ChannelIndependentItem::Choose(choose) => traverse_choose(
-                                choose,
-                                Some(&module_ctx),
-                                parameters_visible,
-                                ctx,
-                                output,
-                                open_selectors,
-                            ),
-                            ChannelIndependentItem::Module(module) => {
-                                traverse_module(module, parameters_visible, ctx, output, open_selectors);
-                            }
-                            ChannelIndependentItem::Repeat(repeat) => {
-                                traverse_repeat(repeat, parameters_visible, ctx, output, open_selectors);
-                            }
-                            ChannelIndependentItem::ComObjectRefRef(reference) => {
-                                mark_com_object_ref(&reference.ref_id, Some(&module_ctx), output);
-                            }
-                            ChannelIndependentItem::ParameterBlockRename(rename) => {
-                                output.renames.insert(rename.ref_id.clone(), rename.text.clone().unwrap_or_default());
-                            }
-                        }
-                    }
+                    traverse_channel_independent_block(
+                        cib,
+                        module_ctx,
+                        parameters_visible,
+                        ctx,
+                        output,
+                        open_selectors,
+                    );
                 }
                 ModuleDefDynamicItem::Channel(channel) => {
-                    traverse_channel(channel, Some(&module_ctx), parameters_visible, ctx, output, open_selectors);
+                    traverse_channel(channel, module_ctx, parameters_visible, ctx, output, open_selectors);
                 }
                 ModuleDefDynamicItem::Module(module) => {
-                    traverse_module(module, parameters_visible, ctx, output, open_selectors);
+                    traverse_module(module, module_ctx, parameters_visible, ctx, output, open_selectors);
                 }
                 ModuleDefDynamicItem::Repeat(repeat) => {
-                    traverse_repeat(repeat, parameters_visible, ctx, output, open_selectors);
+                    traverse_repeat(repeat, module_ctx, parameters_visible, ctx, output, open_selectors);
                 }
             }
         }
@@ -2838,8 +2850,9 @@ fn build_com_object_ref_lookup(static_section: &StaticSection) -> HashMap<String
     build_lookup(static_section.com_object_refs.as_ref().map(|cor| cor.refs.iter()), |r| r.id.clone(), |r| (*r).clone())
 }
 
+/// Every module definition by its ID, those inside other ones included.
 fn build_module_def_lookup(program: &ApplicationProgram) -> HashMap<String, ModuleDef> {
-    build_lookup(program.module_defs.as_ref().map(|md| md.module_defs.iter()), |m| m.id.clone(), |m| (*m).clone())
+    build_lookup(program.module_defs.as_ref().map(ModuleDefs::all), |m| m.id.clone(), |m| (*m).clone())
 }
 
 fn build_module_parameter_lookup(module_defs: &HashMap<String, ModuleDef>) -> HashMap<String, ParameterInfo> {
@@ -2884,61 +2897,53 @@ fn build_module_parameter_lookup(module_defs: &HashMap<String, ModuleDef>) -> Ha
     parameters
 }
 
+/// Give the parameters of one instance their initial values, except where they
+/// already have some.
 fn initialize_module_param_values(
-    values: &mut HashMap<String, ParameterValue>,
-    expanded_modules: &HashMap<String, ExpandedModule>,
-    module_defs: &HashMap<String, ModuleDef>,
+    values: &mut ParameterValues,
+    instance_id: &str,
+    module_def: &ModuleDef,
     module_parameters: &HashMap<String, ParameterInfo>,
     param_types: &HashMap<String, ParameterType>,
 ) {
-    for (instance_id, expanded) in expanded_modules {
-        if let Some(module_def) = module_defs.get(&expanded.module_def_id)
-            && let Some(params) = &module_def.static_section.parameters
-        {
-            for item in &params.items {
-                match item {
-                    ParameterItem::Parameter(p) => {
-                        let composite_id = format!("{}::{}", instance_id, p.id);
-                        let default = parse_value_for_type(param_types.get(&p.parameter_type), &p.value);
-                        values.entry(composite_id).or_insert(default);
-                    }
-                    ParameterItem::Union(u) => {
-                        // Also initialize union parameters
-                        for up in &u.parameters {
-                            let composite_id = format!("{}::{}", instance_id, up.id);
-                            let default = parse_value_for_type(param_types.get(&up.parameter_type), &up.value);
-                            values.entry(composite_id).or_insert(default);
-                        }
-                    }
-                }
+    let parameters = module_def.static_section.parameters.iter().flat_map(|parameters| &parameters.items);
+    for item in parameters {
+        let mut initialize = |id: &str, type_id: &str, default: &str| {
+            values
+                .entry(format!("{instance_id}::{id}"))
+                .or_insert_with(|| parse_value_for_type(param_types.get(type_id), default));
+        };
+        match item {
+            ParameterItem::Parameter(parameter) => {
+                initialize(&parameter.id, &parameter.parameter_type, &parameter.value);
             }
-
-            if let Some(parameter_refs) = &module_def.static_section.parameter_refs {
-                for parameter_ref in &parameter_refs.refs {
-                    let composite_id = format!("{}::{}", instance_id, parameter_ref.id);
-                    let base_composite_id = format!("{}::{}", instance_id, parameter_ref.ref_id);
-
-                    if values.contains_key(&composite_id) {
-                        continue;
-                    }
-
-                    let Some(base_value) = values.get(&base_composite_id).cloned() else { continue };
-
-                    let parameter =
-                        module_parameters.get(&format!("{}::{}", expanded.module_def_id, parameter_ref.ref_id));
-                    let parameter_type = parameter.and_then(|parameter| param_types.get(&parameter.type_id));
-
-                    let value = match parameter {
-                        Some(parameter) if overrides_parameter_default(parameter_ref, parameter) => {
-                            parse_value_for_type(parameter_type, parameter.untouched_default(Some(parameter_ref)))
-                        }
-                        _ => base_value,
-                    };
-
-                    values.insert(composite_id, value);
+            ParameterItem::Union(union) => {
+                for parameter in &union.parameters {
+                    initialize(&parameter.id, &parameter.parameter_type, &parameter.value);
                 }
             }
         }
+    }
+
+    for parameter_ref in module_def.static_section.parameter_refs.iter().flat_map(|refs| &refs.refs) {
+        let composite_id = format!("{instance_id}::{}", parameter_ref.id);
+        if values.contains_key(&composite_id) {
+            continue;
+        }
+
+        let base_composite_id = format!("{instance_id}::{}", parameter_ref.ref_id);
+        let Some(base_value) = values.get(&base_composite_id).cloned() else { continue };
+
+        let parameter = module_parameters.get(&format!("{}::{}", module_def.id, parameter_ref.ref_id));
+        let value = match parameter {
+            Some(parameter) if overrides_parameter_default(parameter_ref, parameter) => parse_value_for_type(
+                param_types.get(&parameter.type_id),
+                parameter.untouched_default(Some(parameter_ref)),
+            ),
+            _ => base_value,
+        };
+
+        values.insert(composite_id, value);
     }
 }
 
@@ -2948,105 +2953,102 @@ fn initialize_module_param_values(
 /// order. Their `maxInclusive` value is the first value after the allocated
 /// range in real Manufacturer Tool products (for example 12 arguments of
 /// size 78 span `2442..3378`), so the post-allocation cursor may equal it.
-#[allow(clippy::too_many_arguments)]
+///
+/// A module gets the initial values of its parameters as soon as it is made,
+/// because the choices in it select the modules inside it by them.
 fn expand_active_modules(
-    program: &ApplicationProgram,
-    module_defs: &HashMap<String, ModuleDef>,
-    param_refs: &HashMap<String, ParameterRef>,
-    param_values: &HashMap<String, ParameterValue>,
-    param_ref_values: &HashMap<String, ParameterValue>,
-    derived_param_ref_values: &HashMap<String, ParameterValue>,
-    touched_params: &HashSet<String>,
-    touched_param_refs: &HashSet<String>,
+    definition: &DeviceDefinition,
+    values: SelectorValues<'_>,
+    module_param_values: &mut ParameterValues,
 ) -> (HashMap<String, ExpandedModule>, Option<String>) {
-    let allocators = program
-        .static_section
-        .allocators
-        .iter()
-        .flat_map(|allocators| allocators.allocators.iter())
-        .map(|allocator| (allocator.id.clone(), allocator.clone()))
-        .collect();
     let mut expander = ModuleExpander {
-        module_defs,
-        param_refs,
-        param_values,
-        param_ref_values,
-        derived_param_ref_values,
-        touched_params,
-        touched_param_refs,
-        allocators,
+        definition,
+        values,
+        module_param_values,
         allocator_cursors: HashMap::new(),
         repeat_path: Vec::new(),
         expanded: HashMap::new(),
         error: None,
     };
-    if let Some(dynamic) = &program.dynamic {
-        expander.dynamic(dynamic, None);
+    if let Some(dynamic) = &definition.program.dynamic {
+        expander.dynamic(dynamic);
     }
     (expander.expanded, expander.error)
 }
 
 struct ModuleExpander<'a> {
-    module_defs: &'a HashMap<String, ModuleDef>,
-    param_refs: &'a HashMap<String, ParameterRef>,
-    param_values: &'a HashMap<String, ParameterValue>,
-    param_ref_values: &'a HashMap<String, ParameterValue>,
-    derived_param_ref_values: &'a HashMap<String, ParameterValue>,
-    touched_params: &'a HashSet<String>,
-    touched_param_refs: &'a HashSet<String>,
-    allocators: HashMap<String, Allocator>,
-    allocator_cursors: HashMap<String, i64>,
+    definition: &'a DeviceDefinition,
+    values: SelectorValues<'a>,
+    module_param_values: &'a mut ParameterValues,
+    /// The next free value of every allocator, by the instance whose
+    /// definition declares it (`None` for the program) and by its ID.
+    allocator_cursors: HashMap<(Option<String>, String), i64>,
+    /// The repeats around the current item, up to the enclosing instance.
     repeat_path: Vec<(String, u32)>,
     expanded: HashMap<String, ExpandedModule>,
     error: Option<String>,
 }
 
 impl ModuleExpander<'_> {
-    fn dynamic(&mut self, dynamic: &DynamicSection, repeat_id: Option<&str>) {
+    fn dynamic(&mut self, dynamic: &DynamicSection) {
         for item in &dynamic.items {
             match item {
-                DynamicItem::ChannelIndependentBlock(cib) => self.cib(cib, repeat_id),
-                DynamicItem::Channel(channel) => self.channel(channel, repeat_id),
-                DynamicItem::Choose(choose) => self.choose(choose, repeat_id),
-                DynamicItem::Module(module) => self.module(module, repeat_id),
-                DynamicItem::Repeat(repeat) => self.repeat(repeat),
+                DynamicItem::ChannelIndependentBlock(cib) => self.cib(cib, None),
+                DynamicItem::Channel(channel) => self.channel(channel, None),
+                DynamicItem::Choose(choose) => self.choose(choose, None),
+                DynamicItem::Module(module) => self.module(module, None),
+                DynamicItem::Repeat(repeat) => self.repeat(repeat, None),
             }
         }
     }
 
-    fn cib(&mut self, cib: &ChannelIndependentBlock, repeat_id: Option<&str>) {
+    fn module_dynamic(&mut self, dynamic: &ModuleDefDynamic, scope: &ModuleContext<'_>) {
+        let scope = Some(scope);
+        for item in &dynamic.items {
+            match item {
+                ModuleDefDynamicItem::ChannelIndependentBlock(cib) => self.cib(cib, scope),
+                ModuleDefDynamicItem::Channel(channel) => self.channel(channel, scope),
+                ModuleDefDynamicItem::ParameterBlock(block) => self.parameter_block(block, scope),
+                ModuleDefDynamicItem::Choose(choose) => self.choose(choose, scope),
+                ModuleDefDynamicItem::Module(module) => self.module(module, scope),
+                ModuleDefDynamicItem::Repeat(repeat) => self.repeat(repeat, scope),
+            }
+        }
+    }
+
+    fn cib(&mut self, cib: &ChannelIndependentBlock, scope: Option<&ModuleContext<'_>>) {
         for item in &cib.items {
             match item {
-                ChannelIndependentItem::ParameterBlock(block) => self.parameter_block(block, repeat_id),
-                ChannelIndependentItem::Choose(choose) => self.choose(choose, repeat_id),
-                ChannelIndependentItem::Module(module) => self.module(module, repeat_id),
-                ChannelIndependentItem::Repeat(repeat) => self.repeat(repeat),
+                ChannelIndependentItem::ParameterBlock(block) => self.parameter_block(block, scope),
+                ChannelIndependentItem::Choose(choose) => self.choose(choose, scope),
+                ChannelIndependentItem::Module(module) => self.module(module, scope),
+                ChannelIndependentItem::Repeat(repeat) => self.repeat(repeat, scope),
                 ChannelIndependentItem::ComObjectRefRef(_) | ChannelIndependentItem::ParameterBlockRename(_) => {}
             }
         }
     }
 
-    fn channel(&mut self, channel: &Channel, repeat_id: Option<&str>) {
+    fn channel(&mut self, channel: &Channel, scope: Option<&ModuleContext<'_>>) {
         for item in &channel.items {
             match item {
-                ChannelItem::ParameterBlock(block) => self.parameter_block(block, repeat_id),
-                ChannelItem::Choose(choose) => self.choose(choose, repeat_id),
-                ChannelItem::Module(module) => self.module(module, repeat_id),
-                ChannelItem::Repeat(repeat) => self.repeat(repeat),
+                ChannelItem::ParameterBlock(block) => self.parameter_block(block, scope),
+                ChannelItem::Choose(choose) => self.choose(choose, scope),
+                ChannelItem::Module(module) => self.module(module, scope),
+                ChannelItem::Repeat(repeat) => self.repeat(repeat, scope),
                 ChannelItem::ComObjectRefRef(_) | ChannelItem::ParameterBlockRename(_) => {}
             }
         }
     }
 
-    fn parameter_block(&mut self, block: &ParameterBlock, repeat_id: Option<&str>) {
+    fn parameter_block(&mut self, block: &ParameterBlock, scope: Option<&ModuleContext<'_>>) {
         for item in &block.items {
             match item {
-                ParameterBlockItem::ParameterBlock(nested) => self.parameter_block(nested, repeat_id),
-                ParameterBlockItem::Choose(choose) => self.choose(choose, repeat_id),
-                ParameterBlockItem::Module(module) => self.module(module, repeat_id),
-                ParameterBlockItem::Repeat(repeat) => self.repeat(repeat),
+                ParameterBlockItem::ParameterBlock(nested) => self.parameter_block(nested, scope),
+                ParameterBlockItem::Choose(choose) => self.choose(choose, scope),
+                ParameterBlockItem::Module(module) => self.module(module, scope),
+                ParameterBlockItem::Repeat(repeat) => self.repeat(repeat, scope),
                 // A nested channel can instantiate modules like any other.
-                ParameterBlockItem::Channel(channel) => self.channel(channel, repeat_id),
+                ParameterBlockItem::Channel(channel) => self.channel(channel, scope),
                 ParameterBlockItem::Assign(_)
                 | ParameterBlockItem::ParameterRefRef(_)
                 | ParameterBlockItem::ComObjectRefRef(_)
@@ -3059,8 +3061,8 @@ impl ModuleExpander<'_> {
         }
     }
 
-    fn choose(&mut self, choose: &Choose, repeat_id: Option<&str>) {
-        let selector = self.ref_integer(&choose.param_ref_id);
+    fn choose(&mut self, choose: &Choose, scope: Option<&ModuleContext<'_>>) {
+        let selector = self.values.integer(&choose.param_ref_id, scope, self.module_param_values);
         let mut matched = false;
         let mut default = None;
         for when in &choose.whens {
@@ -3072,23 +3074,23 @@ impl ModuleExpander<'_> {
                 .and_then(Condition::parse)
                 .is_some_and(|condition| selector.is_some_and(|value| condition.matches(value)))
             {
-                self.when_items(&when.items, repeat_id);
+                self.when_items(&when.items, scope);
                 matched = true;
             }
         }
         if !matched && let Some(items) = default {
-            self.when_items(items, repeat_id);
+            self.when_items(items, scope);
         }
     }
 
-    fn when_items(&mut self, items: &[WhenItem], repeat_id: Option<&str>) {
+    fn when_items(&mut self, items: &[WhenItem], scope: Option<&ModuleContext<'_>>) {
         for item in items {
             match item {
-                WhenItem::ParameterBlock(block) => self.parameter_block(block, repeat_id),
-                WhenItem::Choose(choose) => self.choose(choose, repeat_id),
-                WhenItem::Channel(channel) => self.channel(channel, repeat_id),
-                WhenItem::Module(module) => self.module(module, repeat_id),
-                WhenItem::Repeat(repeat) => self.repeat(repeat),
+                WhenItem::ParameterBlock(block) => self.parameter_block(block, scope),
+                WhenItem::Choose(choose) => self.choose(choose, scope),
+                WhenItem::Channel(channel) => self.channel(channel, scope),
+                WhenItem::Module(module) => self.module(module, scope),
+                WhenItem::Repeat(repeat) => self.repeat(repeat, scope),
                 WhenItem::ParameterRefRef(_)
                 | WhenItem::ComObjectRefRef(_)
                 | WhenItem::ParameterSeparator(_)
@@ -3099,66 +3101,48 @@ impl ModuleExpander<'_> {
         }
     }
 
-    fn repeat(&mut self, repeat: &Repeat) {
+    fn repeat(&mut self, repeat: &Repeat, scope: Option<&ModuleContext<'_>>) {
         let count = repeat
             .parameter_ref_id
             .as_deref()
-            .and_then(|id| self.ref_integer(id))
+            .and_then(|id| self.values.integer(id, scope, self.module_param_values))
             .and_then(|value| u32::try_from(value).ok())
             .unwrap_or(repeat.count);
         for index in 0..count {
             self.repeat_path.push((repeat.id.clone(), index));
             for item in &repeat.items {
                 match item {
-                    RepeatItem::Choose(choose) => self.choose(choose, Some(&repeat.id)),
-                    RepeatItem::Module(module) => self.module(module, Some(&repeat.id)),
-                    RepeatItem::Repeat(nested) => self.repeat(nested),
+                    RepeatItem::Choose(choose) => self.choose(choose, scope),
+                    RepeatItem::Module(module) => self.module(module, scope),
+                    RepeatItem::Repeat(nested) => self.repeat(nested, scope),
                 }
             }
             self.repeat_path.pop();
         }
     }
 
-    fn ref_integer(&self, ref_id: &str) -> Option<i64> {
-        let parameter_ref = self.param_refs.get(ref_id)?;
-        let value = if let Some(value) = self.derived_param_ref_values.get(ref_id) {
-            value
-        } else if self.touched_param_refs.contains(ref_id) || !self.touched_params.contains(&parameter_ref.ref_id) {
-            self.param_ref_values.get(ref_id)?
-        } else {
-            self.param_values.get(&parameter_ref.ref_id)?
-        };
-        match value {
-            ParameterValue::Integer(value) => Some(*value),
-            ParameterValue::Float(value) => Some(*value as i64),
-            ParameterValue::Text(_) | ParameterValue::Bytes(_) => None,
-        }
-    }
-
-    fn module(&mut self, prototype: &Module, repeat_id: Option<&str>) {
+    /// Make the instance of `prototype` for the current rounds, and then those
+    /// of the modules inside it.
+    fn module(&mut self, prototype: &Module, scope: Option<&ModuleContext<'_>>) {
         if self.error.is_some() {
             return;
         }
 
-        let Some(module_def) = self.module_defs.get(&prototype.ref_id) else {
+        let definition = self.definition;
+        let Some(module_def) = definition.module_defs.get(&prototype.ref_id) else {
             self.error = Some(format!("module {} references missing definition {}", prototype.id, prototype.ref_id));
 
             return;
         };
 
-        let mut module = prototype.clone();
+        if scope.is_some_and(|scope| scope.outwards().any(|outer| outer.module_def.id == module_def.id)) {
+            self.error = Some(format!("module {} is an instance of a definition that it is in", prototype.id));
 
-        if !self.repeat_path.is_empty() {
-            // Fixed-width indices keep instance IDs in dynamic XML order when
-            // maps need to sort them for presentation or traversal.
-            let suffix = self
-                .repeat_path
-                .iter()
-                .map(|(id, index)| format!("{id}[{:010}]", index + 1))
-                .collect::<Vec<_>>()
-                .join("/");
-            module.id = format!("{}@{}", prototype.id, suffix);
+            return;
         }
+
+        let mut module = prototype.clone();
+        module.id = instance_id(prototype, scope, &self.repeat_path);
 
         let mut numeric = HashMap::new();
         for argument in &mut module.args {
@@ -3167,7 +3151,7 @@ impl ModuleExpander<'_> {
             let resolved = if let Some(value) = *value {
                 Some(value)
             } else if let Some(allocator_id) = allocator_ref_id.as_deref() {
-                self.allocate(allocator_id, module_def, ref_id)
+                self.allocate(allocator_id, module_def, ref_id, scope)
             } else {
                 None
             };
@@ -3186,13 +3170,15 @@ impl ModuleExpander<'_> {
 
         for argument in &mut module.args {
             let ModuleArg::NumericArg { value, base_value: Some(base), .. } = argument else { continue };
-            let Some(base) = numeric.get(base) else {
+            // The base is another argument of the same module or, for one
+            // inside another module, an argument of that one.
+            let Some(base) = numeric.get(base).copied().or_else(|| self.outer_argument(base, scope)) else {
                 self.error = Some(format!("module {} references unresolved base argument {}", module.id, base));
 
                 return;
             };
 
-            *value = value.and_then(|value| value.checked_add(*base));
+            *value = value.and_then(|value| value.checked_add(base));
 
             if value.is_none() {
                 self.error = Some(format!("module {} base argument addition overflows", module.id));
@@ -3201,15 +3187,64 @@ impl ModuleExpander<'_> {
             }
         }
 
-        if let Some(expanded) = expand_module(&module, self.module_defs, repeat_id, &prototype.id) {
-            self.expanded.insert(expanded.instance_id.clone(), expanded);
-        } else {
-            self.error = Some(format!("module {} cannot expand its declared arguments", module.id));
+        let instance_id = module.id.clone();
+        self.expanded.insert(instance_id.clone(), ExpandedModule {
+            instance_id: instance_id.clone(),
+            module_def_id: module.ref_id.clone(),
+            name: module.name.clone(),
+            args: named_arguments(&module, module_def),
+            module,
+            outer: scope.map(|scope| scope.instance_id.to_owned()),
+            prototype_id: prototype.id.clone(),
+            rounds: self.repeat_path.iter().map(|(_, index)| index + 1).collect(),
+        });
+        initialize_module_param_values(
+            self.module_param_values,
+            &instance_id,
+            module_def,
+            &definition.module_parameters,
+            &definition.param_types,
+        );
+
+        // The modules inside have an instance for every one of this module, so
+        // the rounds that made this one do not count for them again.
+        if let Some(dynamic) = &module_def.dynamic {
+            let rounds = mem::take(&mut self.repeat_path);
+            self.module_dynamic(dynamic, &ModuleContext { instance_id: &instance_id, module_def, outer: scope });
+            self.repeat_path = rounds;
         }
     }
 
-    fn allocate(&mut self, allocator_id: &str, module_def: &ModuleDef, argument_id: &str) -> Option<i64> {
-        let allocator = self.allocators.get(allocator_id)?;
+    /// The numeric argument `argument_id` of the instance `scope` or of one
+    /// around it.
+    fn outer_argument(&self, argument_id: &str, scope: Option<&ModuleContext<'_>>) -> Option<i64> {
+        scope?.outwards().find_map(|outer| {
+            module_numeric_argument(self.expanded.get(outer.instance_id)?, outer.module_def, argument_id)
+        })
+    }
+
+    fn allocate(
+        &mut self,
+        allocator_id: &str,
+        module_def: &ModuleDef,
+        argument_id: &str,
+        scope: Option<&ModuleContext<'_>>,
+    ) -> Option<i64> {
+        // An allocator of a module starts over in every instance of it, one of
+        // the program is shared by all of them.
+        let declared = |allocators: &Option<Allocators>| {
+            allocators.iter().flat_map(|all| &all.allocators).find(|allocator| allocator.id == allocator_id).cloned()
+        };
+        let in_module = scope.and_then(|scope| {
+            scope.outwards().find_map(|outer| {
+                Some((Some(outer.instance_id.to_owned()), declared(&outer.module_def.static_section.allocators)?))
+            })
+        });
+        let (owner, allocator) = match in_module {
+            Some(found) => found,
+            None => (None, declared(&self.definition.program.static_section.allocators)?),
+        };
+
         let definition = module_def.arguments.as_ref()?.arguments.iter().find(|arg| arg.id == argument_id)?;
 
         let Some(width) = definition.allocates else {
@@ -3226,7 +3261,7 @@ impl ModuleExpander<'_> {
         };
 
         let alignment = i64::from(definition.alignment.unwrap_or(1)).max(1);
-        let cursor = self.allocator_cursors.entry(allocator_id.to_string()).or_insert(allocator.start);
+        let cursor = self.allocator_cursors.entry((owner, allocator_id.to_string())).or_insert(allocator.start);
         let remainder = cursor.rem_euclid(alignment);
 
         if remainder != 0 {
@@ -3255,43 +3290,53 @@ impl ModuleExpander<'_> {
     }
 }
 
-fn expand_module(
-    module: &Module,
-    module_defs: &HashMap<String, ModuleDef>,
-    repeat_id: Option<&str>,
-    prototype_id: &str,
-) -> Option<ExpandedModule> {
-    let module_def = module_defs.get(&module.ref_id)?;
-    let mut args = HashMap::new();
+/// The ID of the instance that `prototype` has in `scope` in the rounds of
+/// `repeats`. It is part of the names of parameters in projects.
+///
+/// A module inside another one continues the ID of that instance, because the
+/// definition around it can have many: `M-1_A-1_MD-8_M-15` has the instance
+/// `M-1_A-1_MD-8_M-15_SM-1_M-5` of `M-1_A-1_MD-8_SM-1_M-5` in it.
+fn instance_id(prototype: &Module, scope: Option<&ModuleContext<'_>>, repeats: &[(String, u32)]) -> String {
+    let mut id = match scope {
+        Some(outer) => {
+            let within =
+                prototype.id.strip_prefix(outer.module_def.id.as_str()).and_then(|rest| rest.strip_prefix('_'));
 
-    if let Some(def_args) = &module_def.arguments {
-        for def_arg in &def_args.arguments {
-            let argument = module.args.iter().find(|argument| match argument {
-                ModuleArg::NumericArg { ref_id, .. } | ModuleArg::TextArg { ref_id, .. } => ref_id == &def_arg.id,
-            });
-            match argument {
-                Some(ModuleArg::NumericArg { value: Some(value), .. }) => {
-                    args.insert(def_arg.name.clone(), ModuleArgValue::Numeric(*value));
-                }
-                Some(ModuleArg::TextArg { value, .. }) => {
-                    args.insert(def_arg.name.clone(), ModuleArgValue::Text(value.clone()));
-                }
-                _ => {
-                    log::warn!("Module {} is missing argument {}", module.id, def_arg.id);
-                }
+            format!("{}_{}", outer.instance_id, within.unwrap_or(&prototype.id))
+        }
+        None => prototype.id.clone(),
+    };
+
+    // Fixed-width indices keep instance IDs in dynamic XML order when maps need
+    // to sort them for presentation.
+    for (number, (repeat, index)) in repeats.iter().enumerate() {
+        let separator = if number == 0 { '@' } else { '/' };
+        id.push_str(&format!("{separator}{repeat}[{:010}]", index + 1));
+    }
+
+    id
+}
+
+/// The resolved arguments of `module`, by the names that its definition gives
+/// them.
+fn named_arguments(module: &Module, module_def: &ModuleDef) -> HashMap<String, ModuleArgValue> {
+    let mut args = HashMap::new();
+    for def_arg in module_def.arguments.iter().flat_map(|arguments| &arguments.arguments) {
+        let argument = module.args.iter().find(|argument| match argument {
+            ModuleArg::NumericArg { ref_id, .. } | ModuleArg::TextArg { ref_id, .. } => ref_id == &def_arg.id,
+        });
+        match argument {
+            Some(ModuleArg::NumericArg { value: Some(value), .. }) => {
+                args.insert(def_arg.name.clone(), ModuleArgValue::Numeric(*value));
             }
+            Some(ModuleArg::TextArg { value, .. }) => {
+                args.insert(def_arg.name.clone(), ModuleArgValue::Text(value.clone()));
+            }
+            _ => log::warn!("Module {} is missing argument {}", module.id, def_arg.id),
         }
     }
 
-    Some(ExpandedModule {
-        instance_id: module.id.clone(),
-        module_def_id: module.ref_id.clone(),
-        name: module.name.clone(),
-        args,
-        module: module.clone(),
-        repeat_id: repeat_id.map(str::to_string),
-        prototype_id: prototype_id.to_string(),
-    })
+    args
 }
 
 #[cfg(test)]
@@ -3994,6 +4039,144 @@ mod tests {
     </ApplicationProgram>
   </ApplicationPrograms></Manufacturer></ManufacturerData>
 </KNX>"#;
+
+    /// [`ALLOCATOR_REPEAT_FIXTURE`] with modules inside its modules: two while
+    /// `Level` of the module around them is 7. They allocate from that module
+    /// and count on from its arguments, and show what they have by its `Level`.
+    fn nested_module_fixture() -> String {
+        ALLOCATOR_REPEAT_FIXTURE
+            .replace(
+                r#"</ComObjectRefs>
+          </Static>
+          <Dynamic>"#,
+                r#"</ComObjectRefs>
+            <Allocators>
+              <Allocator Id="M-00FA_A-5_MD-1_L-OFF" Name="Inner offsets" Start="2" maxInclusive="4" />
+              <Allocator Id="M-00FA_A-5_MD-1_L-OBJ" Name="Inner objects" Start="1" maxInclusive="3" />
+            </Allocators>
+          </Static>
+          <SubModuleDefs><ModuleDef Id="M-00FA_A-5_MD-1_SM-1" Name="Function">
+            <Arguments>
+              <Argument Id="M-00FA_A-5_MD-1_SM-1_A-OFF" Name="ParamOffset" Allocates="1" />
+              <Argument Id="M-00FA_A-5_MD-1_SM-1_A-OBJ" Name="ObjectBase" Allocates="1" />
+            </Arguments>
+            <Static>
+              <Parameters><Parameter Id="M-00FA_A-5_MD-1_SM-1_P-1" Name="Delay" ParameterType="M-00FA_A-5_PT-N8" Text="Delay" Value="4"><Memory CodeSegment="M-00FA_A-5_AS-1" Offset="0" BitOffset="0" BaseOffset="M-00FA_A-5_MD-1_SM-1_A-OFF" /></Parameter></Parameters>
+              <ParameterRefs><ParameterRef Id="M-00FA_A-5_MD-1_SM-1_P-1_R-1" RefId="M-00FA_A-5_MD-1_SM-1_P-1" /></ParameterRefs>
+              <ComObjects><ComObject Id="M-00FA_A-5_MD-1_SM-1_O-1" Name="Status" Text="Status" Number="0" FunctionText="Status" ObjectSize="1 Bit" ReadFlag="Disabled" WriteFlag="Enabled" CommunicationFlag="Enabled" TransmitFlag="Disabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled" BaseNumber="M-00FA_A-5_MD-1_SM-1_A-OBJ" /></ComObjects>
+              <ComObjectRefs><ComObjectRef Id="M-00FA_A-5_MD-1_SM-1_O-1_R-1" RefId="M-00FA_A-5_MD-1_SM-1_O-1" /></ComObjectRefs>
+            </Static>
+            <Dynamic><Channel Id="M-00FA_A-5_MD-1_SM-1_CH-1" Name="Function" Number="1"><choose ParamRefId="M-00FA_A-5_MD-1_P-1_R-1"><when test="7">
+              <ParameterBlock Id="M-00FA_A-5_MD-1_SM-1_PB-1" Text="Function"><ParameterRefRef RefId="M-00FA_A-5_MD-1_SM-1_P-1_R-1" /></ParameterBlock>
+              <ComObjectRefRef RefId="M-00FA_A-5_MD-1_SM-1_O-1_R-1" />
+            </when></choose></Channel></Dynamic>
+          </ModuleDef></SubModuleDefs>
+          <Dynamic>"#,
+            )
+            .replace(
+                r#"              <ComObjectRefRef RefId="M-00FA_A-5_MD-1_O-1_R-1" />
+            </ParameterBlock>"#,
+                r#"              <ComObjectRefRef RefId="M-00FA_A-5_MD-1_O-1_R-1" />
+              <choose ParamRefId="M-00FA_A-5_MD-1_P-1_R-1"><when test="7"><Repeat Id="M-00FA_A-5_MD-1_X-1" Name="" Count="2">
+                <Module Id="M-00FA_A-5_MD-1_SM-1_M-3" RefId="M-00FA_A-5_MD-1_SM-1">
+                  <NumericArg RefId="M-00FA_A-5_MD-1_SM-1_A-OFF" AllocatorRefId="M-00FA_A-5_MD-1_L-OFF" BaseValue="M-00FA_A-5_MD-1_A-OFF" />
+                  <NumericArg RefId="M-00FA_A-5_MD-1_SM-1_A-OBJ" AllocatorRefId="M-00FA_A-5_MD-1_L-OBJ" BaseValue="M-00FA_A-5_MD-1_A-OBJ" />
+                </Module>
+              </Repeat></when></choose>
+            </ParameterBlock>"#,
+            )
+    }
+
+    fn numbers(device: &Device) -> Vec<u16> {
+        device.visible_module_com_objects().iter().map(|object| object.number).collect()
+    }
+
+    #[test]
+    fn modules_inside_modules_have_instances_in_every_one_of_them() {
+        let selected = SelectedProduct::from_document(
+            parse_application_program(&nested_module_fixture()).expect("the fixture parses"),
+            None,
+            None,
+        )
+        .expect("selected nested product");
+        let mut device = Device::from_product(Arc::new(selected), None, None);
+        assert_eq!(device.derivation_error(), None);
+
+        // Two pages with two functions each. The allocators of the page start
+        // over in the second one, and the arguments of the page are added.
+        assert_eq!(numbers(&device), [220, 221, 222, 230, 231, 232]);
+        let offsets = |device: &Device| {
+            let product = device.evaluate(&[]).expect("module offsets resolve").into_product();
+            let mut offsets: Vec<_> = product
+                .parameters()
+                .iter()
+                .filter(|location| location.id.contains("_SM-1_P-1"))
+                .map(|location| location.offset)
+                .collect();
+            offsets.sort_unstable();
+            offsets
+        };
+        assert_eq!(offsets(&device), [12, 13, 16, 17]);
+
+        let page = "M-00FA_A-5_MD-1_M-1@M-00FA_A-5_X-1[0000000001]";
+        let function = format!("{page}_SM-1_M-3@M-00FA_A-5_MD-1_X-1[0000000002]");
+        let delay = format!("{function}::M-00FA_A-5_MD-1_SM-1_P-1_R-1");
+        let module = device.get_expanded_module(&function).expect("the name continues that of the page");
+        assert_eq!((module.outer.as_deref(), module.rounds.as_slice()), (Some(page), [2].as_slice()));
+        assert_eq!(
+            device.get_module_parameter_value_by_composite_id(&delay),
+            Some(&ParameterValue::Integer(4)),
+            "it has its default before anything is set"
+        );
+        assert!(device.configuration_parameter_is_visible(&delay));
+
+        // The page decides by a parameter of its own which modules it has. The
+        // other page keeps its own, at the same places.
+        device.set_module_parameter_value_by_composite_id(&delay, ParameterValue::Integer(9));
+        let level = format!("{page}::M-00FA_A-5_MD-1_P-1_R-1");
+        device.set_module_parameter_value_by_composite_id(&level, ParameterValue::Integer(3));
+        assert_eq!(numbers(&device), [220, 230, 231, 232]);
+        assert_eq!(offsets(&device), [16, 17]);
+
+        device.set_module_parameter_value_by_composite_id(&level, ParameterValue::Integer(7));
+        assert_eq!(device.get_module_parameter_value_by_composite_id(&delay), Some(&ParameterValue::Integer(9)));
+
+        // A project has all of that by name.
+        let settings = crate::runtime::configuration::configuration_from_device(&device);
+        let mut restored = Device::new(device.program().clone(), None);
+        crate::runtime::configuration::apply_configuration(&mut restored, &settings).expect("the settings restore");
+        assert_eq!(restored.get_module_parameter_value_by_composite_id(&delay), Some(&ParameterValue::Integer(9)));
+    }
+
+    /// Definitions inside others survive being written, and in their place.
+    #[test]
+    fn definitions_inside_modules_are_written_again() {
+        let document = parse_application_program(&nested_module_fixture()).expect("the fixture parses");
+        let xml = crate::xml::to_string(&document).expect("the document serializes");
+        let (inner, dynamic) = (xml.find("<SubModuleDefs>"), xml.find("MD-1_PB-1"));
+        assert!(inner.is_some() && inner < dynamic, "the schema has them ahead of the dynamic part");
+
+        let again = parse_application_program(&xml).expect("what was written parses");
+        let program = again.manufacturer_data.manufacturer.application_programs.programs.first().expect("one program");
+        let all: Vec<_> =
+            program.module_defs.iter().flat_map(ModuleDefs::all).map(|definition| definition.id.as_str()).collect();
+        assert_eq!(all, ["M-00FA_A-5_MD-1", "M-00FA_A-5_MD-1_SM-1"]);
+    }
+
+    #[test]
+    fn a_module_inside_itself_is_an_error_and_not_endless() {
+        let xml = nested_module_fixture().replace(
+            r#"RefId="M-00FA_A-5_MD-1_SM-1">
+                  <NumericArg RefId="M-00FA_A-5_MD-1_SM-1_A-OFF" AllocatorRefId="M-00FA_A-5_MD-1_L-OFF" BaseValue="M-00FA_A-5_MD-1_A-OFF" />"#,
+            r#"RefId="M-00FA_A-5_MD-1">
+                  <NumericArg RefId="M-00FA_A-5_MD-1_A-OFF" Value="1" />"#,
+        );
+        let document = parse_application_program(&xml).expect("the fixture parses");
+        let program = document.manufacturer_data.manufacturer.application_programs.programs.into_iter().next();
+        let device = Device::new(program.expect("one program"), None);
+
+        assert!(device.derivation_error().is_some_and(|error| error.contains("a definition that it is in")));
+    }
 
     /// A root `Assign` opens the choose around a module instance, as in
     /// M-0004_A-A01A-21; the instance's own assignment then reads a sibling.

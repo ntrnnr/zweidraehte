@@ -133,6 +133,7 @@ fn module_product(controls: Vec<LoadControl>) -> ProductData {
                 id: "channel".into(),
                 name: "Channel".into(),
                 internal_description: None,
+                sub_module_defs: None,
                 dynamic: None,
                 arguments: Some(ModuleDefArguments {
                     arguments: ["Index", "Occurrence", "Element"]

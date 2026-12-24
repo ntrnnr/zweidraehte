@@ -18,7 +18,8 @@ fn manufacturer(content: &str) -> String {
     format!(r#"{HEAD}<ManufacturerData><Manufacturer RefId="M-00FA">{content}</Manufacturer></ManufacturerData></KNX>"#)
 }
 
-/// The object of a page is there while the level of the page is not 0.
+/// The object of a page is there while the level of the page is not 0, and from
+/// level 5 on there is another one, in a module inside that of the page.
 fn button_program() -> String {
     manufacturer(
         r##"<ApplicationPrograms><ApplicationProgram Id="M-00FA_A-1" ApplicationNumber="1" ApplicationVersion="1" ProgramType="ApplicationProgram" MaskVersion="MV-07B0" Name="Push button" LoadProcedureStyle="ProductProcedure" PeiType="0" DefaultLanguage="en-US" DynamicTableManagement="false" Linkable="false" IsSecureEnabled="true">
@@ -49,9 +50,19 @@ fn button_program() -> String {
       <ComObjects><ComObject Id="M-00FA_A-1_MD-1_O-1" Name="Switch" Text="Switch" Number="0" FunctionText="Switch" ObjectSize="1 Bit" ReadFlag="Disabled" WriteFlag="Enabled" CommunicationFlag="Enabled" TransmitFlag="Enabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled" BaseNumber="M-00FA_A-1_MD-1_A-1"/></ComObjects>
       <ComObjectRefs><ComObjectRef Id="M-00FA_A-1_MD-1_O-1_R-1" RefId="M-00FA_A-1_MD-1_O-1" DatapointType="DPST-1-1"/></ComObjectRefs>
     </Static>
+    <SubModuleDefs><ModuleDef Id="M-00FA_A-1_MD-1_SM-1" Name="Status">
+      <Arguments><Argument Id="M-00FA_A-1_MD-1_SM-1_A-1" Name="Base"/></Arguments>
+      <Static>
+        <ComObjects><ComObject Id="M-00FA_A-1_MD-1_SM-1_O-1" Name="Status" Text="Status" Number="0" FunctionText="Status" ObjectSize="1 Bit" ReadFlag="Disabled" WriteFlag="Enabled" CommunicationFlag="Enabled" TransmitFlag="Enabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled" BaseNumber="M-00FA_A-1_MD-1_SM-1_A-1"/></ComObjects>
+        <ComObjectRefs><ComObjectRef Id="M-00FA_A-1_MD-1_SM-1_O-1_R-1" RefId="M-00FA_A-1_MD-1_SM-1_O-1" DatapointType="DPST-1-1"/></ComObjectRefs>
+      </Static>
+      <Dynamic><Channel Id="M-00FA_A-1_MD-1_SM-1_CH-1" Name="Status" Number="1"><ComObjectRefRef RefId="M-00FA_A-1_MD-1_SM-1_O-1_R-1"/></Channel></Dynamic>
+    </ModuleDef></SubModuleDefs>
     <Dynamic><ParameterBlock Id="M-00FA_A-1_MD-1_PB-1" Text="Page">
       <ParameterRefRef RefId="M-00FA_A-1_MD-1_P-1_R-1"/>
-      <choose ParamRefId="M-00FA_A-1_MD-1_P-1_R-1"><when test="&gt;0"><ComObjectRefRef RefId="M-00FA_A-1_MD-1_O-1_R-1"/></when></choose>
+      <choose ParamRefId="M-00FA_A-1_MD-1_P-1_R-1"><when test="&gt;0"><ComObjectRefRef RefId="M-00FA_A-1_MD-1_O-1_R-1"/></when><when test="&gt;=5">
+        <Module Id="M-00FA_A-1_MD-1_SM-1_M-3" RefId="M-00FA_A-1_MD-1_SM-1"><NumericArg RefId="M-00FA_A-1_MD-1_SM-1_A-1" Value="50" BaseValue="M-00FA_A-1_MD-1_A-1"/></Module>
+      </when></choose>
     </ParameterBlock></Dynamic>
   </ModuleDef></ModuleDefs>
   <Dynamic><ChannelIndependentBlock><ParameterBlock Id="M-00FA_A-1_PB-1" Text="General">
@@ -113,10 +124,12 @@ const TOPOLOGY: &str = r#"<Area Address="1" Name="Ground">
         <ComObjectInstanceRefs>
           <ComObjectInstanceRef RefId="MD-1_M-1_MI-2_O-1_R-1" Links="GA-2 GA-1 GA-2" ReadFlag="Enabled"/>
           <ComObjectInstanceRef RefId="MD-1_M-1_MI-1_O-1_R-1" Links="GA-1"/>
+          <ComObjectInstanceRef RefId="MD-1_M-1_MI-2_SM-1_M-3_MI-1_SM-1_O-1_R-1" Links="GA-2"/>
         </ComObjectInstanceRefs>
         <ModuleInstances>
           <ModuleInstance Id="MD-1_M-1_MI-1" RefId="MD-1_M-1" RepeatIndex="70x1 71x1"/>
           <ModuleInstance Id="MD-1_M-1_MI-2" RefId="MD-1_M-1" RepeatIndex="70x2 71x1"/>
+          <ModuleInstance Id="MD-1_M-1_MI-2_SM-1_M-3_MI-1" RefId="MD-1_M-1" RepeatIndex="70x2 71x1 9x1"/>
         </ModuleInstances>
         <Security ToolKey="AAECAwQFBgcICQoLDA0ODw=="/>
       </DeviceInstance>
@@ -182,7 +195,7 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
     std::fs::create_dir(target.parent().expect("it is in a directory")).expect("directory is made");
 
     let report = import_ets_project(&file, None, None, &target).expect("the file can be imported");
-    assert_eq!((report.devices, report.nets, report.spaces, report.links), (5, 2, 3, 2));
+    assert_eq!((report.devices, report.nets, report.spaces, report.links), (5, 2, 3, 3));
 
     let editor = ProjectEditor::open(target.clone()).expect("the project opens");
     let project = editor.project();
@@ -210,9 +223,11 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
     assert_eq!(paged.value, ParamValue::Integer(5));
 
     let (number, object) = button.objects.first_key_value().expect("an object is linked");
-    assert_eq!((button.objects.len(), *number, object.flags.read), (1, 11, Some(true)));
+    assert_eq!((button.objects.len(), *number, object.flags.read), (2, 11, Some(true)));
     let nets: Vec<_> = object.memberships.iter().map(|membership| membership.net.as_str()).collect();
     assert_eq!(nets, ["kitchen_2", "kitchen"], "the sending one is first");
+    let status = button.objects.get(&61).expect("the one in the module inside the second page is linked");
+    assert_eq!(status.memberships.len(), 1);
 
     assert_eq!(button.location.as_ref().map(|space| space.as_str()), Some("kitchen"));
     assert_eq!(device("kuechentaster_2").address, IndividualAddress::new(1, 1, 2), "1.1.1 is taken further down");

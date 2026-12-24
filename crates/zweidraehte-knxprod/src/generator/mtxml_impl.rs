@@ -988,6 +988,8 @@ impl MtxmlGenerator {
                     com_object_refs: module_com_object_refs,
                     allocators: None,
                 },
+                // A module of ours has none of its own.
+                sub_module_defs: None,
                 dynamic: module_dynamic,
             });
         }

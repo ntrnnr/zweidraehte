@@ -148,12 +148,16 @@ pub struct EtsParameter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EtsModule {
-    /// Such as `MD-1_M-4_MI-2`.
+    /// Such as `MD-1_M-4_MI-2`, or `MD-1_M-4_MI-2_SM-1_M-3_MI-1` for a module
+    /// inside that one.
     pub id: String,
-    /// The module in the application program: `MD-1_M-4`.
+    /// The module in the application program, after the ones that it is in:
+    /// `MD-1_M-4` and `MD-1_M-4_SM-1_M-3`.
     pub module: String,
     /// For every repetition around the module, from the inside out, the
-    /// round that made this instance. The first round is 1.
+    /// round that made this instance. The first round is 1. For a module
+    /// inside another one, those of the outer one are first, with one more
+    /// that is always 1 after them.
     pub rounds: Vec<u32>,
 }
 
@@ -661,9 +665,15 @@ fn read_device(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> 
     }
 
     for mut module in element.take_list("ModuleInstances", "ModuleInstance") {
+        // `RefId` is no help for a module inside another one: it has the
+        // outer one there.
+        module.take("RefId");
+        let id = module.take("Id").unwrap_or_default();
+        let is_module = |part: &&str| !part.starts_with("MI-");
+
         device.modules.push(EtsModule {
-            id: module.take("Id").unwrap_or_default(),
-            module: module.take("RefId").unwrap_or_default(),
+            module: id.split('_').filter(is_module).collect::<Vec<_>>().join("_"),
+            id,
             rounds: module.take_with("RepeatIndex", read_rounds)?.unwrap_or_default(),
         });
         module.count_rest(not_read);

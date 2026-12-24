@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::com_objects::ComObject;
 use super::dynamic::{Choose, ParameterBlock};
-use super::param_refs::ParameterRefs;
+use super::param_refs::{ParameterRef, ParameterRefs};
 use super::parameters::{ParameterCalculations, ParameterValidations, Parameters};
 
 /// Values consumed by allocator-backed module arguments.
@@ -47,6 +47,21 @@ pub struct ModuleDefs {
     pub module_defs: Vec<ModuleDef>,
 }
 
+impl ModuleDefs {
+    /// Every definition, including those that others have inside. A definition
+    /// comes before the ones inside it.
+    pub fn all(&self) -> impl Iterator<Item = &ModuleDef> {
+        let mut pending: Vec<&ModuleDef> = self.module_defs.iter().rev().collect();
+
+        std::iter::from_fn(move || {
+            let next = pending.pop()?;
+            pending.extend(next.sub_module_defs.iter().flat_map(|inner| inner.module_defs.iter().rev()));
+
+            Some(next)
+        })
+    }
+}
+
 /// A module definition - a reusable template for parameters and communication objects.
 ///
 /// Modules allow defining a set of parameters and communication objects once,
@@ -69,9 +84,26 @@ pub struct ModuleDef {
     #[serde(rename = "Static")]
     pub static_section: ModuleDefStatic,
 
+    /// Definitions that only this module instantiates. Their instances are
+    /// made anew for every instance of this module, and can refer to its
+    /// arguments and parameters.
+    #[serde(rename = "SubModuleDefs", skip_serializing_if = "Option::is_none")]
+    pub sub_module_defs: Option<ModuleDefs>,
+
     /// Optional dynamic section for UI layout within the module.
     #[serde(rename = "Dynamic", skip_serializing_if = "Option::is_none")]
     pub dynamic: Option<ModuleDefDynamic>,
+}
+
+impl ModuleDef {
+    /// The parameter reference `ref_id`, where this definition has it itself.
+    pub fn parameter_ref(&self, ref_id: &str) -> Option<&ParameterRef> {
+        self.static_section.parameter_refs.as_ref()?.refs.iter().find(|reference| reference.id == ref_id)
+    }
+
+    pub(crate) fn has_parameter_ref(&self, ref_id: &str) -> bool {
+        self.parameter_ref(ref_id).is_some()
+    }
 }
 
 /// Container for module argument definitions.

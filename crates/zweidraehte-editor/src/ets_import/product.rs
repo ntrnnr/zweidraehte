@@ -293,7 +293,7 @@ fn flags(object: &EtsObject) -> ObjectFlagOverrides {
 // Module instances
 // ================================================================================
 
-/// A reference without the program ahead of it: `P-1_R-2` of
+/// A reference without the program, or the module, ahead of it: `P-1_R-2` of
 /// `M-00FA_A-1_P-1_R-2`. Many files leave the program out themselves.
 fn local<'r>(program: &str, reference: &'r str) -> &'r str {
     reference.strip_prefix(program).and_then(|rest| rest.strip_prefix('_')).unwrap_or(reference)
@@ -310,16 +310,31 @@ fn module_of<'s>(source: &'s EtsDevice, reference: &'s str) -> Option<(&'s str, 
 }
 
 /// Which instance in the project is which one in the file.
-struct Instances<'d>(BTreeMap<&'d str, &'d ExpandedModule>);
+struct Instances<'d>(BTreeMap<&'d str, Instance<'d>>);
+
+#[derive(Clone)]
+struct Instance<'d> {
+    /// Its name in the project.
+    name: &'d str,
+    /// What comes before the rest of a reference of the file in the name that
+    /// the product has for the same thing. For a module inside another one,
+    /// the file repeats the name of its definition, but not of the outer one.
+    definition: &'d str,
+}
 
 impl<'d> Instances<'d> {
     fn new(device: &'d Device, modules: &'d [EtsModule]) -> Self {
         let known: BTreeMap<_, _> = device
             .all_expanded_modules()
-            .map(|module| ((local(&device.program().id, &module.prototype_id), rounds(module)), module))
+            .map(|module| {
+                let outer = module.outer.as_deref().and_then(|outer| device.get_expanded_module(outer));
+                let definition = &outer.unwrap_or(module).module_def_id;
+
+                (position(device, module), Instance { name: &module.instance_id, definition })
+            })
             .collect();
         let find = |module: &'d EtsModule| {
-            Some((module.id.as_str(), *known.get(&(module.module.as_str(), module.rounds.clone()))?))
+            Some((module.id.as_str(), known.get(&(module.module.clone(), module.rounds.clone()))?.clone()))
         };
 
         Self(modules.iter().filter_map(find).collect())
@@ -328,19 +343,26 @@ impl<'d> Instances<'d> {
     /// The name in the project of what the file calls `reference`.
     fn find(&self, source: &EtsDevice, reference: &str) -> Option<String> {
         let (module, rest) = module_of(source, reference)?;
-        let module = self.0.get(module)?;
+        let instance = self.0.get(module)?;
 
-        Some(format!("{}::{}_{rest}", module.instance_id, module.module_def_id))
+        Some(format!("{}::{}_{rest}", instance.name, instance.definition))
     }
 }
 
-/// The rounds that made `module`, from the inside out. Its name has them at the
-/// end from the outside in: `@M-00FA_A-1_X-3[0000000001]/…`.
-fn rounds(module: &ExpandedModule) -> Vec<u32> {
-    let path = module.instance_id.strip_prefix(module.prototype_id.as_str()).and_then(|rest| rest.strip_prefix('@'));
+/// Where `module` is, as [`EtsModule`] has it: the authored modules down to it
+/// and the rounds that made it.
+fn position(device: &Device, module: &ExpandedModule) -> (String, Vec<u32>) {
+    let from_the_inside_out = module.rounds.iter().rev().copied();
 
-    path.into_iter()
-        .flat_map(|path| path.rsplit('/'))
-        .filter_map(|repeat| repeat.strip_suffix(']')?.split_once('[')?.1.parse().ok())
-        .collect()
+    let Some(outer) = module.outer.as_deref().and_then(|outer| device.get_expanded_module(outer)) else {
+        return (local(&device.program().id, &module.prototype_id).to_owned(), from_the_inside_out.collect());
+    };
+
+    let (mut path, mut rounds) = position(device, outer);
+    path.push('_');
+    path.push_str(local(&outer.module_def_id, &module.prototype_id));
+    rounds.push(1);
+    rounds.extend(from_the_inside_out);
+
+    (path, rounds)
 }

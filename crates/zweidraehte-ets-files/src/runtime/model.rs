@@ -5,6 +5,7 @@
 //! blocks, and visibility computation.
 
 use std::collections::{HashMap, HashSet};
+use std::iter;
 use zweidraehte_proto::address::GroupAddress;
 
 use crate::schema::{
@@ -176,10 +177,15 @@ pub struct ExpandedModule {
     /// Concrete instance used for traversal. For repeated modules its ID is
     /// qualified with the repeat path and index.
     pub module: Module,
-    /// Direct repeat which instantiated this module, if any.
-    pub repeat_id: Option<String>,
-    /// Authored module prototype ID before repeat qualification.
+    /// The instance that this one is in, by its ID; `None` for one of the
+    /// program itself.
+    pub outer: Option<String>,
+    /// Authored module prototype ID before qualification by the enclosing
+    /// instance and by repeats.
     pub prototype_id: String,
+    /// Which rounds of the repeats around it, up to the enclosing instance,
+    /// made this one: counted from 1, the outermost repeat first.
+    pub rounds: Vec<u32>,
 }
 
 // ============================================================================
@@ -280,12 +286,13 @@ pub trait ConditionEvaluator {
         module_ctx: Option<&VisitorModuleContext>,
     ) -> Option<i64>;
 
-    /// Materialized module instances belonging to one active repeat.
+    /// The instances that `prototype` has within the instance `outer`, or
+    /// within the program: one for every round of the repeats around it.
     ///
-    /// Evaluators which do not model repeat allocation retain the historical
-    /// empty default. [`Device`](super::Device) supplies its current instances.
-    fn repeat_modules(&self, _repeat_id: &str, _prototype_id: &str) -> Vec<Module> {
-        Vec::new()
+    /// An evaluator that does not know instances has the prototype stand for
+    /// them. [`Device`](super::Device) supplies its current ones.
+    fn module_instances(&self, _outer: Option<&str>, prototype: &Module) -> Vec<Module> {
+        vec![prototype.clone()]
     }
 }
 
@@ -298,6 +305,17 @@ pub struct VisitorModuleContext<'a> {
     pub module_def: &'a ModuleDef,
     /// The module instance
     pub module_instance: &'a Module,
+    /// The instance that this one is in, whose parameters its dynamic
+    /// section can refer to as well.
+    pub outer: Option<&'a VisitorModuleContext<'a>>,
+}
+
+impl VisitorModuleContext<'_> {
+    /// The innermost instance, from this one outwards, whose definition has
+    /// the parameter reference `ref_id`. `None` for one of the program.
+    pub fn owner_of(&self, ref_id: &str) -> Option<&VisitorModuleContext<'_>> {
+        iter::successors(Some(self), |scope| scope.outer).find(|scope| scope.module_def.has_parameter_ref(ref_id))
+    }
 }
 
 /// Walk the dynamic section with a visitor.
@@ -324,7 +342,7 @@ pub fn walk_dynamic<V, E>(
             }
             DynamicItem::Channel(channel) => {
                 visitor.enter_channel(channel);
-                walk_channel(channel, visitor, evaluator, module_defs);
+                walk_channel(channel, visitor, evaluator, module_defs, None);
                 visitor.leave_channel(channel);
             }
             // A Dynamic-level choose gates whole channels (ETS6
@@ -333,8 +351,8 @@ pub fn walk_dynamic<V, E>(
             DynamicItem::Choose(choose) => {
                 walk_choose(choose, visitor, evaluator, module_defs, None);
             }
-            DynamicItem::Module(module) => walk_module(module, visitor, evaluator, module_defs),
-            DynamicItem::Repeat(repeat) => walk_repeat(repeat, visitor, evaluator, module_defs),
+            DynamicItem::Module(module) => walk_module(module, visitor, evaluator, module_defs, None),
+            DynamicItem::Repeat(repeat) => walk_repeat(repeat, visitor, evaluator, module_defs, None),
         }
     }
 }
@@ -360,8 +378,8 @@ fn walk_channel_independent_block<V, E>(
             ChannelIndependentItem::Choose(choose) => {
                 walk_choose(choose, visitor, evaluator, module_defs, module_ctx);
             }
-            ChannelIndependentItem::Module(module) => walk_module(module, visitor, evaluator, module_defs),
-            ChannelIndependentItem::Repeat(repeat) => walk_repeat(repeat, visitor, evaluator, module_defs),
+            ChannelIndependentItem::Module(module) => walk_module(module, visitor, evaluator, module_defs, module_ctx),
+            ChannelIndependentItem::Repeat(repeat) => walk_repeat(repeat, visitor, evaluator, module_defs, module_ctx),
             ChannelIndependentItem::ComObjectRefRef(reference) => {
                 visitor.visit_com_object_ref(&reference.ref_id, module_ctx);
             }
@@ -369,29 +387,34 @@ fn walk_channel_independent_block<V, E>(
     }
 }
 
-fn walk_channel<V, E>(channel: &Channel, visitor: &mut V, evaluator: &E, module_defs: &HashMap<String, ModuleDef>)
-where
+fn walk_channel<V, E>(
+    channel: &Channel,
+    visitor: &mut V,
+    evaluator: &E,
+    module_defs: &HashMap<String, ModuleDef>,
+    module_ctx: Option<&VisitorModuleContext>,
+) where
     V: DynamicVisitor,
     E: ConditionEvaluator,
 {
     for item in &channel.items {
         match item {
             ChannelItem::ParameterBlockRename(rename) => {
-                visitor.visit_block_rename(rename, None);
+                visitor.visit_block_rename(rename, module_ctx);
             }
             ChannelItem::ParameterBlock(pb) => {
-                walk_parameter_block(pb, visitor, evaluator, module_defs, None);
+                walk_parameter_block(pb, visitor, evaluator, module_defs, module_ctx);
             }
             ChannelItem::ComObjectRefRef(reference) => {
-                visitor.visit_com_object_ref(&reference.ref_id, None);
+                visitor.visit_com_object_ref(&reference.ref_id, module_ctx);
             }
             ChannelItem::Choose(choose) => {
-                walk_choose(choose, visitor, evaluator, module_defs, None);
+                walk_choose(choose, visitor, evaluator, module_defs, module_ctx);
             }
             ChannelItem::Module(module) => {
-                walk_module(module, visitor, evaluator, module_defs);
+                walk_module(module, visitor, evaluator, module_defs, module_ctx);
             }
-            ChannelItem::Repeat(repeat) => walk_repeat(repeat, visitor, evaluator, module_defs),
+            ChannelItem::Repeat(repeat) => walk_repeat(repeat, visitor, evaluator, module_defs, module_ctx),
         }
     }
 }
@@ -426,15 +449,15 @@ fn walk_parameter_block<V, E>(
                 walk_choose(choose, visitor, evaluator, module_defs, module_ctx);
             }
             ParameterBlockItem::Module(module) => {
-                walk_module(module, visitor, evaluator, module_defs);
+                walk_module(module, visitor, evaluator, module_defs, module_ctx);
             }
-            ParameterBlockItem::Repeat(repeat) => walk_repeat(repeat, visitor, evaluator, module_defs),
+            ParameterBlockItem::Repeat(repeat) => walk_repeat(repeat, visitor, evaluator, module_defs, module_ctx),
             ParameterBlockItem::ParameterSeparator(sep) => {
                 visitor.visit_separator(Some(&sep.id), sep.text.as_deref());
             }
             ParameterBlockItem::Channel(channel) => {
                 visitor.enter_channel(channel);
-                walk_channel(channel, visitor, evaluator, module_defs);
+                walk_channel(channel, visitor, evaluator, module_defs, module_ctx);
                 visitor.leave_channel(channel);
             }
             // Button, Rows, Columns are UI elements that don't affect visibility;
@@ -519,9 +542,9 @@ fn walk_when_items<V, E>(
                 walk_choose(nested, visitor, evaluator, module_defs, module_ctx);
             }
             WhenItem::Module(module) => {
-                walk_module(module, visitor, evaluator, module_defs);
+                walk_module(module, visitor, evaluator, module_defs, module_ctx);
             }
-            WhenItem::Repeat(repeat) => walk_repeat(repeat, visitor, evaluator, module_defs),
+            WhenItem::Repeat(repeat) => walk_repeat(repeat, visitor, evaluator, module_defs, module_ctx),
             WhenItem::ParameterSeparator(sep) => {
                 visitor.visit_separator(Some(&sep.id), sep.text.as_deref());
             }
@@ -530,7 +553,7 @@ fn walk_when_items<V, E>(
             WhenItem::Button(_) => {}
             WhenItem::Channel(channel) => {
                 visitor.enter_channel(channel);
-                walk_channel(channel, visitor, evaluator, module_defs);
+                walk_channel(channel, visitor, evaluator, module_defs, module_ctx);
                 visitor.leave_channel(channel);
             }
             // Assign elements are runtime operations, not structural
@@ -539,39 +562,47 @@ fn walk_when_items<V, E>(
     }
 }
 
-fn walk_repeat<V, E>(repeat: &Repeat, visitor: &mut V, evaluator: &E, module_defs: &HashMap<String, ModuleDef>)
-where
+fn walk_repeat<V, E>(
+    repeat: &Repeat,
+    visitor: &mut V,
+    evaluator: &E,
+    module_defs: &HashMap<String, ModuleDef>,
+    module_ctx: Option<&VisitorModuleContext>,
+) where
     V: DynamicVisitor,
     E: ConditionEvaluator,
 {
     for item in &repeat.items {
         match item {
-            RepeatItem::Module(prototype) => {
-                for module in evaluator.repeat_modules(&repeat.id, &prototype.id) {
-                    walk_module(&module, visitor, evaluator, module_defs);
-                }
-            }
-            RepeatItem::Choose(choose) => walk_choose(choose, visitor, evaluator, module_defs, None),
-            RepeatItem::Repeat(nested) => walk_repeat(nested, visitor, evaluator, module_defs),
+            RepeatItem::Module(module) => walk_module(module, visitor, evaluator, module_defs, module_ctx),
+            RepeatItem::Choose(choose) => walk_choose(choose, visitor, evaluator, module_defs, module_ctx),
+            RepeatItem::Repeat(nested) => walk_repeat(nested, visitor, evaluator, module_defs, module_ctx),
         }
     }
 }
 
-fn walk_module<V, E>(module: &Module, visitor: &mut V, evaluator: &E, module_defs: &HashMap<String, ModuleDef>)
-where
+fn walk_module<V, E>(
+    prototype: &Module,
+    visitor: &mut V,
+    evaluator: &E,
+    module_defs: &HashMap<String, ModuleDef>,
+    outer: Option<&VisitorModuleContext>,
+) where
     V: DynamicVisitor,
     E: ConditionEvaluator,
 {
-    visitor.visit_module(module);
+    for module in &evaluator.module_instances(outer.map(|outer| outer.instance_id), prototype) {
+        visitor.visit_module(module);
 
-    // If we have the module definition, walk its dynamic section too
-    if let Some(module_def) = module_defs.get(&module.ref_id) {
-        let ctx = VisitorModuleContext { instance_id: &module.id, module_def, module_instance: module };
+        // If we have the module definition, walk its dynamic section too
+        if let Some(module_def) = module_defs.get(&module.ref_id) {
+            let ctx = VisitorModuleContext { instance_id: &module.id, module_def, module_instance: module, outer };
 
-        if let Some(dynamic) = &module_def.dynamic {
-            visitor.enter_module(module, &ctx);
-            walk_module_dynamic(dynamic, visitor, evaluator, module_defs, &ctx);
-            visitor.leave_module(module, &ctx);
+            if let Some(dynamic) = &module_def.dynamic {
+                visitor.enter_module(module, &ctx);
+                walk_module_dynamic(dynamic, visitor, evaluator, module_defs, &ctx);
+                visitor.leave_module(module, &ctx);
+            }
         }
     }
 }
@@ -597,9 +628,15 @@ fn walk_module_dynamic<V, E>(
             ModuleDefDynamicItem::ChannelIndependentBlock(cib) => {
                 walk_channel_independent_block(cib, visitor, evaluator, module_defs, Some(module_ctx));
             }
-            ModuleDefDynamicItem::Channel(channel) => walk_channel(channel, visitor, evaluator, module_defs),
-            ModuleDefDynamicItem::Module(module) => walk_module(module, visitor, evaluator, module_defs),
-            ModuleDefDynamicItem::Repeat(repeat) => walk_repeat(repeat, visitor, evaluator, module_defs),
+            ModuleDefDynamicItem::Channel(channel) => {
+                walk_channel(channel, visitor, evaluator, module_defs, Some(module_ctx))
+            }
+            ModuleDefDynamicItem::Module(module) => {
+                walk_module(module, visitor, evaluator, module_defs, Some(module_ctx))
+            }
+            ModuleDefDynamicItem::Repeat(repeat) => {
+                walk_repeat(repeat, visitor, evaluator, module_defs, Some(module_ctx))
+            }
         }
     }
 }

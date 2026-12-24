@@ -24,7 +24,8 @@ use crate::runtime::Device;
 use crate::runtime::model::{ExpandedModule, ModuleArgValue};
 use crate::runtime::parser::{ParseError, parse_application_program};
 use crate::schema::{
-    ApplicationProgram, ApplicationProgramAttributes, BusInterface, Extension, Knx, LoadControl, LoadProcedure, Options,
+    ApplicationProgram, ApplicationProgramAttributes, BusInterface, Extension, Knx, LoadControl, LoadProcedure,
+    ModuleDefs, Options,
 };
 use crate::schema::{KnxSchemaVersion, schema_version_from_namespace};
 use zweidraehte_proto::com_object::{ComObjectFlagFields, ComObjectFlags, ComObjectType};
@@ -1891,7 +1892,7 @@ impl ProductData {
             module_definitions: program
                 .module_defs
                 .iter()
-                .flat_map(|definitions| &definitions.module_defs)
+                .flat_map(ModuleDefs::all)
                 .map(|definition| {
                     (definition.id.clone(), ModuleGeometryDefinition {
                         load_procedures: definition
@@ -2496,7 +2497,7 @@ fn extract_raw_data_parameter_max_sizes(program: &ApplicationProgram) -> BTreeMa
         program
             .module_defs
             .iter()
-            .flat_map(|definitions| &definitions.module_defs)
+            .flat_map(ModuleDefs::all)
             .filter_map(|definition| definition.static_section.parameters.as_ref()),
     ) {
         for item in &parameters.items {
@@ -2537,7 +2538,7 @@ fn extract_binary_restriction_parameters(program: &ApplicationProgram) -> BTreeS
         program
             .module_defs
             .iter()
-            .flat_map(|definitions| &definitions.module_defs)
+            .flat_map(ModuleDefs::all)
             .filter_map(|definition| definition.static_section.parameters.as_ref()),
     ) {
         for item in &parameters.items {
@@ -2580,7 +2581,7 @@ fn extract_customer_adjustable_parameters(
         program
             .module_defs
             .iter()
-            .flat_map(|definitions| &definitions.module_defs)
+            .flat_map(ModuleDefs::all)
             .filter_map(|definition| definition.static_section.parameters.as_ref()),
     ) {
         for item in &parameters.items {
