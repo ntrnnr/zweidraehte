@@ -31,7 +31,8 @@ use zweidraehte_proto::messages::knxip::substructs::{
     ServiceFamily, SupportedService,
 };
 use zweidraehte_proto::messages::knxip::{
-    KNXnetIPServiceFamily, SearchRequestBuilder, SearchRequestExtendedBuilder, SearchResponse, SearchResponseExtended,
+    DescriptionRequestBuilder, DescriptionResponse, KNXnetIPServiceFamily, SearchRequestBuilder,
+    SearchRequestExtendedBuilder, SearchResponse, SearchResponseExtended,
 };
 use zweidraehte_proto::util::packets::{ParseBuffer, SerializablePacket, SerializeBuffer};
 
@@ -336,35 +337,7 @@ pub async fn search_ip_on(search: IpSearch, networks: &[Ipv4Addr]) -> Result<Vec
 /// Return socket setup and send errors. An unanswered search returns an empty
 /// result.
 pub async fn search_ip(search: IpSearch) -> Result<Vec<FoundInterface>> {
-    // A server answers to the endpoint the request names. The address the
-    // machine would send from is asked of its routes by a socket that
-    // sends nothing: connecting a datagram socket only looks the route up.
-    let local = if search.interface.is_unspecified() {
-        let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        probe.connect(search.destination)?;
-
-        match probe.local_addr()? {
-            SocketAddr::V4(local) => *local.ip(),
-            SocketAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
-        }
-    } else {
-        search.interface
-    };
-
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_nonblocking(true)?;
-    socket.bind(&SocketAddr::V4(SocketAddrV4::new(local, 0)).into())?;
-
-    // Outgoing multicast follows the default route unless pinned.
-    if !local.is_unspecified() && search.destination.ip().is_multicast() {
-        socket.set_multicast_if_v4(&local)?;
-    }
-
-    let socket = UdpSocket::from_std(socket.into())?;
-
-    let SocketAddr::V4(endpoint) = socket.local_addr()? else {
-        unreachable!("a socket bound to an IPv4 address has one");
-    };
+    let (socket, endpoint) = search_socket(search.interface, search.destination)?;
 
     // A Core v2 server answers the extended search as well, and only
     // there says which services it secures. A server of Core v1 does not
@@ -419,6 +392,42 @@ pub async fn search_ip(search: IpSearch) -> Result<Vec<FoundInterface>> {
     }
 
     Ok(found)
+}
+
+/// A socket that sends requests to `destination` from `interface`, and the
+/// endpoint they name for the answers.
+fn search_socket(interface: Ipv4Addr, destination: SocketAddrV4) -> Result<(UdpSocket, SocketAddrV4)> {
+    // A server answers to the endpoint the request names. The address the
+    // machine would send from is asked of its routes by a socket that
+    // sends nothing: connecting a datagram socket only looks the route up.
+    let local = if interface.is_unspecified() {
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        probe.connect(destination)?;
+
+        match probe.local_addr()? {
+            SocketAddr::V4(local) => *local.ip(),
+            SocketAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+        }
+    } else {
+        interface
+    };
+
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::V4(SocketAddrV4::new(local, 0)).into())?;
+
+    // Outgoing multicast follows the default route unless pinned.
+    if !local.is_unspecified() && destination.ip().is_multicast() {
+        socket.set_multicast_if_v4(&local)?;
+    }
+
+    let socket = UdpSocket::from_std(socket.into())?;
+
+    let SocketAddr::V4(endpoint) = socket.local_addr()? else {
+        unreachable!("a socket bound to an IPv4 address has one");
+    };
+
+    Ok((socket, endpoint))
 }
 
 /// The control endpoint a found KNXnet/IP server is reached at.
@@ -599,6 +608,94 @@ fn describe(
 /// As [`search_ip`].
 pub async fn find_by_serial(serial: [u8; 6], search: IpSearch) -> Result<Option<FoundInterface>> {
     Ok(search_ip(search).await?.into_iter().find(|found| found.serial_number == Some(serial)))
+}
+
+/// Ask the one KNXnet/IP server at `server` what it is, and return as soon as
+/// it has said so. It needs no multicast: the server may be behind a router
+/// that passes none on. `None` if nothing answers within `wait`.
+///
+/// The interface is reached at `server`, whatever endpoint it names itself.
+///
+/// # Errors
+///
+/// Return socket setup and send errors.
+pub async fn ask_server(server: SocketAddrV4, wait: Duration) -> Result<Option<FoundInterface>> {
+    // A Core v1 server knows no unicast search and answers only the
+    // description request. Only the extended search says what is secured, so a
+    // description has to wait a little for it.
+    const WAIT_FOR_EXTENDED: Duration = Duration::from_millis(500);
+    const REPEAT: Duration = Duration::from_secs(1);
+
+    let (socket, endpoint) = search_socket(Ipv4Addr::UNSPECIFIED, server)?;
+    let requests = [description_request(endpoint), search_request_extended(endpoint)];
+    let mut deadline = Instant::now() + wait;
+    let mut next_request = Instant::now();
+    let mut described = None;
+    let mut datagram = [0u8; 1024];
+
+    while Instant::now() < deadline {
+        if described.is_none() && Instant::now() >= next_request {
+            for request in &requests {
+                socket.send_to(request, server).await?;
+            }
+            next_request += REPEAT;
+        }
+
+        let until = if described.is_some() { deadline } else { deadline.min(next_request) };
+        let Ok(received) = tokio::time::timeout_at(until, socket.recv_from(&mut datagram)).await else { continue };
+        let (length, SocketAddr::V4(sender)) = received? else { continue };
+        let datagram = &datagram[..length];
+
+        if let Some((found, true)) = search_response(datagram, sender) {
+            return Ok(Some(at_endpoint(found, server)));
+        }
+        if let Some(found) = description_response(datagram, server) {
+            described = Some(found);
+            deadline = deadline.min(Instant::now() + WAIT_FOR_EXTENDED);
+        }
+    }
+
+    Ok(described)
+}
+
+/// The same interface, reached at `server`.
+fn at_endpoint(mut found: FoundInterface, server: SocketAddrV4) -> FoundInterface {
+    if let InterfaceAccess::Ip { control, .. } = &mut found.access {
+        *control = server;
+    }
+
+    found
+}
+
+/// The interface that a DESCRIPTION_RESPONSE from `server` describes.
+fn description_response(datagram: &[u8], server: SocketAddrV4) -> Option<FoundInterface> {
+    let mut slice = datagram;
+    let response = slice.parse::<DescriptionResponse<&[u8]>>().ok()?;
+    let services: Vec<SupportedService> = response.supported_services.iter().collect();
+
+    let mut secured = SecuredServices::default();
+    for dib in response.additional_dibs.iter() {
+        if let DescriptionInformationBlock::SecuredServiceFamilies(families) = dib {
+            secured = SecuredServices::from_families(families.iter().map(|service| service.family));
+        }
+    }
+
+    // The answer names no endpoint: it is a description of the server asked.
+    let control = HPAI::Ipv4Udp { addr: *server.ip(), port: server.port() };
+
+    Some(describe(control, server, &response.device_hardware, &services, secured))
+}
+
+/// The DESCRIPTION_REQUEST of a client that takes the answer at `endpoint`.
+fn description_request(endpoint: SocketAddrV4) -> Vec<u8> {
+    let request = DescriptionRequestBuilder::new(HPAI::Ipv4Udp { addr: *endpoint.ip(), port: endpoint.port() });
+    let mut octets = vec![0u8; request.bytes_len()];
+    {
+        let mut slice: &mut [u8] = &mut octets;
+        slice.serialize(&request);
+    }
+
+    octets
 }
 
 /// The KNX USB interfaces plugged into this machine, by the vendor and
@@ -1088,5 +1185,65 @@ pub(super) mod tests {
         let found = search_ip(IpSearch::new().to(at).waiting(Duration::from_millis(100))).await.expect("a search");
 
         assert!(found.is_empty());
+    }
+
+    /// A server that is asked alone is reached where it was asked, though it
+    /// names another endpoint. An old one only describes itself.
+    #[tokio::test]
+    async fn one_server_is_asked_without_multicast() {
+        use zweidraehte_proto::messages::knxip::{
+            DescriptionRequest, DescriptionResponseBuilder, SearchRequestExtended,
+        };
+
+        for is_old in [true, false] {
+            let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("a loopback socket");
+            let SocketAddr::V4(at) = server.local_addr().expect("a bound socket") else { panic!("an IPv4 socket") };
+
+            let serving = tokio::spawn(async move {
+                let families = [ServiceFamily::Core, ServiceFamily::Tunneling];
+
+                for _ in 0..2 {
+                    let mut datagram = [0u8; 64];
+                    let (length, from) = server.recv_from(&mut datagram).await.expect("a request");
+                    let datagram = &datagram[..length];
+
+                    let (mut plain, mut extended) = (datagram, datagram);
+                    let answer = if plain.parse::<DescriptionRequest>().is_ok() {
+                        let services = services(&families);
+                        let builder = DescriptionResponseBuilder::new(device("Old"), &services);
+                        let mut octets = vec![0u8; builder.bytes_len()];
+                        {
+                            let mut slice: &mut [u8] = &mut octets;
+                            slice.serialize(&builder);
+                        }
+                        octets
+                    } else {
+                        extended.parse::<SearchRequestExtended<&[u8]>>().expect("an extended request");
+                        if is_old {
+                            continue;
+                        }
+                        let own = HPAI::Ipv4Udp { addr: Ipv4Addr::new(10, 0, 0, 9), port: 3671 };
+                        extended_response(own, "New", &families, &[ServiceFamily::Tunneling])
+                    };
+                    server.send_to(&answer, from).await.expect("an answer");
+                }
+            });
+
+            let found = ask_server(at, Duration::from_secs(3)).await.expect("the request goes out");
+            serving.await.expect("the server ran");
+
+            let found = found.expect("the server answered");
+            assert_eq!(found.name, if is_old { "Old" } else { "New" });
+            let InterfaceAccess::Ip { control, tunnelling, secured, .. } = found.access else { panic!("a server") };
+            assert_eq!((control, tunnelling, secured.tunnelling), (at, true, !is_old));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_not_there_is_none() {
+        let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("a loopback socket");
+        let SocketAddr::V4(at) = silent.local_addr().expect("a bound socket") else { panic!("an IPv4 socket") };
+
+        assert_eq!(ask_server(at, Duration::from_millis(100)).await.expect("the request goes out"), None);
     }
 }
