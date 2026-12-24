@@ -422,13 +422,31 @@ impl Device {
     /// validations nor calculations. Use [`Self::try_set_parameter_value`]
     /// for an edit with the product's script semantics.
     pub fn set_parameter_value(&mut self, param_id: &str, value: ParameterValue) {
-        if self.definition.param_refs.contains_key(param_id) {
-            self.param_ref_values.insert(param_id.to_string(), value);
-            self.touched_param_refs.insert(param_id.to_string());
-        } else {
-            self.param_values.insert(param_id.to_string(), value);
-            self.touched_params.insert(param_id.to_string());
+        self.set_parameter_values([(param_id.to_string(), value)]);
+    }
+
+    /// Set several values at once, of the program and of modules, as
+    /// [`Self::set_parameter_value`] and
+    /// [`Self::set_module_parameter_value_by_composite_id`] set one.
+    ///
+    /// What is visible follows from the values alone, not from the way to
+    /// them, and calculating it takes far longer than storing a value. So
+    /// whoever has many of them calculates it once.
+    pub fn set_parameter_values(&mut self, values: impl IntoIterator<Item = (String, ParameterValue)>) {
+        for (id, value) in values {
+            if self.is_module_parameter(&id) {
+                let known = self.get_configuration_parameter_info(&id).is_some();
+                self.touched_module_params.insert(id.clone(), known);
+                self.module_param_values.insert(id, value);
+            } else if self.definition.param_refs.contains_key(&id) {
+                self.touched_param_refs.insert(id.clone());
+                self.param_ref_values.insert(id, value);
+            } else {
+                self.touched_params.insert(id.clone());
+                self.param_values.insert(id, value);
+            }
         }
+
         self.recompute_visibility();
     }
 
@@ -1191,10 +1209,7 @@ impl Device {
     ///
     /// This is a convenience method for when the composite ID is already formed.
     pub fn set_module_parameter_value_by_composite_id(&mut self, composite_id: &str, value: ParameterValue) {
-        let known = self.get_configuration_parameter_info(composite_id).is_some();
-        self.module_param_values.insert(composite_id.to_string(), value);
-        self.touched_module_params.insert(composite_id.to_string(), known);
-        self.recompute_visibility();
+        self.set_parameter_values([(composite_id.to_string(), value)]);
     }
 
     /// Active module values explicitly authored in this session.
@@ -1339,6 +1354,32 @@ impl Device {
             ParameterValue::Text(s) => s.clone(),
             ParameterValue::Bytes(b) => format!("{:02X?}", b),
         })
+    }
+
+    /// The value that `raw`, spelled as in an XML attribute, is for the
+    /// configurable parameter `id`: one of the program or of an instantiated
+    /// module. `None` for a parameter the product does not have, and where
+    /// `raw` is no number and the parameter takes one.
+    ///
+    /// Whether the parameter takes the value is another question; see
+    /// [`Self::check_parameter_value`].
+    pub fn read_parameter_value(&self, id: &str, raw: &str) -> Option<ParameterValue> {
+        let info = self.get_configuration_parameter_info(id)?;
+        let parameter_type = self.definition.param_types.get(&info.type_id);
+
+        // The defaults of a product read as 0 where they are no number. A
+        // value from elsewhere must not turn into another one unnoticed.
+        match parameter_type.map(|parameter_type| &parameter_type.type_def) {
+            Some(
+                ParameterTypeDef::TypeNumber(_) | ParameterTypeDef::TypeRestriction(_) | ParameterTypeDef::TypeTime(_),
+            ) => raw.trim().parse().ok().map(ParameterValue::Integer),
+            Some(ParameterTypeDef::TypeFloat(_)) => raw.trim().parse().ok().map(ParameterValue::Float),
+            // Some files have a color without the sign that a product has.
+            Some(ParameterTypeDef::TypeColor(_)) => {
+                Some(ParameterValue::Text(format!("#{}", raw.trim().trim_start_matches('#'))))
+            }
+            _ => Some(parse_value_for_type(parameter_type, raw)),
+        }
     }
 
     /// Parse a raw attribute value with the parameter's declared type

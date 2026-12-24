@@ -134,16 +134,33 @@ pub fn apply_configuration(
 
     // Root values decide which repeated module instances exist, so establish
     // them before resolving concrete `instance::parameter` settings.
-    for param in configuration.parameters.iter().filter(|parameter| !parameter.id.contains("::")) {
-        validate_stored_setting(device, &param.id, &param.value)?;
-        device.set_parameter_value(&param.id, param.value.clone());
-    }
-    for param in configuration.parameters.iter().filter(|parameter| parameter.id.contains("::")) {
-        validate_stored_setting(device, &param.id, &param.value)?;
-        device.set_module_parameter_value_by_composite_id(&param.id, param.value.clone());
+    let (mut waiting, root): (Vec<_>, Vec<_>) =
+        configuration.parameters.iter().partition(|parameter| parameter.id.contains("::"));
+    set_checked(device, &root)?;
+
+    // The values of a module can decide in the same way about the modules in
+    // it. Each round sets those whose instances are there by now.
+    while !waiting.is_empty() {
+        let (known, unknown): (Vec<_>, Vec<_>) =
+            waiting.into_iter().partition(|param| device.get_configuration_parameter_info(&param.id).is_some());
+        if let (true, Some(param)) = (known.is_empty(), unknown.first()) {
+            return Err(ConfigurationError::UnknownParameter(param.id.clone()));
+        }
+
+        set_checked(device, &known)?;
+        waiting = unknown;
     }
 
     validate_configuration(device, configuration)
+}
+
+fn set_checked(device: &mut Device, settings: &[&ParameterSetting]) -> Result<(), ConfigurationError> {
+    for param in settings {
+        validate_stored_setting(device, &param.id, &param.value)?;
+    }
+    device.set_parameter_values(settings.iter().map(|param| (param.id.clone(), param.value.clone())));
+
+    Ok(())
 }
 
 /// Validate the final state without mutating it; editing and project loading
