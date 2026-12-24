@@ -1155,6 +1155,9 @@ fn print_status(store: &ProjectStore, master_data: Option<&Path>, security: &Sec
             (true, true) => "supported, enabled",
         };
         println!("{id}: {status}, Data Secure {data_secure}{}", if inconsistent { ", inconsistent batch" } else { "" });
+        if let Some(reason) = view.unbuildable.get(id) {
+            println!("  cannot be built offline: {reason}");
+        }
     }
     match (store.keys(), store.state()) {
         (None, None) => println!("project state: not initialized"),

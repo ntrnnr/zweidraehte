@@ -219,3 +219,37 @@ fn same_state_identity_and_version_do_not_hide_changed_observations() {
     };
     assert_ne!(snapshot(&first).revision(), snapshot(&second).revision());
 }
+
+#[test]
+fn a_missing_group_key_leaves_only_its_own_devices_unknown() {
+    let fixture = secure_fixture();
+    // One device that has nothing to do with the secured net.
+    let bystander = r#"device bystander {
+            product package:"sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            catalog_item "switch"
+            address 1.1.12
+        }
+        device sender {"#;
+    let source = fixture.project.source().replace("device sender {", bystander);
+    let project = AuthoredProject::parse(source).expect("source");
+    let product = fixture.products.values().next().expect("the fixture has products").clone();
+    let products: BTreeMap<_, _> = project.devices.keys().map(|id| (id.clone(), product.clone())).collect();
+    let keyring = Keyring::new("bench".into(), "test".into(), "test".into());
+
+    let planner = ProjectPlanner::new(&project, &products).with_keyring(&keyring).with_master_data(&fixture.catalogs);
+    let scope = project.devices.keys().cloned().collect();
+    let snapshot = planner.programming_snapshot_for(&scope).expect("the others have a status");
+    let view = snapshot.view();
+
+    assert_eq!(view.statuses.len(), 3);
+    assert_eq!(view.impact.affected.len(), 3);
+    for id in ["receiver", "sender"] {
+        assert!(view.unbuildable[id].contains("`lighting`"), "{}", view.unbuildable[id]);
+    }
+    assert!(!view.unbuildable.contains_key("bystander"), "{:?}", view.unbuildable);
+
+    // Programming is as strict as before.
+    let receiver = ProjectDeviceId::new("receiver").expect("literal is an identifier");
+    let plan = planner.plan(&[receiver], BatchSelection::Selected, crate::ProjectTask::Update);
+    assert!(plan.is_err_and(|error| error.to_string().contains("`lighting`")));
+}

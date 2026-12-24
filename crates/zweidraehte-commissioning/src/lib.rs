@@ -288,10 +288,10 @@ impl ProgrammingImpact {
 #[non_exhaustive]
 pub struct ProgrammingView {
     pub statuses: BTreeMap<ProjectDeviceId, DeviceProgrammingStatus>,
-    /// Devices whose offline build failed, with the reason; usually a fact
-    /// only the device reports, such as a System B association table row
-    /// width before its first load. Nothing of theirs counts as current
-    /// but their address.
+    /// Devices whose offline build failed, with the reason: a fact only the
+    /// device reports, such as a System B association table row width
+    /// before its first load, or a key the project does not have. Nothing
+    /// of theirs counts as current but their address.
     pub unbuildable: BTreeMap<ProjectDeviceId, String>,
     /// Devices with an unconfirmed association-table row width. Each entry records
     /// the width used for its offline build, either the user's choice or the narrow
@@ -601,10 +601,24 @@ impl ProjectPlanner<'_> {
         let task = ProjectTask::Update;
         let scope =
             product_scope(self.project, &devices.iter().cloned().collect::<Vec<_>>(), BatchSelection::Selected, task);
-        let mut evaluated = self.evaluate(&scope, task)?;
+        let Evaluation { devices: mut evaluated, mut failed } = self.evaluate(&scope, task)?;
         evaluated.retain(|id, _| devices.contains(id));
+        failed.retain(|id, _| devices.contains(id));
 
-        Ok(ProgrammingView::from_evaluated(self.project, &evaluated, &[]))
+        let mut view = ProgrammingView::from_evaluated(self.project, &evaluated, &[]);
+
+        for (id, error) in failed {
+            let device = &self.project.devices[&id];
+            let status = build::unbuildable_status(id.as_str(), self.state, device.address);
+
+            if device.active {
+                view.impact.affected.insert(id.clone(), status);
+            }
+            view.statuses.insert(id.clone(), status);
+            view.unbuildable.insert(id, error.to_string());
+        }
+
+        Ok(view)
     }
 
     /// Plan `task` for the selected devices without expanding the physical
@@ -630,7 +644,7 @@ impl ProjectPlanner<'_> {
         // defaults are required for SIAT; unrelated active products must not
         // veto or delay a named operation.
         let included = product_scope(project, selected, selection, task);
-        let mut evaluated = self.evaluate(&included, task)?;
+        let mut evaluated = self.evaluate(&included, task)?.complete()?;
 
         let selected = match selection {
             BatchSelection::All => project
@@ -674,15 +688,31 @@ impl KeyMaterialSource for EmptyKeyMaterialSource {
     }
 }
 
+/// The devices of one project snapshot, each evaluated or with the reason why
+/// it could not be.
+struct Evaluation {
+    devices: BTreeMap<ProjectDeviceId, PlannedProjectDevice>,
+    failed: BTreeMap<ProjectDeviceId, Error>,
+}
+
+impl Evaluation {
+    /// All devices, or the first reason. Nothing is programmed while a device
+    /// that belongs to the operation is not understood.
+    fn complete(self) -> Result<BTreeMap<ProjectDeviceId, PlannedProjectDevice>> {
+        self.failed.into_values().next().map_or(Ok(self.devices), Err)
+    }
+}
+
 impl ProjectPlanner<'_> {
     /// Evaluate a single project snapshot. Status views borrow the result. A
     /// programming batch takes its selected devices, including the credentials and
     /// topology used for its preview.
-    fn evaluate(
-        &self,
-        included: &BTreeSet<ProjectDeviceId>,
-        task: ProjectTask,
-    ) -> Result<BTreeMap<ProjectDeviceId, PlannedProjectDevice>> {
+    ///
+    /// What a device lacks for itself, such as a group key, is its own failure.
+    /// A product that cannot be evaluated fails the whole snapshot: the security
+    /// tables of other devices are derived from it, and without it they would
+    /// come out wrong and not unknown.
+    fn evaluate(&self, included: &BTreeSet<ProjectDeviceId>, task: ProjectTask) -> Result<Evaluation> {
         let Self { project, state, products, keys, keyring, master_data } = *self;
         project.validate_download().map_err(|error| {
             Error::InvalidProject(ErrorDetail::new(
@@ -715,7 +745,7 @@ impl ProjectPlanner<'_> {
         let empty = EmptyKeyMaterialSource;
 
         if resolved.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok(Evaluation { devices: BTreeMap::new(), failed: BTreeMap::new() });
         }
 
         let keys = keys.unwrap_or(&empty);
@@ -729,8 +759,7 @@ impl ProjectPlanner<'_> {
         let includes_application = task.needs_application();
         let senders = includes_application.then(|| derive_senders(project, &resolved, state));
 
-        let mut evaluated = BTreeMap::new();
-        for (id, lowered) in resolved {
+        let evaluate_device = |id: ProjectDeviceId, lowered: EvaluatedProjectDevice| -> Result<PlannedProjectDevice> {
             let authored = &project.devices[&id];
             let placed = PlacedDevice::new(project, authored);
 
@@ -803,14 +832,10 @@ impl ProjectPlanner<'_> {
                 (BTreeMap::new(), None)
             };
 
-            let mut status = build::status(id.as_str(), state, authored.address, &digests);
-
-            if unbuildable.is_some() {
-                status = DeviceProgrammingStatus {
-                    individual_address: status.individual_address,
-                    ..DeviceProgrammingStatus::NONE
-                };
-            }
+            let status = match unbuildable {
+                Some(_) => build::unbuildable_status(id.as_str(), state, authored.address),
+                None => build::status(id.as_str(), state, authored.address, &digests),
+            };
 
             let options = match task {
                 ProjectTask::Update => build::update_options(status),
@@ -831,7 +856,7 @@ impl ProjectPlanner<'_> {
                 ProjectTask::Compare => DownloadOptions::APPLICATION,
             };
 
-            evaluated.insert(id.clone(), PlannedProjectDevice {
+            Ok(PlannedProjectDevice {
                 id,
                 device,
                 task,
@@ -849,10 +874,23 @@ impl ProjectPlanner<'_> {
                 association_entry_size,
                 assumed_association_entry_size,
                 warnings: lowered.warnings,
-            });
+            })
+        };
+
+        let mut devices = BTreeMap::new();
+        let mut failed = BTreeMap::new();
+        for (id, lowered) in resolved {
+            match evaluate_device(id.clone(), lowered) {
+                Ok(device) => {
+                    devices.insert(id, device);
+                }
+                Err(error) => {
+                    failed.insert(id, error);
+                }
+            }
         }
 
-        Ok(evaluated)
+        Ok(Evaluation { devices, failed })
     }
 }
 

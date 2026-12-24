@@ -219,6 +219,18 @@ pub(crate) fn status(
     }
 }
 
+/// The status of a device whose parts cannot be built, so that only its
+/// address can be compared.
+pub(crate) fn unbuildable_status(
+    id: &str,
+    state: Option<&MutableProjectState>,
+    address: IndividualAddress,
+) -> DeviceProgrammingStatus {
+    let individual_address = status(id, state, address, &BTreeMap::new()).individual_address;
+
+    DeviceProgrammingStatus { individual_address, ..DeviceProgrammingStatus::NONE }
+}
+
 /// Select a full application download when the installed program is out of date.
 /// Otherwise select the parameter and group-communication parts whose status has
 /// changed.
