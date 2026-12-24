@@ -14,7 +14,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zweidraehte_client::cli::SecurityArgs;
 use zweidraehte_client::security::Keyring;
-use zweidraehte_client::{BusTarget, IndividualAddress, KnxBus, local_networks};
+use zweidraehte_client::{BusTarget, IndividualAddress, InterfaceAccess, KnxBus, UsbIdentification, local_networks};
 use zweidraehte_commissioning::interface::InterfaceKnowledge;
 use zweidraehte_commissioning::report::{comparison_lines, info_lines, read_lines};
 use zweidraehte_commissioning::{
@@ -29,6 +29,7 @@ use zweidraehte_project::{
 use self::direct::{DirectDevice, needs_interface};
 use self::interface::{InterfaceChooser, Leg};
 use crate::error_message;
+use crate::interface::usb::UsbIdentities;
 use crate::interface::{
     Credentials, InterfaceSearch, PinnedInterface, RoutingSelection, SearchPlan, search, target_for,
 };
@@ -551,6 +552,7 @@ impl Job {
                     Some(found) => found,
                     None => self.search(tx).await,
                 };
+                let found = self.identify(found, tx).await;
 
                 // An interface is good for every device of the project, so
                 // once one is settled for this job the queue has one too. Only
@@ -599,6 +601,17 @@ impl Job {
         programming.execute_over(legs, connect, progress).await
     }
 
+    /// Ask the USB interfaces among `search` what they are. One of them is
+    /// about to be used, so they may be set up for it.
+    async fn identify(&self, mut search: InterfaceSearch, tx: &Sender<WorkerMessage>) -> InterfaceSearch {
+        if search.found.iter().any(|found| matches!(found.access, InterfaceAccess::Usb { .. })) {
+            stage(tx, "Asking the USB interfaces what they are");
+        }
+        UsbIdentities::default().complete(&mut search.found, UsbIdentification::BringUp).await;
+
+        search
+    }
+
     async fn search(&self, tx: &Sender<WorkerMessage>) -> InterfaceSearch {
         stage(tx, "Searching for interfaces");
 
@@ -615,9 +628,13 @@ impl Job {
     ) -> Result<BusTarget, String> {
         stage(tx, &format!("Looking for the interface {}", pinned.label()));
 
-        let search = async || match found {
-            Some(found) => found,
-            None => self.search(tx).await,
+        let search = async || {
+            let found = match found {
+                Some(found) => found,
+                None => self.search(tx).await,
+            };
+
+            self.identify(found, tx).await
         };
         let found = pinned.find(search).await.map_err(|error| error.to_string())?;
         let credentials = Credentials {

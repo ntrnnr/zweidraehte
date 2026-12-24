@@ -30,10 +30,16 @@ const WAIT: Duration = Duration::from_secs(3);
 ///
 /// Exhaustive by design: a new kind of access has to be kept and found again,
 /// too.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PinnedAccess {
     Server(SocketAddrV4),
-    Usb { vendor_id: u16, product_id: u16 },
+    Usb {
+        vendor_id: u16,
+        product_id: u16,
+        /// Where the system has it. It is not kept, as it changes when the
+        /// interface is unplugged.
+        path: Option<String>,
+    },
 }
 
 /// The interface chosen by hand.
@@ -54,14 +60,18 @@ pub enum PinnedError {
     Gone(String),
     #[error("the interface {chosen} chosen for this project was not found; another one, {present}, has its IP address")]
     Replaced { chosen: String, present: String },
+    #[error("there are several interfaces {0}, and none of them tells which one was chosen for this project")]
+    Ambiguous(String),
 }
 
 impl PinnedInterface {
     /// `None` for a kind of access that cannot be kept.
     pub fn of(found: &FoundInterface) -> Option<Self> {
-        let access = match found.access {
-            InterfaceAccess::Ip { control, .. } => PinnedAccess::Server(control),
-            InterfaceAccess::Usb { vendor_id, product_id } => PinnedAccess::Usb { vendor_id, product_id },
+        let access = match &found.access {
+            InterfaceAccess::Ip { control, .. } => PinnedAccess::Server(*control),
+            InterfaceAccess::Usb { vendor_id, product_id, path } => {
+                PinnedAccess::Usb { vendor_id: *vendor_id, product_id: *product_id, path: Some(path.clone()) }
+            }
             _ => return None,
         };
 
@@ -76,28 +86,54 @@ impl PinnedInterface {
     /// Whether `found` is this interface.
     pub fn is(&self, found: &FoundInterface) -> bool {
         match self.serial {
-            Some(serial) => found.serial_number == Some(serial),
+            // While a USB interface is in use, it is not asked for its number.
+            Some(serial) => {
+                found.serial_number.map_or_else(|| self.is_same_usb_port(found), |present| present == serial)
+            }
             None => self.has_access_of(found),
         }
     }
 
+    fn is_same_usb_port(&self, found: &FoundInterface) -> bool {
+        match (&self.access, &found.access) {
+            (PinnedAccess::Usb { path: Some(chosen), .. }, InterfaceAccess::Usb { path, .. }) => chosen == path,
+            _ => false,
+        }
+    }
+
     fn has_access_of(&self, found: &FoundInterface) -> bool {
-        Self::of(found).is_some_and(|found| found.access == self.access)
+        match (&self.access, &found.access) {
+            (PinnedAccess::Server(server), InterfaceAccess::Ip { control, .. }) => server == control,
+            (PinnedAccess::Usb { path: Some(_), .. }, _) => self.is_same_usb_port(found),
+            (PinnedAccess::Usb { path: None, .. }, _) => self.is_of_the_model(found),
+            _ => false,
+        }
+    }
+
+    /// Whether `found` is a USB interface of the same model.
+    fn is_of_the_model(&self, found: &FoundInterface) -> bool {
+        match (&self.access, &found.access) {
+            (
+                PinnedAccess::Usb { vendor_id, product_id, .. },
+                InterfaceAccess::Usb { vendor_id: vendor, product_id: product, .. },
+            ) => (vendor_id, product_id) == (vendor, product),
+            _ => false,
+        }
     }
 
     /// The server to ask besides a search, which may not reach it.
     pub fn server(&self) -> Option<SocketAddrV4> {
-        match self.access {
-            PinnedAccess::Server(server) => Some(server),
+        match &self.access {
+            PinnedAccess::Server(server) => Some(*server),
             PinnedAccess::Usb { .. } => None,
         }
     }
 
     /// The interface in the operator's words.
     pub fn label(&self) -> String {
-        let access = match self.access {
+        let access = match &self.access {
             PinnedAccess::Server(server) => server.to_string(),
-            PinnedAccess::Usb { vendor_id, product_id } => format!("USB {vendor_id:04X}:{product_id:04X}"),
+            PinnedAccess::Usb { vendor_id, product_id, .. } => format!("USB {vendor_id:04X}:{product_id:04X}"),
         };
 
         if self.name.is_empty() { access } else { format!("{} ({access})", self.name) }
@@ -128,6 +164,17 @@ impl PinnedInterface {
             return Ok(found.clone());
         }
 
+        // A USB interface that tells no number is only known by its model once
+        // it was unplugged. That does as long as there is one of them.
+        if self.serial.is_none() {
+            let model: Vec<_> = found.iter().filter(|found| self.is_of_the_model(found)).collect();
+            match model.as_slice() {
+                [] => {}
+                [found] => return Ok((*found).clone()),
+                _ => return Err(PinnedError::Ambiguous(self.label())),
+            }
+        }
+
         let is_in_its_place = |found: &FoundInterface| self.server().is_some() && self.has_access_of(found);
         let present = asked.or_else(|| found.into_iter().find(is_in_its_place));
 
@@ -140,6 +187,10 @@ impl PinnedInterface {
     /// One on two networks is there twice, and the way it was chosen by comes
     /// first.
     fn best_of<'a>(&self, found: &'a [FoundInterface]) -> Option<&'a FoundInterface> {
+        // Of several that are only of the same model none is this one.
+        if matches!(self, Self { serial: None, access: PinnedAccess::Usb { path: None, .. }, .. }) {
+            return None;
+        }
         let mut same = found.iter().filter(|found| self.is(found));
 
         same.clone().find(|found| self.has_access_of(found)).or_else(|| same.next())
@@ -261,6 +312,33 @@ mod tests {
         assert!(matches!(replaced, Err(PinnedError::Replaced { present, .. }) if present == "Stranger"));
         let gone = pinned.among(None, vec![server("Neighbour", 20, None)]);
         assert!(matches!(gone, Err(PinnedError::Gone(name)) if name == "Chosen (192.0.2.9:3671)"));
+    }
+
+    #[test]
+    fn a_usb_interface_is_found_again_where_it_can_be_told() {
+        let stick = |path: &str, serial| {
+            let access = InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120, path: path.into() };
+            let mut found = FoundInterface::new("Stick", access);
+            found.serial_number = serial;
+
+            found
+        };
+        let other = stick("b", Some([0x00, 0xC5, 0, 0, 0, 8]));
+
+        // By its number, wherever it is plugged in.
+        let known = PinnedInterface::of(&stick("a", Some(SERIAL))).expect("it can be kept");
+        let moved = stick("c", Some(SERIAL));
+        assert_eq!(known.among(None, vec![other.clone(), moved.clone()]), Ok(moved));
+        assert!(matches!(known.among(None, vec![other]), Err(PinnedError::Gone(_))));
+        assert!(known.is(&stick("a", None)), "it is in use, and was not asked");
+
+        // By its place, and later by its model if there is only one.
+        let mut mute = PinnedInterface::of(&stick("a", None)).expect("it can be kept");
+        let (here, there) = (stick("a", None), stick("b", None));
+        assert_eq!(mute.among(None, vec![there.clone(), here.clone()]), Ok(here.clone()));
+        mute.access = PinnedAccess::Usb { vendor_id: 0x147B, product_id: 0x5120, path: None };
+        assert_eq!(mute.among(None, vec![there.clone()]), Ok(there.clone()));
+        assert!(matches!(mute.among(None, vec![there, here]), Err(PinnedError::Ambiguous(_))));
     }
 
     #[test]

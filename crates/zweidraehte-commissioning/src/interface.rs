@@ -40,16 +40,14 @@ use zweidraehte_project::{AuthoredProject, IpServiceSecurity, ProjectDevice, Pro
 ///
 /// Exhaustive by design: an interface without any of these could not be
 /// recognised again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum InterfaceKey {
     Serial([u8; 6]),
     /// A server that does not tell its serial number.
     Server(SocketAddrV4),
-    // TODO: Tells the model and not the interface, as USB search does.
-    Usb {
-        vendor_id: u16,
-        product_id: u16,
-    },
+    /// A USB interface that did not tell its serial number yet, by where the
+    /// system has it. It is another one once it was unplugged.
+    Usb(String),
 }
 
 impl InterfaceKey {
@@ -59,9 +57,7 @@ impl InterfaceKey {
         match (found.serial_number, &found.access) {
             (Some(serial), _) => Some(Self::Serial(serial)),
             (None, InterfaceAccess::Ip { control, .. }) => Some(Self::Server(*control)),
-            (None, InterfaceAccess::Usb { vendor_id, product_id }) => {
-                Some(Self::Usb { vendor_id: *vendor_id, product_id: *product_id })
-            }
+            (None, InterfaceAccess::Usb { path, .. }) => Some(Self::Usb(path.clone())),
             _ => None,
         }
     }
@@ -78,12 +74,12 @@ pub struct InterfaceKnowledge {
 }
 
 impl InterfaceKnowledge {
-    pub fn is_confirmed(&self, key: InterfaceKey) -> bool {
-        self.confirmed.contains(&key)
+    pub fn is_confirmed(&self, key: &InterfaceKey) -> bool {
+        self.confirmed.contains(key)
     }
 
-    pub fn credentials_of(&self, key: InterfaceKey) -> Option<&SecureCredentials> {
-        self.credentials.iter().find(|(known, _)| *known == key).map(|(_, credentials)| credentials)
+    pub fn credentials_of(&self, key: &InterfaceKey) -> Option<&SecureCredentials> {
+        self.credentials.iter().find(|(known, _)| known == key).map(|(_, credentials)| credentials)
     }
 
     /// Take `credentials` in place of those entered before.
@@ -181,7 +177,7 @@ pub fn rank_interfaces(
         }
 
         let device = project_device(project, interface);
-        let is_confirmed = InterfaceKey::of(interface).is_some_and(|key| knowledge.is_confirmed(key));
+        let is_confirmed = InterfaceKey::of(interface).is_some_and(|key| knowledge.is_confirmed(&key));
 
         let refusal = match device {
             _ if is_confirmed => None,
@@ -269,7 +265,7 @@ impl UsableInterface {
             return Ok(BusTarget::Ip(control));
         }
 
-        if let Some(entered) = InterfaceKey::of(&self.found).and_then(|key| knowledge.credentials_of(key)) {
+        if let Some(entered) = InterfaceKey::of(&self.found).and_then(|key| knowledge.credentials_of(&key)) {
             return Ok(BusTarget::IpSecureTunnel(SecureTunnelTarget::new(control, entered.clone())));
         }
 

@@ -25,7 +25,7 @@ use zweidraehte_editor::interface::{
 };
 use zweidraehte_editor::worker::{InterfaceRequest, NotDirect};
 use zweidraehte_editor::{OperationId, Prompt, Session};
-use zweidraehte_project::ProjectDeviceId;
+use zweidraehte_project::{ProjectDeviceId, format_serial};
 
 use crate::dialog::{self, Choice, Heading, field};
 use crate::icons;
@@ -641,7 +641,14 @@ fn access_of(found: &FoundInterface) -> String {
                 parts.push(texts().secured_access.to_owned());
             }
         }
-        InterfaceAccess::Usb { vendor_id, product_id } => parts.push(format!("USB {vendor_id:04X}:{product_id:04X}")),
+        InterfaceAccess::Usb { vendor_id, product_id, path } => {
+            parts.push(format!("USB {vendor_id:04X}:{product_id:04X}"));
+            // Two of one model have the same name.
+            parts.push(match &found.serial_number {
+                Some(serial) => format_serial(serial),
+                None => path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned(),
+            });
+        }
         _ => {}
     }
 
@@ -670,7 +677,7 @@ fn standing(session: &Session, found: &FoundInterface) -> String {
         return (texts().is_project_device)(&label_of_device(project, &device.id));
     }
 
-    let is_confirmed = InterfaceKey::of(found).is_some_and(|key| session.interface_knowledge().is_confirmed(key));
+    let is_confirmed = InterfaceKey::of(found).is_some_and(|key| session.interface_knowledge().is_confirmed(&key));
     if is_confirmed { texts().is_confirmed_interface } else { texts().is_unknown_interface }.to_owned()
 }
 

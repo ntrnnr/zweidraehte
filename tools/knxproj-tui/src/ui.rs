@@ -3347,7 +3347,11 @@ mod layout_tests {
             device_management: None,
             secured: Default::default(),
         });
-        let usb = FoundInterface::new("Stick", InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120 });
+        let usb = FoundInterface::new("Stick", InterfaceAccess::Usb {
+            vendor_id: 0x147B,
+            product_id: 0x5120,
+            path: "/sys/hidraw3".into(),
+        });
         let search = |found: &[&FoundInterface], errors: &[&str]| InterfaceSearch {
             found: found.iter().map(|interface| (*interface).clone()).collect(),
             errors: errors.iter().map(|error| (*error).to_owned()).collect(),

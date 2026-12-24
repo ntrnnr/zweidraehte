@@ -159,12 +159,41 @@ fn a_neighbour_with_the_same_addresses_is_never_used() {
     assert_eq!(order(&rank(&project, &["floor_button"], &found)), [("main_interface", Some(1))]);
 }
 
+/// A USB interface counts like any other once it has said what it is, and one
+/// that has not is told from another of its model.
+#[test]
+fn a_usb_interface_is_known_by_its_serial_number_or_its_place() {
+    let project = project("plain");
+    let stick = |path: &str, serial| {
+        let access = InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120, path: path.into() };
+        let mut found = FoundInterface::new(path, access);
+        found.serial_number = serial;
+
+        found
+    };
+
+    let own = stick("own", main_server().serial_number);
+    let found = [stick("first", None), stick("second", None), own];
+    let ranking = rank(&project, &["floor_button"], &found);
+    assert_eq!(order(&ranking), [("main_interface", Some(1))]);
+    assert_eq!(reasons(&ranking), [Refusal::Unknown, Refusal::Unknown]);
+
+    let confirmed = InterfaceKey::of(&found[1]).into_iter().collect();
+    let knowledge = InterfaceKnowledge { confirmed, ..InterfaceKnowledge::default() };
+    let ranking = rank_with(&project, &["floor_button"], &found[..2], &knowledge);
+    assert_eq!(order(&ranking), [("second", None)]);
+}
+
 #[test]
 fn an_interface_the_operator_confirmed_is_used_after_those_of_the_project() {
     let project = project("plain");
     let with_serial = server(9, IndividualAddress::new(1, 1, 250), Some([0x00, 0xC5, 0, 0, 0, 9]));
     let without_serial = server(10, IndividualAddress::new(7, 7, 7), None);
-    let usb = FoundInterface::new("Stick", InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120 });
+    let usb = FoundInterface::new("Stick", InterfaceAccess::Usb {
+        vendor_id: 0x147B,
+        product_id: 0x5120,
+        path: "/sys/hidraw3".into(),
+    });
 
     let found = [usb, without_serial, with_serial, main_server()];
     let mut knowledge = InterfaceKnowledge::default();

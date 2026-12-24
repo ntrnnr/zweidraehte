@@ -186,7 +186,7 @@ impl DirectDevice {
         };
 
         let entered = InterfaceKey::of(server)
-            .and_then(|key| knowledge.credentials_of(key))
+            .and_then(|key| knowledge.credentials_of(&key))
             .filter(|credentials| credentials.user_id == MANAGEMENT_USER);
         let secure = match (entered, keyring) {
             (Some(entered), _) => Ok(SecureTunnelTarget::device_management(

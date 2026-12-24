@@ -322,7 +322,7 @@ pub fn routing_warnings<'a>(
     }
 
     let is_unknown = |found: &&FoundInterface| {
-        let is_confirmed = InterfaceKey::of(found).is_some_and(|key| knowledge.is_confirmed(key));
+        let is_confirmed = InterfaceKey::of(found).is_some_and(|key| knowledge.is_confirmed(&key));
 
         routes_in(found) == Some(selection.group) && !is_confirmed && project_device(project, found).is_none()
     };

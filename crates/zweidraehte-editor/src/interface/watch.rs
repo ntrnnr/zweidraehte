@@ -15,8 +15,9 @@ use std::net::SocketAddrV4;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use zweidraehte_client::{FoundInterface, InterfaceAccess};
+use zweidraehte_client::{FoundInterface, InterfaceAccess, UsbIdentification};
 
+use super::usb::UsbIdentities;
 use super::{InterfaceSearch, SearchPlan, plan_here, search};
 
 /// The pause between two searches while nobody looks at the list.
@@ -189,9 +190,18 @@ fn merge(listed: &mut Vec<ListedInterface>, found: Vec<FoundInterface>, now: Ins
         known.is_missing = true;
     }
 
-    for interface in found {
+    for mut interface in found {
         match listed.iter_mut().find(|known| is_same_interface(&known.interface, &interface)) {
-            Some(known) => *known = ListedInterface { interface, seen: now, is_missing: false },
+            Some(known) => {
+                // A USB interface that is in use is not asked what it is. It is
+                // still the one that said so before.
+                if matches!(interface.access, InterfaceAccess::Usb { .. }) && interface.serial_number.is_none() {
+                    interface.serial_number = known.interface.serial_number;
+                    interface.individual_address = interface.individual_address.or(known.interface.individual_address);
+                    interface.medium = interface.medium.or(known.interface.medium);
+                }
+                *known = ListedInterface { interface, seen: now, is_missing: false };
+            }
             None => listed.push(ListedInterface { interface, seen: now, is_missing: false }),
         }
     }
@@ -226,10 +236,18 @@ fn run(
         }
     };
 
+    let mut identities = UsbIdentities::default();
+
     loop {
         // The networks are listed anew each time: an adapter may have been
         // plugged in since.
-        let search = runtime.block_on(search(SearchPlan { server, ..plan_here(networks.as_deref()) }));
+        let search = runtime.block_on(async {
+            let mut search = search(SearchPlan { server, ..plan_here(networks.as_deref()) }).await;
+            // Nobody asked for an interface to be used yet.
+            identities.complete(&mut search.found, UsbIdentification::Passive).await;
+
+            search
+        });
         if results.send(search).is_err() {
             return;
         }
@@ -304,5 +322,23 @@ mod tests {
         merge(&mut listed, vec![server(1, false)], start + PAUSE);
         assert_eq!(listed.len(), 1);
         assert!(!reaches_a_bus(&listed[0].interface));
+    }
+
+    #[test]
+    fn a_usb_interface_in_use_is_still_the_one_it_was() {
+        let stick = |serial| {
+            let access = InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120, path: "a".into() };
+            let mut found = FoundInterface::new("Stick", access);
+            found.serial_number = serial;
+
+            found
+        };
+        let serial = Some([0x00, 0xC5, 0, 0, 0, 9]);
+        let mut listed = Vec::new();
+
+        merge(&mut listed, vec![stick(serial)], Instant::now());
+        merge(&mut listed, vec![stick(None)], Instant::now());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].interface.serial_number, serial);
     }
 }

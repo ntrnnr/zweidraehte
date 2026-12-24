@@ -20,6 +20,7 @@ use crate::error_message;
 pub(crate) mod kept;
 mod pinned;
 mod routing;
+pub(crate) mod usb;
 mod watch;
 
 pub use pinned::{EnteredServer, PinnedAccess, PinnedError, PinnedInterface, ServerProblem, ServerQuery};
@@ -198,7 +199,7 @@ pub fn interface_label(interface: &FoundInterface) -> String {
                 access
             }
         }
-        InterfaceAccess::Usb { vendor_id, product_id } => format!("USB {vendor_id:04X}:{product_id:04X}"),
+        InterfaceAccess::Usb { vendor_id, product_id, .. } => format!("USB {vendor_id:04X}:{product_id:04X}"),
         _ => "unknown".to_owned(),
     };
 
@@ -337,7 +338,7 @@ pub fn target_for(found: &FoundInterface, credentials: Credentials<'_>) -> Resul
         && secured.tunnelling
     {
         let key = InterfaceKey::of(found);
-        if let Some(entered) = key.and_then(|key| credentials.knowledge.credentials_of(key)) {
+        if let Some(entered) = key.and_then(|key| credentials.knowledge.credentials_of(&key)) {
             return Ok(BusTarget::IpSecureTunnel(SecureTunnelTarget::new(*control, entered.clone())));
         }
 
@@ -452,7 +453,11 @@ mod tests {
         tunnel.tunnels = Some(TunnelCount::new(3, 4));
         assert_eq!(interface_label(&tunnel), "Line 1 1.1.0 Tp1 — KNX/IP tunnel 192.168.1.20:3671, 3 of 4 tunnels free");
 
-        let usb = FoundInterface::new("", InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120 });
+        let usb = FoundInterface::new("", InterfaceAccess::Usb {
+            vendor_id: 0x147B,
+            product_id: 0x5120,
+            path: "/sys/hidraw3".into(),
+        });
         assert_eq!(interface_label(&usb), "(unnamed) — USB 147B:5120");
 
         let router = FoundInterface::new("Router", InterfaceAccess::Ip {

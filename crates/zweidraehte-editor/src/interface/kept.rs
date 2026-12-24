@@ -113,7 +113,7 @@ pub fn load(project: &Path) -> Result<Kept, String> {
         Some(Chosen::Usb { name, serial, vendor_id, product_id }) => InterfaceSelection::Pinned(PinnedInterface {
             name,
             serial: serial.as_ref().map(serial_of).transpose()?,
-            access: PinnedAccess::Usb { vendor_id, product_id },
+            access: PinnedAccess::Usb { vendor_id, product_id, path: None },
         }),
         Some(Chosen::Routing { network, group, address, key }) => InterfaceSelection::Routing(RoutingSelection {
             network,
@@ -154,9 +154,11 @@ pub fn choose(project: &Path, selection: &InterfaceSelection) -> Result<(), Stri
         InterfaceSelection::Pinned(pinned) => {
             let (name, serial) = (pinned.name.clone(), pinned.serial.as_ref().map(format_serial));
 
-            Some(match pinned.access {
-                PinnedAccess::Server(endpoint) => Chosen::Server { name, serial, endpoint },
-                PinnedAccess::Usb { vendor_id, product_id } => Chosen::Usb { name, serial, vendor_id, product_id },
+            Some(match &pinned.access {
+                PinnedAccess::Server(endpoint) => Chosen::Server { name, serial, endpoint: *endpoint },
+                PinnedAccess::Usb { vendor_id, product_id, .. } => {
+                    Chosen::Usb { name, serial, vendor_id: *vendor_id, product_id: *product_id }
+                }
             })
         }
         InterfaceSelection::Routing(routing) => Some(Chosen::Routing {
@@ -214,7 +216,7 @@ mod tests {
         let stick = PinnedInterface {
             name: String::new(),
             serial: None,
-            access: PinnedAccess::Usb { vendor_id: 0x147B, product_id: 0x5120 },
+            access: PinnedAccess::Usb { vendor_id: 0x147B, product_id: 0x5120, path: None },
         };
         for pinned in [server, stick] {
             choose(&project, &InterfaceSelection::Pinned(pinned.clone())).expect("the file can be written");

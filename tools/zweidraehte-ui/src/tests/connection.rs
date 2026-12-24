@@ -244,7 +244,7 @@ fn entered_for_secured_server(harness: &mut Harness<'_, App>) -> SecureCredentia
     let key = InterfaceKey::of(&secured_server()).expect("it has a serial number");
     let knowledge = harness.state_mut().session_mut().interface_knowledge();
 
-    knowledge.credentials_of(key).expect("they were entered").clone()
+    knowledge.credentials_of(&key).expect("they were entered").clone()
 }
 
 /// The search does not reach every interface. This one is on this machine, and
@@ -324,7 +324,7 @@ fn an_operation_asks_before_it_uses_an_interface_the_project_does_not_know() {
 
     let chosen = chosen_interface(bus.answer());
     assert_eq!(chosen.found, server("Neighbour", 9));
-    assert!(chosen.knowledge.is_confirmed(InterfaceKey::of(&chosen.found).expect("it has a serial number")));
+    assert!(chosen.knowledge.is_confirmed(&InterfaceKey::of(&chosen.found).expect("it has a serial number")));
     assert!(!has_text(&harness, "Choose an interface"));
     assert!(!project.path.with_file_name(".zweidraehte").join("interfaces.toml").exists(), "nobody asked to keep it");
 
@@ -408,7 +408,7 @@ fn an_operation_gets_the_credentials_of_the_interface_it_is_given() {
 
     let chosen = chosen_interface(bus.answer());
     let key = InterfaceKey::of(&chosen.found).expect("it has a serial number");
-    assert_eq!(chosen.knowledge.credentials_of(key).map(|known| known.user_id), Some(1));
+    assert_eq!(chosen.knowledge.credentials_of(&key).map(|known| known.user_id), Some(1));
 }
 
 #[test]

@@ -257,13 +257,13 @@ impl Session {
         target_for(interface, self.credentials())?;
 
         if let Some(key) = InterfaceKey::of(interface)
-            && !self.knowledge.is_confirmed(key)
+            && !self.knowledge.is_confirmed(&key)
         {
             match key {
                 InterfaceKey::Serial(serial) if is_kept => {
                     kept::confirm(self.editor.path(), serial).map_err(InterfaceError::NotRemembered)?;
                 }
-                _ => self.confirmed_for_now.push(key),
+                _ => self.confirmed_for_now.push(key.clone()),
             }
             self.knowledge.confirmed.push(key);
         }

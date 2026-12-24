@@ -126,6 +126,17 @@ found, the operation fails: neither another interface of the project nor
 the one that has its IP address now takes its place. An interface that tells no
 serial number is known by its IP address and port.
 
+A USB interface is asked for its address and serial number when it is plugged
+in, and then counts like any other. The system lets several programs open the
+same interface, and each gets the answers to the other's requests. So one that
+another program has open is not asked. Only Linux says so, and only of programs of
+the same user. Nothing is changed in the interface either: one that is not in
+cEMI mode says nothing until an operation starts, which sets it to that mode. A USB
+interface that tells no serial number is known by its USB port until it is
+unplugged, and after that by its model, as long as there is only one of it.
+`--usb=PATH` opens exactly one of several; `knx-loader interfaces` has the path
+where there are two of one model.
+
 With "Use an IP address" the editor takes a server that no search finds,
 because the network passes on no multicast. The server is asked at this address
 what it is. One that does not answer can be chosen all the same, for later.

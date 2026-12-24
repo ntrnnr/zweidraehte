@@ -343,22 +343,22 @@ fn a_chosen_interface_is_confirmed_for_the_queue_or_from_then_on() {
     assert!(matches!(answer, Ok(Answer::Interface(chosen)) if chosen.found == hall));
 
     for index in 0..2 {
-        assert!(session.interface_knowledge().is_confirmed(key), "operation {index} does not ask again");
+        assert!(session.interface_knowledge().is_confirmed(&key), "operation {index} does not ask again");
         bus.borrow()[index].done(ProjectBatchReport::default());
         session.poll_operations();
     }
-    assert!(!session.interface_knowledge().is_confirmed(key), "the queue is through");
+    assert!(!session.interface_knowledge().is_confirmed(&key), "the queue is through");
 
     session.enqueue(ask("button", DeviceTask::Info)).expect("project saves");
     ask_for_interface(&mut session, &bus);
     session.choose_interface(&hall, true).expect("it can be used");
     bus.borrow()[2].done(ProjectBatchReport::default());
     session.poll_operations();
-    assert!(session.interface_knowledge().is_confirmed(key));
+    assert!(session.interface_knowledge().is_confirmed(&key));
 
     // The project says so to whoever opens it next.
     let editor = ProjectEditor::open(session.editor().path()).expect("project opens");
-    assert!(Session::new(editor, SessionSettings::default()).interface_knowledge().is_confirmed(key));
+    assert!(Session::new(editor, SessionSettings::default()).interface_knowledge().is_confirmed(&key));
 }
 
 /// The interface chosen by hand is the one of the project the next time, too,
@@ -422,5 +422,5 @@ fn a_secured_interface_is_chosen_once_its_credentials_were_entered() {
 
     let Ok(Answer::Interface(chosen)) = bus.borrow_mut()[0].answers.try_recv() else { panic!("an interface") };
     let key = InterfaceKey::of(&hall).expect("it has an endpoint");
-    assert_eq!(chosen.knowledge.credentials_of(key).map(|credentials| credentials.user_id), Some(2));
+    assert_eq!(chosen.knowledge.credentials_of(&key).map(|credentials| credentials.user_id), Some(2));
 }

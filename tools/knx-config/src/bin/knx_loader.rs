@@ -2128,7 +2128,9 @@ async fn run_programming_mode(
 /// Print the interfaces a search finds, a line each: how it is reached, its
 /// individual address and medium where it says them, and its name.
 async fn run_interfaces(wait: Duration, from: Option<std::net::Ipv4Addr>) -> Result<()> {
-    use zweidraehte_client::connector::{InterfaceAccess, IpSearch, local_networks, search_ip_on, search_usb};
+    use zweidraehte_client::connector::{
+        FoundInterface, InterfaceAccess, IpSearch, local_networks, search_ip_on, search_usb,
+    };
 
     let search = IpSearch::new().waiting(wait);
 
@@ -2151,6 +2153,12 @@ async fn run_interfaces(wait: Duration, from: Option<std::net::Ipv4Addr>) -> Res
     if found.is_empty() {
         println!("no interface found");
     }
+
+    let model = |interface: &FoundInterface| match interface.access {
+        InterfaceAccess::Usb { vendor_id, product_id, .. } => Some((vendor_id, product_id)),
+        _ => None,
+    };
+    let models: Vec<_> = found.iter().filter_map(model).collect();
 
     for interface in found {
         let access = match interface.access {
@@ -2178,7 +2186,14 @@ async fn run_interfaces(wait: Duration, from: Option<std::net::Ipv4Addr>) -> Res
 
                 format!("--server={control} ({})", services.join(", "))
             }
-            InterfaceAccess::Usb { vendor_id, product_id } => format!("--usb={vendor_id:04X}:{product_id:04X}"),
+            // Two of one model take the path to tell them apart.
+            InterfaceAccess::Usb { vendor_id, product_id, path } => {
+                if models.iter().filter(|model| **model == (vendor_id, product_id)).count() > 1 {
+                    format!("--usb={path}")
+                } else {
+                    format!("--usb={vendor_id:04X}:{product_id:04X}")
+                }
+            }
             _ => "unknown".to_owned(),
         };
 
