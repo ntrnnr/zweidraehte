@@ -29,6 +29,7 @@ zweidraehte-proto = { version = "0.1.0", path = "../../crates/zweidraehte-proto"
 egui_kittest = { version = "0.38.1", features = ["wgpu"] }
 qrcode = { version = "0.14", default-features = false }
 tempfile = "=3.25.0"
+tokio = { version = "1", features = ["sync"] }
 zweidraehte-commissioning = { path = "../../crates/zweidraehte-commissioning" }
 zweidraehte-editor = { path = "../../crates/zweidraehte-editor", features = ["test-fixtures"] }
 zweidraehte-fdsk-label = { path = "../../crates/zweidraehte-fdsk-label" }

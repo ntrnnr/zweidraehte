@@ -28,6 +28,7 @@ mod layout;
 mod logo;
 mod navigation;
 mod network;
+mod operations;
 mod parameters;
 mod picker;
 mod properties;

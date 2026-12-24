@@ -44,6 +44,7 @@ use crate::theme::{COLOURS, DEFAULT_COLOUR, Palette, install};
 
 mod catalog;
 mod certificates;
+mod operations;
 mod several;
 
 /// Two rooms on one floor, two lines, and nets of which one is secured.

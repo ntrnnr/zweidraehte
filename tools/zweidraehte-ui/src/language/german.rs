@@ -389,7 +389,95 @@ pub const TEXTS: Texts = Texts {
     slow_resender: "Telegramme für langsame Empfänger weitergeben",
     decimal_point: ",",
 
+    // Operations on the bus
+    operations: "Vorgänge",
+    no_operations: "Es wurde noch nichts an ein Gerät gesendet.",
+    finished: "Abgeschlossen",
+    clear_finished: "Abgeschlossene entfernen",
+    take_from_queue: "Aus der Warteschlange nehmen",
+    in_queue: "In der Warteschlange",
+    starting: "Wird gestartet",
+    steps: "Schritte",
+    done: "Erledigt",
+    waits_for_answer: "Wartet auf eine Antwort",
+    operation_failed: "Ein Vorgang ist fehlgeschlagen",
+    program: "Programmieren",
+    unload: "Entladen",
+    program_all: "Adresse und Applikation programmieren",
+    program_changes: "Änderungen programmieren",
+    program_application: "Applikation programmieren",
+    program_address: "Physikalische Adresse programmieren",
+    overwrite_address: "Physikalische Adresse überschreiben",
+    program_affected: "Alle geänderten Geräte programmieren",
+    unload_application: "Applikation entladen",
+    unload_all: "Adresse und Applikation entladen",
+    compare_device: "Mit dem Projekt vergleichen",
+    device_info: "Geräteinformationen",
+    read_parameters: "Am Gerät eingestellte Parameter lesen",
+    restart_device: "Neu starten",
+    programs_devices: "Diese Geräte werden nacheinander programmiert:",
+    programs_changed_devices: "Alle Geräte, deren Stand vom Projekt abweicht, werden programmiert. Welche das sind, ist noch nicht bekannt.",
+    nothing_changed: "Es gibt nichts zu programmieren: Alles ist auf dem Stand des Projekts.",
+    restarts_devices: "Diese Geräte werden nacheinander neu gestartet:",
+    current_address: "Aktuelle physikalische Adresse",
+    current_address_rule: "Die Adresse, unter der das Gerät jetzt erreichbar ist",
+    press_button: "Programmiertaste am Gerät drücken",
+    goes_on_by_itself: "Danach geht es von selbst weiter.",
+    use_serial_number: "Seriennummer verwenden",
+    switch_interface: "USB-Schnittstelle selbst verwenden",
+    no_access_key: "Ein Zugriffsschlüssel hat 8 Hexadezimalziffern.",
+    no_certificate: "Das ist weder ein Gerätezertifikat noch ein Schlüssel aus 32 Hexadezimalziffern.",
+    load_completely: "Vollständig programmieren?",
+    program_as_replacement: "Als Ersatzgerät programmieren?",
+    write_key: "Den Schlüssel des Projekts schreiben und vollständig programmieren?",
+    take_address: "Dem anderen Gerät die Adresse wegnehmen?",
+    load_address: "Die Adresse programmieren?",
+    load_address_by_button: "Die Adresse mit der Programmiertaste programmieren?",
+    take_over_values: "Diese Werte ins Projekt übernehmen",
+    still_running: "Ein Vorgang läuft noch",
+    interrupts_operation: "Ein Gerät, das gerade programmiert wird, hat danach möglicherweise keine funktionierende Applikation. Was in der Warteschlange steht, wird nicht mehr ausgeführt.",
+    close_anyway: "Trotzdem schließen",
+
     // With something in them
+    step_of: |step, all| format!("Schritt {step} von {all}"),
+    octets_of: |done, all| format!("{done} von {all} Oktetten"),
+    asks_access_key: |level| {
+        format!("Das Gerät nimmt den Zugriffsschlüssel des Projekts nicht an und gewährt ohne ihn nur Stufe {level}.")
+    },
+    asks_certificate: |serial| {
+        format!(
+            "Das Gerät mit der Seriennummer {serial} nimmt keinen Schlüssel des Projekts an. Sein Zertifikat wird benötigt."
+        )
+    },
+    has_other_program: |device| {
+        format!(
+            "{device} enthält nicht das Applikationsprogramm des Projekts. Nur die Änderungen zu programmieren, ist daher nicht möglich."
+        )
+    },
+    is_other_device: |device, old, new| {
+        format!("{device} hatte die Seriennummer {old}. Das Gerät, das jetzt antwortet, hat {new}.")
+    },
+    has_other_key: |device| {
+        format!(
+            "{device} verwendet einen anderen Schlüssel als bei der letzten Programmierung. Möglicherweise wurde es auf Werkseinstellungen zurückgesetzt."
+        )
+    },
+    address_is_taken: |device, address| {
+        format!("Ein anderes Gerät verwendet bereits {address}, die Adresse von {device}.")
+    },
+    answers_elsewhere: |device, address, at| {
+        format!(
+            "{device} antwortet nicht unter {address}, sondern unter {at}. Dort wurde es über seine Seriennummer gefunden."
+        )
+    },
+    does_not_answer: |device, address| {
+        format!(
+            "{device} antwortet nicht unter {address}. Möglicherweise wurde es auf Werkseinstellungen zurückgesetzt."
+        )
+    },
+    took_over: |taken, unshown, unread| {
+        format!("Übernommene Werte: {taken}. In der Konfiguration nicht sichtbar: {unshown}. Nicht lesbar: {unread}.")
+    },
     catalog_not_read: |reason| format!("Die Produkte können nicht gelesen werden: {reason}"),
     imported_products: |count, file| match count {
         1 => format!("1 Produkt aus {file} importiert"),
@@ -486,6 +574,20 @@ pub const TEXTS: Texts = Texts {
         0 => format!("{name} gelöscht"),
         1 => format!("{name} und 1 Verknüpfung gelöscht"),
         _ => format!("{name} und {links} Verknüpfungen gelöscht"),
+    },
+    unloads_application: |count| match count {
+        1 => "Dieses Gerät ist ohne Funktion, bis es wieder programmiert wird. Seine physikalische Adresse behält es.",
+        _ => {
+            "Diese Geräte sind ohne Funktion, bis sie wieder programmiert werden. Ihre physikalischen Adressen behalten sie."
+        }
+    },
+    unloads_all: |count| match count {
+        1 => {
+            "Dieses Gerät ist ohne Funktion, bis es wieder programmiert wird, und verliert seine physikalische Adresse."
+        }
+        _ => {
+            "Diese Geräte sind ohne Funktion, bis sie wieder programmiert werden, und verlieren ihre physikalischen Adressen."
+        }
     },
     octet_count: |count| if count == 1 { "1 Oktett".into() } else { format!("{count} Oktette") },
     about_services: |apdu| {

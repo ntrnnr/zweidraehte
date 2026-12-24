@@ -389,7 +389,89 @@ pub const TEXTS: Texts = Texts {
     slow_resender: "Pass telegrams on to slow receivers",
     decimal_point: ".",
 
+    // Operations on the bus
+    operations: "Operations",
+    no_operations: "Nothing has been sent to a device yet.",
+    finished: "Finished",
+    clear_finished: "Clear the finished ones",
+    take_from_queue: "Take out of the queue",
+    in_queue: "Waiting for its turn",
+    starting: "Starting",
+    steps: "Steps",
+    done: "Done",
+    waits_for_answer: "Waiting for an answer",
+    operation_failed: "An operation failed",
+    program: "Program",
+    unload: "Unload",
+    program_all: "Program address and application",
+    program_changes: "Program the changes",
+    program_application: "Program the application",
+    program_address: "Program the individual address",
+    overwrite_address: "Overwrite the individual address",
+    program_affected: "Program all changed devices",
+    unload_application: "Unload the application",
+    unload_all: "Unload address and application",
+    compare_device: "Compare with the project",
+    device_info: "Device information",
+    read_parameters: "Read parameters set on the device",
+    restart_device: "Restart",
+    programs_devices: "These devices are programmed one after the other:",
+    programs_changed_devices: "Every device that does not have what the project says is programmed. Which ones these are is not known yet.",
+    nothing_changed: "There is nothing to program: everything is as the project says.",
+    restarts_devices: "These devices are restarted one after the other:",
+    current_address: "Current individual address",
+    current_address_rule: "The address the device answers at now",
+    press_button: "Press the programming button on the device",
+    goes_on_by_itself: "It goes on by itself once the device is found.",
+    use_serial_number: "Use the serial number",
+    switch_interface: "Use the USB interface itself",
+    no_access_key: "An access key has 8 hexadecimal digits.",
+    no_certificate: "This is neither a device certificate nor a key of 32 hexadecimal digits.",
+    load_completely: "Program all of it?",
+    program_as_replacement: "Program it as the replacement?",
+    write_key: "Write the key of the project and program all of it?",
+    take_address: "Take the address away from the other device?",
+    load_address: "Program the address?",
+    load_address_by_button: "Program the address, with the programming button?",
+    take_over_values: "Take these values over into the project",
+    still_running: "An operation is still running",
+    interrupts_operation: "A device that is being programmed may be left without a working application. What is waiting in the queue is not done.",
+    close_anyway: "Close anyway",
+
     // With something in them
+    step_of: |step, all| format!("Step {step} of {all}"),
+    octets_of: |done, all| format!("{done} of {all} octets"),
+    asks_access_key: |level| {
+        format!("The device does not accept the access key of the project, and grants only level {level} without it.")
+    },
+    asks_certificate: |serial| {
+        format!(
+            "The device with serial number {serial} accepts none of the keys of the project. Its certificate is needed."
+        )
+    },
+    has_other_program: |device| {
+        format!(
+            "{device} does not hold the application program of the project, so programming only the changes is not possible."
+        )
+    },
+    is_other_device: |device, old, new| {
+        format!("{device} had the serial number {old}. The device that answers now has {new}.")
+    },
+    has_other_key: |device| {
+        format!(
+            "{device} uses another key than the one it was last programmed with. It may have been reset to its factory settings."
+        )
+    },
+    address_is_taken: |device, address| format!("Another device already uses {address}, the address of {device}."),
+    answers_elsewhere: |device, address, at| {
+        format!("{device} does not answer at {address}, but at {at}, where it was found by its serial number.")
+    },
+    does_not_answer: |device, address| {
+        format!("{device} does not answer at {address}. It may have been reset to its factory settings.")
+    },
+    took_over: |taken, unshown, unread| {
+        format!("Values taken over: {taken}. Not shown by the configuration: {unshown}. Not readable: {unread}.")
+    },
     catalog_not_read: |reason| format!("The products cannot be read: {reason}"),
     imported_products: |count, file| match count {
         1 => format!("Imported 1 product from {file}"),
@@ -475,6 +557,14 @@ pub const TEXTS: Texts = Texts {
         0 => format!("Deleted {name}"),
         1 => format!("Deleted {name} and 1 link"),
         _ => format!("Deleted {name} and {links} links"),
+    },
+    unloads_application: |count| match count {
+        1 => "This device stops working until it is programmed again. It keeps its individual address.",
+        _ => "These devices stop working until they are programmed again. They keep their individual addresses.",
+    },
+    unloads_all: |count| match count {
+        1 => "This device stops working until it is programmed again, and loses its individual address.",
+        _ => "These devices stop working until they are programmed again, and lose their individual addresses.",
     },
     octet_count: |count| if count == 1 { "1 octet".into() } else { format!("{count} octets") },
     about_services: |apdu| {

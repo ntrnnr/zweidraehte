@@ -10049,6 +10049,7 @@ dependencies = [
  "serde",
  "sys-locale",
  "tempfile",
+ "tokio",
  "zweidraehte-client",
  "zweidraehte-commissioning",
  "zweidraehte-download",

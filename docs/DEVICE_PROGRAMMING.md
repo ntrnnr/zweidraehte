@@ -1222,8 +1222,8 @@ cargo run -p zweidraehte-ui -- project.knx
 ```
 
 It shows the project and edits names, descriptions, addresses, rooms and the
-like in the properties at the right. Nothing can be programmed yet. `Ctrl+S`
-saves, `Ctrl+Z` and `Ctrl+Shift+Z` undo and redo.
+like in the properties at the right. `Ctrl+S` saves, `Ctrl+Z` and
+`Ctrl+Shift+Z` undo and redo.
 
 Each project is a tab with one or more panes. A pane shows the buildings, the
 topology, the group addresses or the catalog as a tree, and beside it a table of
@@ -1464,7 +1464,25 @@ for. The settings, the window size and the projects last opened are kept
 between runs.
 
 The selector in the toolbar names the interface that operations will use. It
-searches the network only when asked to.
+searches the network when asked to, and when an operation starts while it is on
+"Automatic". That takes only an interface that is in the project.
+
+"Program" in the toolbar and in the menu of a device row works on the selected
+devices: address and application, only the changes, the application, the
+address, unloading, comparing with the project, device information, reading
+parameters that were set on the device, and a restart. "Program all changed
+devices" finds out by itself which those are. One device is programmed without a
+question. Several devices, and everything that unloads, are asked about first.
+
+Operations run one after the other, and several devices in the order of their
+addresses. The project is saved before each one starts. The list of operations
+is at the right, in the place of the properties, and shows progress, results and
+the steps taken. What an operation asks, such as to press the programming
+button, is answered there, and the tab of the project says that it waits.
+Operations go on while another project or page is shown. A device that is being
+loaded cannot be stopped from the window: an operation ends early only where it
+asks something. Closing the project or the window meanwhile is asked about,
+since the device may be left without a working application.
 
 Its tests run without a screen. Two of them draw the themes in every colour
 offered and need a graphics adapter, so they have to be asked for. They leave

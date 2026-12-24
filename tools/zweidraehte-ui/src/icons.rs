@@ -63,6 +63,17 @@ pub const IMPORT: &str = regular::DOWNLOAD_SIMPLE;
 pub const EXPORT: &str = regular::UPLOAD_SIMPLE;
 pub const CONNECTION: &str = regular::PLUGS_CONNECTED;
 
+pub const OPERATIONS: &str = regular::LIST_CHECKS;
+pub const PROGRAM_DEVICE: &str = regular::DOWNLOAD;
+pub const UNLOAD_DEVICE: &str = regular::UPLOAD;
+pub const COMPARE: &str = regular::GIT_DIFF;
+pub const READ_DEVICE: &str = regular::SLIDERS_HORIZONTAL;
+pub const RESTART: &str = regular::POWER;
+pub const QUEUED: &str = regular::HOURGLASS;
+pub const RUNNING: &str = regular::PLAY;
+pub const ASKS: &str = regular::HAND_POINTING;
+pub const SUCCEEDED: &str = regular::CHECK_CIRCLE;
+
 pub const FOLLOW_SYSTEM: &str = regular::CIRCLE_HALF;
 pub const LIGHT: &str = regular::SUN;
 pub const DARK: &str = regular::MOON;

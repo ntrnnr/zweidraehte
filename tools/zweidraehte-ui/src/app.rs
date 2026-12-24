@@ -12,7 +12,7 @@ use rfd::AsyncFileDialog;
 use zweidraehte_editor::{ProjectEditor, Session, SessionSettings, error_message};
 
 use crate::connection::Interfaces;
-use crate::dialog::{Choice, Heading};
+use crate::dialog::{Choice, Heading, Question, Reason};
 use crate::files::FilePicker;
 use crate::home::{self, HomeAction, RecentProject, RecentProjects, project_name};
 use crate::language::{Language, set_language, texts};
@@ -62,6 +62,9 @@ pub struct App {
     /// Why the last project could not be opened.
     problem: Option<String>,
     closing: Option<Closing>,
+    /// What is to be closed once the user has agreed to interrupt the
+    /// operation that runs.
+    interrupting: Option<Closing>,
     /// The user has decided, so the window closes the next time.
     may_quit: bool,
 }
@@ -85,6 +88,7 @@ impl App {
             datapoint_types: Vec::new(),
             problem: None,
             closing: None,
+            interrupting: None,
             may_quit: false,
         }
     }
@@ -153,22 +157,65 @@ impl App {
     }
 
     /// Close a project, or ask what becomes of its edits first.
-    ///
-    /// TODO: Running operations need a question too, once there are any.
     fn ask_to_close(&mut self, index: usize) {
-        if self.projects[index].has_unsaved_edits() {
+        if self.projects[index].has_running_operation() {
             self.page = Page::Project(index);
-            self.closing = Some(Closing::Project(index));
+            self.interrupting = Some(Closing::Project(index));
         } else {
-            self.close(index);
+            self.ask_about_edits(Closing::Project(index));
         }
     }
 
-    /// Hold the window open while a project has unsaved edits, and ask.
+    /// The question that comes second, where there is one.
+    fn ask_about_edits(&mut self, closing: Closing) {
+        match closing {
+            Closing::Project(index) if !self.projects[index].has_unsaved_edits() => self.close(index),
+            Closing::Project(index) => {
+                self.page = Page::Project(index);
+                self.closing = Some(closing);
+            }
+            Closing::Window => self.closing = Some(closing),
+        }
+    }
+
+    /// Ask before an operation is left to itself. The worker is a thread of
+    /// this program, so one that ends takes it along in the middle of a load.
+    fn show_running_question(&mut self, ui: &Ui) {
+        let Some(closing) = self.interrupting else { return };
+
+        let question = Question {
+            title: texts().still_running.to_owned(),
+            reasons: vec![Reason { text: texts().interrupts_operation.to_owned(), list: Vec::new() }],
+            yes: texts().close_anyway,
+        };
+        let Some(answer) = dialog::ask(ui, &question) else { return };
+        self.interrupting = None;
+        if !answer {
+            return;
+        }
+
+        if matches!(closing, Closing::Window) && !self.projects.iter().any(Workspace::has_unsaved_edits) {
+            self.may_quit = true;
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        } else {
+            self.ask_about_edits(closing);
+        }
+    }
+
+    /// Hold the window open while a project has unsaved edits or an operation
+    /// that runs, and ask.
     fn guard_window(&mut self, context: &Context) {
         let is_closing = context.input(|input| input.viewport().close_requested());
 
-        if is_closing && !self.may_quit && self.projects.iter().any(Workspace::has_unsaved_edits) {
+        if !is_closing || self.may_quit {
+            return;
+        }
+
+        if self.projects.iter().any(Workspace::has_running_operation) {
+            context.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.closing = None;
+            self.interrupting = Some(Closing::Window);
+        } else if self.projects.iter().any(Workspace::has_unsaved_edits) {
             context.send_viewport_cmd(ViewportCommand::CancelClose);
             self.closing = Some(Closing::Window);
         }
@@ -266,6 +313,10 @@ impl App {
         self.take_files(&ui.ctx().clone());
         self.interfaces.poll(ui);
         self.guard_window(&ui.ctx().clone());
+        for project in &mut self.projects {
+            project.poll_operations(ui.ctx());
+        }
+        self.show_running_question(ui);
         self.show_closing_question(ui);
 
         let palette = Palette::from_ui(ui);
@@ -326,7 +377,9 @@ impl App {
                 for (index, project) in self.projects.iter().enumerate() {
                     let name = project_name(project.session().editor().path());
                     let is_active = self.page == Page::Project(index);
-                    let summary = if project.has_unsaved_edits() {
+                    let summary = if project.waits_for_answer() {
+                        texts().waits_for_answer.to_owned()
+                    } else if project.has_unsaved_edits() {
                         format!("{} · {}", texts().unsaved_edits, project.summary())
                     } else {
                         project.summary()

@@ -8,17 +8,16 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[cfg(test)]
-use eframe::egui::Context;
 use eframe::egui::containers::menu::MenuButton;
 use eframe::egui::{
-    Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Key, Label, Layout as Arrangement, Margin,
-    Modifiers, Panel, PointerButton, Popup, Rect, Response, RichText, Sense, TextStyle, Ui, UiBuilder, Vec2,
-    WidgetInfo, accesskit, pos2, vec2,
+    Align, Align2, Button, CentralPanel, Color32, Context, CursorIcon, FontId, Frame, Key, Label,
+    Layout as Arrangement, Margin, Modifiers, Panel, PointerButton, Popup, Rect, Response, RichText, Sense, TextStyle,
+    Ui, UiBuilder, Vec2, WidgetInfo, accesskit, pos2, vec2,
 };
 use rfd::AsyncFileDialog;
 use zweidraehte_editor::keys::EditableKey;
-use zweidraehte_editor::{DeviceLoad, ProjectEditor, Session, error_message};
+use zweidraehte_editor::worker::OperationRequest;
+use zweidraehte_editor::{DeviceLoad, OperationId, OperationPoll, ProjectEditor, Session, error_message};
 use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId, SegmentRef};
 
 use crate::adding::AddForm;
@@ -36,6 +35,7 @@ use crate::language::{Language, language, texts};
 use crate::layout::{Direction, Layout, PaneId, SPLITTER};
 use crate::navigation::{History, Item, Place, View};
 use crate::network::AddressForm;
+use crate::operations::{self, Command, CurrentAddressForm, ListAction, OperationsView};
 use crate::parameters::{ParameterAction, ParameterView};
 use crate::properties::{self, Change, Form, Properties, Request, Section, TextField, changed_by, shared_properties};
 use crate::renumber::renumbered;
@@ -46,7 +46,9 @@ use crate::structure::{self, Action, Addition};
 use crate::table::RowAction;
 use crate::theme::{Palette, bold_family, strong};
 use crate::tree::{Node, TreeState, path_to};
-use crate::widgets::{BAR_HEIGHT, ROUND_BUTTON, bar, icon_button, message_bar, name_button, round_button, tab_button};
+use crate::widgets::{
+    BAR_HEIGHT, ROUND_BUTTON, badge, bar, icon_button, message_bar, name_button, round_button, tab_button,
+};
 
 // ================================================================================
 // One pane
@@ -264,6 +266,8 @@ enum PaneAction {
     Edit(Vec<(Item, Change)>),
     /// Ask for product files to import.
     Import,
+    /// Do something with devices over the bus.
+    Operate(Command),
     Split(Direction),
     Close,
 }
@@ -299,6 +303,11 @@ enum Dialog {
     },
     Keyring(KeyringForm),
     Certificates(CertificateForm),
+    Operate {
+        command: Command,
+        question: Question,
+    },
+    CurrentAddress(CurrentAddressForm),
 }
 
 /// Why edits were not made.
@@ -350,6 +359,14 @@ fn make(session: &mut Session, edits: &[(Item, Change)], agreed: Option<&Questio
 // The project
 // ================================================================================
 
+/// What the panel at the right has. One of them is open, and the other is a
+/// line that opens it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Properties,
+    Operations,
+}
+
 enum Message {
     Notice(String),
     Problem(String),
@@ -372,6 +389,9 @@ pub struct Workspace {
     history: History,
 
     shows_properties: bool,
+    /// Which of the two is open at the right.
+    side: Side,
+    operations: OperationsView,
     section: Section,
     form: Form,
     /// What several items have in common, until something changes. It is not
@@ -405,6 +425,8 @@ const TREE_SHARE: f32 = 0.45;
 /// A pane smaller than twice this cannot be split further.
 const MIN_PANE: Vec2 = vec2(300.0, 150.0);
 
+/// How often to look what a running operation says.
+const OPERATION_POLL: Duration = Duration::from_millis(100);
 /// How often to look whether a product package is read.
 const PRODUCT_POLL: Duration = Duration::from_millis(100);
 
@@ -435,6 +457,8 @@ impl Workspace {
             focused: 0,
             history: History::default(),
             shows_properties: true,
+            side: Side::Properties,
+            operations: OperationsView::default(),
             section: Section::Settings,
             form: Form::default(),
             shared: None,
@@ -1070,8 +1094,106 @@ impl Workspace {
                 self.dialog = Some(Dialog::Certificates(form));
             }
 
+            Some(Dialog::Operate { command, question }) => match ask(ui, &question) {
+                Some(true) => self.enqueue(command.requests(None)),
+                Some(false) => {}
+                None => self.dialog = Some(Dialog::Operate { command, question }),
+            },
+
+            Some(Dialog::CurrentAddress(mut form)) => match (form.show(ui), form.address()) {
+                (Some(true), Ok(address)) => self.enqueue(form.command.requests(Some(address))),
+                (Some(false), _) => {}
+                _ => self.dialog = Some(Dialog::CurrentAddress(form)),
+            },
+
             None => {}
         }
+    }
+
+    // ================================================================================
+    // Operations on the bus
+    // ================================================================================
+
+    /// Do `command`, or ask first what it needs to know.
+    fn operate(&mut self, command: Command) {
+        if !self.finish_typing() {
+            return;
+        }
+
+        if command.overwrites_address_of().is_some() {
+            self.dialog = Some(Dialog::CurrentAddress(CurrentAddressForm::new(&self.session, command)));
+        } else if let Some(question) = command.question(&self.session) {
+            self.dialog = Some(Dialog::Operate { command, question });
+        } else {
+            self.enqueue(command.requests(None));
+        }
+    }
+
+    fn enqueue(&mut self, requests: Vec<OperationRequest>) {
+        self.message = None;
+
+        for request in requests {
+            // An operation works on the project as it is on disk, so it is
+            // saved first. Where that fails none of them can start.
+            if let Err(error) = self.session.enqueue(request) {
+                self.message = Some(Message::Problem((texts().not_saved)(&error_message(&error))));
+                return;
+            }
+        }
+
+        self.after_operation_save();
+        self.show_operations();
+    }
+
+    /// A save makes the keys that are missing, and may have something to say.
+    fn after_operation_save(&mut self) {
+        self.keys_changed();
+        if let Some(notice) = self.session.editor_mut().take_notice() {
+            self.message = Some(Message::Notice(notice));
+        }
+    }
+
+    fn show_operations(&mut self) {
+        // What is being typed into the properties would be out of sight.
+        if self.finish_typing() {
+            self.side = Side::Operations;
+            self.shows_properties = true;
+        }
+    }
+
+    /// Take what the running operation has to say. The queue goes on while
+    /// another project is in front, so this is not left to [`Self::show`].
+    pub fn poll_operations(&mut self, context: &Context) {
+        if self.session.poll_operations() == OperationPoll::Finished {
+            self.after_operation_save();
+        }
+
+        // Nothing goes on before the question is answered.
+        if self.operations.has_new_question(&self.session) {
+            self.show_operations();
+        }
+
+        if self.has_running_operation() {
+            context.request_repaint_after(OPERATION_POLL);
+        }
+    }
+
+    pub fn has_running_operation(&self) -> bool {
+        self.session.running().is_some()
+    }
+
+    pub fn waits_for_answer(&self) -> bool {
+        self.operations.overview(&self.session).is_asking
+    }
+
+    /// Give the parameters of a device the values that were read from it.
+    fn take_over(&mut self, id: OperationId) {
+        self.message = match self.session.take_over_read(id) {
+            Ok(done) => {
+                done.map(|done| (texts().took_over)(done.taken, done.unshown, done.unread)).map(Message::Notice)
+            }
+            Err(error) => Some(Message::Problem(error_message(&error))),
+        };
     }
 
     // ================================================================================
@@ -1231,7 +1353,7 @@ impl Workspace {
                 .default_size(290.0)
                 .size_range(220.0..=480.0)
                 .frame(frame)
-                .show(ui, |ui| self.show_properties(ui));
+                .show(ui, |ui| self.show_side(ui));
         } else {
             Panel::right("properties rail")
                 .exact_size(BAR_HEIGHT)
@@ -1318,6 +1440,7 @@ impl Workspace {
             self.show_edit_buttons(ui);
             ui.separator();
             self.show_change_buttons(ui);
+            self.show_program_menu(ui);
 
             // The way to the item gets what the buttons leave, and is cut
             // off there.
@@ -1394,6 +1517,19 @@ impl Workspace {
         };
         if let Some(addition) = chosen.cloned() {
             self.change(self.focused, Action::Add(addition));
+        }
+    }
+
+    /// What to do with the selected devices, or with all of the project.
+    fn show_program_menu(&mut self, ui: &mut Ui) {
+        let devices = devices_among(self.session.editor().project(), &self.panes[&self.focused].subjects());
+
+        let label = format!("{}  {}  {}", icons::PROGRAM_DEVICE, texts().program, icons::COLLAPSE);
+        let (_, shown) =
+            MenuButton::from_button(Button::new(label)).ui(ui, |ui| operations::show_project_menu(ui, &devices));
+
+        if let Some(command) = shown.and_then(|shown| shown.inner) {
+            self.operate(command);
         }
     }
 
@@ -1495,22 +1631,71 @@ impl Workspace {
         }
     }
 
+    /// The properties and the operations, of which one is open.
+    fn show_side(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+
+        match self.side {
+            Side::Properties => {
+                let frame = Frame::new();
+                let foot = Panel::bottom("operations head").exact_size(BAR_HEIGHT).resizable(false).frame(frame);
+                foot.show_separator_line(false).show(ui, |ui| self.show_operations_head(ui));
+                self.show_properties(ui);
+            }
+            Side::Operations => {
+                self.show_properties_head(ui);
+                self.show_operations_head(ui);
+
+                match self.operations.show(ui, &mut self.session) {
+                    Some(ListAction::TakeOver(id)) => self.take_over(id),
+                    Some(ListAction::Open(device)) => self.prepare(&Item::Device(device)),
+                    None => {}
+                }
+            }
+        }
+    }
+
+    fn show_properties_head(&mut self, ui: &mut Ui) {
+        let is_open = self.side == Side::Properties;
+
+        let head = side_head(ui, icons::PROPERTIES, texts().properties, is_open, |ui| {
+            if round_button(ui, icons::EXPAND, texts().collapse_properties).clicked() {
+                self.finish_typing();
+                self.shows_properties = false;
+            }
+        });
+        if head.clicked() {
+            self.side = Side::Properties;
+        }
+    }
+
+    fn show_operations_head(&mut self, ui: &mut Ui) {
+        let palette = Palette::from_ui(ui);
+        let overview = self.operations.overview(&self.session);
+
+        let head = side_head(ui, icons::OPERATIONS, texts().operations, self.side == Side::Operations, |ui| {
+            if overview.unfinished > 0 {
+                let place = ui.max_rect().right_center();
+                let area = badge(ui, place, overview.unfinished);
+                ui.add_space(area.width());
+            }
+            if overview.is_asking {
+                ui.colored_label(palette.warning, icons::ASKS).on_hover_text(texts().waits_for_answer);
+            }
+            if overview.has_failed {
+                ui.colored_label(palette.error, icons::PROBLEM).on_hover_text(texts().operation_failed);
+            }
+        });
+        if head.clicked() && self.finish_typing() {
+            self.side = Side::Operations;
+        }
+    }
+
     fn show_properties(&mut self, ui: &mut Ui) {
         let palette = Palette::from_ui(ui);
         let subjects = self.panes[&self.focused].subjects();
 
-        ui.spacing_mut().item_spacing.y = 0.0;
-        bar(ui, palette.panel, |ui| {
-            ui.label(RichText::new(icons::PROPERTIES).size(16.0).color(palette.accent));
-            ui.label(strong(texts().properties));
-
-            ui.with_layout(Arrangement::right_to_left(Align::Center), |ui| {
-                if round_button(ui, icons::EXPAND, texts().collapse_properties).clicked() {
-                    self.finish_typing();
-                    self.shows_properties = false;
-                }
-            });
-        });
+        self.show_properties_head(ui);
         let count = self.panes[&self.focused].selection().len();
         if count > 1 {
             Frame::new().fill(palette.strip).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -1597,9 +1782,37 @@ impl Workspace {
 
             if response.on_hover_text(name).clicked() {
                 self.section = section;
+                self.side = Side::Properties;
                 self.shows_properties = true;
             }
         }
+
+        // At the foot, where the line for them is in the open panel.
+        let foot = Panel::bottom("operations rail").exact_size(BAR_HEIGHT).resizable(false).frame(Frame::new());
+        foot.show(ui, |ui| {
+            let palette = Palette::from_ui(ui);
+            let overview = self.operations.overview(&self.session);
+            let (icon, colour, name) = if overview.is_asking {
+                (icons::ASKS, palette.warning, texts().waits_for_answer)
+            } else if overview.has_failed {
+                (icons::PROBLEM, palette.error, texts().operation_failed)
+            } else if overview.unfinished > 0 {
+                (icons::OPERATIONS, palette.accent, texts().operations)
+            } else {
+                (icons::OPERATIONS, palette.text, texts().operations)
+            };
+
+            let (area, response) = ui.allocate_exact_size(Vec2::splat(BAR_HEIGHT), Sense::click());
+            response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, true, texts().operations));
+            if response.hovered() {
+                ui.painter().rect_filled(area, 0.0, palette.hovered);
+            }
+            ui.painter().text(area.center(), Align2::CENTER_CENTER, icon, FontId::proportional(17.0), colour);
+
+            if response.on_hover_text(name).clicked() {
+                self.show_operations();
+            }
+        });
     }
 
     /// The tabs of the properties: an icon with its name below.
@@ -1724,6 +1937,7 @@ impl Workspace {
                 }
             }
             Some((pane, PaneAction::Change(action))) => self.change(pane, action),
+            Some((_, PaneAction::Operate(command))) => self.operate(command),
             Some((_, PaneAction::Import)) => self.pick_products(ui),
             Some((_, PaneAction::Edit(edits))) => {
                 if self.finish_typing() {
@@ -1790,6 +2004,37 @@ fn within<R>(ui: &mut Ui, name: (&str, PaneId), area: Rect, contents: impl FnOnc
         contents(ui)
     })
     .inner
+}
+
+/// The head of the properties or of the operations, all of which opens them.
+/// `extras` go to the right edge.
+fn side_head(ui: &mut Ui, icon: &str, title: &str, is_open: bool, extras: impl FnOnce(&mut Ui)) -> Response {
+    let palette = Palette::from_ui(ui);
+    let place = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), BAR_HEIGHT));
+
+    // Below what the bar has on it, or it would take the clicks of that.
+    let response = ui.interact(place, ui.scope_id().with(title), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(accesskit::Role::Button, true, is_open, title));
+    let fill = if response.hovered() && !is_open { palette.hovered } else { palette.panel };
+
+    bar(ui, fill, |ui| {
+        let colour = if is_open { palette.accent } else { palette.text_weak };
+        ui.label(RichText::new(icon).size(16.0).color(colour));
+        ui.add(Label::new(strong(title)).selectable(false));
+        ui.with_layout(Arrangement::right_to_left(Align::Center), extras);
+    });
+    ui.painter().hline(place.x_range(), place.top(), palette.border_stroke());
+
+    response
+}
+
+/// The devices among `items`, in the order of their addresses.
+fn devices_among(project: &AuthoredProject, items: &[Item]) -> Vec<ProjectDeviceId> {
+    let device = |item: &Item| if let Item::Device(id) = item { project.devices.get(id) } else { None };
+    let mut devices: Vec<_> = items.iter().filter_map(device).collect();
+    devices.sort_by_key(|device| device.address.0);
+
+    devices.into_iter().map(|device| device.id.clone()).collect()
 }
 
 /// A line that can be dragged. Returns how far it was moved.
@@ -1867,10 +2112,23 @@ fn row_menu(
 ) -> Option<PaneAction> {
     let mut asked = None;
     response.context_menu(|ui| {
-        asked = structure::show_menu(ui, session, view, &items_to(nodes, item), &about());
+        let items = about();
+
+        // Only where devices are all there is: what is done with a line or a
+        // room is not meant for each device in it.
+        if items.iter().all(|item| matches!(item, Item::Device(_))) {
+            let devices = devices_among(session.editor().project(), &items);
+            let label = format!("{}  {}", icons::PROGRAM_DEVICE, texts().program);
+            let command = ui.menu_button(label, |ui| operations::show_menu(ui, &devices)).inner.flatten();
+            asked = command.map(PaneAction::Operate);
+            ui.separator();
+        }
+
+        let change = structure::show_menu(ui, session, view, &items_to(nodes, item), &items);
+        asked = asked.take().or(change.map(PaneAction::Change));
     });
 
-    asked.map(PaneAction::Change)
+    asked
 }
 
 fn object_menu(
