@@ -9,6 +9,8 @@
 //!                                      └─ credentials ─┘
 //! ```
 
+use std::net::Ipv4Addr;
+
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
@@ -30,6 +32,7 @@ use crate::icons;
 use crate::language::texts;
 use crate::operations::label_of_device;
 use crate::report::password_field;
+use crate::routing::{RoutingForm, routing_label};
 use crate::theme::{Palette, strong};
 
 const MENU_WIDTH: f32 = 460.0;
@@ -50,6 +53,7 @@ pub struct Interfaces {
     problem: Option<String>,
     /// The interface chosen in the menu, whose credentials are missing.
     credentials: Option<CredentialForm>,
+    routing: Option<RoutingForm>,
     question: Option<Question>,
 }
 
@@ -104,6 +108,7 @@ impl Interfaces {
         let selection = match &session.settings().interface {
             InterfaceSelection::Automatic => texts().automatic.to_owned(),
             InterfaceSelection::Fixed(target) => target_label(target),
+            InterfaceSelection::Routing(routing) => routing_label(routing),
         };
 
         // As wide as most interfaces need, so the toolbar keeps its shape
@@ -124,11 +129,9 @@ impl Interfaces {
     fn show_choices(&mut self, ui: &mut Ui, session: &mut Session, devices: &[ProjectDeviceId]) {
         let palette = Palette::from_ui(ui);
 
-        let in_use = match &session.settings().interface {
-            InterfaceSelection::Automatic => None,
-            InterfaceSelection::Fixed(target) => Some(target.clone()),
-        };
-        let automatic = ui.selectable_label(in_use.is_none(), texts().automatic);
+        let selection = session.settings().interface.clone();
+        let is_automatic = matches!(selection, InterfaceSelection::Automatic);
+        let automatic = ui.selectable_label(is_automatic, texts().automatic);
         if automatic.on_hover_text(texts().automatic_help).clicked() {
             session.settings_mut().interface = InterfaceSelection::Automatic;
             self.problem = None;
@@ -140,13 +143,25 @@ impl Interfaces {
 
         ui.separator();
 
-        let is_in_use = |found: &FoundInterface| in_use.as_ref().is_some_and(|target| leads_to(target, found));
-        if let Some(chosen) = self.show_list(ui, session, is_in_use, |_| None) {
-            self.choose(session, chosen);
+        let is_in_use =
+            |found: &FoundInterface| matches!(&selection, InterfaceSelection::Fixed(target) if leads_to(target, found));
+        if let Some(chosen) = self.show_list(ui, session, is_in_use, |_| None, reaches_a_bus) {
+            match routing_group(&chosen) {
+                Some(group) => self.routing = Some(RoutingForm::new(session, devices, Some(group))),
+                None => self.choose(session, chosen),
+            }
             // A problem is said in the menu.
             if self.problem.is_none() {
                 ui.close();
             }
+        }
+
+        ui.separator();
+        let is_routing = matches!(selection, InterfaceSelection::Routing(_));
+        if ui.selectable_label(is_routing, format!("{} …", texts().choose_routing)).clicked() {
+            self.problem = None;
+            self.routing = Some(RoutingForm::new(session, devices, None));
+            ui.close();
         }
 
         // Whether credentials are right shows only when an operation uses
@@ -201,13 +216,15 @@ impl Interfaces {
 
     /// The interfaces that are there, and the checkbox for the devices that
     /// are none. Returns the one that was clicked. `reason` says why an
-    /// interface is not used without asking.
+    /// interface is not used without asking, and `can_be_used` which ones can
+    /// be clicked.
     fn show_list(
         &mut self,
         ui: &mut Ui,
         session: &Session,
         is_selected: impl Fn(&FoundInterface) -> bool,
         reason: impl Fn(&FoundInterface) -> Option<String>,
+        can_be_used: impl Fn(&FoundInterface) -> bool,
     ) -> Option<FoundInterface> {
         let palette = Palette::from_ui(ui);
         let mut clicked = None;
@@ -223,7 +240,7 @@ impl Interfaces {
                         let found = &listed.interface;
                         let standing = reason(found).unwrap_or_else(|| standing(session, found));
 
-                        if show_row(ui, listed, is_selected(found), &standing).clicked() {
+                        if show_row(ui, listed, is_selected(found), can_be_used(found), &standing).clicked() {
                             clicked = Some(found.clone());
                         }
                     }
@@ -260,6 +277,19 @@ impl Interfaces {
         if let Some(mut question) = self.question.take() {
             if !self.show_question(ui, session, &mut question) {
                 self.question = Some(question);
+            }
+            return true;
+        }
+
+        if let Some(mut form) = self.routing.take() {
+            // The routers in the group are to be up to date.
+            self.is_shown = true;
+
+            let found: Vec<_> = self.watch.interfaces().iter().map(|listed| &listed.interface).collect();
+            match form.show(ui, session, &found) {
+                Some(Some(selection)) => session.settings_mut().interface = InterfaceSelection::Routing(selection),
+                Some(None) => {}
+                None => self.routing = Some(form),
             }
             return true;
         }
@@ -357,7 +387,7 @@ impl Interfaces {
                 let refused = refused.iter().find(|refused| is_same_interface(&refused.found, found));
                 refused.map(|refused| describe_refusal(session, &refused.reason))
             };
-            if let Some(clicked) = self.show_list(ui, session, is_selected, reason) {
+            if let Some(clicked) = self.show_list(ui, session, is_selected, reason, opens_a_bus) {
                 question.chosen = Some(clicked);
                 question.problem = None;
             }
@@ -481,10 +511,9 @@ impl CredentialForm {
 
 /// One interface: its name, how it is reached, and what the project knows of
 /// it.
-fn show_row(ui: &mut Ui, listed: &ListedInterface, is_selected: bool, standing: &str) -> Response {
+fn show_row(ui: &mut Ui, listed: &ListedInterface, is_selected: bool, can_be_used: bool, standing: &str) -> Response {
     let palette = Palette::from_ui(ui);
     let found = &listed.interface;
-    let can_be_used = opens_a_bus(found);
 
     let colour = if can_be_used { palette.text } else { palette.text_weak };
     let name = TextFormat::simple(TextStyle::Body.resolve(ui.style()), colour);
@@ -505,11 +534,19 @@ fn show_row(ui: &mut Ui, listed: &ListedInterface, is_selected: bool, standing: 
     row.on_disabled_hover_text(why_not)
 }
 
-/// Whether operations can use the interface as it is.
+/// The group of a router that offers no tunnel, which can only be used by
+/// routing.
+fn routing_group(found: &FoundInterface) -> Option<Ipv4Addr> {
+    match found.access {
+        InterfaceAccess::Ip { tunnelling: false, routing, .. } => routing,
+        _ => None,
+    }
+}
+
+/// Whether the interface answers an operation that asks for one.
 ///
-/// TODO: Routing takes an address of its own and, where it is secured, the
-/// backbone key. Until these can be entered, a router without tunnels is only
-/// listed.
+/// TODO: Routing takes more than a click, so a router without tunnels is no
+/// answer yet. It has to be chosen before the operation starts.
 fn opens_a_bus(found: &FoundInterface) -> bool {
     matches!(found.access, InterfaceAccess::Ip { tunnelling: true, .. } | InterfaceAccess::Usb { .. })
 }

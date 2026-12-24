@@ -110,7 +110,7 @@ pub const TEXTS: Texts = Texts {
     routes_on: |server, group| format!("Routing {server} auf {group}"),
     no_bus_access: |server| format!("{server}, kein Zugang zu einem Bus"),
     no_bus_access_help: "Dieses Gerät bietet nur Zugang zu sich selbst.",
-    only_routes: "Dieses Gerät bietet nur Routing und keinen Tunnel. Routing wird noch nicht unterstützt.",
+    only_routes: "Dieses Gerät bietet nur Routing. Routing wird in der Symbolleiste gewählt, bevor der Vorgang beginnt.",
     secured_access: "gesichert",
     free_tunnels: |free, total| format!("{free} von {total} Tunneln frei"),
     does_not_answer_now: "Hat auf die letzte Suche nicht geantwortet",
@@ -146,6 +146,44 @@ pub const TEXTS: Texts = Texts {
     authentication_code_help: "Optional",
     without_authentication_code: "Ohne den Code wird nicht geprüft, ob es die richtige Schnittstelle ist.",
     credentials_are_not_kept: "Sie gelten, bis das Projekt geschlossen wird, und werden nicht gespeichert.",
+    routing_choice: "KNXnet/IP-Routing",
+    choose_routing: "Routing verwenden",
+    routing_help: "Das Programm nimmt als eigenes Gerät an der KNX-IP-Linie teil. Jeder Router in der Multicast-Gruppe leitet weiter, was es sendet.",
+    routing_as: |group, address| format!("Routing {group} als {address}"),
+    routing_network: "Netzwerk",
+    system_network: "Vom System gewählt",
+    network_is_down: " (nicht verbunden)",
+    network_is_gone: |name| format!("{name} (nicht vorhanden)"),
+    routing_group: "Multicast-Adresse der Linie",
+    routing_group_help: "Port 3671, wie von der Norm vorgegeben",
+    no_multicast_address: "Eine Multicast-Adresse liegt zwischen 224.0.0.0 und 239.255.255.255.",
+    groups_in_use: "Ebenfalls in Verwendung:",
+    tool_address: "Physikalische Adresse des Programms",
+    tool_address_help: "Eine freie auf der KNX-IP-Linie",
+    no_tool_address: "Das ist keine physikalische Adresse eines Geräts.",
+    tool_address_taken: "Diese Adresse ist im Projekt schon vergeben.",
+    routing_security: "Sicherheit",
+    plain_routing: "Nicht gesichert",
+    project_backbone_key: "Backbone-Schlüssel des Projekts",
+    no_project_backbone_key: "Das Projekt hat keinen Backbone-Schlüssel.",
+    other_backbone_key: "Anderer Backbone-Schlüssel",
+    routing_key_help: "32 Hexadezimalziffern",
+    key_is_not_kept: "Er gilt, bis das Projekt geschlossen wird, und wird nicht gespeichert.",
+    no_routing_key: "Das ist kein Backbone-Schlüssel.",
+    group_is_unknown: "Keine KNX-IP-Linie des Projekts hat diese Multicast-Adresse.",
+    line_has_other_group: |line, group| {
+        format!("Die ausgewählten Geräte liegen unterhalb der KNX-IP-Linie {line} mit der Multicast-Adresse {group}.")
+    },
+    tool_address_elsewhere: |line| {
+        format!("Die Adresse liegt nicht auf der KNX-IP-Linie {line}. Antworten kommen möglicherweise nicht zurück.")
+    },
+    line_is_secured: "Das Routing auf dieser Linie ist im Projekt gesichert. Ihre Geräte ignorieren ungesichertes Routing.",
+    line_is_plain: "Das Routing auf dieser Linie ist im Projekt nicht gesichert. Ihre Geräte ignorieren gesichertes Routing.",
+    unknown_routers: |names| {
+        format!(
+            "In derselben Gruppe sind Router, die das Projekt nicht kennt: {names}. Sie gehören möglicherweise zu einer anderen Anlage."
+        )
+    },
 
     // Toolbar and panes
     back: "Zurück",

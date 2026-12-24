@@ -3,11 +3,14 @@
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-use zweidraehte_client::{BusTarget, FoundInterface, IndividualAddress};
+use zweidraehte_client::{BusTarget, FoundInterface, IndividualAddress, InterfaceAccess, local_networks};
 use zweidraehte_editor::catalog::CatalogPlacement;
-use zweidraehte_editor::interface::{InterfaceError, InterfaceSelection, direct_target_for, target_for, target_label};
+use zweidraehte_editor::interface::{
+    EnteredRouting, InterfaceError, InterfaceSelection, direct_target_for, routing_warnings, target_for, target_label,
+};
 use zweidraehte_editor::status::StatusCalculation;
 use zweidraehte_editor::topology::TopologyAction;
 use zweidraehte_editor::worker::{DeviceTask, OperationRequest, ProgrammingOperation, ProgrammingScope, UnloadScope};
@@ -38,7 +41,7 @@ pub use form::{
 };
 
 pub use operations::{
-    CredentialForm, InterfaceMenu, OperationPopup, OperationUi, ProgrammingDialog, ProgrammingTarget,
+    CredentialForm, InterfaceMenu, OperationPopup, OperationUi, ProgrammingDialog, ProgrammingTarget, RoutingForm,
 };
 #[cfg(feature = "images")]
 use pictures::Pictures;
@@ -2792,10 +2795,14 @@ impl App {
     fn use_interface(&mut self, found: &FoundInterface, target: Result<BusTarget, InterfaceError>) {
         let target = match target {
             Ok(target) => target,
-            Err(error @ InterfaceError::RoutingOnly) => {
-                self.set_status_message(format!("{error}: start the TUI with --routing and an address of its own"));
+            // It takes more to know than which router it is.
+            Err(InterfaceError::RoutingOnly) => {
+                let group = match found.access {
+                    InterfaceAccess::Ip { routing, .. } => routing,
+                    _ => None,
+                };
 
-                return;
+                return self.open_routing(group);
             }
             Err(error) => {
                 self.refuse_interface(found, &error);
@@ -2810,6 +2817,57 @@ impl App {
         if let Some(session) = self.workspace.session_mut() {
             session.settings_mut().interface = InterfaceSelection::Fixed(target);
         }
+    }
+
+    /// Ask how to take part in KNXnet/IP routing, in `group` where a router
+    /// was chosen.
+    pub fn open_routing(&mut self, group: Option<Ipv4Addr>) {
+        let Some(session) = self.workspace.session() else { return };
+        let Some(menu) = &mut self.operations.interface_menu else { return };
+
+        let has_project_key = session.has_backbone_key();
+        let mut entered = match &session.settings().interface {
+            InterfaceSelection::Routing(chosen) => EnteredRouting::from_selection(chosen),
+            _ => EnteredRouting::proposed(session.editor().project(), &[], has_project_key),
+        };
+        if let Some(group) = group {
+            entered.group = group.to_string();
+        }
+
+        // Without the list there is still the network the system chooses.
+        let networks = local_networks().unwrap_or_default().into_iter().map(|network| network.name).collect();
+        menu.routing = Some(RoutingForm::new(entered, networks, has_project_key));
+    }
+
+    /// Use the routing that was typed. What looks wrong about it is said
+    /// first, and a second time it is used all the same.
+    pub fn submit_routing(&mut self) {
+        let Some(session) = self.workspace.session_mut() else { return };
+        let Some(form) = self.operations.interface_menu.as_mut().and_then(|menu| menu.routing.as_mut()) else { return };
+
+        let project = session.editor().project();
+        let selection = match form.entered.check(project) {
+            Ok(selection) => selection,
+            Err(problem) => {
+                form.error = Some(problem.to_string());
+                return;
+            }
+        };
+        form.error = None;
+
+        if form.warnings.is_empty() {
+            let found = self.operations.interfaces.interfaces().iter().map(|known| &known.interface);
+            let warnings = routing_warnings(project, &selection, &[], found, session.interface_knowledge());
+            form.warnings = warnings.iter().map(ToString::to_string).collect();
+            if !form.warnings.is_empty() {
+                return;
+            }
+        }
+
+        session.settings_mut().interface = InterfaceSelection::Routing(selection);
+        let label = session.settings().interface.label();
+        self.operations.cancel_interface_menu();
+        self.set_status_message(format!("Interface: {label}"));
     }
 
     /// The interface in use, as the chooser names it. `None` where no
@@ -3172,12 +3230,13 @@ mod project_editor_tests {
     use std::sync::Arc;
     use std::sync::mpsc::{Sender, channel};
 
-    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::net::SocketAddrV4;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-    use zweidraehte_client::{InterfaceAccess, SecuredServices};
+    use zweidraehte_client::SecuredServices;
     use zweidraehte_commissioning::interface::{Refusal, RefusedInterface};
     use zweidraehte_commissioning::{Error as ProjectError, ProgrammingSnapshot, ProjectStatusCache};
     use zweidraehte_editor::interface::InterfaceSearch;
+    use zweidraehte_editor::interface::KeyChoice;
     use zweidraehte_editor::status::{StatusMessage, StatusOutcome};
     use zweidraehte_editor::worker::{Answer, InterfaceRequest, LoadQuestion, Worker, WorkerMessage, WorkerOutcome};
     use zweidraehte_editor::{DeviceSettings, Operation, ProductDocument, Prompt, SessionSettings};
@@ -5289,6 +5348,39 @@ mod project_editor_tests {
     }
 
     #[test]
+    fn routing_is_used_once_what_looks_wrong_was_said() {
+        let (_directory, mut app, _) = app_with_project();
+        app.open_interface_menu();
+        app.open_routing(Some(Ipv4Addr::new(239, 0, 0, 77)));
+
+        let routing = |app: &mut App, change: &dyn Fn(&mut RoutingForm)| {
+            let menu = app.operations.interface_menu_mut().expect("the chooser is open");
+            change(menu.routing_mut().expect("it asks for routing"));
+        };
+
+        // Of the kinds of security, the project has no key for one.
+        routing(&mut app, &|form| {
+            form.field = RoutingForm::LABELS.len() - 2;
+            form.entered.key = KeyChoice::None;
+            form.turn(-1);
+        });
+        app.submit_routing();
+        routing(&mut app, &|form| {
+            assert_eq!(form.entered.key, KeyChoice::Entered);
+            assert_eq!(form.error.as_deref(), Some("a backbone key has 32 hexadecimal digits"));
+            form.turn(1);
+        });
+
+        app.submit_routing();
+        routing(&mut app, &|form| assert!(form.warnings[0].contains("no KNX IP line"), "{:?}", form.warnings));
+        assert_eq!(app.interface_in_use().as_deref(), Some("automatic"));
+
+        app.submit_routing();
+        assert!(!app.operations.interface_menu_active());
+        assert!(app.interface_in_use().is_some_and(|label| label.starts_with("KNX/IP routing on 239.0.0.77 as ")));
+    }
+
+    #[test]
     fn the_interface_chooser_lists_what_reaches_a_bus_and_uses_the_chosen_one() {
         let (_directory, mut app, _) = app_with_project();
         app.open_interface_menu();
@@ -5322,7 +5414,9 @@ mod project_editor_tests {
         // taken, and the chooser stays.
         app.operations.move_interface_selection(1);
         app.confirm_interface();
-        assert!(app.operations.interface_menu_active());
+        let menu = app.operations.interface_menu_mut().expect("the chooser is open");
+        let routing = menu.routing.take().expect("a router asks for the rest");
+        assert_eq!(routing.entered.group, "224.0.23.12");
         assert_eq!(app.interface_in_use().as_deref(), Some("automatic"));
 
         // The highlighted one stays highlighted when the list changes, and the

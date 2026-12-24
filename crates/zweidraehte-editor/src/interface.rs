@@ -18,8 +18,13 @@ use zweidraehte_project::{ProjectStore, project_keyring};
 use crate::error_message;
 
 pub(crate) mod confirmed;
+mod routing;
 mod watch;
 
+pub use routing::{
+    EnteredRouting, KeyChoice, RoutingError, RoutingKey, RoutingProblem, RoutingSelection, RoutingWarning,
+    known_groups, routing_warnings,
+};
 pub use watch::{InterfaceWatch, ListedInterface, is_same_interface, reaches_a_bus};
 
 /// How the interface an operation reaches the bus through is chosen.
@@ -31,6 +36,9 @@ pub enum InterfaceSelection {
     #[default]
     Automatic,
     Fixed(BusTarget),
+    /// KNXnet/IP routing. Its network and its key are looked up when an
+    /// operation starts.
+    Routing(RoutingSelection),
 }
 
 impl InterfaceSelection {
@@ -39,6 +47,11 @@ impl InterfaceSelection {
         match self {
             Self::Automatic => "automatic".into(),
             Self::Fixed(target) => target_label(target),
+            Self::Routing(routing) => {
+                let secure = if routing.key == RoutingKey::None { "" } else { "secure " };
+                let network = routing.network.as_ref().map(|name| format!(" via {name}")).unwrap_or_default();
+                format!("{secure}KNX/IP routing on {} as {}{network}", routing.group, routing.address)
+            }
         }
     }
 }

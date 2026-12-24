@@ -110,7 +110,7 @@ pub const TEXTS: Texts = Texts {
     routes_on: |server, group| format!("Routing {server} on {group}"),
     no_bus_access: |server| format!("{server}, no access to a bus"),
     no_bus_access_help: "This device gives access only to itself.",
-    only_routes: "This device only routes and offers no tunnel. Routing cannot be used yet.",
+    only_routes: "This device only routes. Routing is chosen in the toolbar, before the operation starts.",
     secured_access: "secured",
     free_tunnels: |free, total| format!("{free} of {total} tunnels free"),
     does_not_answer_now: "Did not answer the last search",
@@ -146,6 +146,42 @@ pub const TEXTS: Texts = Texts {
     authentication_code_help: "Optional",
     without_authentication_code: "Without the code there is no check that this is the right interface.",
     credentials_are_not_kept: "They are used until the project is closed, and are not stored.",
+    routing_choice: "KNXnet/IP routing",
+    choose_routing: "Use routing",
+    routing_help: "The program takes part in the KNX IP line as a device of its own. Every router in the multicast group passes on what it sends.",
+    routing_as: |group, address| format!("Routing {group} as {address}"),
+    routing_network: "Network",
+    system_network: "Chosen by the system",
+    network_is_down: " (down)",
+    network_is_gone: |name| format!("{name} (not there)"),
+    routing_group: "Multicast address of the line",
+    routing_group_help: "Port 3671, as the standard demands",
+    no_multicast_address: "A multicast address is between 224.0.0.0 and 239.255.255.255.",
+    groups_in_use: "Also in use:",
+    tool_address: "Individual address of the program",
+    tool_address_help: "A free one on the KNX IP line",
+    no_tool_address: "This is not the individual address of a device.",
+    tool_address_taken: "Something in the project has this address already.",
+    routing_security: "Security",
+    plain_routing: "Not secured",
+    project_backbone_key: "Backbone key of the project",
+    no_project_backbone_key: "The project has no backbone key.",
+    other_backbone_key: "Another backbone key",
+    routing_key_help: "32 hexadecimal digits",
+    key_is_not_kept: "It is used until the project is closed, and is not stored.",
+    no_routing_key: "This is not a backbone key.",
+    group_is_unknown: "No KNX IP line of the project has this multicast address.",
+    line_has_other_group: |line, group| {
+        format!("The selected devices are below the KNX IP line {line}, which has the multicast address {group}.")
+    },
+    tool_address_elsewhere: |line| format!("The address is not on the KNX IP line {line}. Answers may not come back."),
+    line_is_secured: "The routing on this line is secured in the project. Its devices ignore plain routing.",
+    line_is_plain: "The routing on this line is not secured in the project. Its devices ignore secured routing.",
+    unknown_routers: |names| {
+        format!(
+            "Routers that the project does not know are in the same group: {names}. They may belong to another installation."
+        )
+    },
 
     // Toolbar and panes
     back: "Back",

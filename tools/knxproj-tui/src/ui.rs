@@ -15,7 +15,7 @@ use ratatui_image::{FilterType, Resize, StatefulImage, protocol::StatefulProtoco
 use crate::app::keep_selection_visible;
 use crate::app::{
     App, ContentItem, CredentialForm, DetailField, EditMode, Focus, MainTab, OperationUi, ParameterTable,
-    ProgrammingTarget, Recorded, WidgetType,
+    ProgrammingTarget, Recorded, RoutingForm, WidgetType,
 };
 use crate::catalog_view::{CatalogAddField, CatalogDialogMode, ProjectCatalogDialog};
 use crate::project_view::ProjectNavigationTarget;
@@ -2541,6 +2541,9 @@ fn render_interface_menu(frame: &mut Frame, operations: &OperationUi, in_use: Op
     if let Some(form) = menu.credentials() {
         return render_credential_form(frame, form);
     }
+    if let Some(form) = menu.routing() {
+        return render_routing_form(frame, form);
+    }
 
     let watch = operations.interfaces();
     let highlighted = operations.highlighted_interface();
@@ -2606,7 +2609,7 @@ fn render_interface_menu(frame: &mut Frame, operations: &OperationUi, in_use: Op
     let keys = if menu.answers_operation() {
         "↑/↓: Select | Enter: Use for now | k: Use from now on | a: All devices | Esc: Back"
     } else {
-        "↑/↓: Select | Enter: Use | d: Device itself | a: All devices | r: Search now | n: Networks | Esc: Cancel"
+        "↑/↓: Select | Enter: Use | d: Device itself | m: Routing | a: All | r: Search now | n: Networks | Esc: Cancel"
     };
     frame.render_widget(
         Paragraph::new(keys).alignment(Alignment::Center).style(Style::default().fg(Color::Cyan)),
@@ -2652,6 +2655,42 @@ fn render_credential_form(frame: &mut Frame, form: &CredentialForm) {
         Paragraph::new("Tab/↑/↓: Field | Enter: Use until the project is closed | Esc: Back")
             .alignment(Alignment::Center)
             .style(Style::default().fg(Color::Cyan)),
+        chunks[1],
+    );
+}
+
+fn render_routing_form(frame: &mut Frame, form: &RoutingForm) {
+    let area = fixed_centered_rect(100, 10 + form.warnings.len().max(1) as u16, frame.area());
+
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::default().style(Style::default().bg(Color::Black)), area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+        .title(" KNXnet/IP routing ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    for (index, (label, text)) in RoutingForm::LABELS.iter().zip(form.texts()).enumerate() {
+        let (marker, cursor, colour) =
+            if index == form.field { ("▶", "_", Color::Cyan) } else { (" ", "", Color::White) };
+        lines.push(Line::styled(format!("{marker} {label}: {text}{cursor}"), Style::default().fg(colour)));
+    }
+    lines.push(Line::default());
+    lines.extend(form.warnings.iter().map(|warning| Line::styled(format!("  {warning}"), Color::Yellow)));
+    lines.extend(form.error.iter().map(|error| Line::styled(format!("  {error}"), Color::Red)));
+
+    let keys = if form.warnings.is_empty() {
+        "Tab/↑/↓: Field | Enter: Use | Esc: Cancel"
+    } else {
+        "Enter: Use it all the same | Esc: Cancel"
+    };
+    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[0]);
+    frame.render_widget(
+        Paragraph::new(keys).alignment(Alignment::Center).style(Style::default().fg(Color::Cyan)),
         chunks[1],
     );
 }

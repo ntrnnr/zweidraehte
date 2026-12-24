@@ -127,6 +127,7 @@ pub const KEY_GROUPS: &[KeyGroup] = &[
             ("n", "choose the networks to search (Space toggles, Enter saves)"),
             ("Enter", "use it"),
             ("d", "connect to the KNX/IP device itself"),
+            ("m", "use KNXnet/IP routing: network, multicast address, own address, key"),
             ("k", "for an operation that asks: use it from now on"),
             ("Esc", "close"),
         ],

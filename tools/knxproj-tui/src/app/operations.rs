@@ -3,7 +3,7 @@
 
 use zweidraehte_client::{FoundInterface, InterfaceAccess};
 use zweidraehte_editor::interface::{
-    EnteredCredentials, InterfaceSearch, InterfaceWatch, ListedInterface, reaches_a_bus,
+    EnteredCredentials, EnteredRouting, InterfaceSearch, InterfaceWatch, KeyChoice, ListedInterface, reaches_a_bus,
 };
 use zweidraehte_editor::worker::{DeviceTask, OperationRequest, ProgrammingOperation, UnloadScope};
 use zweidraehte_editor::{Operation, OperationId, OperationPoll, OperationState, Prompt, PromptError};
@@ -64,6 +64,106 @@ pub struct InterfaceMenu {
     /// place, as the list changes while it is open.
     highlighted: Option<InterfaceAccess>,
     pub(super) credentials: Option<CredentialForm>,
+    pub(super) routing: Option<RoutingForm>,
+}
+
+/// KNXnet/IP routing, while it is typed.
+pub struct RoutingForm {
+    pub entered: EnteredRouting,
+    /// The names of the networks of this machine.
+    networks: Vec<String>,
+    has_project_key: bool,
+    /// Which of [`Self::LABELS`] has the cursor.
+    pub field: usize,
+    pub error: Option<String>,
+    /// What looked wrong about the choice when it was made. The next Enter
+    /// takes it all the same.
+    pub warnings: Vec<String>,
+}
+
+impl RoutingForm {
+    pub const LABELS: [&str; 5] =
+        ["Network (←/→)", "Multicast address", "Individual address of this tool", "Security (←/→)", "Backbone key"];
+    const NETWORK: usize = 0;
+    const SECURITY: usize = 3;
+    const KEY: usize = 4;
+
+    pub(super) fn new(entered: EnteredRouting, networks: Vec<String>, has_project_key: bool) -> Self {
+        Self { entered, networks, has_project_key, field: 1, error: None, warnings: Vec::new() }
+    }
+
+    /// The fields as they are shown. The key is not.
+    pub fn texts(&self) -> [String; 5] {
+        let security = match self.entered.key {
+            KeyChoice::None => "none",
+            KeyChoice::Project => "backbone key of the project",
+            KeyChoice::Entered => "the key below",
+        };
+
+        [
+            self.entered.network.clone().unwrap_or_else(|| "chosen by the system".into()),
+            self.entered.group.clone(),
+            self.entered.address.clone(),
+            security.into(),
+            "*".repeat(self.entered.key_text.chars().count()),
+        ]
+    }
+
+    /// The text of the field with the cursor, if that is typed.
+    fn text(&mut self) -> Option<&mut String> {
+        match self.field {
+            1 => Some(&mut self.entered.group),
+            2 => Some(&mut self.entered.address),
+            Self::KEY if self.entered.key == KeyChoice::Entered => Some(&mut self.entered.key_text),
+            _ => None,
+        }
+    }
+
+    pub fn push(&mut self, character: char) {
+        self.warnings.clear();
+        if let Some(text) = self.text() {
+            text.push(character);
+        }
+    }
+
+    pub fn pop(&mut self) {
+        self.warnings.clear();
+        if let Some(text) = self.text() {
+            text.pop();
+        }
+    }
+
+    pub fn move_field(&mut self, delta: isize) {
+        self.field = self.field.saturating_add_signed(delta).min(Self::LABELS.len() - 1);
+    }
+
+    /// Choose the next value of a field that is not typed.
+    pub fn turn(&mut self, delta: isize) {
+        self.warnings.clear();
+        match self.field {
+            Self::NETWORK => {
+                // The first one is that of the system.
+                let known = self.entered.network.as_ref();
+                let at = known.and_then(|name| self.networks.iter().position(|network| network == name));
+                let at = turned(at.map_or(0, |at| at + 1), delta, self.networks.len() + 1);
+                self.entered.network = at.checked_sub(1).map(|at| self.networks[at].clone());
+            }
+            Self::SECURITY => {
+                let mut keys = vec![KeyChoice::None, KeyChoice::Entered];
+                if self.has_project_key {
+                    keys.insert(1, KeyChoice::Project);
+                }
+                let at = keys.iter().position(|key| *key == self.entered.key).unwrap_or(0);
+                self.entered.key = keys[turned(at, delta, keys.len())];
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The index `delta` after `at`, starting over at the end of `count`.
+fn turned(at: usize, delta: isize, count: usize) -> usize {
+    (at + count).saturating_add_signed(delta) % count
 }
 
 /// What gets into a secured interface, while it is typed.
@@ -105,6 +205,14 @@ impl InterfaceMenu {
 
     pub fn answers_operation(&self) -> bool {
         self.answers_operation
+    }
+
+    pub fn routing(&self) -> Option<&RoutingForm> {
+        self.routing.as_ref()
+    }
+
+    pub fn routing_mut(&mut self) -> Option<&mut RoutingForm> {
+        self.routing.as_mut()
     }
 
     pub fn credentials(&self) -> Option<&CredentialForm> {

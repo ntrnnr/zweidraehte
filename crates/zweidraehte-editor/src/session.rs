@@ -19,6 +19,7 @@ use crate::interface::{
     CredentialProblem, Credentials, EnteredCredentials, InterfaceError, InterfaceSelection, SearchPlan, confirmed,
     plan_here, target_for,
 };
+use crate::keys::EditableKey;
 use crate::operation::{Operation, OperationId, OperationState, WorkerPoll};
 use crate::worker::{ChosenInterface, Job, JobTarget, OperationRequest, Worker, WorkerOutcome, spawn};
 use crate::{Error, ProjectEditor, Result, StatusInputs};
@@ -169,6 +170,21 @@ impl Session {
     /// What the operator said about interfaces.
     pub fn interface_knowledge(&self) -> &InterfaceKnowledge {
         &self.knowledge
+    }
+
+    /// Whether there is a backbone key for secure routing, in the project as it
+    /// is on disk or in the keyring that stands in for its keys.
+    pub fn has_backbone_key(&self) -> bool {
+        if self.settings.security.keyring_path().is_some() {
+            let keyring = self.settings.security.load_keyring().ok().flatten();
+
+            return keyring.is_some_and(|keyring| keyring.backbone.is_some_and(|backbone| backbone.key().is_some()));
+        }
+
+        // Keys that cannot be read are reported where they are shown.
+        self.editor
+            .stored_keys(&[EditableKey::BackboneKey])
+            .is_ok_and(|keys| keys.into_iter().flatten().next().is_some())
     }
 
     /// Get into `interface` with `entered` for as long as the session lives.
@@ -336,6 +352,7 @@ impl Session {
     fn start(&mut self, index: usize) {
         let target = match &self.settings.interface {
             InterfaceSelection::Fixed(target) => JobTarget::Fixed(target.clone()),
+            InterfaceSelection::Routing(routing) => JobTarget::Routing(routing.clone()),
             InterfaceSelection::Automatic => {
                 JobTarget::Automatic { networks: self.search_plan().addresses, knowledge: self.knowledge.clone() }
             }

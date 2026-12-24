@@ -35,7 +35,7 @@ pub use discovery::{
 pub use ip_device_management::{DeviceManagementConnector, DeviceManagementTarget};
 #[cfg(feature = "keyring")]
 pub use ip_routing::KeyringRoutingError;
-pub use ip_routing::{IpRoutingConnector, RoutingSecurity, RoutingTarget};
+pub use ip_routing::{IpRoutingConnector, RoutingSecurity, RoutingTarget, SYSTEM_SETUP_MULTICAST_ADDRESS};
 #[cfg(feature = "keyring")]
 pub use ip_secure::KeyringTunnelError;
 pub use ip_secure::{IpSecureTunnelConnector, SecureCredentials, SecureError, SecureTunnelTarget};

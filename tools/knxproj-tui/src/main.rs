@@ -495,8 +495,26 @@ fn handle_interface_menu_key(app: &mut App, code: KeyCode) {
         return;
     }
 
+    let form = app.operations_mut().interface_menu_mut().and_then(|menu| menu.routing_mut());
+    if let Some(form) = form {
+        match code {
+            KeyCode::Esc => app.operations_mut().cancel_interface_menu(),
+            KeyCode::Enter => app.submit_routing(),
+            KeyCode::Up | KeyCode::BackTab => form.move_field(-1),
+            KeyCode::Down | KeyCode::Tab => form.move_field(1),
+            KeyCode::Left => form.turn(-1),
+            KeyCode::Right => form.turn(1),
+            KeyCode::Backspace => form.pop(),
+            KeyCode::Char(character) => form.push(character),
+            _ => {}
+        }
+
+        return;
+    }
+
     let answers_operation = app.operations().interface_menu().is_some_and(|menu| menu.answers_operation());
     match code {
+        KeyCode::Char('m') if !answers_operation => app.open_routing(None),
         KeyCode::Char('n') if !answers_operation => app.open_network_dialog(),
         KeyCode::Esc | KeyCode::Char('q') => app.operations_mut().cancel_interface_menu(),
         KeyCode::Up => app.operations_mut().move_interface_selection(-1),

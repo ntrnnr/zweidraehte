@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zweidraehte_client::cli::SecurityArgs;
-use zweidraehte_client::{BusTarget, IndividualAddress, KnxBus};
+use zweidraehte_client::{BusTarget, IndividualAddress, KnxBus, local_networks};
 use zweidraehte_commissioning::interface::{InterfaceKnowledge, UsableInterface};
 use zweidraehte_commissioning::report::{comparison_lines, info_lines, read_lines};
 use zweidraehte_commissioning::{
@@ -21,11 +21,13 @@ use zweidraehte_commissioning::{
     ProjectOperationInputs, ProjectProgramming, ProjectSetupRequirement, ProjectTask, Result as ProjectResult,
 };
 use zweidraehte_download::{AddressLoad, DownloadOptions, LoadStage, ProgrammingModeWait};
-use zweidraehte_project::{ProjectDeviceId, ProjectStore, format_serial, project_keyring};
+use zweidraehte_project::{
+    KeyId, KeyKind, KeyMaterialSource, KeyScope, ProjectDeviceId, ProjectStore, format_serial, project_keyring,
+};
 
 use self::interface::InterfaceChooser;
 use crate::error_message;
-use crate::interface::{SearchPlan, search};
+use crate::interface::{RoutingSelection, SearchPlan, search};
 
 mod interface;
 
@@ -365,6 +367,8 @@ pub struct WorkerOutcome {
 pub enum JobTarget {
     /// The interface chosen before the job.
     Fixed(BusTarget),
+    /// KNXnet/IP routing, on a network that is looked up by its name.
+    Routing(RoutingSelection),
     /// The interface the project's topology, what is known of interfaces and
     /// a search on `networks` choose for the job's devices, once they are
     /// planned.
@@ -386,6 +390,7 @@ impl JobTarget {
     ) -> Result<BusTarget, String> {
         let (networks, knowledge) = match self {
             Self::Fixed(target) => return Ok(target.clone()),
+            Self::Routing(selection) => return routing_target(selection, project_path, security),
             Self::Automatic { networks, knowledge } => (networks, knowledge),
         };
 
@@ -427,6 +432,38 @@ impl JobTarget {
 
         Ok(target)
     }
+}
+
+/// What opens the routing of `selection` now.
+fn routing_target(
+    selection: &RoutingSelection,
+    project_path: &Path,
+    security: &SecurityArgs,
+) -> Result<BusTarget, String> {
+    let present = local_networks().map_err(|error| format!("listing this machine's networks: {error}"))?;
+    let store = ProjectStore::open(project_path).map_err(|error| format!("opening project: {error}"))?;
+
+    // A keyring stands in for the keys of the project. Otherwise only this key
+    // is read: that another one is missing is no reason against routing.
+    let key = || {
+        if security.keyring_path().is_some() {
+            let keyring = security.load_keyring().map_err(|error| error_message(&error))?;
+
+            return keyring
+                .and_then(|keyring| keyring.backbone.as_ref()?.key().copied())
+                .ok_or_else(|| "the keyring has none".to_owned());
+        }
+
+        let id = KeyId { scope: KeyScope::IpBackbone, kind: KeyKind::BackboneKey };
+        let keys = store.keys().ok_or("the project has no keys")?;
+        let record = keys.read(&id, None).map_err(|error| error_message(&error))?.ok_or("the project has none")?;
+
+        record.value.key16().map_err(|error| error.to_string())
+    };
+
+    let target = selection.target(store.authored(), &present, key).map_err(|error| error.to_string())?;
+
+    Ok(BusTarget::IpRouting(target))
 }
 
 /// One operation with everything a worker needs for it.
@@ -1019,14 +1056,48 @@ fn options_label(options: DownloadOptions) -> String {
 mod tests {
     use zweidraehte_commissioning::{BatchSelection, ProjectTask};
 
+    use zweidraehte_client::cli::SecurityArgs;
+    use zweidraehte_client::{BusTarget, IndividualAddress};
+
+    use crate::fixture::bench;
+    use crate::interface::{RoutingKey, RoutingSelection};
+    use crate::keys::EditableKey;
+
     use super::{
         Answer, PROGRAMMING_MODE_TIMEOUT, ProgrammingOperation, ProgrammingScope, UnloadScope,
-        programming_batch_selection, programming_mode_decision, question_decision, selected,
+        programming_batch_selection, programming_mode_decision, question_decision, routing_target, selected,
     };
     use std::time::Duration;
     use tokio::sync::mpsc::unbounded_channel;
     use zweidraehte_download::ProgrammingModeWait;
     use zweidraehte_project::ProjectDeviceId;
+
+    #[test]
+    fn secure_routing_takes_the_backbone_key_of_the_project() {
+        let (_directory, mut editor) = bench();
+        let mut selection = RoutingSelection {
+            network: None,
+            group: [239, 0, 0, 1].into(),
+            address: IndividualAddress::new(0, 0, 1),
+            key: RoutingKey::Project,
+        };
+        let security = SecurityArgs::default();
+        editor.save(None).expect("the bench saves");
+
+        let error = routing_target(&selection, editor.path(), &security).err();
+        assert!(error.is_some_and(|error| error.starts_with("the backbone key for secure routing")));
+
+        editor.persist_key(&EditableKey::BackboneKey, &"0A".repeat(16)).expect("it is a key");
+        let key_of = |selection: &RoutingSelection| match routing_target(selection, editor.path(), &security) {
+            Ok(BusTarget::IpRouting(target)) => target.security.map(|security| security.backbone_key),
+            other => panic!("routing, and not {other:?}"),
+        };
+        assert_eq!(key_of(&selection), Some([0x0A; 16]));
+
+        // One that was entered goes before it.
+        selection.key = RoutingKey::Entered([7; 16]);
+        assert_eq!(key_of(&selection), Some([7; 16]));
+    }
 
     #[test]
     fn a_task_that_loads_nothing_is_worded_by_what_it_found() {

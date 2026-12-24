@@ -6,7 +6,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use zweidraehte_client::connector::{FoundInterface, InterfaceAccess, TunnelCount};
 use zweidraehte_client::{BusTarget, SecureTunnelTarget};
 use zweidraehte_commissioning::interface::{InterfaceKey, Refusal, RefusedInterface, UsableInterface};
-use zweidraehte_editor::interface::InterfaceSelection;
+use zweidraehte_editor::interface::{InterfaceSelection, RoutingKey};
+use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::worker::{Answer, ChosenInterface, InterfaceRequest, ProgrammingOperation, WorkerMessage};
 
 use super::operations::{Bus, choose, program, window_on_bus};
@@ -64,6 +65,46 @@ fn plain_device() -> FoundInterface {
     }
 
     found
+}
+
+/// A router at 192.0.2.`last`, which offers no tunnel.
+fn router(name: &str, last: u8, group: [u8; 4]) -> FoundInterface {
+    let mut found = plain_device();
+    found.name = name.into();
+    found.serial_number = Some([0x00, 0xC5, 0, 0, 0, last]);
+    if let InterfaceAccess::Ip { control, routing, .. } = &mut found.access {
+        control.set_ip(Ipv4Addr::new(192, 0, 2, last));
+        *routing = Some(group.into());
+    }
+
+    found
+}
+
+/// The house, whose main line is a KNX IP line with secured routing.
+fn house_on_ip() -> Project {
+    let project = plain_house();
+    let source = fs::read_to_string(&project.path).expect("the project is there");
+    let line = "line 0 main { medium ip domain \"239.0.0.1\" project_installation_id 1.0 ip_routing secure }\n";
+    fs::write(&project.path, source.replacen("line 1 ground_floor", &format!("{line}line 1 ground_floor"), 1))
+        .expect("the project can be written");
+
+    project
+}
+
+fn open_routing(harness: &mut Harness<'_, App>) {
+    open_menu(harness);
+    harness.get_by_label_contains("Use routing").click();
+    harness.run_steps(20);
+}
+
+/// Put `text` in place of what the field has.
+fn replace_in(harness: &mut Harness<'_, App>, field: &str, text: &str) {
+    harness.get_all_by_label(field).last().expect("the field is there").click();
+    harness.run_steps(5);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.run_steps(5);
+    harness.event(egui::Event::Text(text.into()));
+    harness.run_steps(5);
 }
 
 fn open_menu(harness: &mut Harness<'_, App>) {
@@ -301,6 +342,70 @@ fn an_operation_without_any_interface_waits_for_one_or_is_cancelled() {
     assert!(!has_text(&harness, "Choose an interface"));
 }
 
+#[test]
+fn routing_goes_by_the_line_and_the_key_of_the_project() {
+    let project = house_on_ip();
+    let mut harness = window_after(Theme::Light, Some(&project), |app| {
+        let editor = app.editor_mut();
+        editor.persist_key(&EditableKey::BackboneKey, &"0A".repeat(16)).expect("it is a key");
+    });
+
+    // What is proposed fits, so nothing is warned of.
+    click_row(&mut harness, "1.1.10 Kitchen button Kitchen", Modifiers::NONE);
+    open_routing(&mut harness);
+    assert!(!has_text(&harness, "No KNX IP line"));
+    harness.get_by_role_and_label(Role::Button, "Use").click();
+    harness.run_steps(20);
+
+    let InterfaceSelection::Routing(chosen) = selection(&mut harness) else { panic!("routing is in use") };
+    assert_eq!((chosen.group, chosen.address), ([239, 0, 0, 1].into(), IndividualAddress::new(1, 0, 1)));
+    assert_eq!(chosen.key, RoutingKey::Project);
+    harness.get_by_label_contains("Routing 239.0.0.1 as 1.0.1 · secured");
+
+    // Without its key, the devices of the line do not listen.
+    open_routing(&mut harness);
+    harness.get_by_role_and_label(Role::RadioButton, "Not secured").click();
+    harness.run_steps(5);
+    assert!(has_text(&harness, "Its devices ignore plain routing."));
+
+    replace_in(&mut harness, "Individual address of the program", "1.1.10");
+    assert!(has_text(&harness, "Something in the project has this address already."));
+    assert!(harness.get_by_role_and_label(Role::Button, "Use").accesskit_node().is_disabled());
+    harness.get_by_role_and_label(Role::Button, "Cancel").click();
+    harness.run_steps(20);
+    assert!(matches!(selection(&mut harness), InterfaceSelection::Routing(kept) if kept.key == RoutingKey::Project));
+}
+
+#[test]
+fn a_router_without_tunnels_leads_to_its_group_and_another_key_can_be_entered() {
+    let project = house_on_ip();
+    let mut harness = window_after(Theme::Light, Some(&project), |app| {
+        app.interfaces_mut().take(vec![router("Next door", 9, [239, 0, 0, 9])]);
+    });
+
+    open_menu(&mut harness);
+    click_interface(&mut harness, "Next door");
+    assert!(harness.get_by_role_and_label(Role::Button, "Use").accesskit_node().is_disabled(), "the key is missing");
+    let own = harness.get_by_role_and_label(Role::RadioButton, "Backbone key of the project");
+    assert!(own.accesskit_node().is_disabled(), "the project has none");
+
+    type_into(&mut harness, "Backbone key", "0011");
+    assert!(has_text(&harness, "This is not a backbone key."));
+    replace_in(&mut harness, "Backbone key", &"0B".repeat(16));
+    assert!(has_text(&harness, "No KNX IP line of the project has this multicast address."));
+    assert!(has_text(&harness, "Next door. They may belong to another installation."));
+
+    // The group of the project is one click away.
+    harness.get_by_role_and_label(Role::Button, "239.0.0.1").click();
+    harness.run_steps(5);
+    assert!(!has_text(&harness, "Next door. They"));
+
+    harness.get_by_role_and_label(Role::Button, "Use").click();
+    harness.run_steps(20);
+    let InterfaceSelection::Routing(chosen) = selection(&mut harness) else { panic!("routing is in use") };
+    assert_eq!((chosen.group, chosen.key), ([239, 0, 0, 1].into(), RoutingKey::Entered([0x0B; 16])));
+}
+
 /// The pictures of the menu and the dialogs, for a look at them.
 #[test]
 #[ignore = "needs a graphics adapter; run with --ignored"]
@@ -324,6 +429,16 @@ fn the_interfaces_draw_in_both_themes() {
         click_interface(&mut harness, "Secured server");
         save(&mut harness, "credentials");
     }
+
+    let project_on_ip = house_on_ip();
+    let mut harness = window_after(Theme::Light, Some(&project_on_ip), |app| {
+        app.interfaces_mut().take(vec![router("Next door", 9, [239, 0, 0, 9])]);
+    });
+    open_menu(&mut harness);
+    click_interface(&mut harness, "Next door");
+    type_into(&mut harness, "Backbone key", &"0B".repeat(16));
+    let picture = harness.render().expect("the adapter draws");
+    picture.save(directory.join("routing.png")).expect("the directory can be written to");
 
     let bus = Bus::default();
     let refused =

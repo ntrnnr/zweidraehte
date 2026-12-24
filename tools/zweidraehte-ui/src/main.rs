@@ -39,6 +39,7 @@ mod picker;
 mod properties;
 mod renumber;
 mod report;
+mod routing;
 mod secrets;
 mod security;
 mod settings;

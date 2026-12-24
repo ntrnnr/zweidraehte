@@ -126,6 +126,25 @@ checks that the interface is the right one. What was entered is forgotten with
 the project closed, and never stored. All devices of one task are reached
 through the same interface.
 
+Routing is only chosen by hand, in the selector of the editor or with `m` in the
+TUI's chooser: a router is one of many in its group, and those of an
+installation next door may be in the same one. It takes these values:
+
+- the network of the computer, kept by its name. It is looked up for each
+  operation, which fails if the network is gone or down;
+- the multicast address, proposed from the KNX IP line above the selected
+  devices. The port is always 3671 (03/08/05 §3.6.2);
+- the individual address the tool sends from. It has to be free in the project,
+  and should be on the KNX IP line, or routers do not pass answers back;
+- the security: none, the backbone key of the project, or a key that is entered.
+  An entered one is forgotten with the project closed. The time tolerances are
+  those of the line with this multicast address.
+
+Routing has no connection that could fail, so a wrong value only shows as
+silence. What does not fit the project is therefore said beforehand: a multicast
+address of no line or of another one, an address elsewhere, security other than
+that of the line, and unknown servers in the same group.
+
 The interface the tool sends through is a device too. Through a USB
 interface whose programming mode can be read, the programming-mode search
 also asks the interface; an interface found in programming mode takes its
