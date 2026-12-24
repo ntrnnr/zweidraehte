@@ -24,7 +24,7 @@ use crate::adding::AddForm;
 use crate::catalog::import_report;
 use crate::certificates::{CertificateForm, IMAGE_FILES, device_of};
 use crate::connection::Interfaces;
-use crate::contents::{self, Content, Entry, Tab, linked_nets, segments};
+use crate::contents::{self, Content, Entry, Tab, by_address, linked_nets, segments};
 use crate::details::default_line;
 use crate::dialog::{Question, Reason, ask};
 use crate::drag::{self, Dropped};
@@ -739,9 +739,9 @@ impl Workspace {
             [] => return,
             [_] => make(&mut self.session, &edits, agreed),
             _ => {
-                let is_move = edits
-                    .iter()
-                    .all(|(_, change)| matches!(change, Change::Room(_) | Change::Parent(_) | Change::TradeParent(_)));
+                let is_move = edits.iter().all(|(_, change)| {
+                    matches!(change, Change::Room(_) | Change::Place(_) | Change::Parent(_) | Change::TradeParent(_))
+                });
                 let label = if is_move { texts().moved_named } else { texts().changed_named };
                 let label = label(&(texts().entries)(edits.len()));
 
@@ -1036,7 +1036,9 @@ impl Workspace {
             let room_of = |item: &Item| if let Item::Space(room) = item { Some(room.clone()) } else { None };
             devices.room = paths.iter().find_map(|(_, path)| path.iter().rev().find_map(room_of));
         }
-        if devices.at.is_none() {
+        // Whoever adds to the devices without a line wants another one of them.
+        let is_without_line = paths.first().is_some_and(|(_, path)| path.contains(&Item::NoLine));
+        if devices.at.is_none() && !is_without_line {
             let line_of = |item: &Item| if let Item::Segment(at) = item { Some(*at) } else { None };
             let shown = paths.iter().find_map(|(_, path)| path.iter().rev().find_map(line_of));
             let first = || segments(project).first().map(|(_, at)| *at);
@@ -1425,6 +1427,7 @@ impl Workspace {
             Item::Project
             | Item::SearchFolders
             | Item::Outdated
+            | Item::NoLine
             | Item::Area(_)
             | Item::Segment(_)
             | Item::Device(_)
@@ -1636,11 +1639,12 @@ impl Workspace {
 
     /// What to do with the selected devices, or with all of the project.
     fn show_program_menu(&mut self, ui: &mut Ui) {
-        let devices = devices_among(self.session.editor().project(), &self.panes[&self.focused].subjects());
+        let project = self.session.editor().project();
+        let devices = devices_among(project, &self.panes[&self.focused].subjects());
 
         let label = format!("{}  {}  {}", icons::PROGRAM_DEVICE, texts().program, icons::COLLAPSE);
-        let (_, shown) =
-            MenuButton::from_button(Button::new(label)).ui(ui, |ui| operations::show_project_menu(ui, &devices));
+        let (_, shown) = MenuButton::from_button(Button::new(label))
+            .ui(ui, |ui| operations::show_project_menu(ui, project, &devices));
 
         if let Some(command) = shown.and_then(|shown| shown.inner) {
             self.operate(command);
@@ -2146,7 +2150,7 @@ fn side_head(ui: &mut Ui, icon: &str, title: &str, is_open: bool, extras: impl F
 fn devices_among(project: &AuthoredProject, items: &[Item]) -> Vec<ProjectDeviceId> {
     let device = |item: &Item| if let Item::Device(id) = item { project.devices.get(id) } else { None };
     let mut devices: Vec<_> = items.iter().filter_map(device).collect();
-    devices.sort_by_key(|device| device.address.0);
+    by_address(&mut devices);
 
     devices.into_iter().map(|device| device.id.clone()).collect()
 }
@@ -2231,9 +2235,10 @@ fn row_menu(
         // Only where devices are all there is: what is done with a line or a
         // room is not meant for each device in it.
         if items.iter().all(|item| matches!(item, Item::Device(_))) {
-            let devices = devices_among(session.editor().project(), &items);
+            let project = session.editor().project();
+            let devices = devices_among(project, &items);
             let label = format!("{}  {}", icons::PROGRAM_DEVICE, texts().program);
-            let command = ui.menu_button(label, |ui| operations::show_menu(ui, &devices)).inner.flatten();
+            let command = ui.menu_button(label, |ui| operations::show_menu(ui, project, &devices)).inner.flatten();
             asked = command.map(PaneAction::Operate);
             ui.separator();
         }

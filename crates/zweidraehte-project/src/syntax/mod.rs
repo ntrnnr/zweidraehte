@@ -193,16 +193,17 @@ impl AuthoredProject {
     /// main segment) the line above where that one is. A KNXnet/IP router
     /// sits on the line it serves and is a KNX/IP device of the line above.
     pub fn ip_line_of(&self, device: &ProjectDevice) -> Option<LineTopology> {
-        let own = self.line_topology(device.area, device.line)?;
+        let place = device.place?;
+        let own = self.line_topology(place.area, place.line)?;
         if own.medium == Medium::Ip {
             return Some(own);
         }
 
-        if device.segment != 0 || device.coupler_role().is_none() {
+        if !place.is_main() || device.coupler_role().is_none() {
             return None;
         }
 
-        let above = self.parent_segment(device.segment_ref())?;
+        let above = self.parent_segment(place)?;
         self.line_topology(above.area, above.line).filter(|line| line.medium == Medium::Ip)
     }
 
@@ -281,15 +282,16 @@ impl AuthoredProject {
 
     /// The segment the device is on.
     pub fn segment_of_device(&self, id: &ProjectDeviceId) -> Option<SegmentRef> {
-        self.devices.get(id).map(ProjectDevice::segment_ref)
+        self.devices.get(id)?.place
     }
 
     /// The segments `address` may be in: the one of the project device
     /// that has it; otherwise every segment of its line, else of its area's
     /// main line, else of the backbone.
     pub fn segments_at(&self, address: IndividualAddress) -> SegmentLookup {
-        if let Some(device) = self.devices.values().find(|device| device.address == address) {
-            return SegmentLookup { found: true, candidates: vec![device.segment_ref()] };
+        let device = self.devices.values().find(|device| device.address == Some(address));
+        if let Some(place) = device.and_then(|device| device.place) {
+            return SegmentLookup { found: true, candidates: vec![place] };
         }
 
         let of_line = |area: u8, line: u8| -> Vec<SegmentRef> {
@@ -354,7 +356,7 @@ impl AuthoredProject {
         self.segments_at(interface).candidates.into_iter().find_map(|at| {
             let router = self.segment(at)?.router?;
 
-            (self.devices.get(&router)?.address == coupler).then_some(router)
+            (self.devices.get(&router)?.address == Some(coupler)).then_some(router)
         })
     }
 
@@ -367,6 +369,16 @@ impl AuthoredProject {
             (Medium::Rf, Some(DomainAddress::Rf(domain))) => Some(domain),
             _ => None,
         }
+    }
+
+    /// The segment around `device`, if it is on one that is declared.
+    pub fn segment_around(&self, device: &ProjectDevice) -> Option<SegmentTopology> {
+        self.segment(device.place?)
+    }
+
+    /// The RF domain that `device` is in, if it is in one.
+    pub fn rf_domain_of(&self, device: &ProjectDevice) -> Option<[u8; 6]> {
+        self.rf_domain_at(device.place?)
     }
 
     /// The media coupler above the segment `from`: the coupler of the first
@@ -450,7 +462,7 @@ impl AuthoredProject {
         let address = IndividualAddress::new(area, line, 0);
         self.devices
             .values()
-            .find(|device| device.address == address && device.coupler_role().is_some())
+            .find(|device| device.address == Some(address) && device.coupler_role().is_some())
             .map(|device| device.id.clone())
     }
 
@@ -460,7 +472,7 @@ impl AuthoredProject {
     /// named apart from its other devices.
     pub fn topology_tree(&self) -> Vec<TopologyArea> {
         let devices_at = |at: SegmentRef, except: Option<&ProjectDeviceId>| {
-            self.devices_by_address(|device| device.segment_ref() == at && Some(&device.id) != except)
+            self.devices_by_address(|device| device.place == Some(at) && Some(&device.id) != except)
         };
 
         self.areas
@@ -561,9 +573,37 @@ impl AuthoredProject {
         })
     }
 
+    /// The devices that are on no line yet.
+    pub fn devices_without_line(&self) -> Vec<ProjectDeviceId> {
+        self.devices_by_address(|device| device.place.is_none())
+    }
+
+    /// The first device address that is free on the line of `at`, for a device
+    /// that is not its coupler. `None` where the line is full.
+    pub fn free_address(&self, at: SegmentRef) -> Option<IndividualAddress> {
+        let used = self.used_addresses();
+
+        (1..=u8::MAX)
+            .map(|number| IndividualAddress::new(at.area, at.line, number))
+            .find(|address| !used.contains(&address.0))
+    }
+
+    /// Every individual address that something in the project has.
+    pub fn used_addresses(&self) -> BTreeSet<[u8; 2]> {
+        let additional = |device: &ProjectDevice| {
+            let ip = device.ip.iter();
+            ip.flat_map(|ip| ip.additional_individual_addresses.clone()).collect::<Vec<_>>()
+        };
+        let of_devices = self.devices.values().flat_map(|device| device.address.into_iter().chain(additional(device)));
+        let of_senders = self.external_senders.values().map(|sender| sender.address);
+
+        of_devices.chain(of_senders).map(|address| address.0).collect()
+    }
+
+    /// Devices without an address come last.
     fn devices_by_address(&self, wanted: impl Fn(&ProjectDevice) -> bool) -> Vec<ProjectDeviceId> {
         let mut devices: Vec<&ProjectDevice> = self.devices.values().filter(|device| wanted(device)).collect();
-        devices.sort_by_key(|device| (device.address, &device.id));
+        devices.sort_by_key(|device| (device.address.is_none(), device.address, &device.id));
         devices.into_iter().map(|device| device.id.clone()).collect()
     }
 
@@ -609,9 +649,10 @@ impl AuthoredProject {
         device_id: &ProjectDeviceId,
     ) -> Result<Option<BTreeSet<GroupAddress>>, TopologyError> {
         let coupler = self.devices.get(device_id).ok_or_else(|| TopologyError::UnknownDevice(device_id.clone()))?;
-        let sub_segment = coupler.segment_ref();
-        let couples_sub_segment = !sub_segment.is_main()
-            && self.segment(sub_segment).is_some_and(|segment| segment.router.as_ref() == Some(device_id));
+        // A coupler that is on no line yet couples nothing.
+        let Some(place) = coupler.place else { return Ok(None) };
+        let couples_sub_segment =
+            !place.is_main() && self.segment(place).is_some_and(|segment| segment.router.as_ref() == Some(device_id));
 
         let role = match coupler.coupler_role() {
             Some(role) => role,
@@ -619,46 +660,46 @@ impl AuthoredProject {
             // address does not tell a sub-segment from its line: it counts
             // as outside.
             None if couples_sub_segment => {
-                let inside = |device: &ProjectDevice| device.segment_ref() == sub_segment;
+                let inside = |device: &ProjectDevice| device.place == Some(place);
 
                 return Ok(Some(self.crossing_nets(coupler, inside, |_| false)));
             }
             None => return Ok(None),
         };
 
-        let area_count = self.areas.iter().filter(|area| area.number == coupler.area).count();
+        let area_count = self.areas.iter().filter(|area| area.number == place.area).count();
 
         match area_count {
-            0 => return Err(TopologyError::MissingArea { area: coupler.area }),
+            0 => return Err(TopologyError::MissingArea { area: place.area }),
             1 => {}
-            _ => return Err(TopologyError::AmbiguousArea { area: coupler.area }),
+            _ => return Err(TopologyError::AmbiguousArea { area: place.area }),
         }
 
         let line_count = self
             .areas
             .iter()
-            .find(|area| area.number == coupler.area)
+            .find(|area| area.number == place.area)
             .expect("the unique area exists")
             .lines
             .iter()
-            .filter(|line| line.number == coupler.line)
+            .filter(|line| line.number == place.line)
             .count();
 
         match line_count {
-            0 => return Err(TopologyError::MissingLine { area: coupler.area, line: coupler.line }),
+            0 => return Err(TopologyError::MissingLine { area: place.area, line: place.line }),
             1 => {}
-            _ => return Err(TopologyError::AmbiguousLine { area: coupler.area, line: coupler.line }),
+            _ => return Err(TopologyError::AmbiguousLine { area: place.area, line: place.line }),
         }
 
-        let on_secondary_side = |address: IndividualAddress| match role {
-            CouplerRole::Line => address.area() == coupler.area && address.line() == coupler.line,
-            CouplerRole::Backbone => address.area() == coupler.area,
+        let on_secondary_side = |area: u8, line: u8| match role {
+            CouplerRole::Line => (area, line) == (place.area, place.line),
+            CouplerRole::Backbone => area == place.area,
         };
 
         Ok(Some(self.crossing_nets(
             coupler,
-            |device| on_secondary_side(device.address),
-            |sender| on_secondary_side(sender.address),
+            |device| device.place.is_some_and(|at| on_secondary_side(at.area, at.line)),
+            |sender| on_secondary_side(sender.address.area(), sender.address.line()),
         )))
     }
 
@@ -696,7 +737,10 @@ impl AuthoredProject {
             let mut secondary_member = false;
             let mut primary_member = false;
 
-            for device in self.devices.values().filter(|device| device.active && device.id != coupler.id) {
+            // A device on a line counts before it has an address, so that the
+            // coupler need not be loaded again once it gets one.
+            let on_a_line = |device: &&ProjectDevice| device.active && device.place.is_some();
+            for device in self.devices.values().filter(on_a_line).filter(|device| device.id != coupler.id) {
                 // A computer on a tunnel hears of a net through the couplers in
                 // between, as an object does.
                 let is_member = device
@@ -821,7 +865,7 @@ mod tests {
         );
         assert_eq!(project.segment(SegmentRef::BACKBONE).and_then(|segment| segment.router), None);
         assert_eq!(project.segment_of_device(&id("light")), Some(garden));
-        assert_eq!(project.devices[&id("light")].medium, Medium::Rf);
+        assert_eq!(project.devices[&id("light")].medium, Some(Medium::Rf));
         assert_eq!(project.segments().count(), 5);
     }
 

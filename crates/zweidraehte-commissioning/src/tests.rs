@@ -355,6 +355,36 @@ fn status_and_batch_share_evaluation_and_secure_peer_scope() {
     assert_eq!(peers[0].serial_number, Some([0, 0xFA, 0, 0, 0, 2]));
 }
 
+/// A device that nobody has given an address yet is no obstacle for the others.
+#[test]
+fn a_device_without_an_address_is_left_out_and_named_where_it_is_asked_for() {
+    let SecureFixture { project, products, catalogs, keyring, state, sender, .. } = secure_fixture();
+    let source = project.source().replace(&format!("address {sender}"), "");
+    let project = AuthoredProject::parse(source).expect("a device needs no address");
+    let [receiver, sender] = ["receiver", "sender"].map(|id| ProjectDeviceId::new(id).expect("literals"));
+    assert_eq!(project.devices[&sender].address, None);
+
+    let planner =
+        ProjectPlanner::new(&project, &products).with_state(&state).with_keyring(&keyring).with_master_data(&catalogs);
+
+    let view = planner.programming_view().expect("the status is there for all");
+    assert_eq!(view.statuses[&sender], DeviceProgrammingStatus::default());
+    assert!(view.statuses.contains_key(&receiver));
+    assert!(!view.impact.affected.contains_key(&sender), "no load could bring it up to date");
+
+    let update = ProjectTask::Load(DownloadOptions::APPLICATION);
+    let all = planner.plan(&[], BatchSelection::All, update).expect("the others can be loaded");
+    let planned: Vec<_> = all.devices().iter().map(|device| device.id().clone()).collect();
+    assert_eq!(planned, [receiver]);
+    assert!(
+        all.devices[0].device.key_material().application_security().is_none_or(|security| security.siat().is_empty()),
+        "a sender without an address sends nothing"
+    );
+
+    let refused = planner.plan(std::slice::from_ref(&sender), BatchSelection::Selected, update);
+    assert!(matches!(refused, Err(Error::NoAddress(id)) if id == sender));
+}
+
 #[test]
 fn an_empty_operation_needs_no_product_catalog() {
     let project = AuthoredProject::parse("").expect("empty authored project");
@@ -377,7 +407,7 @@ fn a_journaled_load_makes_the_device_current_and_an_unload_makes_it_stale_again(
     let session = ProjectCommissioningSession::begin(store).expect("writer");
 
     let id = ProjectDeviceId::new("receiver").expect("literal is an identifier");
-    let address = fixture.project.devices[&id].address;
+    let address = fixture.project.devices[&id].address.expect("the fixture has one");
 
     let state = |session: &ProjectCommissioningSession| {
         session.inspect(|store| store.state().cloned()).expect("store").expect("initialized state")
@@ -861,7 +891,7 @@ fn a_device_access_key_wins_over_the_projects_and_a_granted_key_is_kept() {
     // at its address, without a programming record of its own, and its
     // last report stands. A report from an address the project places no
     // device at has nowhere to go.
-    let address = fixture.project.devices[&id].address;
+    let address = fixture.project.devices[&id].address.expect("the fixture has one");
     let lengths = || {
         session
             .inspect(|store| store.state().map(|state| state.routing_apdu_lengths.clone()).unwrap_or_default())

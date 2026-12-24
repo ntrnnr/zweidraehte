@@ -36,7 +36,7 @@ pub(super) fn draft_net(net: &Net) -> DraftNet {
 pub(crate) fn draft_device(project: &AuthoredProject, device: &ProjectDevice) -> ProjectDeviceDraft {
     // The domain and KNX/IP values of the segment the device is on: its
     // line's main segment, or the sub-segment below it.
-    let segment = project.segment(device.segment_ref());
+    let segment = project.segment_around(device);
 
     ProjectDeviceDraft {
         id: device.id.clone(),
@@ -44,6 +44,7 @@ pub(crate) fn draft_device(project: &AuthoredProject, device: &ProjectDevice) ->
         location: device.location.clone(),
         active: device.active,
         product: device.product.clone(),
+        place: device.place,
         address: device.address,
         medium: device.medium,
         domain: segment.as_ref().and_then(|segment| segment.domain),

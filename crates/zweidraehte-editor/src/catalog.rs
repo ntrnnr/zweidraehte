@@ -15,13 +15,14 @@ use zweidraehte_proto::address::IndividualAddress;
 use crate::project::ProjectEditor;
 use crate::{Error, Result};
 
-/// Where a new device goes beyond the line its address names.
+/// Where a new device goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CatalogPlacement {
     /// The device is the coupler of this new segment.
     NewSegment { area: u8, line: u8, draft: SegmentDraft },
-    /// The device goes onto this existing sub-segment.
+    /// The device goes onto this existing segment, which is the main one of a
+    /// line or one below it.
     Segment(SegmentRef),
 }
 
@@ -62,8 +63,9 @@ pub struct NewDevice {
     pub labels: Labels,
     /// The space it is in.
     pub location: Option<SpaceId>,
-    pub address: IndividualAddress,
-    /// `None` for the main segment of the line.
+    /// An address of the line it goes onto. It can wait.
+    pub address: Option<IndividualAddress>,
+    /// `None` for a device that is on no line yet.
     pub placement: Option<CatalogPlacement>,
 }
 
@@ -136,21 +138,32 @@ impl ProjectEditor {
             return Err(Error::DeviceExists(id));
         }
 
-        let line = project
-            .line_topology(address.area(), address.line())
-            .ok_or_else(|| Error::UnknownLine(address.area(), address.line()))?;
-
-        let medium = match &placement {
-            Some(CatalogPlacement::NewSegment { draft, .. }) => draft.medium,
-            Some(CatalogPlacement::Segment(at)) => {
-                project.segment(*at).map(|segment| segment.medium).ok_or(Error::UnknownSegment(*at))?
+        // The segment it will be on, with the medium and the settings that the
+        // devices there share.
+        let place = placement.as_ref().map(|placement| match placement {
+            CatalogPlacement::NewSegment { area, line, draft } => {
+                SegmentRef { area: *area, line: *line, segment: draft.number }
             }
-            None => line.medium,
+            CatalogPlacement::Segment(at) => *at,
+        });
+        let (medium, domain, ip_line) = match &placement {
+            Some(CatalogPlacement::NewSegment { draft, .. }) => (Some(draft.medium), draft.domain, None),
+            Some(CatalogPlacement::Segment(at)) => {
+                let segment = project.segment(*at).ok_or(Error::UnknownSegment(*at))?;
+                (Some(segment.medium), segment.domain, segment.ip)
+            }
+            None => (None, None, None),
         };
+        if let Some(medium) = medium {
+            check_medium(&leaf, medium)?;
+        }
 
-        check_medium(&leaf, medium)?;
+        // A coupler at device address 0 filters until its settings say
+        // otherwise; the project requires a policy there. One that couples a
+        // segment has none.
+        let couples_line = address.is_some_and(|address| address.device() == 0) && place.is_some_and(|at| at.is_main());
 
-        let mut draft = ProjectDeviceDraft {
+        let draft = ProjectDeviceDraft {
             id: id.clone(),
             labels,
             location,
@@ -159,14 +172,13 @@ impl ProjectEditor {
                 package: ProjectPackageId::from_bytes(*leaf.selector.package.as_bytes()),
                 catalog_item: leaf.selector.catalog_item_id,
             },
+            place,
             address,
-            medium: line.medium,
-            domain: line.domain,
-            ip_line: line.ip,
+            medium,
+            domain,
+            ip_line,
             ip: None,
-            // A coupler at device address 0 filters until its settings say
-            // otherwise; the project requires a policy there.
-            routing: (address.device() == 0).then_some(CouplerRoutingPolicy::Filter),
+            routing: couples_line.then_some(CouplerRoutingPolicy::Filter),
             serial: None,
             max_apdu: None,
             data_secure: DataSecureMode::Disabled,
@@ -181,20 +193,23 @@ impl ProjectEditor {
 
         let source = match &placement {
             Some(CatalogPlacement::NewSegment { area, line, draft: segment }) => {
-                draft.medium = segment.medium;
-                draft.domain = segment.domain;
-                draft.ip_line = None;
-                draft.routing = None;
-
                 project.render_segment_add(*area, *line, segment, &draft)?
             }
-            Some(CatalogPlacement::Segment(at)) => {
-                // Onto the line first, then onto its segment.
-                let added = project.reparse(project.render_device_add(&draft)?)?;
+            Some(CatalogPlacement::Segment(at)) if !at.is_main() => {
+                // Onto no line first, then onto its segment.
+                let unplaced = ProjectDeviceDraft {
+                    place: None,
+                    address: None,
+                    medium: None,
+                    domain: None,
+                    ip_line: None,
+                    ..draft
+                };
+                let added = project.reparse(project.render_device_add(&unplaced)?)?;
 
-                added.render_device_move(&id, address, at.segment)?
+                added.render_device_move(&id, place, address)?
             }
-            None => project.render_device_add(&draft)?,
+            _ => project.render_device_add(&draft)?,
         };
 
         let next = project.reparse(source)?;

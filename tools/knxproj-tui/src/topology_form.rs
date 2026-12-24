@@ -23,6 +23,11 @@ use zweidraehte_proto::address::IndividualAddress;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormEdit {
     Topology(TopologyAction),
+    /// Put a device onto a segment with an address there, or on no line.
+    Place {
+        device: ProjectDeviceId,
+        on: Option<(SegmentRef, IndividualAddress)>,
+    },
     /// A new sub-segment; its coupler is chosen from the catalogue next.
     NewSegment {
         area: u8,
@@ -54,7 +59,8 @@ pub enum FormKind {
     /// one; without it the device takes no KNX/IP values.
     DeviceSettings {
         device: ProjectDeviceId,
-        address: IndividualAddress,
+        /// Whether it couples a line, and so has a routing policy.
+        is_coupler: bool,
         ip_line: Option<Option<IpLineConfiguration>>,
     },
 }
@@ -224,16 +230,20 @@ impl TopologyForm {
         )
     }
 
-    pub fn move_device(device: ProjectDeviceId, address: IndividualAddress, segment: u8) -> Self {
+    pub fn move_device(device: ProjectDeviceId, address: Option<IndividualAddress>, segment: u8) -> Self {
         Self::new(format!("Move {device}"), FormKind::Move { device }, vec![
-            text(FieldKey::Address, "Address", address.to_string()),
+            text(
+                FieldKey::Address,
+                "Address (empty: on no line)",
+                address.map(|address| address.to_string()).unwrap_or_default(),
+            ),
             text(FieldKey::Segment, "Segment (0: the line)", segment.to_string()),
         ])
     }
 
     pub fn device_settings(
         device: ProjectDeviceId,
-        address: IndividualAddress,
+        is_coupler: bool,
         routing: Option<CouplerRoutingPolicy>,
         ip: Option<&IpDeviceConfiguration>,
         ip_line: Option<Option<IpLineConfiguration>>,
@@ -278,7 +288,7 @@ impl TopologyForm {
                 ),
             ),
         ];
-        Self::new(format!("Settings of {device}"), FormKind::DeviceSettings { device, address, ip_line }, fields)
+        Self::new(format!("Settings of {device}"), FormKind::DeviceSettings { device, is_coupler, ip_line }, fields)
     }
 
     fn field(&self, key: FieldKey) -> Option<&Field> {
@@ -319,7 +329,7 @@ impl TopologyForm {
             | FieldKey::SyncLatency
             | FieldKey::IpRouting => matches!(self.kind, FormKind::Line { .. }) && self.medium() == Medium::Ip,
             FieldKey::Routing => {
-                matches!(&self.kind, FormKind::DeviceSettings { address, .. } if address.device() == 0)
+                matches!(&self.kind, FormKind::DeviceSettings { is_coupler: true, .. })
             }
             FieldKey::IpAssignment => ip_device,
             FieldKey::IpAddress | FieldKey::SubnetMask | FieldKey::DefaultGateway => {
@@ -478,8 +488,11 @@ impl TopologyForm {
                 }
             }
             FormKind::Move { device } => {
-                let address = self
-                    .text(FieldKey::Address)
+                let address = self.text(FieldKey::Address).trim();
+                if address.is_empty() {
+                    return Ok(FormEdit::Place { device: device.clone(), on: None });
+                }
+                let address = address
                     .parse::<IndividualAddress>()
                     .map_err(|_| "the address is written area.line.device".to_owned())?;
                 let segment = self
@@ -487,10 +500,12 @@ impl TopologyForm {
                     .parse::<u8>()
                     .map_err(|_| "the segment is a number 0..255".to_owned())?;
 
-                TopologyAction::MoveDevice { device: device.clone(), address, segment }
+                let place = SegmentRef { area: address.area(), line: address.line(), segment };
+
+                return Ok(FormEdit::Place { device: device.clone(), on: Some((place, address)) });
             }
-            FormKind::DeviceSettings { device, address, ip_line } => {
-                let routing = (address.device() == 0).then(|| match self.chosen(FieldKey::Routing) {
+            FormKind::DeviceSettings { device, is_coupler, ip_line } => {
+                let routing = is_coupler.then(|| match self.chosen(FieldKey::Routing) {
                     "route_all" => CouplerRoutingPolicy::RouteAll,
                     "block_all" => CouplerRoutingPolicy::BlockAll,
                     _ => CouplerRoutingPolicy::Filter,
@@ -747,7 +762,7 @@ mod tests {
 
         let mut form = TopologyForm::device_settings(
             device.clone(),
-            IndividualAddress::new(1, 1, 0),
+            true,
             Some(CouplerRoutingPolicy::Filter),
             None,
             Some(Some(line)),
@@ -781,27 +796,30 @@ mod tests {
         assert_eq!(ip.additional_individual_addresses.len(), 2);
         assert_eq!(ip.multicast_ttl, 16);
 
-        let plain = TopologyForm::device_settings(device, IndividualAddress::new(1, 1, 5), None, None, None);
+        let plain = TopologyForm::device_settings(device, false, None, None, None);
         assert!(plain.shown().is_empty(), "an ordinary device off KNX/IP has nothing to set");
     }
 
     #[test]
     fn a_move_reads_its_address_and_segment() {
         let device: ProjectDeviceId = "switch".parse().expect("identifier");
-        let mut form = TopologyForm::move_device(device.clone(), IndividualAddress::new(1, 1, 10), 0);
+        let mut form = TopologyForm::move_device(device.clone(), Some(IndividualAddress::new(1, 1, 10)), 0);
         set(&mut form, FieldKey::Address, "1.2.3");
 
         assert_eq!(
             form.confirm(),
-            Ok(FormEdit::Topology(TopologyAction::MoveDevice {
-                device,
-                address: IndividualAddress::new(1, 2, 3),
-                segment: 0
-            }))
+            Ok(FormEdit::Place {
+                device: device.clone(),
+                on: Some((SegmentRef::main(1, 2), IndividualAddress::new(1, 2, 3)))
+            })
         );
 
         set(&mut form, FieldKey::Address, "1.2");
 
         assert!(form.confirm().is_err());
+
+        set(&mut form, FieldKey::Address, "");
+
+        assert_eq!(form.confirm(), Ok(FormEdit::Place { device, on: None }));
     }
 }

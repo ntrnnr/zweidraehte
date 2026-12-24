@@ -76,7 +76,7 @@ fn a_file_is_imported_opened_and_reported() {
 
     wait_for(&mut harness, "school is imported");
     assert!(has_text(&harness, "Devices: 0 · Group addresses: 1"));
-    assert!(has_text(&harness, "Devices that are missing because they were on no line"));
+    assert!(has_text(&harness, "Devices that are missing"));
     assert!(has_text(&harness, "P2PLinks (1)"));
 
     let target = file.path.with_file_name("school").join("school.knx");

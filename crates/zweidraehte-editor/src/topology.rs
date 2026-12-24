@@ -7,7 +7,7 @@ use zweidraehte_project::{
 };
 use zweidraehte_proto::address::IndividualAddress;
 
-use crate::catalog::check_medium;
+use crate::catalog::{check_medium, is_coupler};
 use crate::document::package_selector;
 use crate::project::{ProjectEditor, draft_device};
 use crate::{Error, Result};
@@ -62,10 +62,14 @@ pub enum TopologyAction {
         at: SegmentRef,
         coupler: ProjectDeviceId,
     },
+    /// Put a device on a segment with an address of its line, or take it off
+    /// its line. The address can wait. [`ProjectEditor::placing`] makes one.
     MoveDevice {
         device: ProjectDeviceId,
-        address: IndividualAddress,
-        segment: u8,
+        place: Option<SegmentRef>,
+        address: Option<IndividualAddress>,
+        /// What it passes on there, which the coupler of a line has to say.
+        routing: Option<CouplerRoutingPolicy>,
     },
     RemoveDevice(ProjectDeviceId),
     /// A device's coupler routing and KNX/IP values.
@@ -94,7 +98,11 @@ impl TopologyAction {
             Self::RemoveSegment { at, coupler } => {
                 format!("Deleted segment {}.{}/{} and its coupler {coupler}", at.area, at.line, at.segment)
             }
-            Self::MoveDevice { device, address, .. } => format!("Moved {device} to {address}"),
+            Self::MoveDevice { device, address: Some(address), .. } => format!("Moved {device} to {address}"),
+            Self::MoveDevice { device, place: Some(place), .. } => {
+                format!("Put {device} on segment {place} without an address")
+            }
+            Self::MoveDevice { device, .. } => format!("Took {device} off its line"),
             Self::RemoveDevice(device) => format!("Deleted {device}"),
             Self::DeviceSettings { device, .. } => format!("Changed the settings of {device}"),
         }
@@ -111,7 +119,8 @@ impl TopologyAction {
                 at.area, at.line, at.segment
             ),
             Self::RemoveDevice(id) => {
-                let address = project.devices.get(id).map(|device| format!(" at {}", device.address));
+                let address = project.devices.get(id).and_then(|device| device.address);
+                let address = address.map(|address| format!(" at {address}"));
 
                 format!(
                     "Delete {id}{}? Its keys and programming record go when you save; a Data Secure device is then reached only by its FDSK after a factory reset.",
@@ -142,7 +151,9 @@ impl TopologyAction {
             Self::RemoveLine { area, line } => project.render_line_remove(*area, *line)?,
             Self::UpdateSegment { at, draft } => project.render_segment_update(at.area, at.line, at.segment, draft)?,
             Self::RemoveSegment { at, .. } => project.render_segment_remove(at.area, at.line, at.segment)?,
-            Self::MoveDevice { device, address, segment } => project.render_device_move(device, *address, *segment)?,
+            Self::MoveDevice { device, place, address, routing } => {
+                move_device(project, device, *place, *address, *routing)?
+            }
             Self::RemoveDevice(device) => project.render_device_remove(device)?,
             Self::DeviceSettings { device, routing, ip } => {
                 let existing = project.devices.get(device).ok_or_else(|| Error::UnknownDevice(device.clone()))?;
@@ -154,6 +165,29 @@ impl TopologyAction {
             }
         })
     }
+}
+
+/// The project with `id` moved, and with the policy `routing`.
+fn move_device(
+    project: &AuthoredProject,
+    id: &ProjectDeviceId,
+    place: Option<SegmentRef>,
+    address: Option<IndividualAddress>,
+    routing: Option<CouplerRoutingPolicy>,
+) -> Result<String> {
+    let device = project.devices.get(id).ok_or_else(|| Error::UnknownDevice(id.clone()))?;
+    let mut project = project.clone();
+
+    // Only the coupler of a line has a policy, and it cannot be without. While
+    // the device has no address it is free to have one or not.
+    if device.routing != routing {
+        project = project.reparse(project.render_device_move(id, device.place, None)?)?;
+        let mut draft = draft_device(&project, &project.devices[id]);
+        draft.routing = routing;
+        project = project.reparse(project.render_device_update(&draft)?)?;
+    }
+
+    Ok(project.render_device_move(id, place, address)?)
 }
 
 // ================================================================================
@@ -254,22 +288,18 @@ impl ProjectEditor {
         let project = self.project();
 
         let on_segment = |at: SegmentRef, medium: Medium| {
-            let devices = project.devices.values().filter(move |device| device.segment_ref() == at);
+            let devices = project.devices.values().filter(move |device| device.place == Some(at));
             devices.map(move |device| (device, medium)).collect()
         };
 
         let affected: Vec<(&ProjectDevice, Medium)> = match action {
-            TopologyAction::MoveDevice { device, address, segment } => {
-                let at = SegmentRef { area: address.area(), line: address.line(), segment: *segment };
-
-                project
-                    .devices
-                    .get(device)
-                    .zip(project.segment(at))
-                    .map(|(device, target)| (device, target.medium))
-                    .into_iter()
-                    .collect()
-            }
+            TopologyAction::MoveDevice { device, place, .. } => project
+                .devices
+                .get(device)
+                .zip(place.and_then(|at| project.segment(at)))
+                .map(|(device, target)| (device, target.medium))
+                .into_iter()
+                .collect(),
             TopologyAction::UpdateLine { area, line, draft } => {
                 on_segment(SegmentRef::main(*area, *line), draft.medium)
             }
@@ -289,6 +319,35 @@ impl ProjectEditor {
         }
 
         Ok(())
+    }
+
+    /// What puts the device `id` on the segment `place` with `address`, or takes
+    /// it off its line without a place.
+    ///
+    /// The coupler of a line filters until its settings say otherwise. Whether
+    /// the device can be one is up to its product, which is read here.
+    pub fn placing(
+        &self,
+        id: &ProjectDeviceId,
+        place: Option<SegmentRef>,
+        address: Option<IndividualAddress>,
+    ) -> Result<TopologyAction> {
+        let project = self.project();
+        let device = project.devices.get(id).ok_or_else(|| Error::UnknownDevice(id.clone()))?;
+
+        let couples_line = address.is_some_and(|address| address.device() == 0) && place.is_some_and(|at| at.is_main());
+        let routing = match (couples_line, device.routing) {
+            (false, _) => None,
+            (true, Some(routing)) => Some(routing),
+            (true, None) => {
+                let directory = project.package_store_directory().ok_or(Error::NoPackageStore)?;
+                let leaf = PackageStore::new(directory).resolve_catalog_item(&package_selector(device))?;
+
+                is_coupler(&leaf).then_some(CouplerRoutingPolicy::Filter)
+            }
+        };
+
+        Ok(TopologyAction::MoveDevice { device: id.clone(), place, address, routing })
     }
 
     /// Apply `action`. If the result has a problem that stops a download and

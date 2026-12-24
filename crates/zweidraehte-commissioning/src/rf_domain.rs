@@ -65,7 +65,7 @@ impl RfDomains {
     /// Omit devices whose product data is unavailable. The caller loads the products
     /// needed for the selected domains ([`super::product_scope`]).
     pub(crate) fn of(project: &AuthoredProject, products: &BTreeMap<ProjectDeviceId, ProjectProduct>) -> Result<Self> {
-        let mut devices: Vec<_> = project.devices.values().filter(|device| device.active).collect();
+        let mut devices: Vec<_> = project.devices.values().filter(|device| device.is_on_bus()).collect();
 
         // The order the project declares its devices in: areas, lines and
         // segments as written. Where two senders share an address, the
@@ -74,7 +74,7 @@ impl RfDomains {
 
         let mut members = Vec::new();
         for device in devices {
-            let Some(domain) = project.rf_domain_at(device.segment_ref()) else { continue };
+            let Some(domain) = project.rf_domain_of(device) else { continue };
             let Some(product) = products.get(&device.id) else { continue };
 
             let rf = product.product().hardware_rf().unwrap_or_default();
@@ -191,7 +191,7 @@ impl RfDomains {
             }
         }
 
-        let Some(domain) = project.rf_domain_at(device.segment_ref()) else { return Ok(tables) };
+        let Some(domain) = project.rf_domain_of(device) else { return Ok(tables) };
 
         // An inactive device is no member of its domain; loaded on its own,
         // it is told only its own slots.
@@ -262,7 +262,8 @@ impl RfDomains {
             }
         }
 
-        if let Some(coupler) = project.media_coupler_above(device.segment_ref()).filter(|coupler| *coupler != device.id)
+        if let Some(coupler) =
+            device.place.and_then(|at| project.media_coupler_above(at)).filter(|coupler| *coupler != device.id)
         {
             let receives_ready_only =
                 self.get(&coupler).is_some_and(|coupler| coupler.rf.receives == Some(RfReception::Ready));
@@ -408,7 +409,7 @@ impl RfDomains {
         // domain; the products of devices beyond it are not loaded here, so
         // any device linked to the address counts.
         let beyond = |address: &GroupAddress| {
-            let in_domain = |device: &ProjectDevice| project.rf_domain_at(device.segment_ref()) == Some(domain);
+            let in_domain = |device: &ProjectDevice| project.rf_domain_of(device) == Some(domain);
             let linked = |device: &ProjectDevice| {
                 device
                     .objects
@@ -417,7 +418,7 @@ impl RfDomains {
                     .any(|membership| project.nets.get(&membership.net).is_some_and(|net| net.address == *address))
             };
 
-            project.devices.values().any(|device| device.active && !in_domain(device) && linked(device))
+            project.devices.values().any(|device| device.is_on_bus() && !in_domain(device) && linked(device))
                 || project.external_senders.values().any(|sender| {
                     sender.nets.iter().any(|net| project.nets.get(net).is_some_and(|net| net.address == *address))
                 })
@@ -493,10 +494,10 @@ impl PlacedDevice<'_> {
         }
 
         let couples_its_segment =
-            project.segment(device.segment_ref()).is_some_and(|segment| segment.router.as_ref() == Some(&device.id));
+            project.segment_around(device).is_some_and(|segment| segment.router.as_ref() == Some(&device.id));
 
         Ok(RfMember {
-            address: device.address,
+            address: device.address.ok_or_else(|| Error::NoAddress(device.id.clone()))?,
             domain,
             rf,
             slots,
@@ -581,8 +582,8 @@ pub fn allocate_rf_ack_slots(
     products: &BTreeMap<ProjectDeviceId, ProjectProduct>,
 ) -> Result<BTreeMap<ProjectDeviceId, BTreeMap<NetId, u8>>> {
     // Every device of a domain counts, so every one needs its product.
-    for device in project.devices.values().filter(|device| device.active) {
-        if project.rf_domain_at(device.segment_ref()).is_some() && !products.contains_key(&device.id) {
+    for device in project.devices.values().filter(|device| device.is_on_bus()) {
+        if project.rf_domain_of(device).is_some() && !products.contains_key(&device.id) {
             return Err(Error::MissingProduct(device.id.clone()));
         }
     }
@@ -682,7 +683,7 @@ pub fn allocate_rf_ack_slots_in_source(project: &AuthoredProject) -> Result<Opti
     let ids: Vec<_> = project
         .devices
         .values()
-        .filter(|device| device.active && project.rf_domain_at(device.segment_ref()).is_some())
+        .filter(|device| device.is_on_bus() && project.rf_domain_of(device).is_some())
         .map(|device| device.id.clone())
         .collect();
 

@@ -35,9 +35,9 @@ fn parts(session: &Session, id: &ProjectDeviceId) -> [Option<bool>; 5] {
 
 /// Whether some part of `device` has to be programmed. `None` where nothing
 /// is known, or nothing certain. A device that is left out of the project's
-/// operations never has to be.
+/// operations never has to be, and one without an address cannot be.
 pub fn is_outdated(session: &Session, device: &ProjectDevice) -> Option<bool> {
-    if !device.active {
+    if !device.is_on_bus() {
         return None;
     }
     let parts = parts(session, &device.id);
@@ -51,7 +51,7 @@ pub fn is_outdated(session: &Session, device: &ProjectDevice) -> Option<bool> {
 
 /// The cells of the five columns.
 pub fn cells(session: &Session, device: &ProjectDevice) -> [Cell; 5] {
-    if !device.active {
+    if !device.is_on_bus() {
         return [(); 5].map(|()| Cell::text(""));
     }
 
@@ -69,6 +69,9 @@ pub fn summary(session: &Session, device: &ProjectDevice) -> String {
 
     if !device.active {
         return String::new();
+    }
+    if device.address.is_none() {
+        return texts().cannot_be_loaded.to_owned();
     }
     if let Some(error) = editor.status().and_then(|status| status.error.as_deref()) {
         return (texts().status_failed)(error);

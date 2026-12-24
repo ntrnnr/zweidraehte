@@ -179,7 +179,7 @@ pub(crate) fn product_scope(
     task: ProjectTask,
 ) -> BTreeSet<ProjectDeviceId> {
     if selection != BatchSelection::Selected {
-        return project.devices.values().filter(|device| device.active).map(|device| device.id.clone()).collect();
+        return project.devices.values().filter(|device| device.is_on_bus()).map(|device| device.id.clone()).collect();
     }
 
     let mut scope = selected.iter().cloned().collect::<BTreeSet<_>>();
@@ -203,7 +203,7 @@ pub(crate) fn product_scope(
         project
             .devices
             .values()
-            .filter(|device| device.active)
+            .filter(|device| device.is_on_bus())
             .filter(|device| {
                 device
                     .objects
@@ -214,7 +214,7 @@ pub(crate) fn product_scope(
     );
 
     let open_domain = |device: &zweidraehte_project::ProjectDevice| {
-        project.segment(device.segment_ref()).and_then(|segment| match (segment.medium, segment.domain) {
+        project.segment_around(device).and_then(|segment| match (segment.medium, segment.domain) {
             (zweidraehte_project::Medium::Pl110 | zweidraehte_project::Medium::Rf, Some(domain)) => {
                 Some((segment.medium, domain))
             }
@@ -226,7 +226,7 @@ pub(crate) fn product_scope(
         project
             .devices
             .values()
-            .filter(|device| device.active)
+            .filter(|device| device.is_on_bus())
             .filter(|device| open_domain(device).is_some_and(|domain| domains.contains(&domain)))
             .map(|device| device.id.clone()),
     );
@@ -609,9 +609,12 @@ impl ProjectPlanner<'_> {
 
         for (id, error) in failed {
             let device = &self.project.devices[&id];
-            let status = build::unbuildable_status(id.as_str(), self.state, device.address);
+            // Without an address there is nothing that could be loaded.
+            let status = device.address.map_or_else(DeviceProgrammingStatus::default, |address| {
+                build::unbuildable_status(id.as_str(), self.state, address)
+            });
 
-            if device.active {
+            if device.is_on_bus() {
                 view.impact.affected.insert(id.clone(), status);
             }
             view.statuses.insert(id.clone(), status);
@@ -650,7 +653,7 @@ impl ProjectPlanner<'_> {
             BatchSelection::All => project
                 .devices
                 .values()
-                .filter(|device| device.active)
+                .filter(|device| device.is_on_bus())
                 .map(|device| device.id.clone())
                 .collect::<Vec<_>>(),
             BatchSelection::AllStale => {
@@ -723,7 +726,7 @@ impl ProjectPlanner<'_> {
         // The devices of the RF domains are read once for every device
         // told of them, and only where one is loaded at all.
         let on_rf = |id: &ProjectDeviceId| {
-            project.devices.get(id).is_some_and(|device| device.medium == zweidraehte_project::Medium::Rf)
+            project.devices.get(id).is_some_and(|device| device.medium == Some(zweidraehte_project::Medium::Rf))
         };
 
         let rf_domains = if included.iter().any(on_rf) {
@@ -733,7 +736,15 @@ impl ProjectPlanner<'_> {
         };
 
         let mut resolved = BTreeMap::new();
+        let mut addresses = BTreeMap::new();
+        let mut failed = BTreeMap::new();
         for id in included {
+            let Some(address) = project.devices[id].address else {
+                failed.insert(id.clone(), Error::NoAddress(id.clone()));
+                continue;
+            };
+            addresses.insert(id.clone(), address);
+
             let product = products.get(id).ok_or_else(|| Error::MissingProduct(id.clone()))?;
             let device = &project.devices[id];
             let repeater = PlacedDevice::new(project, device).pl_repeater_in_domain(products);
@@ -745,7 +756,7 @@ impl ProjectPlanner<'_> {
         let empty = EmptyKeyMaterialSource;
 
         if resolved.is_empty() {
-            return Ok(Evaluation { devices: BTreeMap::new(), failed: BTreeMap::new() });
+            return Ok(Evaluation { devices: BTreeMap::new(), failed });
         }
 
         let keys = keys.unwrap_or(&empty);
@@ -761,6 +772,7 @@ impl ProjectPlanner<'_> {
 
         let evaluate_device = |id: ProjectDeviceId, lowered: EvaluatedProjectDevice| -> Result<PlannedProjectDevice> {
             let authored = &project.devices[&id];
+            let address = addresses[&id];
             let placed = PlacedDevice::new(project, authored);
 
             let document = master_data.for_product(lowered.resolved.product())?;
@@ -791,7 +803,7 @@ impl ProjectPlanner<'_> {
                 let mut rows: BTreeMap<_, _> = security.siat().iter().copied().collect();
 
                 for inactive in project.devices.values().filter(|device| !device.active) {
-                    rows.remove(&inactive.address);
+                    inactive.address.map(|address| rows.remove(&address));
                 }
 
                 for (address, last_valid) in siat {
@@ -833,8 +845,8 @@ impl ProjectPlanner<'_> {
             };
 
             let status = match unbuildable {
-                Some(_) => build::unbuildable_status(id.as_str(), state, authored.address),
-                None => build::status(id.as_str(), state, authored.address, &digests),
+                Some(_) => build::unbuildable_status(id.as_str(), state, address),
+                None => build::status(id.as_str(), state, address, &digests),
             };
 
             let options = match task {
@@ -878,7 +890,6 @@ impl ProjectPlanner<'_> {
         };
 
         let mut devices = BTreeMap::new();
-        let mut failed = BTreeMap::new();
         for (id, lowered) in resolved {
             match evaluate_device(id.clone(), lowered) {
                 Ok(device) => {
@@ -1016,11 +1027,12 @@ fn secure_peers(
 ) -> Result<Vec<SecurePeer>> {
     let mut peers = Vec::new();
     for (address, _) in siat.iter().filter(|(_, last_valid)| *last_valid == 0) {
-        let Some(sender) = project.devices.values().find(|device| device.active && device.address == *address) else {
+        let Some(sender) = project.devices.values().find(|device| device.active && device.address == Some(*address))
+        else {
             continue;
         };
 
-        let (material, _) = resolver.management_keys(sender.serial, sender.address, &sender.id)?;
+        let (material, _) = resolver.management_keys(sender.serial, *address, &sender.id)?;
 
         let Some(tool_key) = material.tool_key() else { continue };
 
@@ -1043,9 +1055,7 @@ fn derive_senders(
 
     for (id, device) in lowered {
         let authored = &project.devices[id];
-        if !authored.active {
-            continue;
-        }
+        let Some(address) = authored.address.filter(|_| authored.active) else { continue };
 
         // A device whose record says its application is not loaded (it was
         // unloaded, or its load failed) sends nothing secure, so it must not
@@ -1084,7 +1094,7 @@ fn derive_senders(
                         .map(|observation| observation.outgoing_next.saturating_sub(1))
                 })
                 .unwrap_or(0);
-            senders.entry(primary.net.clone()).or_default().insert(authored.address, last_valid);
+            senders.entry(primary.net.clone()).or_default().insert(address, last_valid);
         }
     }
 
@@ -1131,7 +1141,7 @@ impl PlacedDevice<'_> {
             }
         }
 
-        rows.remove(&target.address);
+        target.address.map(|address| rows.remove(&address));
         rows.into_iter().collect()
     }
 
@@ -1158,7 +1168,7 @@ impl PlacedDevice<'_> {
                     .devices
                     .values()
                     .find(|device| device.serial.as_ref().is_some_and(|candidate| format_serial(candidate) == *serial))
-                    .map(|device| device.address),
+                    .and_then(|device| device.address),
                 zweidraehte_project::SenderIdentity::UnmanagedAddress(address) => address.parse().ok(),
             };
 

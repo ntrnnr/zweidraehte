@@ -23,8 +23,8 @@ use crate::model::{
     IpDeviceConfiguration, IpLineConfiguration, IpSecurityIntent, IpServiceSecurity, IpTunnellingUserBinding, Labels,
     Medium, MembershipRole, Net, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectMembership, ObjectPriority,
     ObjectTexts, ParamValue, ParameterAssignment, ProductReference, ProjectDevice, ProjectDeviceId, ProjectDeviceRf,
-    ProjectInformation, ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId, SourceSpan, Space,
-    SpaceDetails, SpaceId, SpaceKind, Task, Trade, TradeId,
+    ProjectInformation, ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId, SegmentRef, SourceSpan,
+    Space, SpaceDetails, SpaceId, SpaceKind, Task, Trade, TradeId,
 };
 
 #[derive(Parser)]
@@ -46,7 +46,7 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
 
     let mut group_addresses = BTreeMap::<NetId, GroupAddressDeclaration>::new();
     let mut raw_nets = BTreeMap::<NetId, RawNet>::new();
-    let mut devices = BTreeMap::new();
+    let mut all_devices = Vec::new();
     let mut external_senders = BTreeMap::new();
     let mut areas = Vec::new();
     let mut building = Building::default();
@@ -117,19 +117,10 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
             }
             Rule::area_decl => {
                 let parsed = parse_area(declaration, &ip_lines, &source)?;
-
-                for device in parsed.devices {
-                    if devices.insert(device.id.clone(), device.clone()).is_some() {
-                        return Err(error_at(
-                            &source,
-                            device.span,
-                            format!("duplicate device identifier `{}`", device.id),
-                        ));
-                    }
-                }
-
+                all_devices.extend(parsed.devices);
                 areas.push(parsed.area);
             }
+            Rule::device_decl => all_devices.push(parse_device(declaration, None, &source)?),
             Rule::external_sender_decl => {
                 let sender = parse_external_sender(declaration, &source)?;
                 if external_senders.insert(sender.id.clone(), sender.clone()).is_some() {
@@ -139,6 +130,15 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
             Rule::EOI => {}
             rule => unreachable!("grammar yielded unexpected top-level rule {rule:?}"),
         }
+    }
+
+    let mut devices = BTreeMap::new();
+    for device in all_devices {
+        if devices.contains_key(&device.id) {
+            let message = format!("duplicate device identifier `{}`", device.id);
+            return Err(error_at(&source, device.span, message));
+        }
+        devices.insert(device.id.clone(), device);
     }
 
     let mut nets = BTreeMap::new();
@@ -919,12 +919,13 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, ip_lines: &IpLines, source: &str) 
 
     let ip_sides = IpSides { own: header.ip(), above: above.and_then(|above| ip_lines.get(&above).copied()) };
 
+    let on_line = ParsedPlace { at: SegmentRef::main(area, line), medium, ip_sides };
     let mut devices = Vec::new();
     let mut segments = Vec::new();
 
     for field in fields {
         match field.as_rule() {
-            Rule::device_decl => devices.push(parse_device(field, area, line, 0, medium, ip_sides, source)?),
+            Rule::device_decl => devices.push(parse_device(field, Some(on_line), source)?),
             Rule::segment_decl => {
                 let (segment, segment_devices) = parse_segment(field, area, line, source)?;
                 segments.push(segment);
@@ -1002,6 +1003,7 @@ fn parse_segment(
     let mut domain_span = None;
     let mut coupler = None;
 
+    let on_segment = ParsedPlace { at: SegmentRef { area, line, segment: number }, medium, ip_sides: IpSides::NONE };
     let mut devices = Vec::new();
     for field in fields {
         match field.as_rule() {
@@ -1017,11 +1019,11 @@ fn parse_segment(
                 domain_span = Some(value_span);
             }
             Rule::coupler_decl => {
-                let device = parse_device(field, area, line, number, medium, IpSides::NONE, source)?;
+                let device = parse_device(field, Some(on_segment), source)?;
                 coupler = Some(device.id.clone());
                 devices.push(device);
             }
-            Rule::device_decl => devices.push(parse_device(field, area, line, number, medium, IpSides::NONE, source)?),
+            Rule::device_decl => devices.push(parse_device(field, Some(on_segment), source)?),
             rule => unreachable!("grammar yielded unexpected segment rule {rule:?}"),
         }
     }
@@ -1045,15 +1047,16 @@ fn parse_segment(
     ))
 }
 
-fn parse_device(
-    pair: Pair<'_, Rule>,
-    area: u8,
-    line: u8,
-    segment: u8,
+/// The segment around a device declaration.
+#[derive(Clone, Copy)]
+struct ParsedPlace {
+    at: SegmentRef,
     medium: Medium,
     ip_sides: IpSides,
-    source: &str,
-) -> Result<ProjectDevice, ParseError> {
+}
+
+/// `place` is `None` for a device that is declared outside every area.
+fn parse_device(pair: Pair<'_, Rule>, place: Option<ParsedPlace>, source: &str) -> Result<ProjectDevice, ParseError> {
     let device_span = span(&pair);
     let mut fields = meaningful(pair);
     let id = ProjectDeviceId::new(required_text(fields.next(), Rule::identifier))
@@ -1063,6 +1066,7 @@ fn parse_device(
     let mut active = None;
     let mut address = None;
     let mut address_decl_span = None;
+    let mut catalog_item_decl_span = None;
     let mut routing = None;
     let mut ip_assignment = None;
     let mut ip_address = None;
@@ -1143,6 +1147,7 @@ fn parse_device(
                 }
             }
             Rule::catalog_item_decl => {
+                catalog_item_decl_span = Some(span(&item));
                 let value = meaningful(item).next().expect("grammar supplies CatalogItem ID");
                 let value_span = span(&value);
 
@@ -1428,13 +1433,18 @@ fn parse_device(
         catalog_item.ok_or_else(|| error_at(source, device_span, "device is missing its `catalog_item`"))?;
     let product = ProductReference::Package { package, catalog_item };
 
-    let address = address.ok_or_else(|| error_at(source, device_span, "device is missing its `address`"))?;
-    if address.area() != area || address.line() != line {
-        return Err(error_at(
-            source,
-            device_span,
-            format!("device address {address} does not belong to enclosing area {area}, line {line}"),
-        ));
+    match (address, place) {
+        (Some(address), Some(ParsedPlace { at: SegmentRef { area, line, .. }, .. }))
+            if (address.area(), address.line()) != (area, line) =>
+        {
+            let message = format!("device address {address} does not belong to enclosing area {area}, line {line}");
+            return Err(error_at(source, device_span, message));
+        }
+        (Some(address), None) => {
+            let message = format!("a device outside every area is on no line, so it cannot have the address {address}");
+            return Err(error_at(source, device_span, message));
+        }
+        _ => {}
     }
 
     let any_ip_device_field = ip_assignment.is_some()
@@ -1456,12 +1466,11 @@ fn parse_device(
         // interface on a twisted-pair line, has no KNX/IP line; whether its
         // product has a KNX/IP side at all is for product-aware lowering to
         // say, since the hardware decides it.
-        let ip_line = if medium == Medium::Ip {
-            Some(ip_sides.own)
-        } else if let (0, 0, Some(above)) = (address.device(), segment, ip_sides.above) {
-            Some(above)
-        } else {
-            None
+        let is_line_coupler = address.is_some_and(|address| address.device() == 0);
+        let ip_line = match place {
+            Some(ParsedPlace { medium: Medium::Ip, ip_sides, .. }) => Some(ip_sides.own),
+            Some(ParsedPlace { at, ip_sides, .. }) if is_line_coupler && at.is_main() => ip_sides.above,
+            _ => None,
         };
 
         let assignment = match ip_assignment {
@@ -1551,16 +1560,15 @@ fn parse_device(
         location: body.location,
         attributes: body.spans,
         active: active.unwrap_or(true),
-        area,
-        line,
-        segment,
-        medium,
+        place: place.map(|place| place.at),
+        medium: place.map(|place| place.medium),
         product,
         address,
         ip,
         routing,
         serial,
-        address_decl_span: address_decl_span.expect("a parsed device has an address declaration"),
+        address_decl_span,
+        catalog_item_decl_span: catalog_item_decl_span.expect("a parsed device has a catalogue entry"),
         additional_address_spans,
         serial_decl_span,
         serial_value_span,
@@ -2194,6 +2202,21 @@ external_sender visualisation {
     }
 
     #[test]
+    fn a_device_outside_every_area_has_no_address() {
+        let device = |address: &str| {
+            format!(
+                "device spare {{ product package:\"sha256:{}\" catalog_item \"M-00FA_H-1_P-1_CI-1\" {address} }}",
+                "0".repeat(64)
+            )
+        };
+        let project = AuthoredProject::parse(device("")).expect("a device can be on no line");
+        assert_eq!(project.devices_without_line().len(), 1);
+
+        let error = AuthoredProject::parse(device("address 1.1.1")).expect_err("there is no line 1.1 around it");
+        assert!(error.to_string().contains("outside every area"), "{error}");
+    }
+
+    #[test]
     fn rejects_an_orphan_group_address() {
         let source = PROJECT.replace("net all_off : 1.001 { security authentication_confidentiality }", "");
         let error = AuthoredProject::parse(source).expect_err("orphan address is rejected");
@@ -2358,7 +2381,7 @@ external_sender visualisation {
         for lines in [format!("{main_line} {}", served(&router)), format!("{} {main_line}", served(&router))] {
             let project = AuthoredProject::parse(format!("area 1 installation {{ {lines} }}")).expect("router parses");
             let device = &project.devices["router"];
-            assert_eq!(device.medium, Medium::Tp1);
+            assert_eq!(device.medium, Some(Medium::Tp1));
 
             let security = device.ip.as_ref().expect("router IP values").security.as_ref().expect("IP Secure intent");
             assert_eq!(security.routing, IpServiceSecurity::Secure);

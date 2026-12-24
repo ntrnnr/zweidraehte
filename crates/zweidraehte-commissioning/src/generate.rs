@@ -99,7 +99,7 @@ fn ip_secure_passwords_to_generate(
     project
         .ip_secure_password_users()
         .into_iter()
-        .filter(|(id, _)| !imported(project.devices[id].address))
+        .filter(|(id, _)| !project.devices[id].address.is_some_and(imported))
         .map(|(id, users)| (id.to_string(), users))
         .collect()
 }

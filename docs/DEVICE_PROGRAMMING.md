@@ -221,7 +221,7 @@ project has no place for is listed after the import:
 | Values of parameters that others hide | `inactive param` |
 | Links, flags and texts of objects that the parameters hide | `inactive object` |
 | Ranges other than the main and middle groups | left out, but not their addresses |
-| Device without an address of its own | the next free one |
+| Device whose address another device has too | without an address |
 | Segment without a segment coupler | its devices are on the main segment |
 | KNX/IP passwords that a device does not use | in `keys.toml`, for when its services are secured |
 
@@ -862,6 +862,27 @@ interface (`KnxBus::set_rf_multi_frames`).
 
 Complete RF Multi commissioning is therefore not available yet, and none of
 it has met a device.
+
+A device can be without an `address` until somebody decides on one, and it can
+be on no line. It is then declared outside every area, after them:
+
+```text
+device spare_button {
+    name "Spare button"
+    product package:"sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    catalog_item "example-button"
+    data_secure disabled
+}
+```
+
+Everything about it can be set but what belongs to a line: its address, and the
+additional addresses of a KNX/IP device. It cannot be loaded. Validation warns
+about that, and an operation on all devices leaves it out, so the others can be
+loaded all the same. Other devices are loaded without it among the senders of
+their security tables. Once it has an address, the status of those that receive
+secured telegrams from it says that they have to be loaded again. In `zweidraehte-ui` and in the import and export of an ETS project these
+are the devices without an address and the unassigned ones. A device that is put
+on a line there gets the next free address of that line.
 
 An individual address ending in `.0` denotes a topology coupler. A nonzero
 line selects a line coupler; `area.0.0` selects a backbone coupler. Such a

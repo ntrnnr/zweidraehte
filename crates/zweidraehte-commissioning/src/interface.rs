@@ -67,6 +67,8 @@ impl std::fmt::Display for ChosenInterface {
 pub enum InterfaceChoiceError {
     #[error("the project has no device `{0}`")]
     UnknownDevice(ProjectDeviceId),
+    #[error("`{0}` is on no line yet")]
+    NoLine(ProjectDeviceId),
     #[error("no interface found reaches `{0}`; choose one")]
     NoInterface(ProjectDeviceId),
     #[error("`{interface}` secures its tunnelling, but its credentials are missing: {reason}")]
@@ -94,7 +96,7 @@ pub fn choose_interface(
     keyring: Option<&Keyring>,
 ) -> Result<InterfaceChoice, InterfaceChoiceError> {
     let target = project.devices.get(device).ok_or_else(|| InterfaceChoiceError::UnknownDevice(device.clone()))?;
-    let destination = target.segment_ref();
+    let destination = target.place.ok_or_else(|| InterfaceChoiceError::NoLine(device.clone()))?;
 
     // ========================================================================
     // Candidates: the tunnelling servers found, placed in the topology
@@ -118,7 +120,7 @@ pub fn choose_interface(
             .and_then(|serial| project.devices.values().find(|device| device.active && device.serial == Some(serial)));
 
         let segment = match project_device {
-            Some(device) => Some(device.segment_ref()),
+            Some(device) => device.place,
             None if reports_secured_tunnelling(interface) => None,
             None => interface
                 .individual_address
@@ -187,10 +189,10 @@ pub fn choose_interface(
             reason: "no keyring, and the project holds no keys".into(),
         };
         let keyring = keyring.ok_or_else(credentials)?;
-        let tunnel =
-            SecureTunnelTarget::from_keyring(best.server, keyring, project_interface.address).map_err(|error| {
-                InterfaceChoiceError::Credentials { interface: interface.clone(), reason: error.to_string() }
-            })?;
+        let refused = |reason| InterfaceChoiceError::Credentials { interface: interface.clone(), reason };
+        let address = project_interface.address.ok_or_else(|| refused("it has no address in the project".into()))?;
+        let tunnel = SecureTunnelTarget::from_keyring(best.server, keyring, address)
+            .map_err(|error| refused(error.to_string()))?;
 
         BusTarget::IpSecureTunnel(tunnel)
     } else {

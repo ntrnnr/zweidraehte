@@ -39,10 +39,11 @@ impl ProjectManagementTarget {
         keyring: Option<&Keyring>,
         serial_addressing: SerialAddressingSupport,
     ) -> Result<Self> {
+        let address = device.address.ok_or_else(|| Error::NoAddress(device.id.clone()))?;
         let (keys, _) =
-            KeyResolver::new(keys).with_keyring(keyring).management_keys(device.serial, device.address, &device.id)?;
+            KeyResolver::new(keys).with_keyring(keyring).management_keys(device.serial, address, &device.id)?;
 
-        Ok(Self { id: device.id.clone(), address: device.address, serial_addressing, keys })
+        Ok(Self { id: device.id.clone(), address, serial_addressing, keys })
     }
 
     pub fn id(&self) -> &ProjectDeviceId {
@@ -386,7 +387,9 @@ fn management_inputs(
 
         let scope: BTreeSet<_> = match selected {
             Some(id) => [id.clone()].into(),
-            None => project.devices.values().filter(|device| device.active).map(|device| device.id.clone()).collect(),
+            None => {
+                project.devices.values().filter(|device| device.is_on_bus()).map(|device| device.id.clone()).collect()
+            }
         };
 
         let watched = ProjectStore::input_files(store.project_path());
@@ -481,7 +484,7 @@ async fn recover_device_state(
         let sender = project
             .devices
             .values()
-            .find(|device| device.address == address)
+            .find(|device| device.address == Some(address))
             .and_then(|device| device.serial)
             .map(|serial| SenderIdentity::ManagedSerial(format_serial(&serial)))
             .unwrap_or_else(|| SenderIdentity::UnmanagedAddress(address.to_string()));

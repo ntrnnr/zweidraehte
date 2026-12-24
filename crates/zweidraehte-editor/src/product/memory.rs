@@ -365,8 +365,11 @@ impl ProductEditor {
             .collect();
 
         let authored_device = context.map(|context| context.device);
+        // What is shown of a device without an address is what a load would
+        // write, whichever address it gets.
         let address = authored_device
-            .map_or_else(|| zweidraehte_proto::address::IndividualAddress::new(1, 1, 1), |device| device.address);
+            .and_then(|device| device.address)
+            .unwrap_or(zweidraehte_proto::address::IndividualAddress::new(1, 1, 1));
         let serial_number = authored_device.and_then(|device| device.serial);
         let object_memberships = self
             .view

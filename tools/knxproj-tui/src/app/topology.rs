@@ -111,7 +111,12 @@ impl App {
         };
         let Some(device) = self.authored_project().and_then(|project| project.devices.get(&id)) else { return };
 
-        self.topology_form = Some(TopologyForm::move_device(id, device.address, device.segment));
+        // One without an address is moved to get one.
+        let proposed = || self.authored_project()?.free_address(device.place?);
+        let address = device.address.or_else(proposed);
+        let segment = device.place.map_or(0, |at| at.segment);
+
+        self.topology_form = Some(TopologyForm::move_device(id, address, segment));
     }
 
     /// `T`: the selected device's coupler routing and KNX/IP values.
@@ -127,14 +132,15 @@ impl App {
         // A device has a KNX/IP side where it is on a KNX/IP line, or is
         // the coupler of a line below one (a KNXnet/IP router).
         let ip_line = project.ip_line_of(device).map(|line| line.ip);
-        if device.address.device() != 0 && ip_line.is_none() {
+        let is_coupler = device.address.is_some_and(|address| address.device() == 0);
+        if !is_coupler && ip_line.is_none() {
             self.set_status_message(format!("{id} is no coupler and has no KNX/IP side: nothing to set"));
 
             return;
         }
 
         self.topology_form =
-            Some(TopologyForm::device_settings(id, device.address, device.routing, device.ip.as_ref(), ip_line));
+            Some(TopologyForm::device_settings(id, is_coupler, device.routing, device.ip.as_ref(), ip_line));
     }
 
     /// Enter in a form: its edit, handed on, or its error shown in it.
@@ -156,6 +162,22 @@ impl App {
             Ok(FormEdit::Topology(action)) => {
                 self.topology_form = None;
                 self.pending_topology_action = Some(action);
+            }
+            Ok(FormEdit::Place { device, on }) => {
+                let (place, address) = on.unzip();
+                let placing = self.workspace.editor().map(|editor| editor.placing(&device, place, address));
+                match placing {
+                    Some(Ok(action)) => {
+                        self.topology_form = None;
+                        self.pending_topology_action = Some(action);
+                    }
+                    Some(Err(error)) => {
+                        if let Some(form) = &mut self.topology_form {
+                            form.error = Some(error.to_string());
+                        }
+                    }
+                    None => {}
+                }
             }
             Err(error) => form.error = Some(error),
         }
@@ -245,6 +267,7 @@ impl App {
     /// form, and where the device was to go, for the next try.
     pub fn add_catalog_device(&mut self, request: CatalogAddRequest<PackageCatalogSelector>) -> Result<(), String> {
         let id = request.device_id;
+        let line = SegmentRef::main(request.address.area(), request.address.line());
         let open = self.workspace.open_project_mut().ok_or("no project is open")?;
         let editor = open.session.editor_mut();
         let packages = editor.project().package_store_directory().ok_or("the project has no package store")?;
@@ -256,8 +279,8 @@ impl App {
                 id: id.clone(),
                 labels: Labels::default(),
                 location: None,
-                address: request.address,
-                placement: self.catalog_placement.clone(),
+                address: Some(request.address),
+                placement: self.catalog_placement.clone().or(Some(CatalogPlacement::Segment(line))),
             })
             .map_err(|error| error.to_string())?;
         open.refresh_navigation();

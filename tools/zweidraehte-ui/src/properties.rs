@@ -27,7 +27,7 @@ use crate::catalog;
 use crate::certificates;
 use crate::contents::{
     addresses_of, device_node, linked_data_types, linked_nets, medium_label, name_or, priority_label, security_label,
-    space_kind_label,
+    segments, space_kind_label,
 };
 use crate::data_types::{self, Chosen, DataTypePicker};
 use crate::details;
@@ -147,6 +147,9 @@ pub enum Change {
     Text(TextField, String),
     SpaceKind(SpaceKind),
     Room(Option<SpaceId>),
+    /// Put a device on a line or a segment, or on none. It gets an address
+    /// there.
+    Place(Option<SegmentRef>),
     /// Put a space into another one, or at the top of the building.
     Parent(Option<SpaceId>),
     /// How far the work on it has come.
@@ -547,6 +550,7 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
         Item::SearchFolders => new,
         Item::Unlinked => new.shown(Information, texts().shows, texts().shows_unlinked),
         Item::Outdated => new.shown(Information, texts().shows, texts().shows_outdated),
+        Item::NoLine => new.shown(Information, texts().devices, project.devices_without_line().len().to_string()),
         Item::NoSpace => new.shown(Information, texts().devices, project.devices_without_location().len().to_string()),
 
         Item::Space(id) => {
@@ -663,11 +667,16 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
             let rooms = rooms(project);
             let chosen = rooms.iter().find(|(_, room)| *room == device.location).map(|(name, _)| name.clone());
             let rooms = rooms.into_iter().map(|(name, room)| (name, Change::Room(room))).collect();
+            let lines = lines(project);
+            let place = lines.iter().find(|(_, at)| *at == device.place).map(|(name, _)| name.clone());
+            let lines = lines.into_iter().map(|(name, at)| (name, Change::Place(at))).collect();
+            let address = device.address.map(|address| address.to_string()).unwrap_or_default();
             let properties = new
                 .name(&device.labels, id.as_str())
-                .text(texts().address, TextField::Address, device.address.to_string(), "")
+                .text(texts().address, TextField::Address, address, texts().no_address_yet)
+                .choice(Settings, texts().line, lines, place.unwrap_or_default())
                 .choice(Settings, texts().room, rooms, chosen.unwrap_or_default())
-                .shown(Settings, texts().medium, medium_label(device.medium))
+                .shown(Settings, texts().medium, device.medium.map(medium_label).unwrap_or_default())
                 .text(texts().serial_number, TextField::SerialNumber, serial, texts().not_known)
                 .shown(Settings, texts().left_out, if device.active { "" } else { texts().yes })
                 .push(Security, texts().data_secure, data_secure(session, device));
@@ -868,6 +877,13 @@ pub fn rooms(project: &AuthoredProject) -> Vec<(String, Option<SpaceId>)> {
     rooms
 }
 
+/// The lines and segments that a device can be on, and that it can be on none.
+pub fn lines(project: &AuthoredProject) -> Vec<(String, Option<SegmentRef>)> {
+    let lines = segments(project).into_iter().map(|(name, at)| (name, Some(at)));
+
+    std::iter::once((texts().in_no_line.to_owned(), None)).chain(lines).collect()
+}
+
 pub fn find_line(project: &AuthoredProject, at: SegmentRef) -> Option<TopologyLine> {
     let lines = project.topology_tree().into_iter().flat_map(|area| area.lines);
 
@@ -920,16 +936,17 @@ pub fn apply(
             // message can name what was typed.
             match (item, field) {
                 (Item::Device(id), TextField::Address) => {
+                    let place = editor.project().devices.get(id).and_then(|device| device.place);
+                    // Without one it stays on its line.
+                    if text.is_empty() {
+                        return place_device(editor, id, place, None);
+                    }
                     let address = text.parse().map_err(|_| (texts().no_individual_address)(text))?;
-                    let segment = editor.project().devices.get(id).map_or(0, |device| {
-                        // On another line the segment it was on is not there.
-                        let at = device.segment_ref();
-                        if same_line(at, address) { at.segment } else { 0 }
-                    });
-                    let action = TopologyAction::MoveDevice { device: id.clone(), address, segment };
+                    // On another line the segment it was on is not there.
+                    let place = place.filter(|at| same_line(*at, address));
+                    let place = place.unwrap_or(SegmentRef::main(address.area(), address.line()));
 
-                    let moved = editor.check_media(&action).and_then(|()| editor.apply_topology(&action));
-                    return moved.map_err(|error| explain_medium(editor, &error));
+                    return place_device(editor, id, Some(place), Some(address));
                 }
                 (_, TextField::Number) => return set_number(editor, item, text),
                 (Item::Net(id), TextField::Address) => {
@@ -989,6 +1006,14 @@ pub fn apply(
             }),
             Item::Function(id) if let Some(room) = room => editor
                 .edit_project((texts().moved_named)(id.as_str()), |project| project.render_function_move(id, &room)),
+            _ => Ok(()),
+        },
+
+        Change::Place(place) => match item {
+            Item::Device(id) => {
+                let address = place.map(|at| address_at(editor.project(), id, at)).transpose()?;
+                return place_device(editor, id, place, address);
+            }
             _ => Ok(()),
         },
 
@@ -1230,6 +1255,40 @@ fn parse_address(text: &str) -> core::result::Result<GroupAddress, String> {
     address.ok_or_else(|| (texts().no_group_address)(text))
 }
 
+/// The address for a device that comes onto `at`: the one it has while it stays
+/// on its line, the same number on another line if that is free, and the first
+/// free one otherwise.
+fn address_at(
+    project: &AuthoredProject,
+    id: &ProjectDeviceId,
+    at: SegmentRef,
+) -> core::result::Result<IndividualAddress, String> {
+    let own = project.devices.get(id).and_then(|device| device.address);
+    if let Some(own) = own.filter(|own| same_line(at, *own)) {
+        return Ok(own);
+    }
+
+    let same_number = own.map(|own| IndividualAddress::new(at.area, at.line, own.device()));
+    let same_number =
+        same_number.filter(|address| address.device() != 0 && !project.used_addresses().contains(&address.0));
+
+    same_number.or_else(|| project.free_address(at)).ok_or_else(|| texts().too_few_numbers.to_owned())
+}
+
+fn place_device(
+    editor: &mut ProjectEditor,
+    id: &ProjectDeviceId,
+    place: Option<SegmentRef>,
+    address: Option<IndividualAddress>,
+) -> core::result::Result<(), String> {
+    let placed = editor.placing(id, place, address).and_then(|action| {
+        editor.check_media(&action)?;
+        editor.apply_topology(&action)
+    });
+
+    placed.map_err(|error| explain_medium(editor, &error))
+}
+
 fn same_line(at: SegmentRef, address: IndividualAddress) -> bool {
     (at.area, at.line) == (address.area(), address.line())
 }
@@ -1370,7 +1429,8 @@ fn edit_labels(editor: &mut ProjectEditor, item: &Item, edit: impl FnOnce(&mut L
             })
         }
 
-        Item::SearchFolders | Item::NoSpace | Item::Unlinked | Item::Outdated | Item::Object(..) => Ok(()),
+        Item::SearchFolders | Item::Object(..) => Ok(()),
+        Item::NoSpace | Item::NoLine | Item::Unlinked | Item::Outdated => Ok(()),
         Item::FunctionPoint(..) | Item::Task(_) => Ok(()),
         Item::Manufacturer(_) | Item::CatalogSection(_) | Item::Product(_) | Item::Certificate(_) => Ok(()),
     }

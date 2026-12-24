@@ -997,14 +997,15 @@ pub struct ProjectDevice {
     /// Whether automatic project operations and topology derivation include
     /// this device. Explicit single-device operations may still select it.
     pub active: bool,
-    pub area: u8,
-    pub line: u8,
-    /// The segment of the line the device is on; 0 for its main segment.
-    pub segment: u8,
+    /// The segment the device is on. A device that is declared outside every
+    /// area is on none yet, and has no address either.
+    pub place: Option<SegmentRef>,
     /// The medium of the device's segment.
-    pub medium: Medium,
+    pub medium: Option<Medium>,
     pub product: ProductReference,
-    pub address: IndividualAddress,
+    /// The address, once the device was given one. Without it the device takes
+    /// part in the project and cannot be loaded.
+    pub address: Option<IndividualAddress>,
     /// Tool-owned KNX/IP configuration. Product-aware lowering decides from
     /// `ApplicationProgram/@IPConfig` whether this standard state is used.
     pub ip: Option<IpDeviceConfiguration>,
@@ -1012,7 +1013,10 @@ pub struct ProjectDevice {
     /// devices leave this absent; address-zero devices must declare it.
     pub routing: Option<CouplerRoutingPolicy>,
     pub serial: Option<[u8; 6]>,
-    pub(crate) address_decl_span: SourceSpan,
+    pub(crate) address_decl_span: Option<SourceSpan>,
+    /// Every device has this declaration, so an address that it is given goes
+    /// behind it.
+    pub(crate) catalog_item_decl_span: SourceSpan,
     /// Where each of the additional addresses in [`Self::ip`] is written.
     pub(crate) additional_address_spans: Vec<SourceSpan>,
     pub(crate) trade_spans: Vec<SourceSpan>,
@@ -1152,17 +1156,28 @@ impl ProjectDevice {
             .flat_map(|(_, interface)| &interface.nets)
     }
 
-    pub fn segment_ref(&self) -> SegmentRef {
-        SegmentRef { area: self.area, line: self.line, segment: self.segment }
+    /// The last of the declarations that a device starts with, which others
+    /// are put behind.
+    pub(crate) fn head_span(&self) -> SourceSpan {
+        self.address_decl_span.unwrap_or(self.catalog_item_decl_span)
+    }
+
+    /// Whether the device can be loaded, and so counts in what is loaded into
+    /// the others: it is not left out, and has an address.
+    pub fn is_on_bus(&self) -> bool {
+        self.active && self.address.is_some()
+    }
+
+    /// Whether the device is on this line, or on a segment of it.
+    pub fn is_on_line(&self, area: u8, line: u8) -> bool {
+        self.place.is_some_and(|at| (at.area, at.line) == (area, line))
     }
 
     /// Topology role implied by the standardized address-zero convention.
     pub fn coupler_role(&self) -> Option<CouplerRole> {
-        if self.address.device() != 0 {
-            return None;
-        }
+        let address = self.address.filter(|address| address.device() == 0)?;
 
-        if self.address.line() == 0 { Some(CouplerRole::Backbone) } else { Some(CouplerRole::Line) }
+        if address.line() == 0 { Some(CouplerRole::Backbone) } else { Some(CouplerRole::Line) }
     }
 }
 

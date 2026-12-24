@@ -110,6 +110,41 @@ pub fn individual_address_cell(address: IndividualAddress) -> Cell {
     Cell::numbered(u16::from_be_bytes([address.as_bytes()[0], address.as_bytes()[1]]), address.to_string())
 }
 
+/// The address of a device, or as much of it as its line says.
+pub fn device_address(device: &ProjectDevice) -> String {
+    match (device.address, device.place) {
+        (Some(address), _) => address.to_string(),
+        (None, Some(at)) => format!("{}.{}.-", at.area, at.line),
+        (None, None) => "-.-.-".to_owned(),
+    }
+}
+
+/// Where a device comes in a list by address. One without comes behind the
+/// others of its line, and one that is on no line behind them all.
+fn address_order(device: &ProjectDevice) -> u32 {
+    let of_line = |at: SegmentRef| IndividualAddress::new(at.area, at.line, 0);
+    let number = |address: IndividualAddress| u32::from(u16::from_be_bytes(address.0)) * 2;
+
+    match (device.address, device.place) {
+        (Some(address), _) => number(address),
+        (None, Some(at)) => number(of_line(at)) + 2 * u32::from(u8::MAX) + 1,
+        (None, None) => u32::MAX,
+    }
+}
+
+pub fn device_address_cell(device: &ProjectDevice) -> Cell {
+    Cell::numbered(address_order(device), device_address(device))
+}
+
+/// What a device is called: its address and its name.
+pub fn device_label(device: &ProjectDevice) -> String {
+    format!("{} {}", device_address(device), name_or(&device.labels, device.id.as_str()))
+}
+
+pub fn by_address(devices: &mut [&ProjectDevice]) {
+    devices.sort_by_key(|device| address_order(device));
+}
+
 fn group_address_number(address: GroupAddress) -> u16 {
     u16::from_be_bytes([address.as_bytes()[0], address.as_bytes()[1]])
 }
@@ -175,14 +210,21 @@ fn search_folders(session: &Session, view: View) -> Vec<Node<Item>> {
 
             vec![folder(Item::NoSpace, texts().in_no_room, count).with_children(devices)]
         }
-        // These are in the tree already, as the nets below are.
+        // The outdated ones are in the tree already, as the nets below are.
         View::Topology => {
             let folder = Node::new(Item::Outdated, icons::SEARCH_FOLDER, texts().needs_programming);
             // None would be a number, too.
             let is_known = project.devices.values().any(|device| status::is_outdated(session, device).is_some());
             let count = project.devices.values().filter(|device| status::is_outdated(session, device) == Some(true));
 
-            vec![if is_known { folder.with_count(count.count()) } else { folder }]
+            let outdated = if is_known { folder.with_count(count.count()) } else { folder };
+
+            let unplaced = project.devices_without_line();
+            let count = unplaced.len();
+            let devices = device_nodes(project, unplaced).collect();
+            let folder = Node::new(Item::NoLine, icons::SEARCH_FOLDER, texts().in_no_line).with_count(count);
+
+            vec![folder.with_children(devices), outdated]
         }
         View::Trades | View::Catalog => Vec::new(),
         // The nets are in the tree already, each below its middle group, and
@@ -205,9 +247,7 @@ fn device_icon(device: &ProjectDevice) -> Icon {
 }
 
 pub fn device_node(device: &ProjectDevice) -> Node<Item> {
-    let label = format!("{} {}", device.address, name_or(&device.labels, device.id.as_str()));
-
-    Node::new(Item::Device(device.id.clone()), device_icon(device), label)
+    Node::new(Item::Device(device.id.clone()), device_icon(device), device_label(device))
 }
 
 fn device_nodes(project: &AuthoredProject, ids: Vec<ProjectDeviceId>) -> impl Iterator<Item = Node<Item>> {
@@ -467,16 +507,20 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
             vec![net_tab(session, |net| unlinked.contains(&net.id))]
         }
         Item::NoSpace => vec![device_tab(session, |device| device.location.is_none())],
+        Item::NoLine => vec![device_tab(session, |device| device.place.is_none())],
         Item::Outdated => vec![device_tab(session, |device| status::is_outdated(session, device) == Some(true))],
 
         Item::Area(area) => {
-            vec![device_tab(session, |device| device.area == *area), line_tab(project, |line| line.area == *area)]
+            vec![
+                device_tab(session, |device| is_in(device, |at| at.area == *area)),
+                line_tab(project, |line| line.area == *area),
+            ]
         }
         Item::Segment(at) if at.is_main() => {
-            let on_line = |device: &ProjectDevice| (device.area, device.line) == (at.area, at.line);
-            vec![device_tab(session, on_line), segment_tab(project, *at)]
+            let is_on_line = |other: SegmentRef| (other.area, other.line) == (at.area, at.line);
+            vec![device_tab(session, |device| is_in(device, is_on_line)), segment_tab(project, *at)]
         }
-        Item::Segment(at) => vec![device_tab(session, |device| device.segment_ref() == *at)],
+        Item::Segment(at) => vec![device_tab(session, |device| device.place == Some(*at))],
 
         Item::Range(range) => vec![net_tab(session, |net| {
             let of_net = range_of(net.address);
@@ -515,6 +559,11 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
         Item::Object(..) | Item::Product(_) | Item::Certificate(_) => Vec::new(),
         Item::FunctionPoint(..) | Item::Task(_) | Item::Interface(..) | Item::AdditionalAddress(..) => Vec::new(),
     }
+}
+
+/// Whether the device is on a segment that `is_there` takes.
+pub fn is_in(device: &ProjectDevice, is_there: impl FnOnce(SegmentRef) -> bool) -> bool {
+    device.place.is_some_and(is_there)
 }
 
 fn find_space(spaces: Vec<BuildingSpace>, id: &SpaceId) -> Option<BuildingSpace> {
@@ -584,7 +633,7 @@ pub fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) 
 
     let project = session.editor().project();
     let mut shown: Vec<&ProjectDevice> = project.devices.values().filter(|device| is_shown(device)).collect();
-    shown.sort_by_key(|device| *device.address.as_bytes().first_chunk::<2>().expect("an address is two octets"));
+    by_address(&mut shown);
 
     let rows = shown
         .into_iter()
@@ -597,7 +646,7 @@ pub fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) 
                 cells: vec![
                     Cell::icon(Some(device_icon(device))),
                     Cell::icon(device.data_secure.is_enabled().then_some(icons::SECURED)),
-                    individual_address_cell(device.address),
+                    device_address_cell(device),
                     Cell::text(name_or(&device.labels, device.id.as_str())),
                     Cell::text(place_of(project, device)),
                     address,
@@ -613,7 +662,7 @@ pub fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) 
                     status::last_download_cell(session, &device.id),
                     Cell::text(device.labels.description.as_deref().unwrap_or_default()),
                     Cell::text(device.labels.comment.as_deref().unwrap_or_default()),
-                    Cell::text(medium_label(device.medium)),
+                    Cell::text(device.medium.map(medium_label).unwrap_or_default()),
                     Cell::text(product.map(|product| product.mask_version.as_str()).unwrap_or_default()),
                     Cell::text(if device.active { "" } else { texts().yes }),
                     completion_cell(device.labels.completion),
@@ -724,7 +773,7 @@ fn line_tab(project: &AuthoredProject, is_shown: impl Fn(&TopologyLine) -> bool)
             let count = project
                 .devices
                 .values()
-                .filter(|device| (device.area, device.line) == (line.area, line.number))
+                .filter(|device| is_in(device, |at| (at.area, at.line) == (line.area, line.number)))
                 .count();
 
             Row {
@@ -1081,7 +1130,7 @@ fn linked_devices_tab(session: &Session, net: &NetId) -> Tab {
             key: Entry { item: Item::Device(device.id.clone()), object: number },
             cells: vec![
                 Cell::icon(Some(icons::LINK)),
-                individual_address_cell(device.address),
+                device_address_cell(device),
                 Cell::text(name_or(&device.labels, device.id.as_str())),
                 match number {
                     Some(number) => Cell::numbered(number, number.to_string()),

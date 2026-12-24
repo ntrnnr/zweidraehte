@@ -52,9 +52,9 @@ pub struct ProductInterface {
 }
 
 impl ProductView {
-    /// The KNX/IP side of the product on a line of `medium`. `None` where it
-    /// has none, or where its own parameters configure it.
-    pub fn ip_side(&self, medium: Medium) -> Option<IpSide> {
+    /// The KNX/IP side of the product on a line of `medium`, or on no line yet.
+    /// `None` where it has none, or where its own parameters configure it.
+    pub fn ip_side(&self, medium: Option<Medium>) -> Option<IpSide> {
         ip_side(self.device.selected_product()?.product(), medium)
     }
 
@@ -82,8 +82,12 @@ impl ProductView {
 }
 
 /// See [`ProductView::ip_side`].
-pub(crate) fn ip_side(product: &ProductData, medium: Medium) -> Option<IpSide> {
+pub(crate) fn ip_side(product: &ProductData, medium: Option<Medium>) -> Option<IpSide> {
     let options = product.programming_options();
+
+    // The hardware tells whether there is one. A line is only asked where it
+    // does not, and a twisted-pair one adds nothing to what the product says.
+    let medium = medium.unwrap_or(Medium::Tp1);
 
     let is_ours = has_ip_side(medium, product.mask_version_id(), product.hardware_ip_enabled())
         && options.ip_configuration().value == IpConfigurationMode::Tool;
@@ -131,36 +135,30 @@ pub fn first_security(project: &AuthoredProject, device: &ProjectDevice) -> IpSe
 }
 
 /// `count` individual addresses that nothing on the line of `device` has, the
-/// ones after its own first. Fewer where the line is full.
+/// ones after its own first. Fewer where the line is full, and none for a device
+/// that is on no line.
 pub fn free_addresses(project: &AuthoredProject, device: &ProjectDevice, count: usize) -> Vec<IndividualAddress> {
-    let own = device.address;
-    let additional = |device: &ProjectDevice| {
-        device.ip.as_ref().map(|ip| ip.additional_individual_addresses.clone()).unwrap_or_default()
-    };
-    let taken: BTreeSet<_> = project
-        .devices
-        .values()
-        .flat_map(|device| additional(device).into_iter().chain([device.address]))
-        .map(|address| address.0)
-        .collect();
+    let Some(place) = device.place else { return Vec::new() };
+    let own = device.address.map_or(0, |address| address.device());
+    let taken = project.used_addresses();
 
-    (own.device()..=u8::MAX)
-        .chain(1..own.device())
-        .map(|number| IndividualAddress::new(own.area(), own.line(), number))
+    (own..=u8::MAX)
+        .chain(1..own)
+        .map(|number| IndividualAddress::new(place.area, place.line, number))
         .filter(|address| address.device() != 0 && !taken.contains(&address.0))
         .take(count)
         .collect()
 }
 
 /// The address with the number a tunnelling user is bound to: 0 is the
-/// device's own one, and the additional ones follow.
+/// device's own one, which it may not have yet, and the additional ones follow.
 pub fn tunnel_address(
-    own: IndividualAddress,
+    own: Option<IndividualAddress>,
     additional: &[IndividualAddress],
     index: u8,
 ) -> Option<IndividualAddress> {
     match usize::from(index).checked_sub(1) {
-        None => Some(own),
+        None => own,
         Some(index) => additional.get(index).copied(),
     }
 }
@@ -188,16 +186,17 @@ pub(crate) fn tunnel_user(ip: Option<&IpDeviceConfiguration>, number: u8, is_on_
 ///
 /// A tunnel is an address of the device. One that was there `before` keeps its
 /// user, and so the password its clients know, wherever it is in the list now.
-pub(crate) fn assign_users(
-    own: IndividualAddress,
-    before: &IpDeviceConfiguration,
-    next: &mut IpDeviceConfiguration,
-    side: &IpSide,
-) {
+pub(crate) fn assign_users(before: &IpDeviceConfiguration, next: &mut IpDeviceConfiguration, side: &IpSide) {
     let additional = next.additional_individual_addresses.clone();
     let Some(security) = &mut next.security else {
         next.password_users.clear();
         return;
+    };
+
+    // The device's own address, which is `None` here, stays what it is.
+    let tunnel = |additional: &[IndividualAddress], index: u8| match usize::from(index).checked_sub(1) {
+        None => Some(None),
+        Some(index) => additional.get(index).copied().map(Some),
     };
 
     let mut bindings = Vec::new();
@@ -205,7 +204,7 @@ pub(crate) fn assign_users(
         let old = before.security.iter().flat_map(|security| &security.tunnelling_users);
         let old: Vec<_> = old
             .filter_map(|user| {
-                let address = tunnel_address(own, &before.additional_individual_addresses, user.address_index)?;
+                let address = tunnel(&before.additional_individual_addresses, user.address_index)?;
                 Some((address, user.user_id))
             })
             .collect();
@@ -213,9 +212,9 @@ pub(crate) fn assign_users(
 
         // The device tunnels on its own address where it takes no others, or
         // where the project says so.
-        let has_own = side.additional_addresses == 0 || user_of(own).is_some();
+        let has_own = side.additional_addresses == 0 || user_of(None).is_some();
         let slots = (0..=u8::MAX).filter(|index| *index > 0 || has_own);
-        let slots: Vec<_> = slots.map_while(|index| Some((index, tunnel_address(own, &additional, index)?))).collect();
+        let slots: Vec<_> = slots.map_while(|index| Some((index, tunnel(&additional, index)?))).collect();
 
         // User 1 is the management.
         let kept: BTreeSet<_> = slots.iter().filter_map(|(_, address)| user_of(*address)).collect();
@@ -259,7 +258,7 @@ impl ProjectEditor {
         let nothing = first_configuration(self.project(), device, side, "");
         let before = device.ip.as_ref().unwrap_or(&nothing);
         if what_matters(before) != what_matters(&next) {
-            assign_users(device.address, before, &mut next, side);
+            assign_users(before, &mut next, side);
         }
 
         self.edit_device_draft(id, label, |draft| draft.ip = Some(next))
@@ -298,7 +297,7 @@ mod tests {
     fn users(ip: &IpDeviceConfiguration) -> (Vec<u8>, Vec<(u8, u8)>) {
         let bindings = ip.security.iter().flat_map(|security| &security.tunnelling_users);
         let bindings = bindings.map(|user| {
-            let at = tunnel_address(address(1), &ip.additional_individual_addresses, user.address_index);
+            let at = tunnel_address(Some(address(1)), &ip.additional_individual_addresses, user.address_index);
             (user.user_id.get(), at.expect("the address is there").device())
         });
 
@@ -309,7 +308,7 @@ mod tests {
     fn a_tunnel_keeps_its_user_when_others_come_and_go() {
         use IpServiceSecurity::{Plain, Secure};
         let follow = |before: &IpDeviceConfiguration, mut next: IpDeviceConfiguration| {
-            assign_users(address(1), before, &mut next, &SIDE);
+            assign_users(before, &mut next, &SIDE);
             next
         };
 
@@ -334,7 +333,7 @@ mod tests {
     fn a_device_without_other_addresses_tunnels_on_its_own() {
         let before = configuration(IpServiceSecurity::Plain, &[]);
         let mut next = configuration(IpServiceSecurity::Secure, &[]);
-        assign_users(address(1), &before, &mut next, &IpSide { additional_addresses: 0, ..SIDE });
+        assign_users(&before, &mut next, &IpSide { additional_addresses: 0, ..SIDE });
 
         assert_eq!(users(&next), (vec![1, 2], vec![(2, 1)]));
     }

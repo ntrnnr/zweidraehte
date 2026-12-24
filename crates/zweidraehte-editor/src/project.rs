@@ -16,9 +16,9 @@ use zweidraehte_commissioning::{
     needs_generated_keys,
 };
 use zweidraehte_project::{
-    AuthoredProject, BusInterface, CouplerRoutingPolicy, DeviceProgrammingStatus, IpServiceSecurity, Labels, NetId,
-    NetSecurityPolicy, ObjectTexts, ProjectDeviceDraft, ProjectDeviceId, ProjectObjectConfiguration, ProjectStore,
-    RenderError,
+    AuthoredProject, BusInterface, CouplerRoutingPolicy, DeviceProgrammingStatus, DiagnosticLevel, IpServiceSecurity,
+    Labels, NetId, NetSecurityPolicy, ObjectTexts, ProjectDeviceDraft, ProjectDeviceId, ProjectObjectConfiguration,
+    ProjectStore, RenderError,
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
@@ -474,8 +474,9 @@ impl ProjectEditor {
         let known = self.draft.validate_download().err();
         let known: Vec<_> = known.iter().flat_map(|known| known.diagnostics()).map(|known| &known.message).collect();
 
-        let new: Vec<_> =
-            problems.diagnostics().iter().filter(|problem| !known.contains(&&problem.message)).cloned().collect();
+        // It comes with the warnings, and those stop nothing.
+        let errors = problems.diagnostics().iter().filter(|problem| problem.level == DiagnosticLevel::Error);
+        let new: Vec<_> = errors.filter(|problem| !known.contains(&&problem.message)).cloned().collect();
 
         if new.is_empty() { Ok(()) } else { Err(Error::Validation(new)) }
     }

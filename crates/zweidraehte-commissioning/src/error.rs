@@ -22,6 +22,9 @@ pub enum Error {
     #[error("project has no device `{0}`")]
     UnknownDevice(ProjectDeviceId),
 
+    #[error("device `{0}` has no individual address yet")]
+    NoAddress(ProjectDeviceId),
+
     #[error("device `{0}` is not in the evaluated plan")]
     NotPlanned(ProjectDeviceId),
 

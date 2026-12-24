@@ -113,12 +113,13 @@ impl AuthoredProject {
                     }
 
                     if let Some(coupler) = self.devices.get(&segment.coupler)
-                        && (coupler.address.area() != area.number || coupler.address.line() != line.number)
+                        && let Some(address) = coupler.address
+                        && (address.area(), address.line()) != (area.number, line.number)
                     {
                         error(
                             &mut diagnostics,
-                            coupler.address_decl_span,
-                            format!("{place}: its coupler {} is not on the line", coupler.address),
+                            coupler.address_decl_span.unwrap_or(coupler.span),
+                            format!("{place}: its coupler {address} is not on the line"),
                         );
                     }
                 }
@@ -184,12 +185,19 @@ impl AuthoredProject {
                 error(&mut diagnostics, device.span, format!("device `{}` has an empty CatalogItem ID", device.id));
             }
 
-            if let Some(previous) = addresses.insert(device.address, &device.id) {
-                error(
-                    &mut diagnostics,
-                    device.span,
-                    format!("devices `{previous}` and `{}` both use {}", device.id, device.address),
-                );
+            match device.address {
+                Some(address) => {
+                    if let Some(previous) = addresses.insert(address, &device.id) {
+                        let message = format!("devices `{previous}` and `{}` both use {address}", device.id);
+                        error(&mut diagnostics, device.span, message);
+                    }
+                }
+                // The others can be loaded all the same.
+                None if device.active => {
+                    let message = format!("device `{}` has no address yet, so it cannot be loaded", device.id);
+                    warning(&mut diagnostics, device.span, message);
+                }
+                None => {}
             }
 
             if let Some(serial) = device.serial
@@ -216,7 +224,7 @@ impl AuthoredProject {
 
                 let mut additional = BTreeSet::new();
                 for address in &ip.additional_individual_addresses {
-                    if address.area() != device.address.area() || address.line() != device.address.line() {
+                    if device.place.is_none_or(|at| (address.area(), address.line()) != (at.area, at.line)) {
                         error(
                             &mut diagnostics,
                             device.span,
@@ -224,7 +232,7 @@ impl AuthoredProject {
                         );
                     }
 
-                    if *address == device.address || !additional.insert(*address) {
+                    if Some(*address) == device.address || !additional.insert(*address) {
                         error(
                             &mut diagnostics,
                             device.span,
@@ -360,24 +368,21 @@ impl AuthoredProject {
             // validation. Product-aware lowering requires this block for
             // Tool and forbids it for Custom.
 
-            match (device.coupler_role(), device.routing) {
-                (Some(_), None) => error(
-                    &mut diagnostics,
-                    device.span,
-                    format!(
-                        "topology coupler `{}` at {} is missing its explicit `routing` policy",
-                        device.id, device.address
-                    ),
-                ),
-                (None, Some(_)) => error(
-                    &mut diagnostics,
-                    device.span,
-                    format!(
-                        "device `{}` at {} declares `routing`, but only an address-zero topology coupler may do so",
-                        device.id, device.address
-                    ),
-                ),
-                _ => {}
+            // A device without an address may turn out to be a coupler.
+            if let Some(address) = device.address {
+                let id = &device.id;
+                let message = match (device.coupler_role(), device.routing) {
+                    (Some(_), None) => {
+                        Some(format!("topology coupler `{id}` at {address} is missing its explicit `routing` policy"))
+                    }
+                    (None, Some(_)) => Some(format!(
+                        "device `{id}` at {address} declares `routing`, but only an address-zero topology coupler may do so"
+                    )),
+                    _ => None,
+                };
+                if let Some(message) = message {
+                    error(&mut diagnostics, device.span, message);
+                }
             }
 
             let mut parameter_ids = BTreeSet::new();
@@ -404,7 +409,7 @@ impl AuthoredProject {
             // its objects receive there, the product says; the client
             // checks that.
             if (!device.rf.ack_slots.is_empty() || device.rf.retransmitter || device.rf.slow_resender)
-                && device.medium != crate::model::Medium::Rf
+                && device.medium.is_some_and(|medium| medium != Medium::Rf)
             {
                 error(
                     &mut diagnostics,

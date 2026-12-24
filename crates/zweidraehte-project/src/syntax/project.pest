@@ -2,7 +2,7 @@ WHITESPACE = _{ " " | "\t" | NEWLINE }
 COMMENT = _{ ("#" | "//") ~ (!NEWLINE ~ ANY)* }
 
 project = { SOI ~ declaration* ~ EOI }
-declaration = _{ language_decl | project_decl | trade_decl | group_range_decl | ga_decl | net_decl | space_decl | area_decl | external_sender_decl }
+declaration = _{ language_decl | project_decl | trade_decl | group_range_decl | ga_decl | net_decl | space_decl | area_decl | device_decl | external_sender_decl }
 
 // Spelled out rather than with optional parts: a rule that ends in one that is
 // absent would span the space and comments behind it.

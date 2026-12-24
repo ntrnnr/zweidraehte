@@ -136,6 +136,8 @@ pub fn build_project_keyring(
     let mut interfaces = Vec::new();
     let mut occupied_addresses = BTreeSet::new();
     for device in project.devices.values().filter(|device| device.active) {
+        // A keyring knows its devices by their addresses.
+        let Some(device_address) = device.address else { continue };
         let scope = KeyScope::Device(device.id.to_string());
         let fdsk = keys.device_fdsk(device.id.as_str(), device.serial)?;
         let tool_key = keys.read(&KeyId { scope, kind: KeyKind::ToolKey }, None)?;
@@ -184,13 +186,13 @@ pub fn build_project_keyring(
         // device, which that user's password opens.
         for binding in ip.and_then(|ip| ip.security.as_ref()).map_or(&[][..], |security| &security.tunnelling_users) {
             let address = match binding.address_index {
-                0 => Some(device.address),
+                0 => Some(device_address),
                 index => ip.and_then(|ip| ip.additional_individual_addresses.get(usize::from(index) - 1)).copied(),
             };
             let Some(address) = address else { continue };
 
             let mut interface = KeyringInterface::new(KeyringInterfaceType::Tunneling, address)
-                .with_host(device.address)
+                .with_host(device_address)
                 .with_user_id(binding.user_id.get());
             if let Some(password) = user_password(binding.user_id)? {
                 interface = interface.with_password(password);
@@ -214,16 +216,15 @@ pub fn build_project_keyring(
             continue;
         }
 
-        if !occupied_addresses.insert(device.address) {
+        if !occupied_addresses.insert(device_address) {
             return Err(ProjectKeyringError::Unrepresentable(format!(
-                "multiple keyring devices use individual address {}",
-                device.address
+                "multiple keyring devices use individual address {device_address}"
             )));
         }
 
         // The store may lack any of a device's credentials; the keyring
         // entry then leaves that element out.
-        let mut entry = KeyringDevice::new(device.address).with_sequence_number(sequence_number);
+        let mut entry = KeyringDevice::new(device_address).with_sequence_number(sequence_number);
         if let Some(tool_key) = tool_key {
             entry = entry.with_tool_key(tool_key);
         }

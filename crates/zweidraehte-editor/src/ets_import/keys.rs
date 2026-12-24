@@ -33,13 +33,21 @@ impl Import<'_> {
         let sent = devices_mut(draft).filter_map(|device| {
             let last = self.devices[&device.id].source.sequence_number?;
             // They have six octets, and more would be no number of a telegram.
-            (1..MAX_SEQUENCE).contains(&last).then(|| match device.serial {
-                Some(serial) => ProjectEvent::ObserveDeviceOutgoing { serial: format_serial(&serial), next: last + 1 },
-                None => ProjectEvent::ObserveSender {
-                    sender: SenderIdentity::UnmanagedAddress(device.address.to_string()),
+            if !(1..MAX_SEQUENCE).contains(&last) {
+                return None;
+            }
+
+            // Nobody can know a device with neither a serial number nor an
+            // address again.
+            match (device.serial, device.address) {
+                (Some(serial), _) => {
+                    Some(ProjectEvent::ObserveDeviceOutgoing { serial: format_serial(&serial), next: last + 1 })
+                }
+                (None, address) => Some(ProjectEvent::ObserveSender {
+                    sender: SenderIdentity::UnmanagedAddress(address?.to_string()),
                     last_valid: last,
-                },
-            })
+                }),
+            }
         });
         let sent: Vec<_> = sent.collect();
         if !sent.is_empty() {

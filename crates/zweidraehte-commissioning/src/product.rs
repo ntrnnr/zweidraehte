@@ -170,7 +170,7 @@ impl ProjectProduct {
             .authored()
             .devices
             .values()
-            .filter(|device| device.active)
+            .filter(|device| device.is_on_bus())
             .map(|device| device.id.clone())
             .collect::<Vec<_>>();
         ProjectProduct::load_for(store, &ids)
@@ -241,7 +241,7 @@ impl ProjectProduct {
         apply_configuration(&mut device, &settings)?;
 
         let configuration = InstallationConfiguration {
-            individual_address: project_device.address,
+            individual_address: project_device.address.ok_or_else(|| Error::NoAddress(project_device.id.clone()))?,
             object_memberships,
             topology,
             max_apdu: project_device.max_apdu,
@@ -380,7 +380,7 @@ impl<'a> PlacedDevice<'a> {
         let Self { project, device } = *self;
         let pl_domain = |candidate: &ProjectDevice| {
             project
-                .segment(candidate.segment_ref())
+                .segment_around(candidate)
                 .filter(|segment| segment.medium == Medium::Pl110)
                 .map(|segment| segment.domain)
         };
@@ -442,11 +442,10 @@ impl<'a> PlacedDevice<'a> {
         // Object overlay and must never be sent through the open-medium
         // domain-address services.
         // The domain is the device's segment's: a sub-segment has its own.
-        let segment = project.segment(project_device.segment_ref()).ok_or_else(|| {
+        let segment = project.segment_around(project_device).ok_or_else(|| {
             Error::InvalidProject(ErrorDetail::new(format!(
-                "device `{}` is on no unique authored segment {}",
-                project_device.id,
-                project_device.segment_ref()
+                "device `{}` is on no unique authored segment",
+                project_device.id
             )))
         })?;
         let segment_coupler = self.segment_coupler_configuration(&segment, product.coupler_capabilities())?;
@@ -528,7 +527,7 @@ impl<'a> PlacedDevice<'a> {
     /// See [`has_ip_side`]; `router` is whether its mask is a KNXnet/IP
     /// router's.
     fn has_ip_side(&self, router: bool, hardware_ip_enabled: Option<bool>) -> bool {
-        ip_side(self.device.medium, router, hardware_ip_enabled)
+        self.device.medium.is_some_and(|medium| ip_side(medium, router, hardware_ip_enabled))
     }
 
     /// The standard IP configuration the tool gives `project_device`, if any.
@@ -659,8 +658,9 @@ impl<'a> PlacedDevice<'a> {
         let addresses = project
             .devices
             .values()
-            .filter(|device| device.segment_ref() == segment.at)
-            .map(|device| device.address.device())
+            .filter(|device| device.place == Some(segment.at))
+            .filter_map(|device| device.address)
+            .map(|address| address.device())
             .collect();
 
         Ok(Some(SegmentCouplerConfiguration { addresses }))
@@ -1132,7 +1132,7 @@ mod tests {
         let device = |id: &str| &project.devices[&ProjectDeviceId::new(id).expect("literal is an identifier")];
         let configuration = |id: &str, capabilities: &[CouplerCapability]| {
             let device = device(id);
-            let segment = project.segment(device.segment_ref()).expect("the device's segment is declared");
+            let segment = project.segment_around(device).expect("the device's segment is declared");
 
             PlacedDevice::new(&project, device).segment_coupler_configuration(&segment, capabilities)
         };

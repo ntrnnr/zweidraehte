@@ -4,8 +4,8 @@
 use zweidraehte_editor::ProjectEditor;
 use zweidraehte_editor::keys::{EditableKey, KeyEditorEntry};
 use zweidraehte_project::{
-    AuthoredProject, DomainAddress, KeyMaterialSource, Medium, MembershipRole, NetId, ProjectDeviceId, ProjectStore,
-    SegmentRef,
+    AuthoredProject, DomainAddress, KeyMaterialSource, Medium, MembershipRole, NetId, ProjectDevice, ProjectDeviceId,
+    ProjectStore, SegmentRef,
 };
 
 /// One selectable entry in the permanent project navigator.
@@ -55,6 +55,11 @@ pub struct ProjectNavigation {
     targets: Vec<ProjectNavigationTarget>,
 }
 
+/// The address of a device, or what stands for the one it does not have.
+fn address_label(device: &ProjectDevice) -> String {
+    device.address.map_or_else(|| "no address".to_owned(), |address| address.to_string())
+}
+
 /// How a line or segment row names its medium and domain.
 fn medium_label(medium: Medium, domain: Option<DomainAddress>) -> String {
     let name = match medium {
@@ -78,7 +83,7 @@ impl ProjectNavigation {
 
             ProjectTopologyRow {
                 depth,
-                label: format!("{}  {}{role}{secure}{inactive}", device.id, device.address),
+                label: format!("{}  {}{role}{secure}{inactive}", device.id, address_label(device)),
                 target: ProjectNavigationTarget::Device(device.id.clone()),
                 inactive: !device.active,
             }
@@ -126,6 +131,9 @@ impl ProjectNavigation {
                 }
             }
         }
+
+        // Those on no line yet come last.
+        topology.extend(project.devices_without_line().iter().map(|id| device_row(id, 0, "  (on no line)")));
 
         let mut targets: Vec<_> = topology.iter().map(|row| row.target.clone()).collect();
 
@@ -242,7 +250,7 @@ impl ProjectOverview {
                 format!(
                     "{}  {}  {}  Data Secure {}  {}",
                     device.id,
-                    device.address,
+                    address_label(device),
                     device
                         .serial
                         .as_ref()

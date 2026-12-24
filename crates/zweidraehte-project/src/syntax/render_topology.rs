@@ -21,12 +21,12 @@ use std::collections::BTreeSet;
 use zweidraehte_proto::address::IndividualAddress;
 
 use super::render::{
-    DeviceKeyword, ProjectDeviceDraft, RenderError, append_block, declaration_indent, header_declarations, quote,
-    removal_span, render_declaration, validate_domain, validate_draft,
+    DeviceKeyword, ProjectDeviceDraft, RenderError, append_block, appended, declaration_indent, header_declarations,
+    quote, removal_span, render_declaration, validate_domain, validate_draft,
 };
 use super::render_net::added_nets;
 use super::{AuthoredArea, AuthoredLine, AuthoredProject, AuthoredSegment};
-use crate::{DomainAddress, IpLineConfiguration, Medium, ProjectDevice, ProjectDeviceId, SourceSpan};
+use crate::{DomainAddress, IpLineConfiguration, Medium, ProjectDevice, ProjectDeviceId, SegmentRef, SourceSpan};
 
 /// What a line is to be: its number in its area, its name, and its header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +159,7 @@ impl AuthoredProject {
                 return Err(RenderError::Duplicate(format!("area {new_number}")));
             }
 
-            if self.devices.values().any(|device| device.area == number) {
+            if self.devices.values().any(|device| device.place.is_some_and(|at| at.area == number)) {
                 return Err(RenderError::NotEmpty(format!("area {number}")));
             }
 
@@ -191,7 +191,7 @@ impl AuthoredProject {
     /// Delete an area with no device in it, together with its empty lines.
     pub fn render_area_remove(&self, number: u8) -> Result<String, RenderError> {
         let area = self.unique_area_for_edit(number)?;
-        if self.devices.values().any(|device| device.area == number) {
+        if self.devices.values().any(|device| device.place.is_some_and(|at| at.area == number)) {
             return Err(RenderError::NotEmpty(format!("area {number}")));
         }
 
@@ -262,7 +262,7 @@ impl AuthoredProject {
                 return Err(RenderError::Duplicate(format!("line {area}.{}", draft.number)));
             }
 
-            if self.devices.values().any(|device| device.area == area && device.line == line) {
+            if self.devices.values().any(|device| device.is_on_line(area, line)) {
                 return Err(RenderError::NotEmpty(format!("line {area}.{line}")));
             }
 
@@ -300,7 +300,7 @@ impl AuthoredProject {
     pub fn render_line_remove(&self, area: u8, line: u8) -> Result<String, RenderError> {
         let (_, authored) = self.unique_line_for_edit(area, line)?;
 
-        if self.devices.values().any(|device| device.area == area && device.line == line) {
+        if self.devices.values().any(|device| device.is_on_line(area, line)) {
             return Err(RenderError::NotEmpty(format!("line {area}.{line}")));
         }
 
@@ -335,14 +335,16 @@ impl AuthoredProject {
             return Err(RenderError::DuplicateDevice(coupler.id.clone()));
         }
 
-        if (coupler.address.area(), coupler.address.line()) != (area, line) {
+        if coupler.place != Some(SegmentRef { area, line, segment: draft.number }) {
             return Err(RenderError::TopologyMove { device: coupler.id.clone() });
         }
 
-        self.ensure_address_free(coupler.address, None)?;
+        if let Some(address) = coupler.address {
+            self.ensure_address_free(address, None)?;
+        }
 
-        if coupler.medium != draft.medium {
-            return Err(RenderError::MediumConflict { area, line, existing: draft.medium, requested: coupler.medium });
+        if let Some(requested) = coupler.medium.filter(|medium| *medium != draft.medium) {
+            return Err(RenderError::MediumConflict { area, line, existing: draft.medium, requested });
         }
 
         if coupler.domain != draft.domain {
@@ -399,9 +401,10 @@ impl AuthoredProject {
     pub fn render_segment_remove(&self, area: u8, line: u8, segment: u8) -> Result<String, RenderError> {
         let (_, authored) = self.segment_for_edit(area, line, segment)?;
 
-        let others = self.devices.values().any(|device| {
-            (device.area, device.line, device.segment) == (area, line, segment) && device.id != authored.coupler
-        });
+        let others = self
+            .devices
+            .values()
+            .any(|device| device.place == Some(SegmentRef { area, line, segment }) && device.id != authored.coupler);
         if others {
             return Err(RenderError::NotEmpty(format!("segment {segment} of line {area}.{line}")));
         }
@@ -416,8 +419,8 @@ impl AuthoredProject {
     // Devices
     // ========================================================================
 
-    /// Give a device another address, on the main segment of the address's
-    /// line or on its sub-segment `segment`.
+    /// Put a device on the segment `place`, with the address `address` of its
+    /// line. Without a place it is on no line, and then has no address.
     ///
     /// Within its container only the address changes. Into another
     /// container the declaration moves as written, the comments inside it
@@ -430,49 +433,70 @@ impl AuthoredProject {
     pub fn render_device_move(
         &self,
         id: &ProjectDeviceId,
-        address: IndividualAddress,
-        segment: u8,
+        place: Option<SegmentRef>,
+        address: Option<IndividualAddress>,
     ) -> Result<String, RenderError> {
         let device = self.devices.get(id).ok_or_else(|| RenderError::UnknownDevice(id.clone()))?;
+        let changes: Vec<_> = self.address_change(device, address).into_iter().collect();
 
+        if let Some(address) = address {
+            self.ensure_address_free(address, Some(id))?;
+            if place.is_none_or(|at| (address.area(), address.line()) != (at.area, at.line)) {
+                return Err(RenderError::AddressOutsideLine { address });
+            }
+
+            let couples_line = address.device() == 0 && place.is_some_and(|at| at.is_main());
+            match device.routing {
+                None if couples_line => return Err(RenderError::MissingRouting { address }),
+                Some(_) if !couples_line => return Err(RenderError::UnexpectedRouting { address }),
+                _ => {}
+            }
+        }
+
+        if device.place == place {
+            return Ok(apply(&self.source, changes));
+        }
         if self.segment_coupler_of(id).is_some() {
             return Err(RenderError::CouplerOfSegment(id.clone()));
         }
 
-        self.ensure_address_free(address, Some(id))?;
+        let Some(at) = place else {
+            if !device.additional_address_spans.is_empty() {
+                return Err(RenderError::AdditionalAddresses(id.clone()));
+            }
 
-        let (area, line) = (address.area(), address.line());
-        let (_, target_line) = self.unique_line_for_edit(area, line)?;
-
-        let target_segment = match segment {
-            0 => None,
-            number => Some(self.segment_for_edit(area, line, number)?.1),
+            return relocate(&self.source, device.span, &changes, "", |block| Ok(appended(&self.source, block)));
+        };
+        let container = match at.is_main() {
+            true => self.unique_line_for_edit(at.area, at.line)?.1.span,
+            false => self.segment_for_edit(at.area, at.line, at.segment)?.1.span,
         };
 
-        if segment == 0 && address.device() == 0 {
-            if device.routing.is_none() {
-                return Err(RenderError::MissingRouting { address });
+        relocate(&self.source, device.span, &changes, &self.child_prefix(container), |block| {
+            Ok(last_child(&self.source, container, block))
+        })
+    }
+
+    /// The edit that gives `device` the address, or takes it away.
+    fn address_change(
+        &self,
+        device: &ProjectDevice,
+        address: Option<IndividualAddress>,
+    ) -> Option<(SourceSpan, String)> {
+        match (device.address_decl_span, address) {
+            (Some(span), Some(address)) => Some((span, format!("address {address}"))),
+            (Some(span), None) => Some((removal_span(&self.source, span), String::new())),
+            (None, Some(address)) => {
+                let at = device.catalog_item_decl_span;
+                // On a line of its own where the declaration above has one.
+                let separator = declaration_indent(&self.source, at)
+                    .map_or_else(|| " ".to_owned(), |(_, prefix)| format!("\n{prefix}"));
+                let behind = SourceSpan { start: at.end, end: at.end };
+
+                Some((behind, format!("{separator}address {address}")))
             }
-        } else if device.routing.is_some() {
-            return Err(RenderError::UnexpectedRouting { address });
+            (None, None) => None,
         }
-
-        let new_address = format!("address {address}");
-
-        let same_container = (device.area, device.line, device.segment) == (area, line, segment);
-        if same_container {
-            return Ok(apply(&self.source, vec![(device.address_decl_span, new_address)]));
-        }
-
-        let container = target_segment.map_or(target_line.span, |segment| segment.span);
-
-        relocate(
-            &self.source,
-            device.span,
-            &[(device.address_decl_span, new_address)],
-            &self.child_prefix(container),
-            |block| Ok(last_child(&self.source, container, block)),
-        )
     }
 
     /// Delete a device's declaration and the comments directly above it.
@@ -551,8 +575,10 @@ impl AuthoredProject {
         address: IndividualAddress,
         except: Option<&ProjectDeviceId>,
     ) -> Result<(), RenderError> {
-        let device =
-            self.devices.values().any(|device: &ProjectDevice| device.address == address && Some(&device.id) != except);
+        let device = self
+            .devices
+            .values()
+            .any(|device: &ProjectDevice| device.address == Some(address) && Some(&device.id) != except);
 
         let sender = self.external_senders.values().any(|sender| sender.address == address);
         if device || sender {
@@ -578,7 +604,9 @@ impl AuthoredProject {
             let additional =
                 additional.zip(&device.additional_address_spans).map(|(address, span)| (*address, *span, ""));
 
-            for (address, span, keyword) in additional.chain([(device.address, device.address_decl_span, "address ")]) {
+            let own = device.address.zip(device.address_decl_span).map(|(address, span)| (address, span, "address "));
+
+            for (address, span, keyword) in additional.chain(own) {
                 match renumber(address) {
                     Some(address) => {
                         new.insert(address.0);
@@ -886,6 +914,10 @@ area 1 bench {
         name.parse().expect("test identifier")
     }
 
+    fn segment(area: u8, line: u8, segment: u8) -> Option<SegmentRef> {
+        Some(SegmentRef { area, line, segment })
+    }
+
     fn tp_line(number: u8, name: &str) -> LineDraft {
         LineDraft { number, name: name.into(), medium: Medium::Tp1, domain: None, ip: None }
     }
@@ -1004,7 +1036,7 @@ area 1 bench {
         let on_line = project.render_line_renumber(1, 1, 5).expect("the number is free");
         let expected = source.replace("line 1 lighting", "line 5 lighting").replace(" 1.1.", " 1.5.");
         assert_eq!(on_line, expected);
-        assert_eq!(reparsed(on_line).devices[&id("sensor")].line, 5);
+        assert_eq!(reparsed(on_line).devices[&id("sensor")].place, segment(1, 5, 1));
 
         let tunnels = project.render_line_renumber(1, 0, 7).expect("the number is free");
         assert_eq!(tunnels, source.replace("line 0 main", "line 7 main").replace(" 1.0.", " 1.7."));
@@ -1013,7 +1045,7 @@ area 1 bench {
         let expected =
             source.replace("area 1 bench", "area 4 bench").replace(" 1.1.", " 4.1.").replace(" 1.0.", " 4.0.");
         assert_eq!(in_area, expected);
-        assert_eq!(reparsed(in_area).devices[&id("interface")].area, 4);
+        assert_eq!(reparsed(in_area).devices[&id("interface")].place.map(|at| at.area), Some(4));
 
         assert_eq!(project.render_line_renumber(1, 1, 1).expect("it has the number already"), source);
         assert!(matches!(project.render_line_renumber(1, 1, 2), Err(RenderError::Duplicate(_))));
@@ -1050,8 +1082,9 @@ area 1 bench {
         };
         let mut coupler = crate::syntax::render::tests::draft();
         coupler.id = id("porch_coupler");
-        coupler.address = IndividualAddress::new(1, 2, 100);
-        coupler.medium = Medium::Rf;
+        coupler.place = self::segment(1, 2, 2);
+        coupler.address = Some(IndividualAddress::new(1, 2, 100));
+        coupler.medium = Some(Medium::Rf);
         coupler.domain = segment.domain;
         coupler.objects.clear();
         coupler.nets.clear();
@@ -1083,19 +1116,24 @@ area 1 bench {
 
     #[test]
     fn a_device_moves_with_its_comments_to_another_line() {
-        let project =
-            reparsed(bench().render_device_move(&id("switch"), IndividualAddress::new(1, 2, 3), 0).expect("it moves"));
+        let project = reparsed(
+            bench()
+                .render_device_move(&id("switch"), segment(1, 2, 0), Some(IndividualAddress::new(1, 2, 3)))
+                .expect("it moves"),
+        );
         let attic = &project.topology_tree()[0].lines[2];
         assert_eq!(attic.devices, [id("switch")]);
         assert!(project.source().contains(
             "    line 2 attic {\n        medium tp1\n        device switch {\n            # the switch by the door\n"
         ));
         assert!(project.source().contains("            address 1.2.3\n        }\n    }\n}"));
-        assert_eq!(project.devices[&id("switch")].address, IndividualAddress::new(1, 2, 3));
+        assert_eq!(project.devices[&id("switch")].address, Some(IndividualAddress::new(1, 2, 3)));
 
         // Into a sub-segment, one level deeper.
         let project = reparsed(
-            bench().render_device_move(&id("switch"), IndividualAddress::new(1, 1, 202), 1).expect("it moves"),
+            bench()
+                .render_device_move(&id("switch"), segment(1, 1, 1), Some(IndividualAddress::new(1, 1, 202)))
+                .expect("it moves"),
         );
 
         assert_eq!(project.segment_of_device(&id("switch")).map(|at| at.segment), Some(1));
@@ -1135,7 +1173,9 @@ area 1 bench {
 
         // The last device: the blank line above it separates nothing once
         // it is gone.
-        let source = project.render_device_move(&id("window"), IndividualAddress::new(1, 2, 1), 0).expect("it moves");
+        let source = project
+            .render_device_move(&id("window"), segment(1, 2, 0), Some(IndividualAddress::new(1, 2, 1)))
+            .expect("it moves");
         assert!(source.contains("            address 1.1.10\n        }\n    }\n\n    line 2 attic {"), "{source}");
         assert!(
             source
@@ -1145,7 +1185,9 @@ area 1 bench {
 
         // The first device: one blank line still separates the line's
         // medium from the device after it.
-        let source = project.render_device_move(&id("door"), IndividualAddress::new(1, 2, 1), 0).expect("it moves");
+        let source = project
+            .render_device_move(&id("door"), segment(1, 2, 0), Some(IndividualAddress::new(1, 2, 1)))
+            .expect("it moves");
         assert!(source.contains("        medium tp1\n\n        # by the window\n        device window {"), "{source}");
         assert!(!source.contains("\n\n\n"), "{source}");
         assert!(source.contains("        # by the door\n        device door {"));
@@ -1167,7 +1209,9 @@ area 1 bench {
 
     #[test]
     fn a_device_keeps_its_place_when_only_its_address_changes() {
-        let source = bench().render_device_move(&id("switch"), IndividualAddress::new(1, 1, 11), 0).expect("it moves");
+        let source = bench()
+            .render_device_move(&id("switch"), segment(1, 1, 0), Some(IndividualAddress::new(1, 1, 11)))
+            .expect("it moves");
         assert_eq!(source, BENCH.replace("address 1.1.10", "address 1.1.11"));
     }
 
@@ -1176,20 +1220,61 @@ area 1 bench {
         let project = bench();
 
         assert!(matches!(
-            project.render_device_move(&id("switch"), IndividualAddress::new(1, 1, 201), 0),
+            project.render_device_move(&id("switch"), segment(1, 1, 0), Some(IndividualAddress::new(1, 1, 201))),
             Err(RenderError::AddressInUse(_))
         ));
         assert!(matches!(
-            project.render_device_move(&id("switch"), IndividualAddress::new(1, 1, 0), 0),
+            project.render_device_move(&id("switch"), segment(1, 1, 0), Some(IndividualAddress::new(1, 1, 0))),
             Err(RenderError::MissingRouting { .. })
         ));
         assert!(matches!(
-            project.render_device_move(&id("switch"), IndividualAddress::new(1, 3, 1), 0),
+            project.render_device_move(&id("switch"), segment(1, 3, 0), Some(IndividualAddress::new(1, 3, 1))),
             Err(RenderError::UnknownLine { area: 1, line: 3 })
         ));
         assert!(matches!(
-            project.render_device_move(&id("media"), IndividualAddress::new(1, 2, 1), 0),
+            project.render_device_move(&id("media"), segment(1, 2, 0), Some(IndividualAddress::new(1, 2, 1))),
             Err(RenderError::CouplerOfSegment(_))
+        ));
+    }
+
+    #[test]
+    fn a_device_leaves_its_line_and_comes_back_as_it_was() {
+        let project = reparsed(bench().render_device_move(&id("switch"), None, None).expect("it leaves"));
+        let switch = &project.devices[&id("switch")];
+        assert_eq!((switch.place, switch.medium, switch.address), (None, None, None));
+        assert_eq!(project.devices_without_line(), [id("switch")]);
+        assert!(project.source().contains("\ndevice switch {\n    # the switch by the door\n"), "{}", project.source());
+
+        let address = project.free_address(SegmentRef::main(1, 1));
+        assert_eq!(address, Some(IndividualAddress::new(1, 1, 1)));
+        let back = project.render_device_move(&id("switch"), segment(1, 1, 0), address).expect("it comes back");
+        let back = reparsed(back);
+        assert_eq!(back.devices[&id("switch")].address, address);
+        assert_eq!(back.devices[&id("switch")].medium, Some(Medium::Tp1));
+        assert!(back.source().contains("            address 1.1.1\n"), "{}", back.source());
+    }
+
+    #[test]
+    fn a_device_on_a_line_can_be_without_an_address() {
+        let project = bench();
+        let without = project.render_device_move(&id("switch"), segment(1, 1, 0), None).expect("the address goes");
+        assert_eq!(without, BENCH.replace("            address 1.1.10\n", ""));
+
+        let project = reparsed(without);
+        let errors = |project: &AuthoredProject| match project.validate_download() {
+            Ok(_) => Vec::new(),
+            Err(error) => error.diagnostics().to_vec(),
+        };
+        assert_eq!(errors(&project), errors(&bench()), "the others can be loaded all the same");
+        assert_eq!(project.devices[&id("switch")].place, segment(1, 1, 0));
+
+        let there = Some(IndividualAddress::new(1, 1, 10));
+        let source = project.render_device_move(&id("switch"), segment(1, 1, 0), there).expect("it gets one");
+        assert_eq!(reparsed(source).devices[&id("switch")].address, there);
+
+        assert!(matches!(
+            project.render_device_move(&id("switch"), None, there),
+            Err(RenderError::AddressOutsideLine { .. })
         ));
     }
 
@@ -1207,16 +1292,17 @@ area 1 bench {
         let current = &project.devices[&id("sensor")];
         let mut draft = crate::syntax::render::tests::draft();
         draft.id = current.id.clone();
+        draft.place = current.place;
         draft.address = current.address;
         draft.product = current.product.clone();
         draft.objects.clear();
         draft.nets.clear();
 
         // The line is TP1; the device is on the RF segment below it.
-        draft.medium = Medium::Rf;
+        draft.medium = Some(Medium::Rf);
         draft.domain = Some(DomainAddress::Rf([0, 0xFA, 0x12, 0x34, 0x56, 0x78]));
         reparsed(project.render_device_update(&draft).expect("the sensor updates against its segment"));
-        draft.medium = Medium::Tp1;
+        draft.medium = Some(Medium::Tp1);
         draft.domain = None;
 
         assert!(matches!(project.render_device_update(&draft), Err(RenderError::MediumConflict { .. })));
@@ -1228,9 +1314,10 @@ area 1 bench {
         let current = &project.devices[&id("media")];
         let mut draft = crate::syntax::render::tests::draft();
         draft.id = current.id.clone();
+        draft.place = current.place;
         draft.address = current.address;
         draft.product = current.product.clone();
-        draft.medium = Medium::Rf;
+        draft.medium = Some(Medium::Rf);
         draft.domain = Some(DomainAddress::Rf([0, 0xFA, 0x12, 0x34, 0x56, 0x78]));
         draft.objects.clear();
         draft.nets.clear();

@@ -215,7 +215,6 @@ fn describe(note: &ImportNote) -> Described {
         ImportNote::DeviceSkipped { device, reason } => (STOPS, texts.import_device, format!("{device}: {reason}")),
         ImportNote::KeySkipped { owner, reason } => (STOPS, texts.import_key, format!("{owner}: {reason}")),
 
-        ImportNote::DeviceUnassigned { device } => (LOST, texts.import_unassigned, device.clone()),
         ImportNote::ObjectSkipped { device, object, links } if !links.is_empty() => {
             let links = list(links.iter().map(ToString::to_string).collect());
             (LOST, texts.import_inactive_link, format!("{device}, {object}: {links}"))
@@ -243,9 +242,7 @@ fn describe(note: &ImportNote) -> Described {
         }
         ImportNote::RangeSkipped { name, start, end } => (LOST, texts.import_range, format!("{name}: {start} – {end}")),
 
-        ImportNote::AddressChosen { device, address } => {
-            (CHANGED, texts.import_address, format!("{device}: {address}"))
-        }
+        ImportNote::AddressTaken { device, address } => (CHANGED, texts.import_address, format!("{device}: {address}")),
         ImportNote::SegmentMerged { segment } => (CHANGED, texts.import_segment, segment.to_string()),
         ImportNote::UnknownMedium { segment, medium } => (CHANGED, texts.import_medium, format!("{segment}: {medium}")),
         ImportNote::DomainChosen { segment } => (CHANGED, texts.import_domain, segment.to_string()),

@@ -353,7 +353,7 @@ impl AuthoredProject {
                     replacements.extend(removals(&self.source, [device.trade_spans[position]]));
                 }
                 (None, true) => {
-                    let behind = device.trade_spans.last().copied().unwrap_or(device.address_decl_span);
+                    let behind = device.trade_spans.last().copied().unwrap_or(device.head_span());
                     replacements.push(insert_after(&self.source, behind, &[format!("trade {trade}")]));
                 }
                 _ => {}

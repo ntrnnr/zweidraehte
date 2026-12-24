@@ -113,6 +113,13 @@ fn drop_one(session: &Session, view: View, dragged: &Item, target: &Item) -> Opt
             is_elsewhere.then(|| Outcome::Edit(dragged.clone(), Change::Room(room.cloned())))
         }
 
+        (Item::Device(id), Item::Segment(_) | Item::NoLine) => {
+            let place = if let Item::Segment(at) = target { Some(*at) } else { None };
+            let is_elsewhere = project.devices.get(id)?.place != place;
+
+            is_elsewhere.then(|| Outcome::Edit(dragged.clone(), Change::Place(place)))
+        }
+
         (Item::Net(id), Item::Function(function)) => {
             let function = project.functions.get(function)?;
             let is_linked = function.points.iter().any(|point| point.net == *id);

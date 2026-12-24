@@ -20,7 +20,7 @@ use zweidraehte_ets_files::archive::{PackageCatalogIndex, PackageCatalogSelector
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
     AuthoredProject, DeviceProgrammingStatus, MembershipRole, NetId, NetSecurityPolicy, ObjectFlagOverrides,
-    ProjectDeviceId, ProjectStore,
+    ProjectDeviceId, ProjectStore, SegmentRef,
 };
 use zweidraehte_proto::address::GroupAddress;
 
@@ -2050,25 +2050,32 @@ impl App {
         // device that is open.
         let selected = self.workspace.selected_target().cloned();
 
-        let (area, line, segment) = match selected {
-            Some(ProjectNavigationTarget::Line(area, line)) => (area, line, None),
-            Some(ProjectNavigationTarget::Segment(at)) => (at.area, at.line, Some(at)),
+        let place = match selected {
+            Some(ProjectNavigationTarget::Line(area, line)) => Some(SegmentRef::main(area, line)),
+            Some(ProjectNavigationTarget::Segment(at)) => Some(at),
             Some(ProjectNavigationTarget::Device(id)) if project.devices.contains_key(&id) => {
-                let device = &project.devices[&id];
-                (device.area, device.line, (device.segment != 0).then(|| device.segment_ref()))
+                project.devices[&id].place
             }
-            _ => (current.area, current.line, (current.segment != 0).then(|| current.segment_ref())),
+            _ => current.place,
+        };
+        // Beside a device that is on no line, the first one there is.
+        let place =
+            place.or_else(|| project.topology_lines().next().map(|line| SegmentRef::main(line.area, line.line)));
+        let Some(place) = place else {
+            self.navigation.status_message = Some("Add a line first".into());
+
+            return;
         };
 
         let defaults = CatalogProjectDefaults {
             existing_device_ids: project.devices.keys().map(|id| id.to_string()).collect(),
-            existing_addresses: project.devices.values().map(|device| device.address).collect(),
-            area,
-            line,
+            existing_addresses: project.devices.values().filter_map(|device| device.address).collect(),
+            area: place.area,
+            line: place.line,
         };
         self.catalog_dialog = Some(ProjectCatalogDialog::new(catalog, defaults));
         self.pending_catalog_add = None;
-        self.catalog_placement = segment.map(CatalogPlacement::Segment);
+        self.catalog_placement = (!place.is_main()).then_some(CatalogPlacement::Segment(place));
         self.navigation.status_message = None;
     }
 
@@ -2449,11 +2456,13 @@ impl App {
             return;
         }
 
-        let desired_address = self
-            .workspace
-            .open_project()
-            .map(|open| open.session.editor().project().devices[open.device()].address.to_string())
-            .unwrap_or_else(|| "not saved".into());
+        let desired_address = self.workspace.open_project().map_or_else(
+            || "not saved".into(),
+            |open| {
+                let address = open.session.editor().project().devices[open.device()].address;
+                address.map_or_else(|| "none yet".into(), |address| address.to_string())
+            },
+        );
 
         self.operations.programming_dialog = Some(ProgrammingDialog {
             operation: ProgrammingOperation::Partial,
@@ -3670,12 +3679,12 @@ mod project_editor_tests {
         let relay = ProjectDeviceId::new("relay").expect("literal is an identifier");
         app.workspace.navigation_mut().expect("navigation").select(&ProjectNavigationTarget::Device(relay.clone()));
         app.open_move_form();
-        fill(&mut app, "Address", "2.1.5");
+        fill(&mut app, "Address (empty: on no line)", "2.1.5");
 
         assert!(apply_form(&mut app).contains("Moved relay to 2.1.5"));
 
         let moved = &authored(&app).devices[&relay];
-        assert_eq!((moved.area, moved.line), (2, 1));
+        assert_eq!(moved.place, Some(SegmentRef::main(2, 1)));
 
         // A line holding a device stays.
         app.workspace.navigation_mut().expect("navigation").select(&ProjectNavigationTarget::Line(2, 1));
@@ -3770,8 +3779,9 @@ mod project_editor_tests {
         app.workspace.navigation_mut().expect("navigation").select(&ProjectNavigationTarget::Device(relay.clone()));
         app.apply_topology_action(TopologyAction::MoveDevice {
             device: relay.clone(),
-            address: IndividualAddress::new(1, 1, 21),
-            segment: 0,
+            place: Some(SegmentRef::main(1, 1)),
+            address: Some(IndividualAddress::new(1, 1, 21)),
+            routing: None,
         })
         .expect("unsaved address edit");
         let serial = [0, 0xFA, 0, 0, 0, 1];
@@ -3785,8 +3795,8 @@ mod project_editor_tests {
         assert_eq!(draft.devices[&button].serial, Some(serial));
         assert_eq!(original.devices[&button].serial, Some(serial));
         assert_eq!(draft.devices[&relay].serial, None);
-        assert_eq!(draft.devices[&relay].address, zweidraehte_client::IndividualAddress::new(1, 1, 21));
-        assert_eq!(original.devices[&relay].address, zweidraehte_client::IndividualAddress::new(1, 1, 20));
+        assert_eq!(draft.devices[&relay].address, Some(zweidraehte_client::IndividualAddress::new(1, 1, 21)));
+        assert_eq!(original.devices[&relay].address, Some(zweidraehte_client::IndividualAddress::new(1, 1, 20)));
         assert_eq!(
             fs::read_to_string(project.path()).expect("disk source"),
             PROJECT_STATUS_FIXTURE,

@@ -173,7 +173,7 @@ impl ProjectEditor {
         let devices: Vec<_> = match scope {
             ProgrammingScope::Device(device) => vec![device],
             ProgrammingScope::Affected => {
-                self.draft.devices.values().filter(|device| device.active).map(|device| &device.id).collect()
+                self.draft.devices.values().filter(|device| device.is_on_bus()).map(|device| &device.id).collect()
             }
         };
 

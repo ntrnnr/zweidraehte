@@ -170,11 +170,16 @@ const TOPOLOGY: &str = r#"<Area Address="1" Name="Ground">
     </Segment>
     <Segment Number="1" MediumTypeRefId="MT-0">
       <DeviceInstance Id="P-0001-0_DI-5" Address="1" Name="Landing" ProductRefId="M-00FA_H-1_P-1" Hardware2ProgramRefId="M-00FA_H-1_HP-1"/>
+      <DeviceInstance Id="P-0001-0_DI-7" Address="2" Name="Double" ProductRefId="M-00FA_H-1_P-1" Hardware2ProgramRefId="M-00FA_H-1_HP-1"/>
     </Segment>
   </Line>
-</Area><UnassignedDevices><DeviceInstance Id="P-0001-0_DI-6" Name="Spare"/></UnassignedDevices>"#;
+</Area><UnassignedDevices><DeviceInstance Id="P-0001-0_DI-6" Name="Spare" ProductRefId="M-00FA_H-1_P-1" Hardware2ProgramRefId="M-00FA_H-1_HP-1">
+  <ParameterInstanceRefs><ParameterInstanceRef RefId="M-00FA_A-1_MD-1_M-1_MI-1_P-1_R-1" Value="1"/></ParameterInstanceRefs>
+  <ComObjectInstanceRefs><ComObjectInstanceRef RefId="MD-1_M-1_MI-1_O-1_R-1" Links="GA-2"/></ComObjectInstanceRefs>
+  <ModuleInstances><ModuleInstance Id="MD-1_M-1_MI-1" RefId="MD-1_M-1" RepeatIndex="70x1 71x1"/></ModuleInstances>
+</DeviceInstance></UnassignedDevices>"#;
 
-const BUILDING: &str = r#"<Space Type="Building" Name="House"><Space Type="BuildingPart" Name="Annex"><Space Type="Room" Name="Kitchen" Number="0.1" Usage="tag:kitchen" DefaultLine="P-0001-0_L-2"><Function Id="P-0001-0_F-1" Type="FT-1" Name="Light"><GroupAddressRef RefId="P-0001-0_GA-1" Role="SwitchOnOff" Name="On"/><GroupAddressRef RefId="P-0001-0_GA-9"/></Function><DeviceInstanceRef RefId="P-0001-0_DI-1"/></Space></Space></Space>"#;
+const BUILDING: &str = r#"<Space Type="Building" Name="House"><Space Type="BuildingPart" Name="Annex"><Space Type="Room" Name="Kitchen" Number="0.1" Usage="tag:kitchen" DefaultLine="P-0001-0_L-2"><Function Id="P-0001-0_F-1" Type="FT-1" Name="Light"><GroupAddressRef RefId="P-0001-0_GA-1" Role="SwitchOnOff" Name="On"/><GroupAddressRef RefId="P-0001-0_GA-9"/></Function><DeviceInstanceRef RefId="P-0001-0_DI-1"/><DeviceInstanceRef RefId="P-0001-0_DI-6"/></Space></Space></Space>"#;
 
 const GROUPS: &str = r#"<GroupRange RangeStart="1" RangeEnd="2047" Name="Lights" Description="All of them"><GroupRange RangeStart="1" RangeEnd="255" Name="Switching" Unfiltered="true">
   <GroupAddress Id="P-0001-0_GA-1" Address="1" Name="Kitchen" DatapointType="DPST-1-1" Key="AAECAwQFBgcICQoLDA0ODw=="/>
@@ -187,7 +192,7 @@ pub(crate) fn file() -> (tempfile::TempDir, PathBuf) {
         r#"<Project Id="P-0001"><Installations>
           <Installation Name="" BCUKey="305419896" IPRoutingMulticastAddress="224.0.23.12" IPRoutingBackboneKey="AAECAwQFBgcICQoLDA0ODw==" IPRoutingLatencyTolerance="1000" MulticastTTL="4" CompletionStatus="Editing">
             <Topology>{TOPOLOGY}</Topology><Locations>{BUILDING}</Locations>
-            <Trades><Trade Name="Electric" Number="4"><Trade Name="Light"><DeviceInstanceRef RefId="P-0001-0_DI-1"/></Trade></Trade></Trades>
+            <Trades><Trade Name="Electric" Number="4"><Trade Name="Light"><DeviceInstanceRef RefId="P-0001-0_DI-1"/><DeviceInstanceRef RefId="P-0001-0_DI-6"/></Trade></Trade></Trades>
             <GroupAddresses><GroupRanges>{GROUPS}</GroupRanges></GroupAddresses>
           </Installation>
           <Installation InstallationId="1" Name="Garage"/>
@@ -231,7 +236,7 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
     std::fs::create_dir(target.parent().expect("it is in a directory")).expect("directory is made");
 
     let report = import_ets_project(&file, None, None, &target).expect("the file can be imported");
-    assert_eq!((report.devices, report.nets, report.spaces, report.links), (5, 2, 3, 3));
+    assert_eq!((report.devices, report.nets, report.spaces, report.links), (7, 2, 3, 4));
 
     let editor = ProjectEditor::open(target.clone()).expect("the project opens");
     let project = editor.project();
@@ -276,8 +281,18 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
     assert_eq!((button.inactive_objects.len(), hidden.memberships.len()), (1, 1));
 
     assert_eq!(button.location.as_ref().map(|space| space.as_str()), Some("kitchen"));
-    assert_eq!(device("kuechentaster_2").address, IndividualAddress::new(1, 1, 3), "1.1.1 is taken further down");
-    assert_eq!(device("landing").address, IndividualAddress::new(1, 1, 1));
+    let line = Some(SegmentRef::main(1, 1));
+    let without_address = device("kuechentaster_2");
+    assert_eq!((without_address.place, without_address.address), (line, None), "as it was in the file");
+    let landing = device("landing");
+    assert_eq!((landing.place, landing.address), (line, Some(IndividualAddress::new(1, 1, 1))));
+    assert_eq!(device("double").address, None, "1.1.2 is the one of the push button");
+
+    // It was on no line, and yet somebody has worked on it.
+    let spare = device("spare");
+    assert_eq!((spare.place, spare.address, spare.medium), (None, None, None));
+    assert_eq!(spare.location.as_ref().map(|space| space.as_str()), Some("kitchen"));
+    assert_eq!((spare.parameters.len(), spare.objects[&10].memberships.len()), (1, 1));
 
     assert_eq!(object.texts, ObjectTexts {
         name: Some("Ceiling".into()),
@@ -337,15 +352,14 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
     let mut notes: Vec<_> = report.notes.iter().map(ToString::to_string).collect();
     notes.sort();
     assert_eq!(notes, [
-        "Spare: not taken over, it is on no line",
         "Stranger: not taken over: the file does not have its product M-00FA_H-9_P-1",
         // One address of the object is secured and the other is not. That is
         // as it was in the file, and has to be seen to.
         "device `kuechentaster`, object 11 belongs to nets with incompatible security policies; PID 61 is per object",
+        "double: has no address now, because another device has 1.1.2 too",
         "function light: has a group address that is not in the file",
         "interface: does not take the additional addresses 1.0.4",
         "kuechentaster: parameter M-00FA_A-1_P-9_R-9 is not \"1\": the product does not have it",
-        "kuechentaster_2: had no address of its own and has 1.1.3 now",
         "segment 1.1/1 has no segment coupler; its devices are on the main segment now",
         "the installation \"Garage\" is not taken over",
         "the range \"Odd\" from 0/1/44 to 0/1/54 is neither a main nor a middle group",

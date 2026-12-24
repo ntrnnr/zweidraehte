@@ -301,6 +301,7 @@ impl<'p> Export<'p> {
             }
             installation.areas.push(result);
         }
+        installation.unassigned = self.devices(&project.devices_without_line())?;
         installation.spaces = project.building_tree().iter().map(|space| self.space(space)).collect();
         installation.trades = project.trade_tree().iter().map(|trade| self.trade(trade)).collect();
 
@@ -510,14 +511,18 @@ impl<'p> Export<'p> {
             }
             None => {}
         }
-        for id in devices {
-            let source = &self.project.devices[id];
-            let device =
-                self.device(source).map_err(|error| Error::Device { device: id.clone(), error: Box::new(error) })?;
-            segment.devices.push(device);
-        }
+        segment.devices = self.devices(devices)?;
 
         Ok(segment)
+    }
+
+    fn devices(&mut self, devices: &[ProjectDeviceId]) -> Result<Vec<EtsDevice>> {
+        let mut read = |id: &ProjectDeviceId| {
+            let device = self.device(&self.project.devices[id]);
+            device.map_err(|error| Error::Device { device: id.clone(), error: Box::new(error) })
+        };
+
+        devices.iter().map(&mut read).collect()
     }
 
     fn device(&mut self, source: &'p ProjectDevice) -> Result<EtsDevice> {
@@ -543,7 +548,7 @@ impl<'p> Export<'p> {
         if !was_in_ets {
             result.labels.name.get_or_insert_with(|| source.id.as_str().to_owned());
         }
-        result.address = Some(source.address.device());
+        result.address = source.address.map(|address| address.device());
         result.product.clone_from(&leaf.product_id);
         result.hardware2program.clone_from(&leaf.hardware2program_id);
         result.serial = source.serial;
@@ -732,11 +737,11 @@ impl<'p> Export<'p> {
         };
         if is_loaded {
             result.loaded_tool_key = Some(key.clone());
-            let sender = match source.serial {
-                Some(serial) => SenderIdentity::ManagedSerial(format_serial(&serial)),
-                None => SenderIdentity::UnmanagedAddress(source.address.to_string()),
+            let sender = match (source.serial, source.address) {
+                (Some(serial), _) => Some(SenderIdentity::ManagedSerial(format_serial(&serial))),
+                (None, address) => address.map(|address| SenderIdentity::UnmanagedAddress(address.to_string())),
             };
-            result.sequence_number = state.and_then(|state| state.last_sent(&sender));
+            result.sequence_number = state.zip(sender).and_then(|(state, sender)| state.last_sent(&sender));
         }
         result.tool_key = Some(key);
 

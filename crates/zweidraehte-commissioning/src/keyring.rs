@@ -115,8 +115,10 @@ impl KeyringImportPlan {
         let mut imported_ip_backbone = false;
 
         for device in store.authored().devices.values().filter(|device| device.active) {
+            // A keyring lists its devices by address.
+            let Some(device_address) = device.address else { continue };
             let Some((keyring_index, imported)) =
-                select_keyring_device(Some(keyring), device.serial, device.address, DeviceMatchPolicy::Import)?
+                select_keyring_device(Some(keyring), device.serial, device_address, DeviceMatchPolicy::Import)?
             else {
                 continue;
             };
@@ -201,7 +203,7 @@ impl KeyringImportPlan {
                 let user_security = security.device_management == IpServiceSecurity::Secure
                     || security.tunnelling == IpServiceSecurity::Secure;
                 if user_security {
-                    if let Some(code) = imported_authentication_code(Some(keyring), Some(imported), device.address)? {
+                    if let Some(code) = imported_authentication_code(Some(keyring), Some(imported), device_address)? {
                         records.push(imported_key_record(
                             KeyId {
                                 scope: KeyScope::IpInterface(device.id.to_string()),
@@ -215,7 +217,7 @@ impl KeyringImportPlan {
 
                     for user_id in &ip.password_users {
                         if let Some(hash) =
-                            imported_password_hash(Some(keyring), Some(imported), device.address, *user_id)?
+                            imported_password_hash(Some(keyring), Some(imported), device_address, *user_id)?
                         {
                             records.push(imported_key_record(
                                 KeyId {

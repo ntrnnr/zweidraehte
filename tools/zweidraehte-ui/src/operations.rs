@@ -18,7 +18,7 @@ use zweidraehte_editor::{Operation, OperationId, OperationState, Prompt, PromptE
 use zweidraehte_project::{AuthoredProject, ProjectDeviceId, format_serial};
 use zweidraehte_proto::address::IndividualAddress;
 
-use crate::contents::name_or;
+use crate::contents::{device_label, name_or};
 use crate::dialog::{self, Choice, Heading, Question, Reason, field};
 use crate::icons;
 use crate::language::texts;
@@ -135,7 +135,7 @@ impl Command {
     /// as is anything that only reads.
     pub fn question(&self, session: &Session) -> Option<Question> {
         let project = session.editor().project();
-        let name = |id: &ProjectDeviceId| device_label(project, id);
+        let name = |id: &ProjectDeviceId| label_of_device(project, id);
 
         let (task, devices) = match self {
             Self::Affected => return Some(affected_question(session)),
@@ -164,11 +164,11 @@ impl Command {
 /// finds out by itself which devices there are, so that is no obstacle.
 fn affected_question(session: &Session) -> Question {
     let editor = session.editor();
-    let active = || editor.project().devices.values().filter(|device| device.active).map(|device| &device.id);
+    let active = || editor.project().devices.values().filter(|device| device.is_on_bus()).map(|device| &device.id);
 
     let is_known = active().all(|id| editor.programming_status(id).is_some());
     let stale = active().filter(|id| editor.programming_status(id).is_some_and(|status| !status.is_complete()));
-    let list: Vec<_> = stale.map(|id| device_label(editor.project(), id)).collect();
+    let list: Vec<_> = stale.map(|id| label_of_device(editor.project(), id)).collect();
 
     let text = match (is_known, list.is_empty()) {
         (true, false) => texts().programs_devices,
@@ -185,9 +185,14 @@ fn affected_question(session: &Session) -> Question {
     }
 }
 
-/// The entries for `devices`, in a menu that is open.
-pub fn show_menu(ui: &mut Ui, devices: &[ProjectDeviceId]) -> Option<Command> {
+/// The entries for `devices`, in a menu that is open. None of them can be
+/// chosen while one of the devices has no address to be reached at.
+pub fn show_menu(ui: &mut Ui, project: &AuthoredProject, devices: &[ProjectDeviceId]) -> Option<Command> {
     let mut chosen = None;
+
+    let mut selected = devices.iter().filter_map(|id| project.devices.get(id));
+    let without_address = selected.find(|device| device.address.is_none());
+    let obstacle = without_address.map(|device| (texts().has_no_address)(name_or(&device.labels, device.id.as_str())));
 
     for (index, group) in [&PROGRAM[..], &UNLOAD, &ASK].into_iter().enumerate() {
         if index > 0 {
@@ -202,8 +207,12 @@ pub fn show_menu(ui: &mut Ui, devices: &[ProjectDeviceId]) -> Option<Command> {
             };
 
             let button = Button::new(format!("{}  {}", task.icon(), task.label()));
-            if ui.add_enabled(is_enabled, button).clicked() {
+            let response = ui.add_enabled(is_enabled && obstacle.is_none(), button);
+            if response.clicked() {
                 chosen = Some(Command::Devices(task, devices.to_vec()));
+            }
+            if let Some(obstacle) = &obstacle {
+                response.on_disabled_hover_text(obstacle);
             }
         }
     }
@@ -216,8 +225,8 @@ pub fn show_menu(ui: &mut Ui, devices: &[ProjectDeviceId]) -> Option<Command> {
 }
 
 /// The same with an entry for the whole project.
-pub fn show_project_menu(ui: &mut Ui, devices: &[ProjectDeviceId]) -> Option<Command> {
-    let chosen = show_menu(ui, devices);
+pub fn show_project_menu(ui: &mut Ui, project: &AuthoredProject, devices: &[ProjectDeviceId]) -> Option<Command> {
+    let chosen = show_menu(ui, project, devices);
     ui.separator();
 
     if ui.button(format!("{}  {}", icons::PROGRAM_DEVICE, texts().program_affected)).clicked() {
@@ -229,9 +238,9 @@ pub fn show_project_menu(ui: &mut Ui, devices: &[ProjectDeviceId]) -> Option<Com
 }
 
 /// Its address and its name, as the trees show it.
-fn device_label(project: &AuthoredProject, id: &ProjectDeviceId) -> String {
+fn label_of_device(project: &AuthoredProject, id: &ProjectDeviceId) -> String {
     match project.devices.get(id) {
-        Some(device) => format!("{} {}", device.address, name_or(&device.labels, id.as_str())),
+        Some(device) => device_label(device),
         // It was deleted since.
         None => id.to_string(),
     }
@@ -247,7 +256,7 @@ pub struct CurrentAddressForm {
 
 impl CurrentAddressForm {
     pub fn new(session: &Session, command: Command) -> Self {
-        let device = command.overwrites_address_of().map(|id| device_label(session.editor().project(), id));
+        let device = command.overwrites_address_of().map(|id| label_of_device(session.editor().project(), id));
 
         Self { command, device: device.unwrap_or_default(), address: String::new(), wants_focus: true }
     }
@@ -440,7 +449,7 @@ impl OperationsView {
         let palette = Palette::from_ui(ui);
         let task = Task::of(operation.request());
         let title = match operation.request().device() {
-            Some(device) => device_label(session.editor().project(), device),
+            Some(device) => label_of_device(session.editor().project(), device),
             None => texts().program_affected.to_owned(),
         };
         let (icon, colour) = state_icon(&palette, operation);
@@ -583,7 +592,7 @@ impl OperationsView {
         takes_serial: bool,
         deed: &mut Option<Deed>,
     ) {
-        let name = |id: &ProjectDeviceId| device_label(session.editor().project(), id);
+        let name = |id: &ProjectDeviceId| label_of_device(session.editor().project(), id);
         let mut reply = None;
 
         match prompt {

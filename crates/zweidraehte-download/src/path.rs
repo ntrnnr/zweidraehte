@@ -385,7 +385,7 @@ impl<'a> ToolPosition<'a> {
                     .segment(*at)
                     .and_then(|segment| segment.router)
                     .and_then(|router| project.devices.get(&router))
-                    .is_some_and(|router| router.address == coupler)
+                    .is_some_and(|router| router.address == Some(coupler))
             });
             if served.is_some() {
                 return served;
@@ -434,6 +434,9 @@ impl<'a> ToolPosition<'a> {
 
         let mut couplers = Vec::new();
         for hop in project.route(local, to) {
+            // A segment coupler without an address cannot be spoken to, and is
+            // left out like one that the project does not have.
+            let Some(address) = project.devices[&hop.router].address else { continue };
             let segment = project.segment(hop.segment).expect("a route passes only declared segments");
 
             // The coupler's upper side is its parent segment's medium unless
@@ -443,7 +446,7 @@ impl<'a> ToolPosition<'a> {
             let parent = project.parent_segment(hop.segment).and_then(|parent| project.segment(parent));
             let facts = router(&hop.router)?;
             couplers.push(PathCoupler {
-                address: project.devices[&hop.router].address,
+                address,
                 primary: facts.primary.or(parent.map(|parent| parent.medium)).unwrap_or(Medium::Tp1),
                 secondary: segment.medium,
                 downwards: hop.downwards,

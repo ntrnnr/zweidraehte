@@ -21,7 +21,7 @@ use zweidraehte_project::{
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::catalog::{self, media_label};
-use crate::contents::{label_of, medium_label, range_of, segments, space_kind_label};
+use crate::contents::{label_of, medium_label, range_of, space_kind_label};
 use crate::data_types::{Chosen, DataTypePicker};
 use crate::dialog::{self, Choice, Heading, show_list};
 use crate::functions;
@@ -29,7 +29,7 @@ use crate::icons;
 use crate::language::texts;
 use crate::navigation::Item;
 use crate::picker::{Look, Picker};
-use crate::properties::rooms;
+use crate::properties::{lines, rooms};
 use crate::structure::{Addition, DevicePlace};
 use crate::theme::{Palette, strong};
 use crate::widgets::icon_button;
@@ -88,7 +88,8 @@ impl Numbers {
 
         Some(match addition {
             Addition::Space(_) | Addition::Function(_) | Addition::Trade(_) | Addition::Task => return None,
-            Addition::Devices(DevicePlace { at, .. }) => at.map(|at| Self::of_devices(project, at)).unwrap_or_default(),
+            // On no line there are no addresses.
+            Addition::Devices(DevicePlace { at, .. }) => Self::of_devices(project, (*at)?),
             Addition::Segments(line) => {
                 let areas = project.topology_tree();
                 let lines = areas.iter().flat_map(|area| &area.lines);
@@ -142,10 +143,7 @@ impl Numbers {
     /// The addresses on the line of `at`, which its segments share. Those that
     /// KNX/IP devices have for their tunnels are in use as well.
     fn of_devices(project: &AuthoredProject, at: SegmentRef) -> Self {
-        let addresses = project.devices.values().flat_map(|device| {
-            let additional = device.ip.iter().flat_map(|ip| &ip.additional_individual_addresses);
-            additional.chain([&device.address])
-        });
+        let addresses = project.used_addresses().into_iter().map(IndividualAddress);
         let on_line = addresses.filter(|address| (address.area(), address.line()) == (at.area, at.line));
         let taken: BTreeSet<_> = on_line.map(|address| address.device()).collect();
 
@@ -363,7 +361,7 @@ impl AddForm {
 
     /// Whether the products can be on the line that is chosen.
     fn check_devices(&self, session: &Session) -> Result<(), String> {
-        let at = self.line().ok_or(texts().no_line_yet)?;
+        let Some(at) = self.line() else { return Ok(()) };
         let line = session.editor().project().segment(at).ok_or(texts().is_gone)?;
 
         for leaf in self.rows.iter().filter_map(|row| row.leaf(session)) {
@@ -514,10 +512,9 @@ impl AddForm {
         let Addition::Devices(place) = &mut self.addition else { return };
         let before = place.at;
 
-        let lines = segments(project).into_iter().map(|(name, at)| (name, Some(at))).collect();
         line(ui, |ui| {
             let width = (ui.available_width() - GAP) / 2.0;
-            choose(ui, texts().line, width, lines, &mut place.at);
+            choose(ui, texts().line, width, lines(project), &mut place.at);
             choose(ui, texts().room, width, rooms(project), &mut place.room);
         });
 
@@ -819,15 +816,15 @@ impl AddForm {
                 let placement = CatalogPlacement::NewSegment { area: line.area, line: line.line, draft };
                 let item = Item::Segment(SegmentRef { segment: planned.number, ..*line });
 
-                (product.leaf().name.as_str(), address, None, Some(placement), Some(item))
+                (product.leaf().name.as_str(), Some(address), None, Some(placement), Some(item))
             }
-            (Addition::Devices(DevicePlace { at: Some(at), room, .. }), _) => {
-                let address = IndividualAddress::new(at.area, at.line, planned.number);
-                let placement = (!at.is_main()).then_some(CatalogPlacement::Segment(*at));
+            (Addition::Devices(DevicePlace { at, room, .. }), _) => {
+                let address = at.map(|at| IndividualAddress::new(at.area, at.line, planned.number));
+                let placement = at.map(CatalogPlacement::Segment);
 
                 (planned.name.as_str(), address, room.clone(), placement, None)
             }
-            _ => return Err(texts().no_line_yet.to_owned()),
+            _ => return Err(texts().choose_product.to_owned()),
         };
 
         let id = identifier_for(name, "device", |id| project.devices.keys().any(|taken| taken.as_str() == id));

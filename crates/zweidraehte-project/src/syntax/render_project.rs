@@ -29,6 +29,8 @@ pub struct ProjectDraft {
     pub spaces: Vec<SpaceTreeDraft>,
     pub trades: Vec<TradeTreeDraft>,
     pub areas: Vec<AreaDraft>,
+    /// The devices that are on no line yet.
+    pub unplaced: Vec<ProjectDeviceDraft>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +151,7 @@ pub fn render_project(draft: &ProjectDraft) -> Result<String, RenderError> {
     for area in &draft.areas {
         render_area(&mut output, area)?;
     }
+    render_devices(&mut output, &draft.unplaced, "")?;
 
     Ok(output)
 }
@@ -253,8 +256,9 @@ mod tests {
                 package: ProjectPackageId::from_bytes([0xaa; 32]),
                 catalog_item: "item".into(),
             },
-            address,
-            medium: Medium::Tp1,
+            place: Some(SegmentRef::main(address.area(), address.line())),
+            address: Some(address),
+            medium: Some(Medium::Tp1),
             domain: None,
             ip_line: None,
             ip: None,
@@ -341,6 +345,12 @@ mod tests {
                     }],
                 }],
             }],
+            unplaced: vec![ProjectDeviceDraft {
+                place: None,
+                address: None,
+                medium: None,
+                ..device("spare", IndividualAddress::new(1, 1, 99))
+            }],
         };
 
         let source = render_project(&draft).expect("the draft is complete");
@@ -351,12 +361,14 @@ mod tests {
             project.group_ranges.values().map(|range| (range.name.as_deref(), range.unfiltered)).collect();
         assert_eq!(ranges, [(Some("\"Lights\""), false), (None, true)], "the one that says nothing is left out");
         assert!(project.nets.values().all(|net| net.central));
-        assert_eq!(project.building_tree()[0].spaces[0].devices.len(), 3);
+        assert_eq!(project.building_tree()[0].spaces[0].devices.len(), 4);
+        assert_eq!(project.devices_without_line().len(), 1);
 
         let lamp = &project.devices[&ProjectDeviceId::new("lamp").expect("literal is an identifier")];
-        assert_eq!(lamp.segment_ref(), SegmentRef { area: 1, line: 1, segment: 2 });
+        let place = SegmentRef { area: 1, line: 1, segment: 2 };
+        assert_eq!(lamp.place, Some(place));
         assert_eq!(
-            project.segment(lamp.segment_ref()).and_then(|segment| segment.router).as_ref().map(|id| id.as_str()),
+            project.segment(place).and_then(|segment| segment.router).as_ref().map(|id| id.as_str()),
             Some("coupler")
         );
     }

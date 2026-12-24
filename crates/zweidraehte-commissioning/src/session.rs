@@ -686,7 +686,7 @@ impl ProjectCommissioningSession {
                 .authored()
                 .devices
                 .iter()
-                .find(|(_, device)| device.address == *address)
+                .find(|(_, device)| device.address == Some(*address))
                 .map(|(id, _)| id.to_string())
             else {
                 continue;

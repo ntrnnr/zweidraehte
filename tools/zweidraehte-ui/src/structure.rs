@@ -13,7 +13,7 @@ use zweidraehte_ets_files::archive::PackageCatalogSelector;
 use zweidraehte_project::{AuthoredProject, GroupRange, Net, NetId, ProjectDevice, SegmentRef, SpaceId, TradeId};
 
 use crate::catalog;
-use crate::contents::{label_of, label_of_all, linked_nets, name_or, range_of};
+use crate::contents::{is_in, label_of, label_of_all, linked_nets, name_or, range_of};
 use crate::details::remove_task;
 use crate::dialog::{Question, Reason};
 use crate::functions::remove_point;
@@ -116,7 +116,9 @@ pub fn additions(session: &Session, view: View, path: &[Item], items: &[Item]) -
             let devices = DevicePlace { room: Some(id.clone()), ..DevicePlace::default() };
             vec![Addition::Devices(devices), Addition::Space(Some(id.clone())), Addition::Function(id.clone())]
         }
-        (View::Buildings, Item::NoSpace) => vec![Addition::Devices(DevicePlace::default())],
+        (View::Buildings, Item::NoSpace) | (View::Topology, Item::NoLine) => {
+            vec![Addition::Devices(DevicePlace::default())]
+        }
         (View::Topology, Item::Project) => vec![Addition::Area],
         (View::Topology, Item::Area(number)) => vec![Addition::Line(*number)],
         (View::Topology, Item::Segment(at)) => {
@@ -156,9 +158,8 @@ pub fn can_be_deleted(item: &Item) -> bool {
         // What there is of these is up to the product, or to the address of the
         // device.
         Item::Interface(..) | Item::AdditionalAddress(..) => false,
-        Item::Project | Item::SearchFolders | Item::NoSpace | Item::Unlinked | Item::Outdated | Item::Object(..) => {
-            false
-        }
+        Item::Project | Item::SearchFolders | Item::Object(..) => false,
+        Item::NoSpace | Item::NoLine | Item::Unlinked | Item::Outdated => false,
         // Its properties delete it, after a question: that cannot be undone.
         Item::Certificate(_) => false,
         // TODO: Take a package out of the project that no device is made of.
@@ -175,15 +176,17 @@ pub fn obstacle(project: &AuthoredProject, item: &Item) -> Option<&'static str> 
         |is_in: &dyn Fn(&ProjectDevice) -> bool| project.devices.values().any(is_in).then_some(texts().has_devices);
 
     match item {
-        Item::Area(area) => has(&|device| device.area == *area),
-        Item::Segment(at) if at.is_main() => has(&|device| (device.area, device.line) == (at.area, at.line)),
+        Item::Area(area) => has(&|device| is_in(device, |at| at.area == *area)),
+        Item::Segment(at) if at.is_main() => {
+            has(&|device| is_in(device, |other| (other.area, other.line) == (at.area, at.line)))
+        }
         // Its coupler goes with it.
         Item::Segment(at) => {
             let coupler = project.segment(*at).and_then(|segment| segment.router);
-            has(&|device| device.segment_ref() == *at && Some(&device.id) != coupler.as_ref())
+            has(&|device| device.place == Some(*at) && Some(&device.id) != coupler.as_ref())
         }
         Item::Device(id) => {
-            let at = project.devices.get(id).map(ProjectDevice::segment_ref).filter(|at| !at.is_main())?;
+            let at = project.devices.get(id).and_then(|device| device.place).filter(|at| !at.is_main())?;
             let coupler = project.segment(at)?.router;
             (coupler.as_ref() == Some(id)).then_some(texts().is_segment_coupler)
         }

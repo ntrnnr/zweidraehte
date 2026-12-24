@@ -9,7 +9,7 @@ use zweidraehte_editor::{Error, ProjectEditor, Session, error_message};
 use zweidraehte_project::{Medium, ProjectDevice, SegmentRef};
 use zweidraehte_proto::address::IndividualAddress;
 
-use crate::contents::{device_node, medium_label, name_or};
+use crate::contents::{by_address, device_node, medium_label, name_or};
 use crate::dialog::{Question, Reason};
 use crate::icons;
 use crate::language::texts;
@@ -75,12 +75,12 @@ pub fn question(session: &Session, item: &Item, text: &str) -> Option<Question> 
     }
 
     let new_address = |device: &ProjectDevice| {
-        let address = device.address;
+        let address = device.address?;
         match item {
-            Item::Area(area) if device.area == *area => {
+            Item::Area(area) if address.area() == *area => {
                 Some(IndividualAddress::new(number, address.line(), address.device()))
             }
-            Item::Segment(at) if at.is_main() && (device.area, device.line) == (at.area, at.line) => {
+            Item::Segment(at) if at.is_main() && (address.area(), address.line()) == (at.area, at.line) => {
                 Some(IndividualAddress::new(at.area, number, address.device()))
             }
             _ => None,
@@ -88,7 +88,7 @@ pub fn question(session: &Session, item: &Item, text: &str) -> Option<Question> 
     };
 
     let mut devices: Vec<&ProjectDevice> = session.editor().project().devices.values().collect();
-    devices.sort_by_key(|device| device.address.0);
+    by_address(&mut devices);
     let list: Vec<String> = devices
         .into_iter()
         .filter_map(|device| Some(format!("{} {} {}", device_node(device).label, icons::BECOMES, new_address(device)?)))

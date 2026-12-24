@@ -92,9 +92,6 @@ pub enum Error {
     #[error("the file does not have its product {0}")]
     ProductNotInFile(String),
 
-    #[error("line {0}.{1} has no free address left")]
-    LineFull(u8, u8),
-
     #[error(transparent)]
     EtsProject(#[from] EtsProjectError),
 

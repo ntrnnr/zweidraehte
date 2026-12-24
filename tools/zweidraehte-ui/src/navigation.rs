@@ -60,6 +60,8 @@ pub enum Item {
     Space(SpaceId),
     /// The devices that are in no space.
     NoSpace,
+    /// The devices that are on no line yet.
+    NoLine,
     /// The nets that no object is linked with.
     Unlinked,
     /// The devices that do not hold what the project says.

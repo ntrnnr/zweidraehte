@@ -33,10 +33,8 @@ pub enum ImportNote {
     OtherInstallation { name: String },
     /// `reason` is an English error text.
     DeviceSkipped { device: String, reason: String },
-    /// The device was on no line yet.
-    DeviceUnassigned { device: String },
-    /// The device had no address, or one that another device has.
-    AddressChosen { device: ProjectDeviceId, address: IndividualAddress },
+    /// Another device has the address too, and this one has none now.
+    AddressTaken { device: ProjectDeviceId, address: IndividualAddress },
     /// The project has no use for these: the device takes none, or fewer.
     AdditionalAddressesSkipped { device: ProjectDeviceId, addresses: Vec<IndividualAddress> },
     /// The file has a value for a parameter that cannot be kept.
@@ -100,9 +98,8 @@ impl fmt::Display for ImportNote {
             Self::NotRead { what, count } => write!(formatter, "{what}: not taken over ({count})"),
             Self::OtherInstallation { name } => write!(formatter, "the installation {name:?} is not taken over"),
             Self::DeviceSkipped { device, reason } => write!(formatter, "{device}: not taken over: {reason}"),
-            Self::DeviceUnassigned { device } => write!(formatter, "{device}: not taken over, it is on no line"),
-            Self::AddressChosen { device, address } => {
-                write!(formatter, "{device}: had no address of its own and has {address} now")
+            Self::AddressTaken { device, address } => {
+                write!(formatter, "{device}: has no address now, because another device has {address} too")
             }
             Self::AdditionalAddressesSkipped { device, addresses } => {
                 write!(formatter, "{device}: does not take the additional addresses {}", list(addresses))

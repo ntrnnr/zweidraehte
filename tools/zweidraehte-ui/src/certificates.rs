@@ -22,7 +22,7 @@ use zweidraehte_editor::keys::{EditableKey, ProjectCertificate};
 use zweidraehte_project::{AuthoredProject, ProjectDeviceId, format_serial, parse_fdsk};
 
 use crate::columns::Column;
-use crate::contents::{Content, Tab, individual_address_cell, name_or};
+use crate::contents::{Content, Tab, device_address_cell, device_label, name_or};
 use crate::dialog::{self, Choice, Heading, field};
 use crate::icons;
 use crate::language::texts;
@@ -61,7 +61,7 @@ pub fn tab(session: &Session) -> Option<Tab> {
             cells: vec![
                 Cell::icon(Some(icons::CERTIFICATE)),
                 Cell::text(serial),
-                device.map_or(Cell::text(""), |device| individual_address_cell(device.address)),
+                device.map_or(Cell::text(""), device_address_cell),
                 Cell::text(device.map_or(texts().no_device_yet, |device| name_or(&device.labels, device.id.as_str()))),
             ],
         }
@@ -100,7 +100,7 @@ pub fn name(project: &AuthoredProject, key: &EditableKey) -> String {
     let device = device_of(project, key).and_then(|id| project.devices.get(id));
 
     match (device, key) {
-        (Some(device), _) => format!("{} {}", device.address, name_or(&device.labels, device.id.as_str())),
+        (Some(device), _) => device_label(device),
         (None, EditableKey::Certificate(serial)) => format_serial(serial),
         (None, _) => String::new(),
     }

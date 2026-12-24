@@ -67,7 +67,7 @@ fn a_project_comes_back_as_the_same_one() {
     let exported = directory.path().join("exported.knxproj");
 
     let report = export_ets_project(&first, &exported, None, &converter_key()).expect("the project can be exported");
-    assert_eq!((report.devices, report.nets, report.spaces, report.links), (5, 2, 3, 3));
+    assert_eq!((report.devices, report.nets, report.spaces, report.links), (7, 2, 3, 4));
     assert_eq!(report.notes, []);
     check_signatures(&exported);
 
@@ -104,7 +104,13 @@ fn a_device_keeps_what_ets_knows_it_by() {
     assert_eq!(project.number, 1);
     assert_eq!(project.files["UserFiles/Plan.txt"], b"The plan");
 
-    let line = &project.installations[0].areas[0].lines[1];
+    let installation = &project.installations[0];
+    let line = &installation.areas[0].lines[1];
+    let without_address = line.segments[0].devices.iter().filter(|device| device.address.is_none());
+    assert_eq!(without_address.map(|device| device.id.as_str()).collect::<Vec<_>>(), ["DI-7", "DI-2"]);
+    let unassigned: Vec<_> =
+        installation.unassigned.iter().map(|device| (device.id.as_str(), device.address)).collect();
+    assert_eq!(unassigned, [("DI-6", None)]);
     let button = line.segments[0].devices.iter().find(|device| device.address == Some(2)).expect("it is at 1.1.2");
     assert_eq!(button.id, "DI-1");
     assert_eq!(button.loaded_tool_key, button.tool_key, "without it ETS tries the key of the factory");
@@ -164,7 +170,7 @@ fn a_hidden_object_keeps_its_links_in_ets() {
     // The status is in a module that the page now has none of, and ETS has no
     // name for it. The project keeps it.
     let status = ExportNote::ObjectInactive { device: button.clone(), object: "61".into() };
-    assert_eq!((report.notes, report.links), (vec![status], 0));
+    assert_eq!((report.notes, report.links), (vec![status], 1), "the link is that of the other push button");
 
     let again = ProjectStore::open(import(&exported, None, &directory, "again")).expect("the project opens");
     let button = &again.authored().devices[&button];

@@ -47,7 +47,7 @@ fn snapshot(project: &AuthoredProject) -> ProgrammingSnapshot {
     let mut state = MutableProjectState::new("house".into());
     let record = DeviceProgrammingRecord {
         individual_address_loaded: true,
-        individual_address: project.devices["hall_button"].address.as_bytes().first_chunk().copied(),
+        individual_address: project.devices["hall_button"].address.map(|address| address.0),
         ..DeviceProgrammingRecord::default()
     };
     state.programming.insert("hall_button".into(), record);

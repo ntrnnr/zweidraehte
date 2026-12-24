@@ -4,6 +4,7 @@ use zweidraehte_ets_files::archive::RawArchive;
 use zweidraehte_project::SegmentRef;
 
 use super::*;
+use crate::contents::device_label;
 
 const COUPLER_APPLICATION: &str = "M-00FA_A-2";
 
@@ -131,11 +132,7 @@ fn pick(harness: &mut Harness<'_, App>, field: &str, option: &str) {
 /// The devices of the project with their addresses and names.
 fn devices(harness: &mut Harness<'_, App>) -> Vec<String> {
     let project = harness.state_mut().editor_mut().project();
-    let mut devices: Vec<_> = project
-        .devices
-        .values()
-        .map(|device| format!("{} {}", device.address, device.labels.name.as_deref().unwrap_or(device.id.as_str())))
-        .collect();
+    let mut devices: Vec<_> = project.devices.values().map(device_label).collect();
     devices.sort();
 
     devices
@@ -322,7 +319,7 @@ fn a_segment_comes_with_its_coupler_and_takes_devices_of_its_medium() {
     wait(&mut harness);
     let project = harness.state_mut().editor_mut().project();
     let sensor = &project.devices[&ProjectDeviceId::new("radio_sensor").expect("literal is an identifier")];
-    assert_eq!((sensor.segment_ref(), sensor.address.to_string()), (terrace, "1.1.2".to_owned()));
+    assert_eq!((sensor.place, sensor.address), (Some(terrace), Some(IndividualAddress::new(1, 1, 2))));
 }
 
 #[test]
@@ -339,4 +336,50 @@ fn the_coupler_of_a_line_gets_the_address_that_couplers_have() {
         wait(&mut harness);
         assert!(devices(&mut harness).contains(&added.to_owned()), "{:?}", devices(&mut harness));
     }
+}
+
+#[test]
+fn a_device_waits_on_no_line_and_gets_its_address_on_one() {
+    let project = house(0);
+    let mut harness = stocked(&project);
+    select(&mut harness, "On no line");
+    press(&mut harness, "Add devices");
+    pick(&mut harness, "Product", "Dimmer");
+    confirm(&mut harness);
+    wait(&mut harness);
+    let dimmer = |harness: &mut Harness<'_, App>| {
+        let found = devices(harness).into_iter().find(|device| device.ends_with(" Dimmer"));
+        found.expect("the device is there")
+    };
+    assert_eq!(dimmer(&mut harness), "-.-.- Dimmer");
+
+    // Nothing on the bus can be done with it.
+    select(&mut harness, "-.-.- Dimmer");
+    press(&mut harness, &format!("{}  Program  {}", icons::PROGRAM_DEVICE, icons::COLLAPSE));
+    let entry = harness.get_by_label_contains("Program the changes");
+    assert!(entry.accesskit_node().is_disabled());
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    choose(&mut harness, "Line", "1.1 ground_floor (TP)");
+    assert_eq!(dimmer(&mut harness), "1.1.1 Dimmer");
+
+    // It can go without the address and stay on the line.
+    harness.get_by_role_and_label(Role::TextInput, "Address").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.key_press(Key::Backspace);
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert_eq!(dimmer(&mut harness), "1.1.- Dimmer");
+
+    enter_property(&mut harness, "Address", "1.1.7");
+    assert_eq!(dimmer(&mut harness), "1.1.7 Dimmer");
+    choose(&mut harness, "Line", "1.2 garden (TP)");
+    assert_eq!(dimmer(&mut harness), "1.2.7 Dimmer", "the number is free there too");
+
+    choose(&mut harness, "Line", "On no line");
+    assert_eq!(dimmer(&mut harness), "-.-.- Dimmer");
+    drag_and_drop(&mut harness, (Role::TreeItem, "-.-.- Dimmer"), (Role::TreeItem, "1.2 garden"));
+    assert_eq!(dimmer(&mut harness), "1.2.1 Dimmer");
 }

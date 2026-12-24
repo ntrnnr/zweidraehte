@@ -105,7 +105,6 @@ pub struct Texts {
     pub import_problem: &'static str,
     pub import_device: &'static str,
     pub import_key: &'static str,
-    pub import_unassigned: &'static str,
     pub import_inactive_link: &'static str,
     pub import_unknown_address: &'static str,
     pub import_parameter: &'static str,
@@ -215,6 +214,11 @@ pub struct Texts {
     pub group_addresses: &'static str,
     pub search_folders: &'static str,
     pub in_no_room: &'static str,
+    pub in_no_line: &'static str,
+    /// In place of an address that a device does not have.
+    pub no_address_yet: &'static str,
+    /// For the programming status of a device without an address.
+    pub cannot_be_loaded: &'static str,
     pub linked_with_nothing: &'static str,
     pub needs_programming: &'static str,
     pub keys_are_lost: &'static str,
@@ -380,7 +384,6 @@ pub struct Texts {
     pub search_product: &'static str,
     pub no_products: &'static str,
     pub no_couplers: &'static str,
-    pub no_line_yet: &'static str,
     pub reading_product: &'static str,
     pub may_not_couple: &'static str,
 
@@ -762,6 +765,8 @@ pub struct Texts {
     pub changed_serial: fn(&str) -> String,
     pub data_length: fn(usize) -> String,
     pub no_individual_address: fn(&str) -> String,
+    /// Says why the device that is named cannot be programmed.
+    pub has_no_address: fn(&str) -> String,
     pub no_group_address: fn(&str) -> String,
     pub unknown_group_address: fn(&str) -> String,
     pub no_date: fn(&str) -> String,

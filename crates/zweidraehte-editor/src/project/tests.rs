@@ -6,6 +6,7 @@ use std::fs;
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
     AuthoredProject, IpServiceSecurity, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority, ObjectTexts,
+    SegmentRef,
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
@@ -598,4 +599,39 @@ fn the_value_of_a_hidden_parameter_waits_for_it() {
 
     enter(&mut editor, LEVEL, 70);
     assert_eq!(state(&editor), (both, Vec::new(), delay(9)));
+}
+
+/// What a coupler passes on belongs to its address, so it comes and goes with
+/// that.
+#[test]
+fn the_coupler_of_a_line_can_leave_it_and_come_back() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("project.knx");
+    let source = PROJECT.replace(
+        "address 1.1.20 data_secure enabled object 0 { on lights }",
+        "address 1.1.0 routing filter data_secure enabled",
+    );
+    assert_ne!(source, PROJECT);
+    fs::write(&path, &source).expect("project is written");
+    let mut editor = ProjectEditor::open(path).expect("project opens");
+
+    let relay = id("relay");
+    let line = SegmentRef::main(1, 1);
+    let head = Some(IndividualAddress::new(1, 1, 0));
+    let before = editor.project().devices[&relay].clone();
+    let back = editor.placing(&relay, Some(line), head).expect("it has a policy already");
+
+    let away = editor.placing(&relay, None, None).expect("any device can leave its line");
+    editor.apply_topology(&away).expect("nothing holds it");
+    let device = &editor.project().devices[&relay];
+    assert_eq!((device.place, device.address, device.routing, device.medium), (None, None, None, None));
+
+    editor.apply_topology(&back).expect("its address is free");
+    let device = &editor.project().devices[&relay];
+    assert_eq!((device.place, device.address, device.routing), (before.place, before.address, before.routing));
+
+    // Any other address has no policy.
+    let along = editor.placing(&relay, Some(line), Some(IndividualAddress::new(1, 1, 5))).expect("no product is asked");
+    editor.apply_topology(&along).expect("the address is free");
+    assert_eq!(editor.project().devices[&relay].routing, None);
 }

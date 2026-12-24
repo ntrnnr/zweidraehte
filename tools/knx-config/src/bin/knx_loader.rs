@@ -13,7 +13,7 @@ use zweidraehte_commissioning::{
     ProjectProgramming, ProjectSetupRequirement, ProjectStatusCache, ProjectStatusInputs, ProjectStatusRequest,
     ProjectSynchronization, ProjectTask,
 };
-use zweidraehte_project::{KeyringExport, build_project_keyring};
+use zweidraehte_project::{KeyringExport, SegmentRef, build_project_keyring};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
@@ -1118,8 +1118,9 @@ fn run_add(
             package: ProjectPackageId::from_bytes(*leaf.selector.package.as_bytes()),
             catalog_item: leaf.selector.catalog_item_id.clone(),
         },
-        address,
-        medium: topology.medium,
+        place: Some(SegmentRef::main(address.area(), address.line())),
+        address: Some(address),
+        medium: Some(topology.medium),
         domain: topology.domain,
         ip_line: topology.ip_line,
         ip: topology.ip,

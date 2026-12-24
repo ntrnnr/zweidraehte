@@ -1142,7 +1142,7 @@ fn table_rows(part: &PlannedPart, table: &PlacedTable, names: &Names<'_>, shows_
                 }
                 RowContent::Peer { address, sequence } => {
                     let devices = &names.session.editor().project().devices;
-                    let sender = devices.values().find(|device| device.address == address);
+                    let sender = devices.values().find(|device| device.address == Some(address));
                     let name = sender.map(|device| name_or(&device.labels, device.id.as_str())).unwrap_or_default();
 
                     cells.push(Cell::numbered(u16::from_be_bytes(address.0), address.to_string()));
