@@ -9,13 +9,18 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use zweidraehte_client::FoundInterface;
 use zweidraehte_client::cli::SecurityArgs;
 use zweidraehte_commissioning::Error as ProjectError;
+use zweidraehte_commissioning::interface::{InterfaceKey, InterfaceKnowledge};
 use zweidraehte_project::ProjectDeviceId;
 
-use crate::interface::{Credentials, InterfaceSelection, SearchPlan, plan_here};
+use crate::interface::{
+    CredentialProblem, Credentials, EnteredCredentials, InterfaceError, InterfaceSelection, SearchPlan, confirmed,
+    plan_here, target_for,
+};
 use crate::operation::{Operation, OperationId, OperationState, WorkerPoll};
-use crate::worker::{Job, JobTarget, OperationRequest, Worker, WorkerOutcome, spawn};
+use crate::worker::{ChosenInterface, Job, JobTarget, OperationRequest, Worker, WorkerOutcome, spawn};
 use crate::{Error, ProjectEditor, Result, StatusInputs};
 
 mod catalog;
@@ -76,6 +81,9 @@ pub struct TakenOver {
 pub struct Session {
     editor: ProjectEditor,
     settings: SessionSettings,
+    knowledge: InterfaceKnowledge,
+    /// Interfaces that are confirmed only until the queue is through.
+    confirmed_for_now: Vec<InterfaceKey>,
     /// The finished ones, then the running one, then the queued ones.
     operations: Vec<Operation>,
     next_operation: u64,
@@ -88,9 +96,19 @@ pub struct Session {
 
 impl Session {
     pub fn new(editor: ProjectEditor, settings: SessionSettings) -> Self {
+        // Where the file cannot be read, the operator is asked once more, and
+        // hears of the file if the answer is to be kept.
+        let serials = confirmed::load(editor.path()).unwrap_or_default();
+        let knowledge = InterfaceKnowledge {
+            confirmed: serials.into_iter().map(InterfaceKey::Serial).collect(),
+            credentials: Vec::new(),
+        };
+
         Self {
             editor,
             settings,
+            knowledge,
+            confirmed_for_now: Vec::new(),
             operations: Vec::new(),
             next_operation: 0,
             planned: BTreeSet::new(),
@@ -141,7 +159,71 @@ impl Session {
 
     /// Where the passwords of secured interfaces come from.
     pub fn credentials(&self) -> Credentials<'_> {
-        Credentials { security: &self.settings.security, project_path: Some(self.editor.path()) }
+        Credentials {
+            security: &self.settings.security,
+            project_path: Some(self.editor.path()),
+            knowledge: &self.knowledge,
+        }
+    }
+
+    /// What the operator said about interfaces.
+    pub fn interface_knowledge(&self) -> &InterfaceKnowledge {
+        &self.knowledge
+    }
+
+    /// Get into `interface` with `entered` for as long as the session lives.
+    /// They are not stored.
+    pub fn enter_credentials(
+        &mut self,
+        interface: &FoundInterface,
+        entered: &EnteredCredentials,
+    ) -> std::result::Result<(), CredentialProblem> {
+        let credentials = entered.check()?;
+        if let Some(key) = InterfaceKey::of(interface) {
+            self.knowledge.set_credentials(key, credentials);
+        }
+
+        Ok(())
+    }
+
+    /// Whether [`Self::choose_interface`] can remember `interface`: it has a
+    /// serial number, which no other one has.
+    pub fn can_remember(interface: &FoundInterface) -> bool {
+        interface.serial_number.is_some()
+    }
+
+    /// Answer the running operation, which asks for an interface.
+    ///
+    /// The interface counts as one of this installation until the queue is
+    /// through, so that the operations in it do not ask again. If it `is_kept`
+    /// it counts as one from now on. An interface that needs credentials
+    /// nobody has is refused, and the operation goes on waiting.
+    pub fn choose_interface(
+        &mut self,
+        interface: &FoundInterface,
+        is_kept: bool,
+    ) -> std::result::Result<(), InterfaceError> {
+        target_for(interface, self.credentials())?;
+
+        if let Some(key) = InterfaceKey::of(interface)
+            && !self.knowledge.is_confirmed(key)
+        {
+            match key {
+                InterfaceKey::Serial(serial) if is_kept => {
+                    confirmed::add(self.editor.path(), serial).map_err(InterfaceError::NotRemembered)?;
+                }
+                _ => self.confirmed_for_now.push(key),
+            }
+            self.knowledge.confirmed.push(key);
+        }
+
+        let chosen = ChosenInterface { found: interface.clone(), knowledge: self.knowledge.clone() };
+        if let Some(operation) = self.running_mut() {
+            // One that does not ask has gone on in the meantime.
+            let _ = operation.use_interface(chosen);
+        }
+
+        Ok(())
     }
 
     /// The networks a search for interfaces asks now.
@@ -254,7 +336,9 @@ impl Session {
     fn start(&mut self, index: usize) {
         let target = match &self.settings.interface {
             InterfaceSelection::Fixed(target) => JobTarget::Fixed(target.clone()),
-            InterfaceSelection::Automatic => JobTarget::Automatic { networks: self.search_plan().addresses },
+            InterfaceSelection::Automatic => {
+                JobTarget::Automatic { networks: self.search_plan().addresses, knowledge: self.knowledge.clone() }
+            }
         };
 
         let worker = (self.start_worker)(Job {
@@ -293,6 +377,11 @@ impl Session {
 
         self.complete(outcome);
         self.start_next();
+
+        if self.running().is_none() {
+            let passing = std::mem::take(&mut self.confirmed_for_now);
+            self.knowledge.confirmed.retain(|key| !passing.contains(key));
+        }
 
         // The save before the operation left no status, whether or not the
         // operation recorded anything. The next operation puts this off.

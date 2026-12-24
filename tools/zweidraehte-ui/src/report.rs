@@ -1,7 +1,9 @@
 //! What a long operation with a file of ETS shows: that it runs, and what it
 //! could not do.
 
-use eframe::egui::{Align, Frame, Label, Layout, Margin, Panel, RichText, ScrollArea, TextEdit, Ui, Widget, vec2};
+use eframe::egui::{
+    Align, Frame, Label, Layout, Margin, Panel, Response, RichText, ScrollArea, TextEdit, Ui, Widget, vec2,
+};
 
 use crate::dialog::{self, Choice, Heading, Reason};
 use crate::icons;
@@ -112,10 +114,12 @@ pub fn path_field(ui: &mut Ui, label: &str, path: &mut String, button: &str) -> 
     is_clicked
 }
 
-pub fn password_field(ui: &mut Ui, label: &str, password: &mut String, help: &str) {
+pub fn password_field(ui: &mut Ui, label: &str, password: &mut String, help: &str) -> Response {
     ui.add_space(4.0);
     let name = ui.label(strong(label)).id;
     let input = TextEdit::singleline(password).password(true).desired_width(f32::INFINITY);
-    input.margin(Margin::symmetric(8, 5)).ui(ui).labelled_by(name);
+    let input = input.margin(Margin::symmetric(8, 5)).ui(ui).labelled_by(name);
     ui.add(Label::new(RichText::new(help).weak()).wrap());
+
+    input
 }

@@ -1,0 +1,338 @@
+//! The interface that operations use, with made-up interfaces: nothing here
+//! searches a network.
+
+use std::net::{Ipv4Addr, SocketAddrV4};
+
+use zweidraehte_client::connector::{FoundInterface, InterfaceAccess, TunnelCount};
+use zweidraehte_client::{BusTarget, SecureTunnelTarget};
+use zweidraehte_commissioning::interface::{InterfaceKey, Refusal, RefusedInterface, UsableInterface};
+use zweidraehte_editor::interface::InterfaceSelection;
+use zweidraehte_editor::worker::{Answer, ChosenInterface, InterfaceRequest, ProgrammingOperation, WorkerMessage};
+
+use super::operations::{Bus, choose, program, window_on_bus};
+use super::*;
+
+const ACTUATOR_SERIAL: [u8; 6] = [0x00, 0x83, 0, 0, 0, 1];
+
+/// The house, whose actuator is a device with a known serial number.
+fn house_with_serial() -> Project {
+    let project = plain_house();
+    let source = fs::read_to_string(&project.path).expect("the project is there");
+    let source = source.replace("name \"Actuator\"", "name \"Actuator\" serial \"0083:00000001\"");
+    fs::write(&project.path, source).expect("the project can be written");
+
+    project
+}
+
+/// A server at 192.0.2.`last`, which offers tunnels.
+fn server(name: &str, last: u8) -> FoundInterface {
+    let mut found = FoundInterface::new(name, InterfaceAccess::Ip {
+        control: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, last), 3671),
+        tunnelling: true,
+        routing: None,
+        device_management: Some(2),
+        secured: Default::default(),
+    });
+    found.individual_address = Some(IndividualAddress::new(1, 1, last));
+    found.serial_number = Some([0x00, 0xC5, 0, 0, 0, last]);
+
+    found
+}
+
+fn own_server() -> FoundInterface {
+    let mut found = server("Own server", 100);
+    found.serial_number = Some(ACTUATOR_SERIAL);
+    found.tunnels = Some(TunnelCount::new(3, 4));
+
+    found
+}
+
+fn secured_server() -> FoundInterface {
+    let mut found = server("Secured server", 7);
+    if let InterfaceAccess::Ip { secured, .. } = &mut found.access {
+        secured.tunnelling = true;
+    }
+
+    found
+}
+
+/// A device that only gives access to itself.
+fn plain_device() -> FoundInterface {
+    let mut found = server("Weather station", 8);
+    if let InterfaceAccess::Ip { tunnelling, .. } = &mut found.access {
+        *tunnelling = false;
+    }
+
+    found
+}
+
+fn open_menu(harness: &mut Harness<'_, App>) {
+    harness.get_by_label_contains(icons::CONNECTION).click();
+    harness.run_steps(20);
+}
+
+fn click_interface(harness: &mut Harness<'_, App>, name: &str) {
+    harness.get_by_label_contains(name).click();
+    harness.run_steps(20);
+}
+
+fn type_into(harness: &mut Harness<'_, App>, field: &str, text: &str) {
+    harness.get_all_by_label(field).last().expect("the field is there").click();
+    harness.run_steps(5);
+    harness.event(egui::Event::Text(text.into()));
+    harness.run_steps(5);
+}
+
+fn selection<'a>(harness: &'a mut Harness<'_, App>) -> &'a InterfaceSelection {
+    &harness.state_mut().session_mut().settings().interface
+}
+
+/// A window whose operation asks for an interface, for these reasons.
+fn window_that_asks<'a>(project: &Project, bus: &Bus, refused: Vec<RefusedInterface>) -> Harness<'a, App> {
+    let mut harness = window_on_bus(project, bus);
+    click_row(&mut harness, "1.1.100 Actuator 0083:00000001", Modifiers::NONE);
+    choose(&mut harness, "Program the changes");
+    assert_eq!(bus.requests(), [program("actuator", ProgrammingOperation::Partial)]);
+
+    bus.say(WorkerMessage::InterfaceRequest(InterfaceRequest::fixture(refused)));
+    harness.run_steps(20);
+
+    harness
+}
+
+fn chosen_interface(answer: Option<Answer>) -> ChosenInterface {
+    match answer {
+        Some(Answer::Interface(chosen)) => *chosen,
+        other => panic!("an interface was chosen, not {other:?}"),
+    }
+}
+
+#[test]
+fn the_menu_lists_what_reaches_a_bus_and_the_rest_on_request() {
+    let project = house_with_serial();
+    let mut harness = window_after(Theme::Light, Some(&project), |app| {
+        app.interfaces_mut().take(vec![own_server(), server("Neighbour", 9), plain_device()]);
+    });
+
+    open_menu(&mut harness);
+    assert!(has_text(&harness, "3 of 4 tunnels free"));
+    assert!(has_text(&harness, "In this project: 1.1.100 Actuator"));
+    assert!(has_text(&harness, "Not known to the project"));
+    assert!(!has_text(&harness, "Weather station"));
+
+    harness.get_by_role_and_label(Role::CheckBox, "Show all KNX IP devices").click();
+    harness.run_steps(20);
+    let device = harness.get_by_label_contains("Weather station");
+    assert!(device.accesskit_node().is_disabled(), "it gives no access to a bus");
+
+    // The operator's own choice needs no confirmation.
+    click_interface(&mut harness, "Neighbour");
+    assert!(
+        matches!(selection(&mut harness), InterfaceSelection::Fixed(BusTarget::Ip(server)) if server.ip().octets()[3] == 9)
+    );
+}
+
+#[test]
+fn the_menu_says_what_the_automatic_choice_comes_to() {
+    let project = house_with_serial();
+    let mut harness = window_after(Theme::Light, Some(&project), |app| {
+        app.interfaces_mut().take(vec![server("Neighbour", 9)]);
+    });
+
+    click_row(&mut harness, "1.1.10 Kitchen button Kitchen", Modifiers::NONE);
+    open_menu(&mut harness);
+    assert!(has_text(&harness, "The operation will ask for one."));
+
+    harness.state_mut().interfaces_mut().take(vec![own_server(), server("Neighbour", 9)]);
+    harness.run_steps(20);
+    assert!(has_text(&harness, "For the selected devices: 1.1.100 Actuator, on the same line"));
+}
+
+#[test]
+fn a_secured_interface_is_opened_with_what_is_entered() {
+    let project = house_with_serial();
+    let mut harness = window_after(Theme::Light, Some(&project), |app| {
+        app.interfaces_mut().take(vec![secured_server()]);
+    });
+
+    open_menu(&mut harness);
+    click_interface(&mut harness, "Secured server");
+    assert!(has_text(&harness, "This interface takes only secure tunnels."));
+    assert!(harness.get_by_role_and_label(Role::Button, "Connect").accesskit_node().is_disabled());
+
+    type_into(&mut harness, "Password", "secret");
+    assert!(has_text(&harness, "Without the code there is no check"));
+    type_into(&mut harness, "Authentication code", "code");
+    assert!(!has_text(&harness, "Without the code there is no check"));
+
+    harness.get_by_role_and_label(Role::Button, "Connect").click();
+    harness.run_steps(20);
+
+    let InterfaceSelection::Fixed(BusTarget::IpSecureTunnel(tunnel)) = selection(&mut harness) else {
+        panic!("a secure tunnel is in use");
+    };
+    let SecureTunnelTarget { credentials, .. } = tunnel;
+    assert_eq!(credentials.user_id, 1);
+    assert!(credentials.device_authentication_code.is_some());
+
+    // They may have been wrong, so others can be entered.
+    open_menu(&mut harness);
+    harness.get_by_label_contains("Enter credentials").click();
+    harness.run_steps(20);
+    harness.event(egui::Event::Text("another".into()));
+    harness.run_steps(5);
+    harness.get_by_role_and_label(Role::Button, "Connect").click();
+    harness.run_steps(20);
+    assert!(matches!(
+        selection(&mut harness),
+        InterfaceSelection::Fixed(BusTarget::IpSecureTunnel(tunnel))
+            if tunnel.credentials.device_authentication_code.is_none()
+    ));
+}
+
+#[test]
+fn an_operation_asks_before_it_uses_an_interface_the_project_does_not_know() {
+    let (project, bus) = (house_with_serial(), Bus::default());
+    let actuator = ProjectDeviceId::new("actuator").expect("literal is an identifier");
+    let refused = vec![
+        RefusedInterface { found: server("Neighbour", 9), reason: Refusal::Unknown },
+        RefusedInterface { found: server("Replaced", 5), reason: Refusal::OtherSerial { device: actuator.clone() } },
+        RefusedInterface {
+            found: server("Moved", 6),
+            reason: Refusal::OtherAddress { device: actuator, reported: IndividualAddress::new(1, 1, 6) },
+        },
+        RefusedInterface { found: server("Busy", 4), reason: Refusal::Connection("no more connections".into()) },
+    ];
+    let mut harness = window_that_asks(&project, &bus, refused);
+
+    for reason in [
+        "Not known to the project",
+        "Has the address of 1.1.100 Actuator, but not its serial number",
+        "Is 1.1.100 Actuator, but has the address 1.1.6",
+        "No connection: no more connections",
+    ] {
+        assert!(has_text(&harness, reason), "{reason}");
+    }
+    assert!(harness.get_by_role_and_label(Role::Button, "Use").accesskit_node().is_disabled());
+
+    click_interface(&mut harness, "Neighbour");
+    assert_eq!(bus.answer(), None, "a click only selects");
+    harness.get_by_role_and_label(Role::Button, "Use").click();
+    harness.run_steps(20);
+
+    let chosen = chosen_interface(bus.answer());
+    assert_eq!(chosen.found, server("Neighbour", 9));
+    assert!(chosen.knowledge.is_confirmed(InterfaceKey::of(&chosen.found).expect("it has a serial number")));
+    assert!(!has_text(&harness, "Choose an interface"));
+    assert!(!project.path.with_file_name(".zweidraehte").join("interfaces.toml").exists(), "nobody asked to keep it");
+
+    // It says what it goes through from here on.
+    let interface = UsableInterface { found: chosen.found, device: None, couplers: Some(1), is_secured: false };
+    bus.say(WorkerMessage::Interface(Box::new(interface)));
+    harness.run_steps(20);
+    assert!(has_text(&harness, "Interface: 1.1.9 Neighbour, 1 coupler in between"));
+}
+
+#[test]
+fn an_interface_is_remembered_for_the_project_on_request() {
+    let (project, bus) = (house_with_serial(), Bus::default());
+    let refused = vec![RefusedInterface { found: server("New server", 9), reason: Refusal::Unknown }];
+    let mut harness = window_that_asks(&project, &bus, refused);
+
+    click_interface(&mut harness, "New server");
+    harness.get_by_role_and_label(Role::CheckBox, "This interface belongs to the project").click();
+    harness.run_steps(5);
+    harness.get_by_role_and_label(Role::Button, "Use").click();
+    harness.run_steps(20);
+    chosen_interface(bus.answer());
+
+    let kept = project.path.with_file_name(".zweidraehte").join("interfaces.toml");
+    assert!(kept.exists(), "the serial number is kept beside the project");
+
+    // Another window on the project knows it.
+    let mut again = window_after(Theme::Light, Some(&project), |app| {
+        app.interfaces_mut().take(vec![server("New server", 9)]);
+    });
+    open_menu(&mut again);
+    assert!(has_text(&again, "Confirmed for this project"));
+}
+
+#[test]
+fn an_operation_gets_the_credentials_of_the_interface_it_is_given() {
+    let (project, bus) = (house_with_serial(), Bus::default());
+    let refused = vec![RefusedInterface { found: secured_server(), reason: Refusal::Credentials("none".into()) }];
+    let mut harness = window_that_asks(&project, &bus, refused);
+    assert!(has_text(&harness, "Takes only secure tunnels, and the password is missing"));
+
+    click_interface(&mut harness, "Secured server");
+    harness.get_by_role_and_label(Role::Button, "Use").click();
+    harness.run_steps(20);
+    assert_eq!(bus.answer(), None, "it waits for the credentials");
+
+    // Back to the list, and there again.
+    harness.get_by_role_and_label(Role::Button, "Cancel").click();
+    harness.run_steps(20);
+    assert_eq!(bus.answer(), None);
+    harness.get_by_role_and_label(Role::Button, "Enter credentials").click();
+    harness.run_steps(20);
+    type_into(&mut harness, "Password", "secret");
+    harness.get_by_role_and_label(Role::Button, "Connect").click();
+    harness.run_steps(20);
+
+    let chosen = chosen_interface(bus.answer());
+    let key = InterfaceKey::of(&chosen.found).expect("it has a serial number");
+    assert_eq!(chosen.knowledge.credentials_of(key).map(|known| known.user_id), Some(1));
+}
+
+#[test]
+fn an_operation_without_any_interface_waits_for_one_or_is_cancelled() {
+    let (project, bus) = (house_with_serial(), Bus::default());
+    let mut harness = window_that_asks(&project, &bus, Vec::new());
+    assert!(has_text(&harness, "No interface to the bus was found."));
+
+    // One that answers while the question is open can be chosen.
+    harness.state_mut().interfaces_mut().take(vec![server("Late server", 9)]);
+    harness.run_steps(20);
+    assert!(has_text(&harness, "Late server"));
+
+    harness.get_by_role_and_label(Role::Button, "Cancel").click();
+    harness.run_steps(20);
+    assert_eq!(bus.answer(), Some(Answer::Cancel));
+    assert!(!has_text(&harness, "Choose an interface"));
+}
+
+/// The pictures of the menu and the dialogs, for a look at them.
+#[test]
+#[ignore = "needs a graphics adapter; run with --ignored"]
+fn the_interfaces_draw_in_both_themes() {
+    let Some(directory) = std::env::var_os("ZWEIDRAEHTE_UI_PICTURES").map(PathBuf::from) else { return };
+    let project = house_with_serial();
+
+    for (theme, name) in [(Theme::Light, "light"), (Theme::Dark, "dark")] {
+        let found = vec![own_server(), secured_server(), server("Neighbour", 9), plain_device()];
+        let mut harness = window_after(theme, Some(&project), |app| app.interfaces_mut().take(found));
+        click_row(&mut harness, "1.1.10 Kitchen button Kitchen", Modifiers::NONE);
+        let save = |harness: &mut Harness<'_, App>, what: &str| {
+            let picture = harness.render().expect("the adapter draws");
+            picture.save(directory.join(format!("{what}-{name}.png"))).expect("the directory can be written to");
+        };
+
+        open_menu(&mut harness);
+        harness.get_by_role_and_label(Role::CheckBox, "Show all KNX IP devices").click();
+        harness.run_steps(20);
+        save(&mut harness, "interfaces");
+        click_interface(&mut harness, "Secured server");
+        save(&mut harness, "credentials");
+    }
+
+    let bus = Bus::default();
+    let refused =
+        vec![RefusedInterface { found: server("Neighbour", 9), reason: Refusal::Unknown }, RefusedInterface {
+            found: secured_server(),
+            reason: Refusal::Credentials("none".into()),
+        }];
+    let mut harness = window_that_asks(&project, &bus, refused);
+    click_interface(&mut harness, "Secured server");
+    let picture = harness.render().expect("the adapter draws");
+    picture.save(directory.join("interface-question.png")).expect("the directory can be written to");
+}

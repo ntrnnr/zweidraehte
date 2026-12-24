@@ -1,61 +1,106 @@
-//! The connection selector: which interface the operations of a project use.
-
-use std::sync::mpsc::{Receiver, TryRecvError};
-use std::time::Duration;
+//! Which interface the operations of a project use: the selector in the
+//! toolbar, the question of an operation that found none it may use, and the
+//! credentials of an interface that takes only secure tunnels.
+//!
+//! ```text
+//! selector ──────────── an interface ──┬─────────────────> used from now on
+//!                                      └─ credentials ─┘
+//! operation ── asks ─── an interface ──┬─────────────────> used by the queue
+//!                                      └─ credentials ─┘
+//! ```
 
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
-use eframe::egui::{Button, PopupCloseBehavior, Ui, vec2};
-use zweidraehte_client::connector::FoundInterface;
-use zweidraehte_editor::Session;
-use zweidraehte_editor::interface::{
-    InterfaceSearch, InterfaceSelection, SearchPlan, interface_label, spawn_search, target_for, target_label,
+use eframe::egui::text::LayoutJob;
+use eframe::egui::{
+    Align, Button, Context, Label, Layout, PopupCloseBehavior, Response, RichText, ScrollArea, TextFormat, TextStyle,
+    Ui, vec2,
 };
+use zweidraehte_client::connector::{BusMedium, BusTarget, FoundInterface, InterfaceAccess};
+use zweidraehte_commissioning::interface::{InterfaceKey, Refusal, UsableInterface, project_device, rank_interfaces};
+use zweidraehte_editor::interface::{
+    CredentialProblem, EnteredCredentials, InterfaceError, InterfaceSearch, InterfaceSelection, InterfaceWatch,
+    ListedInterface, is_same_interface, reaches_a_bus, target_for, target_label,
+};
+use zweidraehte_editor::worker::InterfaceRequest;
+use zweidraehte_editor::{OperationId, Prompt, Session};
+use zweidraehte_project::ProjectDeviceId;
 
+use crate::dialog::{self, Choice, Heading, field};
 use crate::icons;
 use crate::language::texts;
+use crate::operations::label_of_device;
+use crate::report::password_field;
+use crate::theme::{Palette, strong};
 
-/// The interfaces the last search found. One list serves every open project;
+const MENU_WIDTH: f32 = 460.0;
+const DIALOG_WIDTH: f32 = 560.0;
+/// How high the list of interfaces gets before it scrolls.
+const LIST_HEIGHT: f32 = 320.0;
+
+/// The interfaces that are there now. One list serves every open project;
 /// which of them a project uses is part of its session.
 #[derive(Default)]
 pub struct Interfaces {
-    found: Vec<FoundInterface>,
-    /// What stands in the way of a search, or of the interface last chosen.
-    notes: Vec<String>,
-    search: Option<Receiver<InterfaceSearch>>,
+    watch: InterfaceWatch,
+    /// Whether the list is in sight, so that the search repeats sooner.
+    is_shown: bool,
+    /// Also list the KNX IP devices that give no access to a bus.
+    shows_all: bool,
+    /// What stands in the way of the interface chosen last in the menu.
+    problem: Option<String>,
+    /// The interface chosen in the menu, whose credentials are missing.
+    credentials: Option<CredentialForm>,
+    question: Option<Question>,
 }
 
-/// How often to look whether a running search is done.
-const SEARCH_POLL: Duration = Duration::from_millis(100);
+/// An operation that asks for an interface.
+struct Question {
+    operation: OperationId,
+    request: InterfaceRequest,
+    chosen: Option<FoundInterface>,
+    /// Whether the interface belongs to the project from now on.
+    is_kept: bool,
+    problem: Option<String>,
+    credentials: Option<CredentialForm>,
+}
 
-const MENU_WIDTH: f32 = 420.0;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Use,
+    EnterCredentials,
+    Cancel,
+}
 
 impl Interfaces {
-    fn start_search(&mut self, plan: SearchPlan) {
-        self.notes = plan.notes.clone();
-        self.search = Some(spawn_search(plan));
+    /// Search from now on. Nothing is searched before, so that a test asks no
+    /// network.
+    pub fn start(&mut self, context: &Context) {
+        let context = context.clone();
+        self.watch.start(move || context.request_repaint());
     }
 
-    /// Take the result of a search that is done.
-    pub fn poll(&mut self, ui: &Ui) {
-        let Some(search) = &self.search else { return };
-
-        match search.try_recv() {
-            Ok(InterfaceSearch { found, errors, .. }) => {
-                self.found = found;
-                self.notes.extend(errors);
-                self.search = None;
-            }
-            Err(TryRecvError::Empty) => ui.ctx().request_repaint_after(SEARCH_POLL),
-            Err(TryRecvError::Disconnected) => {
-                self.notes.push(texts().search_ended.into());
-                self.search = None;
-            }
-        }
+    /// Take the searches that are through.
+    pub fn poll(&mut self) {
+        // This is what the frame before has shown.
+        self.watch.set_shown(std::mem::take(&mut self.is_shown));
+        self.watch.poll();
     }
+
+    /// List `found` as if a search had found it.
+    #[cfg(test)]
+    pub fn take(&mut self, found: Vec<FoundInterface>) {
+        self.watch.take(InterfaceSearch { found, errors: Vec::new() });
+    }
+
+    // ================================================================================
+    // The selector
+    // ================================================================================
 
     /// The button that names the interface in use, with the others in its
-    /// menu. Nothing is sent to the network before the user asks to search.
-    pub fn show_selector(&mut self, ui: &mut Ui, session: &mut Session) {
+    /// menu. `devices` are the selected ones.
+    pub fn show_selector(&mut self, ui: &mut Ui, session: &mut Session, devices: &[ProjectDeviceId]) {
+        self.watch.set_networks(session.settings().networks.as_deref());
+
         let selection = match &session.settings().interface {
             InterfaceSelection::Automatic => texts().automatic.to_owned(),
             InterfaceSelection::Fixed(target) => target_label(target),
@@ -65,58 +110,517 @@ impl Interfaces {
         // when another one is chosen.
         let label = format!("{}  {selection}  {}", icons::CONNECTION, icons::COLLAPSE);
         let button = MenuButton::from_button(Button::new(label).min_size(vec2(180.0, 0.0)).truncate())
-            // The list that a search fills is in this menu.
+            // The checkbox for the other devices is in this menu.
             .config(MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside));
         let (response, _) = button.ui(ui, |ui| {
-            ui.set_min_width(MENU_WIDTH);
+            ui.set_width(MENU_WIDTH);
+            self.is_shown = true;
 
-            self.show_choices(ui, session);
+            self.show_choices(ui, session, devices);
         });
         response.on_hover_text(texts().interface_help);
     }
 
-    fn show_choices(&mut self, ui: &mut Ui, session: &mut Session) {
-        let is_automatic = matches!(session.settings().interface, InterfaceSelection::Automatic);
+    fn show_choices(&mut self, ui: &mut Ui, session: &mut Session, devices: &[ProjectDeviceId]) {
+        let palette = Palette::from_ui(ui);
 
-        let automatic = ui.selectable_label(is_automatic, texts().automatic);
+        let in_use = match &session.settings().interface {
+            InterfaceSelection::Automatic => None,
+            InterfaceSelection::Fixed(target) => Some(target.clone()),
+        };
+        let automatic = ui.selectable_label(in_use.is_none(), texts().automatic);
         if automatic.on_hover_text(texts().automatic_help).clicked() {
             session.settings_mut().interface = InterfaceSelection::Automatic;
+            self.problem = None;
             ui.close();
+        }
+        if let Some(outlook) = self.outlook(session, devices) {
+            ui.add(Label::new(RichText::new(outlook).small().color(palette.text_weak)).wrap());
         }
 
         ui.separator();
 
-        let mut chosen = None;
-        for interface in &self.found {
-            if ui.button(interface_label(interface)).clicked() {
-                chosen = Some(target_for(interface, session.credentials()));
-            }
-        }
-
-        match chosen {
-            Some(Ok(target)) => {
-                session.settings_mut().interface = InterfaceSelection::Fixed(target);
-                self.notes.clear();
+        let is_in_use = |found: &FoundInterface| in_use.as_ref().is_some_and(|target| leads_to(target, found));
+        if let Some(chosen) = self.show_list(ui, session, is_in_use, |_| None) {
+            self.choose(session, chosen);
+            // A problem is said in the menu.
+            if self.problem.is_none() {
                 ui.close();
             }
-            Some(Err(error)) => self.notes = vec![error.to_string()],
-            None => {}
         }
 
-        if self.search.is_some() {
+        // Whether credentials are right shows only when an operation uses
+        // them, so other ones can be entered for the interface in use.
+        let listed = self.watch.interfaces().iter().map(|listed| &listed.interface);
+        let secured = listed.filter(|found| takes_secure_tunnels(found)).find(|found| is_in_use(found)).cloned();
+        if let Some(secured) = secured
+            && ui.button(format!("{}  {}", icons::KEY, texts().enter_credentials)).clicked()
+        {
+            self.credentials = Some(CredentialForm::new(secured));
+            ui.close();
+        }
+
+        if let Some(problem) = &self.problem {
+            ui.add(Label::new(RichText::new(problem).color(palette.warning)).wrap());
+        }
+    }
+
+    /// What the automatic choice for `devices` comes to with the interfaces
+    /// that are there now. `None` where there is nothing to say about it.
+    fn outlook(&self, session: &Session, devices: &[ProjectDeviceId]) -> Option<String> {
+        if devices.is_empty() || !self.watch.has_searched() {
+            return None;
+        }
+
+        let project = session.editor().project();
+        let present = self.watch.interfaces().iter().filter(|listed| !listed.is_missing());
+        let found: Vec<_> = present.map(|listed| listed.interface.clone()).collect();
+        let ranking = rank_interfaces(project, devices, &found, session.interface_knowledge()).ok()?;
+
+        Some(match ranking.usable.first() {
+            Some(nearest) => (texts().automatic_uses)(&usable_label(session, nearest)),
+            None => texts().automatic_asks.to_owned(),
+        })
+    }
+
+    /// Use `chosen` for every operation from now on, or ask for what it takes
+    /// to get into it.
+    fn choose(&mut self, session: &mut Session, chosen: FoundInterface) {
+        self.problem = None;
+
+        match target_for(&chosen, session.credentials()) {
+            Ok(target) => session.settings_mut().interface = InterfaceSelection::Fixed(target),
+            Err(InterfaceError::SecureTunnel(_)) => self.credentials = Some(CredentialForm::new(chosen)),
+            Err(error) => self.problem = Some(describe_error(&error)),
+        }
+    }
+
+    // ================================================================================
+    // The list
+    // ================================================================================
+
+    /// The interfaces that are there, and the checkbox for the devices that
+    /// are none. Returns the one that was clicked. `reason` says why an
+    /// interface is not used without asking.
+    fn show_list(
+        &mut self,
+        ui: &mut Ui,
+        session: &Session,
+        is_selected: impl Fn(&FoundInterface) -> bool,
+        reason: impl Fn(&FoundInterface) -> Option<String>,
+    ) -> Option<FoundInterface> {
+        let palette = Palette::from_ui(ui);
+        let mut clicked = None;
+
+        let listed = self.watch.interfaces().iter();
+        let listed: Vec<_> = listed.filter(|listed| self.shows_all || reaches_a_bus(&listed.interface)).collect();
+
+        ScrollArea::vertical().id_salt("found interfaces").max_height(LIST_HEIGHT).auto_shrink([false, true]).show(
+            ui,
+            |ui| {
+                ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
+                    for listed in &listed {
+                        let found = &listed.interface;
+                        let standing = reason(found).unwrap_or_else(|| standing(session, found));
+
+                        if show_row(ui, listed, is_selected(found), &standing).clicked() {
+                            clicked = Some(found.clone());
+                        }
+                    }
+                });
+            },
+        );
+
+        if !self.watch.has_searched() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.weak(texts().searching_interfaces);
             });
-        } else {
-            let label = if self.found.is_empty() { texts().search_interfaces } else { texts().search_again };
-            if ui.button(format!("{} {label}", icons::SEARCH)).clicked() {
-                self.start_search(session.search_plan());
-            }
+        } else if listed.is_empty() {
+            ui.weak(texts().no_interfaces);
+        }
+        for note in self.watch.notes() {
+            ui.add(Label::new(RichText::new(note).color(palette.warning)).wrap());
         }
 
-        for note in &self.notes {
-            ui.colored_label(ui.visuals().warn_fg_color, note);
+        ui.checkbox(&mut self.shows_all, texts().show_all_devices).on_hover_text(texts().show_all_devices_help);
+
+        clicked
+    }
+
+    // ================================================================================
+    // Dialogs
+    // ================================================================================
+
+    /// Show what has to be answered before anything else. Returns whether
+    /// there is something.
+    pub fn show_dialog(&mut self, ui: &Ui, session: &mut Session) -> bool {
+        self.follow_question(session);
+
+        if let Some(mut question) = self.question.take() {
+            if !self.show_question(ui, session, &mut question) {
+                self.question = Some(question);
+            }
+            return true;
         }
+
+        let Some(mut form) = self.credentials.take() else { return false };
+        match form.show(ui, session) {
+            Some(true) => self.choose(session, form.interface),
+            Some(false) => {}
+            None => self.credentials = Some(form),
+        }
+
+        true
+    }
+
+    /// Ask what the running operation asks now.
+    fn follow_question(&mut self, session: &Session) {
+        let asked = session.running().and_then(|operation| match operation.prompt() {
+            Some(Prompt::Interface(request)) => Some((operation.id(), request)),
+            _ => None,
+        });
+        let Some((operation, request)) = asked else {
+            self.question = None;
+            return;
+        };
+
+        let is_known = |question: &Question| question.operation == operation && question.request == *request;
+        if self.question.as_ref().is_some_and(is_known) {
+            return;
+        }
+
+        // The operation has searched on its own, and its reasons are about
+        // what it found.
+        self.watch.take(InterfaceSearch { found: request.found.clone(), errors: request.notes.clone() });
+        self.question = Some(Question {
+            operation,
+            request: request.clone(),
+            chosen: None,
+            is_kept: false,
+            problem: None,
+            credentials: None,
+        });
+    }
+
+    /// Returns whether the question is answered.
+    fn show_question(&mut self, ui: &Ui, session: &mut Session, question: &mut Question) -> bool {
+        self.is_shown = true;
+
+        // The credentials take the place of the list, and give it back.
+        if let Some(form) = &mut question.credentials {
+            return match form.show(ui, session) {
+                Some(true) => {
+                    question.credentials = None;
+                    question.answer(session)
+                }
+                Some(false) => {
+                    question.credentials = None;
+                    false
+                }
+                None => false,
+            };
+        }
+
+        let heading = Heading {
+            id: "interface question",
+            icon: icons::CONNECTION,
+            title: texts().choose_interface,
+            width: DIALOG_WIDTH,
+        };
+        let mut choices =
+            vec![Choice { text: texts().use_interface, answer: Answer::Use, is_enabled: question.chosen.is_some() }];
+        // Also where there are some already: they may be the wrong ones.
+        if question.chosen.as_ref().is_some_and(takes_secure_tunnels) {
+            choices.push(Choice::new(texts().enter_credentials, Answer::EnterCredentials));
+        }
+
+        let answer = dialog::show(ui, &heading, &choices, Answer::Cancel, |ui| {
+            let palette = Palette::from_ui(ui);
+            let device = session.running().and_then(|operation| operation.request().device());
+            if let Some(device) = device {
+                ui.label(strong(label_of_device(session.editor().project(), device)));
+            }
+
+            let intro = if question.request.refused.is_empty() {
+                texts().asks_without_interface
+            } else {
+                texts().asks_interface
+            };
+            ui.add(Label::new(intro).wrap());
+            ui.add_space(4.0);
+
+            let chosen = question.chosen.clone();
+            let is_selected = |found: &FoundInterface| chosen.as_ref().is_some_and(|it| is_same_interface(it, found));
+            let refused = &question.request.refused;
+            let reason = |found: &FoundInterface| {
+                let refused = refused.iter().find(|refused| is_same_interface(&refused.found, found));
+                refused.map(|refused| describe_refusal(session, &refused.reason))
+            };
+            if let Some(clicked) = self.show_list(ui, session, is_selected, reason) {
+                question.chosen = Some(clicked);
+                question.problem = None;
+            }
+
+            ui.separator();
+            let can_remember = question.chosen.as_ref().is_some_and(Session::can_remember);
+            ui.add_enabled_ui(can_remember, |ui| {
+                ui.checkbox(&mut question.is_kept, texts().remember_interface)
+                    .on_hover_text(texts().remember_interface_help)
+                    .on_disabled_hover_text(texts().cannot_remember_interface);
+            });
+
+            if let Some(problem) = &question.problem {
+                ui.add(Label::new(RichText::new(problem).color(palette.error)).wrap());
+            }
+        });
+
+        match answer {
+            Some(Answer::Use) => question.answer(session),
+            Some(Answer::EnterCredentials) => {
+                question.credentials = question.chosen.clone().map(CredentialForm::new);
+                false
+            }
+            Some(Answer::Cancel) => {
+                if let Some(operation) = session.running_mut() {
+                    // One that does not ask any more has gone on by itself.
+                    let _ = operation.decline();
+                }
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Question {
+    /// Go on with the interface chosen. Returns whether the operation does.
+    fn answer(&mut self, session: &mut Session) -> bool {
+        let Some(chosen) = &self.chosen else { return false };
+        let is_kept = self.is_kept && Session::can_remember(chosen);
+
+        match session.choose_interface(chosen, is_kept) {
+            Ok(()) => return true,
+            Err(InterfaceError::SecureTunnel(_)) => self.credentials = Some(CredentialForm::new(chosen.clone())),
+            Err(error) => self.problem = Some(describe_error(&error)),
+        }
+
+        false
+    }
+}
+
+// ================================================================================
+// Credentials
+// ================================================================================
+
+/// What gets into an interface that takes only secure tunnels.
+struct CredentialForm {
+    interface: FoundInterface,
+    entered: EnteredCredentials,
+    wants_focus: bool,
+}
+
+impl CredentialForm {
+    fn new(interface: FoundInterface) -> Self {
+        // The first user is there on every interface.
+        let entered = EnteredCredentials { user: "1".into(), ..EnteredCredentials::default() };
+
+        Self { interface, entered, wants_focus: true }
+    }
+
+    /// Returns whether to go on, once that is decided. The session has the
+    /// credentials by then.
+    fn show(&mut self, ui: &Ui, session: &mut Session) -> Option<bool> {
+        let checked = self.entered.check().map(|_| ());
+        let heading =
+            Heading { id: "credentials", icon: icons::KEY, title: texts().interface_credentials, width: dialog::WIDTH };
+        let choices = [Choice { text: texts().connect, answer: true, is_enabled: checked.is_ok() }];
+
+        let answer = dialog::show(ui, &heading, &choices, false, |ui| {
+            let palette = Palette::from_ui(ui);
+            ui.label(strong(name_of(&self.interface)));
+            ui.add(Label::new(texts().asks_credentials).wrap());
+            ui.add_space(4.0);
+
+            let problem = (checked == Err(CredentialProblem::User)).then_some(texts().no_tunnel_user);
+            field(ui, texts().tunnel_user, &mut self.entered.user, texts().tunnel_user_help, problem);
+            let password =
+                password_field(ui, texts().password, &mut self.entered.password, texts().tunnel_password_help);
+            if std::mem::take(&mut self.wants_focus) {
+                password.request_focus();
+            }
+            password_field(
+                ui,
+                texts().authentication_code,
+                &mut self.entered.authentication_code,
+                texts().authentication_code_help,
+            );
+
+            if self.entered.authentication_code.is_empty() {
+                ui.add_space(4.0);
+                let warning = RichText::new(texts().without_authentication_code).color(palette.warning);
+                ui.add(Label::new(warning).wrap());
+            }
+            ui.add_space(4.0);
+            ui.add(Label::new(texts().credentials_are_not_kept).wrap());
+        });
+
+        let answer = answer.or((checked.is_ok() && dialog::is_entered(ui)).then_some(true))?;
+        if answer && session.enter_credentials(&self.interface, &self.entered).is_err() {
+            // The field says what is wrong.
+            return None;
+        }
+
+        Some(answer)
+    }
+}
+
+// ================================================================================
+// Words
+// ================================================================================
+
+/// One interface: its name, how it is reached, and what the project knows of
+/// it.
+fn show_row(ui: &mut Ui, listed: &ListedInterface, is_selected: bool, standing: &str) -> Response {
+    let palette = Palette::from_ui(ui);
+    let found = &listed.interface;
+    let can_be_used = opens_a_bus(found);
+
+    let colour = if can_be_used { palette.text } else { palette.text_weak };
+    let name = TextFormat::simple(TextStyle::Body.resolve(ui.style()), colour);
+    let details = TextFormat::simple(TextStyle::Small.resolve(ui.style()), palette.text_weak);
+
+    let mut text = LayoutJob::default();
+    text.append(&name_of(found), 0.0, name);
+    text.append(&format!("\n{}", access_of(found)), 0.0, details.clone());
+    text.append(&format!("\n{standing}"), 0.0, details.clone());
+    if listed.is_missing() {
+        let missing = TextFormat { color: palette.warning, ..details };
+        text.append(&format!("\n{}", texts().does_not_answer_now), 0.0, missing);
+    }
+
+    let row = ui.add_enabled(can_be_used, Button::selectable(is_selected, text).wrap());
+    let why_not = if reaches_a_bus(found) { texts().only_routes } else { texts().no_bus_access_help };
+
+    row.on_disabled_hover_text(why_not)
+}
+
+/// Whether operations can use the interface as it is.
+///
+/// TODO: Routing takes an address of its own and, where it is secured, the
+/// backbone key. Until these can be entered, a router without tunnels is only
+/// listed.
+fn opens_a_bus(found: &FoundInterface) -> bool {
+    matches!(found.access, InterfaceAccess::Ip { tunnelling: true, .. } | InterfaceAccess::Usb { .. })
+}
+
+fn takes_secure_tunnels(found: &FoundInterface) -> bool {
+    matches!(found.access, InterfaceAccess::Ip { tunnelling: true, secured, .. } if secured.tunnelling)
+}
+
+/// Whether `target` is a tunnel through the interface found. A USB interface
+/// is not told from another one of its model.
+fn leads_to(target: &BusTarget, found: &FoundInterface) -> bool {
+    let InterfaceAccess::Ip { control, .. } = &found.access else { return false };
+
+    match target {
+        BusTarget::Ip(server) => server == control,
+        BusTarget::IpSecureTunnel(tunnel) => tunnel.server == *control,
+        _ => false,
+    }
+}
+
+fn name_of(found: &FoundInterface) -> String {
+    let name = if found.name.is_empty() { texts().unnamed_interface } else { found.name.as_str() };
+
+    match found.individual_address {
+        Some(address) => format!("{address} {name}"),
+        None => name.to_owned(),
+    }
+}
+
+/// Where the interface is and what it offers.
+fn access_of(found: &FoundInterface) -> String {
+    let mut parts = Vec::new();
+
+    match &found.access {
+        InterfaceAccess::Ip { control, tunnelling, routing, secured, .. } => {
+            let (offer, is_secured) = match (tunnelling, routing) {
+                (true, _) => ((texts().tunnels_at)(&control.to_string()), secured.tunnelling),
+                (false, Some(group)) => {
+                    ((texts().routes_on)(&control.to_string(), &group.to_string()), secured.routing)
+                }
+                (false, None) => ((texts().no_bus_access)(&control.to_string()), false),
+            };
+            parts.push(offer);
+            if is_secured {
+                parts.push(texts().secured_access.to_owned());
+            }
+        }
+        InterfaceAccess::Usb { vendor_id, product_id } => parts.push(format!("USB {vendor_id:04X}:{product_id:04X}")),
+        _ => {}
+    }
+
+    if let Some(medium) = found.medium {
+        let medium = match medium {
+            BusMedium::Tp1 => Some("TP"),
+            BusMedium::Pl110 => Some("PL"),
+            BusMedium::Rf => Some("RF"),
+            BusMedium::Ip => Some("IP"),
+            _ => None,
+        };
+        parts.extend(medium.map(str::to_owned));
+    }
+    if let Some(tunnels) = found.tunnels {
+        parts.push((texts().free_tunnels)(tunnels.free, tunnels.total));
+    }
+
+    parts.join(" · ")
+}
+
+/// What the project has to do with the interface.
+fn standing(session: &Session, found: &FoundInterface) -> String {
+    let project = session.editor().project();
+
+    if let Some(device) = project_device(project, found) {
+        return (texts().is_project_device)(&label_of_device(project, &device.id));
+    }
+
+    let is_confirmed = InterfaceKey::of(found).is_some_and(|key| session.interface_knowledge().is_confirmed(key));
+    if is_confirmed { texts().is_confirmed_interface } else { texts().is_unknown_interface }.to_owned()
+}
+
+/// The interface an operation has chosen, in one line.
+pub fn usable_label(session: &Session, interface: &UsableInterface) -> String {
+    let name = match &interface.device {
+        Some(device) => label_of_device(session.editor().project(), device),
+        None => name_of(&interface.found),
+    };
+
+    match interface.couplers {
+        Some(couplers) => format!("{name}, {}", (texts().couplers_between)(couplers)),
+        None => name,
+    }
+}
+
+fn describe_refusal(session: &Session, reason: &Refusal) -> String {
+    let name = |device: &ProjectDeviceId| label_of_device(session.editor().project(), device);
+
+    match reason {
+        Refusal::Unknown => texts().is_unknown_interface.to_owned(),
+        Refusal::OtherSerial { device } => (texts().has_other_serial)(&name(device)),
+        Refusal::OtherAddress { device, reported } => (texts().has_other_address)(&name(device), &reported.to_string()),
+        Refusal::Credentials(_) => texts().lacks_credentials.to_owned(),
+        Refusal::Connection(error) => (texts().cannot_connect)(error),
+        // One that was added since is said in the words of the library.
+        other => other.to_string(),
+    }
+}
+
+fn describe_error(error: &InterfaceError) -> String {
+    match error {
+        InterfaceError::RoutingOnly => texts().only_routes.to_owned(),
+        InterfaceError::NotRemembered(reason) => (texts().not_remembered)(reason),
+        other => other.to_string(),
     }
 }

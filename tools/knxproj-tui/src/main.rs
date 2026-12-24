@@ -383,6 +383,8 @@ fn run_tui(mut app: App) -> io::Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
+    app.operations_mut().watch_interfaces();
+
     // Main loop
     let result = run_app(&mut terminal, &mut app);
 
@@ -477,6 +479,37 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
     }
 }
 
+fn handle_interface_menu_key(app: &mut App, code: KeyCode) {
+    let form = app.operations_mut().interface_menu_mut().and_then(|menu| menu.credentials_mut());
+    if let Some(form) = form {
+        match code {
+            KeyCode::Esc => app.operations_mut().cancel_interface_menu(),
+            KeyCode::Enter => app.submit_credentials(),
+            KeyCode::Up | KeyCode::BackTab => form.move_field(-1),
+            KeyCode::Down | KeyCode::Tab => form.move_field(1),
+            KeyCode::Backspace => _ = form.text().pop(),
+            KeyCode::Char(character) => form.text().push(character),
+            _ => {}
+        }
+
+        return;
+    }
+
+    let answers_operation = app.operations().interface_menu().is_some_and(|menu| menu.answers_operation());
+    match code {
+        KeyCode::Char('n') if !answers_operation => app.open_network_dialog(),
+        KeyCode::Esc | KeyCode::Char('q') => app.operations_mut().cancel_interface_menu(),
+        KeyCode::Up => app.operations_mut().move_interface_selection(-1),
+        KeyCode::Down => app.operations_mut().move_interface_selection(1),
+        KeyCode::Char('r') => app.operations().interfaces().search_now(),
+        KeyCode::Char('a') => app.operations_mut().toggle_all_interfaces(),
+        KeyCode::Char('d') => app.confirm_interface_direct(),
+        KeyCode::Char('k') => app.confirm_interface_for_good(),
+        KeyCode::Enter => app.confirm_interface(),
+        _ => {}
+    }
+}
+
 fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
     let reload = code == KeyCode::Char('r') && modifiers.contains(KeyModifiers::CONTROL);
 
@@ -507,7 +540,19 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
     // procedure remains non-interactive, while a finished result may need
     // scrolling before it is dismissed.
     if app.operation().is_some() {
+        // The chooser is over the operation that asks for an interface.
+        if app.operations().interface_menu_active() {
+            handle_interface_menu_key(app, code);
+
+            return;
+        }
+
         match app.prompt() {
+            Some(Prompt::Interface(_)) => match code {
+                KeyCode::Enter | KeyCode::Char('i') => app.open_interface_menu(),
+                KeyCode::Esc | KeyCode::Char('q') => app.decline_prompt(),
+                _ => {}
+            },
             Some(Prompt::AccessKey { .. } | Prompt::Certificate { .. }) => match code {
                 KeyCode::Char(character) => app.prompt_input(character),
                 KeyCode::Backspace => app.prompt_backspace(),
@@ -670,16 +715,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
     }
 
     if app.operations().interface_menu_active() {
-        match code {
-            KeyCode::Char('n') => app.open_network_dialog(),
-            KeyCode::Esc | KeyCode::Char('q') => app.operations_mut().cancel_interface_menu(),
-            KeyCode::Up => app.operations_mut().move_interface_selection(-1),
-            KeyCode::Down => app.operations_mut().move_interface_selection(1),
-            KeyCode::Char('r') => app.refresh_interface_menu(),
-            KeyCode::Char('d') => app.confirm_interface_direct(),
-            KeyCode::Enter => app.confirm_interface(),
-            _ => {}
-        }
+        handle_interface_menu_key(app, code);
 
         return;
     }

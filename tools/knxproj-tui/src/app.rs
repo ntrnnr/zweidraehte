@@ -5,16 +5,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use zweidraehte_client::{BusTarget, IndividualAddress};
+use zweidraehte_client::{BusTarget, FoundInterface, IndividualAddress};
 use zweidraehte_editor::catalog::CatalogPlacement;
-use zweidraehte_editor::interface::{
-    InterfaceError, InterfaceSelection, SearchPlan, direct_target_for, spawn_search, target_for, target_label,
-};
+use zweidraehte_editor::interface::{InterfaceError, InterfaceSelection, direct_target_for, target_for, target_label};
 use zweidraehte_editor::status::StatusCalculation;
 use zweidraehte_editor::topology::TopologyAction;
 use zweidraehte_editor::worker::{DeviceTask, OperationRequest, ProgrammingOperation, ProgrammingScope, UnloadScope};
 use zweidraehte_editor::{
-    PreparedProduct, ProductEditor, ProductView, ProjectEditor, Session, StatusPoll, error_message,
+    PreparedProduct, ProductEditor, ProductView, ProjectEditor, Prompt, Session, StatusPoll, error_message,
 };
 use zweidraehte_ets_files::archive::{PackageCatalogIndex, PackageCatalogSelector};
 use zweidraehte_ets_files::runtime::model::ParameterValue;
@@ -38,7 +36,10 @@ pub use form::{
     ContentItem, FormView, NodeType, ParameterTable, ParameterTableCell, ParameterTableColumn, ParameterTableRow,
     TreeNode, WidgetType,
 };
-pub use operations::{InterfaceMenu, OperationPopup, OperationUi, ProgrammingDialog, ProgrammingTarget};
+
+pub use operations::{
+    CredentialForm, InterfaceMenu, OperationPopup, OperationUi, ProgrammingDialog, ProgrammingTarget,
+};
 #[cfg(feature = "images")]
 use pictures::Pictures;
 pub use topology::TopologyDeletion;
@@ -504,6 +505,7 @@ impl App {
         }
 
         let networks = app.navigation.tui_preferences.search_networks.clone();
+        app.operations.interfaces.set_networks(networks.as_deref());
         if let Some(session) = app.workspace.session_mut() {
             session.settings_mut().networks = networks;
         }
@@ -2620,27 +2622,21 @@ impl App {
         self.start_unload(scope);
     }
 
-    /// Open the chooser of the interface the bus is reached through and
-    /// start the search that fills it. Nothing is opened and nothing
-    /// reaches a bus: the search asks the local network which KNXnet/IP
-    /// servers are there and lists the machine's KNX USB interfaces.
+    /// Open the chooser of the interface the bus is reached through. Where an
+    /// operation asks for one, the choice is the answer.
     pub fn open_interface_menu(&mut self) {
-        if self.operation_running() {
+        let answers_operation = matches!(self.prompt(), Some(Prompt::Interface(_)));
+        if self.operation_running() && !answers_operation {
             return;
         }
 
-        let Some(session) = self.workspace.session() else {
+        if self.workspace.session().is_none() {
             self.navigation.status_message = Some("No project is open to choose an interface for".into());
 
             return;
-        };
-
-        let mut plan: SearchPlan = session.search_plan();
-        if plan.addresses.is_empty() && self.navigation.tui_preferences.search_networks.is_some() {
-            plan.notes.push("n chooses the networks".into());
         }
 
-        self.operations.set_interface_menu(InterfaceMenu::new(spawn_search(plan)));
+        self.operations.set_interface_menu(InterfaceMenu::new(answers_operation));
     }
 
     /// `n` in the chooser: the dialog of the networks to search.
@@ -2674,6 +2670,7 @@ impl App {
         let Some(dialog) = self.network_dialog.take() else { return };
 
         let networks = Some(dialog.chosen());
+        self.operations.interfaces.set_networks(networks.as_deref());
         self.navigation.tui_preferences.search_networks.clone_from(&networks);
 
         if let Some(session) = self.workspace.session_mut() {
@@ -2685,44 +2682,92 @@ impl App {
         if let Err(error) = self.persist_tui_preferences() {
             self.set_status_message(format!("Cannot save the networks to search: {error}"));
         }
-
-        if self.operations.interface_menu.as_ref().is_some_and(|menu| !menu.searching()) {
-            self.operations.interface_menu = None;
-        }
-
-        self.open_interface_menu();
-    }
-
-    /// Search again, keeping the chooser open.
-    pub fn refresh_interface_menu(&mut self) {
-        if self.operations.interface_menu.as_ref().is_some_and(|menu| !menu.searching()) {
-            self.operations.interface_menu = None;
-            self.open_interface_menu();
-        }
     }
 
     /// Take the highlighted interface as the one every later task reaches
-    /// the bus through. One that cannot be opened by what the search told
-    /// stays in the chooser with the reason.
+    /// the bus through, or as the answer to the operation that asks for one.
+    /// One that needs credentials nobody has asks for them; one that cannot
+    /// be opened at all stays in the chooser with the reason.
     pub fn confirm_interface(&mut self) {
-        if self.operations.interface_menu.as_ref().is_some_and(InterfaceMenu::automatic_highlighted) {
-            if let Some(session) = self.workspace.session_mut() {
-                session.settings_mut().interface = InterfaceSelection::Automatic;
+        let Some(menu) = &self.operations.interface_menu else { return };
+        let answers_operation = menu.answers_operation();
+
+        let Some(found) = self.operations.highlighted_interface().cloned() else {
+            if !answers_operation {
+                if let Some(session) = self.workspace.session_mut() {
+                    session.settings_mut().interface = InterfaceSelection::Automatic;
+                }
+
+                self.operations.cancel_interface_menu();
+                self.navigation.status_message = Some("Interface: automatic".into());
             }
 
-            self.operations.interface_menu = None;
-            self.navigation.status_message = Some("Interface: automatic".into());
-
-            return;
-        }
-
-        let Some(found) = self.operations.interface_menu.as_ref().and_then(|menu| menu.highlighted()).cloned() else {
             return;
         };
 
+        if answers_operation {
+            self.answer_with_interface(&found, false);
+            return;
+        }
+
         let Some(session) = self.workspace.session() else { return };
 
-        self.use_interface(target_for(&found, session.credentials()));
+        self.use_interface(&found, target_for(&found, session.credentials()));
+    }
+
+    /// Answer the running operation with the highlighted interface, and take
+    /// it as one of this installation from now on.
+    pub fn confirm_interface_for_good(&mut self) {
+        if self.operations.interface_menu.as_ref().is_some_and(InterfaceMenu::answers_operation)
+            && let Some(found) = self.operations.highlighted_interface().cloned()
+        {
+            if Session::can_remember(&found) {
+                self.answer_with_interface(&found, true);
+            } else {
+                self.set_status_message("This interface does not tell its serial number and cannot be remembered");
+            }
+        }
+    }
+
+    fn answer_with_interface(&mut self, found: &FoundInterface, is_kept: bool) {
+        let Some(session) = self.workspace.session_mut() else { return };
+
+        match session.choose_interface(found, is_kept) {
+            Ok(()) => self.operations.cancel_interface_menu(),
+            Err(error) => self.refuse_interface(found, &error),
+        }
+    }
+
+    /// Say why `found` cannot be opened, or ask for what is missing.
+    fn refuse_interface(&mut self, found: &FoundInterface, error: &InterfaceError) {
+        if let (InterfaceError::SecureTunnel(reason), Some(menu)) = (error, &mut self.operations.interface_menu) {
+            menu.credentials = Some(CredentialForm::new(found.clone(), reason.clone()));
+        } else {
+            self.set_status_message(error.to_string());
+        }
+    }
+
+    /// Use the interface with the credentials that were typed.
+    pub fn submit_credentials(&mut self) {
+        let Some(menu) = &mut self.operations.interface_menu else { return };
+        let Some(form) = &mut menu.credentials else { return };
+        let Some(session) = self.workspace.session_mut() else { return };
+
+        if let Err(problem) = session.enter_credentials(&form.interface, &form.entered) {
+            form.error = Some(problem.to_string());
+            return;
+        }
+
+        let found = form.interface.clone();
+        let answers_operation = menu.answers_operation();
+        menu.credentials = None;
+
+        if answers_operation {
+            self.answer_with_interface(&found, false);
+        } else {
+            let target = target_for(&found, session.credentials());
+            self.use_interface(&found, target);
+        }
     }
 
     /// Take the highlighted KNXnet/IP device itself as what every later task
@@ -2731,18 +2776,20 @@ impl App {
     /// Secured with the device's management password where the keyring
     /// holds one for its address.
     pub fn confirm_interface_direct(&mut self) {
-        let Some(found) = self.operations.interface_menu.as_ref().and_then(|menu| menu.highlighted()).cloned() else {
+        // An operation that asks is for devices behind an interface.
+        if self.operations.interface_menu.as_ref().is_none_or(InterfaceMenu::answers_operation) {
             return;
-        };
+        }
 
+        let Some(found) = self.operations.highlighted_interface().cloned() else { return };
         let Some(session) = self.workspace.session() else { return };
 
-        self.use_interface(direct_target_for(&found, session.credentials()));
+        self.use_interface(&found, direct_target_for(&found, session.credentials()));
     }
 
     /// Reach the bus through `target` from now on. An interface that cannot
     /// be opened leaves the chooser open, with the reason.
-    fn use_interface(&mut self, target: Result<BusTarget, InterfaceError>) {
+    fn use_interface(&mut self, found: &FoundInterface, target: Result<BusTarget, InterfaceError>) {
         let target = match target {
             Ok(target) => target,
             Err(error @ InterfaceError::RoutingOnly) => {
@@ -2751,14 +2798,14 @@ impl App {
                 return;
             }
             Err(error) => {
-                self.set_status_message(error.to_string());
+                self.refuse_interface(found, &error);
 
                 return;
             }
         };
 
         self.set_status_message(format!("Interface: {}", target_label(&target)));
-        self.operations.interface_menu = None;
+        self.operations.cancel_interface_menu();
 
         if let Some(session) = self.workspace.session_mut() {
             session.settings_mut().interface = InterfaceSelection::Fixed(target);
@@ -3125,11 +3172,14 @@ mod project_editor_tests {
     use std::sync::Arc;
     use std::sync::mpsc::{Sender, channel};
 
+    use std::net::{Ipv4Addr, SocketAddrV4};
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use zweidraehte_client::{InterfaceAccess, SecuredServices};
+    use zweidraehte_commissioning::interface::{Refusal, RefusedInterface};
     use zweidraehte_commissioning::{Error as ProjectError, ProgrammingSnapshot, ProjectStatusCache};
     use zweidraehte_editor::interface::InterfaceSearch;
     use zweidraehte_editor::status::{StatusMessage, StatusOutcome};
-    use zweidraehte_editor::worker::{Answer, LoadQuestion, Worker, WorkerMessage, WorkerOutcome};
+    use zweidraehte_editor::worker::{Answer, InterfaceRequest, LoadQuestion, Worker, WorkerMessage, WorkerOutcome};
     use zweidraehte_editor::{DeviceSettings, Operation, ProductDocument, Prompt, SessionSettings};
     use zweidraehte_ets_files::product::SelectedProduct;
     use zweidraehte_ets_files::runtime::parser::parse_application_program;
@@ -5185,178 +5235,138 @@ mod project_editor_tests {
         assert!(app.operation().expect("operation").read_parameters().is_none());
     }
 
-    #[test]
-    fn a_secured_tunnel_is_opened_with_its_password_or_not_at_all() {
-        use crate::app::InterfaceMenu;
-        use std::net::{Ipv4Addr, SocketAddrV4};
-        use zweidraehte_client::{FoundInterface, InterfaceAccess, SecuredServices};
-
-        let (_directory, mut app, _) = app_with_project();
-
-        let control = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
+    fn server(name: &str, last: u8, is_secured: bool) -> FoundInterface {
         let mut secured = SecuredServices::default();
-        secured.tunnelling = true;
-        let mut tunnel = FoundInterface::new("Secure line", InterfaceAccess::Ip {
-            control,
+        secured.tunnelling = is_secured;
+
+        FoundInterface::new(name, InterfaceAccess::Ip {
+            control: SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, last), 3671),
             tunnelling: true,
             routing: None,
-            device_management: None,
+            device_management: Some(2),
             secured,
-        });
-        tunnel.individual_address = Some(zweidraehte_client::IndividualAddress::new(1, 1, 0));
+        })
+    }
 
-        assert_eq!(
-            zweidraehte_editor::interface::interface_label(&tunnel),
-            "Secure line 1.1.0 — KNX/IP secure tunnel 192.168.1.20:3671"
-        );
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        app.operations.interface_menu = Some(InterfaceMenu::new(rx));
-        tx.send(InterfaceSearch { found: vec![tunnel], errors: Vec::new() }).expect("the chooser listens");
-        app.operations.poll_interface_search();
-        app.operations.move_interface_selection(1);
-
-        // The project holds no password for it, and a plain tunnel would go
-        // unanswered: it is not taken, and the reason is said.
-        app.confirm_interface();
-
-        assert!(app.operations.interface_menu_active());
-        assert_eq!(app.interface_in_use().as_deref(), Some("automatic"));
-
-        let message = app.navigation.status_message.clone().expect("a reason");
-
-        assert!(message.starts_with("This interface takes only secure tunnels: "), "{message}");
+    fn show_found(app: &mut App, found: Vec<FoundInterface>) {
+        app.operations.interfaces.take(InterfaceSearch { found, errors: Vec::new() });
     }
 
     #[test]
-    fn the_interface_chooser_takes_what_a_search_found_and_uses_the_chosen_one() {
-        use crate::app::InterfaceMenu;
-        use std::net::{Ipv4Addr, SocketAddrV4};
-        use zweidraehte_client::{BusTarget, FoundInterface, InterfaceAccess};
-
+    fn a_secured_tunnel_is_opened_with_the_credentials_that_are_entered() {
         let (_directory, mut app, _) = app_with_project();
+        show_found(&mut app, vec![server("Secure line", 20, true)]);
+        app.open_interface_menu();
+        app.operations.move_interface_selection(1);
 
+        // The project holds no password for it, and a plain tunnel would go
+        // unanswered: it asks, and nothing is chosen yet.
+        app.confirm_interface();
         assert_eq!(app.interface_in_use().as_deref(), Some("automatic"));
 
-        // The chooser is open with only automatic selection while the
-        // search runs; it can be chosen before the search ends.
-        let (_waiting, rx) = std::sync::mpsc::channel::<InterfaceSearch>();
+        let form = |app: &mut App, field: usize, text: &str| {
+            let menu = app.operations.interface_menu_mut().expect("the chooser is open");
+            let form = menu.credentials_mut().expect("it asks for credentials");
+            form.field = field;
+            text.clone_into(form.text());
+        };
+        form(&mut app, 0, "200");
+        form(&mut app, 1, "secret");
+        app.submit_credentials();
 
-        app.operations.interface_menu = Some(InterfaceMenu::new(rx));
+        let menu = app.operations.interface_menu().expect("the chooser is open");
+        let error = menu.credentials().and_then(|form| form.error.as_deref());
+        assert_eq!(error, Some("the user is a number from 1 to 127"));
 
-        assert!(app.operations.interface_search_active());
-        assert!(!app.operations.poll_interface_search());
-        assert!(app.operations.interface_menu().expect("open").automatic_highlighted());
-
-        app.confirm_interface();
+        form(&mut app, 0, "2");
+        app.submit_credentials();
 
         assert!(!app.operations.interface_menu_active());
-        assert_eq!(app.interface_in_use().as_deref(), Some("automatic"));
+        assert!(matches!(
+            &session(&mut app).settings().interface,
+            InterfaceSelection::Fixed(BusTarget::IpSecureTunnel(tunnel)) if tunnel.credentials.user_id == 2
+        ));
+    }
 
-        let (tx, rx) = std::sync::mpsc::channel();
+    #[test]
+    fn the_interface_chooser_lists_what_reaches_a_bus_and_uses_the_chosen_one() {
+        let (_directory, mut app, _) = app_with_project();
+        app.open_interface_menu();
+        app.confirm_interface();
+        assert!(!app.operations.interface_menu_active(), "automatic selection needs no search");
 
-        app.operations.interface_menu = Some(InterfaceMenu::new(rx));
-
-        // A router that only routes, then a tunnel.
-        let control = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
         let router = FoundInterface::new("Router", InterfaceAccess::Ip {
-            control,
+            control: SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 21), 3671),
             tunnelling: false,
             routing: Some(Ipv4Addr::new(224, 0, 23, 12)),
             device_management: None,
             secured: Default::default(),
         });
-        let tunnel = FoundInterface::new("Line 1", InterfaceAccess::Ip {
-            control,
-            tunnelling: true,
-            routing: None,
-            device_management: None,
-            secured: Default::default(),
-        });
-        tx.send(InterfaceSearch { found: vec![router, tunnel], errors: vec!["USB: no access".to_owned()] })
-            .expect("the chooser listens");
-
-        assert!(app.operations.poll_interface_search());
-        assert!(!app.operations.interface_search_active());
-
-        // What was taken once is not asked for again.
-        assert!(!app.operations.poll_interface_search());
-
-        let menu = app.operations.interface_menu().expect("the chooser is open");
-        assert_eq!((menu.found().len(), menu.errors().len(), menu.selected()), (2, 1, 0));
-
-        // An interface that cannot be opened by what the search told is
-        // not taken, and the chooser stays.
-        app.operations.move_interface_selection(1);
-        app.confirm_interface();
-
-        assert!(app.operations.interface_menu_active());
-        assert_eq!(app.interface_in_use().as_deref(), Some("automatic"));
-
-        // The selection stops at the ends of the list: automatic selection
-        // and the two interfaces.
-        app.operations.move_interface_selection(10);
-
-        assert_eq!(app.operations.interface_menu().expect("open").selected(), 2);
-
-        app.confirm_interface();
-
-        assert!(!app.operations.interface_menu_active());
-        assert_eq!(app.interface_in_use().as_deref(), Some("KNX/IP tunnel 192.168.1.20:3671"));
-        assert!(matches!(
-            &session(&mut app).settings().interface,
-            InterfaceSelection::Fixed(BusTarget::Ip(target)) if *target == control
-        ));
-
-        // The device itself is taken over device management only where it
-        // offers a version a load can run over; the tunnel offers none.
-        let (tx, rx) = std::sync::mpsc::channel();
-
-        app.operations.interface_menu = Some(InterfaceMenu::new(rx));
-
-        let managed = FoundInterface::new("Router", InterfaceAccess::Ip {
-            control,
-            tunnelling: true,
+        let display = FoundInterface::new("Display", InterfaceAccess::Ip {
+            control: SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 22), 3671),
+            tunnelling: false,
             routing: None,
             device_management: Some(2),
             secured: Default::default(),
         });
-        let tunnel = FoundInterface::new("Line 1", InterfaceAccess::Ip {
-            control,
-            tunnelling: true,
-            routing: None,
-            device_management: Some(1),
-            secured: Default::default(),
-        });
-        tx.send(InterfaceSearch { found: vec![tunnel, managed], errors: Vec::new() }).expect("the chooser listens");
+        let found = vec![display.clone(), router.clone(), server("Line 1", 20, false)];
+        show_found(&mut app, found.clone());
+        app.open_interface_menu();
 
-        assert!(app.operations.poll_interface_search());
+        let names = |app: &App| -> Vec<String> {
+            app.operations.listed_interfaces().map(|known| known.interface.name.clone()).collect()
+        };
+        assert_eq!(names(&app), ["Router", "Line 1"]);
 
+        // An interface that cannot be opened by what the search told is not
+        // taken, and the chooser stays.
         app.operations.move_interface_selection(1);
-        app.confirm_interface_direct();
+        app.confirm_interface();
+        assert!(app.operations.interface_menu_active());
+        assert_eq!(app.interface_in_use().as_deref(), Some("automatic"));
 
-        assert!(app.operations.interface_menu_active(), "version 1 carries no load");
+        // The highlighted one stays highlighted when the list changes, and the
+        // selection stops at the end.
+        app.operations.toggle_all_interfaces();
+        assert_eq!(names(&app), ["Display", "Router", "Line 1"]);
+        assert_eq!(app.operations.highlighted_interface(), Some(&router));
+        app.operations.move_interface_selection(10);
+        app.confirm_interface();
+        assert_eq!(app.interface_in_use().as_deref(), Some("KNX/IP tunnel 192.168.1.20:3671"));
 
+        // A device without a way to a bus can still be reached itself.
+        app.open_interface_menu();
+        app.operations.toggle_all_interfaces();
         app.operations.move_interface_selection(1);
+        assert_eq!(app.operations.highlighted_interface(), Some(&display));
         app.confirm_interface_direct();
+        assert_eq!(app.interface_in_use().as_deref(), Some("KNX/IP device management 192.168.1.22:3671"));
+    }
+
+    #[test]
+    fn an_operation_that_asks_for_an_interface_gets_the_chosen_one() {
+        let (_directory, mut app, _) = app_with_project();
+        let (tx, mut answers) = start_worker(&mut app, programming());
+        app.open_interface_menu();
+        assert!(!app.operations.interface_menu_active(), "nothing is chosen beside an operation");
+
+        let mut hall = server("Hall", 9, false);
+        hall.serial_number = Some([0x00, 0xC5, 0, 0, 0, 9]);
+        let request =
+            InterfaceRequest::fixture(vec![RefusedInterface { found: hall.clone(), reason: Refusal::Unknown }]);
+        tx.send(WorkerMessage::InterfaceRequest(request)).expect("the session listens");
+        app.poll_operation();
+
+        app.open_interface_menu();
+        assert_eq!(app.operations.highlighted_interface(), Some(&hall), "there is no automatic selection");
+        app.confirm_interface_direct();
+        assert!(app.operations.interface_menu_active());
+        app.confirm_interface_for_good();
 
         assert!(!app.operations.interface_menu_active());
-        assert_eq!(app.interface_in_use().as_deref(), Some("KNX/IP device management 192.168.1.20:3671"));
-
-        // A search whose worker died says so and does not search for ever.
-        let (tx, rx) = std::sync::mpsc::channel::<InterfaceSearch>();
-        drop(tx);
-        app.operations.interface_menu = Some(InterfaceMenu::new(rx));
-
-        assert!(app.operations.poll_interface_search());
-
-        let menu = app.operations.interface_menu().expect("the chooser is open");
-        assert!(menu.found().is_empty());
-        assert_eq!(menu.errors().len(), 1);
-
-        app.operations.cancel_interface_menu();
-
-        assert!(!app.operations.interface_menu_active());
+        assert!(matches!(answers.try_recv(), Ok(Answer::Interface(chosen)) if chosen.found == hall));
+        assert_eq!(app.interface_in_use().as_deref(), Some("automatic"), "the selection stays as it was");
+        assert_eq!(session(&mut app).interface_knowledge().confirmed.len(), 1);
     }
 
     #[test]

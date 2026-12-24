@@ -1,208 +1,250 @@
-//! Choosing the interface a project device is reached through.
+//! Choosing the interface project devices are reached through.
 //!
 //! A tool that is not told which interface to use picks one from what a
-//! KNXnet/IP search found. The project says where each of its interfaces
-//! sits in the topology and how its tunnelling is secured; the search
-//! says which of them answer, and where. Matched by serial number, the two
-//! give the interfaces the tool can open and the coupler path from each to
-//! the device to be reached.
+//! search found. The project says where each of its interfaces sits in the
+//! topology and how its tunnelling is secured; the search says which of them
+//! answer, and where.
 //!
-//! The rule, in order of preference:
+//! ```text
+//! found ──┬─ serial number of a project device ──┐
+//!         ├─ confirmed by the operator ──────────┼─> usable, nearest first
+//!         └─ anything else ──────────────────────┴─> refused, with the reason
+//! ```
 //!
-//! 1. The device itself, where it is one of the KNXnet/IP servers found:
-//!    a tunnel through it reaches its own management, as the management
-//!    user where its tunnelling is secured.
-//! 2. The project interface with the fewest couplers between it and the
-//!    device, tunnelled into securely where its tunnelling is secured.
-//! 3. A server the project does not know, plainly, and only where its own
-//!    individual address puts it on the device's line or a line above.
-//!    One that secures its tunnelling is passed over: nothing gives its
-//!    credentials.
+//! An installation next door uses the same addresses and may share the
+//! network, so an individual address proves nothing. Only a serial number of
+//! the project, or the operator's word, makes an interface usable. Whatever
+//! else was found is refused, and the reasons are for a front end to show
+//! when it asks the operator to choose.
+//!
+//! The usable ones are ordered by the couplers between them and the devices.
+//! A device that is an interface itself comes before others that are as near:
+//! a tunnel through it reaches its own management. Interfaces the project
+//! does not have come last, as their place is only what they say themselves.
 //!
 //! An interface's tunnelling is secured where the project secures it or
 //! where the server says so in its answer to the search. A server answers
 //! no plain tunnel to a secured service, so its own word wins over a
 //! project that has not caught up with it.
-//!
-//! A server found more than once (on several networks) is the same
-//! candidate; the first of its answers is taken.
-// TODO: KNX USB interfaces, which the search lists without saying where
-// they are connected.
+
+use std::net::SocketAddrV4;
 
 use thiserror::Error;
 use zweidraehte_client::security::Keyring;
-use zweidraehte_client::{BusTarget, FoundInterface, InterfaceAccess, SecureTunnelTarget};
-use zweidraehte_project::{AuthoredProject, IpServiceSecurity, ProjectDeviceId, SegmentRef};
+use zweidraehte_client::{
+    BusTarget, FoundInterface, IndividualAddress, InterfaceAccess, SecureCredentials, SecureTunnelTarget,
+};
+use zweidraehte_project::{AuthoredProject, IpServiceSecurity, ProjectDevice, ProjectDeviceId, SegmentRef};
 
-/// The interface chosen for a device, and how it is opened.
-#[derive(Debug, Clone)]
-pub struct InterfaceChoice {
-    pub target: BusTarget,
-    pub interface: ChosenInterface,
+/// What tells one interface from another between two searches.
+///
+/// Exhaustive by design: an interface without any of these could not be
+/// recognised again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InterfaceKey {
+    Serial([u8; 6]),
+    /// A server that does not tell its serial number.
+    Server(SocketAddrV4),
+    // TODO: Tells the model and not the interface, as USB search does.
+    Usb {
+        vendor_id: u16,
+        product_id: u16,
+    },
 }
 
-/// What the chosen interface is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChosenInterface {
-    /// A device of the project, reached at `server`.
-    Project { device: ProjectDeviceId, server: std::net::SocketAddrV4, secure: bool },
-    /// A KNXnet/IP server the project does not know, by the name it gives
-    /// itself.
-    Found { name: String, server: std::net::SocketAddrV4 },
-}
-
-impl std::fmt::Display for ChosenInterface {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Project { device, server, secure: true } => write!(formatter, "`{device}`, secure tunnel {server}"),
-            Self::Project { device, server, secure: false } => write!(formatter, "`{device}`, tunnel {server}"),
-            Self::Found { name, server } => write!(formatter, "{name}, tunnel {server}"),
+impl InterfaceKey {
+    /// The key of an interface a search found. `None` for a kind of access
+    /// that this crate does not know.
+    pub fn of(found: &FoundInterface) -> Option<Self> {
+        match (found.serial_number, &found.access) {
+            (Some(serial), _) => Some(Self::Serial(serial)),
+            (None, InterfaceAccess::Ip { control, .. }) => Some(Self::Server(*control)),
+            (None, InterfaceAccess::Usb { vendor_id, product_id }) => {
+                Some(Self::Usb { vendor_id: *vendor_id, product_id: *product_id })
+            }
+            _ => None,
         }
     }
 }
 
-/// Why no interface was chosen.
+/// What the operator said about interfaces, beyond what the project holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InterfaceKnowledge {
+    /// Interfaces that belong to this installation.
+    pub confirmed: Vec<InterfaceKey>,
+    /// How to authenticate to secured interfaces. They go before the keys of
+    /// the project, as they were entered because those did not do.
+    pub credentials: Vec<(InterfaceKey, SecureCredentials)>,
+}
+
+impl InterfaceKnowledge {
+    pub fn is_confirmed(&self, key: InterfaceKey) -> bool {
+        self.confirmed.contains(&key)
+    }
+
+    pub fn credentials_of(&self, key: InterfaceKey) -> Option<&SecureCredentials> {
+        self.credentials.iter().find(|(known, _)| *known == key).map(|(_, credentials)| credentials)
+    }
+
+    /// Take `credentials` in place of those entered before.
+    pub fn set_credentials(&mut self, key: InterfaceKey, credentials: SecureCredentials) {
+        self.credentials.retain(|(known, _)| *known != key);
+        self.credentials.push((key, credentials));
+    }
+}
+
+/// An interface that may be used without asking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsableInterface {
+    pub found: FoundInterface,
+    /// The project device it is. `None` for one the operator confirmed.
+    pub device: Option<ProjectDeviceId>,
+    /// The couplers between it and the devices, added up over all of them.
+    /// `None` where its place in the topology is not known.
+    pub couplers: Option<usize>,
+    /// Whether a tunnel to it has to be a secure one.
+    pub is_secured: bool,
+}
+
+/// An interface that was found and is not used without asking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedInterface {
+    pub found: FoundInterface,
+    pub reason: Refusal,
+}
+
+/// Why an interface is not used without asking.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
-pub enum InterfaceChoiceError {
+pub enum Refusal {
+    #[error("the project does not know it")]
+    Unknown,
+    /// It has the address of a project device and is not known to be it: the
+    /// device was replaced, or never loaded, or this is another installation.
+    #[error("it has the address of `{device}`, but not a serial number the project knows it by")]
+    OtherSerial { device: ProjectDeviceId },
+    /// It is a project device, but not where the project has it.
+    #[error("it is `{device}`, but reports the address {reported} and not that of the project")]
+    OtherAddress { device: ProjectDeviceId, reported: IndividualAddress },
+    #[error("it takes only secure tunnels, and its credentials are missing: {0}")]
+    Credentials(String),
+    #[error("it could not be connected to: {0}")]
+    Connection(String),
+}
+
+/// The interfaces found, sorted by whether they may be used.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InterfaceRanking {
+    /// The best one first.
+    pub usable: Vec<UsableInterface>,
+    pub refused: Vec<RefusedInterface>,
+}
+
+/// Why the interfaces for some devices cannot be ranked.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum InterfaceRankingError {
     #[error("the project has no device `{0}`")]
     UnknownDevice(ProjectDeviceId),
     #[error("`{0}` is on no line yet")]
     NoLine(ProjectDeviceId),
-    #[error("no interface found reaches `{0}`; choose one")]
-    NoInterface(ProjectDeviceId),
-    #[error("`{interface}` secures its tunnelling, but its credentials are missing: {reason}")]
-    Credentials { interface: ProjectDeviceId, reason: String },
-    #[error("the devices need different interfaces ({0}); program them one interface at a time")]
-    Mixed(String),
 }
 
-/// One KNXnet/IP server a tunnel can be opened to, and where it is.
-struct Candidate<'a> {
-    found: &'a FoundInterface,
-    server: std::net::SocketAddrV4,
-    /// The project device the server is, by its serial number.
-    device: Option<&'a ProjectDeviceId>,
-    segment: SegmentRef,
-}
-
-/// Choose the interface that reaches `device`, from what a search `found`.
-/// A secured tunnel takes its credentials from `keyring`: an ETS keyring,
-/// or the one the project's keys make.
-pub fn choose_interface(
+/// Sort the interfaces a search `found` by whether and how well they reach
+/// all of `devices`. Servers that offer no tunnel are left out.
+pub fn rank_interfaces(
     project: &AuthoredProject,
-    device: &ProjectDeviceId,
+    devices: &[ProjectDeviceId],
     found: &[FoundInterface],
-    keyring: Option<&Keyring>,
-) -> Result<InterfaceChoice, InterfaceChoiceError> {
-    let target = project.devices.get(device).ok_or_else(|| InterfaceChoiceError::UnknownDevice(device.clone()))?;
-    let destination = target.place.ok_or_else(|| InterfaceChoiceError::NoLine(device.clone()))?;
+    knowledge: &InterfaceKnowledge,
+) -> Result<InterfaceRanking, InterfaceRankingError> {
+    let destinations = devices
+        .iter()
+        .map(|id| {
+            let device = project.devices.get(id).ok_or_else(|| InterfaceRankingError::UnknownDevice(id.clone()))?;
 
-    // ========================================================================
-    // Candidates: the tunnelling servers found, placed in the topology
-    // ========================================================================
+            device.place.ok_or_else(|| InterfaceRankingError::NoLine(id.clone()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let couplers_from =
+        |place: SegmentRef| destinations.iter().map(|to| project.route(place, *to).len()).sum::<usize>();
 
-    let mut candidates: Vec<Candidate<'_>> = Vec::new();
+    let mut ranking = InterfaceRanking::default();
 
     for interface in found {
-        let InterfaceAccess::Ip { control, tunnelling: true, .. } = interface.access else { continue };
-
-        if candidates.iter().any(|candidate| candidate.server == control) {
+        // A server on two networks is found twice under two endpoints. Both
+        // stay, as only one of them may be reachable.
+        let is_listed = ranking.usable.iter().any(|known| known.found.access == interface.access)
+            || ranking.refused.iter().any(|known| known.found.access == interface.access);
+        if is_listed || matches!(interface.access, InterfaceAccess::Ip { tunnelling: false, .. }) {
             continue;
         }
 
-        // A project device is known by its serial number; its segment is
-        // the project's. Any other server is placed by the address it
-        // reports, on its line or the nearest line above that the project
-        // declares.
-        let project_device = interface
-            .serial_number
-            .and_then(|serial| project.devices.values().find(|device| device.active && device.serial == Some(serial)));
+        let device = project_device(project, interface);
+        let is_confirmed = InterfaceKey::of(interface).is_some_and(|key| knowledge.is_confirmed(key));
 
-        let segment = match project_device {
+        let refusal = match device {
+            _ if is_confirmed => None,
+            // A device that is to be loaded may well not have its address yet.
+            Some(device) if devices.contains(&device.id) => None,
+            Some(device) => match (interface.individual_address, device.address) {
+                (Some(reported), Some(address)) if reported != address => {
+                    Some(Refusal::OtherAddress { device: device.id.clone(), reported })
+                }
+                _ => None,
+            },
+            None => Some(match device_at(project, interface.individual_address) {
+                Some(device) => Refusal::OtherSerial { device: device.id.clone() },
+                None => Refusal::Unknown,
+            }),
+        };
+        if let Some(reason) = refusal {
+            ranking.refused.push(RefusedInterface { found: interface.clone(), reason });
+            continue;
+        }
+
+        let place = match device {
             Some(device) => device.place,
-            None if reports_secured_tunnelling(interface) => None,
             None => interface
                 .individual_address
                 .and_then(|address| project.segments_at(address).candidates.first().copied()),
         };
-        let Some(segment) = segment else { continue };
-
-        candidates.push(Candidate {
-            found: interface,
-            server: control,
-            device: project_device.map(|device| &device.id),
-            segment,
+        ranking.usable.push(UsableInterface {
+            found: interface.clone(),
+            device: device.map(|device| device.id.clone()),
+            couplers: place.map(couplers_from),
+            is_secured: reports_secured_tunnelling(interface) || device.is_some_and(is_tunnelling_secured),
         });
     }
 
-    // ========================================================================
-    // Ranking: the device itself, then project interfaces by couplers, then
-    // servers the project does not know
-    // ========================================================================
+    // The sort is stable, so of equal ones the first that answered wins.
+    ranking.usable.sort_by_key(|interface| {
+        let is_foreign = interface.device.is_none();
+        let is_target = interface.device.as_ref().is_some_and(|device| devices.contains(device));
 
-    let rank = |candidate: &Candidate<'_>| -> Option<(u8, usize)> {
-        match candidate.device {
-            Some(interface) if interface == device => Some((0, 0)),
-            Some(_) => Some((1, project.route(candidate.segment, destination).len())),
-            // A server the project does not know reaches the device only
-            // from the device's line or above it.
-            None if project.is_within(destination, candidate.segment) => {
-                Some((2, project.route(candidate.segment, destination).len()))
-            }
-            None => None,
-        }
-    };
+        (is_foreign, interface.couplers.unwrap_or(usize::MAX), !is_target)
+    });
 
-    let best = candidates
-        .iter()
-        .enumerate()
-        .filter_map(|(order, candidate)| rank(candidate).map(|rank| (rank, order, candidate)))
-        .min_by_key(|(rank, order, _)| (*rank, *order))
-        .map(|(_, _, candidate)| candidate)
-        .ok_or_else(|| InterfaceChoiceError::NoInterface(device.clone()))?;
+    Ok(ranking)
+}
 
-    // ========================================================================
-    // Opening: securely where the project secures the interface's tunnelling
-    // ========================================================================
+/// The project device a found interface is, by its serial number.
+pub fn project_device<'a>(project: &'a AuthoredProject, found: &FoundInterface) -> Option<&'a ProjectDevice> {
+    let serial = found.serial_number?;
 
-    let Some(interface) = best.device else {
-        return Ok(InterfaceChoice {
-            target: BusTarget::Ip(best.server),
-            interface: ChosenInterface::Found { name: best.found.name.clone(), server: best.server },
-        });
-    };
+    project.devices.values().find(|device| device.active && device.serial == Some(serial))
+}
 
-    let project_interface = &project.devices[interface];
-    let secure = reports_secured_tunnelling(best.found)
-        || project_interface
-            .ip
-            .as_ref()
-            .and_then(|ip| ip.security.as_ref())
-            .is_some_and(|security| security.tunnelling == IpServiceSecurity::Secure);
+fn device_at(project: &AuthoredProject, address: Option<IndividualAddress>) -> Option<&ProjectDevice> {
+    let address = address?;
 
-    let target = if secure {
-        // The interface's own address opens the tunnel as its management
-        // user, on whichever tunnelling address it gives.
-        let credentials = || InterfaceChoiceError::Credentials {
-            interface: interface.clone(),
-            reason: "no keyring, and the project holds no keys".into(),
-        };
-        let keyring = keyring.ok_or_else(credentials)?;
-        let refused = |reason| InterfaceChoiceError::Credentials { interface: interface.clone(), reason };
-        let address = project_interface.address.ok_or_else(|| refused("it has no address in the project".into()))?;
-        let tunnel = SecureTunnelTarget::from_keyring(best.server, keyring, address)
-            .map_err(|error| refused(error.to_string()))?;
+    project.devices.values().find(|device| device.active && device.address == Some(address))
+}
 
-        BusTarget::IpSecureTunnel(tunnel)
-    } else {
-        BusTarget::Ip(best.server)
-    };
+fn is_tunnelling_secured(device: &ProjectDevice) -> bool {
+    let security = device.ip.as_ref().and_then(|ip| ip.security.as_ref());
 
-    Ok(InterfaceChoice {
-        target,
-        interface: ChosenInterface::Project { device: interface.clone(), server: best.server, secure },
-    })
+    security.is_some_and(|security| security.tunnelling == IpServiceSecurity::Secure)
 }
 
 /// Whether the server says it takes tunnelling only secured.
@@ -210,30 +252,65 @@ fn reports_secured_tunnelling(interface: &FoundInterface) -> bool {
     matches!(interface.access, InterfaceAccess::Ip { secured, .. } if secured.tunnelling)
 }
 
-/// Choose one interface that reaches every one of `devices`. Devices that
-/// need different interfaces are refused, naming each choice.
-// TODO: run such a batch as one group per interface instead.
-pub fn choose_batch_interface(
-    project: &AuthoredProject,
-    devices: &[ProjectDeviceId],
-    found: &[FoundInterface],
-    keyring: Option<&Keyring>,
-) -> Result<InterfaceChoice, InterfaceChoiceError> {
-    let choices = devices
-        .iter()
-        .map(|device| choose_interface(project, device, found, keyring).map(|choice| (device, choice)))
-        .collect::<Result<Vec<_>, _>>()?;
+impl UsableInterface {
+    /// What opens a tunnel through the interface. A secured one takes its
+    /// credentials from what the operator entered, or else from `keyring`: an
+    /// ETS keyring, or the one the project's keys make.
+    pub fn target(
+        &self,
+        project: &AuthoredProject,
+        knowledge: &InterfaceKnowledge,
+        keyring: Option<&Keyring>,
+    ) -> Result<BusTarget, Refusal> {
+        let InterfaceAccess::Ip { control, .. } = self.found.access else {
+            return self.found.target().ok_or_else(|| Refusal::Connection("USB is not supported here".into()));
+        };
+        if !self.is_secured {
+            return Ok(BusTarget::Ip(control));
+        }
 
-    let Some((_, first)) = choices.first() else { return Err(InterfaceChoiceError::Mixed("no device".into())) };
+        if let Some(entered) = InterfaceKey::of(&self.found).and_then(|key| knowledge.credentials_of(key)) {
+            return Ok(BusTarget::IpSecureTunnel(SecureTunnelTarget::new(control, entered.clone())));
+        }
 
-    if choices.iter().all(|(_, choice)| choice.interface == first.interface) {
-        return Ok(first.clone());
+        // The interface's own address opens the tunnel as its management
+        // user, on whichever tunnelling address it gives. The keys are filed
+        // under the address the project has for it.
+        let missing = |reason: String| Refusal::Credentials(reason);
+        let keyring = keyring.ok_or_else(|| missing("no keyring, and the project holds no keys".into()))?;
+        let address = match &self.device {
+            Some(device) => project.devices.get(device).and_then(|device| device.address),
+            None => self.found.individual_address,
+        };
+        let address = address.ok_or_else(|| missing("its address is not known".into()))?;
+
+        SecureTunnelTarget::from_keyring(control, keyring, address)
+            .map(BusTarget::IpSecureTunnel)
+            .map_err(|error| missing(error.to_string()))
     }
+}
 
-    let named: Vec<_> =
-        choices.iter().map(|(device, choice)| format!("`{device}` through {}", choice.interface)).collect();
+/// The interface in one line: what it is, where, and how far from the devices.
+impl std::fmt::Display for UsableInterface {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.device {
+            Some(device) => write!(formatter, "`{device}`")?,
+            None => formatter.write_str(&self.found.name)?,
+        }
 
-    Err(InterfaceChoiceError::Mixed(named.join(", ")))
+        let secure = if self.is_secured { "secure " } else { "" };
+        match self.found.access {
+            InterfaceAccess::Ip { control, .. } => write!(formatter, ", {secure}tunnel {control}")?,
+            _ => formatter.write_str(", USB")?,
+        }
+
+        match self.couplers {
+            Some(0) => formatter.write_str(", no coupler between"),
+            Some(1) => formatter.write_str(", 1 coupler between"),
+            Some(couplers) => write!(formatter, ", {couplers} couplers between"),
+            None => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]

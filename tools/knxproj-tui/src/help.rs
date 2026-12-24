@@ -122,10 +122,12 @@ pub const KEY_GROUPS: &[KeyGroup] = &[
         title: "Interface chooser (i)",
         keys: &[
             ("↑ / ↓", "select an interface"),
-            ("r", "search again"),
+            ("a", "list KNX IP devices without access to a bus as well"),
+            ("r", "search now and not after the pause"),
             ("n", "choose the networks to search (Space toggles, Enter saves)"),
             ("Enter", "use it"),
             ("d", "connect to the KNX/IP device itself"),
+            ("k", "for an operation that asks: use it from now on"),
             ("Esc", "close"),
         ],
     },

@@ -3,19 +3,24 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::rc::Rc;
 use std::sync::mpsc::{Sender, channel};
 
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use zweidraehte_client::{FoundInterface, InterfaceAccess};
+use zweidraehte_commissioning::interface::InterfaceKey;
 use zweidraehte_commissioning::{ProjectBatchReport, ProjectDeviceReport, ProjectTask, ReadParameter};
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{KeyId, KeyKind, KeyMaterialSource, KeyScope, ProjectStore};
 
 use super::{OperationPoll, Session, SessionSettings, TakenOver};
 use crate::fixture::{bench, id, level, set_level};
+use crate::interface::{CredentialProblem, EnteredCredentials, InterfaceError};
 use crate::project::SerialUpdates;
 use crate::worker::{
-    Answer, DeviceTask, OperationRequest, ProgrammingOperation, ProgrammingScope, Worker, WorkerMessage, WorkerOutcome,
+    Answer, DeviceTask, InterfaceRequest, OperationRequest, ProgrammingOperation, ProgrammingScope, Worker,
+    WorkerMessage, WorkerOutcome,
 };
 use crate::{Error, Operation, OperationState, ProjectEditor, Prompt, PromptError};
 
@@ -290,4 +295,89 @@ fn keys_are_lost_where_the_saved_project_needs_some_and_there_is_no_store() {
         Session::new(ProjectEditor::open(session.editor().path()).expect("project opens"), SessionSettings::default());
     link_blinds(&mut session);
     assert!(!session.has_lost_keys().expect("the project can be read"));
+}
+
+// ================================================================================
+// Choosing an interface
+// ================================================================================
+
+fn found_server(serial: Option<[u8; 6]>, is_secured: bool) -> FoundInterface {
+    let mut access = InterfaceAccess::Ip {
+        control: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 9), 3671),
+        tunnelling: true,
+        routing: None,
+        device_management: None,
+        secured: Default::default(),
+    };
+    if let InterfaceAccess::Ip { secured, .. } = &mut access {
+        secured.tunnelling = is_secured;
+    }
+
+    let mut found = FoundInterface::new("Hall", access);
+    found.serial_number = serial;
+
+    found
+}
+
+/// Let the operation that was started last ask for an interface.
+fn ask_for_interface(session: &mut Session, bus: &Bus) {
+    let request = WorkerMessage::InterfaceRequest(InterfaceRequest::default());
+    bus.borrow().last().expect("an operation runs").messages.send(request).expect("the session listens");
+    session.poll_operations();
+    assert!(matches!(session.running().and_then(Operation::prompt), Some(Prompt::Interface(_))));
+}
+
+#[test]
+fn a_chosen_interface_is_confirmed_for_the_queue_or_from_then_on() {
+    let (_directory, mut session, bus) = session();
+    let hall = found_server(Some([0x00, 0xC5, 0, 0, 0, 9]), false);
+    let key = InterfaceKey::of(&hall).expect("it has a serial number");
+
+    session.enqueue(ask("button", DeviceTask::Info)).expect("project saves");
+    session.enqueue(ask("relay", DeviceTask::Info)).expect("the second one waits");
+    ask_for_interface(&mut session, &bus);
+    session.choose_interface(&hall, false).expect("it can be used");
+
+    let answer = bus.borrow_mut()[0].answers.try_recv();
+    assert!(matches!(answer, Ok(Answer::Interface(chosen)) if chosen.found == hall));
+
+    for index in 0..2 {
+        assert!(session.interface_knowledge().is_confirmed(key), "operation {index} does not ask again");
+        bus.borrow()[index].done(ProjectBatchReport::default());
+        session.poll_operations();
+    }
+    assert!(!session.interface_knowledge().is_confirmed(key), "the queue is through");
+
+    session.enqueue(ask("button", DeviceTask::Info)).expect("project saves");
+    ask_for_interface(&mut session, &bus);
+    session.choose_interface(&hall, true).expect("it can be used");
+    bus.borrow()[2].done(ProjectBatchReport::default());
+    session.poll_operations();
+    assert!(session.interface_knowledge().is_confirmed(key));
+
+    // The project says so to whoever opens it next.
+    let editor = ProjectEditor::open(session.editor().path()).expect("project opens");
+    assert!(Session::new(editor, SessionSettings::default()).interface_knowledge().is_confirmed(key));
+}
+
+#[test]
+fn a_secured_interface_is_chosen_once_its_credentials_were_entered() {
+    let (_directory, mut session, bus) = session();
+    let hall = found_server(None, true);
+    session.enqueue(ask("button", DeviceTask::Info)).expect("project saves");
+    ask_for_interface(&mut session, &bus);
+
+    let refused = session.choose_interface(&hall, false);
+    assert!(matches!(refused, Err(InterfaceError::SecureTunnel(_))), "{refused:?}");
+    assert!(session.running().and_then(Operation::prompt).is_some(), "it goes on waiting");
+
+    let mut entered = EnteredCredentials { user: "2".into(), ..EnteredCredentials::default() };
+    assert_eq!(session.enter_credentials(&hall, &entered), Err(CredentialProblem::Password));
+    entered.password = "secret".into();
+    session.enter_credentials(&hall, &entered).expect("they are complete");
+    session.choose_interface(&hall, false).expect("its credentials are known");
+
+    let Ok(Answer::Interface(chosen)) = bus.borrow_mut()[0].answers.try_recv() else { panic!("an interface") };
+    let key = InterfaceKey::of(&hall).expect("it has an endpoint");
+    assert_eq!(chosen.knowledge.credentials_of(key).map(|credentials| credentials.user_id), Some(2));
 }

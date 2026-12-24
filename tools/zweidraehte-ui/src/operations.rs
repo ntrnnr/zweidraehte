@@ -18,6 +18,7 @@ use zweidraehte_editor::{Operation, OperationId, OperationState, Prompt, PromptE
 use zweidraehte_project::{AuthoredProject, ProjectDeviceId, format_serial};
 use zweidraehte_proto::address::IndividualAddress;
 
+use crate::connection::usable_label;
 use crate::contents::{device_label, name_or};
 use crate::dialog::{self, Choice, Heading, Question, Reason, field};
 use crate::icons;
@@ -238,7 +239,7 @@ pub fn show_project_menu(ui: &mut Ui, project: &AuthoredProject, devices: &[Proj
 }
 
 /// Its address and its name, as the trees show it.
-fn label_of_device(project: &AuthoredProject, id: &ProjectDeviceId) -> String {
+pub fn label_of_device(project: &AuthoredProject, id: &ProjectDeviceId) -> String {
     match project.devices.get(id) {
         Some(device) => device_label(device),
         // It was deleted since.
@@ -500,6 +501,7 @@ impl OperationsView {
 
     fn show_progress(&mut self, ui: &mut Ui, session: &Session, operation: &Operation, deed: &mut Option<Deed>) {
         show_bar(ui, operation.percent());
+        show_interface(ui, session, operation);
 
         if let Some(prompt) = operation.prompt() {
             self.show_prompt(ui, session, prompt, operation.takes_serial_number(), deed);
@@ -519,6 +521,7 @@ impl OperationsView {
 
     fn show_result(&mut self, ui: &mut Ui, session: &Session, operation: &Operation, deed: &mut Option<Deed>) {
         let palette = Palette::from_ui(ui);
+        show_interface(ui, session, operation);
 
         match operation.result() {
             Some(Err(reason)) => _ = ui.add(Label::new(RichText::new(reason).color(palette.error)).wrap()),
@@ -596,6 +599,8 @@ impl OperationsView {
         let mut reply = None;
 
         match prompt {
+            // A dialog in front of the window asks this.
+            Prompt::Interface(_) => _ = ui.add(Label::new(texts().choose_interface).wrap()),
             Prompt::Assignment { interface, .. } => {
                 ui.label(strong(texts().press_button));
                 ui.add(Label::new(texts().goes_on_by_itself).wrap());
@@ -669,6 +674,14 @@ impl OperationsView {
         });
 
         reply
+    }
+}
+
+/// What an operation reaches the bus through, where it chose that itself.
+fn show_interface(ui: &mut Ui, session: &Session, operation: &Operation) {
+    if let Some(interface) = operation.interface() {
+        let text = (texts().goes_through)(&usable_label(session, interface));
+        ui.add(Label::new(RichText::new(text).weak()).wrap());
     }
 }
 

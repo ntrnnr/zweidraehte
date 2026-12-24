@@ -25,7 +25,7 @@ struct Started {
 
 /// Every operation that was started, in order. Nothing reaches a real bus.
 #[derive(Clone, Default)]
-struct Bus(Rc<RefCell<Vec<Started>>>);
+pub(super) struct Bus(Rc<RefCell<Vec<Started>>>);
 
 impl Bus {
     fn listen_to(&self, app: &mut App) {
@@ -40,12 +40,12 @@ impl Bus {
         });
     }
 
-    fn requests(&self) -> Vec<OperationRequest> {
+    pub(super) fn requests(&self) -> Vec<OperationRequest> {
         self.0.borrow().iter().map(|started| started.request.clone()).collect()
     }
 
     /// Say something from the operation that was started last.
-    fn say(&self, message: WorkerMessage) {
+    pub(super) fn say(&self, message: WorkerMessage) {
         let started = self.0.borrow();
         started.last().expect("an operation was started").messages.send(message).expect("the session listens");
     }
@@ -58,7 +58,7 @@ impl Bus {
         })));
     }
 
-    fn answer(&self) -> Option<Answer> {
+    pub(super) fn answer(&self) -> Option<Answer> {
         self.0.borrow_mut().last_mut().expect("an operation was started").answers.try_recv().ok()
     }
 }
@@ -67,7 +67,7 @@ fn id(name: &str) -> ProjectDeviceId {
     ProjectDeviceId::new(name).expect("literal is an identifier")
 }
 
-fn program(device: &str, operation: ProgrammingOperation) -> OperationRequest {
+pub(super) fn program(device: &str, operation: ProgrammingOperation) -> OperationRequest {
     OperationRequest::Program { operation, scope: ProgrammingScope::Device(id(device)), current_address: None }
 }
 
@@ -78,7 +78,7 @@ fn report_of(device: &str, task: ProjectTask) -> ProjectBatchReport {
     report
 }
 
-fn window_on_bus<'a>(project: &Project, bus: &Bus) -> Harness<'a, App> {
+pub(super) fn window_on_bus<'a>(project: &Project, bus: &Bus) -> Harness<'a, App> {
     window_after(Theme::Light, Some(project), |app| {
         open_dimmer(app);
         bus.listen_to(app);
@@ -86,7 +86,7 @@ fn window_on_bus<'a>(project: &Project, bus: &Bus) -> Harness<'a, App> {
 }
 
 /// Choose `entry` from the menu in the toolbar.
-fn choose(harness: &mut Harness<'_, App>, entry: &str) {
+pub(super) fn choose(harness: &mut Harness<'_, App>, entry: &str) {
     harness
         .get_by_role_and_label(Role::Button, &format!("{}  Program  {}", icons::PROGRAM_DEVICE, icons::COLLAPSE))
         .click();
@@ -353,21 +353,4 @@ fn the_queue_goes_on_behind_another_page_and_is_not_closed_unasked() {
     harness.get_by_role_and_label(Role::Button, "Close anyway").click();
     harness.run_steps(20);
     assert!(harness.query_by_role_and_label(Role::Tab, "house").is_none());
-}
-
-/// What was found is in the menu that the search was started from.
-#[test]
-fn the_menu_of_the_interfaces_stays_open_for_what_a_search_finds() {
-    let project = plain_house();
-    let mut harness = window_after(Theme::Light, Some(&project), |app| {
-        // A network that no computer has, so that a test asks nobody.
-        app.session_mut().settings_mut().networks = Some(vec!["no such network".into()]);
-    });
-
-    harness.get_by_label_contains(icons::CONNECTION).click();
-    harness.run();
-    harness.get_by_label_contains(texts().search_interfaces).click();
-    harness.run_steps(30);
-
-    assert!(has_text(&harness, "No chosen network is there to search"));
 }

@@ -1474,7 +1474,7 @@ impl Workspace {
         // A dialog has the keyboard to itself.
         if self.dialog.is_some() {
             self.show_dialog(ui);
-        } else {
+        } else if !interfaces.show_dialog(ui, &mut self.session) {
             self.handle_shortcuts(ui);
         }
         self.calculate_status(ui);
@@ -1541,7 +1541,8 @@ impl Workspace {
 
     fn show_toolbar(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) {
         ui.with_layout(Arrangement::right_to_left(Align::Center), |ui| {
-            interfaces.show_selector(ui, &mut self.session);
+            let devices = self.selected_devices();
+            interfaces.show_selector(ui, &mut self.session, &devices);
             self.show_split_menu(ui);
             ui.separator();
             self.show_edit_buttons(ui);
@@ -1638,9 +1639,14 @@ impl Workspace {
     }
 
     /// What to do with the selected devices, or with all of the project.
+    /// The devices that are programmed from the toolbar.
+    fn selected_devices(&self) -> Vec<ProjectDeviceId> {
+        devices_among(self.session.editor().project(), &self.panes[&self.focused].subjects())
+    }
+
     fn show_program_menu(&mut self, ui: &mut Ui) {
         let project = self.session.editor().project();
-        let devices = devices_among(project, &self.panes[&self.focused].subjects());
+        let devices = self.selected_devices();
 
         let label = format!("{}  {}  {}", icons::PROGRAM_DEVICE, texts().program, icons::COLLAPSE);
         let (_, shown) = MenuButton::from_button(Button::new(label))

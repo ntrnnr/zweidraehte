@@ -1,10 +1,10 @@
 //! The dialogs around the operations on the bus, and the popup that shows
 //! the one running. The session owns the operations themselves.
 
-use std::sync::mpsc::{Receiver, TryRecvError};
-
-use zweidraehte_client::FoundInterface;
-use zweidraehte_editor::interface::InterfaceSearch;
+use zweidraehte_client::{FoundInterface, InterfaceAccess};
+use zweidraehte_editor::interface::{
+    EnteredCredentials, InterfaceSearch, InterfaceWatch, ListedInterface, reaches_a_bus,
+};
 use zweidraehte_editor::worker::{DeviceTask, OperationRequest, ProgrammingOperation, UnloadScope};
 use zweidraehte_editor::{Operation, OperationId, OperationPoll, OperationState, Prompt, PromptError};
 
@@ -51,48 +51,72 @@ pub struct OperationPopup {
     pub error: Option<String>,
 }
 
-/// The chooser of the interface the bus is reached through: automatic
-/// selection, then what a search found, and which of it is highlighted.
-/// Row 0 is automatic selection; row `n` is the `n`th interface found.
+/// The chooser of the interface the bus is reached through. It has a row for
+/// automatic selection, unless a running operation asks for an interface, and
+/// one for each interface that was found.
+#[derive(Default)]
 pub struct InterfaceMenu {
-    /// `None` while the search runs.
-    search: Option<InterfaceSearch>,
-    selected: usize,
-    receiver: Receiver<InterfaceSearch>,
+    /// The choice is the answer to the running operation.
+    answers_operation: bool,
+    /// Devices are listed as well that give no access to a bus.
+    shows_all: bool,
+    /// `None` for automatic selection. The way to an interface and not its
+    /// place, as the list changes while it is open.
+    highlighted: Option<InterfaceAccess>,
+    pub(super) credentials: Option<CredentialForm>,
+}
+
+/// What gets into a secured interface, while it is typed.
+pub struct CredentialForm {
+    pub interface: FoundInterface,
+    pub entered: EnteredCredentials,
+    /// Which of [`Self::LABELS`] has the cursor.
+    pub field: usize,
+    pub error: Option<String>,
+}
+
+impl CredentialForm {
+    pub const LABELS: [&str; 3] = ["User (1 manages the interface)", "Password", "Authentication code (optional)"];
+
+    pub(super) fn new(interface: FoundInterface, reason: String) -> Self {
+        let entered = EnteredCredentials { user: "1".into(), ..EnteredCredentials::default() };
+
+        Self { interface, entered, field: 1, error: Some(reason) }
+    }
+
+    /// The text of the field with the cursor.
+    pub fn text(&mut self) -> &mut String {
+        match self.field {
+            0 => &mut self.entered.user,
+            1 => &mut self.entered.password,
+            _ => &mut self.entered.authentication_code,
+        }
+    }
+
+    pub fn move_field(&mut self, delta: isize) {
+        self.field = self.field.saturating_add_signed(delta).min(Self::LABELS.len() - 1);
+    }
 }
 
 impl InterfaceMenu {
-    pub(crate) fn new(receiver: Receiver<InterfaceSearch>) -> Self {
-        Self { search: None, selected: 0, receiver }
+    pub(super) fn new(answers_operation: bool) -> Self {
+        Self { answers_operation, ..Self::default() }
     }
 
-    /// Whether the search is still running.
-    pub fn searching(&self) -> bool {
-        self.search.is_none()
+    pub fn answers_operation(&self) -> bool {
+        self.answers_operation
     }
 
-    /// The interfaces found so far: none while the search runs.
-    pub fn found(&self) -> &[FoundInterface] {
-        self.search.as_ref().map_or(&[], |search| &search.found)
+    pub fn credentials(&self) -> Option<&CredentialForm> {
+        self.credentials.as_ref()
     }
 
-    /// What kept a search from running.
-    pub fn errors(&self) -> &[String] {
-        self.search.as_ref().map_or(&[], |search| &search.errors)
+    pub fn credentials_mut(&mut self) -> Option<&mut CredentialForm> {
+        self.credentials.as_mut()
     }
 
-    pub fn selected(&self) -> usize {
-        self.selected
-    }
-
-    /// Whether automatic selection is highlighted.
-    pub fn automatic_highlighted(&self) -> bool {
-        self.selected == 0
-    }
-
-    /// The highlighted interface, if an interface found is.
-    pub fn highlighted(&self) -> Option<&FoundInterface> {
-        self.found().get(self.selected.checked_sub(1)?)
+    fn lists(&self, interface: &FoundInterface) -> bool {
+        self.shows_all || reaches_a_bus(interface)
     }
 }
 
@@ -105,6 +129,7 @@ pub struct OperationUi {
     pub(super) device_task_menu: Option<DeviceTask>,
     /// The open interface chooser.
     pub(super) interface_menu: Option<InterfaceMenu>,
+    pub(super) interfaces: InterfaceWatch,
     popup: Option<OperationPopup>,
 }
 
@@ -167,61 +192,97 @@ impl OperationUi {
         self.device_task_menu = None;
     }
 
-    /// Open the chooser on a search that is under way.
     pub(crate) fn set_interface_menu(&mut self, menu: InterfaceMenu) {
         self.interface_menu = Some(menu);
+        self.interfaces.set_shown(true);
     }
 
     pub fn interface_menu(&self) -> Option<&InterfaceMenu> {
         self.interface_menu.as_ref()
     }
 
+    pub fn interface_menu_mut(&mut self) -> Option<&mut InterfaceMenu> {
+        self.interface_menu.as_mut()
+    }
+
     pub fn interface_menu_active(&self) -> bool {
         self.interface_menu.is_some()
     }
 
-    /// Whether an interface search is running, which the chooser shows by
-    /// a line that has to be drawn again when the search ends.
-    pub fn interface_search_active(&self) -> bool {
-        self.interface_menu.as_ref().is_some_and(InterfaceMenu::searching)
+    pub fn interfaces(&self) -> &InterfaceWatch {
+        &self.interfaces
     }
 
-    /// Take what the search sent, if it is through. Returns whether the
-    /// chooser changed.
+    #[cfg(test)]
+    pub(crate) fn interfaces_mut(&mut self) -> &mut InterfaceWatch {
+        &mut self.interfaces
+    }
+
+    /// Keep the list of interfaces up to date from now on.
+    pub fn watch_interfaces(&mut self) {
+        // The main loop looks for results by itself.
+        self.interfaces.start(|| {});
+    }
+
+    /// Take the searches that are through. Returns whether the chooser
+    /// changed.
     pub fn poll_interface_search(&mut self) -> bool {
-        let Some(menu) = &mut self.interface_menu else { return false };
+        self.interfaces.poll() && self.interface_menu.is_some()
+    }
 
-        if menu.search.is_some() {
-            return false;
-        }
+    /// The interfaces the chooser lists.
+    pub fn listed_interfaces(&self) -> impl Iterator<Item = &ListedInterface> + Clone {
+        let is_listed =
+            |known: &&ListedInterface| self.interface_menu.as_ref().is_some_and(|menu| menu.lists(&known.interface));
 
-        match menu.receiver.try_recv() {
-            Ok(search) => {
-                menu.search = Some(search);
-                true
-            }
-            Err(TryRecvError::Empty) => false,
-            // A search that died says so instead of searching for ever.
-            Err(TryRecvError::Disconnected) => {
-                menu.search = Some(InterfaceSearch {
-                    found: Vec::new(),
-                    errors: vec!["the search ended without an answer".to_owned()],
-                });
-                true
-            }
+        self.interfaces.interfaces().iter().filter(is_listed)
+    }
+
+    /// The highlighted interface; `None` for automatic selection.
+    pub fn highlighted_interface(&self) -> Option<&FoundInterface> {
+        let menu = self.interface_menu.as_ref()?;
+        let mut listed = self.listed_interfaces().map(|known| &known.interface);
+        let first = listed.clone().next();
+
+        match &menu.highlighted {
+            Some(access) => listed.find(|interface| interface.access == *access).or(first),
+            None if menu.answers_operation => first,
+            None => None,
         }
     }
 
     pub fn move_interface_selection(&mut self, delta: isize) {
-        let Some(menu) = &mut self.interface_menu else { return };
+        let highlighted = self.highlighted_interface().map(|interface| interface.access.clone());
+        let Some(menu) = &self.interface_menu else { return };
 
-        // Automatic selection, then each interface found.
-        let last = menu.found().len();
-        menu.selected = menu.selected.saturating_add_signed(delta).min(last);
+        let automatic = (!menu.answers_operation).then_some(None);
+        let listed = self.listed_interfaces().map(|known| Some(known.interface.access.clone()));
+        let rows: Vec<_> = automatic.into_iter().chain(listed).collect();
+        let current = rows.iter().position(|row| *row == highlighted).unwrap_or(0);
+        let next = current.saturating_add_signed(delta).min(rows.len().saturating_sub(1));
+
+        if let Some(menu) = &mut self.interface_menu {
+            menu.highlighted = rows.into_iter().nth(next).flatten();
+        }
     }
 
+    /// List devices as well that give no access to a bus, or no longer.
+    pub fn toggle_all_interfaces(&mut self) {
+        if let Some(menu) = &mut self.interface_menu {
+            menu.shows_all = !menu.shows_all;
+        }
+    }
+
+    /// Leave the credentials, or else the chooser.
     pub fn cancel_interface_menu(&mut self) {
+        if let Some(menu) = &mut self.interface_menu
+            && menu.credentials.take().is_some()
+        {
+            return;
+        }
+
         self.interface_menu = None;
+        self.interfaces.set_shown(false);
     }
 }
 
@@ -285,11 +346,19 @@ impl App {
             popup.spinner = popup.spinner.wrapping_add(1);
         }
 
+        let had_question = matches!(self.prompt(), Some(Prompt::Interface(_)));
         let Some(open) = self.workspace.open_project_mut() else { return };
 
         // The operation may have stored serial numbers in the project.
         if open.session.poll_operations() == OperationPoll::Finished {
             open.refresh_navigation();
+        }
+
+        // Its search is the newest there is. The chooser may be opened before
+        // the one in the background was through for the first time.
+        if !had_question && let Some(Prompt::Interface(request)) = self.prompt() {
+            let search = InterfaceSearch { found: request.found.clone(), errors: request.notes.clone() };
+            self.operations.interfaces.take(search);
         }
     }
 
@@ -323,7 +392,7 @@ impl App {
             Some(Prompt::Certificate { .. }) => {
                 (character.is_ascii_alphanumeric() || character == '-', CERTIFICATE_INPUT_LIMIT)
             }
-            Some(Prompt::Assignment { .. } | Prompt::Question { .. }) | None => return,
+            Some(Prompt::Assignment { .. } | Prompt::Question { .. } | Prompt::Interface(_)) | None => return,
         };
 
         if let Some(popup) = &mut self.operations.popup
@@ -349,7 +418,9 @@ impl App {
         self.answer(|operation| match operation.prompt() {
             Some(Prompt::AccessKey { .. }) => operation.enter_access_key(&input),
             Some(Prompt::Certificate { .. }) => operation.enter_certificate(&input),
-            Some(Prompt::Assignment { .. } | Prompt::Question { .. }) | None => Err(PromptError::NotAsked),
+            Some(Prompt::Assignment { .. } | Prompt::Question { .. } | Prompt::Interface(_)) | None => {
+                Err(PromptError::NotAsked)
+            }
         });
     }
 

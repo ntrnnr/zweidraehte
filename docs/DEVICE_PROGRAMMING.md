@@ -86,21 +86,45 @@ tunnelling address the interface gives.
 the USB interfaces plugged in; the TUI's interface chooser shows the same
 list, and `d` there connects to a KNX/IP device itself.
 
-The TUI started without a connection flag selects the interface itself,
-as does `automatic`, the first row of its chooser. When a task starts, it
-searches the chosen networks and matches the KNXnet/IP servers that answer
-to the project's devices by serial number. It then takes, in this order:
+The TUI and the desktop editor choose the interface themselves unless one was
+chosen by hand (in the TUI also by a connection flag). When a task starts, they
+search the chosen networks. An interface is used without asking only if one of
+these is so:
 
-1. the device to be reached, where it is one of them: a tunnel through it
-   reaches its own management;
-2. the project interface with the fewest couplers between it and the
-   device;
-3. a server the project does not know, plainly, and only where the address
-   it reports puts it on the device's line or a line above.
+- its serial number is that of a device of the project;
+- somebody confirmed that it belongs to this project.
 
-A project interface whose `ip_tunnelling` is `secure` is opened as its
-management user, with the credentials of the ETS keyring or the project.
-All devices of one task must be reached through the same interface.
+An individual address is no proof: an installation next door uses the same
+ones, and may be on the same network. Of several usable interfaces, those of
+the project come before confirmed ones, then the one with the fewest couplers
+between it and all devices of the task, then a device of the task itself. The
+connection is tried before the first device is touched. Where it fails, because
+all tunnels are in use for example, the next interface is tried.
+
+Where none is left, the operator is asked, with the list of the interfaces and
+the reason for each one:
+
+| Reason | What it means |
+| --- | --- |
+| Not known | No device of the project has its serial number |
+| Other serial number | It has the address of a project device, but not a serial number the project knows it by: a replaced device, one that was never loaded, or another installation |
+| Other address | It is a project device, but has another address than in the project. This is no reason against a device that the task itself loads |
+| Credentials | It takes only secure tunnels, and nothing holds a password for it |
+| No connection | It did not answer, or has no free tunnel |
+
+An interface chosen this way is used until the queue of operations is empty.
+On request it is kept in `.zweidraehte/interfaces.toml` by its serial number,
+and not asked about again. After such a choice no other interface is tried in
+its place.
+
+An interface is opened over a secure tunnel where the project has
+`ip_tunnelling` `secure` for it, or where it says itself that it takes no
+other. The credentials are those entered for it, or else those of the ETS
+keyring or of the project for its management user. Entered are the user ID, the
+password and the authentication code of the device. Without the code, nothing
+checks that the interface is the right one. What was entered is forgotten with
+the project closed, and never stored. All devices of one task are reached
+through the same interface.
 
 The interface the tool sends through is a device too. Through a USB
 interface whose programming mode can be read, the programming-mode search
@@ -143,6 +167,7 @@ bench/
     ├── images/
     │   └── <device>/
     │       └── object-3.hex     # what the last download left, per memory area
+    ├── interfaces.toml          # interfaces confirmed for this project, if any
     ├── snapshot.json
     ├── journal.jsonl
     └── project.lock
@@ -1738,9 +1763,15 @@ hard to read otherwise. Icons keep their colours, which say what they stand
 for. The settings, the window size and the projects last opened are kept
 between runs.
 
-The selector in the toolbar names the interface that operations will use. It
-searches the network when asked to, and when an operation starts while it is on
-"Automatic". That takes only an interface that is in the project.
+The selector in the toolbar names the interface that operations will use. The
+editor searches for interfaces all the time, more often while the list is open.
+One that does not answer any more stays in the list for a minute. The list
+holds what gives access to a bus, and on request every KNX IP device. Each entry
+says whether the project knows it, how many of its tunnels are free, and whether
+it takes only secure tunnels; such an entry asks for credentials where there are
+none. Below "Automatic" is which interface that would take for the selected
+devices. Where it finds none that may be used without asking, a dialog asks for
+one and says why.
 
 "Program" in the toolbar and in the menu of a device row works on the selected
 devices: address and application, only the changes, the application, the
@@ -1917,8 +1948,10 @@ way is reached again only by its FDSK after a factory reset. A device added at
 address 0 starts with `routing filter`.
 
 The connection comes from the command line's target flags, or from the
-interface chooser that `i` opens: it searches the network for KNXnet/IP
-servers and lists the USB interfaces plugged in (`r` searches again).
+interface chooser that `i` opens. It lists the KNXnet/IP servers and the USB
+interfaces that the search in the background finds (`r` searches at once, `a`
+lists all KNX IP devices). An operation that asks for an interface opens the
+same list; `k` there keeps the interface for the project.
 `Enter` connects through the selected interface; `d` connects to a KNX/IP
 device itself over a device management connection. While a load waits for
 a programming button over USB, `s` switches to the device's known serial

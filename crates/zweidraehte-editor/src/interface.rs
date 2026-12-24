@@ -3,25 +3,31 @@
 
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, channel};
 
 use thiserror::Error;
 use zweidraehte_client::cli::SecurityArgs;
 use zweidraehte_client::security::Keyring;
 use zweidraehte_client::{
     BusTarget, DeviceManagementTarget, FoundInterface, IndividualAddress, InterfaceAccess, IpSearch, LocalNetwork,
-    SecureTunnelTarget, local_networks, search_ip_on, search_usb,
+    SecureCredentials, SecureTunnelTarget, local_networks, search_ip_on, search_usb,
 };
+use zweidraehte_commissioning::interface::{InterfaceKey, InterfaceKnowledge};
+use zweidraehte_ets_files::keyring::{derive_ip_device_authentication_code, derive_ip_user_password_hash};
 use zweidraehte_project::{ProjectStore, project_keyring};
 
 use crate::error_message;
+
+pub(crate) mod confirmed;
+mod watch;
+
+pub use watch::{InterfaceWatch, ListedInterface, is_same_interface, reaches_a_bus};
 
 /// How the interface an operation reaches the bus through is chosen.
 #[derive(Debug, Clone, Default)]
 pub enum InterfaceSelection {
     /// Searched for when an operation starts, for the devices it reaches:
-    /// the device itself where it is a KNXnet/IP interface, else the
-    /// project interface nearest to it.
+    /// the interface of the project that is nearest to them. The operator is
+    /// asked where the project knows none of those that were found.
     #[default]
     Automatic,
     Fixed(BusTarget),
@@ -109,39 +115,24 @@ pub struct InterfaceSearch {
     pub errors: Vec<String>,
 }
 
-/// Search for interfaces on a thread of its own, which sends one answer.
+/// Search for interfaces once. The plan's notes come back with what was found.
 ///
 /// Nothing is opened and nothing reaches a bus: the search asks the
 /// KNXnet/IP servers on the plan's networks who is there and lists the
-/// machine's USB interfaces. The plan's notes come back with what was found.
-pub fn spawn_search(plan: SearchPlan) -> Receiver<InterfaceSearch> {
-    let (tx, rx) = channel();
+/// machine's USB interfaces.
+pub(crate) async fn search(plan: SearchPlan) -> InterfaceSearch {
+    // Neither search waits for the other.
+    let (ip, usb) = tokio::join!(search_ip_on(IpSearch::new(), &plan.addresses), search_usb());
 
-    std::thread::spawn(move || {
-        let search = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(async {
-                // Neither search waits for the other.
-                let (ip, usb) = tokio::join!(search_ip_on(IpSearch::new(), &plan.addresses), search_usb());
+    let mut search = InterfaceSearch { found: Vec::new(), errors: plan.notes };
+    for (medium, result) in [("KNXnet/IP", ip), ("USB", usb)] {
+        match result {
+            Ok(found) => search.found.extend(found),
+            Err(error) => search.errors.push(format!("{medium}: {error}")),
+        }
+    }
 
-                let mut search = InterfaceSearch { found: Vec::new(), errors: plan.notes };
-                for (medium, result) in [("KNXnet/IP", ip), ("USB", usb)] {
-                    match result {
-                        Ok(found) => search.found.extend(found),
-                        Err(error) => search.errors.push(format!("{medium}: {error}")),
-                    }
-                }
-
-                search
-            }),
-            Err(error) => {
-                InterfaceSearch { found: Vec::new(), errors: vec![format!("starting the async runtime: {error}")] }
-            }
-        };
-
-        let _ = tx.send(search);
-    });
-
-    rx
+    search
 }
 
 /// One found interface as a line of the chooser: its name, its address
@@ -175,7 +166,8 @@ pub fn interface_label(interface: &FoundInterface) -> String {
 
     let address = interface.individual_address.map(|address| format!(" {address}")).unwrap_or_default();
     let medium = interface.medium.map(|medium| format!(" {medium:?}")).unwrap_or_default();
-    format!("{name}{address}{medium} — {access}")
+    let tunnels = interface.tunnels.map(|tunnels| format!(", {} of {} tunnels free", tunnels.free, tunnels.total));
+    format!("{name}{address}{medium} — {access}{}", tunnels.unwrap_or_default())
 }
 
 /// The interface in use, as the chooser names it. Written out and not
@@ -215,14 +207,59 @@ pub enum InterfaceError {
 
     #[error("This interface secures its management: {0}")]
     SecureManagement(String),
+
+    #[error("This interface cannot be remembered: {0}")]
+    NotRemembered(String),
 }
 
-/// Where the passwords of secured interfaces come from: the keyring of
-/// `security` where it names one, else the project's own keys.
+/// What the operator enters to get into a secured interface.
+#[derive(Clone, Default)]
+pub struct EnteredCredentials {
+    /// 1 is the user that manages the interface; the others only use tunnels.
+    pub user: String,
+    pub password: String,
+    /// The code the interface proves with who it is. It may be left out, and
+    /// then nothing tells the interface from another that pretends to be it.
+    pub authentication_code: String,
+}
+
+/// Why something entered is no credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum CredentialProblem {
+    #[error("the user is a number from 1 to 127")]
+    User,
+    #[error("there is no password")]
+    Password,
+}
+
+impl EnteredCredentials {
+    pub fn check(&self) -> Result<SecureCredentials, CredentialProblem> {
+        let user_id = self.user.trim().parse().ok().filter(|user| (1..=127).contains(user));
+        let user_id = user_id.ok_or(CredentialProblem::User)?;
+        if self.password.is_empty() {
+            return Err(CredentialProblem::Password);
+        }
+
+        // Neither is trimmed: a blank may be part of it.
+        let code = Some(self.authentication_code.as_str()).filter(|code| !code.is_empty());
+
+        Ok(SecureCredentials {
+            user_id,
+            password_hash: derive_ip_user_password_hash(&self.password),
+            device_authentication_code: code.map(derive_ip_device_authentication_code),
+        })
+    }
+}
+
+/// Where the passwords of secured interfaces come from: what the operator
+/// entered, else the keyring of `security` where it names one, else the
+/// project's own keys.
 #[derive(Clone, Copy)]
 pub struct Credentials<'a> {
     pub security: &'a SecurityArgs,
     pub project_path: Option<&'a Path>,
+    pub knowledge: &'a InterfaceKnowledge,
 }
 
 impl Credentials<'_> {
@@ -259,6 +296,11 @@ pub fn target_for(found: &FoundInterface, credentials: Credentials<'_>) -> Resul
     if let InterfaceAccess::Ip { control, tunnelling: true, secured, .. } = &found.access
         && secured.tunnelling
     {
+        let key = InterfaceKey::of(found);
+        if let Some(entered) = key.and_then(|key| credentials.knowledge.credentials_of(key)) {
+            return Ok(BusTarget::IpSecureTunnel(SecureTunnelTarget::new(*control, entered.clone())));
+        }
+
         return credentials
             .secure(found, |keyring, address| SecureTunnelTarget::from_keyring(*control, keyring, address))
             .map(BusTarget::IpSecureTunnel)
@@ -298,7 +340,7 @@ pub fn direct_target_for(found: &FoundInterface, credentials: Credentials<'_>) -
 mod tests {
     use std::net::SocketAddrV4;
 
-    use zweidraehte_client::BusMedium;
+    use zweidraehte_client::{BusMedium, TunnelCount};
 
     use super::*;
 
@@ -329,6 +371,26 @@ mod tests {
     }
 
     #[test]
+    fn credentials_are_checked_before_they_are_used() {
+        let entered = |user: &str, password: &str, code: &str| EnteredCredentials {
+            user: user.into(),
+            password: password.into(),
+            authentication_code: code.into(),
+        };
+
+        for user in ["", "0", "128", "admin"] {
+            assert_eq!(entered(user, "secret", "").check(), Err(CredentialProblem::User), "{user}");
+        }
+        assert_eq!(entered("2", "", "code").check(), Err(CredentialProblem::Password));
+
+        let without_code = entered(" 2 ", "secret", "").check().expect("they are complete");
+        assert_eq!((without_code.user_id, without_code.device_authentication_code), (2, None));
+        assert!(
+            entered("1", "secret", "code").check().expect("they are complete").device_authentication_code.is_some()
+        );
+    }
+
+    #[test]
     fn an_interface_is_named_by_what_the_search_told() {
         let control = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
         assert_eq!(target_label(&BusTarget::Ip(control)), "KNX/IP tunnel 192.168.1.20:3671");
@@ -346,6 +408,9 @@ mod tests {
         tunnel.medium = Some(BusMedium::Tp1);
 
         assert_eq!(interface_label(&tunnel), "Line 1 1.1.0 Tp1 — KNX/IP tunnel 192.168.1.20:3671");
+
+        tunnel.tunnels = Some(TunnelCount::new(3, 4));
+        assert_eq!(interface_label(&tunnel), "Line 1 1.1.0 Tp1 — KNX/IP tunnel 192.168.1.20:3671, 3 of 4 tunnels free");
 
         let usb = FoundInterface::new("", InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120 });
         assert_eq!(interface_label(&usb), "(unnamed) — USB 147B:5120");

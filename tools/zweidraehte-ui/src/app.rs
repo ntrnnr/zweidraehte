@@ -112,6 +112,16 @@ impl App {
         }
     }
 
+    /// Look for interfaces from now on, and show what is found at once.
+    pub fn search_interfaces(&mut self, context: &Context) {
+        self.interfaces.start(context);
+    }
+
+    #[cfg(test)]
+    pub fn interfaces_mut(&mut self) -> &mut Interfaces {
+        &mut self.interfaces
+    }
+
     /// Know the names in `documents`, such as those of datapoint types, in
     /// every project opened from now on, besides those of its own packages.
     pub fn look_up_names_in(&mut self, documents: Vec<PathBuf>) {
@@ -394,7 +404,7 @@ impl App {
 
     pub fn show(&mut self, ui: &mut Ui) {
         self.take_files(&ui.ctx().clone());
-        self.interfaces.poll(ui);
+        self.interfaces.poll();
         self.guard_window(&ui.ctx().clone());
         for project in &mut self.projects {
             project.poll_operations(ui.ctx());

@@ -14,10 +14,12 @@ use ratatui_image::{FilterType, Resize, StatefulImage, protocol::StatefulProtoco
 #[cfg(test)]
 use crate::app::keep_selection_visible;
 use crate::app::{
-    App, ContentItem, DetailField, EditMode, Focus, MainTab, ParameterTable, ProgrammingTarget, Recorded, WidgetType,
+    App, ContentItem, CredentialForm, DetailField, EditMode, Focus, MainTab, OperationUi, ParameterTable,
+    ProgrammingTarget, Recorded, WidgetType,
 };
 use crate::catalog_view::{CatalogAddField, CatalogDialogMode, ProjectCatalogDialog};
 use crate::project_view::ProjectNavigationTarget;
+use zweidraehte_commissioning::interface::Refusal;
 use zweidraehte_editor::Prompt;
 use zweidraehte_editor::interface::interface_label;
 use zweidraehte_editor::worker::{DeviceTask, OperationRequest, ProgrammingOperation, UnloadScope};
@@ -97,8 +99,8 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_device_task_menu(frame, app);
     }
 
-    if let Some(menu) = app.operations().interface_menu() {
-        render_interface_menu(frame, menu, app.interface_in_use());
+    if app.operations().interface_menu_active() {
+        render_interface_menu(frame, app.operations(), app.interface_in_use());
     }
 
     if let Some(form) = app.topology_form() {
@@ -124,6 +126,11 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     // The operation popup outranks everything.
     if app.operation().is_some() {
         render_operation_popup(frame, app);
+
+        // Except for the chooser that answers it.
+        if app.operations().interface_menu_active() {
+            render_interface_menu(frame, app.operations(), None);
+        }
     }
 
     // Startup status calculation owns the terminal until the complete view is
@@ -2529,11 +2536,46 @@ fn render_device_task_menu(frame: &mut Frame, app: &App) {
 
 /// The chooser of the interface the bus is reached through: the one in
 /// use, then what the search found, one line each.
-fn render_interface_menu(frame: &mut Frame, menu: &crate::app::InterfaceMenu, in_use: Option<String>) {
-    // A line for each interface and each search that failed, at least one
-    // for the search's own state, and never more than the screen holds.
-    let rows = (1 + menu.found().len() + menu.errors().len()).clamp(2, 12) as u16;
-    let area = fixed_centered_rect(84, rows + 6, frame.area());
+fn render_interface_menu(frame: &mut Frame, operations: &OperationUi, in_use: Option<String>) {
+    let Some(menu) = operations.interface_menu() else { return };
+    if let Some(form) = menu.credentials() {
+        return render_credential_form(frame, form);
+    }
+
+    let watch = operations.interfaces();
+    let highlighted = operations.highlighted_interface();
+    let line = |is_highlighted: bool, colour: Color, label: String| {
+        let marker = if is_highlighted { "▶ " } else { "  " };
+        let style = if is_highlighted {
+            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(colour)
+        };
+
+        ListItem::new(format!("{marker}{label}")).style(style)
+    };
+
+    let mut items: Vec<ListItem> = Vec::new();
+    if !menu.answers_operation() {
+        let label = "automatic — the interface of the project that is nearest to the device";
+        items.push(line(highlighted.is_none(), Color::White, label.to_owned()));
+    }
+    items.extend(operations.listed_interfaces().map(|known| {
+        let gone = if known.is_missing() { " — does not answer" } else { "" };
+        let colour = if known.is_missing() { Color::DarkGray } else { Color::White };
+
+        line(highlighted == Some(&known.interface), colour, format!("{}{gone}", interface_label(&known.interface)))
+    }));
+
+    if operations.listed_interfaces().next().is_none() {
+        let text = if watch.has_searched() { "  No interface found" } else { "  Searching the networks and USB…" };
+        items.push(ListItem::new(text).style(Style::default().fg(Color::Yellow)));
+    }
+    items.extend(watch.notes().iter().map(|note| ListItem::new(format!("  {note}")).style(Color::Red)));
+
+    // The list scrolls where the screen does not hold it.
+    let rows = items.len().clamp(2, 14) as u16;
+    let area = fixed_centered_rect(110, rows + 5, frame.area());
 
     frame.render_widget(Clear, area);
     frame.render_widget(Block::default().style(Style::default().bg(Color::Black)), area);
@@ -2549,42 +2591,68 @@ fn render_interface_menu(frame: &mut Frame, menu: &crate::app::InterfaceMenu, in
         Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
             .split(inner);
 
-    let in_use = in_use.unwrap_or_else(|| "none".to_owned());
-    frame.render_widget(Paragraph::new(format!("In use: {in_use}")).style(Style::default().fg(Color::Gray)), chunks[0]);
-
-    // Automatic selection first, then each interface found.
-    let row = |index: usize, label: String| {
-        let active = index == menu.selected();
-
-        let marker = if active { "▶ " } else { "  " };
-        let style = if active {
-            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::White)
-        };
-
-        ListItem::new(format!("{marker}{label}")).style(style)
+    let heading = if menu.answers_operation() {
+        "Which of these belongs to this installation?".to_owned()
+    } else {
+        format!("In use: {}", in_use.as_deref().unwrap_or("none"))
     };
-    let mut items: Vec<ListItem> =
-        vec![row(0, "automatic — the device itself, or the project interface nearest to it".to_owned())];
-    items.extend(menu.found().iter().enumerate().map(|(index, interface)| row(index + 1, interface_label(interface))));
+    frame.render_widget(Paragraph::new(heading).style(Style::default().fg(Color::Gray)), chunks[0]);
 
-    if menu.searching() {
-        items.push(ListItem::new("  Searching the networks and USB…").style(Style::default().fg(Color::Yellow)));
-    } else if menu.found().is_empty() && menu.errors().is_empty() {
-        items.push(ListItem::new("  No interface found").style(Style::default().fg(Color::Yellow)));
+    let selected = operations.listed_interfaces().position(|known| highlighted == Some(&known.interface));
+    let first = usize::from(!menu.answers_operation());
+    let mut state = ListState::default().with_selected(Some(selected.map_or(0, |index| index + first)));
+    frame.render_stateful_widget(List::new(items), chunks[2], &mut state);
+
+    let keys = if menu.answers_operation() {
+        "↑/↓: Select | Enter: Use for now | k: Use from now on | a: All devices | Esc: Back"
+    } else {
+        "↑/↓: Select | Enter: Use | d: Device itself | a: All devices | r: Search now | n: Networks | Esc: Cancel"
+    };
+    frame.render_widget(
+        Paragraph::new(keys).alignment(Alignment::Center).style(Style::default().fg(Color::Cyan)),
+        chunks[3],
+    );
+}
+
+/// What gets into a secured interface.
+fn render_credential_form(frame: &mut Frame, form: &CredentialForm) {
+    let area = fixed_centered_rect(84, 10, frame.area());
+
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::default().style(Style::default().bg(Color::Black)), area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+        .title(format!(" Secure tunnel: {} ", form.interface.name));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let masked = |text: &str| "*".repeat(text.chars().count());
+    let texts = [form.entered.user.clone(), masked(&form.entered.password), masked(&form.entered.authentication_code)];
+
+    let mut lines: Vec<Line> = Vec::new();
+    for (index, (label, text)) in CredentialForm::LABELS.iter().zip(texts).enumerate() {
+        let (marker, cursor, colour) =
+            if index == form.field { ("▶", "_", Color::Cyan) } else { (" ", "", Color::White) };
+        lines.push(Line::styled(format!("{marker} {label}: {text}{cursor}"), Style::default().fg(colour)));
+    }
+    lines.push(Line::default());
+    if form.entered.authentication_code.is_empty() {
+        let warning = "  Without the code nothing proves that this is the right interface.";
+        lines.push(Line::styled(warning, Style::default().fg(Color::Yellow)));
+    }
+    if let Some(error) = &form.error {
+        lines.push(Line::styled(format!("  {error}"), Style::default().fg(Color::Red)));
     }
 
-    items.extend(
-        menu.errors().iter().map(|error| ListItem::new(format!("  {error}")).style(Style::default().fg(Color::Red))),
-    );
-    frame.render_widget(List::new(items), chunks[2]);
-
+    let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    frame.render_widget(Paragraph::new(lines), chunks[0]);
     frame.render_widget(
-        Paragraph::new("↑/↓: Select | Enter: Use | d: Device itself | r: Search again | n: Networks | Esc: Cancel")
+        Paragraph::new("Tab/↑/↓: Field | Enter: Use until the project is closed | Esc: Back")
             .alignment(Alignment::Center)
             .style(Style::default().fg(Color::Cyan)),
-        chunks[3],
+        chunks[1],
     );
 }
 
@@ -2779,6 +2847,23 @@ fn render_operation_popup(frame: &mut Frame, app: &mut App) {
                 };
                 say(&mut prompt, &format!("{}{keys}", question.text()), bold);
             }
+            Some(Prompt::Interface(request)) => {
+                say(&mut prompt, "No interface can be used without asking.", yellow);
+
+                // Those that are merely unknown are in the chooser.
+                let known = request.refused.iter().filter(|refused| refused.reason != Refusal::Unknown);
+                for refused in known {
+                    say(&mut prompt, &format!("{}: {}", refused.found.name, refused.reason), red);
+                }
+
+                let unknown = request.refused.iter().filter(|refused| refused.reason == Refusal::Unknown).count();
+                if unknown > 0 {
+                    say(&mut prompt, &format!("{unknown} found that the project does not know."), yellow);
+                }
+                for note in &request.notes {
+                    say(&mut prompt, note, red);
+                }
+            }
             None => {}
         }
 
@@ -2824,6 +2909,7 @@ fn render_operation_popup(frame: &mut Frame, app: &mut App) {
         Some(Prompt::AccessKey { .. }) => "waiting for the access key…".to_string(),
         Some(Prompt::Certificate { .. }) => "waiting for the certificate…".to_string(),
         Some(Prompt::Question { .. }) => "waiting for a decision…".to_string(),
+        Some(Prompt::Interface(_)) => "waiting for an interface…".to_string(),
         Some(Prompt::Assignment { .. }) => "polling programming mode…".to_string(),
         None if total == 0 => "preparing…".to_string(),
         None => format!("step {}/{}", index + 1, total),
@@ -2849,6 +2935,7 @@ fn render_operation_popup(frame: &mut Frame, app: &mut App) {
             "y: programming button | s: serial number | n/Esc: decline"
         }
         (Some(Prompt::Question { .. }), _) => "y: yes, go on | n/Esc: decline",
+        (Some(Prompt::Interface(_)), _) => "Enter: choose an interface | Esc: cancel",
         (Some(Prompt::Assignment { serial_number: Some(_), interface: true }), _) => {
             "s: use shown serial | i: interface into programming mode | Esc: cancel assignment"
         }
@@ -3081,9 +3168,12 @@ fn programming_popup_area(area: Rect) -> Rect {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+    use crate::app::InterfaceMenu;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use std::collections::BTreeSet;
+    use zweidraehte_client::{FoundInterface, InterfaceAccess};
+    use zweidraehte_editor::interface::InterfaceSearch;
 
     use crate::catalog_view::{
         CatalogLeafView, CatalogManufacturerView, CatalogProjectDefaults, CatalogRegistrationKind,
@@ -3196,20 +3286,14 @@ mod layout_tests {
 
     #[test]
     fn the_interface_chooser_shows_the_search_and_then_what_it_found() {
-        use crate::app::InterfaceMenu;
         use std::net::{Ipv4Addr, SocketAddrV4};
-        use zweidraehte_client::{FoundInterface, InterfaceAccess};
-        use zweidraehte_editor::interface::InterfaceSearch;
 
-        let (tx, rx) = std::sync::mpsc::channel();
+        let mut operations = OperationUi::default();
+        operations.set_interface_menu(InterfaceMenu::default());
 
-        let mut operations = crate::app::OperationUi::default();
-        operations.set_interface_menu(InterfaceMenu::new(rx));
-
-        let mut terminal = Terminal::new(TestBackend::new(96, 28)).expect("test terminal initializes");
-        let mut draw = |operations: &crate::app::OperationUi, in_use: Option<String>| {
-            let menu = operations.interface_menu().expect("the chooser is open");
-            terminal.draw(|frame| render_interface_menu(frame, menu, in_use)).expect("the chooser renders");
+        let mut terminal = Terminal::new(TestBackend::new(120, 28)).expect("test terminal initializes");
+        let mut draw = |operations: &OperationUi, in_use: Option<String>| {
+            terminal.draw(|frame| render_interface_menu(frame, operations, in_use)).expect("the chooser renders");
             rendered_text(&terminal)
         };
 
@@ -3217,19 +3301,19 @@ mod layout_tests {
         assert!(searching.contains("In use: none"));
         assert!(searching.contains("Searching the networks and USB"));
 
-        let control = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
         let tunnel = FoundInterface::new("Line 1", InterfaceAccess::Ip {
-            control,
+            control: SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671),
             tunnelling: true,
             routing: None,
             device_management: None,
             secured: Default::default(),
         });
         let usb = FoundInterface::new("Stick", InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120 });
-        tx.send(InterfaceSearch { found: vec![tunnel, usb], errors: vec!["USB: no access".to_owned()] })
-            .expect("the chooser listens");
-
-        assert!(operations.poll_interface_search());
+        let search = |found: &[&FoundInterface], errors: &[&str]| InterfaceSearch {
+            found: found.iter().map(|interface| (*interface).clone()).collect(),
+            errors: errors.iter().map(|error| (*error).to_owned()).collect(),
+        };
+        operations.interfaces_mut().take(search(&[&tunnel, &usb], &["USB: no access"]));
 
         let found = draw(&operations, Some("USB interface".to_owned()));
         assert!(found.contains("In use: USB interface"));
@@ -3239,13 +3323,14 @@ mod layout_tests {
         assert!(found.contains("USB: no access"));
         assert!(!found.contains("Searching"));
 
-        // A search that found nothing says so.
-        let (tx, rx) = std::sync::mpsc::channel();
-        operations.set_interface_menu(InterfaceMenu::new(rx));
-        tx.send(InterfaceSearch::default()).expect("the chooser listens");
+        operations.interfaces_mut().take(search(&[&usb], &[]));
+        assert!(draw(&operations, None).contains("192.168.1.20:3671 — does not answer"));
 
-        assert!(operations.poll_interface_search());
-        assert!(draw(&operations, None).contains("No interface found"));
+        // A search that found nothing says so.
+        let mut nothing = OperationUi::default();
+        nothing.set_interface_menu(InterfaceMenu::default());
+        nothing.interfaces_mut().take(InterfaceSearch::default());
+        assert!(draw(&nothing, None).contains("No interface found"));
     }
 
     #[test]

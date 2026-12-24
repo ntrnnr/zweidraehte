@@ -20,6 +20,7 @@ rqrr = { version = "0.11", default-features = false }
 serde = { workspace = true, features = ["derive"] }
 sys-locale = "0.3.2"
 zweidraehte-client = { version = "0.1.0", path = "../../crates/zweidraehte-client" }
+zweidraehte-commissioning = { version = "0.1.0", path = "../../crates/zweidraehte-commissioning" }
 zweidraehte-download = { version = "0.1.0", path = "../../crates/zweidraehte-download" }
 zweidraehte-editor = { version = "0.1.0", path = "../../crates/zweidraehte-editor" }
 zweidraehte-ets-files = { version = "0.1.0", path = "../../crates/zweidraehte-ets-files", features = ["master-data-download"] }
@@ -32,6 +33,5 @@ qrcode = { version = "0.14", default-features = false }
 tempfile = "=3.25.0"
 tokio = { version = "1", features = ["sync"] }
 zip = { version = "2.2", default-features = false, features = ["aes-crypto", "deflate"] }
-zweidraehte-commissioning = { path = "../../crates/zweidraehte-commissioning" }
 zweidraehte-editor = { path = "../../crates/zweidraehte-editor", features = ["test-fixtures"] }
 zweidraehte-fdsk-label = { path = "../../crates/zweidraehte-fdsk-label" }

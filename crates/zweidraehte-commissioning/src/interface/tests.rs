@@ -65,105 +65,196 @@ fn device(id: &str) -> ProjectDeviceId {
     ProjectDeviceId::new(id).expect("literal is an identifier")
 }
 
-fn chosen(project: &AuthoredProject, id: &str, found: &[FoundInterface]) -> ChosenInterface {
-    choose_interface(project, &device(id), found, None).expect("an interface is chosen").interface
+fn secured(mut found: FoundInterface) -> FoundInterface {
+    let InterfaceAccess::Ip { secured, .. } = &mut found.access else { panic!("a KNXnet/IP server") };
+    secured.tunnelling = true;
+
+    found
 }
 
-/// The interface with the fewest couplers to the device is chosen; an
-/// interface reaches its own management through itself.
+fn rank(project: &AuthoredProject, devices: &[&str], found: &[FoundInterface]) -> InterfaceRanking {
+    rank_with(project, devices, found, &InterfaceKnowledge::default())
+}
+
+fn rank_with(
+    project: &AuthoredProject,
+    devices: &[&str],
+    found: &[FoundInterface],
+    knowledge: &InterfaceKnowledge,
+) -> InterfaceRanking {
+    let devices: Vec<_> = devices.iter().map(|id| device(id)).collect();
+
+    rank_interfaces(project, &devices, found, knowledge).expect("the devices are on lines")
+}
+
+/// The usable interfaces in their order, with their couplers.
+fn order(ranking: &InterfaceRanking) -> Vec<(&str, Option<usize>)> {
+    ranking
+        .usable
+        .iter()
+        .map(|usable| {
+            (usable.device.as_ref().map_or(usable.found.name.as_str(), ProjectDeviceId::as_str), usable.couplers)
+        })
+        .collect()
+}
+
+fn reasons(ranking: &InterfaceRanking) -> Vec<Refusal> {
+    ranking.refused.iter().map(|refused| refused.reason.clone()).collect()
+}
+
 #[test]
-fn the_nearest_project_interface_is_chosen() {
+fn project_interfaces_are_ranked_by_their_couplers() {
     let project = project("plain");
     let found = [main_server(), floor_server()];
-    let via = |interface: &str, last: u8| ChosenInterface::Project {
-        device: device(interface),
-        server: std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, last), 3671),
-        secure: false,
-    };
 
-    assert_eq!(chosen(&project, "main_button", &found), via("main_interface", 1));
-    assert_eq!(chosen(&project, "floor_button", &found), via("floor_interface", 2));
-    assert_eq!(chosen(&project, "main_interface", &found), via("main_interface", 1));
-
-    // With only one interface answering, it reaches the other line through
-    // the coupler.
-    assert_eq!(chosen(&project, "floor_button", &[main_server()]), via("main_interface", 1));
+    assert_eq!(order(&rank(&project, &["main_button"], &found)), [
+        ("main_interface", Some(0)),
+        ("floor_interface", Some(1))
+    ]);
+    assert_eq!(order(&rank(&project, &["floor_button"], &found)), [
+        ("floor_interface", Some(0)),
+        ("main_interface", Some(1))
+    ]);
+    assert_eq!(order(&rank(&project, &["floor_button"], &[main_server()])), [("main_interface", Some(1))]);
 }
 
-/// A server the project does not know is used plainly, and only on the
-/// device's line or above it.
+/// A device that is an interface is reached through itself, also before
+/// another one on its line that answered first.
 #[test]
-fn a_server_the_project_does_not_know_reaches_only_its_line_and_below() {
-    let project = project("plain");
-    let foreign = [server(9, IndividualAddress::new(1, 1, 250), None)];
+fn an_interface_that_is_to_be_loaded_comes_before_others_as_near() {
+    let source = project("plain").source().replace(
+        "device floor_button {",
+        &format!("device spare {{ {PRODUCT} address 1.1.2 serial \"0083:00000003\" }}\n        device floor_button {{"),
+    );
+    let project = AuthoredProject::parse(source).expect("the project parses");
+    let spare = server(3, IndividualAddress::new(1, 1, 2), Some([0x00, 0x83, 0, 0, 0, 3]));
 
-    let choice = choose_interface(&project, &device("floor_button"), &foreign, None).expect("same line");
-    assert!(matches!(choice.target, BusTarget::Ip(_)));
-    assert!(matches!(choice.interface, ChosenInterface::Found { .. }));
-
-    let above = choose_interface(&project, &device("main_button"), &foreign, None);
-    assert_eq!(above.err(), Some(InterfaceChoiceError::NoInterface(device("main_button"))));
-
-    // A project interface comes first, even one more coupler away.
-    assert!(matches!(
-        chosen(&project, "floor_button", &[foreign[0].clone(), main_server()]),
-        ChosenInterface::Project { .. }
-    ));
+    let ranking = rank(&project, &["floor_interface"], &[spare, floor_server()]);
+    assert_eq!(order(&ranking), [("floor_interface", Some(0)), ("spare", Some(0))]);
 }
 
-/// An interface whose tunnelling the project secures is tunnelled into
-/// securely, as its management user; without credentials it is refused.
+/// The installation next door has the same lines and the same addresses.
+#[test]
+fn a_neighbour_with_the_same_addresses_is_never_used() {
+    let project = project("plain");
+    let foreign_serial = Some([0x00, 0xC5, 0, 0, 0, 9]);
+    let neighbours = [
+        // On the line of the device, with an address the project does not use.
+        server(8, IndividualAddress::new(1, 1, 250), foreign_serial),
+        // With the very address of the project's interface.
+        server(9, IndividualAddress::new(1, 1, 1), foreign_serial),
+        // The same from a server that does not tell its serial number.
+        server(10, IndividualAddress::new(1, 1, 1), None),
+    ];
+
+    let ranking = rank(&project, &["floor_button"], &neighbours);
+    assert!(ranking.usable.is_empty(), "{:?}", ranking.usable);
+
+    let looks_like = Refusal::OtherSerial { device: device("floor_interface") };
+    assert_eq!(reasons(&ranking), [Refusal::Unknown, looks_like.clone(), looks_like]);
+
+    // Beside them the project's own interface is used, however far it is.
+    let mut found = neighbours.to_vec();
+    found.push(main_server());
+    assert_eq!(order(&rank(&project, &["floor_button"], &found)), [("main_interface", Some(1))]);
+}
+
+#[test]
+fn an_interface_the_operator_confirmed_is_used_after_those_of_the_project() {
+    let project = project("plain");
+    let with_serial = server(9, IndividualAddress::new(1, 1, 250), Some([0x00, 0xC5, 0, 0, 0, 9]));
+    let without_serial = server(10, IndividualAddress::new(7, 7, 7), None);
+    let usb = FoundInterface::new("Stick", InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120 });
+
+    let found = [usb, without_serial, with_serial, main_server()];
+    let mut knowledge = InterfaceKnowledge::default();
+    knowledge.confirmed.extend(found[..3].iter().filter_map(InterfaceKey::of));
+
+    // One that says nothing of its place, or something the project cannot
+    // place, comes after one that is known to be near.
+    let ranking = rank_with(&project, &["floor_button"], &found, &knowledge);
+    assert_eq!(order(&ranking), [
+        ("main_interface", Some(1)),
+        ("server 9", Some(0)),
+        ("Stick", None),
+        ("server 10", None)
+    ]);
+
+    let target = ranking.usable[1].target(&project, &knowledge, None);
+    assert!(matches!(target, Ok(BusTarget::Ip(_))), "{target:?}");
+}
+
+/// A project device at another address may be in another place, so its
+/// distance is a guess. That does not matter if it is the one to be loaded.
+#[test]
+fn a_project_interface_at_another_address_is_refused_unless_it_is_to_be_loaded() {
+    let project = project("plain");
+    let reported = IndividualAddress::new(15, 15, 255);
+    let moved = [server(2, reported, Some([0x00, 0x83, 0, 0, 0, 2]))];
+
+    let ranking = rank(&project, &["floor_button"], &moved);
+    assert!(ranking.usable.is_empty());
+    assert_eq!(reasons(&ranking), [Refusal::OtherAddress { device: device("floor_interface"), reported }]);
+
+    assert_eq!(order(&rank(&project, &["floor_interface"], &moved)), [("floor_interface", Some(0))]);
+}
+
+/// Devices of one batch are loaded over one interface, the one with the
+/// fewest couplers in total.
+#[test]
+fn a_batch_is_ranked_by_all_its_devices() {
+    let project = project("plain");
+    let found = [floor_server(), main_server()];
+
+    let ranking = rank(&project, &["main_button", "main_interface", "floor_button"], &found);
+    assert_eq!(order(&ranking), [("main_interface", Some(1)), ("floor_interface", Some(2))]);
+}
+
+#[test]
+fn a_device_without_a_line_cannot_be_ranked_for() {
+    let missing = device("missing");
+    let error = rank_interfaces(&project("plain"), std::slice::from_ref(&missing), &[], &Default::default());
+
+    assert_eq!(error, Err(InterfaceRankingError::UnknownDevice(missing)));
+}
+
+/// The project secures the interface, or only the interface says so.
 #[test]
 fn a_secured_interface_needs_its_credentials() {
-    let project = project("secure");
-    let found = [main_server()];
-
-    let missing = choose_interface(&project, &device("main_button"), &found, None);
-    assert!(matches!(missing, Err(InterfaceChoiceError::Credentials { .. })), "{missing:?}");
-
     let keyring = Keyring::new("test".into(), "test".into(), "test".into()).with_devices(vec![
         zweidraehte_client::security::KeyringDevice::new(IndividualAddress::new(1, 0, 1))
             .with_management_password("management".into())
             .with_authentication("authentication".into()),
     ]);
-    let choice = choose_interface(&project, &device("main_button"), &found, Some(&keyring)).expect("secure tunnel");
 
-    assert!(matches!(choice.target, BusTarget::IpSecureTunnel(_)));
-    assert!(matches!(choice.interface, ChosenInterface::Project { secure: true, .. }));
+    for (project, found) in [(project("secure"), main_server()), (project("plain"), secured(main_server()))] {
+        let mut knowledge = InterfaceKnowledge::default();
+        let ranking = rank(&project, &["main_button"], std::slice::from_ref(&found));
+        let usable = &ranking.usable[0];
+        assert!(usable.is_secured);
+        assert!(matches!(usable.target(&project, &knowledge, None), Err(Refusal::Credentials(_))));
+
+        let from_keyring = usable.target(&project, &knowledge, Some(&keyring)).expect("the keyring has them");
+        assert!(matches!(from_keyring, BusTarget::IpSecureTunnel(_)));
+
+        // What was entered goes before the keyring.
+        let entered = SecureCredentials { user_id: 3, password_hash: [7; 16], device_authentication_code: None };
+        knowledge.set_credentials(InterfaceKey::of(&found).expect("it has a serial number"), entered.clone());
+        let Ok(BusTarget::IpSecureTunnel(tunnel)) = usable.target(&project, &knowledge, Some(&keyring)) else {
+            panic!("a secure tunnel")
+        };
+        assert_eq!(tunnel.credentials, entered);
+    }
 }
 
-/// A server that says it secures its tunnelling is tunnelled into
-/// securely although the project calls it plain; one the project does not
-/// know is passed over, as nothing gives its credentials.
 #[test]
-fn a_server_that_secures_its_tunnelling_is_never_tunnelled_into_plainly() {
+fn a_server_without_tunnels_and_a_repeated_answer_are_left_out() {
     let project = project("plain");
-    let secured = |mut found: FoundInterface| {
-        let InterfaceAccess::Ip { secured, .. } = &mut found.access else { panic!("a KNXnet/IP server") };
-        secured.tunnelling = true;
+    let mut router = server(3, IndividualAddress::new(1, 0, 3), None);
+    let InterfaceAccess::Ip { tunnelling, .. } = &mut router.access else { panic!("a KNXnet/IP server") };
+    *tunnelling = false;
 
-        found
-    };
-
-    let missing = choose_interface(&project, &device("main_button"), &[secured(main_server())], None);
-    assert!(matches!(missing, Err(InterfaceChoiceError::Credentials { .. })), "{missing:?}");
-
-    let foreign = [secured(server(9, IndividualAddress::new(1, 1, 250), None))];
-    let passed_over = choose_interface(&project, &device("floor_button"), &foreign, None);
-    assert_eq!(passed_over.err(), Some(InterfaceChoiceError::NoInterface(device("floor_button"))));
-}
-
-/// A batch runs over one interface; devices that need different ones are
-/// refused with each choice named.
-#[test]
-fn a_batch_needs_one_interface() {
-    let project = project("plain");
-    let found = [main_server(), floor_server()];
-
-    let same = choose_batch_interface(&project, &[device("main_button"), device("main_interface")], &found, None);
-    assert!(same.is_ok());
-
-    let mixed = choose_batch_interface(&project, &[device("main_button"), device("floor_button")], &found, None);
-    let Err(InterfaceChoiceError::Mixed(named)) = mixed else { panic!("mixed interfaces: {mixed:?}") };
-    assert!(named.contains("`floor_button` through `floor_interface`"), "{named}");
+    let ranking = rank(&project, &["main_button"], &[router, main_server(), main_server()]);
+    assert_eq!(order(&ranking), [("main_interface", Some(0))]);
+    assert!(ranking.refused.is_empty());
 }

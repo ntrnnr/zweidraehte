@@ -13,8 +13,8 @@ use std::time::Duration;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zweidraehte_client::cli::SecurityArgs;
-use zweidraehte_client::{BusTarget, IndividualAddress, IpSearch, KnxBus, search_ip_on};
-use zweidraehte_commissioning::interface::choose_batch_interface;
+use zweidraehte_client::{BusTarget, IndividualAddress, KnxBus};
+use zweidraehte_commissioning::interface::{InterfaceKnowledge, UsableInterface};
 use zweidraehte_commissioning::report::{comparison_lines, info_lines, read_lines};
 use zweidraehte_commissioning::{
     BatchSelection, ProgrammingObserver, ProgrammingPolicy, ProjectBatchReport, ProjectInputRequest,
@@ -23,7 +23,13 @@ use zweidraehte_commissioning::{
 use zweidraehte_download::{AddressLoad, DownloadOptions, LoadStage, ProgrammingModeWait};
 use zweidraehte_project::{ProjectDeviceId, ProjectStore, format_serial, project_keyring};
 
+use self::interface::InterfaceChooser;
 use crate::error_message;
+use crate::interface::{SearchPlan, search};
+
+mod interface;
+
+pub use self::interface::{ChosenInterface, InterfaceRequest};
 
 /// How long a load waits for the programming button.
 const PROGRAMMING_MODE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -235,11 +241,16 @@ pub enum WorkerMessage {
         device: ProjectDeviceId,
         question: LoadQuestion,
     },
+    /// No interface can be used without asking. Answer with
+    /// [`Answer::Interface`].
+    InterfaceRequest(InterfaceRequest),
+    /// The interface that was chosen by itself or by the operator.
+    Interface(Box<UsableInterface>),
     Done(Result<WorkerOutcome, String>),
 }
 
 /// What the operator tells a worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Answer {
     UseSerialNumber,
@@ -254,6 +265,8 @@ pub enum Answer {
     Certificate(Option<[u8; 16]>),
     /// The operator's answer to a [`LoadQuestion`]; `true` goes on.
     Answer(bool),
+    /// The interface to use, for an interface request.
+    Interface(Box<ChosenInterface>),
 }
 
 /// A yes-or-no decision a load leaves to the operator. Declining stops the
@@ -352,45 +365,67 @@ pub struct WorkerOutcome {
 pub enum JobTarget {
     /// The interface chosen before the job.
     Fixed(BusTarget),
-    /// The interface the project's topology and a search on `networks`
-    /// choose for the job's devices, once they are planned.
-    Automatic { networks: Vec<Ipv4Addr> },
+    /// The interface the project's topology, what is known of interfaces and
+    /// a search on `networks` choose for the job's devices, once they are
+    /// planned.
+    Automatic { networks: Vec<Ipv4Addr>, knowledge: InterfaceKnowledge },
 }
 
 impl JobTarget {
     /// The interface that reaches `devices`, searched for where it is
-    /// automatic. A secured tunnel takes its credentials from the keyring
-    /// of `security`, or else from the project's own keys.
+    /// automatic. A secured tunnel takes its credentials from what the
+    /// operator entered, the keyring of `security`, or else from the
+    /// project's own keys.
     async fn resolve(
         &self,
         project_path: &Path,
         security: &SecurityArgs,
         devices: &[ProjectDeviceId],
-        stage: impl Fn(&str),
+        tx: &Sender<WorkerMessage>,
+        control: &mut UnboundedReceiver<Answer>,
     ) -> Result<BusTarget, String> {
-        let networks = match self {
+        let (networks, knowledge) = match self {
             Self::Fixed(target) => return Ok(target.clone()),
-            Self::Automatic { networks } => networks,
+            Self::Automatic { networks, knowledge } => (networks, knowledge),
         };
 
-        stage("Searching for an interface");
+        stage(tx, "Searching for an interface");
 
-        let found = search_ip_on(IpSearch::new(), networks)
-            .await
-            .map_err(|error| format!("searching for interfaces: {error}"))?;
+        let found = search(SearchPlan { addresses: networks.clone(), notes: Vec::new() }).await;
 
         let store = ProjectStore::open(project_path).map_err(|error| format!("opening project: {error}"))?;
         let keyring = match security.keyring_path() {
             Some(_) => security.load_keyring().map_err(|error| format!("loading the keyring: {error}"))?,
             None => project_keyring(&store).ok(),
         };
+        let chooser = InterfaceChooser { project: store.authored(), devices, keyring: keyring.as_ref() };
 
-        let choice = choose_batch_interface(store.authored(), devices, &found, keyring.as_ref())
-            .map_err(|error| error.to_string())?;
+        // An interface is only known to have a free tunnel once one is open.
+        // It is closed again, as the operation opens its own with the keys of
+        // its devices.
+        let connect = async |target: &BusTarget| {
+            let bus = KnxBus::connect(target).await.map_err(|error| error.to_string())?;
 
-        stage(&format!("Interface: {}", choice.interface));
+            bus.disconnect().await.map_err(|error| error.to_string())
+        };
+        let ask = async |request| {
+            let _ = tx.send(WorkerMessage::InterfaceRequest(request));
 
-        Ok(choice.target)
+            loop {
+                match control.recv().await {
+                    Some(Answer::Interface(chosen)) => return Some(*chosen),
+                    Some(Answer::Cancel) | None => return None,
+                    // Left over from an earlier prompt.
+                    Some(_) => {}
+                }
+            }
+        };
+        let (interface, target) =
+            chooser.choose(found, knowledge.clone(), connect, ask, |text| stage(tx, text)).await?;
+
+        let _ = tx.send(WorkerMessage::Interface(Box::new(interface)));
+
+        Ok(target)
     }
 }
 
@@ -460,10 +495,15 @@ impl Job {
     }
 
     /// The interface that reaches every device of `programming`.
-    async fn interface(&self, programming: &ProjectProgramming, stage: impl Fn(&str)) -> Result<BusTarget, String> {
+    async fn interface(
+        &self,
+        programming: &ProjectProgramming,
+        tx: &Sender<WorkerMessage>,
+        control: &mut UnboundedReceiver<Answer>,
+    ) -> Result<BusTarget, String> {
         let devices: Vec<_> = programming.plan().devices().iter().map(|device| device.id().clone()).collect();
 
-        self.target.resolve(&self.project_path, &self.security, &devices, stage).await
+        self.target.resolve(&self.project_path, &self.security, &devices, tx, control).await
     }
 }
 
@@ -490,7 +530,7 @@ async fn run_task(
         return Err("the task did not resolve exactly one device".into());
     }
 
-    let target = job.interface(&programming, |text| stage(tx, text)).await?;
+    let target = job.interface(&programming, tx, control).await?;
 
     stage(tx, "Connecting to the bus");
 
@@ -670,7 +710,7 @@ async fn program(
         programming.initialize().map_err(|error| format!("initializing project state: {error}"))?;
     }
 
-    let target = job.interface(&programming, |text| stage(tx, text)).await?;
+    let target = job.interface(&programming, tx, control).await?;
 
     stage(tx, "Connecting to the bus");
 
@@ -716,7 +756,8 @@ fn programming_mode_decision(
                 | Answer::SwitchInterface
                 | Answer::AccessKey(_)
                 | Answer::Certificate(_)
-                | Answer::Answer(_),
+                | Answer::Answer(_)
+                | Answer::Interface(_),
             ) => {}
             Ok(Answer::Cancel) | Err(TryRecvError::Disconnected) => {
                 return ProgrammingModeWait::Cancel;
@@ -735,10 +776,8 @@ async fn question_decision(control: &mut UnboundedReceiver<Answer>) -> bool {
         match control.recv().await {
             Some(Answer::Answer(accepted)) => return accepted,
             Some(Answer::Cancel) | None => return false,
-            // A serial-number shortcut or an access key left over from an
-            // earlier prompt.
-            Some(Answer::UseSerialNumber | Answer::SwitchInterface | Answer::AccessKey(_) | Answer::Certificate(_)) => {
-            }
+            // Left over from an earlier prompt.
+            Some(_) => {}
         }
     }
 }
@@ -780,7 +819,7 @@ async fn unload(
 
     programming.set_policy(ProgrammingPolicy::default());
 
-    let target = job.interface(&programming, |text| stage(tx, text)).await?;
+    let target = job.interface(&programming, tx, control).await?;
 
     stage(tx, "Connecting to the bus");
 
@@ -849,11 +888,9 @@ impl ProgrammingObserver for WorkerProgress<'_> {
         loop {
             match control.recv().await {
                 Some(Answer::AccessKey(key)) => return key,
-                Some(Answer::Certificate(_)) => {}
                 Some(Answer::Cancel) | None => return None,
-                // A serial-number shortcut or an answer left over from an
-                // earlier prompt.
-                Some(Answer::UseSerialNumber | Answer::SwitchInterface | Answer::Answer(_)) => {}
+                // Left over from an earlier prompt.
+                Some(_) => {}
             }
         }
     }
@@ -868,8 +905,8 @@ impl ProgrammingObserver for WorkerProgress<'_> {
             match control.recv().await {
                 Some(Answer::Certificate(fdsk)) => return fdsk,
                 Some(Answer::Cancel) | None => return None,
-                // Answers left over from an earlier prompt.
-                Some(Answer::UseSerialNumber | Answer::SwitchInterface | Answer::AccessKey(_) | Answer::Answer(_)) => {}
+                // Left over from an earlier prompt.
+                Some(_) => {}
             }
         }
     }

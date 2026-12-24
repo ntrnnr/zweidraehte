@@ -4,10 +4,14 @@
 use std::sync::mpsc::TryRecvError;
 
 use thiserror::Error;
+use zweidraehte_commissioning::interface::UsableInterface;
 use zweidraehte_commissioning::{Error as ProjectError, ProjectBatchReport, ReadParameter, Result as ProjectResult};
 use zweidraehte_project::{ProjectDeviceId, format_serial, parse_access_key, parse_fdsk};
 
-use crate::worker::{Answer, DeviceTask, LoadQuestion, OperationRequest, Worker, WorkerMessage, WorkerOutcome};
+use crate::worker::{
+    Answer, ChosenInterface, DeviceTask, InterfaceRequest, LoadQuestion, OperationRequest, Worker, WorkerMessage,
+    WorkerOutcome,
+};
 
 /// Names an operation of a session for as long as the session lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -51,6 +55,11 @@ pub enum Prompt {
     /// [`LoadQuestion::takes_serial_number`] says so,
     /// [`Operation::use_serial_number`] is a third answer.
     Question { device: ProjectDeviceId, question: LoadQuestion },
+    /// None of the interfaces that were found can be used without asking.
+    /// Answered with
+    /// [`Session::choose_interface`](crate::Session::choose_interface), or
+    /// declined, which ends the operation.
+    Interface(InterfaceRequest),
 }
 
 /// Why something the operator entered is no answer. The operation goes on
@@ -82,6 +91,7 @@ pub struct Operation {
     step: (usize, usize),
     data: Option<(u64, u64)>,
     prompt: Option<Prompt>,
+    interface: Option<UsableInterface>,
     result: Option<Result<String, String>>,
     execution: Option<ProjectResult<ProjectBatchReport>>,
 }
@@ -105,6 +115,7 @@ impl Operation {
             step: (0, 0),
             data: None,
             prompt: None,
+            interface: None,
             result: None,
             execution: None,
         }
@@ -138,6 +149,12 @@ impl Operation {
     /// What is being done.
     pub fn current(&self) -> Option<&str> {
         self.current.as_deref()
+    }
+
+    /// The interface the operation chose. `None` before that, and where the
+    /// operator had chosen one beforehand.
+    pub fn interface(&self) -> Option<&UsableInterface> {
+        self.interface.as_ref()
     }
 
     /// How many controls of the load procedure are done, out of how many;
@@ -230,7 +247,7 @@ impl Operation {
         match &self.prompt {
             Some(Prompt::Assignment { serial_number, .. }) => serial_number.is_some(),
             Some(Prompt::Question { question, .. }) => question.takes_serial_number(),
-            Some(Prompt::AccessKey { .. } | Prompt::Certificate { .. }) | None => false,
+            Some(Prompt::AccessKey { .. } | Prompt::Certificate { .. } | Prompt::Interface(_)) | None => false,
         }
     }
 
@@ -299,6 +316,18 @@ impl Operation {
         Ok(())
     }
 
+    /// Go on through the chosen interface.
+    pub(crate) fn use_interface(&mut self, chosen: ChosenInterface) -> Result<(), PromptError> {
+        if !matches!(self.prompt, Some(Prompt::Interface(_))) {
+            return Err(PromptError::NotAsked);
+        }
+
+        let progress = format!("Interface chosen: {}", chosen.found.name);
+        self.answer(Answer::Interface(Box::new(chosen)), Some(progress));
+
+        Ok(())
+    }
+
     /// Say yes to a question.
     pub fn accept(&mut self) -> Result<(), PromptError> {
         let Some(Prompt::Question { device, question }) = &self.prompt else { return Err(PromptError::NotAsked) };
@@ -317,6 +346,7 @@ impl Operation {
             Some(Prompt::AccessKey { .. }) => (Answer::AccessKey(None), None),
             Some(Prompt::Certificate { .. }) => (Answer::Certificate(None), None),
             Some(Prompt::Question { .. }) => (Answer::Answer(false), None),
+            Some(Prompt::Interface(_)) => (Answer::Cancel, None),
             None => return Err(PromptError::NotAsked),
         };
 
@@ -396,6 +426,11 @@ impl Operation {
             }
             WorkerMessage::Question { device, question } => {
                 self.prompt = Some(Prompt::Question { device, question });
+            }
+            WorkerMessage::InterfaceRequest(request) => self.prompt = Some(Prompt::Interface(request)),
+            WorkerMessage::Interface(interface) => {
+                self.advance(Some(format!("Interface: {interface}")));
+                self.interface = Some(*interface);
             }
             WorkerMessage::Done(_) => unreachable!("the caller handles the last message"),
         }
