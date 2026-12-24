@@ -6,8 +6,7 @@ use std::collections::HashSet;
 use unicode_width::UnicodeWidthStr;
 use zweidraehte_ets_files::Device;
 pub use zweidraehte_ets_files::runtime::presentation::{
-    ContentItem, NodeType, ParameterTable, ParameterTableCell, ParameterTableColumn, ParameterTableRow,
-    TreeBuilderVisitor, VisibleNodeType, VisibleTreeNode, WidgetType,
+    ContentItem, NodeType, ParameterTable, ParameterTableCell, ParameterTableColumn, ParameterTableRow, WidgetType,
 };
 use zweidraehte_ets_files::runtime::presentation::{FormNode, FormPresentation};
 
@@ -70,7 +69,6 @@ impl TerminalContentWidth for ContentItem {
             ContentItem::Parameter { text, .. } | ContentItem::Picture { text: Some(text), .. } => {
                 text.lines().map(UnicodeWidthStr::width).max()
             }
-            ContentItem::CommObject { name, .. } => Some(UnicodeWidthStr::width(name.as_str()) + 2),
             ContentItem::Separator { .. } | ContentItem::Picture { text: None, .. } | ContentItem::Table(_) => None,
         }
     }
@@ -79,10 +77,6 @@ impl TerminalContentWidth for ContentItem {
         match self {
             ContentItem::Parameter { suffix, widget, .. } => {
                 Some(widget.display_width(suffix.as_deref().unwrap_or("")))
-            }
-            ContentItem::CommObject { function, dpt, .. } => {
-                let dpt_width = if dpt.is_empty() { 0 } else { UnicodeWidthStr::width(dpt.as_str()) + 3 };
-                Some(UnicodeWidthStr::width(function.as_str()) + dpt_width)
             }
             // Keep a useful value area for the image even when its label is long.
             ContentItem::Picture { .. } => Some(24),

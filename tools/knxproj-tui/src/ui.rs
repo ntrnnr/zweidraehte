@@ -1211,18 +1211,6 @@ fn create_content_lines<'a>(
                 .collect()
         }
         ContentItem::Separator { text, ui_hint } => separator_lines(text.as_deref(), ui_hint.as_deref(), width, bg),
-        ContentItem::CommObject { name, function, dpt } => {
-            // Display comm object with distinctive styling
-            let label = padded_string(&format!("📡{name}"), label_width);
-
-            // Show function and DPT in value area
-            let info = if dpt.is_empty() { function.clone() } else { format!("{} [{}]", function, dpt) };
-
-            vec![Line::from(vec![
-                Span::styled(label, Style::default().fg(Color::Cyan).bg(bg)),
-                Span::styled(info, Style::default().fg(Color::DarkGray).bg(bg)),
-            ])]
-        }
         ContentItem::Picture { .. } => {
             // Pictures are handled separately by render_picture_item
             vec![Line::from(vec![])]

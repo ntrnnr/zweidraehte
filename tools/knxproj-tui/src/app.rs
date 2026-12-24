@@ -36,7 +36,7 @@ mod workspace;
 
 pub use form::{
     ContentItem, FormView, NodeType, ParameterTable, ParameterTableCell, ParameterTableColumn, ParameterTableRow,
-    TreeBuilderVisitor, TreeNode, VisibleNodeType, VisibleTreeNode, WidgetType,
+    TreeNode, WidgetType,
 };
 pub use operations::{InterfaceMenu, OperationPopup, OperationUi, ProgrammingDialog, ProgrammingTarget};
 #[cfg(feature = "images")]
@@ -3432,7 +3432,7 @@ mod project_editor_tests {
 
         let page_index = app.form.tree_nodes
             .iter()
-            .position(|node| matches!(&node.node_type, NodeType::ModuleInstance { instance_id, .. } if instance_id == "M-00FA_A-2_MD-PAGE_M-1"))
+            .position(|node| matches!(&node.node_type, NodeType::ParameterBlock { module: Some(module), .. } if module == "M-00FA_A-2_MD-PAGE_M-1"))
             .expect("module page is visible");
         assert_eq!(app.form.tree_nodes[page_index].depth, 3);
         assert_eq!(app.form.tree_nodes[page_index - 1].name, "Page configuration");
@@ -3443,7 +3443,7 @@ mod project_editor_tests {
             app.form.tree_nodes.iter().map(|node| (&node.name, node.depth, &node.node_type)).collect::<Vec<_>>()
         );
         assert!(!app.form.tree_nodes.iter().any(
-            |node| matches!(&node.node_type, NodeType::ModuleInstance { instance_id, .. } if instance_id == "M-00FA_A-2_MD-INLINE_M-1")
+            |node| matches!(&node.node_type, NodeType::ParameterBlock { module: Some(module), .. } if module == "M-00FA_A-2_MD-INLINE_M-1")
         ));
 
         app.navigation.selected_tree_idx = page_index - 1;
@@ -3484,11 +3484,10 @@ mod project_editor_tests {
 
         app.set_parameter("M-00FA_A-2_MD-PAGE_M-1::M-00FA_A-2_MD-PAGE_P-STYLE_R-1", ParameterValue::Integer(1));
         assert_eq!(
-            FormPresentation::new(&app.product_view().device).get_module_selector_value(
-                "M-00FA_A-2_MD-PAGE_P-STYLE_R-1",
-                app.product_view().device.get_expanded_module("M-00FA_A-2_MD-PAGE_M-1").expect("page remains expanded")
-            ),
-            Some(1)
+            app.product_view()
+                .device
+                .get_module_parameter_value_by_composite_id("M-00FA_A-2_MD-PAGE_M-1::M-00FA_A-2_MD-PAGE_P-STYLE_R-1"),
+            Some(&ParameterValue::Integer(1))
         );
         assert!(
             app.product_view()

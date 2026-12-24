@@ -1006,13 +1006,8 @@ impl Device {
         self.expanded_modules.get(instance_id)
     }
 
-    /// The current instances of the authored `Module` `prototype_id` within the
-    /// instance `outer`, or within the program, in no particular order.
-    fn instances_of(&self, outer: Option<&str>, prototype_id: &str) -> Vec<&ExpandedModule> {
-        self.expanded_modules
-            .values()
-            .filter(|module| module.outer.as_deref() == outer && module.prototype_id == prototype_id)
-            .collect()
+    pub(crate) fn instance_index(&self) -> InstanceIndex<'_> {
+        index_instances(&self.expanded_modules)
     }
 
     /// Get a module definition by ID.
@@ -1281,13 +1276,7 @@ impl Device {
     /// Looks up parameter ref values and substitutes them into the text.
     /// If the ref is not found or empty, uses the default value (if provided).
     pub fn interpolate_text(&self, text: &str) -> String {
-        interpolate_patterns(text, |pattern| {
-            let (ref_num, default_text) = parse_pattern(pattern);
-            match self.resolve_param_ref_value(ref_num) {
-                Some(value) if !value.is_empty() => Some(value),
-                _ => default_text.map(|s| s.to_string()),
-            }
-        })
+        self.interpolate(text, None, None)
     }
 
     /// Interpolate text with module context for `{{ArgName}}` patterns.
@@ -1295,12 +1284,13 @@ impl Device {
     /// First tries to resolve as a module argument, then falls back to
     /// device-level parameter ref lookup.
     pub fn interpolate_module_text(&self, text: &str, module: &ExpandedModule) -> String {
-        self.interpolate_module_text_with_param(text, module, None)
+        self.interpolate(text, Some(module), None)
     }
 
     /// Interpolate text with module context and optional text parameter value.
     ///
     /// The `text_param_value` is used for `{{0}}` substitution when provided.
+    /// An empty one gives the pattern its default.
     /// This is typically the value of the parameter referenced by TextParameterRefId.
     pub fn interpolate_module_text_with_param(
         &self,
@@ -1308,61 +1298,52 @@ impl Device {
         module: &ExpandedModule,
         text_param_value: Option<&str>,
     ) -> String {
-        interpolate_patterns(text, |pattern| {
-            // First, try direct argument lookup
-            if let Some(value) = module.args.get(pattern) {
+        self.interpolate(text, Some(module), text_param_value)
+    }
+
+    /// The title of a channel or a block in `module`, or in the program. The
+    /// parameter `text_parameter_ref`, its `TextParameterRefId`, has what
+    /// `{{0}}` stands for: a name that the user gave it. A number is no name.
+    pub(crate) fn interpolate_title(
+        &self,
+        text: &str,
+        module: Option<&ExpandedModule>,
+        text_parameter_ref: Option<&str>,
+    ) -> String {
+        // Without a name it is empty rather than unknown: the pattern then has
+        // its default, and nothing else of the product is taken for the name.
+        let value = text_parameter_ref.map(|ref_id| {
+            match self.script_parameter_value(&self.scoped_parameter_id(module, ref_id)) {
+                Some(ParameterValue::Text(text)) => text,
+                _ => String::new(),
+            }
+        });
+
+        self.interpolate(text, module, value.as_deref())
+    }
+
+    fn interpolate(&self, text: &str, module: Option<&ExpandedModule>, text_parameter: Option<&str>) -> String {
+        interpolate_patterns(text, &|key| {
+            if let Some(value) = module.and_then(|module| module.args.get(key)) {
                 return Some(format_arg_value(value));
             }
 
-            // Try to interpret as a number index for text args ({{0}}, {{1}}, etc.)
-            if let Ok(idx) = pattern.parse::<usize>() {
-                if idx == 0 {
-                    // {{0}} is typically the text parameter value
-                    return text_param_value.map(|s| s.to_string()).or_else(|| {
-                        // Fall back to first text argument if available
-                        module
-                            .args
-                            .values()
-                            .filter_map(|v| match v {
-                                ModuleArgValue::Text(s) => Some(s.clone()),
-                                _ => None,
-                            })
-                            .next()
-                    });
-                } else {
-                    // Find the idx-th text argument
-                    let text_args: Vec<_> = module
-                        .args
-                        .values()
-                        .filter_map(|v| match v {
-                            ModuleArgValue::Text(s) => Some(s.clone()),
-                            _ => None,
-                        })
-                        .collect();
-                    return text_args.get(idx).cloned();
-                }
+            if key == "0" && text_parameter.is_some() {
+                return text_parameter.map(str::to_owned);
             }
 
-            // Fall back to device-level param ref
-            let (ref_num, default_text) = parse_pattern(pattern);
-            match self.resolve_param_ref_value(ref_num) {
-                Some(value) if !value.is_empty() => Some(value),
-                _ => default_text.map(|s| s.to_string()),
-            }
+            // Other numbers are those of the text arguments of a module.
+            let argument = key.parse::<usize>().ok().and_then(|index| {
+                let texts = module?.args.values().filter_map(|value| match value {
+                    ModuleArgValue::Text(text) => Some(text.clone()),
+                    ModuleArgValue::Numeric(_) => None,
+                });
+
+                texts.into_iter().nth(index)
+            });
+
+            argument.or_else(|| self.resolve_param_ref_value(key))
         })
-    }
-
-    /// Interpolate `{{0}}` pattern using TextParameterRefId.
-    ///
-    /// Used for channel names where `{{0}}` is replaced with the value
-    /// of the parameter referenced by TextParameterRefId.
-    pub fn interpolate_channel_text(&self, text: &str, text_param_ref_id: Option<&str>) -> String {
-        if !text.contains("{{0}}") {
-            return text.to_string();
-        }
-
-        let value = text_param_ref_id.and_then(|id| self.resolve_text_param_ref(id)).unwrap_or_default();
-        text.replace("{{0}}", &value)
     }
 
     /// Resolve a parameter ref value to a string.
@@ -1421,21 +1402,6 @@ impl Device {
         self.definition.param_refs.get(ref_id).or_else(|| {
             self.definition.param_ref_tails.get(ref_id).and_then(|full| self.definition.param_refs.get(full))
         })
-    }
-
-    /// Resolve a text parameter ref (used for {{0}} substitution).
-    ///
-    /// Only returns text values - integers are not converted to strings here
-    /// because {{0}} substitution is meant for actual text content (like channel names),
-    /// not numeric values.
-    fn resolve_text_param_ref(&self, ref_id: &str) -> Option<String> {
-        let param_ref = self.lookup_param_ref(ref_id)?;
-        let value = self.get_parameter_value(&param_ref.id)?;
-
-        match value {
-            ParameterValue::Text(s) if !s.is_empty() => Some(s.clone()),
-            _ => None,
-        }
     }
 
     // ========================================================================
@@ -1791,7 +1757,7 @@ impl Device {
 
     /// The current value of a root or module configuration ID as a script
     /// reads it, including values imposed by active assignments.
-    fn script_parameter_value(&self, id: &str) -> Option<ParameterValue> {
+    pub(crate) fn script_parameter_value(&self, id: &str) -> Option<ParameterValue> {
         if id.contains("::") {
             self.get_module_parameter_value_by_composite_id(id).cloned()
         } else {
@@ -1990,6 +1956,23 @@ impl Device {
         })
     }
 
+    /// The name that the device has for the parameter reference `ref_id` as it
+    /// is seen in `module`, or in the program.
+    pub(crate) fn scoped_parameter_id(&self, module: Option<&ExpandedModule>, ref_id: &str) -> String {
+        self.qualify_parameter_ref(module.map(|module| module.instance_id.as_str()), ref_id)
+    }
+
+    /// What a choice in `module`, or in the program, goes by.
+    pub(crate) fn selector_value(&self, module: Option<&ExpandedModule>, ref_id: &str) -> Option<i64> {
+        let id = self.scoped_parameter_id(module, ref_id);
+        let value = match id.contains("::") {
+            true => self.get_module_parameter_value_by_composite_id(&id),
+            false => self.get_parameter_value(&id),
+        };
+
+        selector_integer(value?)
+    }
+
     /// A module's dynamic program may refer to parameters declared by that
     /// module, by the ones that it is in, and by the application. Qualify only references
     /// that a module definition has; otherwise the invented
@@ -2052,24 +2035,6 @@ impl Device {
             self.param_values.get(&reference.ref_id)
         }
     }
-
-    fn get_selector_value(&self, param_ref_id: &str) -> Option<i64> {
-        let param_ref = self.definition.param_refs.get(param_ref_id)?;
-        let param_value =
-            if self.touched_param_refs.contains(param_ref_id) || !self.touched_params.contains(&param_ref.ref_id) {
-                self.param_ref_values.get(param_ref_id)?
-            } else {
-                self.param_values.get(&param_ref.ref_id)?
-            };
-
-        // `param_ref_values` already holds the reference's own default,
-        // parsed with the parameter's type, until the parameter is edited.
-        match param_value {
-            ParameterValue::Integer(v) => Some(*v),
-            ParameterValue::Float(v) => Some(*v as i64),
-            _ => None,
-        }
-    }
 }
 
 fn insert_derived_value(
@@ -2082,45 +2047,6 @@ fn insert_derived_value(
         modules.insert(id, value);
     } else {
         root.insert(id, value);
-    }
-}
-
-// ============================================================================
-// ConditionEvaluator Implementation
-// ============================================================================
-
-impl crate::runtime::model::ConditionEvaluator for Device {
-    fn get_selector_value(&self, param_ref_id: &str) -> Option<i64> {
-        // Delegate to Device's internal method
-        Device::get_selector_value(self, param_ref_id)
-    }
-
-    fn get_selector_value_with_module(
-        &self,
-        param_ref_id: &str,
-        module_ctx: Option<&crate::runtime::model::VisitorModuleContext>,
-    ) -> Option<i64> {
-        // If module context is provided, first try module parameter lookup
-        if let Some(owner) = module_ctx.and_then(|scope| scope.owner_of(param_ref_id)) {
-            let composite_id = format!("{}::{param_ref_id}", owner.instance_id);
-            if let Some(value) = self.get_module_parameter_value_by_composite_id(&composite_id) {
-                return match value {
-                    ParameterValue::Integer(v) => Some(*v),
-                    ParameterValue::Float(v) => Some(*v as i64),
-                    _ => None,
-                };
-            }
-        }
-
-        // Fall back to main device parameter lookup
-        Device::get_selector_value(self, param_ref_id)
-    }
-
-    fn module_instances(&self, outer: Option<&str>, prototype: &Module) -> Vec<Module> {
-        let mut modules = self.instances_of(outer, &prototype.id);
-        modules.sort_by(|left, right| left.rounds.cmp(&right.rounds));
-
-        modules.into_iter().map(|expanded| expanded.module.clone()).collect()
     }
 }
 
@@ -2142,7 +2068,7 @@ struct VisibilityReadCtx<'a> {
 
 /// The instances of every authored `Module`: by the instance that it is in, and
 /// by its own ID, in the order of the rounds that made them.
-type InstanceIndex<'a> = HashMap<(Option<&'a str>, &'a str), Vec<&'a ExpandedModule>>;
+pub(crate) type InstanceIndex<'a> = HashMap<(Option<&'a str>, &'a str), Vec<&'a ExpandedModule>>;
 
 fn index_instances(expanded: &HashMap<String, ExpandedModule>) -> InstanceIndex<'_> {
     let mut index: InstanceIndex<'_> = HashMap::new();
@@ -2598,30 +2524,53 @@ fn traverse_module(
 // Helper Functions
 // ============================================================================
 
-/// Core interpolation loop for `{{pattern}}` substitution.
-fn interpolate_patterns(text: &str, mut resolver: impl FnMut(&str) -> Option<String>) -> String {
-    if !text.contains("{{") {
-        return text.to_string();
-    }
-
+/// Replace every `{{key}}` and `{{key:default}}` by what `resolve` has for the
+/// key. The default is for a key without a value or with an empty one, and can
+/// have patterns in it: `{{0:Button {{ChNo}}}}`.
+fn interpolate_patterns(text: &str, resolve: &dyn Fn(&str) -> Option<String>) -> String {
     let mut result = String::with_capacity(text.len());
     let mut remaining = text;
 
     while let Some(start) = remaining.find("{{") {
         result.push_str(&remaining[..start]);
-        if let Some(end) = remaining[start..].find("}}") {
-            let pattern = &remaining[start + 2..start + end];
-            if let Some(replacement) = resolver(pattern) {
-                result.push_str(&replacement);
-            }
-            remaining = &remaining[start + end + 2..];
-        } else {
-            result.push_str(&remaining[start..]);
-            break;
+        remaining = &remaining[start..];
+
+        let Some(end) = pattern_end(remaining) else { break };
+        let (key, default) = parse_pattern(&remaining[2..end - 2]);
+        match resolve(key).filter(|value| !value.is_empty()) {
+            Some(value) => result.push_str(&value),
+            None => result.push_str(&default.map(|text| interpolate_patterns(text, resolve)).unwrap_or_default()),
         }
+        remaining = &remaining[end..];
     }
+
     result.push_str(remaining);
     result
+}
+
+/// Where the pattern that `text` starts with ends, with the ones inside it.
+fn pattern_end(text: &str) -> Option<usize> {
+    let (mut depth, mut position) = (0, 0);
+    loop {
+        let rest = &text[position..];
+        let next = rest.find(['{', '}'])?;
+        let braces = &rest[next..];
+        position += next;
+
+        if braces.starts_with("{{") {
+            depth += 1;
+        } else if braces.starts_with("}}") {
+            depth -= 1;
+        } else {
+            position += 1;
+            continue;
+        }
+
+        position += 2;
+        if depth == 0 {
+            return Some(position);
+        }
+    }
 }
 
 /// Parse a pattern like "ref" or "ref:default" into (ref, Option<default>).
@@ -4092,6 +4041,67 @@ mod tests {
     }
 
     #[test]
+    fn what_a_module_has_is_shown_where_the_module_is() {
+        use crate::runtime::presentation::{ContentItem, FormNode, FormPresentation};
+
+        fn outline(nodes: &[FormNode], depth: usize, lines: &mut Vec<String>) {
+            for node in nodes {
+                lines.push(format!("{}{}", "  ".repeat(depth), node.name));
+                outline(&node.children, depth + 1, lines);
+            }
+        }
+
+        // The channel has a name with a pattern in the default of another one.
+        let xml = nested_module_fixture().replace(
+            r#"<Channel Id="M-00FA_A-5_MD-1_SM-1_CH-1" Name="Function""#,
+            r#"<Channel Id="M-00FA_A-5_MD-1_SM-1_CH-1" Name="Function" Text="{{0:Function at {{ParamOffset}}}}" TextParameterRefId="M-00FA_A-5_MD-1_P-1_R-1""#,
+        );
+        let selected =
+            SelectedProduct::from_document(parse_application_program(&xml).expect("the fixture parses"), None, None)
+                .expect("selected nested product");
+        let mut device = Device::from_product(Arc::new(selected), None, None);
+
+        let lines = |device: &Device| {
+            let mut lines = Vec::new();
+            outline(&FormPresentation::new(device).tree(), 0, &mut lines);
+            lines
+        };
+        assert_eq!(lines(&device), [
+            "Device Settings",
+            "  Channels",
+            "    Channel 1",
+            "      Function at 12",
+            "        Function",
+            "      Function at 13",
+            "        Function",
+            "    Channel 2",
+            "      Function at 16",
+            "        Function",
+            "      Function at 17",
+            "        Function",
+        ]);
+
+        // The page of an inner function has the parameter of just that one.
+        let function = "M-00FA_A-5_MD-1_M-1@M-00FA_A-5_X-1[0000000002]_SM-1_M-3@M-00FA_A-5_MD-1_X-1[0000000001]";
+        let delay = format!("{function}::M-00FA_A-5_MD-1_SM-1_P-1_R-1");
+        let page = format!("block_{function}::M-00FA_A-5_MD-1_SM-1_PB-1");
+        let snapshot = FormPresentation::new(&device).snapshot(Some(&page));
+        assert_eq!(snapshot.page_id.as_deref(), Some(page.as_str()));
+        assert!(
+            matches!(snapshot.content.as_slice(), [ContentItem::Parameter { param_id, .. }] if *param_id == delay),
+            "{:?}",
+            snapshot.content
+        );
+
+        // A choice in the outer module takes its inner modules away with it.
+        device.set_module_parameter_value_by_composite_id(
+            "M-00FA_A-5_MD-1_M-1@M-00FA_A-5_X-1[0000000001]::M-00FA_A-5_MD-1_P-1_R-1",
+            ParameterValue::Integer(3),
+        );
+        assert_eq!(lines(&device)[2..5], ["    Channel 1", "    Channel 2", "      Function at 16"]);
+    }
+
+    #[test]
     fn modules_inside_modules_have_instances_in_every_one_of_them() {
         let selected = SelectedProduct::from_document(
             parse_application_program(&nested_module_fixture()).expect("the fixture parses"),
@@ -4712,19 +4722,24 @@ mod tests {
     fn test_interpolate_patterns() {
         // Simple pattern
         let result =
-            interpolate_patterns("Hello {{name}}", |p| if p == "name" { Some("World".to_string()) } else { None });
+            interpolate_patterns("Hello {{name}}", &|p| if p == "name" { Some("World".to_string()) } else { None });
         assert_eq!(result, "Hello World");
 
         // Pattern with default
-        let result = interpolate_patterns("Value: {{ref:default}}", |_| None);
-        assert_eq!(result, "Value: ");
+        let result = interpolate_patterns("Value: {{ref:default}}", &|_| None);
+        assert_eq!(result, "Value: default");
+
+        // Pattern in a default
+        let number = |key: &str| (key == "ChNo").then(|| "3".to_string());
+        assert_eq!(interpolate_patterns("PB {{ChNo}}: {{0:Button {{ChNo}}}}!", &number), "PB 3: Button 3!");
+        assert_eq!(interpolate_patterns("{a} {{ChNo}} {{open", &number), "{a} 3 {{open");
 
         // No patterns
-        let result = interpolate_patterns("No patterns here", |_| panic!("shouldn't be called"));
+        let result = interpolate_patterns("No patterns here", &|_| panic!("shouldn't be called"));
         assert_eq!(result, "No patterns here");
 
         // Multiple patterns
-        let result = interpolate_patterns("{{a}} and {{b}}", |p| Some(p.to_uppercase()));
+        let result = interpolate_patterns("{{a}} and {{b}}", &|p| Some(p.to_uppercase()));
         assert_eq!(result, "A and B");
     }
 

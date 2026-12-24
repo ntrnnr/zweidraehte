@@ -175,7 +175,7 @@ impl ParameterView {
             NodeType::DeviceSettings | NodeType::Channel(_) => {
                 node.children.iter().find_map(|child| self.first_page(child))
             }
-            NodeType::ParameterBlock { .. } | NodeType::ModuleInstance { .. } => Some(node.key.clone()),
+            NodeType::ParameterBlock { .. } => Some(node.key.clone()),
         }
     }
 
@@ -603,15 +603,6 @@ impl ParameterView {
                         ui.add(Label::new(strong(text.trim_end())).wrap());
                     }
                 }
-            }
-
-            ContentItem::CommObject { name, function, dpt } => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(icons::LINK.text(&palette, 15.0));
-                    ui.label(clean(name));
-                    ui.weak(clean(function));
-                    ui.weak(dpt);
-                });
             }
 
             ContentItem::Picture { ref_id, text, .. } => {

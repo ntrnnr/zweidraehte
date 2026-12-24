@@ -7,7 +7,8 @@
 //! This preserves the current TUI's supported controls. TODO: product button
 //! actions need shared runtime support.
 
-use std::{fmt, mem};
+use std::collections::HashMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,14 +16,12 @@ use crate::Device;
 use crate::runtime::configuration::{
     EffectiveFlagSources, ParameterDescription, ProductConfiguration, effective_com_objects,
 };
-use crate::runtime::model::{
-    Condition, ConditionEvaluator, DynamicVisitor, ExpandedModule, ModuleArgValue, ParameterValue,
-    VisitorModuleContext, walk_dynamic,
-};
+use crate::runtime::device::InstanceIndex;
+use crate::runtime::model::{Condition, ExpandedModule, ParameterValue};
 use crate::schema::{
-    Channel, ChannelIndependentBlock, ChannelIndependentItem, ChannelItem, Choose, DynamicSection, Module, ModuleDef,
-    ModuleDefDynamicItem, ParameterBlock, ParameterBlockItem, ParameterRefRef, ParameterSeparator, ParameterTypeDef,
-    Repeat, RepeatItem, WhenItem,
+    Channel, ChannelIndependentBlock, ChannelIndependentItem, ChannelItem, Choose, ComObjectRefRef, DynamicItem,
+    Module, ModuleDefDynamicItem, ParameterBlock, ParameterBlockItem, ParameterRefRef, ParameterSeparator,
+    ParameterTypeDef, Repeat, RepeatItem, When, WhenItem,
 };
 
 /// One visible navigation entry, including children regardless of UI expansion.
@@ -92,7 +91,10 @@ pub struct FormObject {
 /// ```
 pub struct FormPresentation<'a> {
     device: &'a Device,
-    content_items: Vec<ContentItem>,
+    instances: InstanceIndex<'a>,
+    /// The parameter blocks that there are with the current values, by the
+    /// module instance and the ID. They are looked up for the first page.
+    blocks: Option<HashMap<(Option<String>, String), PlacedBlock<'a>>>,
 }
 
 impl fmt::Debug for FormPresentation<'_> {
@@ -137,356 +139,16 @@ pub enum NodeType {
     /// Device-wide settings (ChannelIndependentBlock)
     DeviceSettings,
     /// A channel, identified by its `Id` (channels can be nested in
-    /// Dynamic-level chooses, so there is no stable index to hold).
+    /// Dynamic-level chooses, so there is no stable index to hold), which
+    /// follows the instance and `::` in a module.
     Channel(String),
-    /// A parameter block within device settings or channel
+    /// A parameter block
     ParameterBlock {
-        /// Parent: None = device settings, Some(id) = channel
-        parent: Option<String>,
+        /// The module instance that it is in, if it is in one.
+        module: Option<String>,
         /// Exact block identity; display names are not necessarily unique.
         block_id: String,
     },
-    /// A module instance
-    ModuleInstance {
-        /// Module instance ID
-        instance_id: String,
-        /// Parent context: None = device level, Some(id) = channel
-        parent: Option<String>,
-    },
-}
-
-// ============================================================================
-// Tree Builder Visitor
-// ============================================================================
-
-/// Intermediate tree node for building the sidebar tree.
-///
-/// This is collected by TreeBuilderVisitor and then flattened to TreeNode
-/// based on expansion state.
-#[derive(Debug, Clone)]
-pub struct VisibleTreeNode {
-    /// Unique identifier
-    pub id: String,
-    /// Display name (may need interpolation)
-    pub raw_name: String,
-    /// Node type
-    pub node_type: VisibleNodeType,
-    /// Children (parameter blocks and modules)
-    pub children: Vec<VisibleTreeNode>,
-}
-
-/// Type of node in the visible tree.
-#[derive(Debug, Clone)]
-pub enum VisibleNodeType {
-    /// Channel-independent block (device settings)
-    DeviceSettings,
-    /// A channel, by its `Id`
-    Channel { id: String },
-    /// A parameter block, with the id of the channel it sits in (None
-    /// for device settings)
-    ParameterBlock { block_id: String, parent_channel: Option<String> },
-    /// A module instance, with the id of the channel it sits in
-    Module { instance_id: String, parent_channel: Option<String> },
-}
-
-/// Visitor that builds a tree of visible elements.
-///
-/// This visitor walks the dynamic section and builds an intermediate tree
-/// structure representing only the visible blocks and modules. The tree
-/// can then be flattened to `TreeNode` list based on expansion state.
-pub struct TreeBuilderVisitor<'a> {
-    /// Reference to device for visibility checks and text interpolation
-    device: &'a Device,
-    /// Root nodes (CIB and channels)
-    root_nodes: Vec<VisibleTreeNode>,
-    /// Current channel id (None when in CIB)
-    current_channel_id: Option<String>,
-    /// Stack of parent nodes we're building into
-    node_stack: Vec<VisibleTreeNode>,
-    /// Whether each entered application-level block contributed a tree node.
-    /// This pairs enter/leave callbacks while allowing empty blocks to remain
-    /// absent without flattening their visible siblings.
-    parameter_block_nodes: Vec<bool>,
-    /// Module nesting depth (internal blocks belong to the module placement,
-    /// not directly to the application's navigation tree).
-    module_depth: usize,
-
-    /// Nesting depth below a block hidden from the ETS parameter dialog.
-    hidden_parameter_block_depth: usize,
-}
-
-impl<'a> TreeBuilderVisitor<'a> {
-    /// Create a new visitor for building the tree.
-    pub fn new(device: &'a Device) -> Self {
-        Self {
-            device,
-            root_nodes: Vec::new(),
-            current_channel_id: None,
-            node_stack: Vec::new(),
-            parameter_block_nodes: Vec::new(),
-            module_depth: 0,
-            hidden_parameter_block_depth: 0,
-        }
-    }
-
-    /// Consume the visitor and return the collected tree nodes.
-    pub fn into_tree(self) -> Vec<VisibleTreeNode> {
-        self.root_nodes
-    }
-
-    /// Pre-ETS4-style blocks title themselves via `ParamRefId`: ETS shows the
-    /// referenced parameter's text (with the ref's own override winning).
-    fn block_has_visible_items(&self, block: &ParameterBlock) -> bool {
-        for item in &block.items {
-            match item {
-                ParameterBlockItem::ParameterBlock(nested) => {
-                    if self.block_has_visible_items(nested) {
-                        return true;
-                    }
-                }
-                ParameterBlockItem::ParameterBlockRename(_) => {}
-                ParameterBlockItem::ParameterRefRef(prr) => {
-                    if self.device.is_param_ref_visible(&prr.ref_id) {
-                        return true;
-                    }
-                }
-                ParameterBlockItem::ComObjectRefRef(corr) => {
-                    if self.device.is_com_object_ref_visible(&corr.ref_id) {
-                        return true;
-                    }
-                }
-                ParameterBlockItem::Choose(_) => {
-                    // Choose blocks may contain visible items
-                    return true;
-                }
-                ParameterBlockItem::ParameterSeparator(_)
-                | ParameterBlockItem::Button(_)
-                | ParameterBlockItem::Rows(_)
-                | ParameterBlockItem::Columns(_) => {}
-                // Like their `when` counterparts, the editor neither renders
-                // nested channels inside blocks nor applies assignments.
-                ParameterBlockItem::Assign(_) | ParameterBlockItem::Channel(_) => {}
-                ParameterBlockItem::Module(_) | ParameterBlockItem::Repeat(_) => {
-                    // Materialized modules are pages of their own. Their
-                    // containing block must therefore remain in the tree even
-                    // when it has no direct scalar parameters.
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn block_header_text(&self, block: &ParameterBlock) -> Option<String> {
-        let ref_id = block.param_ref_id.as_ref()?;
-        let param_ref = self.device.get_parameter_ref(ref_id)?;
-        let text = match &param_ref.text {
-            Some(text) => text.clone(),
-            None => self.device.get_parameter_info(&param_ref.ref_id)?.text.clone(),
-        };
-        (!text.is_empty()).then_some(text)
-    }
-}
-
-impl<'a> DynamicVisitor for TreeBuilderVisitor<'a> {
-    fn enter_channel_independent_block(&mut self, _block: &ChannelIndependentBlock) {
-        self.current_channel_id = None;
-        // Create device settings node that will collect children
-        self.node_stack.push(VisibleTreeNode {
-            id: "device".to_string(),
-            raw_name: "Device Settings".to_string(),
-            node_type: VisibleNodeType::DeviceSettings,
-            children: Vec::new(),
-        });
-    }
-
-    fn leave_channel_independent_block(&mut self, _block: &ChannelIndependentBlock) {
-        if let Some(node) = self.node_stack.pop() {
-            // Only add if it has children (visible blocks)
-            if !node.children.is_empty() {
-                self.root_nodes.push(node);
-            }
-        }
-    }
-
-    fn enter_channel(&mut self, channel: &Channel) {
-        if self.hidden_parameter_block_depth > 0 {
-            return;
-        }
-
-        self.current_channel_id = Some(channel.id.clone());
-
-        let raw_name = channel.text.clone().unwrap_or_else(|| channel.name.clone());
-
-        self.node_stack.push(VisibleTreeNode {
-            id: format!("channel_{}", channel.id),
-            raw_name,
-            node_type: VisibleNodeType::Channel { id: channel.id.clone() },
-            children: Vec::new(),
-        });
-    }
-
-    fn leave_channel(&mut self, _channel: &Channel) {
-        if self.hidden_parameter_block_depth > 0 {
-            return;
-        }
-
-        if let Some(node) = self.node_stack.pop() {
-            self.root_nodes.push(node);
-        }
-        self.current_channel_id = None;
-    }
-
-    fn enter_parameter_block(&mut self, block: &ParameterBlock) {
-        // An invisible block's selector parameters can still drive dynamic
-        // communication objects, but neither it nor nested pages belong in
-        // the parameter tree.
-        if self.hidden_parameter_block_depth > 0 || block.access.as_deref() == Some("None") {
-            self.hidden_parameter_block_depth += 1;
-            return;
-        }
-
-        // Skip module-internal ParameterBlocks from tree (modules show their own content)
-        if self.module_depth > 0 {
-            return;
-        }
-
-        // Inline blocks are layout containers inside their owning page, not
-        // navigation pages. Their nested content still gets traversed and is
-        // rendered when the parent page is selected.
-        let visible = block.inline != Some(true) && self.block_has_visible_items(block);
-        self.parameter_block_nodes.push(visible);
-        if !visible {
-            return;
-        }
-
-        let block_name = block.name.clone().unwrap_or_else(|| block.id.clone());
-        // An active ParameterBlockRename replaces the block's title.
-        let raw_text = self
-            .device
-            .active_block_rename(&block.id)
-            .map(str::to_string)
-            .or_else(|| block.text.clone())
-            .or_else(|| self.block_header_text(block))
-            .unwrap_or_else(|| block_name.clone());
-
-        let id = format!("block_{}", block.id);
-
-        let child_node = VisibleTreeNode {
-            id,
-            raw_name: raw_text,
-            node_type: VisibleNodeType::ParameterBlock {
-                block_id: block.id.clone(),
-                parent_channel: self.current_channel_id.clone(),
-            },
-            children: Vec::new(),
-        };
-
-        // Keep the block on the stack until its complete nested subtree has
-        // been visited. The former append-only approach made every page a
-        // direct child of its channel.
-        self.node_stack.push(child_node);
-    }
-
-    fn leave_parameter_block(&mut self, _block: &ParameterBlock) {
-        if self.hidden_parameter_block_depth > 0 {
-            self.hidden_parameter_block_depth -= 1;
-            return;
-        }
-
-        if self.module_depth > 0 {
-            return;
-        }
-
-        let Some(visible) = self.parameter_block_nodes.pop() else { return };
-        if !visible {
-            return;
-        }
-        let Some(node) = self.node_stack.pop() else { return };
-        if let Some(parent) = self.node_stack.last_mut() {
-            parent.children.push(node);
-        } else {
-            self.root_nodes.push(node);
-        }
-    }
-
-    fn visit_module(&mut self, module: &Module) {
-        if self.hidden_parameter_block_depth > 0 {
-            return;
-        }
-
-        // A module whose complete presentation is inline contributes its
-        // fields to the enclosing page. Giving it a tree node would turn the
-        // inline block's conventional `#` table label into a fake sub-page.
-        if self.device.get_module_def(&module.ref_id).is_some_and(module_definition_is_inline) {
-            return;
-        }
-
-        // Only add visible modules
-        if !self.device.is_module_visible(&module.id) {
-            return;
-        }
-
-        let id = if let Some(ch_id) = &self.current_channel_id {
-            format!("channel_{}_module_{}", ch_id, module.id)
-        } else {
-            format!("device_module_{}", module.id)
-        };
-
-        // Get raw name - will be interpolated later
-        let raw_name = module.name.clone().unwrap_or_else(|| module.id.clone());
-
-        let child_node = VisibleTreeNode {
-            id,
-            raw_name,
-            node_type: VisibleNodeType::Module {
-                instance_id: module.id.clone(),
-                parent_channel: self.current_channel_id.clone(),
-            },
-            children: Vec::new(),
-        };
-
-        // Add to current parent
-        if let Some(parent) = self.node_stack.last_mut() {
-            parent.children.push(child_node);
-        }
-    }
-
-    fn enter_module(&mut self, _module: &Module, _ctx: &VisitorModuleContext) {
-        if self.hidden_parameter_block_depth > 0 {
-            return;
-        }
-
-        // Mark that we're inside a module - skip internal ParameterBlocks from tree
-        self.module_depth += 1;
-    }
-
-    fn leave_module(&mut self, _module: &Module, _ctx: &VisitorModuleContext) {
-        if self.hidden_parameter_block_depth > 0 {
-            return;
-        }
-
-        self.module_depth = self.module_depth.saturating_sub(1);
-    }
-}
-
-/// Inline-only module definitions are presentation fragments. They do not
-/// establish navigation pages of their own; the containing parameter block
-/// owns their content just like it owns an inline `ParameterBlock`.
-fn module_definition_is_inline(module_def: &ModuleDef) -> bool {
-    let Some(dynamic) = &module_def.dynamic else { return false };
-    let mut found_content = false;
-
-    for item in &dynamic.items {
-        match item {
-            ModuleDefDynamicItem::ParameterBlock(block) if block.inline == Some(true) => {
-                found_content = true;
-            }
-            _ => return false,
-        }
-    }
-
-    found_content
 }
 
 /// Item in the parameter content area.
@@ -510,8 +172,6 @@ pub enum ContentItem {
     /// a heading (single-line text), paragraph (multi-line text), or spacer
     /// (empty text)
     Separator { text: Option<String>, ui_hint: Option<String> },
-    /// A communication object (displayed inline in module content)
-    CommObject { name: String, function: String, dpt: String },
     /// A picture/image reference. ETS shows the picture parameter's
     /// `Text` in the label column, the image in the value column.
     Picture {
@@ -565,21 +225,6 @@ pub enum ParameterTableCell {
     Text(String),
 }
 
-#[derive(Clone, Copy)]
-enum TablePlacement<'a> {
-    Parameter(&'a ParameterRefRef),
-    Text(&'a ParameterSeparator),
-}
-
-impl<'a> TablePlacement<'a> {
-    fn cell(self) -> Option<&'a str> {
-        match self {
-            TablePlacement::Parameter(reference) => reference.cell.as_deref(),
-            TablePlacement::Text(separator) => separator.cell.as_deref(),
-        }
-    }
-}
-
 impl ParameterTableCell {
     /// Whether a frontend can focus this cell as a parameter control.
     pub fn is_parameter(&self) -> bool {
@@ -587,10 +232,211 @@ impl ParameterTableCell {
     }
 }
 
+// ============================================================================
+// What is active
+// ============================================================================
+
+/// An item of a dynamic section, whatever it is in: channels, blocks and
+/// branches have types of their own for the same things.
+#[derive(Clone, Copy)]
+enum Item<'a> {
+    Channel(&'a Channel),
+    Settings(&'a ChannelIndependentBlock),
+    Block(&'a ParameterBlock),
+    Choose(&'a Choose),
+    Module(&'a Module),
+    Repeat(&'a Repeat),
+    Parameter(&'a ParameterRefRef),
+    Object(&'a ComObjectRefRef),
+    Separator(&'a ParameterSeparator),
+    /// Nothing to see: assignments, renames (which the device applies),
+    /// buttons, whose handlers run in ETS only, and the rows and columns of a
+    /// table, which its block reads itself.
+    Nothing,
+}
+
+impl<'a> From<&'a DynamicItem> for Item<'a> {
+    fn from(item: &'a DynamicItem) -> Self {
+        match item {
+            DynamicItem::ChannelIndependentBlock(settings) => Self::Settings(settings),
+            DynamicItem::Channel(channel) => Self::Channel(channel),
+            DynamicItem::Choose(choose) => Self::Choose(choose),
+            DynamicItem::Module(module) => Self::Module(module),
+            DynamicItem::Repeat(repeat) => Self::Repeat(repeat),
+        }
+    }
+}
+
+impl<'a> From<&'a ModuleDefDynamicItem> for Item<'a> {
+    fn from(item: &'a ModuleDefDynamicItem) -> Self {
+        match item {
+            ModuleDefDynamicItem::ChannelIndependentBlock(settings) => Self::Settings(settings),
+            ModuleDefDynamicItem::Channel(channel) => Self::Channel(channel),
+            ModuleDefDynamicItem::ParameterBlock(block) => Self::Block(block),
+            ModuleDefDynamicItem::Choose(choose) => Self::Choose(choose),
+            ModuleDefDynamicItem::Module(module) => Self::Module(module),
+            ModuleDefDynamicItem::Repeat(repeat) => Self::Repeat(repeat),
+        }
+    }
+}
+
+impl<'a> From<&'a ChannelIndependentItem> for Item<'a> {
+    fn from(item: &'a ChannelIndependentItem) -> Self {
+        match item {
+            ChannelIndependentItem::ParameterBlock(block) => Self::Block(block),
+            ChannelIndependentItem::ComObjectRefRef(object) => Self::Object(object),
+            ChannelIndependentItem::Choose(choose) => Self::Choose(choose),
+            ChannelIndependentItem::Module(module) => Self::Module(module),
+            ChannelIndependentItem::Repeat(repeat) => Self::Repeat(repeat),
+            ChannelIndependentItem::ParameterBlockRename(_) => Self::Nothing,
+        }
+    }
+}
+
+impl<'a> From<&'a ChannelItem> for Item<'a> {
+    fn from(item: &'a ChannelItem) -> Self {
+        match item {
+            ChannelItem::ParameterBlock(block) => Self::Block(block),
+            ChannelItem::ComObjectRefRef(object) => Self::Object(object),
+            ChannelItem::Choose(choose) => Self::Choose(choose),
+            ChannelItem::Module(module) => Self::Module(module),
+            ChannelItem::Repeat(repeat) => Self::Repeat(repeat),
+            ChannelItem::ParameterBlockRename(_) => Self::Nothing,
+        }
+    }
+}
+
+impl<'a> From<&'a ParameterBlockItem> for Item<'a> {
+    fn from(item: &'a ParameterBlockItem) -> Self {
+        match item {
+            ParameterBlockItem::ParameterBlock(block) => Self::Block(block),
+            ParameterBlockItem::ParameterRefRef(parameter) => Self::Parameter(parameter),
+            ParameterBlockItem::ComObjectRefRef(object) => Self::Object(object),
+            ParameterBlockItem::ParameterSeparator(separator) => Self::Separator(separator),
+            ParameterBlockItem::Choose(choose) => Self::Choose(choose),
+            ParameterBlockItem::Module(module) => Self::Module(module),
+            ParameterBlockItem::Repeat(repeat) => Self::Repeat(repeat),
+            ParameterBlockItem::Channel(channel) => Self::Channel(channel),
+            ParameterBlockItem::Assign(_)
+            | ParameterBlockItem::Button(_)
+            | ParameterBlockItem::Rows(_)
+            | ParameterBlockItem::Columns(_)
+            | ParameterBlockItem::ParameterBlockRename(_) => Self::Nothing,
+        }
+    }
+}
+
+impl<'a> From<&'a WhenItem> for Item<'a> {
+    fn from(item: &'a WhenItem) -> Self {
+        match item {
+            WhenItem::ParameterBlock(block) => Self::Block(block),
+            WhenItem::ParameterRefRef(parameter) => Self::Parameter(parameter),
+            WhenItem::ComObjectRefRef(object) => Self::Object(object),
+            WhenItem::ParameterSeparator(separator) => Self::Separator(separator),
+            WhenItem::Choose(choose) => Self::Choose(choose),
+            WhenItem::Module(module) => Self::Module(module),
+            WhenItem::Repeat(repeat) => Self::Repeat(repeat),
+            WhenItem::Channel(channel) => Self::Channel(channel),
+            WhenItem::Assign(_) | WhenItem::Button(_) | WhenItem::ParameterBlockRename(_) => Self::Nothing,
+        }
+    }
+}
+
+impl<'a> From<&'a RepeatItem> for Item<'a> {
+    fn from(item: &'a RepeatItem) -> Self {
+        match item {
+            RepeatItem::Module(module) => Self::Module(module),
+            RepeatItem::Choose(choose) => Self::Choose(choose),
+            RepeatItem::Repeat(repeat) => Self::Repeat(repeat),
+        }
+    }
+}
+
+/// The module instance that something is in; `None` for the program itself.
+type Scope<'a> = Option<&'a ExpandedModule>;
+
+/// A parameter block that is there with the current values, and where.
+#[derive(Clone, Copy)]
+struct PlacedBlock<'a> {
+    block: &'a ParameterBlock,
+    scope: Scope<'a>,
+}
+
 impl<'device> FormPresentation<'device> {
     pub fn new(device: &'device Device) -> Self {
-        Self { device, content_items: Vec::new() }
+        Self { device, instances: device.instance_index(), blocks: None }
     }
+
+    /// The items that are there with the current values. A choice, a repeat
+    /// and a module stand for what is in them: none of them is anything to
+    /// see, so what a module has is where the module is.
+    fn active<I>(&self, items: &'device [I], scope: Scope<'device>) -> Vec<(Item<'device>, Scope<'device>)>
+    where
+        Item<'device>: From<&'device I>,
+    {
+        let mut active = Vec::new();
+        self.collect_active(items, scope, &mut active);
+
+        active
+    }
+
+    fn collect_active<I>(
+        &self,
+        items: &'device [I],
+        scope: Scope<'device>,
+        active: &mut Vec<(Item<'device>, Scope<'device>)>,
+    ) where
+        Item<'device>: From<&'device I>,
+    {
+        for item in items {
+            match Item::from(item) {
+                Item::Choose(choose) => {
+                    for when in self.chosen(choose, scope) {
+                        self.collect_active::<WhenItem>(&when.items, scope, active);
+                    }
+                }
+                Item::Repeat(repeat) => self.collect_active::<RepeatItem>(&repeat.items, scope, active),
+                Item::Module(module) => {
+                    let outer = scope.map(|scope| scope.instance_id.as_str());
+                    let instances = self.instances.get(&(outer, module.id.as_str()));
+
+                    for &instance in instances.into_iter().flatten() {
+                        let definition = self.device.get_module_def(&instance.module_def_id);
+                        if let Some(dynamic) = definition.and_then(|definition| definition.dynamic.as_ref()) {
+                            self.collect_active::<ModuleDefDynamicItem>(&dynamic.items, Some(instance), active);
+                        }
+                    }
+                }
+                Item::Nothing => {}
+                item => active.push((item, scope)),
+            }
+        }
+    }
+
+    /// The branches of `choose` that its selector has now. There can be
+    /// several, and the default one is only for when there is no other.
+    fn chosen(&self, choose: &'device Choose, scope: Scope<'device>) -> Vec<&'device When> {
+        let selector = self.device.selector_value(scope, &choose.param_ref_id);
+        let matching = choose.whens.iter().filter(|when| {
+            !when.default.unwrap_or(false)
+                && when
+                    .test
+                    .as_deref()
+                    .and_then(Condition::parse)
+                    .is_some_and(|condition| selector.is_some_and(|value| condition.matches(value)))
+        });
+        let matching: Vec<_> = matching.collect();
+
+        if matching.is_empty() {
+            return choose.whens.iter().find(|when| when.default.unwrap_or(false)).into_iter().collect();
+        }
+
+        matching
+    }
+
+    // ========================================================================
+    // Pages
+    // ========================================================================
 
     /// Render the requested page, falling back to the first page if an edit
     /// removed it. The returned `page_id` is always the actual selected page.
@@ -630,7 +476,7 @@ impl<'device> FormPresentation<'device> {
             })
             .collect();
         FormSnapshot {
-            version: 1,
+            version: 2,
             program_id: self.device.program().id.clone(),
             tree,
             page_id,
@@ -643,41 +489,118 @@ impl<'device> FormPresentation<'device> {
     /// All currently visible groups and pages, in authored order.
     pub fn tree(&self) -> Vec<FormNode> {
         let Some(dynamic) = self.device.dynamic_section() else { return Vec::new() };
-        let mut visitor = TreeBuilderVisitor::new(self.device);
-        walk_dynamic(dynamic, &mut visitor, self.device, self.device.module_defs());
-        visitor.into_tree().into_iter().map(|node| self.resolve_node(node, dynamic)).collect()
+
+        self.nodes(self.active(&dynamic.items, None))
     }
 
-    fn resolve_node(&self, node: VisibleTreeNode, dynamic: &DynamicSection) -> FormNode {
-        let (name, node_type) = match node.node_type {
-            VisibleNodeType::DeviceSettings => (node.raw_name, NodeType::DeviceSettings),
-            VisibleNodeType::Channel { id } => {
-                let name = if let Some(channel) = dynamic.find_channel(&id) {
-                    self.device.interpolate_channel_text(&node.raw_name, channel.text_parameter_ref_id.as_deref())
-                } else {
-                    self.device.interpolate_text(&node.raw_name)
-                };
-                (name, NodeType::Channel(id))
+    fn nodes(&self, items: Vec<(Item<'device>, Scope<'device>)>) -> Vec<FormNode> {
+        let mut nodes = Vec::new();
+
+        for (item, scope) in items {
+            match item {
+                Item::Settings(settings) => {
+                    let children = self.nodes(self.active(&settings.items, scope));
+                    // A module has no settings of the device: what it has
+                    // outside of a channel belongs to where the module is.
+                    if scope.is_some() {
+                        nodes.extend(children);
+                    } else if !children.is_empty() {
+                        nodes.push(FormNode {
+                            id: "device".to_owned(),
+                            name: "Device Settings".to_owned(),
+                            node_type: NodeType::DeviceSettings,
+                            children,
+                        });
+                    }
+                }
+                Item::Channel(channel) => {
+                    let text = channel.text.as_deref().unwrap_or(&channel.name);
+                    let id = scoped_id(scope, &channel.id);
+
+                    nodes.push(FormNode {
+                        id: format!("channel_{id}"),
+                        name: self.device.interpolate_title(text, scope, channel.text_parameter_ref_id.as_deref()),
+                        node_type: NodeType::Channel(id),
+                        children: self.nodes(self.active(&channel.items, scope)),
+                    });
+                }
+                // `Access="None"` keeps a block out of the forms with all that
+                // is in it. Its choices can still be of use to the device.
+                Item::Block(block) if block.access.as_deref() != Some("None") => {
+                    let items = self.active(&block.items, scope);
+                    let is_page = block.inline != Some(true) && self.is_shown(block, &items, scope);
+                    let children = self.nodes(items);
+
+                    if !is_page {
+                        // An inline block is a part of the page around it. What
+                        // has pages of its own in it still has them.
+                        nodes.extend(children);
+                        continue;
+                    }
+
+                    nodes.push(FormNode {
+                        id: format!("block_{}", scoped_id(scope, &block.id)),
+                        name: self.block_title(block, scope),
+                        node_type: NodeType::ParameterBlock {
+                            module: scope.map(|scope| scope.instance_id.clone()),
+                            block_id: block.id.clone(),
+                        },
+                        children,
+                    });
+                }
+                _ => {}
             }
-            VisibleNodeType::ParameterBlock { block_id, parent_channel } => {
-                (self.device.interpolate_text(&node.raw_name), NodeType::ParameterBlock {
-                    parent: parent_channel,
-                    block_id,
-                })
-            }
-            VisibleNodeType::Module { instance_id, parent_channel } => {
-                (self.interpolate_module_name(&instance_id, &node.raw_name), NodeType::ModuleInstance {
-                    instance_id,
-                    parent: parent_channel,
-                })
-            }
-        };
-        FormNode {
-            id: node.id,
-            name,
-            node_type,
-            children: node.children.into_iter().map(|child| self.resolve_node(child, dynamic)).collect(),
         }
+
+        nodes
+    }
+
+    /// Whether a block with `items` is worth a page. One that chooses what it
+    /// has is one in any case, so that it does not come and go.
+    fn is_shown(
+        &self,
+        block: &ParameterBlock,
+        items: &[(Item<'device>, Scope<'device>)],
+        scope: Scope<'device>,
+    ) -> bool {
+        let has_choice = block.items.iter().any(|item| {
+            matches!(
+                item,
+                ParameterBlockItem::Choose(_) | ParameterBlockItem::Module(_) | ParameterBlockItem::Repeat(_)
+            )
+        });
+
+        has_choice
+            || items.iter().any(|(item, inner)| match item {
+                Item::Parameter(parameter) => self.is_parameter_shown(&parameter.ref_id, *inner),
+                Item::Object(object) => match inner {
+                    Some(module) => self.device.is_module_com_object_ref_visible(&module.instance_id, &object.ref_id),
+                    None => self.device.is_com_object_ref_visible(&object.ref_id),
+                },
+                Item::Block(nested) => self.is_shown(nested, &self.active(&nested.items, scope), scope),
+                _ => false,
+            })
+    }
+
+    /// An active `ParameterBlockRename` replaces the title. Older products
+    /// have none, and show the text of the parameter in `ParamRefId` instead.
+    fn block_title(&self, block: &ParameterBlock, scope: Scope<'_>) -> String {
+        let of_parameter = || {
+            let id = self.device.scoped_parameter_id(scope, block.param_ref_id.as_deref()?);
+            let text = self.device.parameter_description(&id)?.text;
+
+            (!text.is_empty()).then(|| text.to_owned())
+        };
+        let text = self
+            .device
+            .active_block_rename(&block.id)
+            .map(str::to_owned)
+            .or_else(|| block.text.clone())
+            .or_else(of_parameter)
+            .or_else(|| block.name.clone())
+            .unwrap_or_else(|| block.id.clone());
+
+        self.device.interpolate_title(&text, scope, block.text_parameter_ref_id.as_deref())
     }
 
     /// Controls for a node from the current tree; group headers yield no controls.
@@ -685,372 +608,90 @@ impl<'device> FormPresentation<'device> {
     /// Callers resolving browser-supplied IDs should look them up in `tree()`
     /// first. A previously visible node may disappear following a parameter edit.
     pub fn page(&mut self, target: &NodeType) -> Vec<ContentItem> {
-        self.content_items.clear();
-        match target {
-            NodeType::DeviceSettings | NodeType::Channel(_) => {}
-            NodeType::ParameterBlock { parent, block_id } => self.build_block_content(parent.as_deref(), block_id),
-            NodeType::ModuleInstance { instance_id, .. } => self.build_module_content(instance_id),
+        let NodeType::ParameterBlock { module, block_id } = target else { return Vec::new() };
+
+        // Many callers want all the pages one after the other.
+        if self.blocks.is_none() {
+            let mut blocks = HashMap::new();
+            if let Some(dynamic) = self.device.dynamic_section() {
+                self.collect_blocks(self.active(&dynamic.items, None), &mut blocks);
+            }
+            self.blocks = Some(blocks);
         }
-        mem::take(&mut self.content_items)
+        let key = (module.as_deref(), block_id.as_str());
+        let placed =
+            self.blocks.as_ref().and_then(|blocks| blocks.get(&(key.0.map(str::to_owned), key.1.to_owned())).copied());
+
+        placed.map(|placed| self.block_content(placed.block, placed.scope)).unwrap_or_default()
     }
 
-    /// Interpolate module display name using expanded module args.
-    fn interpolate_module_name(&self, instance_id: &str, raw_name: &str) -> String {
-        if let Some(expanded) = self.device.get_expanded_module(instance_id) {
-            // Try to get a better display name from the module def
-            if let Some(module_def) = self.device.get_module_def(&expanded.module_def_id) {
-                // Get the first ParameterBlock's text and text_parameter_ref_id
-                let (block_text, text_param_ref_id) = module_def
-                    .dynamic
-                    .as_ref()
-                    .and_then(|dyn_sec| {
-                        dyn_sec.items.iter().find_map(|item| {
-                            if let ModuleDefDynamicItem::ParameterBlock(pb) = item
-                                && pb.inline != Some(true)
-                            {
-                                Some((pb.text.clone(), pb.text_parameter_ref_id.clone()))
-                            } else {
-                                None
-                            }
-                        })
-                    })
-                    .unwrap_or((None, None));
+    fn collect_blocks(
+        &self,
+        items: Vec<(Item<'device>, Scope<'device>)>,
+        blocks: &mut HashMap<(Option<String>, String), PlacedBlock<'device>>,
+    ) {
+        for (item, scope) in items {
+            let inside = match item {
+                Item::Settings(settings) => self.active(&settings.items, scope),
+                Item::Channel(channel) => self.active(&channel.items, scope),
+                Item::Block(block) => {
+                    let key = (scope.map(|scope| scope.instance_id.clone()), block.id.clone());
+                    blocks.entry(key).or_insert(PlacedBlock { block, scope });
 
-                // Look up the text parameter value for {{0}} substitution
-                let text_param_value = text_param_ref_id.and_then(|ref_id| {
-                    let param_ref = module_def
-                        .static_section
-                        .parameter_refs
-                        .as_ref()
-                        .and_then(|refs| refs.refs.iter().find(|pr| pr.id == ref_id));
-
-                    param_ref.and_then(|pr| {
-                        let composite_id = format!("{}::{}", expanded.instance_id, pr.id);
-                        self.device.get_module_parameter_value_by_composite_id(&composite_id).and_then(|v| match v {
-                            // Only return actual text values for {{0}} substitution
-                            // Integer 0 should NOT be converted to "0" - that's not meaningful text
-                            ParameterValue::Text(s) if !s.is_empty() => Some(s.clone()),
-                            _ => None,
-                        })
-                    })
-                });
-
-                if let Some(text) = block_text {
-                    return self.device.interpolate_module_text_with_param(
-                        &text,
-                        expanded,
-                        text_param_value.as_deref(),
-                    );
-                } else if let Some(instance_name) = &expanded.name {
-                    return self.device.interpolate_module_text(instance_name, expanded);
-                } else {
-                    // Fallback: use module name with channel number
-                    if let Some(ModuleArgValue::Numeric(ch)) = expanded.args.get("ChNo") {
-                        return format!("{} {}", module_def.name, ch);
-                    }
-                    return module_def.name.clone();
+                    self.active(&block.items, scope)
                 }
-            } else if let Some(instance_name) = &expanded.name {
-                return self.device.interpolate_module_text(instance_name, expanded);
-            }
-        } else {
-            log::warn!("  expanded module NOT found for instance_id='{}'", instance_id);
-        }
-        raw_name.to_string()
-    }
-
-    /// Get the integer value of a selector parameter ref.
-    fn get_selector_value(&self, param_ref_id: &str) -> Option<i64> {
-        let param_value = self.device.get_parameter_value(param_ref_id)?;
-
-        match param_value {
-            ParameterValue::Integer(v) => Some(*v),
-            ParameterValue::Float(v) => Some(*v as i64),
-            _ => None,
+                _ => continue,
+            };
+            self.collect_blocks(inside, blocks);
         }
     }
 
-    /// Check if a selector value matches a condition test string —
-    /// the library's condition grammar, adapted for the optional
-    /// selector value the tree-building paths carry.
-    fn matches_condition(&self, value: Option<i64>, test: &str) -> bool {
-        value.is_some_and(|v| Condition::parse(test).is_some_and(|c| c.matches(v)))
-    }
+    // ========================================================================
+    // What is on a page
+    // ========================================================================
 
-    fn build_block_content(&mut self, parent: Option<&str>, block_id: &str) {
-        let dynamic = self.device.dynamic_section().cloned();
-
-        if let Some(dynamic) = dynamic {
-            match parent {
-                None => {
-                    // Device settings block
-                    if let Some(cib) = dynamic.channel_independent_block()
-                        && let Some(pb) = self.find_block_in_cib(cib, block_id)
-                    {
-                        self.add_parameter_block(&pb.clone());
-                    }
-                }
-                Some(channel_id) => {
-                    if let Some(channel) = dynamic.find_channel(channel_id)
-                        && let Some(pb) = self.find_block_in_channel(channel, block_id)
-                    {
-                        self.add_parameter_block(&pb.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    /// Build content for a module instance.
-    fn build_module_content(&mut self, instance_id: &str) {
-        // Get the expanded module and its definition
-        let expanded = self.device.get_expanded_module(instance_id).cloned();
-        let expanded = match expanded {
-            Some(e) => e,
-            None => {
-                log::warn!("build_module_content: expanded module NOT found for '{}'", instance_id);
-                return;
-            }
-        };
-
-        let module_def = self.device.get_module_def(&expanded.module_def_id).cloned();
-        let module_def = match module_def {
-            Some(def) => def,
-            None => {
-                log::warn!("build_module_content: module def NOT found for '{}'", expanded.module_def_id);
-                return;
-            }
-        };
-
-        // If the module has a Dynamic section, render its contents
-        if let Some(dynamic) = &module_def.dynamic {
-            for item in &dynamic.items {
-                match item {
-                    ModuleDefDynamicItem::ParameterBlock(pb) => {
-                        self.add_module_parameter_block(pb, &expanded);
-                    }
-                    ModuleDefDynamicItem::Choose(choose) => {
-                        self.add_module_choose_items(choose, &expanded);
-                    }
-                    ModuleDefDynamicItem::ChannelIndependentBlock(_)
-                    | ModuleDefDynamicItem::Channel(_)
-                    | ModuleDefDynamicItem::Module(_)
-                    | ModuleDefDynamicItem::Repeat(_) => {
-                        // Nested module structures are traversed by the runtime;
-                        // this content renderer currently flattens block items.
-                    }
-                }
-            }
-        } else {
-            // Fall back to rendering params from Static section
-            // For now, just show a placeholder message
-            self.content_items.push(ContentItem::Separator {
-                text: Some(format!("Module: {}", expanded.name.as_deref().unwrap_or(&expanded.instance_id))),
-                ui_hint: None,
-            });
-        }
-    }
-
-    /// Add what the instances of `prototype` in `outer`, or in the program,
-    /// have to show within the current page.
-    fn add_inline_modules(&mut self, prototype: &Module, outer: Option<&ExpandedModule>) {
-        if !self.device.get_module_def(&prototype.ref_id).is_some_and(module_definition_is_inline) {
-            return;
-        }
-
-        let outer = outer.map(|outer| outer.instance_id.as_str());
-        for module in self.device.module_instances(outer, prototype) {
-            self.build_module_content(&module.id);
-        }
-    }
-
-    /// The same for what is in a repeat. The rounds are in the instances, so
-    /// its items are gone through once.
-    fn add_repeat_items(&mut self, repeat: &Repeat, outer: Option<&ExpandedModule>) {
-        for item in &repeat.items {
-            match item {
-                RepeatItem::Module(module) => self.add_inline_modules(module, outer),
-                RepeatItem::Repeat(nested) => self.add_repeat_items(nested, outer),
-                RepeatItem::Choose(choose) => match outer {
-                    Some(outer) => self.add_module_choose_items(choose, outer),
-                    None => self.add_choose_items(choose),
-                },
-            }
-        }
-    }
-
-    /// Preserve the layout contract of a parameter block. List blocks are
-    /// recursively lowered to the existing linear content stream; table
-    /// blocks remain one structured, editable item.
-    fn add_parameter_block(&mut self, block: &ParameterBlock) {
+    fn block_content(&self, block: &'device ParameterBlock, scope: Scope<'device>) -> Vec<ContentItem> {
         if block.layout.as_deref() == Some("Table") {
-            if let Some(table) = self.build_parameter_table(block) {
-                self.content_items.push(ContentItem::Table(table));
-            }
-        } else {
-            self.add_block_items(&block.items);
+            return self.parameter_table(block, scope).map(ContentItem::Table).into_iter().collect();
         }
-    }
 
-    fn add_module_parameter_block(&mut self, block: &ParameterBlock, expanded: &ExpandedModule) {
-        if block.layout.as_deref() == Some("Table") {
-            if let Some(table) = self.build_module_parameter_table(block, expanded) {
-                self.content_items.push(ContentItem::Table(table));
-            }
-        } else {
-            self.add_module_block_items(&block.items, expanded);
-        }
-    }
-
-    /// Add parameter block items for a module, applying text interpolation.
-    fn add_module_block_items(&mut self, items: &[ParameterBlockItem], expanded: &ExpandedModule) {
-        for item in items {
+        let mut content = Vec::new();
+        for (item, scope) in self.active(&block.items, scope) {
             match item {
-                ParameterBlockItem::ParameterBlock(block) => {
-                    self.add_module_parameter_block(block, expanded);
+                // Another block is a page of its own, unless it is only there
+                // for the layout of this one.
+                Item::Block(nested) if nested.inline == Some(true) => {
+                    content.extend(self.block_content(nested, scope));
                 }
-                ParameterBlockItem::ParameterBlockRename(_) => {}
-                ParameterBlockItem::ParameterRefRef(prr) => {
-                    self.add_module_param_ref(&prr.ref_id, expanded);
+                Item::Parameter(parameter) if self.is_parameter_shown(&parameter.ref_id, scope) => {
+                    content.extend(self.parameter_content(parameter, scope));
                 }
-                ParameterBlockItem::ComObjectRefRef(corr) => {
-                    self.add_module_com_obj_ref(&corr.ref_id, expanded);
-                }
-                ParameterBlockItem::Choose(choose) => {
-                    self.add_module_choose_items(choose, expanded);
-                }
-                ParameterBlockItem::ParameterSeparator(sep) => {
-                    let raw_text = sep.text.clone();
-                    let text = raw_text.map(|t| self.device.interpolate_module_text(&t, expanded));
-                    self.content_items.push(ContentItem::Separator { text, ui_hint: sep.ui_hint.clone() });
-                }
-                ParameterBlockItem::Module(module) => {
-                    self.add_inline_modules(module, Some(expanded));
-                }
-                ParameterBlockItem::Repeat(repeat) => {
-                    self.add_repeat_items(repeat, Some(expanded));
-                }
-                ParameterBlockItem::Button(_) => {
-                    // Buttons are ETS UI elements, not displayed in TUI
-                }
-                ParameterBlockItem::Assign(_) | ParameterBlockItem::Channel(_) => {}
-                ParameterBlockItem::Rows(_) | ParameterBlockItem::Columns(_) => {
-                    // Table layout elements, not displayed in TUI
-                }
+                Item::Separator(separator) => content.push(ContentItem::Separator {
+                    text: separator.text.as_deref().map(|text| self.device.interpolate_title(text, scope, None)),
+                    ui_hint: separator.ui_hint.clone(),
+                }),
+                _ => {}
             }
         }
+
+        content
     }
 
-    /// Add choose items for a module.
-    fn add_module_choose_items(&mut self, choose: &Choose, expanded: &ExpandedModule) {
-        // Try module-internal lookup first, fall back to device-level
-        let module_val = self.get_module_selector_value(&choose.param_ref_id, expanded);
-        let device_val = self.get_selector_value(&choose.param_ref_id);
-        let selector_value = module_val.or(device_val);
-
-        let mut any_matched = false;
-        for when in &choose.whens {
-            if when.default.unwrap_or(false) {
-                continue;
-            }
-            if let Some(test) = &when.test {
-                let matches = self.matches_condition(selector_value, test);
-                if matches {
-                    any_matched = true;
-                    self.add_module_when_items(&when.items, expanded);
-                }
-            }
-        }
-
-        if !any_matched {
-            for when in &choose.whens {
-                if when.default.unwrap_or(false) {
-                    self.add_module_when_items(&when.items, expanded);
-                    break;
-                }
-            }
-        }
+    fn is_parameter_shown(&self, ref_id: &str, scope: Scope<'_>) -> bool {
+        self.device.configuration_parameter_is_visible(&self.device.scoped_parameter_id(scope, ref_id))
     }
 
-    /// Get the selector value for a module-internal parameter ref.
-    pub fn get_module_selector_value(&self, param_ref_id: &str, expanded: &ExpandedModule) -> Option<i64> {
-        // Get the module definition
-        let module_def = self.device.get_module_def(&expanded.module_def_id)?;
-
-        // Find the ParameterRef in the module's static section
-        let param_ref = module_def.static_section.parameter_refs.as_ref()?.refs.iter().find(|pr| pr.id == param_ref_id);
-
-        let param_ref = match param_ref {
-            Some(pr) => pr,
-            None => {
-                return None;
-            }
-        };
-
-        // Build the composite ID for module parameter lookup
-        let composite_id = format!("{}::{}", expanded.instance_id, param_ref.id);
-
-        // Get the value from module params
-        let param_value = self.device.get_module_parameter_value_by_composite_id(&composite_id);
-
-        match param_value {
-            Some(ParameterValue::Integer(v)) => Some(*v),
-            Some(ParameterValue::Float(v)) => Some(*v as i64),
-            _ => None,
-        }
-    }
-
-    /// Add when items for a module.
-    fn add_module_when_items(&mut self, items: &[WhenItem], expanded: &ExpandedModule) {
-        for item in items {
-            match item {
-                WhenItem::ParameterBlockRename(_) => {}
-                WhenItem::ParameterRefRef(prr) => {
-                    self.add_module_param_ref(&prr.ref_id, expanded);
-                }
-                WhenItem::ComObjectRefRef(corr) => {
-                    self.add_module_com_obj_ref(&corr.ref_id, expanded);
-                }
-                WhenItem::ParameterBlock(pb) => {
-                    self.add_module_parameter_block(pb, expanded);
-                }
-                WhenItem::Choose(nested_choose) => {
-                    self.add_module_choose_items(nested_choose, expanded);
-                }
-                WhenItem::ParameterSeparator(sep) => {
-                    let raw_text = sep.text.clone();
-                    let text = raw_text.map(|t| self.device.interpolate_module_text(&t, expanded));
-                    self.content_items.push(ContentItem::Separator { text, ui_hint: sep.ui_hint.clone() });
-                }
-                WhenItem::Button(_) => {}
-                WhenItem::Assign(_) => {}
-                // Modules cannot nest channels.
-                WhenItem::Channel(_) => {}
-                WhenItem::Module(module) => self.add_inline_modules(module, Some(expanded)),
-                WhenItem::Repeat(repeat) => self.add_repeat_items(repeat, Some(expanded)),
-            }
-        }
-    }
-
-    fn add_module_param_ref(&mut self, ref_id: &str, expanded: &ExpandedModule) {
-        let param_id = format!("{}::{ref_id}", expanded.instance_id);
-        if let Some(item) = self.parameter_content(&param_id, None) {
-            self.content_items.push(item);
-        }
-    }
-
-    /// Root and module rows differ only in text interpolation; their effective
-    /// value, access, defaults and type all come from the runtime description.
-    fn parameter_content(&self, param_id: &str, text_override: Option<&str>) -> Option<ContentItem> {
-        let description = self.device.parameter_description(param_id)?;
+    /// The control of a parameter. Its value, access, defaults and type all
+    /// come from the description that the device has of it.
+    fn parameter_content(&self, placed: &ParameterRefRef, scope: Scope<'_>) -> Option<ContentItem> {
+        let param_id = self.device.scoped_parameter_id(scope, &placed.ref_id);
+        let description = self.device.parameter_description(&param_id)?;
         if description.hidden {
             return None;
         }
-        let text = text_override.unwrap_or(description.text);
-        let text = match description.module {
-            Some(module) => self.device.interpolate_module_text(text, module),
-            None => self.device.interpolate_text(text),
-        };
+
+        let text = placed.text.as_deref().unwrap_or(description.text);
+        let text = self.device.interpolate_title(text, description.module, None);
         if let Some(ParameterTypeDef::TypePicture(picture)) = description.parameter_type {
             return Some(ContentItem::Picture {
                 ref_id: picture.ref_id.clone(),
@@ -1061,65 +702,17 @@ impl<'device> FormPresentation<'device> {
         if text.is_empty() {
             return None;
         }
+
         Some(ContentItem::Parameter {
-            param_id: param_id.to_owned(),
             text,
             widget: Self::parameter_widget(&description),
             suffix: description.suffix.map(str::to_owned),
             is_non_default: description.modified,
+            param_id,
         })
     }
 
-    /// Add a module comm object ref to content items.
-    fn add_module_com_obj_ref(&mut self, ref_id: &str, expanded: &ExpandedModule) {
-        if !self.device.is_module_com_object_ref_visible(&expanded.instance_id, ref_id) {
-            return;
-        }
-
-        // Look up the ModuleDef to access its static section
-        let module_def = match self.device.get_module_def(&expanded.module_def_id) {
-            Some(def) => def.clone(),
-            None => return,
-        };
-
-        // Find the ComObjectRef in the module's static section
-        let com_obj_ref = module_def
-            .static_section
-            .com_object_refs
-            .as_ref()
-            .and_then(|refs| refs.refs.iter().find(|cor| cor.id == ref_id));
-
-        let com_obj_ref = match com_obj_ref {
-            Some(cor) => cor.clone(),
-            None => return,
-        };
-
-        // Find the ComObject using the RefId
-        let com_object = module_def
-            .static_section
-            .com_objects
-            .as_ref()
-            .and_then(|objs| objs.objects.iter().find(|o| o.id == com_obj_ref.ref_id));
-
-        let com_object = match com_object {
-            Some(o) => o.clone(),
-            None => return,
-        };
-
-        // Build display text with interpolation
-        let raw_text = com_obj_ref.text.clone().unwrap_or_else(|| com_object.text.clone());
-
-        let text = self.device.interpolate_module_text(&raw_text, expanded);
-
-        // Add as a comm object display item
-        self.content_items.push(ContentItem::CommObject {
-            name: text,
-            function: com_obj_ref.function_text.clone().unwrap_or_else(|| com_object.function_text.clone()),
-            dpt: com_obj_ref.datapoint_type.clone().or_else(|| com_object.datapoint_type.clone()).unwrap_or_default(),
-        });
-    }
-
-    fn build_parameter_table(&self, block: &ParameterBlock) -> Option<ParameterTable> {
+    fn parameter_table(&self, block: &'device ParameterBlock, scope: Scope<'device>) -> Option<ParameterTable> {
         let rows = block.items.iter().find_map(|item| match item {
             ParameterBlockItem::Rows(rows) => Some(&rows.rows),
             _ => None,
@@ -1128,34 +721,40 @@ impl<'device> FormPresentation<'device> {
             ParameterBlockItem::Columns(columns) => Some(&columns.columns),
             _ => None,
         })?;
+        let label = |text: Option<&str>, scope| {
+            text.map(|text| self.device.interpolate_title(text, scope, None)).unwrap_or_default()
+        };
 
         let mut table_rows: Vec<_> = rows
             .iter()
-            .map(|row| ParameterTableRow {
-                text: row.text.as_deref().map(|text| self.device.interpolate_text(text)).unwrap_or_default(),
-                cells: vec![None; columns.len()],
-            })
+            .map(|row| ParameterTableRow { text: label(row.text.as_deref(), scope), cells: vec![None; columns.len()] })
             .collect();
-        let mut placements = Vec::new();
-        self.collect_parameter_table_refs(&block.items, &mut placements);
-        for placement in placements {
-            let Some((row, column)) = table_cell_indices(placement.cell(), rows.len(), columns.len()) else {
-                continue;
-            };
-            table_rows[row].cells[column] = match placement {
-                TablePlacement::Parameter(parameter_ref) => self.parameter_table_cell(&parameter_ref.ref_id),
-                TablePlacement::Text(separator) if separator.access.as_deref() != Some("None") => {
-                    Some(ParameterTableCell::Text(
-                        separator.text.as_deref().map(|text| self.device.interpolate_text(text)).unwrap_or_default(),
-                    ))
+        let mut place = |cell: Option<&str>, content: Option<ParameterTableCell>| {
+            if let Some((row, column)) = table_cell_indices(cell, rows.len(), columns.len()) {
+                table_rows[row].cells[column] = content;
+            }
+        };
+
+        let mut pending = self.active(&block.items, scope);
+        pending.reverse();
+        while let Some((item, scope)) = pending.pop() {
+            match item {
+                Item::Parameter(parameter) => {
+                    place(parameter.cell.as_deref(), self.parameter_table_cell(&parameter.ref_id, scope));
                 }
-                TablePlacement::Text(_) => None,
-            };
+                Item::Separator(separator) => {
+                    let is_shown = separator.access.as_deref() != Some("None");
+                    let text = is_shown.then(|| ParameterTableCell::Text(label(separator.text.as_deref(), scope)));
+                    place(separator.cell.as_deref(), text);
+                }
+                Item::Block(nested) => pending.extend(self.active(&nested.items, scope).into_iter().rev()),
+                _ => {}
+            }
         }
 
         // ETS permits sparse conditional rows and explicitly marks the rows
         // that disappear when none of their cells are active.
-        table_rows = table_rows
+        let table_rows = table_rows
             .into_iter()
             .zip(rows)
             .filter_map(|(row, definition)| {
@@ -1164,11 +763,11 @@ impl<'device> FormPresentation<'device> {
             .collect();
 
         Some(ParameterTable {
-            corner_label: block.text.as_deref().map(|text| self.device.interpolate_text(text)).unwrap_or_default(),
+            corner_label: label(block.text.as_deref(), scope),
             columns: columns
                 .iter()
                 .map(|column| ParameterTableColumn {
-                    text: column.text.as_deref().map(|text| self.device.interpolate_text(text)).unwrap_or_default(),
+                    text: label(column.text.as_deref(), scope),
                     weight: table_column_weight(column.width.as_deref()),
                 })
                 .collect(),
@@ -1176,474 +775,19 @@ impl<'device> FormPresentation<'device> {
         })
     }
 
-    fn parameter_table_cell(&self, id: &str) -> Option<ParameterTableCell> {
-        let description = self.device.parameter_description(id)?;
+    fn parameter_table_cell(&self, ref_id: &str, scope: Scope<'_>) -> Option<ParameterTableCell> {
+        let param_id = self.device.scoped_parameter_id(scope, ref_id);
+        let description = self.device.parameter_description(&param_id)?;
         if description.hidden || matches!(description.parameter_type, Some(ParameterTypeDef::TypePicture(_))) {
             return None;
         }
+
         Some(ParameterTableCell::Parameter {
-            param_id: id.to_owned(),
             suffix: description.suffix.map(str::to_owned),
             widget: Self::parameter_widget(&description),
             is_non_default: description.modified,
+            param_id,
         })
-    }
-
-    fn collect_parameter_table_refs<'a>(&self, items: &'a [ParameterBlockItem], output: &mut Vec<TablePlacement<'a>>) {
-        for item in items {
-            match item {
-                ParameterBlockItem::ParameterRefRef(parameter_ref) if parameter_ref.cell.is_some() => {
-                    output.push(TablePlacement::Parameter(parameter_ref));
-                }
-                ParameterBlockItem::ParameterSeparator(separator) if separator.cell.is_some() => {
-                    output.push(TablePlacement::Text(separator));
-                }
-                ParameterBlockItem::ParameterBlock(block) => {
-                    self.collect_parameter_table_refs(&block.items, output);
-                }
-                ParameterBlockItem::Choose(choose) => self.collect_parameter_table_choose_refs(choose, output),
-                _ => {}
-            }
-        }
-    }
-
-    fn collect_parameter_table_choose_refs<'a>(&self, choose: &'a Choose, output: &mut Vec<TablePlacement<'a>>) {
-        let selector_value = self.get_selector_value(&choose.param_ref_id);
-        let mut matched = false;
-        for when in &choose.whens {
-            if !when.default.unwrap_or(false)
-                && when.test.as_deref().is_some_and(|test| self.matches_condition(selector_value, test))
-            {
-                matched = true;
-                self.collect_parameter_table_when_refs(&when.items, output);
-            }
-        }
-        if !matched {
-            for when in &choose.whens {
-                if when.default.unwrap_or(false) {
-                    self.collect_parameter_table_when_refs(&when.items, output);
-                    break;
-                }
-            }
-        }
-    }
-
-    fn collect_parameter_table_when_refs<'a>(&self, items: &'a [WhenItem], output: &mut Vec<TablePlacement<'a>>) {
-        for item in items {
-            match item {
-                WhenItem::ParameterRefRef(parameter_ref) if parameter_ref.cell.is_some() => {
-                    output.push(TablePlacement::Parameter(parameter_ref));
-                }
-                WhenItem::ParameterSeparator(separator) if separator.cell.is_some() => {
-                    output.push(TablePlacement::Text(separator));
-                }
-                WhenItem::ParameterBlock(block) => self.collect_parameter_table_refs(&block.items, output),
-                WhenItem::Choose(choose) => self.collect_parameter_table_choose_refs(choose, output),
-                _ => {}
-            }
-        }
-    }
-
-    fn build_module_parameter_table(
-        &self,
-        block: &ParameterBlock,
-        expanded: &ExpandedModule,
-    ) -> Option<ParameterTable> {
-        let rows = block.items.iter().find_map(|item| match item {
-            ParameterBlockItem::Rows(rows) => Some(&rows.rows),
-            _ => None,
-        })?;
-        let columns = block.items.iter().find_map(|item| match item {
-            ParameterBlockItem::Columns(columns) => Some(&columns.columns),
-            _ => None,
-        })?;
-
-        let mut table_rows: Vec<_> = rows
-            .iter()
-            .map(|row| ParameterTableRow {
-                text: row
-                    .text
-                    .as_deref()
-                    .map(|text| self.device.interpolate_module_text(text, expanded))
-                    .unwrap_or_default(),
-                cells: vec![None; columns.len()],
-            })
-            .collect();
-        let mut placements = Vec::new();
-        self.collect_module_table_refs(&block.items, expanded, &mut placements);
-        for placement in placements {
-            let Some((row, column)) = table_cell_indices(placement.cell(), rows.len(), columns.len()) else {
-                continue;
-            };
-            table_rows[row].cells[column] = match placement {
-                TablePlacement::Parameter(parameter_ref) => {
-                    self.module_parameter_table_cell(&parameter_ref.ref_id, expanded)
-                }
-                TablePlacement::Text(separator) if separator.access.as_deref() != Some("None") => {
-                    Some(ParameterTableCell::Text(
-                        separator
-                            .text
-                            .as_deref()
-                            .map(|text| self.device.interpolate_module_text(text, expanded))
-                            .unwrap_or_default(),
-                    ))
-                }
-                TablePlacement::Text(_) => None,
-            };
-        }
-
-        table_rows = table_rows
-            .into_iter()
-            .zip(rows)
-            .filter_map(|(row, definition)| {
-                (!definition.collapse_if_empty || row.cells.iter().any(Option::is_some)).then_some(row)
-            })
-            .collect();
-
-        Some(ParameterTable {
-            corner_label: block
-                .text
-                .as_deref()
-                .map(|text| self.device.interpolate_module_text(text, expanded))
-                .unwrap_or_default(),
-            columns: columns
-                .iter()
-                .map(|column| ParameterTableColumn {
-                    text: column
-                        .text
-                        .as_deref()
-                        .map(|text| self.device.interpolate_module_text(text, expanded))
-                        .unwrap_or_default(),
-                    weight: table_column_weight(column.width.as_deref()),
-                })
-                .collect(),
-            rows: table_rows,
-        })
-    }
-
-    fn module_parameter_table_cell(&self, ref_id: &str, expanded: &ExpandedModule) -> Option<ParameterTableCell> {
-        self.parameter_table_cell(&format!("{}::{ref_id}", expanded.instance_id))
-    }
-
-    fn collect_module_table_refs<'a>(
-        &self,
-        items: &'a [ParameterBlockItem],
-        expanded: &ExpandedModule,
-        output: &mut Vec<TablePlacement<'a>>,
-    ) {
-        for item in items {
-            match item {
-                ParameterBlockItem::ParameterRefRef(parameter_ref) if parameter_ref.cell.is_some() => {
-                    output.push(TablePlacement::Parameter(parameter_ref));
-                }
-                ParameterBlockItem::ParameterSeparator(separator) if separator.cell.is_some() => {
-                    output.push(TablePlacement::Text(separator));
-                }
-                ParameterBlockItem::ParameterBlock(block) => {
-                    self.collect_module_table_refs(&block.items, expanded, output);
-                }
-                ParameterBlockItem::Choose(choose) => self.collect_module_table_choose_refs(choose, expanded, output),
-                _ => {}
-            }
-        }
-    }
-
-    fn collect_module_table_choose_refs<'a>(
-        &self,
-        choose: &'a Choose,
-        expanded: &ExpandedModule,
-        output: &mut Vec<TablePlacement<'a>>,
-    ) {
-        let selector_value = self
-            .get_module_selector_value(&choose.param_ref_id, expanded)
-            .or_else(|| self.get_selector_value(&choose.param_ref_id));
-        let mut matched = false;
-        for when in &choose.whens {
-            if !when.default.unwrap_or(false)
-                && when.test.as_deref().is_some_and(|test| self.matches_condition(selector_value, test))
-            {
-                matched = true;
-                self.collect_module_table_when_refs(&when.items, expanded, output);
-            }
-        }
-        if !matched {
-            for when in &choose.whens {
-                if when.default.unwrap_or(false) {
-                    self.collect_module_table_when_refs(&when.items, expanded, output);
-                    break;
-                }
-            }
-        }
-    }
-
-    fn collect_module_table_when_refs<'a>(
-        &self,
-        items: &'a [WhenItem],
-        expanded: &ExpandedModule,
-        output: &mut Vec<TablePlacement<'a>>,
-    ) {
-        for item in items {
-            match item {
-                WhenItem::ParameterRefRef(parameter_ref) if parameter_ref.cell.is_some() => {
-                    output.push(TablePlacement::Parameter(parameter_ref));
-                }
-                WhenItem::ParameterSeparator(separator) if separator.cell.is_some() => {
-                    output.push(TablePlacement::Text(separator));
-                }
-                WhenItem::ParameterBlock(block) => {
-                    self.collect_module_table_refs(&block.items, expanded, output);
-                }
-                WhenItem::Choose(choose) => self.collect_module_table_choose_refs(choose, expanded, output),
-                _ => {}
-            }
-        }
-    }
-
-    /// Find a parameter block by exact identity in a CIB, including inside Choose blocks.
-    fn find_block_in_cib<'a>(&self, cib: &'a ChannelIndependentBlock, block_id: &str) -> Option<&'a ParameterBlock> {
-        for item in &cib.items {
-            match item {
-                ChannelIndependentItem::ParameterBlockRename(_) => {}
-                ChannelIndependentItem::ParameterBlock(pb) => {
-                    if let Some(found) = self.find_block_in_parameter_block(pb, block_id) {
-                        return Some(found);
-                    }
-                }
-                ChannelIndependentItem::Choose(choose) => {
-                    if let Some(pb) = self.find_block_in_choose(choose, block_id) {
-                        return Some(pb);
-                    }
-                }
-                ChannelIndependentItem::Module(_)
-                | ChannelIndependentItem::Repeat(_)
-                | ChannelIndependentItem::ComObjectRefRef(_) => {}
-            }
-        }
-        None
-    }
-
-    /// Find a parameter block by exact identity in a channel, including inside Choose blocks.
-    fn find_block_in_channel<'a>(&self, channel: &'a Channel, block_id: &str) -> Option<&'a ParameterBlock> {
-        for item in &channel.items {
-            match item {
-                ChannelItem::ParameterBlockRename(_) => {}
-                ChannelItem::ComObjectRefRef(_) => {
-                    // Direct object placements have no nested blocks.
-                }
-                ChannelItem::ParameterBlock(pb) => {
-                    if let Some(found) = self.find_block_in_parameter_block(pb, block_id) {
-                        return Some(found);
-                    }
-                }
-                ChannelItem::Choose(choose) => {
-                    if let Some(pb) = self.find_block_in_choose(choose, block_id) {
-                        return Some(pb);
-                    }
-                }
-                ChannelItem::Module(_) => {
-                    // Module instances have their own blocks - skip for now
-                }
-                ChannelItem::Repeat(_) => {
-                    // Materialized repeat modules have their own pages.
-                }
-            }
-        }
-        None
-    }
-
-    /// Find a parameter block by name inside a Choose structure.
-    /// Note: Multiple when clauses can match the same value in KNX choose blocks.
-    fn find_block_in_choose<'a>(&self, choose: &'a Choose, block_id: &str) -> Option<&'a ParameterBlock> {
-        let selector_value = self.get_selector_value(&choose.param_ref_id);
-
-        // First pass: search in all matching non-default whens
-        let mut any_matched = false;
-        for when in &choose.whens {
-            if when.default.unwrap_or(false) {
-                continue;
-            }
-            if let Some(test) = &when.test
-                && self.matches_condition(selector_value, test)
-            {
-                any_matched = true;
-                if let Some(pb) = self.find_block_in_when_items(&when.items, block_id) {
-                    return Some(pb);
-                }
-            }
-        }
-
-        // Second pass: if no explicit when matched, search in default
-        if !any_matched {
-            for when in &choose.whens {
-                if when.default.unwrap_or(false) {
-                    return self.find_block_in_when_items(&when.items, block_id);
-                }
-            }
-        }
-
-        None
-    }
-
-    fn find_block_in_parameter_block<'a>(
-        &self,
-        block: &'a ParameterBlock,
-        block_id: &str,
-    ) -> Option<&'a ParameterBlock> {
-        if block.id == block_id {
-            return Some(block);
-        }
-        for item in &block.items {
-            match item {
-                ParameterBlockItem::ParameterBlock(nested) => {
-                    if let Some(found) = self.find_block_in_parameter_block(nested, block_id) {
-                        return Some(found);
-                    }
-                }
-                ParameterBlockItem::Choose(choose) => {
-                    if let Some(found) = self.find_block_in_choose(choose, block_id) {
-                        return Some(found);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    /// Helper to find a block in when items.
-    fn find_block_in_when_items<'a>(&self, items: &'a [WhenItem], block_id: &str) -> Option<&'a ParameterBlock> {
-        for item in items {
-            match item {
-                WhenItem::ParameterBlock(pb) => {
-                    if let Some(found) = self.find_block_in_parameter_block(pb, block_id) {
-                        return Some(found);
-                    }
-                }
-                WhenItem::Choose(nested_choose) => {
-                    if let Some(pb) = self.find_block_in_choose(nested_choose, block_id) {
-                        return Some(pb);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    fn add_block_items(&mut self, items: &[ParameterBlockItem]) {
-        for item in items {
-            match item {
-                ParameterBlockItem::ParameterBlock(block) => {
-                    // A nested ordinary block is a separate navigation page.
-                    // Inline blocks are transparent layout containers whose
-                    // contents belong to this page.
-                    if block.inline == Some(true) {
-                        self.add_parameter_block(block);
-                    }
-                }
-                ParameterBlockItem::ParameterBlockRename(_) => {}
-                ParameterBlockItem::ParameterRefRef(prr) => {
-                    if self.device.is_param_ref_visible(&prr.ref_id)
-                        && let Some(item) = self.parameter_content(&prr.ref_id, prr.text.as_deref())
-                    {
-                        self.content_items.push(item);
-                    }
-                }
-                ParameterBlockItem::ParameterSeparator(sep) => {
-                    let text = sep.text.as_ref().map(|t| self.device.interpolate_text(t));
-                    self.content_items.push(ContentItem::Separator { text, ui_hint: sep.ui_hint.clone() });
-                }
-                ParameterBlockItem::Choose(choose) => {
-                    // Process nested choose blocks within parameter blocks
-                    self.add_choose_items(choose);
-                }
-                ParameterBlockItem::ComObjectRefRef(_) => {
-                    // Skip comm objects in parameters view
-                }
-                ParameterBlockItem::Module(module) => {
-                    self.add_inline_modules(module, None);
-                }
-                ParameterBlockItem::Repeat(repeat) => {
-                    self.add_repeat_items(repeat, None);
-                }
-                ParameterBlockItem::Button(_) => {
-                    // Buttons are ETS UI elements, not displayed in TUI
-                }
-                ParameterBlockItem::Assign(_) | ParameterBlockItem::Channel(_) => {}
-                ParameterBlockItem::Rows(_) | ParameterBlockItem::Columns(_) => {
-                    // Table layout elements, not displayed in TUI
-                }
-            }
-        }
-    }
-
-    /// Process a Choose block and add visible items to content.
-    /// Note: Multiple when clauses can match the same value in KNX choose blocks.
-    fn add_choose_items(&mut self, choose: &Choose) {
-        let selector_value = self.get_selector_value(&choose.param_ref_id);
-
-        // First pass: process all matching non-default whens
-        let mut any_matched = false;
-        for when in &choose.whens {
-            if when.default.unwrap_or(false) {
-                continue; // Handle defaults in second pass
-            }
-            if let Some(test) = &when.test
-                && self.matches_condition(selector_value, test)
-            {
-                any_matched = true;
-                self.add_when_items(&when.items);
-            }
-        }
-
-        // Second pass: if no explicit when matched, process default
-        if !any_matched {
-            for when in &choose.whens {
-                if when.default.unwrap_or(false) {
-                    self.add_when_items(&when.items);
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Add items from a when clause to the content.
-    fn add_when_items(&mut self, items: &[WhenItem]) {
-        for item in items {
-            match item {
-                WhenItem::ParameterBlockRename(_) => {}
-                WhenItem::ParameterRefRef(prr) => {
-                    if self.device.is_param_ref_visible(&prr.ref_id)
-                        && let Some(item) = self.parameter_content(&prr.ref_id, prr.text.as_deref())
-                    {
-                        self.content_items.push(item);
-                    }
-                }
-                WhenItem::ParameterSeparator(sep) => {
-                    let text = sep.text.as_ref().map(|t| self.device.interpolate_text(t));
-                    self.content_items.push(ContentItem::Separator { text, ui_hint: sep.ui_hint.clone() });
-                }
-                // Manufacturer event handlers execute inside ETS and cannot be
-                // meaningfully invoked by the standalone product editor.
-                WhenItem::Button(_) => {}
-                WhenItem::ParameterBlock(pb) => {
-                    if pb.inline == Some(true) {
-                        self.add_parameter_block(pb);
-                    }
-                }
-                WhenItem::Choose(nested_choose) => {
-                    self.add_choose_items(nested_choose);
-                }
-                // Channels inside whens exist only at Dynamic level;
-                // page content is built per block, never through them.
-                WhenItem::Channel(_) => {}
-                WhenItem::Module(module) => self.add_inline_modules(module, None),
-                WhenItem::Repeat(repeat) => self.add_repeat_items(repeat, None),
-                WhenItem::ComObjectRefRef(_) | WhenItem::Assign(_) => {
-                    // Skip comm objects and assignments in parameters view.
-                }
-            }
-        }
     }
 
     /// Select the shared control from an effective parameter description.
@@ -1733,6 +877,15 @@ impl<'device> FormPresentation<'device> {
             // TypePicture should be handled separately - shouldn't reach here
             Some(ParameterTypeDef::TypePicture(_)) => WidgetType::ReadOnly { value: "[picture]".to_string() },
         }
+    }
+}
+
+/// The name of what has the ID `id` in `scope`: every instance of a module has
+/// one of it.
+fn scoped_id(scope: Scope<'_>, id: &str) -> String {
+    match scope {
+        Some(module) => format!("{}::{id}", module.instance_id),
+        None => id.to_owned(),
     }
 }
 

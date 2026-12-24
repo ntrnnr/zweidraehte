@@ -639,14 +639,14 @@ pub fn effective_com_objects(device: &Device, configuration: &ProductConfigurati
                 Some(instantiated.reference),
                 configuration,
             );
-            let text_parameter = instantiated.reference.text_parameter_ref_id.as_ref().and_then(|ref_id| {
-                let composite_id = format!("{}::{ref_id}", instantiated.module.instance_id);
-                device.get_module_parameter_value_by_composite_id(&composite_id).and_then(|value| match value {
-                    ParameterValue::Text(value) if !value.is_empty() => Some(value.clone()),
-                    ParameterValue::Integer(value) => Some(value.to_string()),
-                    ParameterValue::Float(value) => Some(value.to_string()),
-                    ParameterValue::Bytes(_) | ParameterValue::Text(_) => None,
-                })
+            let text_parameter = instantiated.reference.text_parameter_ref_id.as_ref().map(|ref_id| {
+                let id = device.scoped_parameter_id(Some(instantiated.module), ref_id);
+                match device.script_parameter_value(&id) {
+                    Some(ParameterValue::Text(value)) => value,
+                    Some(ParameterValue::Integer(value)) => value.to_string(),
+                    Some(ParameterValue::Float(value)) => value.to_string(),
+                    Some(ParameterValue::Bytes(_)) | None => String::new(),
+                }
             });
             object.text =
                 device.interpolate_module_text_with_param(&object.text, instantiated.module, text_parameter.as_deref());
@@ -766,7 +766,6 @@ fn object_exists(device: &Device, number: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::model::{VisibilityVisitor, walk_dynamic};
     use crate::runtime::parser::parse_application_program;
 
     /// A program with the shapes the configuration layer must handle: a
@@ -936,7 +935,7 @@ mod tests {
             Device::new(document.manufacturer_data.manufacturer.application_programs.programs[0].clone(), None);
         let snapshot = FormPresentation::new(&device).snapshot(None);
         let json = serde_json::to_value(&snapshot).expect("form JSON");
-        assert_eq!(json["version"], 1);
+        assert_eq!(json["version"], 2);
         assert_eq!(json["content"][0]["kind"], "table");
         let table = &json["content"][0]["data"];
         assert_eq!(table["columns"][0]["text"], "Mode");
@@ -1160,17 +1159,6 @@ mod tests {
 
         assert!(!dev.is_param_ref_visible("M-00FA_A-1_P-10_R-10"));
         assert!(dev.is_com_object_ref_visible("M-00FA_A-1_O-2_R-3"));
-
-        let mut visitor = VisibilityVisitor::new();
-        walk_dynamic(
-            dev.dynamic_section().expect("the fixture has a dynamic section"),
-            &mut visitor,
-            &dev,
-            dev.module_defs(),
-        );
-
-        assert!(!visitor.is_param_ref_visible("M-00FA_A-1_P-10_R-10"));
-        assert!(visitor.is_com_object_ref_visible("M-00FA_A-1_O-2_R-3"));
 
         let error = apply_configuration(&mut dev, &ProductConfiguration {
             parameters: vec![setting("10", ParameterValue::Integer(0))],

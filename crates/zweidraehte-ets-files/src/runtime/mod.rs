@@ -32,6 +32,5 @@ pub use configuration::{
     apply_configuration, configuration_from_device, effective_com_objects, effective_default,
 };
 pub use device::Device;
-pub use model::{ConditionEvaluator, DynamicVisitor, VisibilityVisitor, VisitorModuleContext, walk_dynamic};
 pub use parser::{ParseError, parse_application_program, parse_application_program_from_file};
 pub use translations::Translations;
