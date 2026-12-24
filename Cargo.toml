@@ -78,7 +78,9 @@ futures-lite = "2.5"
 
 # Shared across multiple crates
 chrono = "0.4"
-quick-xml = { version = "0.37", features = ["serialize"] }
+# ETS files mix the elements of two lists, as an item between two sections of a
+# catalogue. Without `overlapped-lists` that is an error.
+quick-xml = { version = "0.37", features = ["overlapped-lists", "serialize"] }
 base64 = "0.22"
 regex = "1"
 

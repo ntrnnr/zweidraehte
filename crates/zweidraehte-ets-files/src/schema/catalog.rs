@@ -123,3 +123,25 @@ impl Default for CatalogItem {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::CatalogSection;
+
+    /// The schema lets items and sections of one level come in any order, and
+    /// there are packages that make use of it.
+    #[test]
+    fn a_section_can_have_an_item_between_two_sections() {
+        let section: CatalogSection = crate::xml::from_str(
+            r#"<CatalogSection Id="CS-1" Name="All" Number="1">
+                <CatalogSection Id="CS-2" Name="Switches" Number="1"/>
+                <CatalogItem Id="CI-1" Name="Interface" Number="1" ProductRefId="P-1" Hardware2ProgramRefId="HP-1"/>
+                <CatalogSection Id="CS-3" Name="Dimmers" Number="2"/>
+            </CatalogSection>"#,
+        )
+        .expect("the order is allowed");
+
+        let sections: Vec<_> = section.subsections.iter().map(|section| section.name.as_str()).collect();
+        assert_eq!((sections, section.catalog_items.len()), (vec!["Switches", "Dimmers"], 1));
+    }
+}
