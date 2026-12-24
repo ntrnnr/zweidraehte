@@ -1494,7 +1494,14 @@ is calculated again in the background after each edit, and the last status stays
 until then. The search folder "Needs programming" in the topology has the
 devices with a dash. Their properties say the same in words, or why the status
 cannot be calculated, and when a load of the device last went through. Loads
-made before that was recorded have no date.
+made before that was recorded have no date. A device whose settings cannot be
+built, for example because a key is missing, has question marks, and the others
+keep their status.
+
+A save makes the keys that the project needs and does not have. If the project
+was saved with a need for keys and there is no `keys.toml` beside it, the window
+says so when it opens the project, and asks before a save or an operation makes
+new ones: devices that are programmed already would keep the old keys.
 
 Its tests run without a screen. Two of them draw the themes in every colour
 offered and need a graphics adapter, so they have to be asked for. They leave

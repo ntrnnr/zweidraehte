@@ -149,6 +149,12 @@ impl Session {
         plan_here(self.settings.networks.as_deref())
     }
 
+    /// Whether a save or an operation would make up keys in place of lost ones;
+    /// see [`ProjectEditor::has_lost_keys`].
+    pub fn has_lost_keys(&self) -> Result<bool> {
+        self.editor.has_lost_keys(Some(&self.settings.security))
+    }
+
     /// Save the draft and calculate its programming status.
     pub fn save(&mut self) -> Result<()> {
         if self.running().is_some() {

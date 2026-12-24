@@ -58,7 +58,7 @@ mod configuration;
 mod detail;
 mod generate;
 mod inputs;
-pub use generate::generate_missing_keys;
+pub use generate::{generate_missing_keys, needs_generated_keys};
 pub mod interface;
 mod keyring;
 mod keys;

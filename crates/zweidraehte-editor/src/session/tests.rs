@@ -9,12 +9,15 @@ use std::sync::mpsc::{Sender, channel};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use zweidraehte_commissioning::{ProjectBatchReport, ProjectDeviceReport, ProjectTask, ReadParameter};
 use zweidraehte_ets_files::runtime::model::ParameterValue;
+use zweidraehte_project::{KeyId, KeyKind, KeyMaterialSource, KeyScope, ProjectStore};
 
 use super::{OperationPoll, Session, SessionSettings, TakenOver};
 use crate::fixture::{bench, id, level, set_level};
 use crate::project::SerialUpdates;
-use crate::worker::{Answer, DeviceTask, OperationRequest, Worker, WorkerMessage, WorkerOutcome};
-use crate::{Error, Operation, OperationState, Prompt, PromptError};
+use crate::worker::{
+    Answer, DeviceTask, OperationRequest, ProgrammingOperation, ProgrammingScope, Worker, WorkerMessage, WorkerOutcome,
+};
+use crate::{Error, Operation, OperationState, ProjectEditor, Prompt, PromptError};
 
 /// The bus side of an operation that was started.
 struct Started {
@@ -222,4 +225,69 @@ fn values_read_from_a_device_are_taken_over_as_one_edit() {
     // Any other operation has nothing to take over.
     let info = session.enqueue(ask("button", DeviceTask::Info)).expect("project saves");
     assert_eq!(session.take_over_read(info).expect("nothing fails"), None);
+}
+
+/// The group address `blinds` is linked with both devices, which use Data
+/// Secure, so it is secured without being told to.
+fn link_blinds(session: &mut Session) {
+    let linked = session.editor_mut().edit_project("Linked blinds", |project| {
+        let source = project.source().replace("on lights }", "on lights also on blinds }");
+
+        Ok(format!("ga blinds = 1/0/2\nnet blinds : 1.001 {{ security automatic }}\n{source}"))
+    });
+
+    linked.expect("the project can be edited");
+}
+
+fn group_key(session: &Session, net: &str) -> Option<Vec<u8>> {
+    let keys = ProjectStore::open_keys(session.editor().path()).expect("the keys can be read")?;
+    let id = KeyId { scope: KeyScope::Group(net.into()), kind: KeyKind::GroupKey };
+
+    keys.read(&id, None).expect("the key can be read").map(|record| record.value.key16().expect("a group key").to_vec())
+}
+
+#[test]
+fn devices_can_be_programmed_with_a_new_group_address_that_was_not_saved() {
+    let (_directory, mut session, bus) = session();
+    link_blinds(&mut session);
+    assert!(session.editor().has_unsaved_edits());
+    assert_eq!(group_key(&session, "blinds"), None);
+
+    let program = |device: &str| OperationRequest::Program {
+        operation: ProgrammingOperation::Partial,
+        scope: ProgrammingScope::Device(id(device)),
+        current_address: None,
+    };
+    session.enqueue(program("button")).expect("the first one starts");
+    session.enqueue(program("relay")).expect("the second one waits");
+
+    // Both the link and its key are on disk before the first load starts,
+    // since that reads them there.
+    let saved = fs::read_to_string(session.editor().path()).expect("project reads");
+    assert!(saved.contains("on blinds"));
+    let key = group_key(&session, "blinds");
+    assert!(key.is_some());
+
+    // The second device gets the same key.
+    bus.borrow()[0].done(ProjectBatchReport::default());
+    session.poll_operations();
+    assert_eq!(states(&session), [OperationState::Finished, OperationState::Running]);
+    assert_eq!(group_key(&session, "blinds"), key);
+}
+
+#[test]
+fn keys_are_lost_where_the_saved_project_needs_some_and_there_is_no_store() {
+    let (directory, session, _bus) = session();
+    assert!(!session.has_lost_keys().expect("the keys can be read"));
+
+    fs::remove_file(directory.path().join("keys.toml")).expect("the keys are there");
+    assert!(session.has_lost_keys().expect("the project can be read"));
+
+    // One that needs none on disk has lost none, whatever the draft needs.
+    let plain = session.editor().project().source().replace("authentication_confidentiality", "plain");
+    fs::write(session.editor().path(), plain).expect("project is written");
+    let mut session =
+        Session::new(ProjectEditor::open(session.editor().path()).expect("project opens"), SessionSettings::default());
+    link_blinds(&mut session);
+    assert!(!session.has_lost_keys().expect("the project can be read"));
 }

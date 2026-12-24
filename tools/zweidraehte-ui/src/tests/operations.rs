@@ -151,6 +151,21 @@ fn a_device_is_unloaded_only_after_a_question() {
 }
 
 #[test]
+fn keys_that_are_lost_are_replaced_only_after_a_question() {
+    let (project, bus) = (secured_house(), Bus::default());
+    let mut harness = window_on_bus(&project, &bus);
+    click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
+
+    choose(&mut harness, "Program the application");
+    press(&mut harness, "Cancel");
+    assert!(bus.requests().is_empty());
+
+    choose(&mut harness, "Program the application");
+    press(&mut harness, "Create new keys");
+    assert_eq!(bus.requests(), [program("actuator", ProgrammingOperation::Application)]);
+}
+
+#[test]
 fn an_address_is_overwritten_once_the_present_one_is_known() {
     let (project, bus) = (plain_house(), Bus::default());
     let mut harness = window_on_bus(&project, &bus);

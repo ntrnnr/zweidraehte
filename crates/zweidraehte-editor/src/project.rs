@@ -13,6 +13,7 @@ use std::sync::Arc;
 use zweidraehte_client::cli::SecurityArgs;
 use zweidraehte_commissioning::{
     ProgrammingSnapshot, ProjectStatusCache, allocate_rf_ack_slots_in_source, generate_missing_keys,
+    needs_generated_keys,
 };
 use zweidraehte_project::{
     AuthoredProject, CouplerRoutingPolicy, DeviceProgrammingStatus, IpServiceSecurity, NetId, NetSecurityPolicy,
@@ -560,6 +561,22 @@ impl ProjectEditor {
     /// What the last save did beyond saving, once.
     pub fn take_notice(&mut self) -> Option<String> {
         self.notice.take()
+    }
+
+    /// Whether the project on disk needs keys and has no key store: that was
+    /// not copied along or is lost, or the project was written by hand. The
+    /// keyring of `security` counts as having keys.
+    ///
+    /// [`Self::save`] makes up new keys then. Devices that were programmed
+    /// before hold the old ones, so the user should agree to it. A key that
+    /// only the draft needs is a new one in any case, and does not count.
+    pub fn has_lost_keys(&self, security: Option<&SecurityArgs>) -> Result<bool> {
+        if ProjectStore::open_keys(&self.path)?.is_some() {
+            return Ok(false);
+        }
+        let keyring = security.map(SecurityArgs::load_keyring).transpose()?.flatten();
+
+        Ok(needs_generated_keys(&self.draft.reparse(self.saved.clone())?, keyring.as_ref()))
     }
 
     /// Write the draft to disk, with keys for whatever needs one and has

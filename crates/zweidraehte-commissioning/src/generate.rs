@@ -33,6 +33,14 @@ pub fn generate_missing_keys(
     Ok(keys.materialize_group_keys(groups)? + keys.materialize_ip_secure_passwords(passwords)? + backbone)
 }
 
+/// Whether `project` needs a secret that [`generate_missing_keys`] would make
+/// up in a store without any keys.
+pub fn needs_generated_keys(project: &AuthoredProject, keyring: Option<&Keyring>) -> bool {
+    backbone_key_to_generate(project, keyring)
+        || !group_keys_to_generate(project, keyring).is_empty()
+        || !ip_secure_passwords_to_generate(project, keyring).is_empty()
+}
+
 /// Whether the project needs a backbone key the keyring does not bring: an
 /// active IP Secure device on a KNX/IP line that routes securely.
 ///

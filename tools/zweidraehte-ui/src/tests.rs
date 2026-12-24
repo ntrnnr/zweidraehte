@@ -44,6 +44,7 @@ use crate::theme::{COLOURS, DEFAULT_COLOUR, Palette, install};
 
 mod catalog;
 mod certificates;
+mod lost_keys;
 mod operations;
 mod several;
 mod status;
@@ -522,6 +523,17 @@ fn plain_house() -> Project {
     let source = fs::read_to_string(&project.path).expect("the project is there");
     let source = source.replace("security authentication_confidentiality", "security automatic");
     fs::write(&project.path, source).expect("the project can be written");
+
+    project
+}
+
+/// A house with a secured group address that both of its devices can use,
+/// and no `keys.toml`.
+fn secured_house() -> Project {
+    let project = house(0);
+    let source = fs::read_to_string(&project.path).expect("the project is there");
+    fs::write(&project.path, source.replace("data_secure disabled", "data_secure enabled"))
+        .expect("the project can be written");
 
     project
 }

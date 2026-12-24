@@ -25,7 +25,7 @@ use crate::catalog::import_report;
 use crate::certificates::{CertificateForm, IMAGE_FILES, device_of};
 use crate::connection::Interfaces;
 use crate::contents::{self, Content, Entry, Tab, linked_nets, segments};
-use crate::dialog::{Question, ask};
+use crate::dialog::{Question, Reason, ask};
 use crate::drag::{self, Dropped};
 use crate::expert::{self, PlanView, ShowOctets};
 use crate::files::FilePicker;
@@ -308,6 +308,18 @@ enum Dialog {
         question: Question,
     },
     CurrentAddress(CurrentAddressForm),
+    /// The project was in need of keys when it was saved last, and has none.
+    /// What was asked for would make up others.
+    ReplaceKeys {
+        wanted: NeedsKeys,
+        question: Question,
+    },
+}
+
+/// What saves the project, and with that makes the keys it lacks.
+enum NeedsKeys {
+    Save,
+    Operate(Vec<OperationRequest>),
 }
 
 /// Why edits were not made.
@@ -441,6 +453,11 @@ impl Workspace {
         session.load_product_labels();
         session.load_datapoint_types();
         session.load_catalog();
+
+        // A keyring can only be imported while there are no edits, so this is
+        // said right away. Saving reports what is wrong with a key store that
+        // cannot be read.
+        let has_lost_keys = session.has_lost_keys().unwrap_or(false);
         let project = session.editor().project();
 
         // A project without rooms has nothing to show under buildings yet.
@@ -473,7 +490,7 @@ impl Workspace {
             products: FilePicker::default(),
             certificate_images: FilePicker::default(),
             last_line: None,
-            message: None,
+            message: has_lost_keys.then(|| Message::Problem(texts().keys_are_lost.to_owned())),
             dialog: None,
             is_changed_outside: false,
             had_focus: true,
@@ -748,12 +765,37 @@ impl Workspace {
         }
     }
 
-    /// Returns whether the project is saved now.
+    /// Returns whether the project is saved now. It is not while the user is
+    /// asked about its keys.
     pub fn save(&mut self) -> bool {
         if !self.finish_typing() {
             return false;
         }
+        if self.has_lost_keys() {
+            self.ask_about_keys(NeedsKeys::Save);
+            return false;
+        }
 
+        self.save_with_new_keys()
+    }
+
+    /// An error is left to the save that follows, which runs into it as well
+    /// and reports it.
+    fn has_lost_keys(&self) -> bool {
+        self.session.has_lost_keys().unwrap_or(false)
+    }
+
+    fn ask_about_keys(&mut self, wanted: NeedsKeys) {
+        let question = Question {
+            title: texts().replaces_keys.to_owned(),
+            reasons: vec![Reason { text: texts().new_keys_do_not_fit.to_owned(), list: Vec::new() }],
+            yes: texts().make_new_keys,
+        };
+
+        self.dialog = Some(Dialog::ReplaceKeys { wanted, question });
+    }
+
+    fn save_with_new_keys(&mut self) -> bool {
         match self.session.save() {
             Ok(()) => {
                 // It makes the keys that are missing.
@@ -1130,6 +1172,15 @@ impl Workspace {
                 _ => self.dialog = Some(Dialog::CurrentAddress(form)),
             },
 
+            Some(Dialog::ReplaceKeys { wanted, question }) => match (ask(ui, &question), wanted) {
+                (Some(true), NeedsKeys::Save) => {
+                    self.save_with_new_keys();
+                }
+                (Some(true), NeedsKeys::Operate(requests)) => self.enqueue_with_new_keys(requests),
+                (Some(false), _) => {}
+                (None, wanted) => self.dialog = Some(Dialog::ReplaceKeys { wanted, question }),
+            },
+
             None => {}
         }
     }
@@ -1154,6 +1205,14 @@ impl Workspace {
     }
 
     fn enqueue(&mut self, requests: Vec<OperationRequest>) {
+        if self.has_lost_keys() {
+            self.ask_about_keys(NeedsKeys::Operate(requests));
+        } else {
+            self.enqueue_with_new_keys(requests);
+        }
+    }
+
+    fn enqueue_with_new_keys(&mut self, requests: Vec<OperationRequest>) {
         self.message = None;
 
         for request in requests {
