@@ -426,6 +426,9 @@ pub struct Workspace {
     /// The project was changed on disk while it has edits here, and the user
     /// has not said yet which of them to keep.
     is_changed_outside: bool,
+    /// The button for an export to ETS was pressed. The window does that, as
+    /// it goes on while another project is in front.
+    wants_export: bool,
     had_focus: bool,
 
     /// The width of every tree, so that trees on top of each other line up.
@@ -493,6 +496,7 @@ impl Workspace {
             message: has_lost_keys.then(|| Message::Problem(texts().keys_are_lost.to_owned())),
             dialog: None,
             is_changed_outside: false,
+            wants_export: false,
             had_focus: true,
             tree_width: 300.0,
         }
@@ -1542,8 +1546,18 @@ impl Workspace {
         });
     }
 
-    /// Save, redo and undo, from the right.
+    /// Whether the project is to be exported. It is asked once for each time
+    /// that the button is pressed.
+    pub fn take_export_request(&mut self) -> bool {
+        std::mem::take(&mut self.wants_export)
+    }
+
+    /// Export, save, redo and undo, from the right.
     fn show_edit_buttons(&mut self, ui: &mut Ui) {
+        if icon_button(ui, true, icons::EXPORT, texts().export_ets_project).clicked() {
+            self.wants_export = true;
+        }
+
         if icon_button(ui, self.has_unsaved_edits(), icons::SAVE, texts().save).clicked() {
             self.save();
         }

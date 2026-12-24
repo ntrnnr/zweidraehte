@@ -2,6 +2,7 @@
 //! cards, each about one thing.
 
 use std::cell::Cell;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::color_picker::{Alpha, color_picker_color32};
 use eframe::egui::{
@@ -24,6 +25,8 @@ pub struct Chosen {
     is_expert: bool,
     /// The colour both themes are derived from.
     colour: Option<[u8; 3]>,
+    /// The file with the key that signs what is exported to ETS.
+    converter_key: Option<PathBuf>,
 }
 
 pub struct Settings {
@@ -67,6 +70,14 @@ impl Settings {
 
     pub fn colour(&self) -> Color32 {
         self.chosen.colour.map_or(DEFAULT_COLOUR, |[r, g, b]| Color32::from_rgb(r, g, b))
+    }
+
+    pub fn converter_key(&self) -> Option<&Path> {
+        self.chosen.converter_key.as_deref()
+    }
+
+    pub fn set_converter_key(&mut self, file: PathBuf) {
+        self.chosen.converter_key = Some(file);
     }
 
     pub fn show(&mut self, ui: &mut Ui) {

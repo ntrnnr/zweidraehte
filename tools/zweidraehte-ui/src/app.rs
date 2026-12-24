@@ -13,6 +13,7 @@ use zweidraehte_editor::{ProjectEditor, Session, SessionSettings, error_message}
 
 use crate::connection::Interfaces;
 use crate::dialog::{Choice, Heading, Question, Reason};
+use crate::exporting::{Export, ExportAction};
 use crate::files::FilePicker;
 use crate::home::{self, HomeAction, RecentProject, RecentProjects, project_name};
 use crate::importing::{Import, ImportAction};
@@ -44,6 +45,10 @@ enum Purpose {
     Import,
     /// The folder that an imported project goes to.
     ImportInto,
+    /// The file for ETS that a project is written to.
+    ExportTo,
+    /// The key that signs it.
+    ConverterKey,
 }
 
 /// What is to be closed once the user has decided about unsaved edits.
@@ -68,6 +73,7 @@ pub struct App {
     interfaces: Interfaces,
     picker: FilePicker<Purpose>,
     import: Import,
+    export: Export,
     /// Master Data to look up datapoint types in.
     datapoint_types: Vec<PathBuf>,
     /// Why the last project could not be opened.
@@ -97,6 +103,7 @@ impl App {
             interfaces: Interfaces::default(),
             picker: FilePicker::default(),
             import: Import::default(),
+            export: Export::default(),
             datapoint_types: Vec::new(),
             problem: None,
             closing: None,
@@ -317,6 +324,37 @@ impl App {
         self.picker.show(context, Purpose::ImportInto, dialog);
     }
 
+    fn do_for_export(&mut self, context: &Context, action: ExportAction) {
+        match action {
+            ExportAction::PickFile(file) => {
+                let dialog = AsyncFileDialog::new()
+                    .set_title(texts().export_ets_project)
+                    .add_filter(texts().ets_project_files, &["knxproj"])
+                    .set_directory(file.parent().unwrap_or(&file))
+                    .set_file_name(file.file_name().unwrap_or_default().to_string_lossy());
+
+                self.picker.show(context, Purpose::ExportTo, dialog.save_file());
+            }
+            ExportAction::PickKey => {
+                let dialog = AsyncFileDialog::new().set_title(texts().choose_key).add_filter("XML", &["xml"]);
+
+                self.picker.show(context, Purpose::ConverterKey, dialog.pick_file());
+            }
+            ExportAction::Save { project, key } => {
+                self.settings.set_converter_key(key);
+
+                // The file is made of the project on disk. One that cannot be
+                // saved asks something or says why, and that comes first.
+                let open = self.projects.iter_mut().find(|open| open.session().editor().path() == project);
+                if open.is_some_and(|open| !open.has_unsaved_edits() || open.save()) {
+                    self.export.start(context);
+                } else {
+                    self.export.cancel();
+                }
+            }
+        }
+    }
+
     /// Open `path`, a project of its own or one of ETS.
     fn take(&mut self, path: &Path) {
         if has_ending(path, "knxproj") { self.import.ask(path.to_path_buf()) } else { self.open(path) }
@@ -329,6 +367,8 @@ impl App {
                     Purpose::Open => self.take(&path),
                     Purpose::Import => self.import.ask(path),
                     Purpose::ImportInto => self.import.set_folder(&path),
+                    Purpose::ExportTo => self.export.set_file(&path),
+                    Purpose::ConverterKey => self.export.set_key(&path),
                 }
             }
         }
@@ -377,6 +417,10 @@ impl App {
             None => {}
         }
 
+        if let Some(action) = self.export.show(ui) {
+            self.do_for_export(&ui.ctx().clone(), action);
+        }
+
         match self.page {
             Page::Home => match home::show(ui, &self.recent) {
                 Some(HomeAction::Pick) => self.pick_project(&ui.ctx().clone()),
@@ -393,7 +437,12 @@ impl App {
                 let project = &mut self.projects[index];
                 let name = project.session().editor().path().to_path_buf();
 
-                ui.push_id(name, |ui| project.show(ui, &mut self.interfaces));
+                ui.push_id(&name, |ui| project.show(ui, &mut self.interfaces));
+                if project.take_export_request() {
+                    let has_unsaved_edits = project.has_unsaved_edits();
+                    self.export.ask(&name, self.settings.converter_key(), has_unsaved_edits);
+                    ui.ctx().request_repaint();
+                }
             }
         }
     }

@@ -56,7 +56,7 @@ fn start(harness: &mut Harness<'_, App>) {
 }
 
 /// Go on until `text` is there: the import is on a thread of its own.
-fn wait_for(harness: &mut Harness<'_, App>, text: &str) {
+pub(super) fn wait_for(harness: &mut Harness<'_, App>, text: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !has_text(harness, text) {
         assert!(Instant::now() < deadline, "no {text:?}");

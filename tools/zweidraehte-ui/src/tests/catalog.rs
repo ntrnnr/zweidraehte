@@ -9,7 +9,7 @@ const COUPLER_APPLICATION: &str = "M-00FA_A-2";
 
 /// A package with a dimmer, the coupler of a radio segment, a radio sensor, a
 /// power supply that nothing is programmed into, and a line coupler.
-fn package(version: u32) -> Vec<u8> {
+pub(super) fn package(version: u32) -> Vec<u8> {
     let wrap = |body: &str| {
         format!(
             r#"<KNX xmlns="http://knx.org/xml/project/20"><ManufacturerData><Manufacturer RefId="M-00FA">{body}</Manufacturer></ManufacturerData></KNX>"#

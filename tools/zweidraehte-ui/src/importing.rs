@@ -5,20 +5,17 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 
-use eframe::egui::{Align, Context, Frame, Label, Layout, Margin, Panel, ScrollArea, TextEdit, Ui, Widget, vec2};
+use eframe::egui::{Context, Label, Ui};
 use zweidraehte_editor::ets_import::{ImportNote, ImportReport, IpProblem, ParameterProblem, import_ets_project};
 use zweidraehte_editor::{Error, error_message};
 use zweidraehte_ets_files::archive::EtsProjectError;
 
-use crate::dialog::{self, Choice, Heading, Reason};
+use crate::dialog::{self, Choice, Heading};
 use crate::home::project_name;
 use crate::icons;
 use crate::language::texts;
-use crate::theme::{Palette, strong};
-use crate::widgets::icon_button;
-
-const REPORT_WIDTH: f32 = 720.0;
-const REPORT_HEIGHT: f32 = 480.0;
+use crate::report::{Described, Report, grouped, password_field, path_field, show_running};
+use crate::theme::Palette;
 
 /// What is asked before an import.
 #[derive(Debug, Clone)]
@@ -50,12 +47,6 @@ struct Running {
     result: Receiver<Result<ImportReport, Error>>,
 }
 
-struct Finished {
-    name: String,
-    summary: String,
-    notes: Vec<Reason>,
-}
-
 /// What the window has to do for an import.
 pub enum ImportAction {
     PickFolder,
@@ -73,7 +64,7 @@ enum Answer {
 pub struct Import {
     form: Option<Form>,
     running: Option<Running>,
-    finished: Option<Finished>,
+    finished: Option<Report>,
 }
 
 impl Import {
@@ -121,10 +112,13 @@ impl Import {
 
         let error = match answer {
             Some(Ok(report)) => {
-                self.finished = Some(Finished {
-                    name: project_name(&form.file),
+                self.finished = Some(Report {
+                    id: "import report",
+                    icon: icons::IMPORT,
+                    title: (texts().imported_named)(&project_name(&form.file)),
                     summary: (texts().import_counts)(report.devices, report.nets, report.links, report.spaces),
-                    notes: grouped(&report.notes),
+                    introduction: texts().import_left_out,
+                    notes: grouped(&report.notes, describe),
                 });
                 return Some(ImportAction::Open(form.target()));
             }
@@ -152,17 +146,13 @@ impl Import {
         let done = self.poll();
 
         if let Some(running) = &self.running {
-            let frame = Frame::new().fill(Palette::from_ui(ui).panel).inner_margin(8);
-            Panel::top("importing").frame(frame).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label((texts().importing_named)(&project_name(&running.form.file)));
-                });
-            });
+            show_running(ui, "importing", &(texts().importing_named)(&project_name(&running.form.file)));
         }
 
         done.or_else(|| self.show_form(ui)).or_else(|| {
-            self.show_report(ui);
+            if self.finished.as_ref().is_some_and(|report| report.show(ui)) {
+                self.finished = None;
+            }
             None
         })
     }
@@ -182,24 +172,13 @@ impl Import {
             ui.add(Label::new(form.file.display().to_string()).truncate());
             ui.add_space(8.0);
 
-            let name = ui.label(strong(texts().project_folder)).id;
-            // From the right, so the field gets what the button leaves.
-            let size = vec2(ui.available_width(), 28.0);
-            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, true, icons::OPEN, texts().choose_folder).clicked() {
-                    action = Some(ImportAction::PickFolder);
-                }
-                let input = TextEdit::singleline(&mut form.folder).desired_width(f32::INFINITY);
-                input.margin(Margin::symmetric(8, 5)).ui(ui).labelled_by(name);
-            });
+            if path_field(ui, texts().project_folder, &mut form.folder, texts().choose_folder) {
+                action = Some(ImportAction::PickFolder);
+            }
             ui.weak(texts().project_folder_help);
 
             if let Some(password) = &mut form.password {
-                ui.add_space(4.0);
-                let name = ui.label(strong(texts().project_password)).id;
-                let input = TextEdit::singleline(password).password(true).desired_width(f32::INFINITY);
-                input.margin(Margin::symmetric(8, 5)).ui(ui).labelled_by(name);
-                ui.weak(texts().project_password_help);
+                password_field(ui, texts().project_password, password, texts().project_password_help);
             }
 
             if let Some(problem) = &form.problem {
@@ -219,70 +198,10 @@ impl Import {
 
         action
     }
-
-    fn show_report(&mut self, ui: &Ui) {
-        let Some(finished) = &self.finished else { return };
-
-        let title = (texts().imported_named)(&finished.name);
-        let heading = Heading { id: "import report", icon: icons::IMPORT, title: &title, width: REPORT_WIDTH };
-        let choices =
-            [Choice { text: texts().copy_report, answer: Answer::Go, is_enabled: !finished.notes.is_empty() }];
-
-        let answer = dialog::show_with(ui, &heading, &choices, (texts().close, Answer::Close), |ui| {
-            ui.label(&finished.summary);
-            if finished.notes.is_empty() {
-                return;
-            }
-
-            ui.label(texts().import_left_out);
-            ScrollArea::vertical().max_height(REPORT_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                for note in &finished.notes {
-                    ui.add_space(8.0);
-                    ui.add(Label::new(strong(&note.text)).wrap());
-                    for entry in &note.list {
-                        ui.add(Label::new(entry).wrap());
-                    }
-                }
-            });
-        });
-
-        match answer {
-            Some(Answer::Go) => ui.ctx().copy_text(as_text(finished)),
-            Some(Answer::Close) => self.finished = None,
-            None => {}
-        }
-    }
-}
-
-fn as_text(finished: &Finished) -> String {
-    let mut text = format!("{}\n", finished.summary);
-    for note in &finished.notes {
-        text += &format!("\n{}\n", note.text);
-        text.extend(note.list.iter().map(|entry| format!("- {entry}\n")));
-    }
-
-    text
-}
-
-/// The notes under a heading for each kind, those first that need something
-/// done.
-fn grouped(notes: &[ImportNote]) -> Vec<Reason> {
-    let mut groups: Vec<(u8, Reason)> = Vec::new();
-    for note in notes {
-        let (rank, text, entry) = describe(note);
-        match groups.iter_mut().find(|(_, group)| group.text == text) {
-            Some((_, group)) => group.list.push(entry),
-            None => groups.push((rank, Reason { text: text.to_owned(), list: vec![entry] })),
-        }
-    }
-    groups.sort_by_key(|(rank, _)| *rank);
-
-    groups.into_iter().map(|(_, group)| group).collect()
 }
 
 /// How urgent a note is, the heading it goes under, and what it is about.
-fn describe(note: &ImportNote) -> (u8, &'static str, String) {
+fn describe(note: &ImportNote) -> Described {
     const STOPS: u8 = 0;
     const LOST: u8 = 1;
     const CHANGED: u8 = 2;

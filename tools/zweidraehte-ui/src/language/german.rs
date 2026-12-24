@@ -52,10 +52,34 @@ pub const TEXTS: Texts = Texts {
     import_ip_incomplete: "Unvollständige IP-Adressen. Das Gerät verwendet DHCP.",
     import_not_securable: "KNX/IP-Passwörter, die das Produkt nicht verwendet",
     import_not_secured: "KNX/IP-Passwörter von Geräten, die nicht sicher in Betrieb genommen sind",
-    import_hidden_flags: "Flags ausgeblendeter Objekte",
+    import_hidden_flags: "Flags und Texte ausgeblendeter Objekte",
     import_function_point: "Gruppenadressen von Funktionen, die nicht in der Datei sind",
     import_installation: "Weitere Installationen in der Datei",
     import_not_read: "Wofür ein Projekt keinen Platz hat, mit dem Namen in der Datei",
+
+    // Export to ETS
+    export_ets_project: "ETS-Projekt exportieren",
+    export_file: "Datei",
+    export_replaces: "Eine Datei mit diesem Namen ist schon vorhanden. Sie wird ersetzt.",
+    export_saves_first: "Das Projekt wird vorher gespeichert.",
+    converter_key: "Konverterschlüssel",
+    converter_key_help: "ETS öffnet nur Dateien, die mit diesem Schlüssel signiert sind.",
+    choose_key: "Schlüssel auswählen",
+    export_password: "Passwort der Datei",
+    export_password_help: "Optional. Ohne Passwort kann jeder, der die Datei hat, alle Schlüssel und Passwörter des Projekts lesen.",
+    export_failed: "Der Export wurde unerwartet beendet.",
+    export_no_device: "Ein Projekt ohne Geräte kann nicht exportiert werden.",
+    export_left_out: "Nicht alles steht in der Datei:",
+    export_hidden_object: "Verknüpfungen und Einstellungen von Objekten, die die Parameter ausblenden",
+    export_inactive_value: "Werte von Parametern, deren Modul abgeschaltet ist",
+    export_password_unknown: "KNX/IP-Passwörter, von denen nur der Hash bekannt ist",
+    export_file_skipped: "Dateien, deren Name nicht signiert werden kann",
+    export_inactive_device: "ETS kennt keine inaktiven Geräte. Diese sind dort gewöhnliche Geräte.",
+    export_routing: "Koppler, die nicht nach ihrer Filtertabelle arbeiten. ETS hat dafür keine Einstellung.",
+    export_max_apdu: "Von Hand eingestellte Telegrammlängen. ETS hat dafür keine Einstellung.",
+    export_rf_multi: "Einstellungen für RF Multi. ETS hat dafür keine.",
+    export_external_sender: "Sender außerhalb des Projekts. ETS kennt sie nicht.",
+    export_other: "Sonstiges",
 
     // Settings
     settings: "Einstellungen",
@@ -680,6 +704,9 @@ pub const TEXTS: Texts = Texts {
     cannot_open: |path, reason| format!("{path} kann nicht geöffnet werden: {reason}"),
     importing_named: |name| format!("{name} wird importiert. Das kann eine Weile dauern."),
     imported_named: |name| format!("{name} ist importiert"),
+    exporting_named: |name| format!("{name} wird exportiert. Das kann eine Weile dauern."),
+    exported_named: |name| format!("{name} ist exportiert"),
+    no_converter_key: |reason| format!("Der Konverterschlüssel ist nicht verwendbar: {reason}"),
     import_counts: |devices, addresses, links, spaces| {
         format!(
             "Geräte: {devices} · Gruppenadressen: {addresses} · Verknüpfungen: {links} · \
