@@ -29,7 +29,9 @@ use zweidraehte_project::{
 use self::direct::{DirectDevice, needs_interface};
 use self::interface::{InterfaceChooser, Leg};
 use crate::error_message;
-use crate::interface::{InterfaceSearch, RoutingSelection, SearchPlan, search};
+use crate::interface::{
+    Credentials, InterfaceSearch, PinnedInterface, RoutingSelection, SearchPlan, search, target_for,
+};
 
 mod direct;
 mod interface;
@@ -377,6 +379,8 @@ pub struct WorkerOutcome {
 pub enum JobTarget {
     /// The interface chosen before the job.
     Fixed(BusTarget),
+    /// An interface chosen by hand, which has to be found first.
+    Pinned(PinnedInterface),
     /// KNXnet/IP routing, on a network that is looked up by its name.
     Routing(RoutingSelection),
     /// The interface the project's topology, what is known of interfaces and
@@ -528,10 +532,15 @@ impl Job {
 
         match &self.target {
             JobTarget::Fixed(target) => routes.push(Route { target: target.clone(), devices: others }),
+            JobTarget::Pinned(pinned) if !others.is_empty() => {
+                let target = self.pinned_target(pinned, found, tx).await?;
+
+                routes.push(Route { target, devices: others });
+            }
             JobTarget::Routing(selection) if !others.is_empty() => {
                 routes.push(Route { target: routing_target(selection, &store, &self.security)?, devices: others });
             }
-            JobTarget::Routing(_) => {}
+            JobTarget::Pinned(_) | JobTarget::Routing(_) => {}
             JobTarget::Automatic => {
                 let is_ahead = others.is_empty();
                 if is_ahead && self.upcoming.is_empty() {
@@ -593,7 +602,31 @@ impl Job {
     async fn search(&self, tx: &Sender<WorkerMessage>) -> InterfaceSearch {
         stage(tx, "Searching for interfaces");
 
-        search(SearchPlan { addresses: self.networks.clone(), notes: Vec::new() }).await
+        search(SearchPlan { addresses: self.networks.clone(), server: None, notes: Vec::new() }).await
+    }
+
+    /// What opens the interface that was chosen by hand, as it is there now.
+    /// `found` is what a search for the devices themselves came back with.
+    async fn pinned_target(
+        &self,
+        pinned: &PinnedInterface,
+        found: Option<InterfaceSearch>,
+        tx: &Sender<WorkerMessage>,
+    ) -> Result<BusTarget, String> {
+        stage(tx, &format!("Looking for the interface {}", pinned.label()));
+
+        let search = async || match found {
+            Some(found) => found,
+            None => self.search(tx).await,
+        };
+        let found = pinned.find(search).await.map_err(|error| error.to_string())?;
+        let credentials = Credentials {
+            security: &self.security,
+            project_path: Some(&self.project_path),
+            knowledge: &self.knowledge,
+        };
+
+        target_for(&found, credentials).map_err(|error| error.to_string())
     }
 
     /// The keys of secured interfaces, except for those that were entered: of
@@ -1171,21 +1204,87 @@ mod tests {
     use zweidraehte_commissioning::{BatchSelection, ProjectTask};
 
     use zweidraehte_client::cli::SecurityArgs;
-    use zweidraehte_client::{BusTarget, IndividualAddress};
+    use zweidraehte_client::{BusTarget, FoundInterface, IndividualAddress, InterfaceAccess};
+    use zweidraehte_commissioning::interface::{InterfaceKey, InterfaceKnowledge};
 
     use crate::fixture::bench;
-    use crate::interface::{RoutingKey, RoutingSelection};
+    use crate::interface::{EnteredCredentials, InterfaceSearch, PinnedInterface, RoutingKey, RoutingSelection};
     use crate::keys::EditableKey;
     use crate::project::ProjectEditor;
 
     use super::{
-        Answer, PROGRAMMING_MODE_TIMEOUT, ProgrammingOperation, ProgrammingScope, UnloadScope,
-        programming_batch_selection, programming_mode_decision, question_decision, routing_target, selected,
+        Answer, DeviceTask, Job, JobTarget, OperationRequest, PROGRAMMING_MODE_TIMEOUT, ProgrammingOperation,
+        ProgrammingScope, UnloadScope, programming_batch_selection, programming_mode_decision, question_decision,
+        routing_target, selected,
     };
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+    use std::sync::mpsc::channel;
     use std::time::Duration;
     use tokio::sync::mpsc::unbounded_channel;
     use zweidraehte_download::ProgrammingModeWait;
     use zweidraehte_project::{ProjectDeviceId, ProjectStore};
+
+    /// The interface that was chosen by hand is found where it is now, and
+    /// nothing takes its place. The endpoint it had is one on this machine that
+    /// never answers.
+    #[tokio::test]
+    async fn the_interface_chosen_by_hand_is_used_or_none() {
+        let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback socket");
+        let SocketAddr::V4(silent) = silent.local_addr().expect("a bound socket") else { panic!("an IPv4 socket") };
+
+        let serial = [0x00, 0xC5, 0, 0, 0, 9];
+        let moved_to = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 9), 3671);
+        let server = |serial, is_secured| {
+            let mut access = InterfaceAccess::Ip {
+                control: moved_to,
+                tunnelling: true,
+                routing: None,
+                device_management: None,
+                secured: Default::default(),
+            };
+            if let InterfaceAccess::Ip { secured, .. } = &mut access {
+                secured.tunnelling = is_secured;
+            }
+            let mut found = FoundInterface::new("Hall", access);
+            found.serial_number = Some(serial);
+
+            found
+        };
+
+        let (directory, _editor) = bench();
+        let mut knowledge = InterfaceKnowledge::default();
+        let entered = EnteredCredentials { user: "2".into(), password: "secret".into(), ..Default::default() };
+        knowledge.set_credentials(InterfaceKey::Serial(serial), entered.check().expect("they are complete"));
+
+        let pinned = PinnedInterface { serial: Some(serial), ..PinnedInterface::at(silent) };
+        let job = Job {
+            request: OperationRequest::Task {
+                device: ProjectDeviceId::new("button").expect("literal is an identifier"),
+                task: DeviceTask::Info,
+            },
+            upcoming: Vec::new(),
+            project_path: directory.path().join("project.knx"),
+            target: JobTarget::Pinned(pinned.clone()),
+            networks: Vec::new(),
+            knowledge,
+            master_data: None,
+            security: SecurityArgs::default(),
+        };
+        let (tx, _messages) = channel();
+        let open =
+            |found| job.pinned_target(&pinned, Some(InterfaceSearch { found: vec![found], errors: Vec::new() }), &tx);
+
+        // Nobody waits for the others.
+        let (plain, secured, stranger) = tokio::join!(
+            open(server(serial, false)),
+            open(server(serial, true)),
+            open(server([0x00, 0xFA, 1, 2, 3, 4], false)),
+        );
+        assert!(matches!(plain, Ok(BusTarget::Ip(server)) if server == moved_to));
+        assert!(matches!(secured, Ok(BusTarget::IpSecureTunnel(tunnel)) if tunnel.server == moved_to));
+        let error = stranger.expect_err("another interface is none");
+        assert!(error.contains(&silent.to_string()) && error.contains("was not found"), "{error}");
+    }
 
     #[test]
     fn secure_routing_takes_the_backbone_key_of_the_project() {

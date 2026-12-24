@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use zweidraehte_client::{BusTarget, FoundInterface, IndividualAddress, InterfaceAccess, local_networks};
 use zweidraehte_editor::catalog::CatalogPlacement;
 use zweidraehte_editor::interface::{
-    EnteredRouting, InterfaceError, InterfaceSelection, direct_target_for, routing_warnings, target_for, target_label,
+    EnteredRouting, InterfaceError, InterfaceSelection, PinnedInterface, direct_target_for, routing_warnings,
+    target_for,
 };
 use zweidraehte_editor::status::StatusCalculation;
 use zweidraehte_editor::topology::TopologyAction;
@@ -2639,6 +2640,12 @@ impl App {
             return;
         }
 
+        // The search may not reach the one that is in use.
+        let server = self.workspace.session().and_then(|session| match &session.settings().interface {
+            InterfaceSelection::Pinned(pinned) => pinned.server(),
+            _ => None,
+        });
+        self.operations.interfaces.set_server(server);
         self.operations.set_interface_menu(InterfaceMenu::new(answers_operation));
     }
 
@@ -2697,12 +2704,8 @@ impl App {
 
         let Some(found) = self.operations.highlighted_interface().cloned() else {
             if !answers_operation {
-                if let Some(session) = self.workspace.session_mut() {
-                    session.settings_mut().interface = InterfaceSelection::Automatic;
-                }
-
                 self.operations.cancel_interface_menu();
-                self.navigation.status_message = Some("Interface: automatic".into());
+                self.use_selection(InterfaceSelection::Automatic);
             }
 
             return;
@@ -2715,7 +2718,8 @@ impl App {
 
         let Some(session) = self.workspace.session() else { return };
 
-        self.use_interface(&found, target_for(&found, session.credentials()));
+        let target = target_for(&found, session.credentials());
+        self.use_tunnel(&found, target);
     }
 
     /// Answer the running operation with the highlighted interface, and take
@@ -2769,7 +2773,7 @@ impl App {
             self.answer_with_interface(&found, false);
         } else {
             let target = target_for(&found, session.credentials());
-            self.use_interface(&found, target);
+            self.use_tunnel(&found, target);
         }
     }
 
@@ -2787,14 +2791,28 @@ impl App {
         let Some(found) = self.operations.highlighted_interface().cloned() else { return };
         let Some(session) = self.workspace.session() else { return };
 
-        self.use_interface(&found, direct_target_for(&found, session.credentials()));
+        match direct_target_for(&found, session.credentials()) {
+            Ok(target) => {
+                self.operations.cancel_interface_menu();
+                self.use_selection(InterfaceSelection::Fixed(target));
+            }
+            Err(error) => self.refuse_interface(&found, &error),
+        }
     }
 
-    /// Reach the bus through `target` from now on. An interface that cannot
-    /// be opened leaves the chooser open, with the reason.
-    fn use_interface(&mut self, found: &FoundInterface, target: Result<BusTarget, InterfaceError>) {
-        let target = match target {
-            Ok(target) => target,
+    /// Reach the bus through `found` from now on, if `target` could be made of
+    /// it. An interface that cannot be opened leaves the chooser open, with the
+    /// reason.
+    fn use_tunnel(&mut self, found: &FoundInterface, target: Result<BusTarget, InterfaceError>) {
+        match target {
+            // Each operation looks it up again when it starts.
+            Ok(target) => {
+                let selection =
+                    PinnedInterface::of(found).map_or(InterfaceSelection::Fixed(target), InterfaceSelection::Pinned);
+
+                self.operations.cancel_interface_menu();
+                self.use_selection(selection);
+            }
             // It takes more to know than which router it is.
             Err(InterfaceError::RoutingOnly) => {
                 let group = match found.access {
@@ -2802,21 +2820,22 @@ impl App {
                     _ => None,
                 };
 
-                return self.open_routing(group);
+                self.open_routing(group);
             }
-            Err(error) => {
-                self.refuse_interface(found, &error);
-
-                return;
-            }
-        };
-
-        self.set_status_message(format!("Interface: {}", target_label(&target)));
-        self.operations.cancel_interface_menu();
-
-        if let Some(session) = self.workspace.session_mut() {
-            session.settings_mut().interface = InterfaceSelection::Fixed(target);
+            Err(error) => self.refuse_interface(found, &error),
         }
+    }
+
+    /// Reach the bus over `selection` from now on, and say so.
+    fn use_selection(&mut self, selection: InterfaceSelection) {
+        let Some(session) = self.workspace.session_mut() else { return };
+
+        let label = selection.label();
+        let message = match session.use_interface(selection) {
+            Ok(()) => format!("Interface: {label}"),
+            Err(error) => format!("Interface: {label}. {error}"),
+        };
+        self.set_status_message(message);
     }
 
     /// Ask how to take part in KNXnet/IP routing, in `group` where a router
@@ -2864,10 +2883,8 @@ impl App {
             }
         }
 
-        session.settings_mut().interface = InterfaceSelection::Routing(selection);
-        let label = session.settings().interface.label();
         self.operations.cancel_interface_menu();
-        self.set_status_message(format!("Interface: {label}"));
+        self.use_selection(InterfaceSelection::Routing(selection));
     }
 
     /// The interface in use, as the chooser names it. `None` where no
@@ -5341,10 +5358,11 @@ mod project_editor_tests {
         app.submit_credentials();
 
         assert!(!app.operations.interface_menu_active());
-        assert!(matches!(
-            &session(&mut app).settings().interface,
-            InterfaceSelection::Fixed(BusTarget::IpSecureTunnel(tunnel)) if tunnel.credentials.user_id == 2
-        ));
+        let chosen = server("Secure line", 20, true);
+        let session = session(&mut app);
+        assert!(matches!(&session.settings().interface, InterfaceSelection::Pinned(pinned) if pinned.is(&chosen)));
+        let target = target_for(&chosen, session.credentials());
+        assert!(matches!(target, Ok(BusTarget::IpSecureTunnel(tunnel)) if tunnel.credentials.user_id == 2));
     }
 
     #[test]
@@ -5426,7 +5444,7 @@ mod project_editor_tests {
         assert_eq!(app.operations.highlighted_interface(), Some(&router));
         app.operations.move_interface_selection(10);
         app.confirm_interface();
-        assert_eq!(app.interface_in_use().as_deref(), Some("KNX/IP tunnel 192.168.1.20:3671"));
+        assert_eq!(app.interface_in_use().as_deref(), Some("Line 1 (192.168.1.20:3671)"));
 
         // A device without a way to a bus can still be reached itself.
         app.open_interface_menu();

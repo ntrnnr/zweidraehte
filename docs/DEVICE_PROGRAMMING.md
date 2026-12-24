@@ -117,6 +117,21 @@ On request it is kept in `.zweidraehte/interfaces.toml` by its serial number,
 and not asked about again. After such a choice no other interface is tried in
 its place.
 
+An interface that is chosen by hand in the selector or the TUI's chooser is kept
+in the same file, by its serial number, and used the next time the project is
+opened. One given on the command line goes before it, and is not kept. When an
+operation starts, the interface is asked at the endpoint it had, and searched for
+if it does not answer there, so it may have got another IP address. If it is not
+found, the operation fails: neither another interface of the project nor
+the one that has its IP address now takes its place. An interface that tells no
+serial number is known by its IP address and port.
+
+With "Use an IP address" the editor takes a server that no search finds,
+because the network passes on no multicast. The server is asked at this address
+what it is. One that does not answer can be chosen all the same, for later.
+For a project that came from ETS, the dialog offers the tunnelling servers that
+ETS used.
+
 An interface is opened over a secure tunnel where the project has
 `ip_tunnelling` `secure` for it, or where it says itself that it takes no
 other. The credentials are those entered for it, or else those of the ETS
@@ -137,7 +152,8 @@ installation next door may be in the same one. It takes these values:
 - the individual address the tool sends from. It has to be free in the project,
   and should be on the KNX IP line, or routers do not pass answers back;
 - the security: none, the backbone key of the project, or a key that is entered.
-  An entered one is forgotten with the project closed. The time tolerances are
+  An entered one is forgotten with the project closed, and has to be entered
+  again before the next operation. The time tolerances are
   those of the line with this multicast address.
 
 Routing has no connection that could fail, so a wrong value only shows as
@@ -223,7 +239,8 @@ bench/
     ├── images/
     │   └── <device>/
     │       └── object-3.hex     # what the last download left, per memory area
-    ├── interfaces.toml          # interfaces confirmed for this project, if any
+    ├── interfaces.toml          # interfaces confirmed and chosen, if any
+    ├── ets-connections.toml     # how ETS reached the bus, if it did
     ├── snapshot.json
     ├── journal.jsonl
     └── project.lock
@@ -376,7 +393,8 @@ last download, whoever made it. If the devices cannot be compared, because
 of a mistake that stops a download for example, the export says so and has no ticks.
 What ETS keeps of a device's memory to send only differences goes back to it as well,
 until the project loads the device itself. It can have keys in it, so it is among
-the private files in `.zweidraehte/`.
+the private files in `.zweidraehte/`. The interfaces that ETS reached the lines
+through are there as well, as they can have passwords in them.
 
 ## Project language
 

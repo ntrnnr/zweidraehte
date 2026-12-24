@@ -1,7 +1,7 @@
 //! The interface the bus is reached through: what a search finds, and what
 //! it takes to open one of the interfaces found.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 
 use thiserror::Error;
@@ -9,7 +9,7 @@ use zweidraehte_client::cli::SecurityArgs;
 use zweidraehte_client::security::Keyring;
 use zweidraehte_client::{
     BusTarget, DeviceManagementTarget, FoundInterface, IndividualAddress, InterfaceAccess, IpSearch, LocalNetwork,
-    SecureCredentials, SecureTunnelTarget, local_networks, search_ip_on, search_usb,
+    SecureCredentials, SecureTunnelTarget, ask_server, local_networks, search_ip_on, search_usb,
 };
 use zweidraehte_commissioning::interface::{InterfaceKey, InterfaceKnowledge};
 use zweidraehte_ets_files::keyring::{derive_ip_device_authentication_code, derive_ip_user_password_hash};
@@ -17,10 +17,12 @@ use zweidraehte_project::{ProjectStore, project_keyring};
 
 use crate::error_message;
 
-pub(crate) mod confirmed;
+pub(crate) mod kept;
+mod pinned;
 mod routing;
 mod watch;
 
+pub use pinned::{EnteredServer, PinnedAccess, PinnedError, PinnedInterface, ServerProblem, ServerQuery};
 pub use routing::{
     EnteredRouting, KeyChoice, RoutingError, RoutingKey, RoutingProblem, RoutingSelection, RoutingWarning,
     known_groups, routing_warnings,
@@ -35,7 +37,12 @@ pub enum InterfaceSelection {
     /// asked where the project knows none of those that were found.
     #[default]
     Automatic,
+    /// The connection the program was started with, or one to a device itself.
+    /// It is good for this session only.
     Fixed(BusTarget),
+    /// An interface chosen by hand. It is looked up when an operation starts,
+    /// and no other one takes its place.
+    Pinned(PinnedInterface),
     /// KNXnet/IP routing. Its network and its key are looked up when an
     /// operation starts.
     Routing(RoutingSelection),
@@ -47,6 +54,7 @@ impl InterfaceSelection {
         match self {
             Self::Automatic => "automatic".into(),
             Self::Fixed(target) => target_label(target),
+            Self::Pinned(pinned) => pinned.label(),
             Self::Routing(routing) => {
                 let secure = if routing.key == RoutingKey::None { "" } else { "secure " };
                 let network = routing.network.as_ref().map(|name| format!(" via {name}")).unwrap_or_default();
@@ -73,6 +81,8 @@ impl InterfaceSelection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchPlan {
     pub addresses: Vec<Ipv4Addr>,
+    /// A server to ask besides, which a search may not reach.
+    pub server: Option<SocketAddrV4>,
     /// Lines for the chooser: networks named but not there, and why
     /// nothing is searched where that is so.
     pub notes: Vec<String>,
@@ -84,7 +94,7 @@ pub fn plan(present: &[LocalNetwork], saved: Option<&[String]>) -> SearchPlan {
     let Some(saved) = saved else {
         let addresses = present.iter().filter(|network| network.up).map(|network| network.address).collect();
 
-        return SearchPlan { addresses, notes: Vec::new() };
+        return SearchPlan { addresses, server: None, notes: Vec::new() };
     };
 
     let mut addresses = Vec::new();
@@ -102,7 +112,7 @@ pub fn plan(present: &[LocalNetwork], saved: Option<&[String]>) -> SearchPlan {
         notes.push("No chosen network is there to search".into());
     }
 
-    SearchPlan { addresses, notes }
+    SearchPlan { addresses, server: None, notes }
 }
 
 /// The networks to search on this machine now, as [`plan`] chooses them.
@@ -110,7 +120,9 @@ pub fn plan_here(saved: Option<&[String]>) -> SearchPlan {
     match local_networks() {
         Ok(present) => plan(&present, saved),
         Err(error) => {
-            SearchPlan { addresses: Vec::new(), notes: vec![format!("Listing this machine's networks: {error}")] }
+            let notes = vec![format!("Listing this machine's networks: {error}")];
+
+            SearchPlan { addresses: Vec::new(), server: None, notes }
         }
     }
 }
@@ -134,8 +146,16 @@ pub struct InterfaceSearch {
 /// KNXnet/IP servers on the plan's networks who is there and lists the
 /// machine's USB interfaces.
 pub(crate) async fn search(plan: SearchPlan) -> InterfaceSearch {
-    // Neither search waits for the other.
-    let (ip, usb) = tokio::join!(search_ip_on(IpSearch::new(), &plan.addresses), search_usb());
+    let ask = async {
+        // One that cannot be sent to does not answer either.
+        match plan.server {
+            Some(server) => ask_server(server, IpSearch::new().wait).await.ok().flatten(),
+            None => None,
+        }
+    };
+
+    // None of them waits for the others.
+    let (ip, usb, asked) = tokio::join!(search_ip_on(IpSearch::new(), &plan.addresses), search_usb(), ask);
 
     let mut search = InterfaceSearch { found: Vec::new(), errors: plan.notes };
     for (medium, result) in [("KNXnet/IP", ip), ("USB", usb)] {
@@ -143,6 +163,13 @@ pub(crate) async fn search(plan: SearchPlan) -> InterfaceSearch {
             Ok(found) => search.found.extend(found),
             Err(error) => search.errors.push(format!("{medium}: {error}")),
         }
+    }
+
+    // The answer to a search says more, where there is one.
+    if let Some(asked) = asked
+        && !search.found.iter().any(|found| is_same_interface(found, &asked))
+    {
+        search.found.push(asked);
     }
 
     search

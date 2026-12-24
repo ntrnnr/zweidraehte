@@ -36,6 +36,9 @@ pub enum RoutingKey {
     /// its keys. It is read when an operation starts.
     Project,
     Entered([u8; 16]),
+    /// One was entered before the project was closed. It is not kept, and has
+    /// to be entered again.
+    Forgotten,
 }
 
 impl fmt::Debug for RoutingKey {
@@ -44,6 +47,7 @@ impl fmt::Debug for RoutingKey {
             Self::None => "None",
             Self::Project => "Project",
             Self::Entered(_) => "Entered(<redacted>)",
+            Self::Forgotten => "Forgotten",
         })
     }
 }
@@ -96,6 +100,9 @@ impl RoutingSelection {
             RoutingKey::None => return Ok(target),
             RoutingKey::Project => project_key().map_err(RoutingError::Key)?,
             RoutingKey::Entered(key) => key,
+            RoutingKey::Forgotten => {
+                return Err(RoutingError::Key("it is not kept and has to be entered again".into()));
+            }
         };
 
         // The members of a group discard frames by the time tolerances of
@@ -183,6 +190,7 @@ impl EnteredRouting {
         let (key, key_text) = match selection.key {
             RoutingKey::None => (KeyChoice::None, String::new()),
             RoutingKey::Project => (KeyChoice::Project, String::new()),
+            RoutingKey::Forgotten => (KeyChoice::Entered, String::new()),
             RoutingKey::Entered(key) => {
                 (KeyChoice::Entered, key.iter().map(|octet| format!("{octet:02X}")).collect::<String>())
             }
@@ -305,7 +313,9 @@ pub fn routing_warnings<'a>(
 
             match (is_secured(&line), selection.key) {
                 (true, RoutingKey::None) => warnings.push(RoutingWarning::LineIsSecured),
-                (false, RoutingKey::Project | RoutingKey::Entered(_)) => warnings.push(RoutingWarning::LineIsPlain),
+                (false, RoutingKey::Project | RoutingKey::Entered(_) | RoutingKey::Forgotten) => {
+                    warnings.push(RoutingWarning::LineIsPlain)
+                }
                 _ => {}
             }
         }

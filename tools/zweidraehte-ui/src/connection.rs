@@ -17,11 +17,11 @@ use eframe::egui::{
     Align, Button, Context, Label, Layout, PopupCloseBehavior, Response, RichText, ScrollArea, TextFormat, TextStyle,
     Ui, vec2,
 };
-use zweidraehte_client::connector::{BusMedium, BusTarget, FoundInterface, InterfaceAccess};
+use zweidraehte_client::connector::{BusMedium, FoundInterface, InterfaceAccess};
 use zweidraehte_commissioning::interface::{InterfaceKey, Refusal, UsableInterface, project_device, rank_interfaces};
 use zweidraehte_editor::interface::{
     CredentialProblem, EnteredCredentials, InterfaceError, InterfaceSearch, InterfaceSelection, InterfaceWatch,
-    ListedInterface, is_same_interface, reaches_a_bus, target_for, target_label,
+    ListedInterface, PinnedInterface, is_same_interface, reaches_a_bus, target_for, target_label,
 };
 use zweidraehte_editor::worker::{InterfaceRequest, NotDirect};
 use zweidraehte_editor::{OperationId, Prompt, Session};
@@ -33,6 +33,7 @@ use crate::language::texts;
 use crate::operations::{label_of_device, label_of_devices};
 use crate::report::password_field;
 use crate::routing::{RoutingForm, routing_label};
+use crate::server::{ServerChoice, ServerForm};
 use crate::theme::{Palette, strong};
 
 const MENU_WIDTH: f32 = 460.0;
@@ -54,6 +55,7 @@ pub struct Interfaces {
     /// The interface chosen in the menu, whose credentials are missing.
     credentials: Option<CredentialForm>,
     routing: Option<RoutingForm>,
+    server: Option<ServerForm>,
     question: Option<Question>,
 }
 
@@ -105,15 +107,27 @@ impl Interfaces {
     pub fn show_selector(&mut self, ui: &mut Ui, session: &mut Session, devices: &[ProjectDeviceId]) {
         self.watch.set_networks(session.settings().networks.as_deref());
 
+        let pinned = match &session.settings().interface {
+            InterfaceSelection::Pinned(pinned) => Some(pinned),
+            _ => None,
+        };
+        self.watch.set_server(pinned.and_then(PinnedInterface::server));
+        let is_gone = pinned.is_some_and(|pinned| self.is_gone(pinned));
+
         let selection = match &session.settings().interface {
             InterfaceSelection::Automatic => texts().automatic.to_owned(),
             InterfaceSelection::Fixed(target) => target_label(target),
+            InterfaceSelection::Pinned(pinned) => pinned.label(),
             InterfaceSelection::Routing(routing) => routing_label(routing),
         };
 
         // As wide as most interfaces need, so the toolbar keeps its shape
         // when another one is chosen.
         let label = format!("{}  {selection}  {}", icons::CONNECTION, icons::COLLAPSE);
+        let mut label = RichText::new(label);
+        if is_gone {
+            label = label.color(Palette::from_ui(ui).warning);
+        }
         let button = MenuButton::from_button(Button::new(label).min_size(vec2(180.0, 0.0)).truncate())
             // The checkbox for the other devices is in this menu.
             .config(MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside));
@@ -123,7 +137,14 @@ impl Interfaces {
 
             self.show_choices(ui, session, devices);
         });
-        response.on_hover_text(texts().interface_help);
+        response.on_hover_text(if is_gone { texts().interface_is_gone } else { texts().interface_help });
+    }
+
+    /// Whether the last search did not find the interface chosen by hand.
+    fn is_gone(&self, pinned: &PinnedInterface) -> bool {
+        let is_there = |listed: &ListedInterface| !listed.is_missing() && pinned.is(&listed.interface);
+
+        self.watch.has_searched() && !self.watch.interfaces().iter().any(is_there)
     }
 
     fn show_choices(&mut self, ui: &mut Ui, session: &mut Session, devices: &[ProjectDeviceId]) {
@@ -133,23 +154,28 @@ impl Interfaces {
         let is_automatic = matches!(selection, InterfaceSelection::Automatic);
         let automatic = ui.selectable_label(is_automatic, texts().automatic);
         if automatic.on_hover_text(texts().automatic_help).clicked() {
-            session.settings_mut().interface = InterfaceSelection::Automatic;
-            self.problem = None;
-            ui.close();
+            self.use_selection(session, InterfaceSelection::Automatic);
+            if self.problem.is_none() {
+                ui.close();
+            }
         }
         if let Some(outlook) = self.outlook(session, devices) {
             ui.add(Label::new(RichText::new(outlook).small().color(palette.text_weak)).wrap());
         }
 
+        if let InterfaceSelection::Pinned(pinned) = &selection
+            && self.is_gone(pinned)
+        {
+            let gone = format!("{}: {}", pinned.label(), texts().interface_is_gone);
+            ui.add(Label::new(RichText::new(gone).color(palette.warning)).wrap());
+        }
+
         ui.separator();
 
         let is_in_use =
-            |found: &FoundInterface| matches!(&selection, InterfaceSelection::Fixed(target) if leads_to(target, found));
+            |found: &FoundInterface| matches!(&selection, InterfaceSelection::Pinned(pinned) if pinned.is(found));
         if let Some(chosen) = self.show_list(ui, session, is_in_use, |_| None, reaches_a_bus) {
-            match routing_group(&chosen) {
-                Some(group) => self.routing = Some(RoutingForm::new(session, devices, Some(group))),
-                None => self.choose(session, chosen),
-            }
+            self.choose(session, devices, chosen);
             // A problem is said in the menu.
             if self.problem.is_none() {
                 ui.close();
@@ -161,6 +187,12 @@ impl Interfaces {
         if ui.selectable_label(is_routing, format!("{} …", texts().choose_routing)).clicked() {
             self.problem = None;
             self.routing = Some(RoutingForm::new(session, devices, None));
+            ui.close();
+        }
+
+        if ui.selectable_label(false, format!("{} …", texts().choose_server)).clicked() {
+            self.problem = None;
+            self.server = Some(ServerForm::new(session, devices));
             ui.close();
         }
 
@@ -200,14 +232,28 @@ impl Interfaces {
 
     /// Use `chosen` for every operation from now on, or ask for what it takes
     /// to get into it.
-    fn choose(&mut self, session: &mut Session, chosen: FoundInterface) {
+    fn choose(&mut self, session: &mut Session, devices: &[ProjectDeviceId], chosen: FoundInterface) {
         self.problem = None;
+        if let Some(group) = routing_group(&chosen) {
+            self.routing = Some(RoutingForm::new(session, devices, Some(group)));
+            return;
+        }
 
+        // An operation looks the interface up again when it starts. This only
+        // finds out what is missing to get into it.
         match target_for(&chosen, session.credentials()) {
-            Ok(target) => session.settings_mut().interface = InterfaceSelection::Fixed(target),
+            Ok(_) => {
+                if let Some(pinned) = PinnedInterface::of(&chosen) {
+                    self.use_selection(session, InterfaceSelection::Pinned(pinned));
+                }
+            }
             Err(InterfaceError::SecureTunnel(_)) => self.credentials = Some(CredentialForm::new(chosen)),
             Err(error) => self.problem = Some(describe_error(&error)),
         }
+    }
+
+    fn use_selection(&mut self, session: &mut Session, selection: InterfaceSelection) {
+        self.problem = session.use_interface(selection).err().map(|error| describe_error(&error));
     }
 
     // ================================================================================
@@ -287,16 +333,30 @@ impl Interfaces {
 
             let found: Vec<_> = self.watch.interfaces().iter().map(|listed| &listed.interface).collect();
             match form.show(ui, session, &found) {
-                Some(Some(selection)) => session.settings_mut().interface = InterfaceSelection::Routing(selection),
+                Some(Some(selection)) => self.use_selection(session, InterfaceSelection::Routing(selection)),
                 Some(None) => {}
                 None => self.routing = Some(form),
             }
             return true;
         }
 
+        if let Some(mut form) = self.server.take() {
+            match form.show(ui) {
+                Some(Some(ServerChoice::Found(found))) => {
+                    self.choose(session, &form.devices, found);
+                }
+                Some(Some(ServerChoice::Silent(server))) => {
+                    self.use_selection(session, InterfaceSelection::Pinned(PinnedInterface::at(server)));
+                }
+                Some(None) => {}
+                None => self.server = Some(form),
+            }
+            return true;
+        }
+
         let Some(mut form) = self.credentials.take() else { return false };
         match form.show(ui, session) {
-            Some(true) => self.choose(session, form.interface),
+            Some(true) => self.choose(session, &[], form.interface),
             Some(false) => {}
             None => self.credentials = Some(form),
         }
@@ -552,18 +612,6 @@ fn opens_a_bus(found: &FoundInterface) -> bool {
 
 fn takes_secure_tunnels(found: &FoundInterface) -> bool {
     matches!(found.access, InterfaceAccess::Ip { tunnelling: true, secured, .. } if secured.tunnelling)
-}
-
-/// Whether `target` is a tunnel through the interface found. A USB interface
-/// is not told from another one of its model.
-fn leads_to(target: &BusTarget, found: &FoundInterface) -> bool {
-    let InterfaceAccess::Ip { control, .. } = &found.access else { return false };
-
-    match target {
-        BusTarget::Ip(server) => server == control,
-        BusTarget::IpSecureTunnel(tunnel) => tunnel.server == *control,
-        _ => false,
-    }
 }
 
 fn name_of(found: &FoundInterface) -> String {

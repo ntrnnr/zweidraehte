@@ -170,7 +170,12 @@ impl RoutingForm {
 pub fn routing_label(routing: &RoutingSelection) -> String {
     let label = (texts().routing_as)(&routing.group.to_string(), &routing.address.to_string());
 
-    if routing.key == RoutingKey::None { label } else { format!("{label} · {}", texts().secured_access) }
+    match routing.key {
+        RoutingKey::None => label,
+        // An operation would fail with it.
+        RoutingKey::Forgotten => format!("{label} · {}", texts().key_is_forgotten),
+        _ => format!("{label} · {}", texts().secured_access),
+    }
 }
 
 fn problem_text(problem: RoutingProblem) -> &'static str {

@@ -42,6 +42,7 @@ mod report;
 mod routing;
 mod secrets;
 mod security;
+mod server;
 mod settings;
 mod status;
 mod structure;

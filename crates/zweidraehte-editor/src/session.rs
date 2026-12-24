@@ -7,6 +7,7 @@
 //! takes over what an operation stored once it is through.
 
 use std::collections::BTreeSet;
+use std::net::SocketAddrV4;
 use std::path::PathBuf;
 
 use zweidraehte_client::FoundInterface;
@@ -15,8 +16,9 @@ use zweidraehte_commissioning::Error as ProjectError;
 use zweidraehte_commissioning::interface::{InterfaceKey, InterfaceKnowledge};
 use zweidraehte_project::ProjectDeviceId;
 
+use crate::ets_rest::load_connections;
 use crate::interface::{
-    CredentialProblem, Credentials, EnteredCredentials, InterfaceError, InterfaceSelection, SearchPlan, confirmed,
+    CredentialProblem, Credentials, EnteredCredentials, InterfaceError, InterfaceSelection, SearchPlan, kept,
     plan_here, target_for,
 };
 use crate::keys::EditableKey;
@@ -96,12 +98,17 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(editor: ProjectEditor, settings: SessionSettings) -> Self {
+    /// Open `editor` with the interface that was chosen for the project the
+    /// last time, unless the `settings` name one.
+    pub fn new(editor: ProjectEditor, mut settings: SessionSettings) -> Self {
         // Where the file cannot be read, the operator is asked once more, and
         // hears of the file if the answer is to be kept.
-        let serials = confirmed::load(editor.path()).unwrap_or_default();
+        let kept = kept::load(editor.path()).unwrap_or_default();
+        if matches!(settings.interface, InterfaceSelection::Automatic) {
+            settings.interface = kept.selection;
+        }
         let knowledge = InterfaceKnowledge {
-            confirmed: serials.into_iter().map(InterfaceKey::Serial).collect(),
+            confirmed: kept.confirmed.into_iter().map(InterfaceKey::Serial).collect(),
             credentials: Vec::new(),
         };
 
@@ -172,6 +179,34 @@ impl Session {
         &self.knowledge
     }
 
+    /// Reach the bus over `selection` from now on, also after the project was
+    /// closed. What was entered to get into it is not kept.
+    ///
+    /// # Errors
+    ///
+    /// The choice cannot be kept. It is good for this session all the same.
+    pub fn use_interface(&mut self, selection: InterfaceSelection) -> std::result::Result<(), InterfaceError> {
+        let kept = kept::choose(self.editor.path(), &selection);
+        self.settings.interface = selection;
+
+        kept.map_err(InterfaceError::NotRemembered)
+    }
+
+    /// The tunnelling servers that ETS reached the project through, with the
+    /// names it has for them, if the project came from there.
+    pub fn ets_servers(&self) -> Result<Vec<(String, SocketAddrV4)>> {
+        let mut servers = Vec::new();
+        for connection in load_connections(self.editor.path())?.into_values() {
+            let Some(server) = connection.tunnel_server() else { continue };
+            // One interface can have served several segments.
+            if !servers.iter().any(|(_, known)| *known == server) {
+                servers.push((connection.name, server));
+            }
+        }
+
+        Ok(servers)
+    }
+
     /// Whether there is a backbone key for secure routing, in the project as it
     /// is on disk or in the keyring that stands in for its keys.
     pub fn has_backbone_key(&self) -> bool {
@@ -226,7 +261,7 @@ impl Session {
         {
             match key {
                 InterfaceKey::Serial(serial) if is_kept => {
-                    confirmed::add(self.editor.path(), serial).map_err(InterfaceError::NotRemembered)?;
+                    kept::confirm(self.editor.path(), serial).map_err(InterfaceError::NotRemembered)?;
                 }
                 _ => self.confirmed_for_now.push(key),
             }
@@ -363,6 +398,7 @@ impl Session {
     fn start(&mut self, index: usize) {
         let target = match &self.settings.interface {
             InterfaceSelection::Fixed(target) => JobTarget::Fixed(target.clone()),
+            InterfaceSelection::Pinned(pinned) => JobTarget::Pinned(pinned.clone()),
             InterfaceSelection::Routing(routing) => JobTarget::Routing(routing.clone()),
             InterfaceSelection::Automatic => JobTarget::Automatic,
         };

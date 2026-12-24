@@ -1,10 +1,12 @@
 //! The interface that operations use, with made-up interfaces: nothing here
 //! searches a network.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
+use zweidraehte_client::SecureCredentials;
 use zweidraehte_client::connector::{FoundInterface, InterfaceAccess, TunnelCount};
-use zweidraehte_client::{BusTarget, SecureTunnelTarget};
 use zweidraehte_commissioning::interface::{InterfaceKey, Refusal, RefusedInterface, UsableInterface};
 use zweidraehte_editor::interface::{InterfaceSelection, RoutingKey};
 use zweidraehte_editor::keys::EditableKey;
@@ -172,8 +174,18 @@ fn the_menu_lists_what_reaches_a_bus_and_the_rest_on_request() {
     // The operator's own choice needs no confirmation.
     click_interface(&mut harness, "Neighbour");
     assert!(
-        matches!(selection(&mut harness), InterfaceSelection::Fixed(BusTarget::Ip(server)) if server.ip().octets()[3] == 9)
+        matches!(selection(&mut harness), InterfaceSelection::Pinned(pinned) if pinned.is(&server("Neighbour", 9)))
     );
+
+    // Another window on the project has it, too, and says when it is gone.
+    let mut again = window_after(Theme::Light, Some(&project), |app| {
+        app.interfaces_mut().take(vec![server("Stranger", 12)]);
+    });
+    open_menu(&mut again);
+    assert!(has_text(&again, "Neighbour (192.0.2.9:3671): The interface chosen for this project was not found."));
+    again.state_mut().interfaces_mut().take(vec![server("Neighbour", 9)]);
+    again.run_steps(20);
+    assert!(!has_text(&again, "was not found"));
 }
 
 #[test]
@@ -212,10 +224,8 @@ fn a_secured_interface_is_opened_with_what_is_entered() {
     harness.get_by_role_and_label(Role::Button, "Connect").click();
     harness.run_steps(20);
 
-    let InterfaceSelection::Fixed(BusTarget::IpSecureTunnel(tunnel)) = selection(&mut harness) else {
-        panic!("a secure tunnel is in use");
-    };
-    let SecureTunnelTarget { credentials, .. } = tunnel;
+    assert!(matches!(selection(&mut harness), InterfaceSelection::Pinned(pinned) if pinned.is(&secured_server())));
+    let credentials = entered_for_secured_server(&mut harness);
     assert_eq!(credentials.user_id, 1);
     assert!(credentials.device_authentication_code.is_some());
 
@@ -227,11 +237,59 @@ fn a_secured_interface_is_opened_with_what_is_entered() {
     harness.run_steps(5);
     harness.get_by_role_and_label(Role::Button, "Connect").click();
     harness.run_steps(20);
-    assert!(matches!(
-        selection(&mut harness),
-        InterfaceSelection::Fixed(BusTarget::IpSecureTunnel(tunnel))
-            if tunnel.credentials.device_authentication_code.is_none()
-    ));
+    assert!(entered_for_secured_server(&mut harness).device_authentication_code.is_none());
+}
+
+fn entered_for_secured_server(harness: &mut Harness<'_, App>) -> SecureCredentials {
+    let key = InterfaceKey::of(&secured_server()).expect("it has a serial number");
+    let knowledge = harness.state_mut().session_mut().interface_knowledge();
+
+    knowledge.credentials_of(key).expect("they were entered").clone()
+}
+
+/// The search does not reach every interface. This one is on this machine, and
+/// says nothing.
+#[test]
+fn an_interface_is_chosen_by_its_ip_address() {
+    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback socket");
+    let port = silent.local_addr().expect("a bound socket").port();
+    let project = house_with_serial();
+    let state = project.path.with_file_name(".zweidraehte");
+    fs::create_dir_all(&state).expect("the directory can be made");
+    let known =
+        format!("[\"1.1/0\"]\nname = \"Hall\"\nparameter = \"Type=IpTunneling;HostAddress=127.0.0.1;IpPort={port}\"\n");
+    fs::write(state.join("ets-connections.toml"), known).expect("the file can be written");
+
+    let mut harness = window_after(Theme::Light, Some(&project), |_| {});
+    open_menu(&mut harness);
+    harness.get_by_label_contains("Use an IP address").click();
+    harness.run_steps(20);
+    let is_disabled = |harness: &Harness<'_, App>, label: &str| {
+        harness.get_by_role_and_label(Role::Button, label).accesskit_node().is_disabled()
+    };
+    assert!(is_disabled(&harness, "Use"));
+    harness.event(egui::Event::Text("224.0.23.12".into()));
+    harness.run_steps(5);
+    assert!(has_text(&harness, "This is not the IP address of a single device."));
+
+    // What ETS used is one click away.
+    harness.get_by_label_contains(&format!("Hall  127.0.0.1:{port}")).click();
+    harness.run_steps(5);
+    harness.get_by_role_and_label(Role::Button, "Use").click();
+    harness.run_steps(5);
+    assert!(has_text(&harness, &format!("Asking 127.0.0.1:{port}")));
+    assert!(is_disabled(&harness, "Use"));
+
+    let started = Instant::now();
+    while !has_text(&harness, "There is no answer from this address.") {
+        assert!(started.elapsed() < Duration::from_secs(20), "the question does not end");
+        sleep(Duration::from_millis(50));
+        harness.run_steps(1);
+    }
+    harness.get_by_role_and_label(Role::Button, "Use anyway").click();
+    harness.run_steps(20);
+    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    assert!(matches!(selection(&mut harness), InterfaceSelection::Pinned(pinned) if pinned.server() == Some(at)));
 }
 
 #[test]
@@ -432,6 +490,12 @@ fn a_router_without_tunnels_leads_to_its_group_and_another_key_can_be_entered() 
     harness.run_steps(20);
     let InterfaceSelection::Routing(chosen) = selection(&mut harness) else { panic!("routing is in use") };
     assert_eq!((chosen.group, chosen.key), ([239, 0, 0, 1].into(), RoutingKey::Entered([0x0B; 16])));
+
+    // The key is not kept, and is asked for again.
+    let mut again = window_after(Theme::Light, Some(&project), |_| {});
+    again.get_by_label_contains("key has to be entered again");
+    open_routing(&mut again);
+    assert!(again.get_by_role_and_label(Role::Button, "Use").accesskit_node().is_disabled());
 }
 
 /// The pictures of the menu and the dialogs, for a look at them.

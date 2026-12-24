@@ -11,12 +11,13 @@
 //! Servers answer over UDP and miss a search now and then, so one that did not
 //! answer is kept for a while before it leaves the list.
 
+use std::net::SocketAddrV4;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use zweidraehte_client::{FoundInterface, InterfaceAccess};
 
-use super::{InterfaceSearch, plan_here, search};
+use super::{InterfaceSearch, SearchPlan, plan_here, search};
 
 /// The pause between two searches while nobody looks at the list.
 const PAUSE: Duration = Duration::from_secs(10);
@@ -56,6 +57,8 @@ pub fn reaches_a_bus(interface: &FoundInterface) -> bool {
 enum Request {
     /// The networks to search, by name; `None` for every one that is up.
     Networks(Option<Vec<String>>),
+    /// A server to ask besides the search.
+    Server(Option<SocketAddrV4>),
     /// Whether the list is being shown.
     Shown(bool),
     Search,
@@ -70,6 +73,7 @@ pub struct InterfaceWatch {
     notes: Vec<String>,
     has_searched: bool,
     networks: Option<Vec<String>>,
+    server: Option<SocketAddrV4>,
     is_shown: bool,
     thread: Option<(Sender<Request>, Receiver<InterfaceSearch>)>,
 }
@@ -85,8 +89,8 @@ impl InterfaceWatch {
 
         let (requests, received) = channel();
         let (sent, results) = channel();
-        let (networks, is_shown) = (self.networks.clone(), self.is_shown);
-        std::thread::spawn(move || run(networks, is_shown, &received, &sent, notify));
+        let (networks, server, is_shown) = (self.networks.clone(), self.server, self.is_shown);
+        std::thread::spawn(move || run(networks, server, is_shown, &received, &sent, notify));
 
         self.thread = Some((requests, results));
     }
@@ -99,6 +103,16 @@ impl InterfaceWatch {
 
         self.networks = networks.map(<[String]>::to_vec);
         self.tell(Request::Networks(self.networks.clone()));
+    }
+
+    /// Ask `server` as well with every search, which may not reach it.
+    pub fn set_server(&mut self, server: Option<SocketAddrV4>) {
+        if self.server == server {
+            return;
+        }
+
+        self.server = server;
+        self.tell(Request::Server(server));
     }
 
     /// Search more often while the list is shown.
@@ -196,6 +210,7 @@ pub fn is_same_interface(one: &FoundInterface, other: &FoundInterface) -> bool {
 
 fn run(
     mut networks: Option<Vec<String>>,
+    mut server: Option<SocketAddrV4>,
     mut is_shown: bool,
     requests: &Receiver<Request>,
     results: &Sender<InterfaceSearch>,
@@ -214,7 +229,7 @@ fn run(
     loop {
         // The networks are listed anew each time: an adapter may have been
         // plugged in since.
-        let search = runtime.block_on(search(plan_here(networks.as_deref())));
+        let search = runtime.block_on(search(SearchPlan { server, ..plan_here(networks.as_deref()) }));
         if results.send(search).is_err() {
             return;
         }
@@ -229,6 +244,10 @@ fn run(
                     networks = wanted;
                     break;
                 }
+                Ok(Request::Server(wanted)) => {
+                    server = wanted;
+                    break;
+                }
                 Ok(Request::Shown(shown)) => is_shown = shown,
                 Ok(Request::Search) | Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -239,7 +258,7 @@ fn run(
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::net::Ipv4Addr;
 
     use super::*;
 

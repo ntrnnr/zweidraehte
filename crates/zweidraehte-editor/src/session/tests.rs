@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{Sender, channel};
 
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-use zweidraehte_client::{FoundInterface, InterfaceAccess};
+use zweidraehte_client::{BusTarget, FoundInterface, InterfaceAccess};
 use zweidraehte_commissioning::interface::InterfaceKey;
 use zweidraehte_commissioning::{ProjectBatchReport, ProjectDeviceReport, ProjectTask, ReadParameter};
 use zweidraehte_ets_files::runtime::model::ParameterValue;
@@ -16,7 +16,7 @@ use zweidraehte_project::{KeyId, KeyKind, KeyMaterialSource, KeyScope, ProjectSt
 
 use super::{OperationPoll, Session, SessionSettings, TakenOver};
 use crate::fixture::{bench, id, level, set_level};
-use crate::interface::{CredentialProblem, EnteredCredentials, InterfaceError};
+use crate::interface::{CredentialProblem, EnteredCredentials, InterfaceError, InterfaceSelection, PinnedInterface};
 use crate::project::SerialUpdates;
 use crate::worker::{
     Answer, DeviceTask, InterfaceRequest, OperationRequest, ProgrammingOperation, ProgrammingScope, Worker,
@@ -359,6 +359,26 @@ fn a_chosen_interface_is_confirmed_for_the_queue_or_from_then_on() {
     // The project says so to whoever opens it next.
     let editor = ProjectEditor::open(session.editor().path()).expect("project opens");
     assert!(Session::new(editor, SessionSettings::default()).interface_knowledge().is_confirmed(key));
+}
+
+/// The interface chosen by hand is the one of the project the next time, too,
+/// unless the program is told another one when it starts.
+#[test]
+fn a_choice_by_hand_is_kept_with_the_project() {
+    let (_directory, mut session, _bus) = session();
+    let hall = PinnedInterface::of(&found_server(Some([0x00, 0xC5, 0, 0, 0, 9]), false)).expect("a server");
+    session.use_interface(InterfaceSelection::Pinned(hall.clone())).expect("it can be kept");
+
+    let open_again = |settings| Session::new(ProjectEditor::open(session.editor().path()).expect("it opens"), settings);
+    let again = open_again(SessionSettings::default());
+    assert!(matches!(&again.settings().interface, InterfaceSelection::Pinned(kept) if *kept == hall));
+
+    let started_with = InterfaceSelection::Fixed(BusTarget::Ip(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 30), 3671)));
+    let mut again = open_again(SessionSettings { interface: started_with.clone(), ..SessionSettings::default() });
+    assert!(matches!(again.settings().interface, InterfaceSelection::Fixed(_)));
+    again.use_interface(started_with).expect("there is nothing to keep");
+    let again = open_again(SessionSettings::default());
+    assert!(matches!(again.settings().interface, InterfaceSelection::Pinned(_)), "it was for that time only");
 }
 
 /// The first operation can ask for an interface that only a later one needs, and
