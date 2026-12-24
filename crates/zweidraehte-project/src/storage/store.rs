@@ -760,7 +760,9 @@ fn private_text(path: &Path, contents: &str) -> Result<(), ProjectStoreError> {
     Ok(())
 }
 
-fn sync_directory(path: &Path) -> std::io::Result<()> {
+/// The path may be empty, as the parent of a file name alone is.
+pub(super) fn sync_directory(path: &Path) -> std::io::Result<()> {
+    let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
     File::open(path)?.sync_all()
 }
 

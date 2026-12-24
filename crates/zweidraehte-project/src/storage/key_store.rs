@@ -1597,7 +1597,7 @@ impl FileSync {
         if FAIL_NEXT_DIRECTORY_SYNC.with(|fail| fail.replace(false)) {
             return Err(std::io::Error::other("injected directory sync failure"));
         }
-        std::fs::File::open(path)?.sync_all()
+        super::store::sync_directory(path)
     }
 }
 
