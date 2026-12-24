@@ -7,7 +7,7 @@ use zweidraehte_ets_files::runtime::configuration::{
     ObjectFlagOverrides as ProductFlagOverrides, ObjectSetting, ParameterSetting, ProductConfiguration,
 };
 use zweidraehte_ets_files::runtime::model::ParameterValue;
-use zweidraehte_project::{ObjectFlagOverrides, ObjectPriority, ParamValue, ProjectDevice};
+use zweidraehte_project::{ObjectFlagOverrides, ObjectPriority, ParamValue, ParameterAssignment, ProjectDevice};
 use zweidraehte_proto::messages::knx::Priority;
 
 /// Copy a device's authored parameter and object overrides into product settings.
@@ -16,23 +16,24 @@ use zweidraehte_proto::messages::knx::Priority;
 /// Group memberships, topology and security remain project-level concerns.
 pub fn product_configuration(device: &ProjectDevice) -> ProductConfiguration {
     ProductConfiguration {
-        parameters: device
-            .parameters
-            .iter()
-            .map(|parameter| ParameterSetting {
-                id: parameter.id.clone(),
-                value: match &parameter.value {
-                    ParamValue::Integer(value) => ParameterValue::Integer(*value),
-                    ParamValue::Float(value) => ParameterValue::Float(*value),
-                    ParamValue::Text(value) => ParameterValue::Text(value.clone()),
-                },
-            })
-            .collect(),
+        parameters: device.parameters.iter().map(parameter_setting).collect(),
         objects: device
             .objects
             .values()
             .map(|object| ObjectSetting { com_object: object.com_object, flags: product_object_flags(object.flags) })
             .collect(),
+    }
+}
+
+/// A value of the project for the parameter of a product.
+pub fn parameter_setting(parameter: &ParameterAssignment) -> ParameterSetting {
+    ParameterSetting {
+        id: parameter.id.clone(),
+        value: match &parameter.value {
+            ParamValue::Integer(value) => ParameterValue::Integer(*value),
+            ParamValue::Float(value) => ParameterValue::Float(*value),
+            ParamValue::Text(value) => ParameterValue::Text(value.clone()),
+        },
     }
 }
 

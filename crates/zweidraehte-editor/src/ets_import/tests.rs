@@ -19,7 +19,8 @@ fn manufacturer(content: &str) -> String {
 }
 
 /// The object of a page is there while the level of the page is not 0, and from
-/// level 5 on there is another one, in a module inside that of the page.
+/// level 5 on there is another one, in a module inside that of the page. The
+/// light can be set while there is one page only.
 fn button_program() -> String {
     manufacturer(
         r##"<ApplicationPrograms><ApplicationProgram Id="M-00FA_A-1" ApplicationNumber="1" ApplicationVersion="1" ProgramType="ApplicationProgram" MaskVersion="MV-07B0" Name="Push button" LoadProcedureStyle="ProductProcedure" PeiType="0" DefaultLanguage="en-US" DynamicTableManagement="false" Linkable="false" IsSecureEnabled="true">
@@ -68,7 +69,7 @@ fn button_program() -> String {
   <Dynamic><ChannelIndependentBlock><ParameterBlock Id="M-00FA_A-1_PB-1" Text="General">
     <ParameterRefRef RefId="M-00FA_A-1_P-1_R-1"/>
     <ParameterRefRef RefId="M-00FA_A-1_P-2_R-2"/>
-    <ParameterRefRef RefId="M-00FA_A-1_P-3_R-3"/>
+    <choose ParamRefId="M-00FA_A-1_P-1_R-1"><when test="1"><ParameterRefRef RefId="M-00FA_A-1_P-3_R-3"/></when></choose>
     <Repeat Id="M-00FA_A-1_X-1" Name="" ParameterRefId="M-00FA_A-1_P-1_R-1">
       <Module Id="M-00FA_A-1_MD-1_M-1" RefId="M-00FA_A-1_MD-1"><NumericArg RefId="M-00FA_A-1_MD-1_A-1" AllocatorRefId="M-00FA_A-1_L-1"/></Module>
     </Repeat>
@@ -214,10 +215,12 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
         .map(|parameter| (parameter.id.rsplit("M-00FA_A-1_").next().unwrap_or_default(), parameter.value.clone()))
         .collect();
     let text = |text: &str| ParamValue::Text(text.into());
-    assert_eq!(parameters.len(), 4, "{parameters:?}");
-    for expected in [("P-1_R-1", ParamValue::Integer(2)), ("P-2_R-2", text("Küüü")), ("P-3_R-3", text("#0B0E0F"))] {
+    assert_eq!(parameters.len(), 3, "{parameters:?}");
+    for expected in [("P-1_R-1", ParamValue::Integer(2)), ("P-2_R-2", text("Küüü"))] {
         assert!(parameters.contains(&expected), "{expected:?} in {parameters:?}");
     }
+    let [hidden] = button.inactive_parameters.as_slice() else { panic!("{:?}", button.inactive_parameters) };
+    assert_eq!((hidden.id.as_str(), &hidden.value), ("M-00FA_A-1_P-3_R-3", &text("#0B0E0F")));
     let paged = button.parameters.iter().find(|parameter| parameter.id.contains("::")).expect("a page has a value");
     assert!(paged.id.contains("[0000000002]::"), "{}", paged.id);
     assert_eq!(paged.value, ParamValue::Integer(5));

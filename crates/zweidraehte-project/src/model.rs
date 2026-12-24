@@ -770,6 +770,9 @@ pub struct ProjectDevice {
     /// What the project keeps of the device on an RF line.
     pub rf: ProjectDeviceRf,
     pub parameters: Vec<ParameterAssignment>,
+    /// Values of parameters that the others hide. They are kept for the time
+    /// when the parameter is shown again, and nothing is loaded of them.
+    pub inactive_parameters: Vec<ParameterAssignment>,
     pub objects: BTreeMap<u16, ProjectObjectConfiguration>,
     pub span: SourceSpan,
 }

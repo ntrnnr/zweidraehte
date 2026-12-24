@@ -212,7 +212,7 @@ after the import:
 | In the file | In the project |
 | --- | --- |
 | Functions, usage of rooms, own texts of objects | left out |
-| Values of parameters that others hide | left out; they do not reach the device |
+| Values of parameters that others hide | `inactive param` |
 | Links of objects that the parameters hide | left out |
 | Ranges other than the main and middle groups | left out, but not their addresses |
 | Device without an address of its own | the next free one |
@@ -778,6 +778,17 @@ devices, and inactive devices do not participate in secure-topology or SIAT
 derivation. A command which names that device explicitly is a deliberate
 override; it can still inspect, unload, or program the parked device without
 pulling active devices into the operation as dependencies.
+
+`param` gives a parameter that the device shows a value other than its default.
+One that the other parameters hide can have its value kept with `inactive param`:
+
+```knx
+inactive param "M-00FA_A-0001_P-2" = 10
+```
+
+Nothing is loaded of it, and it is not compared with the product. The editors
+write it when an edit hides a parameter with a value, and make it a `param` again
+when the parameter is shown.
 
 `name` is an optional display label for a net. The identifier stays stable
 because it also identifies memberships, group keys, SIAT dependencies, and
@@ -1424,6 +1435,8 @@ product is loaded for them when the device is first shown.
 - An object that is linked although the parameters switched it off stays in the
   table with a warning sign. Remove its addresses, or switch it on again, before
   the device is programmed.
+- A value that was set for a parameter stays with the project when the parameter
+  is hidden, and is back when the parameter is.
 - A parameter whose value is not the default has its name in the chosen colour.
   "Highlight changes" makes such parameters yellow, the pages that have them,
   and the flags and priorities of group objects that were changed. It stays on

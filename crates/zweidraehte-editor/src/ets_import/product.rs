@@ -6,24 +6,26 @@
 //! says elsewhere which module and which repetitions made it. The project has
 //! the module and the repetitions in the name.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use zweidraehte_ets_files::Device;
 use zweidraehte_ets_files::installation::{EtsDevice, EtsModule, EtsObject, EtsParameter};
 use zweidraehte_ets_files::product::SelectedProduct;
-use zweidraehte_ets_files::runtime::configuration::{ConfigurationError, ProductConfiguration, effective_default};
+use zweidraehte_ets_files::runtime::configuration::ConfigurationError;
 use zweidraehte_ets_files::runtime::model::{ExpandedModule, ParameterValue};
 use zweidraehte_ets_files::runtime::{apply_configuration, configuration_from_device};
-use zweidraehte_project::{ObjectFlagOverrides, ObjectPriority, ParamValue, ParameterAssignment, ProjectDeviceId};
+use zweidraehte_project::{ObjectFlagOverrides, ObjectPriority, ParameterAssignment, ProjectDeviceId};
 
 use super::report::{ImportNote, ParameterProblem};
-use crate::project::NO_SPAN;
+use crate::project::assignment;
 
 /// What the project says of a device's product.
 #[derive(Debug, Default)]
 pub(super) struct Settings {
     pub parameters: Vec<ParameterAssignment>,
+    /// Values of parameters that the others hide.
+    pub inactive_parameters: Vec<ParameterAssignment>,
     pub objects: BTreeMap<u16, ObjectSettings>,
     /// Objects that are not shown, by their references in the file.
     pub hidden_objects: Vec<(String, Vec<String>)>,
@@ -46,11 +48,18 @@ pub(super) fn settings(
 ) -> Settings {
     let mut device = Device::from_product(Arc::clone(product), None, None);
     let written = set_parameters(&mut device, id, source, notes);
+    let mut hidden = BTreeMap::new();
+    device.settle_hidden_values(&mut hidden);
 
-    let parameters = parameters(product, &device, id, &written, notes);
+    let mut skip = |parameter: String, reason| {
+        let value = written.get(&parameter).cloned().unwrap_or_default();
+        notes.push(ImportNote::ParameterSkipped { device: id.clone(), parameter, value, reason });
+    };
+    let parameters = parameters(product, &device, &mut skip);
+    let inactive_parameters = storable(hidden, &mut skip);
     let (objects, hidden_objects) = objects(&device, source);
 
-    Settings { parameters, objects, hidden_objects }
+    Settings { parameters, inactive_parameters, objects, hidden_objects }
 }
 
 // ================================================================================
@@ -112,8 +121,12 @@ fn set_parameters(
         }
         set(device, found);
     }
-    // The instances of the others are switched off.
-    written.extend(waiting.into_iter().map(|parameter| (parameter.reference.clone(), parameter.value.clone())));
+    notes.extend(waiting.into_iter().map(|parameter| ImportNote::ParameterSkipped {
+        device: id.clone(),
+        parameter: parameter.reference.clone(),
+        value: parameter.value.clone(),
+        reason: ParameterProblem::NoInstance,
+    }));
 
     written
 }
@@ -134,37 +147,19 @@ fn read(device: &Device, target: &str, parameter: &EtsParameter) -> Result<Optio
     }
 }
 
-/// What the project has to say of the values in `device`: those that are shown
-/// and are not the default.
+/// What the project has to say of the values in `device`: those that are not
+/// the default. `skip` is told of the ones that cannot be kept.
 fn parameters(
     product: &Arc<SelectedProduct>,
     device: &Device,
-    id: &ProjectDeviceId,
-    written: &BTreeMap<String, String>,
-    notes: &mut Vec<ImportNote>,
+    skip: &mut impl FnMut(String, ParameterProblem),
 ) -> Vec<ParameterAssignment> {
     let mut configuration = configuration_from_device(device);
-    let mut skip = |parameter: String, reason| {
-        let value = written.get(&parameter).cloned().unwrap_or_default();
-        notes.push(ImportNote::ParameterSkipped { device: id.clone(), parameter, value, reason });
-    };
-
-    configuration.parameters.retain(|parameter| {
-        let is_storable = !matches!(parameter.value, ParameterValue::Bytes(_));
-        if !is_storable {
-            skip(parameter.id.clone(), ParameterProblem::RawBytes);
-        }
-
-        is_storable
-    });
 
     // What is left has to give the same device again, or it could not be
     // opened. Leave out what stands in the way of that.
     while let Err(error) =
-        apply_configuration(&mut Device::from_product(Arc::clone(product), None, None), &ProductConfiguration {
-            parameters: configuration.parameters.clone(),
-            objects: Vec::new(),
-        })
+        apply_configuration(&mut Device::from_product(Arc::clone(product), None, None), &configuration)
     {
         let culprit = match &error {
             ConfigurationError::UnknownParameter(parameter)
@@ -188,40 +183,23 @@ fn parameters(
         }
     }
 
-    let kept: BTreeSet<_> = configuration.parameters.iter().map(|parameter| parameter.id.as_str()).collect();
-    let hidden = written
-        .iter()
-        .filter(|(parameter, raw)| {
-            !kept.contains(parameter.as_str())
-                && !is_shown(device, parameter)
-                // A default that is hidden comes back as it was.
-                && !(effective_default(device, parameter).is_some()
-                    && effective_default(device, parameter) == device.read_parameter_value(parameter, raw))
-        })
-        .count();
-    if hidden > 0 {
-        notes.push(ImportNote::HiddenParameters { device: id.clone(), count: hidden });
-    }
-
-    let assign = |id: String, value: ParameterValue| {
-        let value = match value {
-            ParameterValue::Integer(value) => ParamValue::Integer(value),
-            ParameterValue::Float(value) => ParamValue::Float(value),
-            ParameterValue::Text(value) => ParamValue::Text(value),
-            ParameterValue::Bytes(_) => unreachable!("raw bytes were taken out above"),
-        };
-
-        ParameterAssignment { id, value, span: NO_SPAN }
-    };
-
-    configuration.parameters.into_iter().map(|parameter| assign(parameter.id, parameter.value)).collect()
+    storable(configuration.parameters.into_iter().map(|parameter| (parameter.id, parameter.value)), skip)
 }
 
-fn is_shown(device: &Device, parameter: &str) -> bool {
-    match parameter.split_once("::") {
-        Some((instance, reference)) => device.is_module_param_ref_visible(instance, reference),
-        None => device.is_param_ref_visible(parameter),
+/// `values` as the project writes them, which has no way to write raw bytes.
+fn storable(
+    values: impl IntoIterator<Item = (String, ParameterValue)>,
+    skip: &mut impl FnMut(String, ParameterProblem),
+) -> Vec<ParameterAssignment> {
+    let mut assignments = Vec::new();
+    for (id, value) in values {
+        match assignment(id.clone(), value) {
+            Ok(assignment) => assignments.push(assignment),
+            Err(_) => skip(id, ParameterProblem::RawBytes),
+        }
     }
+
+    assignments
 }
 
 // ================================================================================

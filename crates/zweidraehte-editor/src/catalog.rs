@@ -172,6 +172,7 @@ impl ProjectEditor {
             data_secure: DataSecureMode::Disabled,
             rf: Default::default(),
             parameters: Vec::new(),
+            inactive_parameters: Vec::new(),
             objects: BTreeMap::new(),
             nets: BTreeMap::new(),
         };

@@ -33,8 +33,7 @@ mod status;
 mod tests;
 
 use history::History;
-pub(crate) use render::NO_SPAN;
-pub(crate) use render::draft_device;
+pub(crate) use render::{NO_SPAN, assignment, draft_device};
 pub use status::{StatusInputs, StatusPoll};
 
 /// The serial numbers an operation stored in the project, or cleared.

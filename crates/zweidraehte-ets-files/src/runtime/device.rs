@@ -34,13 +34,14 @@
 //! # }
 //! ```
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::iter;
 use std::mem;
 use std::sync::Arc;
 
 use super::configuration::{
     ConfigurationError, ObjectSetting, ParameterDescription, effective_default, validate_setting,
+    validate_stored_setting,
 };
 use super::evaluation::EvaluatedProduct;
 use super::scripting::{
@@ -607,6 +608,87 @@ impl Device {
         }
 
         Ok(next)
+    }
+
+    /// Whether the parameter `id` is a part of the current configuration: it
+    /// is shown, or the product calculates it. A value for any other one has no
+    /// effect on the device.
+    pub fn is_configured_parameter(&self, id: &str) -> bool {
+        if self.configuration_parameter_is_visible(id) {
+            return true;
+        }
+
+        let is_active = match id.split_once("::") {
+            Some((instance, _)) => self.expanded_modules.contains_key(instance),
+            None => self.definition.program.dynamic.is_none() || self.active_param_refs.contains(id),
+        };
+
+        is_active && self.is_calculation_parameter(id)
+    }
+
+    /// Move the values that were set for parameters which are hidden now to
+    /// `hidden`, and those in `hidden` whose parameters are shown back to this
+    /// device.
+    ///
+    /// An edit leaves the value of a parameter that it hides where it was.
+    /// There it can still decide for how many instances of a module there is
+    /// memory, although a project loads only what is shown. After this, the
+    /// device is the one that a project with its configuration gives.
+    pub fn settle_hidden_values(&mut self, hidden: &mut BTreeMap<String, ParameterValue>) {
+        // Each round can show parameters and hide others. The cap is for a
+        // product whose parameters hide each other in turns.
+        for _ in 0..16 {
+            let touched = self.touched_params.iter().chain(&self.touched_param_refs);
+            let set: Vec<String> = touched.chain(self.touched_module_params.keys()).cloned().collect();
+            let mut has_changed = false;
+
+            for id in set.into_iter().filter(|id| !self.is_configured_parameter(id)).collect::<Vec<_>>() {
+                let default = effective_default(self, &id);
+                if let Some(value) = self.unset_parameter(&id)
+                    && default.as_ref() != Some(&value)
+                {
+                    hidden.insert(id, value);
+                }
+                has_changed = true;
+            }
+            if has_changed {
+                self.recompute_visibility();
+            }
+
+            let shown: Vec<_> = hidden
+                .extract_if(.., |id, value| {
+                    self.is_configured_parameter(id) && validate_stored_setting(self, id, value).is_ok()
+                })
+                .collect();
+            if !shown.is_empty() {
+                has_changed = true;
+                self.set_parameter_values(shown);
+            }
+
+            if !has_changed {
+                break;
+            }
+        }
+    }
+
+    /// Give a parameter the value back that it had before one was set. What
+    /// is visible is for the caller to calculate again.
+    fn unset_parameter(&mut self, id: &str) -> Option<ParameterValue> {
+        if self.touched_module_params.remove(id).is_some() {
+            return self.module_param_values.remove(id);
+        }
+
+        let (values, defaults) = if self.touched_param_refs.remove(id) {
+            (&mut self.param_ref_values, &self.definition.param_ref_values)
+        } else {
+            self.touched_params.remove(id);
+            (&mut self.param_values, &self.definition.param_values)
+        };
+
+        match defaults.get(id) {
+            Some(default) => values.insert(id.to_owned(), default.clone()),
+            None => values.remove(id),
+        }
     }
 
     /// The display text an active `ParameterBlockRename` gives a
@@ -4149,6 +4231,20 @@ mod tests {
         assert_eq!(offsets(&device), [16, 17]);
 
         device.set_module_parameter_value_by_composite_id(&level, ParameterValue::Integer(7));
+        assert_eq!(device.get_module_parameter_value_by_composite_id(&delay), Some(&ParameterValue::Integer(9)));
+
+        // Switched off, the values of the page's own modules are no part of the
+        // device. They come back with them.
+        let mut hidden = BTreeMap::new();
+        device.settle_hidden_values(&mut hidden);
+        assert!(hidden.is_empty(), "{hidden:?}");
+        device.set_module_parameter_value_by_composite_id(&level, ParameterValue::Integer(3));
+        device.settle_hidden_values(&mut hidden);
+        assert_eq!(hidden, BTreeMap::from([(delay.clone(), ParameterValue::Integer(9))]));
+        assert_eq!(device.get_module_parameter_value_by_composite_id(&delay), None);
+        device.set_module_parameter_value_by_composite_id(&level, ParameterValue::Integer(7));
+        device.settle_hidden_values(&mut hidden);
+        assert!(hidden.is_empty(), "{hidden:?}");
         assert_eq!(device.get_module_parameter_value_by_composite_id(&delay), Some(&ParameterValue::Integer(9)));
 
         // A project has all of that by name.

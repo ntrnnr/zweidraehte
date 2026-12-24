@@ -41,9 +41,6 @@ pub enum ImportNote {
     AdditionalAddressesSkipped { device: ProjectDeviceId, addresses: Vec<IndividualAddress> },
     /// The file has a value for a parameter that cannot be kept.
     ParameterSkipped { device: ProjectDeviceId, parameter: String, value: String, reason: ParameterProblem },
-    /// Values for parameters that the others hide. They do not reach the
-    /// device, but are gone when the parameter is shown again.
-    HiddenParameters { device: ProjectDeviceId, count: usize },
     /// Links or flags of an object that the parameters hide, or that the
     /// product does not have.
     ObjectSkipped { device: ProjectDeviceId, object: String, links: Vec<GroupAddress> },
@@ -78,6 +75,8 @@ pub enum ImportNote {
 pub enum ParameterProblem {
     /// The product or its module instance does not have the parameter.
     Unknown,
+    /// The module that the parameter is in has no such instance now.
+    NoInstance,
     /// The value is none of the parameter's type.
     NoValue,
     /// The product does not accept the value. An English error text.
@@ -118,13 +117,11 @@ impl fmt::Display for ImportNote {
                 write!(formatter, "{device}: parameter {parameter} is not {value:?}: ")?;
                 match reason {
                     ParameterProblem::Unknown => formatter.write_str("the product does not have it"),
+                    ParameterProblem::NoInstance => formatter.write_str("the module that it is in is switched off"),
                     ParameterProblem::NoValue => formatter.write_str("this is no value of its type"),
                     ParameterProblem::Refused(reason) => formatter.write_str(reason),
                     ParameterProblem::RawBytes => formatter.write_str("a project cannot hold raw bytes"),
                 }
-            }
-            Self::HiddenParameters { device, count } => {
-                write!(formatter, "{device}: the values of {count} hidden parameters are not taken over")
             }
             Self::ObjectSkipped { device, object, links } if links.is_empty() => {
                 write!(formatter, "{device}: the flags of the hidden object {object} are not taken over")

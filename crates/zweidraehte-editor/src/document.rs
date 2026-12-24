@@ -13,11 +13,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use zweidraehte_commissioning::product_configuration;
+use zweidraehte_commissioning::{parameter_setting, product_configuration};
 use zweidraehte_ets_files::archive::{PackageCatalogSelector, PackageDigest, PackageStore, PackageStoreError};
 use zweidraehte_ets_files::master_data::MasterDataLoadRequest;
 use zweidraehte_ets_files::product::{ProductData, SelectedProduct};
 use zweidraehte_ets_files::runtime::configuration::{ParameterSetting, ProductConfiguration, apply_configuration};
+use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_ets_files::runtime::{BaggageIndex, Translations};
 use zweidraehte_ets_files::schema::Knx;
 use zweidraehte_ets_files::{Device, MasterData};
@@ -47,6 +48,8 @@ pub fn package_selector(device: &ProjectDevice) -> PackageCatalogSelector {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeviceSettings {
     pub parameters: Vec<ParameterSetting>,
+    /// The values of parameters that the others hide.
+    pub hidden_parameters: BTreeMap<String, ParameterValue>,
     /// The group addresses of each linked object, the sending one first.
     pub links: BTreeMap<u16, Vec<GroupAddress>>,
     pub flags: BTreeMap<u16, ObjectFlagOverrides>,
@@ -81,6 +84,12 @@ impl DeviceSettings {
 
         Self {
             parameters: product_configuration(device).parameters,
+            hidden_parameters: device
+                .inactive_parameters
+                .iter()
+                .map(parameter_setting)
+                .map(|setting| (setting.id, setting.value))
+                .collect(),
             links,
             flags,
             data_secure: device.data_secure,

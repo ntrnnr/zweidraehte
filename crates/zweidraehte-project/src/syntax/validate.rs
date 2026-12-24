@@ -358,7 +358,7 @@ impl AuthoredProject {
             }
 
             let mut parameter_ids = BTreeSet::new();
-            for parameter in &device.parameters {
+            for parameter in device.parameters.iter().chain(&device.inactive_parameters) {
                 if !parameter_ids.insert(&parameter.id) {
                     error(
                         &mut diagnostics,

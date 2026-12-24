@@ -11,7 +11,7 @@ use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use super::render::draft_net;
 use super::{ProjectEditor, SerialUpdates};
-use crate::fixture::{LEVEL, PROJECT, bench, id, level, links, open, set_level};
+use crate::fixture::{DELAY, LEVEL, PROJECT, bench, id, level, links, open, set_level};
 use crate::ip::{IpSide, first_configuration, free_addresses};
 use crate::keys::EditableKey;
 use crate::session::{Session, SessionSettings};
@@ -495,4 +495,46 @@ fn a_value_the_product_refuses_changes_nothing() {
 
     editor.undo().expect("undo").expect("one edit");
     assert_eq!(editor.undo_label(), None, "neither of the others is a step");
+}
+
+/// A value stays with the project while its parameter is hidden. The device
+/// has the default then, as it has after a load.
+#[test]
+fn the_value_of_a_hidden_parameter_waits_for_it() {
+    let (_directory, mut editor) = bench();
+    let enter = |editor: &mut ProjectEditor, parameter: &str, value| {
+        let edit = |product: &mut crate::ProductEditor| {
+            product.enter_parameter(parameter, ParameterValue::Integer(value)).expect("the product takes it")
+        };
+        editor.edit_device(&id("button"), "Changed button", edit).expect("the project takes it")
+    };
+    let state = |editor: &ProjectEditor| {
+        let device = &editor.project().devices[&id("button")];
+        let ids = |list: &[zweidraehte_project::ParameterAssignment]| {
+            list.iter().map(|parameter| parameter.id.clone()).collect::<Vec<_>>()
+        };
+        let shown =
+            editor.device(&id("button")).expect("button is open").view().device.get_parameter_value(DELAY).cloned();
+
+        (ids(&device.parameters), ids(&device.inactive_parameters), shown)
+    };
+    let delay = |value| Some(ParameterValue::Integer(value));
+    let both = [LEVEL, DELAY].map(str::to_owned).to_vec();
+
+    enter(&mut editor, LEVEL, 70);
+    enter(&mut editor, DELAY, 9);
+    assert_eq!(state(&editor), (both.clone(), Vec::new(), delay(9)));
+
+    enter(&mut editor, LEVEL, 42);
+    assert_eq!(state(&editor), (vec![LEVEL.into()], vec![DELAY.into()], delay(0)));
+    assert!(editor.project().source().contains(&format!("inactive param \"{DELAY}\" = 9")));
+
+    // The device is made again from the project, which knows of the value.
+    editor.undo().expect("undo").expect("an edit");
+    assert_eq!(state(&editor), (both.clone(), Vec::new(), delay(9)));
+    editor.redo().expect("redo").expect("an edit");
+    assert_eq!(state(&editor), (vec![LEVEL.into()], vec![DELAY.into()], delay(0)));
+
+    enter(&mut editor, LEVEL, 70);
+    assert_eq!(state(&editor), (both, Vec::new(), delay(9)));
 }

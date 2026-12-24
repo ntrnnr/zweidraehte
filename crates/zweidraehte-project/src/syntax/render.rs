@@ -63,6 +63,7 @@ pub struct ProjectDeviceDraft {
     /// that nothing derives.
     pub rf: ProjectDeviceRf,
     pub parameters: Vec<ParameterAssignment>,
+    pub inactive_parameters: Vec<ParameterAssignment>,
     pub objects: BTreeMap<u16, ProjectObjectConfiguration>,
     pub nets: BTreeMap<NetId, DraftNet>,
 }
@@ -813,8 +814,11 @@ pub(super) fn render_declaration(draft: &ProjectDeviceDraft, prefix: &str, keywo
         writeln!(output, "{nested}{}", render_ack_slots(&draft.rf.ack_slots)).expect("String writes cannot fail");
     }
 
-    for parameter in &draft.parameters {
-        writeln!(output, "{nested}param {} = {}", quote(&parameter.id), render_value(&parameter.value))
+    let active = draft.parameters.iter().map(|parameter| ("", parameter));
+    let inactive = draft.inactive_parameters.iter().map(|parameter| ("inactive ", parameter));
+
+    for (keyword, parameter) in active.chain(inactive) {
+        writeln!(output, "{nested}{keyword}param {} = {}", quote(&parameter.id), render_value(&parameter.value))
             .expect("String writes cannot fail");
     }
 
@@ -980,6 +984,7 @@ pub(super) mod tests {
             data_secure: DataSecureMode::Disabled,
             rf: ProjectDeviceRf::default(),
             parameters: Vec::new(),
+            inactive_parameters: Vec::new(),
             objects: BTreeMap::from([(0, ProjectObjectConfiguration {
                 com_object: 0,
                 memberships: vec![crate::ObjectMembership {

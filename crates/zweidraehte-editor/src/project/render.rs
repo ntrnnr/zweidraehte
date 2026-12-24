@@ -55,6 +55,7 @@ pub(crate) fn draft_device(project: &AuthoredProject, device: &ProjectDevice) ->
         data_secure: device.data_secure,
         rf: ProjectDeviceRf { ack_slots_span: None, ..device.rf.clone() },
         parameters: device.parameters.clone(),
+        inactive_parameters: device.inactive_parameters.clone(),
         objects: device.objects.clone(),
         nets: project.nets.values().map(|net| (net.id.clone(), draft_net(net))).collect(),
     }
@@ -69,6 +70,11 @@ impl ProjectEditor {
 
         let mut draft = draft_device(&self.draft, existing);
         draft.parameters = parameters(product)?;
+        // Not checked: what the product says to these counts when they are
+        // shown.
+        let hidden = product.hidden_parameters.iter();
+        draft.inactive_parameters =
+            hidden.map(|(id, value)| assignment(id.clone(), value.clone())).collect::<Result<_>>()?;
         draft.objects = objects(product, &mut draft.nets);
         draft.data_secure = product.data_secure;
 
@@ -90,16 +96,21 @@ fn parameters(product: &ProductView) -> Result<Vec<ParameterAssignment>> {
         .map(|parameter| {
             product.device.check_parameter_value(&parameter.id, &parameter.value)?;
 
-            let value = match parameter.value {
-                ParameterValue::Integer(value) => ParamValue::Integer(value),
-                ParameterValue::Float(value) => ParamValue::Float(value),
-                ParameterValue::Text(value) => ParamValue::Text(value),
-                ParameterValue::Bytes(_) => return Err(Error::RawBytes(parameter.id)),
-            };
-
-            Ok(ParameterAssignment { id: parameter.id, value, span: NO_SPAN })
+            assignment(parameter.id, parameter.value)
         })
         .collect()
+}
+
+/// A value as the project writes it, which has no way to write raw bytes.
+pub(crate) fn assignment(id: String, value: ParameterValue) -> Result<ParameterAssignment> {
+    let value = match value {
+        ParameterValue::Integer(value) => ParamValue::Integer(value),
+        ParameterValue::Float(value) => ParamValue::Float(value),
+        ParameterValue::Text(value) => ParamValue::Text(value),
+        ParameterValue::Bytes(_) => return Err(Error::RawBytes(id)),
+    };
+
+    Ok(ParameterAssignment { id, value, span: NO_SPAN })
 }
 
 /// The objects with a link or a flag of their own. An address no net has

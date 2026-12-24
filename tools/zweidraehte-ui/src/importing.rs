@@ -307,6 +307,7 @@ fn describe(note: &ImportNote) -> (u8, &'static str, String) {
         ImportNote::ParameterSkipped { device, parameter, value, reason } => {
             let reason = match reason {
                 ParameterProblem::Unknown => texts.import_parameter_unknown,
+                ParameterProblem::NoInstance => texts.import_parameter_no_instance,
                 ParameterProblem::NoValue => texts.import_parameter_no_value,
                 ParameterProblem::RawBytes => texts.import_parameter_raw,
                 ParameterProblem::Refused(reason) => reason,
@@ -338,9 +339,6 @@ fn describe(note: &ImportNote) -> (u8, &'static str, String) {
             (CHANGED, text, device.to_string())
         }
 
-        ImportNote::HiddenParameters { device, count } => {
-            (MINOR, texts.import_hidden_parameters, format!("{device} ({count})"))
-        }
         ImportNote::ObjectSkipped { device, object, .. } => {
             (MINOR, texts.import_hidden_flags, format!("{device}, {object}"))
         }

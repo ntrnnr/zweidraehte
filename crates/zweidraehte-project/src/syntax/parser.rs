@@ -829,6 +829,7 @@ fn parse_device(
     let mut rf_ack_slots_span = None;
 
     let mut parameters = Vec::new();
+    let mut inactive_parameters = Vec::new();
     let mut objects = BTreeMap::new();
     let mut body = Attributes::default();
 
@@ -1103,6 +1104,7 @@ fn parse_device(
                 }
             }
             Rule::parameter_decl => parameters.push(parse_parameter(item, source)?),
+            Rule::inactive_parameter_decl => inactive_parameters.push(parse_parameter(item, source)?),
             Rule::object_decl => {
                 let object = parse_object(item, source)?;
                 if objects.insert(object.com_object, object.clone()).is_some() {
@@ -1257,6 +1259,7 @@ fn parse_device(
             ack_slots_span: rf_ack_slots_span,
         },
         parameters,
+        inactive_parameters,
         objects,
         span: device_span,
     })
@@ -1404,6 +1407,7 @@ fn is_keyword(rule: Rule) -> bool {
     matches!(
         rule,
         Rule::kw_ga
+            | Rule::kw_inactive
             | Rule::kw_net
             | Rule::kw_group_range
             | Rule::kw_name
@@ -1809,6 +1813,23 @@ external_sender visualisation {
             .replace("catalog_item \"M-00FA_H-1_P-1_CI-1\"", "catalog_item \"M-00FA_H-1_P-1_CI-\\\"1\"");
         let project = AuthoredProject::parse(source).expect("extended lexical forms parse");
         assert_eq!(project.devices["button"].parameters[0].value, ParamValue::Float(-1.5));
+    }
+
+    #[test]
+    fn a_value_can_wait_for_its_parameter() {
+        let waiting = "inactive param \"M-00FA_A-0001_P-2\" = \"later\"";
+        let source =
+            PROJECT.replace("param \"M-00FA_A-0001_P-1\" = 3", &format!("param \"M-00FA_A-0001_P-1\" = 3 {waiting}"));
+        let project = AuthoredProject::parse(source.clone()).expect("the project parses");
+        let device = &project.devices["button"];
+        assert_eq!(device.parameters.len(), 1);
+        assert_eq!(device.inactive_parameters[0].id, "M-00FA_A-0001_P-2");
+        assert_eq!(device.inactive_parameters[0].value, ParamValue::Text("later".into()));
+
+        // A parameter has one value, in effect or not.
+        let twice = AuthoredProject::parse(source.replace("_P-2", "_P-1")).expect("the project parses");
+        let error = twice.validate_download().expect_err("two values are rejected");
+        assert!(error.diagnostics().iter().any(|problem| problem.message.contains("more than once")));
     }
 
     #[test]

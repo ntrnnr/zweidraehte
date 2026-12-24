@@ -68,8 +68,9 @@ and types to presentation consumers.
 Interactive previews can use `FormPresentation::snapshot` to obtain a full
 navigation tree, one selected page and visible communication objects.
 `Device::try_set_parameter_value` validates an individual visible edit and
-rolls it back if derivation fails. Hidden parameter and inactive module values
-remain temporary draft state. `with_language` retains those edits while rebuilding
+rolls it back if derivation fails. The values of hidden parameters and inactive
+modules stay in the device until `settle_hidden_values` moves them out of it, and
+those of parameters that are shown again back in. `with_language` retains those edits while rebuilding
 translated presentation; exporting an active programming configuration is a
 separate operation. The TUI consumes the same page/control builder but retains
 its own navigation, sizing and keyboard commands.

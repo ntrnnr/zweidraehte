@@ -200,6 +200,7 @@ mod tests {
             data_secure: Default::default(),
             rf: Default::default(),
             parameters: Vec::new(),
+            inactive_parameters: Vec::new(),
             objects: Default::default(),
             nets: Default::default(),
         }

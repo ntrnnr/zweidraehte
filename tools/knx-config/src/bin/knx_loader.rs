@@ -1085,6 +1085,7 @@ fn run_add(
         data_secure: if data_secure { DataSecureMode::Enabled } else { DataSecureMode::Disabled },
         rf: Default::default(),
         parameters: Vec::new(),
+        inactive_parameters: Vec::new(),
         objects: BTreeMap::new(),
         nets: BTreeMap::new(),
     };

@@ -498,6 +498,7 @@ impl<'s> Import<'s> {
             data_secure: if is_secured { DataSecureMode::Enabled } else { DataSecureMode::Disabled },
             rf: ProjectDeviceRf { retransmitter: source.is_rf_retransmitter, ..ProjectDeviceRf::default() },
             parameters: settings.parameters,
+            inactive_parameters: settings.inactive_parameters,
             objects,
             nets: BTreeMap::new(),
         })

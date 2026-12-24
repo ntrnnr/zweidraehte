@@ -32,9 +32,11 @@ const PRODUCT: &str = r#"<KNX CreatedBy="zweidraehte" ToolVersion="0.1.0" xmlns=
         </ParameterTypes>
         <Parameters>
           <Parameter Id="M-00FA_A-1_P-1" Name="Level" ParameterType="M-00FA_A-1_PT-N8" Text="Level" Value="60"/>
+          <Parameter Id="M-00FA_A-1_P-2" Name="Delay" ParameterType="M-00FA_A-1_PT-N8" Text="Delay" Value="0"/>
         </Parameters>
         <ParameterRefs>
           <ParameterRef Id="M-00FA_A-1_P-1_R-1" RefId="M-00FA_A-1_P-1"/>
+          <ParameterRef Id="M-00FA_A-1_P-2_R-2" RefId="M-00FA_A-1_P-2"/>
         </ParameterRefs>
         <ComObjectTable>
           <ComObject Id="M-00FA_A-1_O-0" Name="Output" Text="Output" Number="0" FunctionText="Value" ObjectSize="1 Bit" CommunicationFlag="Enabled" TransmitFlag="Enabled" ReadFlag="Disabled" WriteFlag="Enabled" UpdateFlag="Enabled" ReadOnInitFlag="Disabled"/>
@@ -49,6 +51,7 @@ const PRODUCT: &str = r#"<KNX CreatedBy="zweidraehte" ToolVersion="0.1.0" xmlns=
             <ParameterRefRef RefId="M-00FA_A-1_P-1_R-1"/>
             <choose ParamRefId="M-00FA_A-1_P-1_R-1">
               <when test="60"><ComObjectRefRef RefId="M-00FA_A-1_O-0_R-1"/></when>
+              <when test="70"><ParameterRefRef RefId="M-00FA_A-1_P-2_R-2"/></when>
             </choose>
           </ParameterBlock>
         </Channel>
@@ -58,6 +61,8 @@ const PRODUCT: &str = r#"<KNX CreatedBy="zweidraehte" ToolVersion="0.1.0" xmlns=
 </KNX>"#;
 
 pub(crate) const LEVEL: &str = "M-00FA_A-1_P-1_R-1";
+/// Shown while the level is 70.
+pub(crate) const DELAY: &str = "M-00FA_A-1_P-2_R-2";
 
 pub(crate) fn id(name: &str) -> ProjectDeviceId {
     ProjectDeviceId::new(name).expect("literal is an identifier")

@@ -72,7 +72,7 @@ pub mod report;
 mod revision;
 mod status;
 mod target;
-pub use configuration::{product_configuration, product_object_flags};
+pub use configuration::{parameter_setting, product_configuration, product_object_flags};
 pub use detail::{ConfigurationError, ConfigurationResult, ErrorDetail};
 pub use inputs::{ProjectInputRequest, ProjectInputSources, ProjectOperationInputs, ProjectSetupRequirement};
 pub use keyring::{KeyringImportPlan, KeyringImportSummary};

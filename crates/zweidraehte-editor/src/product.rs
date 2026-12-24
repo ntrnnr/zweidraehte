@@ -72,6 +72,9 @@ pub struct ProductView {
     pub translations: Translations,
     /// The display language; `None` is the product's default.
     pub language: Option<String>,
+    /// The values of parameters that the others hide. They come back with
+    /// their parameters, and nothing is loaded of them.
+    pub hidden_parameters: BTreeMap<String, ParameterValue>,
     pub object_flag_overrides: BTreeMap<u16, ObjectFlagOverrides>,
     pub data_secure: DataSecureMode,
     /// The device's RF switches and acknowledge slots as the project holds
@@ -120,6 +123,14 @@ pub(crate) struct Followed {
     language: Option<String>,
 }
 
+/// `hidden` without what `device` shows. The project says that such a value
+/// is not in effect, and a load goes by that.
+fn without_shown(mut hidden: BTreeMap<String, ParameterValue>, device: &Device) -> BTreeMap<String, ParameterValue> {
+    hidden.retain(|id, _| !device.is_configured_parameter(id));
+
+    hidden
+}
+
 /// One product being edited.
 pub struct ProductEditor {
     view: ProductView,
@@ -133,9 +144,11 @@ impl ProductEditor {
     pub fn new(product: PreparedProduct) -> Self {
         let PreparedProduct { device, selected, master_data, translations, language, settings } = product;
 
+        let hidden_parameters = without_shown(settings.hidden_parameters, &device);
         let mut editor = Self {
             view: ProductView {
                 device,
+                hidden_parameters,
                 master_data,
                 visible_param_count: 0,
                 visible_obj_count: 0,
@@ -174,8 +187,7 @@ impl ProductEditor {
     /// are the settings this editor shows and `next` the edited ones.
     ///
     /// The device is rebuilt only where the edit is about its parameters or
-    /// links, because that drops the values the user gave to parameters
-    /// which are switched off now.
+    /// links.
     pub(crate) fn follow(
         &self,
         current: &DeviceSettings,
@@ -211,6 +223,7 @@ impl ProductEditor {
             self.view.device = device;
         }
 
+        self.view.hidden_parameters = without_shown(followed.settings.hidden_parameters, &self.view.device);
         self.view.language = followed.language;
         self.view.object_flag_overrides = followed.settings.flags;
         self.view.data_secure = followed.settings.data_secure;
@@ -227,9 +240,9 @@ impl ProductEditor {
         }
 
         // The device rebuilds itself from its own product: every value the
-        // user touched crosses over, hidden parameters and inactive module
-        // instances included, and so do its group address bindings. The
-        // project's object flag overrides live in the view and stay.
+        // user touched crosses over, and so do its group address bindings.
+        // The project's object flag overrides and the values of hidden
+        // parameters live in the view and stay.
         self.view.device = self.view.device.with_language(next.as_deref())?;
         self.view.language = next;
         self.changed();
@@ -453,6 +466,7 @@ impl ProductEditor {
         }
 
         if changed {
+            self.view.device.settle_hidden_values(&mut self.view.hidden_parameters);
             self.changed();
         }
 
@@ -477,6 +491,7 @@ impl ProductEditor {
         }
 
         device.try_set_parameter_value(param_id, value)?;
+        device.settle_hidden_values(&mut self.view.hidden_parameters);
         self.changed();
 
         Ok(true)
