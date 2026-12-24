@@ -81,7 +81,7 @@ fn set_parameters(
         for (target, parameter) in found {
             match read(device, &target, parameter) {
                 Ok(value) => {
-                    values.extend(value.map(|value| (target.clone(), value)));
+                    values.push((target.clone(), value));
                     written.insert(target, parameter.value.clone());
                 }
                 Err(reason) => notes.push(ImportNote::ParameterSkipped {
@@ -132,20 +132,15 @@ fn set_parameters(
     written
 }
 
-/// The value to set for `target`, or `None` where the product does not let it
-/// be set.
-fn read(device: &Device, target: &str, parameter: &EtsParameter) -> Result<Option<ParameterValue>, ParameterProblem> {
+/// The value to set for `target`.
+fn read(device: &Device, target: &str, parameter: &EtsParameter) -> Result<ParameterValue, ParameterProblem> {
     if device.get_configuration_parameter_info(target).is_none() {
         return Err(ParameterProblem::Unknown);
     }
     let value = device.read_parameter_value(target, &parameter.value).ok_or(ParameterProblem::NoValue)?;
+    device.check_stored_value(target, &value).map_err(|error| ParameterProblem::Refused(error.to_string()))?;
 
-    match device.check_parameter_value(target, &value) {
-        Ok(()) => Ok(Some(value)),
-        // What a product calculates cannot be edited, but is kept.
-        Err(ConfigurationError::NotConfigurable(_)) => Ok(device.is_calculation_parameter(target).then_some(value)),
-        Err(error) => Err(ParameterProblem::Refused(error.to_string())),
-    }
+    Ok(value)
 }
 
 /// What the project has to say of the values in `device`: those that are not

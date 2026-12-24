@@ -175,65 +175,17 @@ pub(crate) fn validate_configuration(
         return Err(ConfigurationError::Derivation(error.to_string()));
     }
 
-    // Visibility and writability under the final configuration. A root
-    // ParameterRef is user-configurable when that exact ref is visible;
-    // base IDs remain the surface only for products without refs. A
-    // parameter is user-configurable when some visible ref targets it
-    // whose effective access — the ref's override, else the base
-    // parameter's (already known to be ReadWrite from the check above)
-    // — is neither None (hidden) nor Read (display-only). The
-    // visibility half is what protects union members: writing a value
-    // for a member whose alternative is active would corrupt the
-    // shared bytes.
+    // Each value has to be for a reference that is active under the final
+    // configuration; base IDs are the surface only for products without refs.
+    // That is what protects union members: writing a value for a member whose
+    // alternative is active would corrupt the shared bytes.
     for param in &configuration.parameters {
         validate_stored_setting(device, &param.id, &param.value)?;
 
-        // Calculation results belong to the product, not to the user's
-        // visible surface; an inactive one simply does not reach the device.
-        if device.is_calculation_parameter(&param.id) {
-            continue;
-        }
-
-        if param.id.contains("::") {
-            if !device.configuration_parameter_is_visible(&param.id) {
-                return Err(ConfigurationError::NotVisible(param.id.clone()));
-            }
-
-            continue;
-        }
-
-        // Small BCU-era product files may expose the base parameter table
-        // directly and have no reference/dynamic layer at all. In that shape
-        // the base parameter is the visible configuration surface.
-        if !has_parameter_references(device) {
-            continue;
-        }
-
-        let root_ref = device.get_parameter_ref(&param.id);
-        let base_id = device.root_parameter_id(&param.id).unwrap_or(&param.id);
-        let mut visibly_referenced = false;
-        let mut writable = false;
-
-        for r in device
-            .visible_param_refs()
-            .filter(|r| root_ref.map_or_else(|| r.ref_id == base_id, |configured_ref| r.id == configured_ref.id))
-        {
-            match r.access.as_deref() {
-                Some("None") => {}
-                Some("Read") => visibly_referenced = true,
-                _ => {
-                    visibly_referenced = true;
-                    writable = true;
-                }
-            }
-        }
-
-        if !visibly_referenced {
+        // Calculation results belong to the product, and stay with the project
+        // where they are inactive. Then they do not reach the device.
+        if !device.is_calculation_parameter(&param.id) && !device.is_configured_parameter(&param.id) {
             return Err(ConfigurationError::NotVisible(param.id.clone()));
-        }
-
-        if !writable {
-            return Err(ConfigurationError::NotConfigurable(param.id.clone()));
         }
     }
 
@@ -252,20 +204,18 @@ pub(crate) fn validate_configuration(
     Ok(())
 }
 
-/// Check a value a project stores. Calculation results are accepted on
-/// parameters a user cannot edit, because the product wrote them.
+/// Check a value a project stores. It can be for a parameter that no user can
+/// edit: the product writes its calculations there, and the tool of a
+/// manufacturer what it has drawn or worked out, such as the places of the
+/// tiles on a display.
 pub(crate) fn validate_stored_setting(
     device: &Device,
     id: &str,
     value: &ParameterValue,
 ) -> Result<(), ConfigurationError> {
-    if device.is_calculation_parameter(id) {
-        device
-            .get_configuration_parameter_info(id)
-            .ok_or_else(|| ConfigurationError::UnknownParameter(id.to_owned()))?;
-        return validate_value(device, id, value);
-    }
-    validate_setting(device, id, value)
+    device.get_configuration_parameter_info(id).ok_or_else(|| ConfigurationError::UnknownParameter(id.to_owned()))?;
+
+    validate_value(device, id, value)
 }
 
 /// Check a value a user edits.
@@ -444,7 +394,8 @@ pub fn configuration_from_device(device: &Device) -> ProductConfiguration {
     for id in visible_ids {
         let touched = device.is_parameter_touched(id)
             || device.root_parameter_id(id).is_some_and(|base_id| device.is_parameter_touched(base_id));
-        if !seen.insert(id) || !touched {
+        // An assigned value is worked out again.
+        if !seen.insert(id) || !touched || device.is_assigned(id) {
             continue;
         }
 
@@ -456,17 +407,17 @@ pub fn configuration_from_device(device: &Device) -> ProductConfiguration {
     }
 
     for (id, current) in device.touched_module_parameter_values() {
-        let surfaced = device.configuration_parameter_is_visible(id) || device.is_calculation_parameter(id);
+        let is_kept = device.is_configured_parameter(id) || device.is_calculation_parameter(id);
 
-        if surfaced && effective_default(device, id).as_ref() != Some(current) {
+        if is_kept && !device.is_assigned(id) && effective_default(device, id).as_ref() != Some(current) {
             parameters.push(ParameterSetting { id: id.to_string(), value: current.clone() });
         }
     }
 
-    // Calculation results stay with the project even where no visible
-    // reference shows them.
+    // What a product or a tool of its manufacturer stored stays with the
+    // project even where no visible reference shows it.
     for (_, id) in device.hidden_active_edits() {
-        if id.contains("::") || seen.contains(id.as_str()) || !device.is_calculation_parameter(&id) {
+        if id.contains("::") || seen.contains(id.as_str()) || device.is_assigned(&id) {
             continue;
         }
 
@@ -1170,14 +1121,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_hidden_read_only_bad_and_unknown_settings() {
+    fn rejects_hidden_bad_and_unknown_settings() {
         for (setting, expected) in [
             (setting("2", ParameterValue::Integer(10)), "not visible"),
-            (setting("3", ParameterValue::Integer(1)), "not user-configurable"),
             (setting("1", ParameterValue::Integer(3)), "is not one of"),
             (setting("99", ParameterValue::Integer(0)), "defines no parameter"),
-            (setting("7", ParameterValue::Integer(1)), "not user-configurable"),
-            (setting("8", ParameterValue::Integer(1)), "not user-configurable"),
             (setting("9", ParameterValue::Integer(86_401)), "outside the allowed range"),
             (setting("9", ParameterValue::Text("01:00:00".to_string())), "takes an integer value in s"),
         ] {
@@ -1186,6 +1134,21 @@ mod tests {
                 apply_configuration(&mut dev, &ProductConfiguration { parameters: vec![setting], objects: Vec::new() })
                     .expect_err("invalid setting is rejected");
             assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    /// The tool of a manufacturer stores values that no user can set, and they
+    /// reach the device.
+    #[test]
+    fn a_project_can_have_what_nobody_can_edit() {
+        for id in ["3", "7", "8"] {
+            let (mut dev, setting) = (device(), ref_setting(id, id, ParameterValue::Integer(1)));
+            let edit = dev.check_parameter_value(&setting.id, &setting.value);
+            assert!(matches!(edit, Err(ConfigurationError::NotConfigurable(_))), "{edit:?}");
+
+            let configuration = ProductConfiguration { parameters: vec![setting.clone()], objects: Vec::new() };
+            apply_configuration(&mut dev, &configuration).expect("a stored value is taken");
+            assert_eq!(dev.get_parameter_value(&setting.id), Some(&setting.value));
         }
     }
 

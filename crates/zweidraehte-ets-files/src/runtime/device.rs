@@ -610,20 +610,13 @@ impl Device {
         Ok(next)
     }
 
-    /// Whether the parameter `id` is a part of the current configuration: it
-    /// is shown, or the product calculates it. A value for any other one has no
+    /// Whether the parameter `id` is a part of the current configuration: its
+    /// reference is active, shown or not. A value for any other one has no
     /// effect on the device.
     pub fn is_configured_parameter(&self, id: &str) -> bool {
-        if self.configuration_parameter_is_visible(id) {
-            return true;
-        }
-
-        let is_active = match id.split_once("::") {
-            Some((instance, _)) => self.expanded_modules.contains_key(instance),
-            None => self.definition.program.dynamic.is_none() || self.active_param_refs.contains(id),
-        };
-
-        is_active && self.is_calculation_parameter(id)
+        self.configuration_parameter_is_visible(id)
+            || self.active_param_refs.contains(id)
+            || (self.definition.program.dynamic.is_none() && self.definition.param_refs.contains_key(id))
     }
 
     /// Move the values that were set for parameters which are hidden now to
@@ -1307,6 +1300,44 @@ impl Device {
         values
     }
 
+    /// Whether the product assigns the value of the reference `id` now.
+    pub(crate) fn is_assigned(&self, id: &str) -> bool {
+        self.derived_param_ref_values.contains_key(id) || self.derived_module_param_values.contains_key(id)
+    }
+
+    /// The values that a project file has for this device, by the references
+    /// they are for, those of a module as `instance_id::ref_id`.
+    ///
+    /// Whoever opens the file knows what the product declares, and nothing
+    /// that came of it later. So an active reference has its value there when
+    /// that is not the declared one, whether somebody set it or the product
+    /// assigned it. One that starts with an `InitialValue` always has it,
+    /// because without a value the file means the declared one.
+    pub fn values_to_store(&self) -> Vec<(&str, &ParameterValue)> {
+        let mut values: Vec<_> = self
+            .active_param_refs
+            .iter()
+            .filter_map(|id| {
+                let info = self.get_configuration_parameter_info(id)?;
+                let reference = self.configuration_parameter_ref(id);
+                let value = match id.contains("::") {
+                    true => self.get_module_parameter_value_by_composite_id(id),
+                    false => self.get_parameter_value(id),
+                }?;
+                let declared =
+                    reference.and_then(|reference| reference.value.as_deref()).unwrap_or(&info.default_value);
+                let declared = parse_value_for_type(self.definition.param_types.get(&info.type_id), declared);
+                let starts_otherwise = info.initial_value.is_some()
+                    || reference.is_some_and(|reference| reference.initial_value.is_some());
+
+                (starts_otherwise || *value != declared).then_some((id.as_str(), value))
+            })
+            .collect();
+        values.sort_by_key(|(id, _)| *id);
+
+        values
+    }
+
     /// Set a module parameter value by composite ID (instance_id::param_id).
     ///
     /// This is a convenience method for when the composite ID is already formed.
@@ -1468,6 +1499,17 @@ impl Device {
             }
             _ => Some(parse_value_for_type(parameter_type, raw)),
         }
+    }
+
+    /// Check a value that a project stores for `id`. It can be one that no
+    /// user may set: the access of a parameter is for editors, while the
+    /// product and the tools of its manufacturer store what they need.
+    ///
+    /// # Errors
+    /// Rejects unknown parameters, and values that are ill-typed or out of
+    /// range.
+    pub fn check_stored_value(&self, id: &str, value: &ParameterValue) -> Result<(), ConfigurationError> {
+        validate_stored_setting(self, id, value)
     }
 
     /// Parse a raw attribute value with the parameter's declared type
@@ -1804,8 +1846,9 @@ impl Device {
     }
 
     /// Edited values of references which are active but not shown, as
-    /// `(storage ID, reference ID)`. Only product calculations can store
-    /// these; they reach the download like any active value.
+    /// `(storage ID, reference ID)`. A calculation of the product stores these,
+    /// or a tool of its manufacturer; they reach the download like any active
+    /// value.
     pub(crate) fn hidden_active_edits(&self) -> Vec<(String, String)> {
         // Without a dynamic section nothing selects references, so every one
         // of them is active.
