@@ -163,3 +163,9 @@ fn what_ets_has_no_place_for_is_reported() {
     assert_eq!(report.notes, [11, 61].map(|object| ExportNote::ObjectHidden { device: button.clone(), object }));
     assert_eq!(report.links, 0);
 }
+
+#[test]
+fn a_date_gets_the_time_that_ets_writes_with_it() {
+    assert_eq!(date_time("2026-01-31"), "2026-01-31T00:00:00Z");
+    assert_eq!(date_time("2026-01-31T10:00:00Z"), "2026-01-31T10:00:00Z");
+}

@@ -200,8 +200,8 @@ impl<'p> Export<'p> {
         information.labels = labels(&source.labels);
         information.number.clone_from(&source.number);
         information.contract.clone_from(&source.contract);
-        information.start.clone_from(&source.start);
-        information.end.clone_from(&source.end);
+        information.start = source.start.as_deref().map(date_time);
+        information.end = source.end.as_deref().map(date_time);
         information.group_address_style = Some(spelled(source.group_address_style.as_str()));
         information.guid = Some(self.remains.guid.clone());
         information.tasks = source
@@ -754,6 +754,12 @@ fn ranges_of(address: GroupAddress) -> [GroupRange; 2] {
 fn is_numbered(id: &str, kind: &str) -> bool {
     id.strip_prefix(kind)
         .is_some_and(|rest| rest.chars().all(|letter| letter.is_ascii_digit() || "-_".contains(letter)))
+}
+
+/// A date in a project can be without a time, but ETS writes one with every
+/// date.
+fn date_time(date: &str) -> String {
+    if date.contains('T') { date.to_owned() } else { format!("{date}T00:00:00Z") }
 }
 
 fn labels(source: &Labels) -> EtsLabels {
