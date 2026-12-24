@@ -25,6 +25,7 @@ use zweidraehte_commissioning::report::{comparison_lines, info_lines, read_lines
 use zweidraehte_download::{
     AddressSpace, DownloadOptions, LoadError, LoadStage, PROGRAMMING_MODE_WAIT, ProgrammingModeWait,
 };
+use zweidraehte_editor::ets_export::export_ets_project;
 use zweidraehte_editor::ets_import::import_ets_project;
 use zweidraehte_ets_files::archive::{
     PackageCatalogLeaf, PackageCatalogOnlyReason, PackageInstantiation, PackageInstantiationBlock, PackageStore,
@@ -33,6 +34,7 @@ use zweidraehte_ets_files::archive::{
 #[cfg(test)]
 use zweidraehte_ets_files::keyring::Keyring;
 use zweidraehte_ets_files::product::IpConfigurationMode;
+use zweidraehte_ets_files::signing::ConverterKey;
 use zweidraehte_project::{
     CouplerRoutingPolicy, DataSecureMode, DecodedFdsk, DomainAddress, IpDeviceConfiguration, IpLineConfiguration,
     IpServiceSecurity, IpTunnellingUserBinding, KeyId, KeyKind, KeyMaterialSource, KeyOrigin, KeyScope, Medium,
@@ -140,6 +142,19 @@ enum Command {
         /// The number of the installation, in a file with several
         #[arg(long, value_name = "NUMBER")]
         installation: Option<u8>,
+    },
+    /// Write the project as a `.knxproj` for ETS, with its products, its keys
+    /// and its passwords. What ETS has no place for is listed
+    ExportEts {
+        /// The project file to write. One that is there is replaced
+        file: PathBuf,
+        /// The key that ETS expects the signatures of the file from, as a .NET
+        /// `RSAKeyValue` XML file
+        #[arg(long, value_name = "FILE")]
+        converter_key: PathBuf,
+        /// File with the password on its first line that ETS is to ask for
+        #[arg(long, value_name = "FILE")]
+        password_file: Option<PathBuf>,
     },
     /// Index and retain a project-local `.knxprod` without adding a device
     ImportProduct {
@@ -538,6 +553,9 @@ async fn main() -> Result<()> {
         Command::ImportEts { file, password_file, installation } => {
             return run_import_ets(&args.project, file, password_file.as_deref(), *installation);
         }
+        Command::ExportEts { file, converter_key, password_file } => {
+            return run_export_ets(&args.project, file, converter_key, password_file.as_deref());
+        }
         Command::ImportProduct { product } => return run_import_product(&args.project, product),
         Command::Add { device, product, address, serial, fdsk, max_apdu, data_secure, topology, catalog_item } => {
             return run_add(
@@ -564,6 +582,7 @@ async fn main() -> Result<()> {
         | Command::InterfaceAddress { .. }
         | Command::Init
         | Command::ImportEts { .. }
+        | Command::ExportEts { .. }
         | Command::ImportProduct { .. }
         | Command::Add { .. } => {
             unreachable!("commands that need no open project return before one is opened")
@@ -799,14 +818,9 @@ fn run_init(project_path: &Path) -> Result<()> {
 }
 
 fn run_import_ets(project: &Path, file: &Path, password_file: Option<&Path>, installation: Option<u8>) -> Result<()> {
-    let password = password_file
-        .map(|path| {
-            std::fs::read_to_string(path).with_context(|| format!("while attempting to read {}", path.display()))
-        })
-        .transpose()?;
-    let password = password.as_deref().and_then(|text| text.lines().next());
+    let password = password_file.map(first_line).transpose()?;
 
-    let report = import_ets_project(file, password, installation, project)
+    let report = import_ets_project(file, password.as_deref(), installation, project)
         .with_context(|| format!("while attempting to import {}", file.display()))?;
 
     println!(
@@ -818,6 +832,36 @@ fn run_import_ets(project: &Path, file: &Path, password_file: Option<&Path>, ins
     }
 
     Ok(())
+}
+
+fn run_export_ets(project: &Path, file: &Path, converter_key: &Path, password_file: Option<&Path>) -> Result<()> {
+    let key = ConverterKey::from_file(converter_key)
+        .with_context(|| format!("while attempting to read the key in {}", converter_key.display()))?;
+    let password = password_file.map(first_line).transpose()?;
+
+    let report = export_ets_project(project, file, password.as_deref(), &key)
+        .with_context(|| format!("while attempting to export {}", project.display()))?;
+
+    println!(
+        "exported {} devices, {} group addresses, {} links, {} spaces to {}",
+        report.devices,
+        report.nets,
+        report.links,
+        report.spaces,
+        file.display()
+    );
+    for note in &report.notes {
+        println!("  {note}");
+    }
+
+    Ok(())
+}
+
+/// The first line of the file at `path`, which has a password on it.
+fn first_line(path: &Path) -> Result<String> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("while attempting to read {}", path.display()))?;
+
+    Ok(text.lines().next().unwrap_or_default().to_owned())
 }
 
 fn run_import_product(project_path: &Path, product_path: &Path) -> Result<()> {

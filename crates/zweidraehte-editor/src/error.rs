@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use thiserror::Error;
 use zweidraehte_client::cli::SecurityArgsError;
 use zweidraehte_ets_files::MasterDataError;
-use zweidraehte_ets_files::archive::{EtsProjectError, PackageStoreError};
+use zweidraehte_ets_files::archive::{EtsProjectError, PackageStoreError, ProjectExportError};
+use zweidraehte_ets_files::installation::InstallationError;
 use zweidraehte_ets_files::keyring::KnxKeysError;
 use zweidraehte_ets_files::product::ProductError;
 use zweidraehte_ets_files::runtime::baggage::BaggageError;
@@ -96,6 +97,13 @@ pub enum Error {
 
     #[error(transparent)]
     EtsProject(#[from] EtsProjectError),
+
+    #[error(transparent)]
+    EtsExport(#[from] ProjectExportError),
+
+    /// What was kept of the documents of ETS is no such document.
+    #[error(transparent)]
+    EtsDocument(#[from] InstallationError),
 
     #[error("the file holds no installation{}", .0.map(|number| format!(" with the number {number}")).unwrap_or_default())]
     NoInstallation(Option<u8>),

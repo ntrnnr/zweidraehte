@@ -131,6 +131,9 @@ load started on.
 bench/
 ├── project.knx
 ├── keys.toml
+├── ets/                         # what only ETS has a use for, if anything
+│   ├── project.toml
+│   └── files/
 └── .zweidraehte/
     ├── packages/
     │   └── sha256-<digest>/
@@ -150,6 +153,8 @@ bench/
   outside this directory.
 - `keys.toml` is the authoritative credential store. Keep it out of
   source control when appropriate.
+- `ets/` is there once a project came from ETS or was written for it. See
+  [the export](#exporting-to-ets).
 - `.zweidraehte/packages/` is required immutable project input. Import keeps
   the original compressed `.knxprod` plus a small derived index, rather than a
   fully extracted mirror. Back it up with `project.knx`. Committing it can make
@@ -220,10 +225,55 @@ project has no place for is listed after the import:
 | Segment without a segment coupler | its devices are on the main segment |
 | KNX/IP passwords of a device without a tool key | left out; it is not commissioned securely |
 
+A value can also be for a parameter that nobody can edit. The tools of some
+manufacturers store such values, for example where the tiles of a display are.
+They are part of the project like any other, and a load writes them.
+
 The password of the file does not protect the project. Its keys are in
 `keys.toml`, which only the user can read. The programming status starts out
 empty, as the file does not say what the devices hold: each of them has to be
 loaded completely once.
+
+Sequence numbers of secured telegrams go on after the highest one in the file,
+because the devices refuse a number that they have seen from this address.
+
+## Exporting to ETS
+
+`export-ets` writes the saved project to a `.knxproj`:
+
+```sh
+cargo run --release -p knx-config --bin knx-loader -- \
+  --project house/house.knx export-ets House.knxproj \
+  --converter-key converter_key.xml --password-file password.txt
+```
+
+ETS only takes a file with the right signatures, so this needs the
+[converter key](ETS_FILES.md#ets-converter-signing-key). With
+`--password-file`, ETS asks for the password on its first line. Without one the
+file has to be kept as well as `keys.toml`: it holds every key and password of
+the project.
+
+A project that came from ETS goes back as the same one. The import keeps in
+`ets/` what the project language has no words for: the identifiers of the
+project and its devices, the history, the data of plug-ins and apps, and the
+files that were attached. The first export of another project puts new
+identifiers there, and later ones use them again. Nothing in `ets/` is needed
+to edit or to program the project.
+
+The file has the products that are in use, and nothing else of their packages.
+What ETS has no place for is listed after the export:
+
+| In the project | In the file |
+| --- | --- |
+| `active false` | an ordinary device |
+| Routing of a coupler other than by its filter table | left out |
+| Longest telegram that was set by hand | left out |
+| Acknowledge slots and slow resending of RF Multi | left out |
+| External senders | left out |
+| Links and settings of an object that the parameters hide | left out |
+| KNX/IP password that only its hash is known of | left out |
+
+ETS shows every device as one that is still to be loaded.
 
 ## Project language
 
@@ -1180,6 +1230,11 @@ cargo run --bin knx-loader -- --project project.knx import-product button.knxpro
 # Add a device; choose a catalogue leaf interactively, or pass --catalog-item ID.
 cargo run --bin knx-loader -- --project project.knx \
   add button button.knxprod --address 1.1.10
+
+# Make a project from a .knxproj, and write one for ETS.
+cargo run --bin knx-loader -- --project project.knx import-ets House.knxproj
+cargo run --bin knx-loader -- --project project.knx \
+  export-ets House.knxproj --converter-key converter_key.xml
 
 # Validate products, keys, DPTs, capacities, and compile every device.
 cargo run --bin knx-loader -- --project project.knx check
