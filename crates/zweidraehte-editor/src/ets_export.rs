@@ -28,9 +28,9 @@ use zweidraehte_ets_files::archive::{
     ProjectExportError, StoredPackage, UsedProducts, write_project,
 };
 use zweidraehte_ets_files::installation::{
-    EtsAdditionalAddress, EtsArea, EtsCertificate, EtsDevice, EtsFunction, EtsFunctionPoint, EtsGroupAddress,
-    EtsGroupRange, EtsInformation, EtsInstallation, EtsInterface, EtsIpConfig, EtsLabels, EtsLine, EtsRest, EtsSegment,
-    EtsSpace, EtsTask, EtsTrade, InstallationError, Secret, module_places,
+    EtsAdditionalAddress, EtsArea, EtsCertificate, EtsConnection, EtsDevice, EtsFunction, EtsFunctionPoint,
+    EtsGroupAddress, EtsGroupRange, EtsInformation, EtsInstallation, EtsInterface, EtsIpConfig, EtsLabels, EtsLine,
+    EtsRest, EtsSegment, EtsSpace, EtsTask, EtsTrade, InstallationError, Secret, module_places,
 };
 use zweidraehte_ets_files::runtime::{ProductConfiguration, apply_configuration};
 use zweidraehte_ets_files::signing::{ConverterKey, unsignable_character};
@@ -38,8 +38,8 @@ use zweidraehte_project::{
     AuthoredProject, BuildingSpace, Completion, CouplerRoutingPolicy, DomainAddress, FunctionId, GroupRange,
     InactiveObject, IpAssignment, IpLineConfiguration, IpServiceSecurity, KeyId, KeyKind, KeyMaterialSource, KeyOrigin,
     KeyScope, KeyStoreError, Labels, LoadedKeyRecord, Medium, NetId, NetSecurityPolicy, ProductReference,
-    ProjectDevice, ProjectDeviceId, ProjectStore, SecretBytes, SenderIdentity, TopologyLine, TradeTree, format_serial,
-    parse_access_key, parse_fdsk, parse_key16,
+    ProjectDevice, ProjectDeviceId, ProjectStore, SecretBytes, SegmentRef, SenderIdentity, TopologyLine, TradeTree,
+    format_serial, parse_access_key, parse_fdsk, parse_key16,
 };
 use zweidraehte_proto::address::GroupAddress;
 
@@ -479,12 +479,15 @@ impl<'p> Export<'p> {
         line.id = self.lines[&(source.area, source.number)].clone();
         line.number = source.number;
         line.labels = EtsLabels { name: Some(source.name.clone()), ..labels(&source.labels) };
-        line.segments.push(self.segment(source.medium, source.domain, multicast, &source.devices)?);
+        let mut main = self.segment(source.medium, source.domain, multicast, &source.devices)?;
+        main.connection = self.connection(SegmentRef::main(source.area, source.number));
+        line.segments.push(main);
 
         for source in &source.segments {
             let devices: Vec<_> = std::iter::once(&source.coupler).chain(&source.devices).cloned().collect();
             let mut segment = self.segment(source.medium, source.domain, multicast, &devices)?;
             segment.number = source.at.segment;
+            segment.connection = self.connection(source.at);
             segment.labels = EtsLabels { name: Some(source.name.clone()), ..labels(&source.labels) };
             line.segments.push(segment);
         }
@@ -492,7 +495,12 @@ impl<'p> Export<'p> {
         Ok(line)
     }
 
-    /// A segment without a name of its own. `multicast` is the address of the
+    /// The interface that ETS reached the segment through.
+    fn connection(&self, at: SegmentRef) -> Option<EtsConnection> {
+        self.remains.connections.get(&at.to_string()).cloned()
+    }
+
+    /// A segment without a name of its own and without its connection. `multicast` is the address of the
     /// installation.
     fn segment(
         &mut self,

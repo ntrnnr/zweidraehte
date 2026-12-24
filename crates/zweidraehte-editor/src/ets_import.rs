@@ -28,8 +28,8 @@ use std::sync::Arc;
 
 use zweidraehte_ets_files::archive::{EtsProject, EtsProjectError, KnxprojArchive, PackageCatalogLeaf, PackageStore};
 use zweidraehte_ets_files::installation::{
-    EtsDevice, EtsFunction, EtsGroupRange, EtsInstallation, EtsInterface, EtsLabels, EtsLine, EtsSegment, EtsSpace,
-    EtsTrade,
+    EtsConnection, EtsDevice, EtsFunction, EtsGroupRange, EtsInstallation, EtsInterface, EtsLabels, EtsLine,
+    EtsSegment, EtsSpace, EtsTrade,
 };
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_ets_files::runtime::configuration::ProductDptReferences;
@@ -150,6 +150,8 @@ struct Import<'s> {
     /// The addresses that a device in the project has already.
     used: BTreeSet<IndividualAddress>,
     domains: Vec<DomainAddress>,
+    /// By the segments that have one.
+    connections: BTreeMap<String, EtsConnection>,
     report: ImportReport,
 }
 
@@ -177,6 +179,7 @@ impl<'s> Import<'s> {
             devices: BTreeMap::new(),
             used: BTreeSet::new(),
             domains: Vec::new(),
+            connections: BTreeMap::new(),
             report,
         })
     }
@@ -195,6 +198,7 @@ impl<'s> Import<'s> {
         }
         remains.information = (!information.rest.is_empty()).then(|| information.rest.to_xml());
         remains.files.clone_from(&self.project.files);
+        remains.connections.clone_from(&self.connections);
         remains.devices = self
             .devices
             .iter()
@@ -458,6 +462,8 @@ impl<'s> Import<'s> {
             ip: (medium == Medium::Ip).then(|| self.ip_line()),
         };
 
+        self.connections.extend(main.connection.clone().map(|connection| (at.to_string(), connection)));
+
         let mut devices = self.devices(Some((at, &line)), &main.devices);
         let mut segments = Vec::new();
         for other in others {
@@ -478,6 +484,7 @@ impl<'s> Import<'s> {
             match on_segment.iter().position(|device| self.is_segment_coupler(&device.id)) {
                 Some(position) => {
                     let coupler = on_segment.remove(position);
+                    self.connections.extend(other.connection.clone().map(|connection| (at.to_string(), connection)));
                     segments.push(SegmentTreeDraft {
                         segment,
                         labels: labels(&other.labels),
@@ -488,6 +495,9 @@ impl<'s> Import<'s> {
                 None => {
                     if !on_segment.is_empty() {
                         self.note(ImportNote::SegmentMerged { segment: at });
+                    }
+                    if other.connection.is_some() {
+                        self.note(ImportNote::NotRead { what: format!("BusAccess of segment {at}"), count: 1 });
                     }
                     for device in &mut on_segment {
                         device.place = Some(SegmentRef::main(area, source.number));

@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::SocketAddrV4;
 
 use crate::element::{DocumentError, Element};
 use base64::Engine;
@@ -147,6 +148,41 @@ pub struct EtsSegment {
     pub domain: Option<u64>,
     pub multicast_address: Option<[u8; 4]>,
     pub devices: Vec<EtsDevice>,
+    /// The interface that a computer last reached the segment through.
+    pub connection: Option<EtsConnection>,
+}
+
+/// An interface as ETS keeps it for a segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EtsConnection {
+    pub name: String,
+    pub edi: Option<String>,
+    /// How it is reached: words such as `HostAddress=192.0.2.7`, with
+    /// semicolons between them. Its credentials can be among them.
+    pub parameter: Secret,
+}
+
+impl EtsConnection {
+    pub fn new(name: impl Into<String>, edi: Option<String>, parameter: impl Into<String>) -> Self {
+        Self { name: name.into(), edi, parameter: Secret::password(parameter) }
+    }
+
+    /// The KNXnet/IP server it is a tunnel to. `None` for every other kind of
+    /// interface.
+    pub fn tunnel_server(&self) -> Option<SocketAddrV4> {
+        let words = || self.parameter.expose().split(';').filter_map(|word| word.split_once('='));
+        let word =
+            |name: &str| words().find(|(key, _)| key.trim().eq_ignore_ascii_case(name)).map(|(_, value)| value.trim());
+
+        // A secure tunnel has a type of its own, and is one all the same.
+        if !word("Type")?.to_ascii_lowercase().contains("tunnel") {
+            return None;
+        }
+        let port = word("IpPort").map_or(Some(3671), |port| port.parse().ok())?;
+
+        Some(SocketAddrV4::new(word("HostAddress")?.parse().ok()?, port))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -594,6 +630,7 @@ const READ_ELEMENTS: &[&str] = &[
     "Area",
     "Line",
     "Segment",
+    "BusAccess",
     "UnassignedDevices",
     "DeviceInstance",
     "ParameterInstanceRefs",
@@ -633,9 +670,8 @@ const READ_ELEMENTS: &[&str] = &[
 ];
 
 /// What follows from the rest: the arguments of a module and the tree of the
-/// objects come out of the product with its parameters. `BusAccess` is the
-/// interface a computer uses, and says nothing about the installation.
-const SILENT_ELEMENTS: &[&str] = &["Arguments", "GroupObjectTree", "BusAccess"];
+/// objects come out of the product with its parameters.
+const SILENT_ELEMENTS: &[&str] = &["Arguments", "GroupObjectTree"];
 
 /// What `project.xml` says of itself, which is not true of another file.
 const OUTDATED_INFORMATION: &[&str] = &["ArchivedVersion", "DeviceCount", "LastModified", "LastUsedPuid"];
@@ -841,7 +877,15 @@ fn read_segment(mut element: Element, not_read: &mut BTreeMap<String, usize>) ->
         domain: element.take_number("DomainAddress")?,
         multicast_address: element.take_ipv4("IPRoutingMulticastAddress")?,
         devices: Vec::new(),
+        connection: None,
     };
+    for mut connection in element.take_all("BusAccess") {
+        if let Some(parameter) = connection.take("Parameter") {
+            let name = connection.take("Name").unwrap_or_default();
+            segment.connection = Some(EtsConnection::new(name, connection.take("Edi"), parameter));
+        }
+        connection.count_rest(not_read);
+    }
     for device in element.take_all("DeviceInstance") {
         segment.devices.push(read_device(device, not_read)?);
     }

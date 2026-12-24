@@ -87,6 +87,10 @@ fn a_project_comes_back_as_the_same_one() {
     assert_eq!(source(&second), source(&first));
     assert_eq!(EtsRemains::load(&second).expect("it loads"), EtsRemains::load(&first).expect("it loads"));
 
+    let connections = EtsRemains::load(&second).expect("it loads").expect("it was in ETS").connections;
+    let server = connections["1.1/0"].tunnel_server().expect("it is a tunnel");
+    assert_eq!(server.to_string(), "192.0.2.21:3672");
+
     let [first, second] = [first, second].map(|project| ProjectStore::open(&project).expect("the project opens"));
     let tool_key = KeyId { scope: KeyScope::Device("kuechentaster".into()), kind: KeyKind::ToolKey };
     let password = |user_id: u8| KeyId {

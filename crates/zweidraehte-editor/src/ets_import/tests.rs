@@ -168,6 +168,7 @@ const TOPOLOGY: &str = r#"<Area Address="1" Name="Ground">
       </DeviceInstance>
       <DeviceInstance Id="P-0001-0_DI-2" Name="Küchentaster" ProductRefId="M-00FA_H-1_P-1" Hardware2ProgramRefId="M-00FA_H-1_HP-1"/>
       <DeviceInstance Id="P-0001-0_DI-4" Address="12" Name="Stranger" ProductRefId="M-00FA_H-9_P-1" Hardware2ProgramRefId="M-00FA_H-9_HP-1"/>
+      <BusAccess Name="Router North" Edi="0f8fad5b-d9cb-469f-a165-70867728950e" Parameter="Type=IpTunneling;HostAddress=192.0.2.21;IpPort=3672;Name=Router North"/>
     </Segment>
     <Segment Number="1" MediumTypeRefId="MT-0">
       <DeviceInstance Id="P-0001-0_DI-5" Address="1" Name="Landing" ProductRefId="M-00FA_H-1_P-1" Hardware2ProgramRefId="M-00FA_H-1_HP-1"/>

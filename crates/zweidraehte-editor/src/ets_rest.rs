@@ -11,6 +11,10 @@
 //! ets/files/         the other files of the project directory
 //! ```
 //!
+//! The interfaces that ETS reached the segments through are of no use to anybody
+//! else, but can have passwords in them. They are in [`CONNECTIONS`], which only
+//! its owner may read.
+//!
 //! The memory that ETS last wrote to a device can have keys in it. It is with
 //! the private images of the project's own downloads, as [`CHECKSUMS`] and
 //! [`IMAGE`], and the next one of those replaces it.
@@ -20,14 +24,16 @@ use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
-use zweidraehte_ets_files::installation::new_guid;
+use zweidraehte_ets_files::installation::{EtsConnection, new_guid};
 use zweidraehte_project::{AuthoredProject, ObjectMembership, ProductReference, ProjectDeviceId, semantic_fingerprint};
 
+use crate::keyring::write_private;
 use crate::{Error, Result};
 
 const DIRECTORY: &str = "ets";
 const DOCUMENT: &str = "project.toml";
 const FILES: &str = "files";
+const CONNECTIONS: &str = ".zweidraehte/ets-connections.toml";
 
 /// The names of what ETS keeps of its last download, as its file spells it.
 pub(crate) const CHECKSUMS: &str = "ets-checksums";
@@ -45,9 +51,21 @@ pub(crate) struct EtsRemains {
     /// By the identifiers of the devices in the project.
     #[serde(default)]
     pub devices: BTreeMap<String, DeviceRemains>,
+    /// By the segments in the project, such as `1.1/0`.
+    #[serde(skip)]
+    pub connections: BTreeMap<String, EtsConnection>,
     /// The other files of the project, by their paths in its directory.
     #[serde(skip)]
     pub files: BTreeMap<String, Vec<u8>>,
+}
+
+/// An [`EtsConnection`] in its file.
+#[derive(Serialize, Deserialize)]
+struct ConnectionEntry {
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edi: Option<String>,
+    parameter: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +156,7 @@ impl EtsRemains {
         let mut remains: Self =
             toml::from_str(&source).map_err(|error| Error::Read { path, source: io::Error::other(error) })?;
         read_files(&directory.join(FILES), "", &mut remains.files)?;
+        remains.connections = load_connections(project)?;
 
         Ok(Some(remains))
     }
@@ -163,8 +182,48 @@ impl EtsRemains {
     pub fn save_document(&self, project: &Path) -> Result<()> {
         let document = toml::to_string(self).expect("texts and numbers with names can be written");
 
-        write(&Self::directory(project).join(DOCUMENT), document.as_bytes())
+        write(&Self::directory(project).join(DOCUMENT), document.as_bytes())?;
+        save_connections(project, &self.connections)
     }
+}
+
+/// The interfaces that ETS reached the segments of `project` through.
+pub(crate) fn load_connections(project: &Path) -> Result<BTreeMap<String, EtsConnection>> {
+    let path = project.with_file_name(CONNECTIONS);
+    let source = match fs::read_to_string(&path) {
+        Ok(source) => source,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(source) => return Err(Error::Read { path, source }),
+    };
+    let entries: BTreeMap<String, ConnectionEntry> = toml::from_str(&source).map_err(|error| {
+        // The message of the error would quote the line, with a password in it.
+        let place = error.span().map_or(0, |span| span.start);
+        Error::Read { path, source: io::Error::other(format!("not understood at octet {place}")) }
+    })?;
+
+    Ok(entries
+        .into_iter()
+        .map(|(segment, entry)| (segment, EtsConnection::new(entry.name, entry.edi, entry.parameter)))
+        .collect())
+}
+
+fn save_connections(project: &Path, connections: &BTreeMap<String, EtsConnection>) -> Result<()> {
+    let path = project.with_file_name(CONNECTIONS);
+    if connections.is_empty() && !path.exists() {
+        return Ok(());
+    }
+
+    let entry = |connection: &EtsConnection| ConnectionEntry {
+        name: connection.name.clone(),
+        edi: connection.edi.clone(),
+        parameter: connection.parameter.expose().to_owned(),
+    };
+    let entries: BTreeMap<_, _> = connections.iter().map(|(segment, known)| (segment, entry(known))).collect();
+    let document = toml::to_string(&entries).expect("texts with names can be written");
+
+    fs::create_dir_all(path.parent().expect("the file is in a directory of its own"))
+        .and_then(|()| write_private(&path, document.as_bytes()))
+        .map_err(|source| Error::Write { path, source })
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -229,10 +288,22 @@ mod tests {
             rest: Some("<A B=\"1\" />".into()),
         };
         remains.devices.insert("lamp".into(), device);
+        let connection = EtsConnection::new("Router; \"North\"", Some("0a1b".into()), "Type=IpTunneling;Password=x\"y");
+        remains.connections.insert("1.1".into(), connection);
         remains.files.insert("UserFiles/Plan 1.pdf".into(), vec![1, 2, 255]);
         remains.save(&project).expect("saves");
 
         assert_eq!(EtsRemains::load(&project).expect("loads"), Some(remains));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let file = fs::metadata(project.with_file_name(CONNECTIONS)).expect("the file is there");
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        }
+        let document = fs::read_to_string(EtsRemains::directory(&project).join(DOCUMENT)).expect("it is there");
+        assert!(!document.contains("Password"), "{document}");
     }
 
     #[test]

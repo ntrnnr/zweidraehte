@@ -191,9 +191,15 @@ impl Writer<'_> {
             .with("MediumTypeRefId", &source.medium)
             .maybe("DomainAddress", source.domain)
             .maybe("IPRoutingMulticastAddress", source.multicast_address.map(Ipv4Addr::from));
-        let devices = source.devices.iter().map(|device| self.device(device));
+        let mut children: Vec<_> = source.devices.iter().map(|device| self.device(device)).collect();
+        children.extend(source.connection.as_ref().map(|connection| {
+            Element::named("BusAccess")
+                .with("Name", &connection.name)
+                .maybe("Edi", connection.edi.as_ref())
+                .with("Parameter", connection.parameter.expose())
+        }));
 
-        element.children(devices)
+        element.children(children)
     }
 
     fn device(&mut self, source: &EtsDevice) -> Element {
