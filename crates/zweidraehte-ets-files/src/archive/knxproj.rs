@@ -47,9 +47,9 @@ impl EtsProject {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EtsProjectError {
-    #[error("the file holds no project")]
+    #[error("the file contains no project")]
     NoProject,
-    #[error("the file holds several projects: {}", .0.join(", "))]
+    #[error("the file contains several projects: {}", .0.join(", "))]
     SeveralProjects(Vec<String>),
     #[error("the project is protected by a password")]
     PasswordNeeded,

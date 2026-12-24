@@ -144,7 +144,7 @@ fn imported_products_are_listed_by_manufacturer_and_section() {
     let mut harness = window(Theme::Light, Some(&project));
     wait(&mut harness);
     show_catalog(&mut harness);
-    assert!(has_text(&harness, "The project has no products yet"));
+    assert!(has_text(&harness, "The project does not contain any products yet"));
 
     let file = write_package(&project, "lamps.knxprod", 1);
     import(&mut harness, vec![file.clone()]);
@@ -169,8 +169,8 @@ fn imported_products_are_listed_by_manufacturer_and_section() {
     assert!(harness.query_by_role_and_label(Role::Row, &row_of("Radio sensor")).is_none());
 
     import(&mut harness, vec![file, project.path.with_file_name("none.knxprod")]);
-    assert!(has_text(&harness, "are in the project already"));
-    assert!(has_text(&harness, "none.knxprod cannot be imported"));
+    assert!(has_text(&harness, "are already in the project"));
+    assert!(has_text(&harness, "none.knxprod could not be imported"));
 
     // Undo is about the project, which has not changed.
     assert!(!harness.state_mut().editor_mut().has_unsaved_edits());
@@ -245,7 +245,7 @@ fn a_product_that_does_not_fit_cannot_be_added() {
 
     double_click_row(&mut harness, &row_of("Radio sensor"));
     wait(&mut harness);
-    assert!(has_text(&harness, "Radio sensor works on RF, and the line is TP."));
+    assert!(has_text(&harness, "Radio sensor supports RF, but the line uses TP."));
     assert!(
         harness
             .get_all_by_role_and_label(Role::Button, "Add")
@@ -299,10 +299,10 @@ fn a_segment_comes_with_its_coupler_and_takes_devices_of_its_medium() {
     assert_eq!(harness.query_all_by_role(Role::ListBoxOption).count(), 2);
     harness.get_by_role_and_label(Role::ListBoxOption, "Line coupler").click();
     wait(&mut harness);
-    assert!(has_text(&harness, "does not say that this coupler can connect a segment"));
+    assert!(has_text(&harness, "does not specify whether this coupler can connect a segment"));
 
     pick(&mut harness, "Coupler", "Radio coupler");
-    assert!(!has_text(&harness, "does not say that this coupler can connect a segment"));
+    assert!(!has_text(&harness, "does not specify whether this coupler can connect a segment"));
     assert!(has_text(&harness, "1.1/1 Terrace (RF), with coupler 1.1.1 Radio coupler"));
     confirm(&mut harness);
     wait(&mut harness);
@@ -342,7 +342,7 @@ fn the_coupler_of_a_line_gets_the_address_that_couplers_have() {
 fn a_device_waits_on_no_line_and_gets_its_address_on_one() {
     let project = house(0);
     let mut harness = stocked(&project);
-    select(&mut harness, "On no line");
+    select(&mut harness, "Not assigned to a line");
     press(&mut harness, "Add devices");
     pick(&mut harness, "Product", "Dimmer");
     confirm(&mut harness);
@@ -356,7 +356,7 @@ fn a_device_waits_on_no_line_and_gets_its_address_on_one() {
     // Nothing on the bus can be done with it.
     select(&mut harness, "-.-.- Dimmer");
     press(&mut harness, &format!("{}  Program  {}", icons::PROGRAM_DEVICE, icons::COLLAPSE));
-    let entry = harness.get_by_label_contains("Program the changes");
+    let entry = harness.get_by_label_contains("Program changes");
     assert!(entry.accesskit_node().is_disabled());
     harness.key_press(Key::Escape);
     harness.run();
@@ -378,7 +378,7 @@ fn a_device_waits_on_no_line_and_gets_its_address_on_one() {
     choose(&mut harness, "Line", "1.2 garden (TP)");
     assert_eq!(dimmer(&mut harness), "1.2.7 Dimmer", "the number is free there too");
 
-    choose(&mut harness, "Line", "On no line");
+    choose(&mut harness, "Line", "Not assigned to a line");
     assert_eq!(dimmer(&mut harness), "-.-.- Dimmer");
     drag_and_drop(&mut harness, (Role::TreeItem, "-.-.- Dimmer"), (Role::TreeItem, "1.2 garden"));
     assert_eq!(dimmer(&mut harness), "1.2.1 Dimmer");

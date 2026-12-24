@@ -49,30 +49,30 @@ pub struct DirectAccess {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum NotDirect {
-    #[error("the project does not know its serial number")]
+    #[error("its serial number is unknown")]
     NoSerialNumber,
-    #[error("it does not answer on the searched networks")]
+    #[error("it did not respond on the searched networks")]
     NotFound,
-    #[error("its serial number is not known, and no KNX IP device is in programming mode")]
+    #[error("its serial number is unknown, and no KNX IP device is in programming mode")]
     NotInProgrammingMode,
-    #[error("its serial number is not known, and {0} KNX IP devices are in programming mode")]
+    #[error("its serial number is unknown, and {0} KNX IP devices are in programming mode")]
     SeveralInProgrammingMode(usize),
     #[error("the KNX IP device in programming mode is `{0}`")]
     OtherDevice(ProjectDeviceId),
-    #[error("it offers no device management that takes a load")]
+    #[error("it does not support programming over device management")]
     NoDeviceManagement,
-    #[error("it has the address {0}, and this operation gives it no other")]
+    #[error("it still has the address {0}, which this operation does not change")]
     OtherAddress(IndividualAddress),
     /// A device in Security Mode takes an address only over the bus: its local
     /// management may not write it (AN203 §2.2.1).
     // TODO: write it through the secured transport layer instead.
-    #[error("it has the address {0}, and is secured, so that only the bus gives it another")]
+    #[error("it still has the address {0}, which can only be changed over the bus on a secured device")]
     SecuredAddress(IndividualAddress),
-    #[error("its address is taken from it over the bus")]
+    #[error("its address can only be unloaded over the bus")]
     UnloadsAddress,
-    #[error("it secures its management, and its password is missing: {0}")]
+    #[error("its commissioning password is missing: {0}")]
     Credentials(String),
-    #[error("it could not be connected to: {0}")]
+    #[error("the connection failed: {0}")]
     Connection(String),
 }
 

@@ -55,7 +55,7 @@ pub enum Error {
     MediumMismatch { item: String, declared: String, medium: Medium, required: &'static str },
 
     /// The device could not be programmed with the link.
-    #[error("object {object} of `{device}` has another data type than the group address, which has {data_type}")]
+    #[error("object {object} of `{device}` has a different data type than the group address ({data_type})")]
     DataTypeMismatch { device: ProjectDeviceId, object: u16, data_type: String },
 
     #[error("{device}: {error}")]
@@ -64,7 +64,7 @@ pub enum Error {
     #[error("project keys are not initialized")]
     KeysNotInitialized,
 
-    #[error("the project has edits that are not saved")]
+    #[error("the project has unsaved edits")]
     UnsavedEdits,
 
     #[error("cannot write {}: {source}", path.display())]
@@ -79,17 +79,17 @@ pub enum Error {
 
     /// The project is saved; what was stored of its deleted devices is
     /// still there.
-    #[error("saved, but deleting the keys failed: {0}")]
+    #[error("the project was saved, but the unused keys could not be deleted: {0}")]
     Forget(ProjectStoreError),
 
     /// The saved project belongs to the operation while it runs.
-    #[error("an operation is working on the project; save again once it is through")]
+    #[error("the project cannot be saved while an operation is using it")]
     OperationRunning,
 
     #[error("the project source has no filesystem path for its package store")]
     NoPackageStore,
 
-    #[error("the file does not have its product {0}")]
+    #[error("its product {0} is missing from the file")]
     ProductNotInFile(String),
 
     #[error(transparent)]
@@ -102,11 +102,11 @@ pub enum Error {
     #[error(transparent)]
     EtsDocument(#[from] InstallationError),
 
-    #[error("the file holds no installation{}", .0.map(|number| format!(" with the number {number}")).unwrap_or_default())]
+    #[error("the file contains no installation{}", .0.map(|number| format!(" with the number {number}")).unwrap_or_default())]
     NoInstallation(Option<u8>),
 
     /// An import makes a new project, and does not add to one.
-    #[error("there is a project at {} already", .0.display())]
+    #[error("{} already contains a project", .0.display())]
     ProjectExists(PathBuf),
 
     #[error(transparent)]

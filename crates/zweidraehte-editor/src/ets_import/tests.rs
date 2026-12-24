@@ -406,7 +406,7 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
     let mut notes: Vec<_> = others.map(ToString::to_string).collect();
     notes.sort();
     assert_eq!(notes, [
-        "Stranger: not taken over: the file does not have its product M-00FA_H-9_P-1",
+        "Stranger: not taken over: its product M-00FA_H-9_P-1 is missing from the file",
         // One address of the object is secured and the other is not. That is
         // as it was in the file, and has to be seen to.
         "device `kuechentaster`, object 11 belongs to nets with incompatible security policies; PID 61 is per object",

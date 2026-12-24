@@ -66,16 +66,16 @@ pub enum Prompt {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum PromptError {
-    #[error("the operation does not ask for this")]
+    #[error("this does not answer the question of the operation")]
     NotAsked,
 
-    #[error("an access key is 8 hex digits")]
+    #[error("the access key must have 8 hexadecimal digits")]
     AccessKey,
 
-    #[error("not a device certificate, nor an FDSK of 32 hex digits")]
+    #[error("this is neither a valid device certificate nor an FDSK of 32 hexadecimal digits")]
     Certificate,
 
-    #[error("this is the certificate of {}, not of {}", format_serial(.entered), format_serial(.asked))]
+    #[error("this certificate belongs to serial number {}, not {}", format_serial(.entered), format_serial(.asked))]
     OtherDevice { entered: [u8; 6], asked: [u8; 6] },
 }
 
@@ -455,8 +455,8 @@ impl Operation {
             }
             WorkerMessage::Direct(access) => {
                 self.advance(Some(match &access.refusal {
-                    None => format!("Connected to {} itself", access.device),
-                    Some(reason) => format!("No connection to {} itself: {reason}", access.device),
+                    None => format!("Connected directly to {}", access.device),
+                    Some(reason) => format!("No direct connection to {}: {reason}", access.device),
                 }));
                 self.direct.push(access);
             }

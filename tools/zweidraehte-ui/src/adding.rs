@@ -1018,7 +1018,7 @@ mod tests {
         assert_eq!(assign(1, Numbering::StartAt, "0"), Ok(vec![0]), "it can be lower than where filling begins");
         assert_eq!(assign(2, Numbering::StartAt, "9"), Ok(vec![9, 10]), "one in use can still take a name");
 
-        assert_eq!(assign(2, Numbering::StartAt, "2"), Err("1.3 exists already".into()));
+        assert_eq!(assign(2, Numbering::StartAt, "2"), Err("1.3 already exists".into()));
         assert_eq!(assign(1, Numbering::StartAt, "16"), Err("From 0 to 15".into()));
         assert_eq!(assign(1, Numbering::StartAt, ""), Err((texts().no_number)("")));
         for (count, numbering, start) in

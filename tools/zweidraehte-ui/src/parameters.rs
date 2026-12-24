@@ -1065,7 +1065,7 @@ mod tests {
         assert_eq!(read("Level", " 70 ", &level), Some(Ok(ParameterValue::Integer(70))));
         assert_eq!(read("Level", "060", &level), None, "it has that value");
         assert_eq!(read("Level", "101", &level), Some(Err("Level: From 0 to 100".into())));
-        assert_eq!(read("Level", "bright", &level), Some(Err("“bright” is no number".into())));
+        assert_eq!(read("Level", "bright", &level), Some(Err("“bright” is not a valid number".into())));
     }
 
     #[test]

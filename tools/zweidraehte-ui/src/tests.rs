@@ -265,7 +265,7 @@ fn the_tree_chooses_what_the_table_lists_and_back_returns() {
     let project = house(0);
     let mut harness = window(Theme::Light, Some(&project));
 
-    harness.get_by_role_and_label(Role::TreeItem, "In no room").click();
+    harness.get_by_role_and_label(Role::TreeItem, "Not assigned to a room").click();
     harness.run();
     harness.get_by_role_and_label(Role::Row, "1.1.100 Actuator");
     assert_eq!(drawn_rows(&harness), 4);
@@ -345,7 +345,7 @@ fn a_file_that_is_no_project_is_reported_and_opens_no_tab() {
     harness.state_mut().open(&path);
     harness.run();
 
-    harness.get_by_label_contains("cannot be opened");
+    harness.get_by_label_contains("could not be opened");
     assert!(harness.query_by_role_and_label(Role::Tab, "notes").is_none());
 }
 
@@ -473,7 +473,7 @@ fn everything_in_a_view_is_under_its_root_and_the_search_folders_are_beside_it()
     harness.key_press(Key::ArrowLeft);
     harness.run();
     assert!(!has_tree_item(&harness, "House"));
-    assert!(has_tree_item(&harness, "In no room"));
+    assert!(has_tree_item(&harness, "Not assigned to a room"));
 
     harness.get_by_role_and_label(Role::TreeItem, "Group addresses").click();
     harness.run();
@@ -481,7 +481,7 @@ fn everything_in_a_view_is_under_its_root_and_the_search_folders_are_beside_it()
     harness.run();
     assert!(!has_tree_item(&harness, "1 Lights"));
 
-    harness.get_by_role_and_label(Role::TreeItem, "Linked with nothing").click();
+    harness.get_by_role_and_label(Role::TreeItem, "Not linked").click();
     harness.run();
     harness.get_by_role_and_label(Role::Row, "2/1/10 Blind 0");
 }
@@ -590,7 +590,7 @@ fn what_is_added_goes_where_it_belongs_and_is_shown() {
     select(&mut harness, "Ground floor");
     // A device could go there as well, so the button has a menu.
     press(&mut harness, "Add");
-    press(&mut harness, "Add rooms or other spaces");
+    press(&mut harness, "Add rooms or other building parts");
     name_it(&mut harness, "Küche 2");
     harness.key_press(Key::Enter);
     harness.run();
@@ -601,7 +601,7 @@ fn what_is_added_goes_where_it_belongs_and_is_shown() {
     select(&mut harness, "1/0 Switching");
     press(&mut harness, "Add group addresses");
     name_it(&mut harness, "Porch");
-    press(&mut harness, "Insert another row");
+    press(&mut harness, "Insert row");
     name_it(&mut harness, "Attic");
     harness.get_by_label("1/0/4 Attic");
     press(&mut harness, "Add");
@@ -636,20 +636,20 @@ fn what_cannot_be_added_stays_in_the_dialog_with_a_reason() {
     harness.run();
     harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
     name_it(&mut harness, "1");
-    harness.get_by_label("1 exists already");
+    harness.get_by_label("1 already exists");
     assert!(harness.get_by_role_and_label(Role::Button, "Add").accesskit_node().is_disabled());
 
     harness.get_all_by_role_and_label(Role::TextInput, "Name").last().expect("the dialog has one").focus();
     harness.run();
     name_it(&mut harness, "Lamps");
     assert!(harness.get_by_role_and_label(Role::Button, "Add").accesskit_node().is_disabled());
-    harness.get_by_label("1 exists already");
+    harness.get_by_label("1 already exists");
 
     harness.key_press(Key::Escape);
     harness.run();
     harness.key_press(Key::Escape);
     harness.run();
-    assert!(harness.query_by_label("1 exists already").is_none());
+    assert!(harness.query_by_label("1 already exists").is_none());
     assert!(source_of(&mut harness).contains("group_range 1 \"Lights\""));
 }
 
@@ -700,7 +700,7 @@ fn several_lines_are_added_at_once() {
     harness.get_all_by_role_and_label(Role::TextInput, "Name").last().expect("the dialog has one").focus();
     harness.run();
     name_it(&mut harness, "Garden");
-    press(&mut harness, "Insert another row");
+    press(&mut harness, "Insert row");
     name_it(&mut harness, "Shed");
     press(&mut harness, "Add");
 
@@ -745,7 +745,7 @@ fn a_device_is_deleted_only_after_a_question_and_never_along_with_a_line() {
     select(&mut harness, "1.1 ground_floor");
     harness.key_press(Key::Delete);
     harness.run();
-    harness.get_by_label_contains("There are devices on it");
+    harness.get_by_label_contains("Devices are still assigned here");
 
     // The middle of the row is behind the properties.
     let row = harness.get_by_role_and_label(Role::Row, "1.1.10 Kitchen button Kitchen").rect();
@@ -791,7 +791,7 @@ fn a_wrong_address_is_refused_with_a_reason() {
     let project = house(0);
     let mut harness = window(Theme::Light, Some(&project));
 
-    harness.get_by_role_and_label(Role::TreeItem, "Linked with nothing").click();
+    harness.get_by_role_and_label(Role::TreeItem, "Not linked").click();
     harness.run();
     harness.get_by_role_and_label(Role::Row, "2/1/10 Blind 0").click();
     harness.run();
@@ -799,7 +799,7 @@ fn a_wrong_address_is_refused_with_a_reason() {
     harness.key_press(Key::Enter);
     harness.run();
 
-    harness.get_by_label_contains("“99/1/1” is no group address");
+    harness.get_by_label_contains("“99/1/1” is not a valid group address");
     harness.get_by_role_and_label(Role::Row, "2/1/10 Blind 0");
 }
 
@@ -884,7 +884,7 @@ fn the_objects_of_a_device_are_listed_as_its_product_names_them() {
     let mut harness = dimmer(&project);
 
     harness.get_by_label("0 Channel A Switch Kitchen light 1/0/1 1 Bit 1.001 Low");
-    harness.get_by_label("1 Switched off by the parameters Hall light 1/0/2");
+    harness.get_by_label("1 Disabled by the parameters Hall light 1/0/2");
 
     harness.get_by_label("0 Channel A Switch Kitchen light 1/0/1 1 Bit 1.001 Low").click();
     harness.run();
@@ -901,7 +901,7 @@ fn the_objects_of_a_device_are_listed_as_its_product_names_them() {
     type_property(&mut harness, "Group addresses", "1/0/2, 1,0/1");
     harness.key_press(Key::Enter);
     harness.run();
-    harness.get_by_label_contains("“1” is no group address");
+    harness.get_by_label_contains("“1” is not a valid group address");
     harness.get_by_label("0 Channel A Switch Hall light, Kitchen light 1/0/2, 1/0/1 1 Bit 1.001 Low");
 }
 
@@ -1016,7 +1016,7 @@ fn a_page_or_the_whole_device_is_reset_in_one_step() {
     harness.run();
     assert_eq!(values(&mut harness), [level.clone(), curve.clone()]);
 
-    harness.get_by_role_and_label(Role::Button, "Reset to the default").click();
+    harness.get_by_role_and_label(Role::Button, "Reset to default").click();
     harness.run();
     harness.get_by_label("Reset all parameters (3)").click();
     harness.run();
@@ -1037,7 +1037,7 @@ fn changes_are_highlighted_only_while_the_switch_is_on() {
     let is_marked = |harness: &Harness<'_, App>, page: &str| {
         let page = harness.get_by_role_and_label(Role::TreeItem, page);
 
-        page.accesskit_node().description().as_deref() == Some("Has changed parameters")
+        page.accesskit_node().description().as_deref() == Some("Contains changed parameters")
     };
     assert!(!is_marked(&harness, "Second"));
 
@@ -1077,7 +1077,7 @@ fn a_product_that_is_not_there_is_reported_where_its_parameters_would_be() {
         thread::sleep(Duration::from_millis(5));
         harness.step();
     }
-    harness.get_by_label("The product cannot be loaded:");
+    harness.get_by_label("The product could not be loaded:");
 }
 
 // ================================================================================
@@ -1325,7 +1325,7 @@ fn a_step_shows_its_services_on_the_bus() {
 
     harness.get_by_role_and_label(Role::Row, "1 Connect connecting 0 all").click();
     harness.run();
-    harness.get_by_label("This step sends nothing.");
+    harness.get_by_label("Nothing is sent in this step.");
 
     harness.get_by_role_and_label(Role::Row, "2 WriteMem writing memory 43F0h (16 octets) 16 4 all").click();
     harness.run();
@@ -1369,7 +1369,7 @@ fn a_step_says_why_its_services_are_not_known() {
 
     harness.get_by_role_and_label(Role::Row, "2 WriteMem writing memory 43F0h (16 octets) 16 all").click();
     harness.run();
-    assert!(has_text(&harness, "ended at an earlier step"));
+    assert!(has_text(&harness, "stopped at an earlier step"));
 }
 
 #[test]
@@ -1463,7 +1463,7 @@ fn a_data_type_can_be_one_that_nobody_knows() {
     open_data_types(&mut harness, "2/1/10 Blind 0");
     harness.event(egui::Event::Text("60001.12".into()));
     harness.run();
-    harness.get_by_role_and_label(Role::ListBoxOption, "Use 60001.012, which is not in the list").click();
+    harness.get_by_role_and_label(Role::ListBoxOption, "Use 60001.012 (not in the list)").click();
     harness.run();
 
     assert_eq!(data_type_of(&mut harness, "blind").as_deref(), Some("60001.012"));
@@ -1541,7 +1541,7 @@ fn an_object_does_not_take_a_group_address_of_another_type() {
     let mut harness = dimmer(&project);
 
     let end = drag(&mut harness, (Role::Row, "2/1/10 Blind 9.001 2 byte 0"), FIRST_OBJECT);
-    harness.get_by_label("The object has another data type.");
+    harness.get_by_label("The group object has a different data type.");
     harness.drop_at(end);
     harness.run();
 
@@ -1617,7 +1617,7 @@ fn a_typed_address_is_asked_about_before_the_project_is_saved() {
     harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
     harness.run();
 
-    harness.get_by_label("Stop securing group addresses?");
+    harness.get_by_label("Disable Data Secure for group addresses?");
     assert_eq!(fs::read_to_string(&project.path).expect("the project is there"), before);
 
     press(&mut harness, "Continue without Data Secure");
@@ -1630,7 +1630,9 @@ fn an_object_does_not_take_secured_and_unsecured_addresses() {
     let mut harness = dimmer(&project);
 
     let end = drag(&mut harness, (Role::Row, "1/0/2 Hall light 1.001 1 bit 2"), FIRST_OBJECT);
-    harness.get_by_label_contains("Object 0 Channel A of Actuator cannot have secured and unsecured group addresses");
+    harness.get_by_label_contains(
+        "Object 0 Channel A of Actuator cannot be linked to both secured and unsecured group addresses",
+    );
     harness.drop_at(end);
     harness.run();
 
@@ -1667,7 +1669,7 @@ fn a_link_that_needs_another_address_to_be_plain_offers_that() {
         |harness: &mut Harness<'_, App>| harness.state_mut().editor_mut().project().nets["hall_light"].security;
 
     drag_and_drop(&mut harness, hall_light, FIRST_OBJECT);
-    harness.get_by_label_contains("Data Secure will be switched off for these group addresses");
+    harness.get_by_label_contains("Data Secure will be disabled for the following group addresses");
     harness.get_by_label("1/0/2 Hall light");
     press(&mut harness, "Cancel");
     assert_eq!(links(&mut harness, 0), ["1/0/1"]);
@@ -1824,7 +1826,7 @@ fn devices_and_rooms_are_moved_by_dropping_them() {
     let node = |label| (Role::TreeItem, label);
 
     // The floor is closed at first. Holding something over it opens it.
-    harness.get_by_role_and_label(Role::TreeItem, "In no room").click();
+    harness.get_by_role_and_label(Role::TreeItem, "Not assigned to a room").click();
     harness.run();
     assert!(harness.query_by_role_and_label(Role::TreeItem, "Kitchen").is_none());
     let floor = drag(&mut harness, (Role::Row, "1.1.100 Actuator"), node("Ground floor"));
@@ -1853,7 +1855,7 @@ fn devices_and_rooms_are_moved_by_dropping_them() {
 fn escape_ends_a_drag_without_a_change() {
     let project = house(0);
     let mut harness = window(Theme::Light, Some(&project));
-    harness.get_by_role_and_label(Role::TreeItem, "In no room").click();
+    harness.get_by_role_and_label(Role::TreeItem, "Not assigned to a room").click();
     harness.run();
 
     let end = drag(&mut harness, (Role::Row, "1.1.100 Actuator"), (Role::TreeItem, "Ground floor"));
@@ -2054,12 +2056,12 @@ fn a_certificate_is_checked_hidden_and_tells_the_serial_number() {
 
     press(&mut harness, "Enter: Device certificate");
     type_property(&mut harness, "Device certificate", "AD5N5L-N654AA");
-    assert!(has_text(&harness, "The 36 characters on the label"));
+    assert!(has_text(&harness, "The 36 characters on the device label"));
     assert!(harness.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled());
 
     type_property(&mut harness, "Device certificate", LABEL);
     harness.get_by_label("Serial number: 00FA:DEADBEEF");
-    harness.get_by_label("The device gets this serial number.");
+    harness.get_by_label("The device will be assigned this serial number.");
     harness.key_press(Key::Enter);
     harness.run();
 
@@ -2078,7 +2080,7 @@ fn a_certificate_is_checked_hidden_and_tells_the_serial_number() {
     assert!(!has_text(&harness, LABEL));
 
     press(&mut harness, "Delete: Device certificate");
-    assert!(has_text(&harness, "Keep the label"));
+    assert!(has_text(&harness, "The label should be kept"));
     harness.get_all_by_role_and_label(Role::Button, "Delete").last().expect("the dialog has one").click();
     harness.run();
     harness.get_by_role_and_label(Role::Button, "Enter: Device certificate");
@@ -2093,7 +2095,7 @@ fn a_certificate_of_another_device_is_refused() {
 
     press(&mut harness, "Enter: Device certificate");
     type_property(&mut harness, "Device certificate", LABEL);
-    assert!(has_text(&harness, "This is the certificate of another device"));
+    assert!(has_text(&harness, "This certificate belongs to another device"));
     assert!(harness.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled());
 }
 
@@ -2123,7 +2125,7 @@ fn ip_device<'a>(project: &Project) -> Harness<'a, App> {
          MaxTunnelingUserEntries=\"2\"",
     );
     let mut harness = window_after(Theme::Light, Some(project), |app| open_product(app, &product));
-    harness.get_by_role_and_label(Role::TreeItem, "In no room").click();
+    harness.get_by_role_and_label(Role::TreeItem, "Not assigned to a room").click();
     harness.run();
     double_click_row(&mut harness, "1.0.100 Actuator");
     harness.run();
@@ -2143,16 +2145,16 @@ fn a_device_gets_its_place_in_the_network() {
     choose(&mut harness, "IP address assignment", "Automatic (DHCP)");
     assert_eq!(ip_of(&mut harness).friendly_name, "Actuator");
 
-    press(&mut harness, "Fill up with free addresses");
+    press(&mut harness, "Fill with unused addresses");
     let tunnels = [IndividualAddress::new(1, 0, 101), IndividualAddress::new(1, 0, 102)];
     assert_eq!(ip_of(&mut harness).additional_individual_addresses, tunnels);
-    assert!(harness.query_by_label("Fill up with free addresses").is_none(), "there is no room left");
+    assert!(harness.query_by_label("Fill with unused addresses").is_none(), "there is no room left");
     enter_property(&mut harness, "Additional addresses", "1.0.101, 1.0.102, 1.0.103");
-    assert!(has_text(&harness, "The device takes up to 2 additional addresses"));
+    assert!(has_text(&harness, "The device supports up to 2 additional addresses"));
 
     choose(&mut harness, "IP address assignment", "Fixed");
     type_property(&mut harness, "IP address", "192.168.1");
-    assert!(has_text(&harness, "“192.168.1” is no IP address"));
+    assert!(has_text(&harness, "“192.168.1” is not a valid IP address"));
     type_property(&mut harness, "IP address", "192.168.1.20");
     type_property(&mut harness, "Default gateway", "192.168.1.1");
     press(&mut harness, "Apply");
@@ -2173,21 +2175,21 @@ fn ip_secure_makes_passwords_and_does_not_end_without_a_question() {
     let mut harness = ip_device(&project);
     show_section(&mut harness, "IP");
     choose(&mut harness, "IP address assignment", "Automatic (DHCP)");
-    press(&mut harness, "Fill up with free addresses");
+    press(&mut harness, "Fill with unused addresses");
 
     show_section(&mut harness, "Security");
     choose(&mut harness, "Tunnelling", "Secured");
-    assert!(has_text(&harness, "KNX IP Secure needs Data Secure"));
+    assert!(has_text(&harness, "KNX IP Secure requires Data Secure"));
     choose(&mut harness, "Data Secure", "On");
     choose(&mut harness, "Tunnelling", "Secured");
     harness.get_by_label("Password for 1.0.102");
-    assert_eq!(harness.query_all_by_label("Is made when the project is saved").count(), 4);
+    assert_eq!(harness.query_all_by_label("Created when the project is saved").count(), 4);
 
     harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
     harness.run();
     harness.get_by_label("Password for 1.0.102: hidden");
     press(&mut harness, "Replace: Commissioning password");
-    assert!(has_text(&harness, "The device keeps the one it has until"));
+    assert!(has_text(&harness, "The device keeps its existing password until"));
     type_property(&mut harness, "Commissioning password", "open sesame");
     press(&mut harness, "Replace");
     press(&mut harness, "Show: Commissioning password");
@@ -2218,12 +2220,12 @@ fn a_line_routes_securely_only_if_its_routers_can() {
     enter_property(&mut harness, "Synchronisation latency (%)", "20");
     assert!(source_of(&mut harness).contains("sync_latency_fraction 51"));
     enter_property(&mut harness, "Project and installation number", "1.16");
-    assert!(has_text(&harness, "“1.16” is not a project"));
+    assert!(has_text(&harness, "“1.16” is not valid"));
 
     show_section(&mut harness, "Security");
     assert!(harness.query_by_label("Backbone key").is_none());
     choose(&mut harness, "Routing", "Secured");
-    assert!(has_text(&harness, "Switch it on first for: Actuator"));
+    assert!(has_text(&harness, "It must be enabled first for: Actuator"));
 
     harness.state_mut().editor_mut().set_data_secure(&actuator(), "", true).expect("the product has it");
     harness.run();
@@ -2242,7 +2244,7 @@ fn the_domain_of_a_line_and_what_its_coupler_passes_on_are_edited() {
 
     assert!(harness.query_by_role_and_label(Role::Tab, "IP").is_none());
     enter_property(&mut harness, "Domain address", "00:FA");
-    assert!(has_text(&harness, "“00:FA” is no RF domain address"));
+    assert!(has_text(&harness, "“00:FA” is not a valid RF domain address"));
     enter_property(&mut harness, "Domain address", "00:FA:12:34:56:78");
     assert!(source_of(&mut harness).contains("00:FA:12:34:56:78"));
 
@@ -2261,7 +2263,7 @@ fn a_line_gets_another_number_with_the_addresses_on_it() {
     let before = source_of(&mut harness);
 
     enter_property(&mut harness, "Number", "2");
-    assert!(has_text(&harness, "1.2 exists already"));
+    assert!(has_text(&harness, "1.2 already exists"));
     enter_property(&mut harness, "Number", "16");
     assert!(has_text(&harness, "From 0 to 15"));
     assert_eq!(source_of(&mut harness), before);
@@ -2339,7 +2341,7 @@ fn a_keyring_is_written_and_read_with_its_password() {
     assert!(has_text(&harness, "without umlauts"));
     type_property(&mut harness, "Password", "secret");
     press(&mut harness, "Export");
-    assert!(has_text(&harness, "The keys are in"));
+    assert!(has_text(&harness, "Keys exported to"));
     assert!(file.exists());
 
     harness.state_mut().workspace_mut().choose_keyring(KeyringUse::Import, file);
@@ -2372,7 +2374,7 @@ fn draw_in_every_colour(theme: Theme, name: &str) {
         } else {
             harness.get_all_by_label("Split pane to the right").next().expect("a pane has it").click();
             harness.run();
-            harness.get_by_role_and_label(Role::TreeItem, "In no room").click();
+            harness.get_by_role_and_label(Role::TreeItem, "Not assigned to a room").click();
             harness.run();
         }
 

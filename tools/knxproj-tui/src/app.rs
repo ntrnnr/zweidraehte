@@ -5352,7 +5352,7 @@ mod project_editor_tests {
 
         let menu = app.operations.interface_menu().expect("the chooser is open");
         let error = menu.credentials().and_then(|form| form.error.as_deref());
-        assert_eq!(error, Some("the user is a number from 1 to 127"));
+        assert_eq!(error, Some("the user ID must be a number from 1 to 127"));
 
         form(&mut app, 0, "2");
         app.submit_credentials();
@@ -5385,7 +5385,7 @@ mod project_editor_tests {
         app.submit_routing();
         routing(&mut app, &|form| {
             assert_eq!(form.entered.key, KeyChoice::Entered);
-            assert_eq!(form.error.as_deref(), Some("a backbone key has 32 hexadecimal digits"));
+            assert_eq!(form.error.as_deref(), Some("the backbone key must have 32 hexadecimal digits"));
             form.turn(1);
         });
 

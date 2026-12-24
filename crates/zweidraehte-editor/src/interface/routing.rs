@@ -68,11 +68,11 @@ pub struct RoutingSelection {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum RoutingError {
-    #[error("the network `{0}` chosen for routing is not there")]
+    #[error("the network `{0}` selected for routing is not available")]
     NetworkGone(String),
-    #[error("the network `{0}` chosen for routing is down")]
+    #[error("the network `{0}` selected for routing is down")]
     NetworkDown(String),
-    #[error("the backbone key for secure routing: {0}")]
+    #[error("the backbone key for secure routing is not available: {0}")]
     Key(String),
 }
 
@@ -149,13 +149,13 @@ pub struct EnteredRouting {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum RoutingProblem {
-    #[error("the group is an IPv4 multicast address, from 224.0.0.0 to 239.255.255.255")]
+    #[error("the multicast address must be between 224.0.0.0 and 239.255.255.255")]
     Group,
-    #[error("the address is an individual address such as 1.0.250, and not that of a coupler")]
+    #[error("a valid device address is required, such as 1.0.250; coupler addresses cannot be used")]
     Address,
-    #[error("something in the project has this address already")]
+    #[error("this address is already used in the project")]
     AddressTaken,
-    #[error("a backbone key has 32 hexadecimal digits")]
+    #[error("the backbone key must have 32 hexadecimal digits")]
     Key,
 }
 
@@ -268,20 +268,20 @@ fn routes_in(found: &FoundInterface) -> Option<Ipv4Addr> {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum RoutingWarning {
-    #[error("no KNX IP line of the project has this multicast address")]
+    #[error("no KNX IP line in the project uses this multicast address")]
     UnknownGroup,
     /// The devices are below another KNX IP line.
-    #[error("the KNX IP line {area}.{line} above the selected devices has the multicast address {group}")]
+    #[error("the selected devices belong to the KNX IP line {area}.{line}, which uses the multicast address {group}")]
     OtherLine { area: u8, line: u8, group: Ipv4Addr },
     /// Routers pass a frame down only for their own line, and up only for
     /// others: an answer to an address elsewhere may not come back.
-    #[error("the address is not on the KNX IP line {area}.{line}, so answers may not come back")]
+    #[error("the address is not on the KNX IP line {area}.{line}, so responses may not be received")]
     AddressElsewhere { area: u8, line: u8 },
-    #[error("the project secures the routing on this line, so its devices ignore plain routing")]
+    #[error("secure routing is enabled for this line in the project; its devices ignore unsecured telegrams")]
     LineIsSecured,
-    #[error("the project does not secure the routing on this line, so its devices ignore secure routing")]
+    #[error("secure routing is disabled for this line in the project; its devices ignore secured telegrams")]
     LineIsPlain,
-    #[error("servers that the project does not know are in the same group: {}", .0.join(", "))]
+    #[error("unknown servers use the same multicast address: {}", .0.join(", "))]
     UnknownServers(Vec<String>),
 }
 

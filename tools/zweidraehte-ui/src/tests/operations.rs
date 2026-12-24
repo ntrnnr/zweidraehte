@@ -115,9 +115,9 @@ fn a_device_is_programmed_and_the_list_says_how_far_it_is() {
     harness.run_steps(20);
     assert!(has_text(&harness, "Done"));
 
-    harness.get_by_role_and_label(Role::Button, "Clear the finished ones").click();
+    harness.get_by_role_and_label(Role::Button, "Clear finished operations").click();
     harness.run_steps(20);
-    assert!(has_text(&harness, "Nothing has been sent to a device yet."));
+    assert!(has_text(&harness, "No operations yet."));
 }
 
 #[test]
@@ -126,11 +126,11 @@ fn an_operation_that_found_nothing_to_do_says_so() {
     let mut harness = window_on_bus(&project, &bus);
     click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
 
-    choose(&mut harness, "Program the changes");
+    choose(&mut harness, "Program changes");
     bus.finish("Selected device has no stale project data", ProjectBatchReport::default());
     harness.run_steps(20);
 
-    assert!(has_text(&harness, "There is nothing to program: everything is as the project says."));
+    assert!(has_text(&harness, "All devices are up to date."));
 }
 
 #[test]
@@ -156,11 +156,11 @@ fn keys_that_are_lost_are_replaced_only_after_a_question() {
     let mut harness = window_on_bus(&project, &bus);
     click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
 
-    choose(&mut harness, "Program the application");
+    choose(&mut harness, "Program application");
     press(&mut harness, "Cancel");
     assert!(bus.requests().is_empty());
 
-    choose(&mut harness, "Program the application");
+    choose(&mut harness, "Program application");
     press(&mut harness, "Create new keys");
     assert_eq!(bus.requests(), [program("actuator", ProgrammingOperation::Application)]);
 }
@@ -171,14 +171,14 @@ fn an_address_is_overwritten_once_the_present_one_is_known() {
     let mut harness = window_on_bus(&project, &bus);
     click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
 
-    choose(&mut harness, "Overwrite the individual address");
+    choose(&mut harness, "Overwrite individual address");
     let field = |harness: &mut Harness<'_, App>, text: &str| {
         harness.get_by_role_and_label(Role::TextInput, "Current individual address").type_text(text);
         harness.run();
     };
 
     field(&mut harness, "15.15");
-    assert!(has_text(&harness, "“15.15” is no individual address, such as 1.1.10"));
+    assert!(has_text(&harness, "“15.15” is not a valid individual address, such as 1.1.10"));
 
     field(&mut harness, ".255");
     harness.key_press(Key::Enter);
@@ -204,13 +204,13 @@ fn devices_are_programmed_in_the_order_of_their_addresses() {
     harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
     harness.run();
 
-    choose(&mut harness, "Program the application");
+    choose(&mut harness, "Program application");
     harness.get_by_role_and_label(Role::Button, "Program").click();
     harness.run();
 
     // The second one waits until the first one is through.
     assert_eq!(bus.requests(), [program("hall_button", ProgrammingOperation::Application)]);
-    harness.get_by_role_and_label(Role::Group, "1.1.10 Kitchen button: Program the application");
+    harness.get_by_role_and_label(Role::Group, "1.1.10 Kitchen button: Program application");
 
     bus.finish("Loaded hall_button", report_of("hall_button", ProjectTask::Update));
     harness.run_steps(20);
@@ -218,7 +218,7 @@ fn devices_are_programmed_in_the_order_of_their_addresses() {
     assert_eq!(bus.requests()[1], program("kitchen_button", ProgrammingOperation::Application));
 
     // The third one is taken out before its turn.
-    harness.get_by_role_and_label(Role::Button, "Take out of the queue").click();
+    harness.get_by_role_and_label(Role::Button, "Remove from queue").click();
     harness.run_steps(20);
     bus.finish("Loaded kitchen_button", report_of("kitchen_button", ProjectTask::Update));
     harness.run_steps(20);
@@ -251,7 +251,7 @@ fn a_question_brings_the_list_back_and_is_answered_there() {
 
     bus.say(WorkerMessage::Question { device: id("actuator"), question: LoadQuestion::FullDownload });
     harness.run_steps(20);
-    assert!(has_text(&harness, "Program all of it?"));
+    assert!(has_text(&harness, "Program the device completely?"));
     harness.get_by_role_and_label(Role::Button, "No").click();
     harness.run_steps(20);
     assert_eq!(bus.answer(), Some(Answer::Answer(false)));
@@ -262,7 +262,7 @@ fn a_key_that_is_none_is_refused_before_the_device_sees_it() {
     let (project, bus) = (plain_house(), Bus::default());
     let mut harness = window_on_bus(&project, &bus);
     click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
-    choose(&mut harness, "Program the application");
+    choose(&mut harness, "Program application");
     bus.say(WorkerMessage::AccessKeyRequest { device: id("actuator"), level: 3 });
     harness.run_steps(20);
 
@@ -276,7 +276,7 @@ fn a_key_that_is_none_is_refused_before_the_device_sees_it() {
     };
 
     enter(&mut harness, "1234");
-    assert!(has_text(&harness, "An access key has 8 hexadecimal digits."));
+    assert!(has_text(&harness, "The access key must have 8 hexadecimal digits."));
     assert_eq!(bus.answer(), None);
 
     enter(&mut harness, "5678");
@@ -320,9 +320,9 @@ fn values_read_from_a_device_go_into_the_project() {
     harness.run_steps(20);
     assert!(has_text(&harness, "Level = 42"));
 
-    harness.get_by_role_and_label(Role::Button, "Take these values over into the project").click();
+    harness.get_by_role_and_label(Role::Button, "Apply these values to the project").click();
     harness.run_steps(20);
-    assert!(has_text(&harness, "Values taken over: 1."));
+    assert!(has_text(&harness, "Values applied: 1."));
     assert!(harness.state_mut().editor_mut().has_unsaved_edits());
 }
 
@@ -333,7 +333,7 @@ fn the_queue_goes_on_behind_another_page_and_is_not_closed_unasked() {
     let mut harness = window_on_bus(&project, &bus);
     click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
     choose(&mut harness, "Device information");
-    choose(&mut harness, "Compare with the project");
+    choose(&mut harness, "Compare with project");
 
     harness.get_by_role_and_label(Role::Tab, "Projects").click();
     harness.run_steps(20);

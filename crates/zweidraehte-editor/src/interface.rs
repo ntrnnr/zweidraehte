@@ -237,19 +237,19 @@ pub fn target_label(target: &BusTarget) -> String {
 pub enum InterfaceError {
     /// A router that offers no tunnel takes part in the routing only as a
     /// KNX device, with an individual address of the operator's choice.
-    #[error("This interface only routes")]
+    #[error("This interface only supports routing")]
     RoutingOnly,
 
-    #[error("This interface takes only secure tunnels: {0}")]
+    #[error("This interface requires secure tunnelling: {0}")]
     SecureTunnel(String),
 
-    #[error("This interface offers no device management to load over")]
+    #[error("This interface does not support programming over device management")]
     NoDeviceManagement,
 
-    #[error("This interface secures its management: {0}")]
+    #[error("This interface requires secure device management: {0}")]
     SecureManagement(String),
 
-    #[error("This interface cannot be remembered: {0}")]
+    #[error("This interface could not be remembered: {0}")]
     NotRemembered(String),
 }
 
@@ -268,9 +268,9 @@ pub struct EnteredCredentials {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum CredentialProblem {
-    #[error("the user is a number from 1 to 127")]
+    #[error("the user ID must be a number from 1 to 127")]
     User,
-    #[error("there is no password")]
+    #[error("a password is required")]
     Password,
 }
 

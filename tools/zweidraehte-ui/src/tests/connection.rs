@@ -137,7 +137,7 @@ fn selection<'a>(harness: &'a mut Harness<'_, App>) -> &'a InterfaceSelection {
 fn window_that_asks<'a>(project: &Project, bus: &Bus, refused: Vec<RefusedInterface>) -> Harness<'a, App> {
     let mut harness = window_on_bus(project, bus);
     click_row(&mut harness, "1.1.100 Actuator 0083:00000001", Modifiers::NONE);
-    choose(&mut harness, "Program the changes");
+    choose(&mut harness, "Program changes");
     assert_eq!(bus.requests(), [program("actuator", ProgrammingOperation::Partial)]);
 
     bus.say(WorkerMessage::InterfaceRequest(InterfaceRequest::fixture(refused)));
@@ -163,7 +163,7 @@ fn the_menu_lists_what_reaches_a_bus_and_the_rest_on_request() {
     open_menu(&mut harness);
     assert!(has_text(&harness, "3 of 4 tunnels free"));
     assert!(has_text(&harness, "In this project: 1.1.100 Actuator"));
-    assert!(has_text(&harness, "Not known to the project"));
+    assert!(has_text(&harness, "Not part of this project"));
     assert!(!has_text(&harness, "Weather station"));
 
     harness.get_by_role_and_label(Role::CheckBox, "Show all KNX IP devices").click();
@@ -182,7 +182,7 @@ fn the_menu_lists_what_reaches_a_bus_and_the_rest_on_request() {
         app.interfaces_mut().take(vec![server("Stranger", 12)]);
     });
     open_menu(&mut again);
-    assert!(has_text(&again, "Neighbour (192.0.2.9:3671): The interface chosen for this project was not found."));
+    assert!(has_text(&again, "Neighbour (192.0.2.9:3671): The selected interface was not found."));
     again.state_mut().interfaces_mut().take(vec![server("Neighbour", 9)]);
     again.run_steps(20);
     assert!(!has_text(&again, "was not found"));
@@ -197,7 +197,7 @@ fn the_menu_says_what_the_automatic_choice_comes_to() {
 
     click_row(&mut harness, "1.1.10 Kitchen button Kitchen", Modifiers::NONE);
     open_menu(&mut harness);
-    assert!(has_text(&harness, "The operation will ask for one."));
+    assert!(has_text(&harness, "A selection is required when the operation starts."));
 
     harness.state_mut().interfaces_mut().take(vec![own_server(), server("Neighbour", 9)]);
     harness.run_steps(20);
@@ -213,13 +213,13 @@ fn a_secured_interface_is_opened_with_what_is_entered() {
 
     open_menu(&mut harness);
     click_interface(&mut harness, "Secured server");
-    assert!(has_text(&harness, "This interface takes only secure tunnels."));
+    assert!(has_text(&harness, "This interface requires secure tunnelling."));
     assert!(harness.get_by_role_and_label(Role::Button, "Connect").accesskit_node().is_disabled());
 
     type_into(&mut harness, "Password", "secret");
-    assert!(has_text(&harness, "Without the code there is no check"));
+    assert!(has_text(&harness, "Without this code, the identity"));
     type_into(&mut harness, "Authentication code", "code");
-    assert!(!has_text(&harness, "Without the code there is no check"));
+    assert!(!has_text(&harness, "Without this code, the identity"));
 
     harness.get_by_role_and_label(Role::Button, "Connect").click();
     harness.run_steps(20);
@@ -262,7 +262,7 @@ fn an_interface_is_chosen_by_its_ip_address() {
 
     let mut harness = window_after(Theme::Light, Some(&project), |_| {});
     open_menu(&mut harness);
-    harness.get_by_label_contains("Use an IP address").click();
+    harness.get_by_label_contains("Connect by IP address").click();
     harness.run_steps(20);
     let is_disabled = |harness: &Harness<'_, App>, label: &str| {
         harness.get_by_role_and_label(Role::Button, label).accesskit_node().is_disabled()
@@ -270,7 +270,7 @@ fn an_interface_is_chosen_by_its_ip_address() {
     assert!(is_disabled(&harness, "Use"));
     harness.event(egui::Event::Text("224.0.23.12".into()));
     harness.run_steps(5);
-    assert!(has_text(&harness, "This is not the IP address of a single device."));
+    assert!(has_text(&harness, "This is not a valid device IP address."));
 
     // What ETS used is one click away.
     harness.get_by_label_contains(&format!("Hall  127.0.0.1:{port}")).click();
@@ -281,7 +281,7 @@ fn an_interface_is_chosen_by_its_ip_address() {
     assert!(is_disabled(&harness, "Use"));
 
     let started = Instant::now();
-    while !has_text(&harness, "There is no answer from this address.") {
+    while !has_text(&harness, "No response from this address.") {
         assert!(started.elapsed() < Duration::from_secs(20), "the question does not end");
         sleep(Duration::from_millis(50));
         harness.run_steps(1);
@@ -308,9 +308,9 @@ fn an_operation_asks_before_it_uses_an_interface_the_project_does_not_know() {
     let mut harness = window_that_asks(&project, &bus, refused);
 
     for reason in [
-        "Not known to the project",
+        "Not part of this project",
         "Has the address of 1.1.100 Actuator, but not its serial number",
-        "Is 1.1.100 Actuator, but has the address 1.1.6",
+        "Is 1.1.100 Actuator, but reports the address 1.1.6",
         "No connection: no more connections",
     ] {
         assert!(has_text(&harness, reason), "{reason}");
@@ -343,7 +343,7 @@ fn an_operation_says_whether_it_reaches_its_device_directly() {
     let (project, bus) = (house_with_serial(), Bus::default());
     let mut harness = window_on_bus(&project, &bus);
     click_row(&mut harness, "1.1.100 Actuator 0083:00000001", Modifiers::NONE);
-    choose(&mut harness, "Program the changes");
+    choose(&mut harness, "Program changes");
 
     let device = ProjectDeviceId::new("actuator").expect("literal is an identifier");
     bus.say(WorkerMessage::Direct(DirectAccess { device: device.clone(), refusal: Some(NotDirect::NotFound) }));
@@ -351,7 +351,7 @@ fn an_operation_says_whether_it_reaches_its_device_directly() {
     let used = InterfaceUse { interface, devices: vec![device.clone()], is_partial: false };
     bus.say(WorkerMessage::Interface(Box::new(used)));
     harness.run_steps(20);
-    let reason = "No direct IP connection to the device: it does not answer on the searched networks";
+    let reason = "No direct IP connection to the device: it did not respond on the searched networks";
     assert!(has_text(&harness, reason));
     assert!(has_text(&harness, "Interface: 1.1.1 Near, on the same line"));
 
@@ -367,7 +367,7 @@ fn an_interface_is_remembered_for_the_project_on_request() {
     let mut harness = window_that_asks(&project, &bus, refused);
 
     click_interface(&mut harness, "New server");
-    harness.get_by_role_and_label(Role::CheckBox, "This interface belongs to the project").click();
+    harness.get_by_role_and_label(Role::CheckBox, "Remember this interface for the project").click();
     harness.run_steps(5);
     harness.get_by_role_and_label(Role::Button, "Use").click();
     harness.run_steps(20);
@@ -389,7 +389,7 @@ fn an_operation_gets_the_credentials_of_the_interface_it_is_given() {
     let (project, bus) = (house_with_serial(), Bus::default());
     let refused = vec![RefusedInterface { found: secured_server(), reason: Refusal::Credentials("none".into()) }];
     let mut harness = window_that_asks(&project, &bus, refused);
-    assert!(has_text(&harness, "Takes only secure tunnels, and the password is missing"));
+    assert!(has_text(&harness, "Requires secure tunnelling, but the password is missing"));
 
     click_interface(&mut harness, "Secured server");
     harness.get_by_role_and_label(Role::Button, "Use").click();
@@ -415,7 +415,7 @@ fn an_operation_gets_the_credentials_of_the_interface_it_is_given() {
 fn an_operation_without_any_interface_waits_for_one_or_is_cancelled() {
     let (project, bus) = (house_with_serial(), Bus::default());
     let mut harness = window_that_asks(&project, &bus, Vec::new());
-    assert!(has_text(&harness, "No interface to the bus was found."));
+    assert!(has_text(&harness, "No bus interface was found."));
 
     // One that answers while the question is open can be chosen.
     harness.state_mut().interfaces_mut().take(vec![server("Late server", 9)]);
@@ -452,10 +452,10 @@ fn routing_goes_by_the_line_and_the_key_of_the_project() {
     open_routing(&mut harness);
     harness.get_by_role_and_label(Role::RadioButton, "Not secured").click();
     harness.run_steps(5);
-    assert!(has_text(&harness, "Its devices ignore plain routing."));
+    assert!(has_text(&harness, "Its devices ignore unsecured telegrams."));
 
     replace_in(&mut harness, "Individual address of the program", "1.1.10");
-    assert!(has_text(&harness, "Something in the project has this address already."));
+    assert!(has_text(&harness, "This address is already used in the project."));
     assert!(harness.get_by_role_and_label(Role::Button, "Use").accesskit_node().is_disabled());
     harness.get_by_role_and_label(Role::Button, "Cancel").click();
     harness.run_steps(20);
@@ -472,13 +472,13 @@ fn a_router_without_tunnels_leads_to_its_group_and_another_key_can_be_entered() 
     open_menu(&mut harness);
     click_interface(&mut harness, "Next door");
     assert!(harness.get_by_role_and_label(Role::Button, "Use").accesskit_node().is_disabled(), "the key is missing");
-    let own = harness.get_by_role_and_label(Role::RadioButton, "Backbone key of the project");
+    let own = harness.get_by_role_and_label(Role::RadioButton, "Project backbone key");
     assert!(own.accesskit_node().is_disabled(), "the project has none");
 
     type_into(&mut harness, "Backbone key", "0011");
-    assert!(has_text(&harness, "This is not a backbone key."));
+    assert!(has_text(&harness, "This is not a valid backbone key."));
     replace_in(&mut harness, "Backbone key", &"0B".repeat(16));
-    assert!(has_text(&harness, "No KNX IP line of the project has this multicast address."));
+    assert!(has_text(&harness, "No KNX IP line in the project uses this multicast address."));
     assert!(has_text(&harness, "Next door. They may belong to another installation."));
 
     // The group of the project is one click away.
@@ -493,7 +493,7 @@ fn a_router_without_tunnels_leads_to_its_group_and_another_key_can_be_entered() 
 
     // The key is not kept, and is asked for again.
     let mut again = window_after(Theme::Light, Some(&project), |_| {});
-    again.get_by_label_contains("key has to be entered again");
+    again.get_by_label_contains("key must be entered again");
     open_routing(&mut again);
     assert!(again.get_by_role_and_label(Role::Button, "Use").accesskit_node().is_disabled());
 }

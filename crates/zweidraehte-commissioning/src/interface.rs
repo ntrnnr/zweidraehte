@@ -113,18 +113,18 @@ pub struct RefusedInterface {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum Refusal {
-    #[error("the project does not know it")]
+    #[error("it is not part of the project")]
     Unknown,
     /// It has the address of a project device and is not known to be it: the
     /// device was replaced, or never loaded, or this is another installation.
-    #[error("it has the address of `{device}`, but not a serial number the project knows it by")]
+    #[error("it has the address of `{device}`, but a different serial number")]
     OtherSerial { device: ProjectDeviceId },
     /// It is a project device, but not where the project has it.
-    #[error("it is `{device}`, but reports the address {reported} and not that of the project")]
+    #[error("it is `{device}`, but reports the address {reported}, which differs from the project")]
     OtherAddress { device: ProjectDeviceId, reported: IndividualAddress },
-    #[error("it takes only secure tunnels, and its credentials are missing: {0}")]
+    #[error("it requires secure tunnelling, but its credentials are missing: {0}")]
     Credentials(String),
-    #[error("it could not be connected to: {0}")]
+    #[error("the connection failed: {0}")]
     Connection(String),
 }
 
@@ -142,7 +142,7 @@ pub struct InterfaceRanking {
 pub enum InterfaceRankingError {
     #[error("the project has no device `{0}`")]
     UnknownDevice(ProjectDeviceId),
-    #[error("`{0}` is on no line yet")]
+    #[error("`{0}` is not assigned to a line yet")]
     NoLine(ProjectDeviceId),
 }
 

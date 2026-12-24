@@ -86,7 +86,7 @@ pub enum RenderError {
     NetConflict(NetId),
     #[error("the project has no net `{0}`")]
     UnknownNet(NetId),
-    #[error("an external sender uses net `{0}`; take it from there first")]
+    #[error("net `{0}` is still used by an external sender")]
     NetInUse(NetId),
     #[error("group address {0} is already in use")]
     GroupAddressInUse(GroupAddress),
@@ -100,7 +100,7 @@ pub enum RenderError {
     SpaceInItself(SpaceId),
     #[error("the project has no function `{0}`")]
     UnknownFunction(FunctionId),
-    #[error("`{0}` is no type of a function; the Master Data has them, such as `FT-1`")]
+    #[error("`{0}` is not a valid function type; the Master Data defines them, such as `FT-1`")]
     InvalidFunctionType(String),
     #[error("the project has no trade `{0}`")]
     UnknownTrade(TradeId),
@@ -138,13 +138,13 @@ pub enum RenderError {
     UnknownSegment { area: u8, line: u8, segment: u8 },
     #[error("the project already has {0}")]
     Duplicate(String),
-    #[error("{0} is not empty; move or delete what is in it first")]
+    #[error("{0} is not empty; its contents must be moved or deleted first")]
     NotEmpty(String),
     #[error("`{0}` is the coupler of its segment; delete the segment instead")]
     CouplerOfSegment(ProjectDeviceId),
     #[error("address {address} is not on the line of its device")]
     AddressOutsideLine { address: IndividualAddress },
-    #[error("`{0}` has additional addresses, which are of its line; delete those first")]
+    #[error("`{0}` has additional addresses on its line, which must be deleted first")]
     AdditionalAddresses(ProjectDeviceId),
     #[error("individual address {0} is already in use")]
     AddressInUse(IndividualAddress),

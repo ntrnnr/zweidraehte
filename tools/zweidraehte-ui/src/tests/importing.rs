@@ -74,9 +74,9 @@ fn a_file_is_imported_opened_and_reported() {
     harness.run();
     start(&mut harness);
 
-    wait_for(&mut harness, "school is imported");
+    wait_for(&mut harness, "Imported school");
     assert!(has_text(&harness, "Devices: 0 · Group addresses: 1"));
-    assert!(has_text(&harness, "Devices that are missing"));
+    assert!(has_text(&harness, "Devices that were not imported"));
     assert!(has_text(&harness, "P2PLinks (1)"));
 
     let target = file.path.with_file_name("school").join("school.knx");
@@ -85,7 +85,7 @@ fn a_file_is_imported_opened_and_reported() {
     assert!(source_of(&mut harness).contains("net class_room_light : 1.001"));
 
     press(&mut harness, "Close");
-    assert!(!has_text(&harness, "school is imported"));
+    assert!(!has_text(&harness, "Imported school"));
 }
 
 #[test]
@@ -97,8 +97,8 @@ fn a_protected_file_asks_for_its_password_and_a_taken_folder_for_another() {
     assert!(harness.query_by_label("Project password").is_none());
 
     start(&mut harness);
-    wait_for(&mut harness, "The file is protected.");
-    for (password, answer) in [("sesame", "The password is wrong."), ("open sesame", "school is imported")] {
+    wait_for(&mut harness, "This file is password-protected.");
+    for (password, answer) in [("sesame", "The password is wrong."), ("open sesame", "Imported school")] {
         let field = harness.get_by_role_and_label(Role::PasswordInput, "Project password");
         field.focus();
         harness.run();
@@ -114,5 +114,5 @@ fn a_protected_file_asks_for_its_password_and_a_taken_folder_for_another() {
     harness.state_mut().import(file.path.clone());
     harness.run();
     start(&mut harness);
-    wait_for(&mut harness, "There is a project in this folder already.");
+    wait_for(&mut harness, "This folder already contains a project.");
 }

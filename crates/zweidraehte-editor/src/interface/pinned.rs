@@ -56,11 +56,11 @@ pub struct PinnedInterface {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum PinnedError {
-    #[error("the interface {0} chosen for this project was not found; no other one is used in its place")]
+    #[error("the selected interface {0} was not found; it is not replaced by another one automatically")]
     Gone(String),
-    #[error("the interface {chosen} chosen for this project was not found; another one, {present}, has its IP address")]
+    #[error("the selected interface {chosen} was not found; a different interface, {present}, now uses its IP address")]
     Replaced { chosen: String, present: String },
-    #[error("there are several interfaces {0}, and none of them tells which one was chosen for this project")]
+    #[error("several interfaces of type {0} are connected, and the selected one cannot be identified")]
     Ambiguous(String),
 }
 
@@ -212,9 +212,9 @@ pub struct EnteredServer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ServerProblem {
-    #[error("the address is that of one computer, such as 192.168.1.10")]
+    #[error("a valid device IP address is required, such as 192.168.1.10")]
     Address,
-    #[error("the port is a number from 1 to 65535")]
+    #[error("the port must be a number from 1 to 65535")]
     Port,
 }
 

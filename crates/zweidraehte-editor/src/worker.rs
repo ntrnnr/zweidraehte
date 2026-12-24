@@ -676,7 +676,7 @@ impl Job {
         // As with an interface, the operation opens its own connection, with
         // the keys of its device. The device takes one at a time.
         let connect = async |target: &BusTarget| {
-            stage(tx, &format!("Connecting to {} itself", device.id));
+            stage(tx, &format!("Connecting directly to {}", device.id));
 
             let bus = KnxBus::connect(target).await.map_err(|error| error.to_string())?;
             let serial = bus.local_interface().and_then(|local| local.serial);

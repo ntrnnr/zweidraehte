@@ -83,7 +83,7 @@ fn a_project_says_what_it_is_and_what_is_to_be_done() {
     assert!(has_tree_item(&harness, "Villa"), "the root has the name that the project gives itself");
     enter_property(&mut harness, "Project number", "2026-7");
     enter_property(&mut harness, "Start", "2026-3-1");
-    choose(&mut harness, "Status of the work", "Tested");
+    choose(&mut harness, "Project status", "Tested");
     assert!(says(&mut harness, "start \"2026-03-01\""), "{}", source_of(&mut harness));
     assert!(says(&mut harness, "completion tested"));
 
@@ -96,14 +96,14 @@ fn a_project_says_what_it_is_and_what_is_to_be_done() {
     harness.get_by_label_contains("Add task").click();
     harness.run();
     name_it(&mut harness, "Order cables");
-    press(&mut harness, "Insert another row");
+    press(&mut harness, "Insert row");
     name_it(&mut harness, "Label the board");
     press(&mut harness, "Add");
     show_tab(&mut harness, "Tasks");
 
     click_row(&mut harness, "Order cables", Modifiers::NONE);
     tick(&mut harness, "Done");
-    enter_property(&mut harness, "About", "Kitchen");
+    enter_property(&mut harness, "Subject", "Kitchen");
     assert!(says(&mut harness, "todo done \"Order cables\" about \"Kitchen\""), "{}", source_of(&mut harness));
 
     // Without a text there would be nothing left of it.
@@ -146,7 +146,7 @@ fn a_function_is_added_linked_and_moved() {
     select(&mut harness, "Ceiling light");
     enter_property(&mut harness, "Group addresses", "1/0/1, 1/0/2");
     enter_property(&mut harness, "Group addresses", "1/0/1, 1/0/9");
-    assert!(has_text(&harness, "The project has no group address 1/0/9"));
+    assert!(has_text(&harness, "The project does not contain the group address 1/0/9"));
 
     click_row(&mut harness, "1/0/2 Hall light No role 1.001", Modifiers::NONE);
     choose(&mut harness, "Role", "state");
@@ -229,7 +229,7 @@ fn a_device_is_in_as_many_trades_as_look_after_it() {
 fn a_room_is_used_for_something_and_has_a_line_for_new_devices() {
     let (_project, mut harness) = house_with("space building", "space building");
     select(&mut harness, "Ground floor");
-    choose(&mut harness, "Used as", "Bathroom");
+    choose(&mut harness, "Usage", "Bathroom");
     choose(&mut harness, "Line for new devices", "1.2 garden (TP)");
     assert!(says(&mut harness, "usage \"tag:bathroom\""));
 
@@ -334,7 +334,7 @@ fn lines_and_groups_have_descriptions_too() {
     show_topology(&mut harness);
     select(&mut harness, "1.1 ground_floor");
     write_property(&mut harness, "Description", "Below the stairs");
-    choose(&mut harness, "Status of the work", "Accepted");
+    choose(&mut harness, "Project status", "Accepted");
     select(&mut harness, "1 house");
     write_property(&mut harness, "Description", "All of it");
     select(&mut harness, "1.1 ground_floor");

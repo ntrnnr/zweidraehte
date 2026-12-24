@@ -15,9 +15,9 @@ use quick_xml::events::{BytesStart, Event};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DocumentError {
-    #[error("the document is no XML: {0}")]
+    #[error("the document is not valid XML: {0}")]
     Xml(#[from] quick_xml::Error),
-    #[error("the document is no XML: {0}")]
+    #[error("the document is not valid XML: {0}")]
     Attribute(#[from] quick_xml::events::attributes::AttrError),
     #[error("the document ends too early")]
     Incomplete,

@@ -512,7 +512,7 @@ impl EtsCertificate {
 pub enum InstallationError {
     #[error("cannot read the project document")]
     Document(#[from] DocumentError),
-    #[error("{element}/{attribute} has the value {value:?}, which is none")]
+    #[error("{element}/{attribute} has the invalid value {value:?}")]
     Value { element: String, attribute: &'static str, value: String },
 }
 
@@ -1473,7 +1473,7 @@ mod tests {
         let mut installation = EtsInstallation { group_addresses: vec![address], ..Default::default() };
 
         let lost = write_installation("P-0001", &installation).expect_err("there is no range");
-        assert_eq!(lost.to_string(), "the group address 5 is in no range");
+        assert_eq!(lost.to_string(), "the group address 5 is not in any range");
 
         installation.ranges.push(EtsGroupRange { end: 2047, ..Default::default() });
         let (written, last) = write_installation("P-0001", &installation).expect("there is one now");

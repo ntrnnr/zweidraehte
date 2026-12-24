@@ -49,13 +49,13 @@ fn a_project_is_saved_exported_and_reported() {
     harness.run();
 
     press(&mut harness, "Export ETS project");
-    assert!(has_text(&harness, "The project is saved first."));
+    assert!(has_text(&harness, "The project is saved before the export."));
 
     // The first attempt has no key to read, and what was typed is still there
     // for the next one.
     type_into(&mut harness, "Converter key", "/nowhere");
     start(&mut harness);
-    wait_for(&mut harness, "The converter key cannot be used");
+    wait_for(&mut harness, "The converter key is not usable");
     assert!(!harness.state_mut().editor_mut().has_unsaved_edits());
 
     harness.get_by_role_and_label(Role::TextInput, "Converter key").focus();
@@ -63,13 +63,13 @@ fn a_project_is_saved_exported_and_reported() {
     harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
     type_into(&mut harness, "Converter key", CONVERTER_KEY);
     start(&mut harness);
-    wait_for(&mut harness, "is exported");
-    assert!(has_text(&harness, "ETS does not know inactive devices."));
+    wait_for(&mut harness, "Exported");
+    assert!(has_text(&harness, "Inactive devices, which ETS does not support"));
     assert!(project.path.with_extension("knxproj").is_file());
     press(&mut harness, "Close");
 
     // The key is remembered, and the file is not replaced without a word.
     press(&mut harness, "Export ETS project");
-    assert!(has_text(&harness, "It will be replaced."));
+    assert!(has_text(&harness, "will be replaced."));
     assert!(!harness.get_by_role_and_label(Role::Button, "Export").accesskit_node().is_disabled());
 }

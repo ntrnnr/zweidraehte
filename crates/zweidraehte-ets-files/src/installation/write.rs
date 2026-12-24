@@ -27,7 +27,7 @@ use crate::schema::KnxSchemaVersion;
 #[non_exhaustive]
 pub enum WriteError {
     /// The document has the group addresses inside of their ranges.
-    #[error("the group address {0} is in no range")]
+    #[error("the group address {0} is not in any range")]
     NoRange(u16),
 }
 

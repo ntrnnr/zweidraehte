@@ -2,7 +2,7 @@
 
 use super::*;
 
-const NOTICE: &str = "The keys of this project are missing. Restore its file";
+const NOTICE: &str = "The keys of this project are missing. The file";
 
 fn has_keys(project: &Project) -> bool {
     project.path.with_file_name("keys.toml").exists()

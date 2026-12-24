@@ -38,9 +38,9 @@ pub struct UsedProducts<'p> {
 #[non_exhaustive]
 pub enum ProjectExportError {
     /// The Master Data comes from the packages of the products.
-    #[error("the project has no device, and so no Master Data for its file")]
+    #[error("a project without devices has no Master Data and cannot be exported")]
     NoProducts,
-    #[error("the package of {product} does not have {path}")]
+    #[error("{path} is missing from the package of {product}")]
     Missing { product: String, path: String },
     #[error("cannot read {path}")]
     Document {

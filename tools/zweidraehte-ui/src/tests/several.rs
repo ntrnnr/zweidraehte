@@ -37,7 +37,7 @@ fn what_several_devices_have_in_common_is_changed_as_one_step() {
     for field in ["Name", "Address", "Serial number"] {
         assert!(harness.query_by_role_and_label(Role::TextInput, field).is_none(), "{field}");
     }
-    assert_eq!(value_of(&harness, "Room").as_deref(), Some("Different values"));
+    assert_eq!(value_of(&harness, "Room").as_deref(), Some("Multiple values"));
 
     // One is in the hall already, and that is not an edit.
     choose(&mut harness, "Room", "House / Ground floor / Hall");
@@ -150,7 +150,7 @@ fn data_secure_that_only_some_devices_use_keeps_its_tab() {
 
     select_rows(&mut harness, &DEVICES);
     show_section(&mut harness, "Security");
-    assert!(has_text(&harness, "Different values"));
+    assert!(has_text(&harness, "Multiple values"));
 }
 
 #[test]
@@ -161,20 +161,20 @@ fn a_data_type_has_to_fit_the_objects_of_every_group_address() {
 
     // Nothing is linked with the blind.
     select_rows(&mut harness, &["2/1/10 Blind 0", "1/0/1 Kitchen light 1.001 1 bit 2"]);
-    assert_eq!(value_of(&harness, "Data type").as_deref(), Some("Different values"));
+    assert_eq!(value_of(&harness, "Data type").as_deref(), Some("Multiple values"));
     harness.get_by_role_and_label(Role::ComboBox, "Data type").click();
     harness.run();
     name_it(&mut harness, "9.001");
-    harness.get_by_role_and_label(Role::ListBoxOption, "Use 9.001, which is not in the list").click();
+    harness.get_by_role_and_label(Role::ListBoxOption, "Use 9.001 (not in the list)").click();
     harness.run();
 
-    assert!(has_text(&harness, "1/0/1 Kitchen light: Object 0 of Actuator has another data type."));
+    assert!(has_text(&harness, "1/0/1 Kitchen light: Object 0 of Actuator has a different data type."));
     assert_eq!(source_of(&mut harness), before);
 }
 
 #[test]
 fn group_addresses_are_passed_on_by_themselves_or_with_their_group() {
-    const UNFILTERED: &str = "Always passed on by couplers";
+    const UNFILTERED: &str = "Always forwarded by couplers";
 
     let project = house(0);
     let mut harness = window(Theme::Light, Some(&project));

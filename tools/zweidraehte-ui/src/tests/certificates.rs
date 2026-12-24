@@ -83,7 +83,7 @@ fn labels_are_scanned_one_after_the_other_and_stored_together() {
     scan(&mut harness, &text(1));
     assert_eq!(harness.query_all_by_label(NAMES[1]).count(), 1, "one that is scanned twice is listed once");
     assert!(has_text(&harness, "1.1.9 Hall button"));
-    assert!(has_text(&harness, "No device yet"));
+    assert!(has_text(&harness, "No matching device"));
     assert_eq!(known(&mut harness), [[0; 6]; 0], "nothing is stored before the button is pressed");
 
     // What is no label stays in the field, and holds the button back.
@@ -111,7 +111,7 @@ fn a_label_that_differs_from_a_known_one_is_not_stored() {
     scan(&mut harness, &text(0));
     assert!(has_text(&harness, "Already in the project"));
     scan(&mut harness, &label(&SERIALS[0], &[9; 16]));
-    assert!(has_text(&harness, "Differs from the known certificate"));
+    assert!(has_text(&harness, "Differs from the stored certificate"));
 
     // Several from a table come at once.
     harness.event(Event::Paste(format!("{}\t{}", text(1), text(2))));
@@ -155,7 +155,7 @@ fn the_list_has_every_certificate_and_leads_to_its_device() {
     show_section(&mut harness, "Device certificates");
 
     // The one without a device can be taken away, and leads nowhere.
-    let without = format!("{} No device yet", NAMES[1]);
+    let without = format!("{} No matching device", NAMES[1]);
     double_click_row(&mut harness, &without);
     click_row(&mut harness, &without, Modifiers::NONE);
     show_section(&mut harness, "Security");
@@ -163,7 +163,7 @@ fn the_list_has_every_certificate_and_leads_to_its_device() {
     harness.get_all_by_role_and_label(Role::Button, "Delete").last().expect("the dialog has it").click();
     harness.run();
     assert_eq!(known(&mut harness), SERIALS[..1]);
-    assert!(!has_text(&harness, "No device yet"));
+    assert!(!has_text(&harness, "No matching device"));
 
     double_click_row(&mut harness, &format!("{} 1.1.9 Hall button", NAMES[0]));
     harness.run();

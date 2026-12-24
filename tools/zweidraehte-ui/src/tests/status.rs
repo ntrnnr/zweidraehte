@@ -156,7 +156,7 @@ fn an_edit_leaves_the_last_status_in_sight_until_there_is_another() {
     worker.send(StatusMessage::Done(Err("a key is missing".into()))).expect("the editor listens");
     harness.run();
     assert_eq!(outdated(&mut harness), None);
-    assert!(has_text(&harness, "Cannot be calculated: a key is missing"));
+    assert!(has_text(&harness, "Could not be determined: a key is missing"));
 }
 
 #[test]
