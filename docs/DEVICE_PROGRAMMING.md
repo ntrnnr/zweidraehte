@@ -219,11 +219,11 @@ project has no place for is listed after the import:
 | In the file | In the project |
 | --- | --- |
 | Values of parameters that others hide | `inactive param` |
-| Links, flags and texts of objects that the parameters hide | left out |
+| Links, flags and texts of objects that the parameters hide | `inactive object` |
 | Ranges other than the main and middle groups | left out, but not their addresses |
 | Device without an address of its own | the next free one |
 | Segment without a segment coupler | its devices are on the main segment |
-| KNX/IP passwords of a device without a tool key | left out; it is not commissioned securely |
+| KNX/IP passwords that a device does not use | in `keys.toml`, for when its services are secured |
 
 A value can also be for a parameter that nobody can edit. The tools of some
 manufacturers store such values, for example where the tiles of a display are.
@@ -270,7 +270,7 @@ What ETS has no place for is listed after the export:
 | Longest telegram that was set by hand | left out |
 | Acknowledge slots and slow resending of RF Multi | left out |
 | External senders | left out |
-| Links and settings of an object that the parameters hide | left out |
+| Links and settings of an object whose module is switched off | left out |
 | KNX/IP password that only its hash is known of | left out |
 
 ETS shows every device as one that is still to be loaded.
@@ -921,6 +921,18 @@ inactive param "M-00FA_A-0001_P-2" = 10
 Nothing is loaded of it, and it is not compared with the product. The editors
 write it when an edit hides a parameter with a value, and make it a `param` again
 when the parameter is shown.
+
+What is said of an object that the parameters hide is kept in the same way. It is
+known by its identifier, as a product can have several objects with one number:
+
+```knx
+inactive object "M-00FA_A-0001_O-9_R-2" { name "Ceiling" on kitchen flags { read false } }
+```
+
+Nothing is loaded of it, and its links do not count for the security of a net. It
+becomes an `object` again when an edit shows it. An edit that hides a linked
+object leaves it as `object`, so the device cannot be loaded before the link is
+gone or the object is back.
 
 `name` is an optional display label for a net. The identifier stays stable
 because it also identifies memberships, group keys, SIAT dependencies, and
@@ -1603,6 +1615,8 @@ product is loaded for them when the device is first shown.
 - An object that is linked although the parameters switched it off stays in the
   table with a warning sign. Remove its addresses, or switch it on again, before
   the device is programmed.
+- Flags and texts of an object without links stay with the project when the
+  object is switched off, and are back when the object is.
 - A value that was set for a parameter stays with the project when the parameter
   is hidden, and is back when the parameter is.
 - A parameter whose value is not the default has its name in the chosen colour.

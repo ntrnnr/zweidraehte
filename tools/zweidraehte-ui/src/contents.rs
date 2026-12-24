@@ -194,9 +194,8 @@ fn search_folders(session: &Session, view: View) -> Vec<Node<Item>> {
 }
 
 fn unlinked_nets(project: &AuthoredProject) -> impl Iterator<Item = &NetId> {
-    let objects = project.devices.values().flat_map(|device| device.objects.values());
-    let linked: BTreeSet<&NetId> =
-        objects.flat_map(|object| &object.memberships).map(|membership| &membership.net).collect();
+    let links = project.devices.values().flat_map(ProjectDevice::all_memberships);
+    let linked: BTreeSet<&NetId> = links.map(|membership| &membership.net).collect();
 
     project.nets.keys().filter(move |net| !linked.contains(net))
 }
@@ -828,8 +827,7 @@ fn net_tab(session: &Session, is_shown: impl Fn(&Net) -> bool) -> Tab {
     // Counted once for all nets: asking every device for every net would
     // take as many steps as there are nets times objects.
     let mut objects: BTreeMap<&NetId, u32> = BTreeMap::new();
-    let configurations = project.devices.values().flat_map(|device| device.objects.values());
-    for membership in configurations.flat_map(|object| &object.memberships) {
+    for membership in project.devices.values().flat_map(ProjectDevice::all_memberships) {
         *objects.entry(&membership.net).or_default() += 1;
     }
 
@@ -1067,24 +1065,28 @@ fn linked_devices_tab(session: &Session, net: &NetId) -> Tab {
     ];
 
     let links = project.devices.values().flat_map(|device| {
-        device.objects.values().flat_map(move |object| {
-            object
-                .memberships
-                .iter()
-                .filter(|membership| membership.net == *net)
-                .map(move |membership| (device, object, membership))
+        // A hidden object has no number that could be shown without its product.
+        let shown = device.objects.values().map(|object| (Some(object.com_object), &object.memberships));
+        let hidden = device.inactive_objects.values().map(|object| (None, &object.memberships));
+
+        shown.chain(hidden).flat_map(move |(number, memberships)| {
+            let of_net = memberships.iter().filter(|membership| membership.net == *net);
+            of_net.map(move |membership| (device, number, membership))
         })
     });
 
     let rows = links
-        .map(|(device, object, membership)| (device, object, membership, session.product_label(device)))
-        .map(|(device, object, membership, product)| Row {
-            key: Entry { item: Item::Device(device.id.clone()), object: Some(object.com_object) },
+        .map(|(device, number, membership)| (device, number, membership, session.product_label(device)))
+        .map(|(device, number, membership, product)| Row {
+            key: Entry { item: Item::Device(device.id.clone()), object: number },
             cells: vec![
                 Cell::icon(Some(icons::LINK)),
                 individual_address_cell(device.address),
                 Cell::text(name_or(&device.labels, device.id.as_str())),
-                Cell::numbered(object.com_object, object.com_object.to_string()),
+                match number {
+                    Some(number) => Cell::numbered(number, number.to_string()),
+                    None => Cell::text(texts().switched_off),
+                },
                 Cell::text(role_label(membership.role)),
                 Cell::text(place_of(project, device)),
                 Cell::text(product.map(|product| product.name.as_str()).unwrap_or_default()),

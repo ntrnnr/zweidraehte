@@ -61,6 +61,8 @@ const PRODUCT: &str = r#"<KNX CreatedBy="zweidraehte" ToolVersion="0.1.0" xmlns=
 </KNX>"#;
 
 pub(crate) const LEVEL: &str = "M-00FA_A-1_P-1_R-1";
+/// Shown while the level is 60.
+pub(crate) const OBJECT: &str = "M-00FA_A-1_O-0_R-1";
 /// Shown while the level is 70.
 pub(crate) const DELAY: &str = "M-00FA_A-1_P-2_R-2";
 

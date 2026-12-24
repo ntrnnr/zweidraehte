@@ -233,8 +233,8 @@ fn describe(note: &ExportNote) -> Described {
 
     let texts = texts();
     match note {
-        ExportNote::ObjectHidden { device, object } => {
-            (LOST, texts.export_hidden_object, format!("{device}, {object}"))
+        ExportNote::ObjectInactive { device, object } => {
+            (LOST, texts.export_inactive_object, format!("{device}, {object}"))
         }
         ExportNote::ValueInactive { device, parameter } => {
             (LOST, texts.export_inactive_value, format!("{device}, {parameter}"))

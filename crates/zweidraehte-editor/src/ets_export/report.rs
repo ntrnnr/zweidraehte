@@ -24,7 +24,7 @@ pub struct ExportReport {
 #[non_exhaustive]
 pub enum ExportNote {
     /// The parameters hide the object, so ETS would drop what is said of it.
-    ObjectHidden { device: ProjectDeviceId, object: u16 },
+    ObjectInactive { device: ProjectDeviceId, object: String },
     /// A kept value of a parameter whose module is switched off.
     ValueInactive { device: ProjectDeviceId, parameter: String },
     /// The project only has what the password was turned into.
@@ -56,8 +56,11 @@ pub enum ProjectSetting {
 impl fmt::Display for ExportNote {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ObjectHidden { device, object } => {
-                write!(formatter, "{device}: object {object} is hidden, so its links and settings are not written")
+            Self::ObjectInactive { device, object } => {
+                write!(
+                    formatter,
+                    "{device}: the links and settings of object {object} are not written, its module is switched off"
+                )
             }
             Self::ValueInactive { device, parameter } => {
                 write!(formatter, "{device}: the value of {parameter} is not written, its module is switched off")

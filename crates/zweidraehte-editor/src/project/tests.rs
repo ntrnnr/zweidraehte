@@ -11,7 +11,7 @@ use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use super::render::draft_net;
 use super::{ProjectEditor, SerialUpdates};
-use crate::fixture::{DELAY, LEVEL, PROJECT, bench, id, level, links, open, set_level};
+use crate::fixture::{DELAY, LEVEL, OBJECT, PROJECT, bench, id, level, links, open, set_level};
 use crate::ip::{IpSide, first_configuration, free_addresses};
 use crate::keys::EditableKey;
 use crate::product::ProductEditor;
@@ -425,7 +425,9 @@ fn the_texts_of_an_object_stay_while_it_is_hidden() {
     let unlink = |product: &mut ProductEditor| product.set_group_addresses(0, &[]);
     editor.edit_device(&id("button"), "Changed button", unlink).expect("the link can go");
     set_level(&mut editor, "button", 42).expect("level is in range");
-    assert_eq!(editor.project().devices["button"].objects[&0].texts, texts);
+    let button = &editor.project().devices["button"];
+    assert!(button.objects.is_empty(), "a load would refuse the object");
+    assert_eq!(button.inactive_objects[OBJECT].texts, texts);
 
     editor.close_device(&id("button"));
     open(&mut editor, "button");
@@ -435,6 +437,41 @@ fn the_texts_of_an_object_stay_while_it_is_hidden() {
     let label = "Renamed the object";
     editor.set_object_texts(&id("button"), label, 0, ObjectTexts::default()).expect("the project takes them");
     assert!(!editor.project().devices["button"].objects.contains_key(&0), "there is nothing left to say of it");
+}
+
+/// An import puts links of hidden objects there, which an edit does not.
+#[test]
+fn an_object_that_is_shown_again_has_its_links_and_flags() {
+    let (_directory, mut editor) = bench();
+    set_level(&mut editor, "button", 42).expect("level is in range");
+    let hidden = format!("inactive object \"{OBJECT}\" {{ on lights flags {{ read true }} }}");
+    let source = editor.project().source().to_owned();
+    let (before, after) = source.split_once("object 0 {").expect("the button has an object");
+    let (_, after) = after.split_once('}').expect("it ends");
+    editor.edit_project("Hid the object", |_| Ok(format!("{before}{hidden}{after}"))).expect("the project takes it");
+
+    let read = ObjectFlagOverrides { read: Some(true), ..Default::default() };
+    let state = |editor: &ProjectEditor| {
+        let button = &editor.project().devices["button"];
+        let flags = editor.device(&id("button")).expect("button is open").view().object_flag_overrides.get(&0).copied();
+        (button.objects.len(), button.inactive_objects.len(), links(editor, "button"), flags)
+    };
+    let (is_hidden, is_shown) = ((0, 1, String::new(), None), (1, 0, "1/0/1".to_owned(), Some(read)));
+    assert_eq!(state(&editor), is_hidden);
+
+    set_level(&mut editor, "button", 60).expect("level is in range");
+    assert_eq!(state(&editor), is_shown, "the open device follows the project");
+    editor.undo().expect("undo").expect("an edit");
+    assert_eq!(state(&editor), is_hidden);
+    editor.redo().expect("redo").expect("an edit");
+    assert_eq!(state(&editor), is_shown);
+
+    // Unlinked, it can be hidden without a trace of it in the next load.
+    let unlink = |product: &mut ProductEditor| product.set_group_addresses(0, &[]);
+    editor.edit_device(&id("button"), "Changed button", unlink).expect("the link can go");
+    set_level(&mut editor, "button", 42).expect("level is in range");
+    assert_eq!(state(&editor), is_hidden);
+    assert_eq!(editor.project().devices["button"].inactive_objects[OBJECT].flags, read);
 }
 
 #[test]

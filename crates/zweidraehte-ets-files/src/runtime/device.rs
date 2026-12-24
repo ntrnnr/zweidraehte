@@ -1048,6 +1048,47 @@ impl Device {
         objects
     }
 
+    /// The identifier and the number of every object that is shown. One of a
+    /// module instance is `instance::reference`. Several can have one number.
+    pub fn visible_object_ids(&self) -> Vec<(String, u16)> {
+        let root = self
+            .visible_com_object_refs()
+            .filter_map(|reference| Some((reference.id.clone(), self.get_com_object(&reference.ref_id)?.number)));
+        let modules = self.visible_module_com_objects().into_iter();
+        let modules =
+            modules.map(|object| (format!("{}::{}", object.module.instance_id, object.reference.id), object.number));
+
+        root.chain(modules).collect()
+    }
+
+    /// The same for every object of the product and of its module instances,
+    /// shown or not.
+    pub fn all_object_ids(&self) -> Vec<(String, u16)> {
+        let references = self.definition.com_object_ref_order.iter();
+        let root = references.filter_map(|id| {
+            let reference = self.definition.com_object_refs.get(id)?;
+            Some((id.clone(), self.get_com_object(&reference.ref_id)?.number))
+        });
+
+        let mut modules: Vec<_> = self.expanded_modules.values().collect();
+        modules.sort_by(|left, right| left.instance_id.cmp(&right.instance_id));
+        let modules = modules.into_iter().flat_map(|module| {
+            let definition = self.definition.module_defs.get(&module.module_def_id);
+            let section = definition.map(|definition| &definition.static_section);
+            let references = section.and_then(|section| section.com_object_refs.as_ref());
+
+            references.into_iter().flat_map(|references| &references.refs).filter_map(move |reference| {
+                let objects = &section?.com_objects.as_ref()?.objects;
+                let object = objects.iter().find(|object| object.id == reference.ref_id)?;
+                let number = module_object_number(module, definition?, object)?;
+
+                Some((format!("{}::{}", module.instance_id, reference.id), number))
+            })
+        });
+
+        root.chain(modules).collect()
+    }
+
     /// Whether any currently instantiated module declares this concrete
     /// object number, irrespective of dynamic visibility.
     pub(crate) fn module_com_object_exists(&self, number: u16) -> bool {

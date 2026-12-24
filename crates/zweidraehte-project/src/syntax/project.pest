@@ -60,7 +60,7 @@ project_installation_id_decl = { kw_project_installation_id ~ unsigned ~ "." ~ u
 multicast_latency_tolerance_decl = { kw_multicast_latency_tolerance ~ unsigned }
 sync_latency_fraction_decl = { kw_sync_latency_fraction ~ unsigned }
 device_decl = { kw_device ~ identifier ~ "{" ~ device_item* ~ "}" }
-device_item = _{ label_item | location_decl | device_trade_decl | installation_hints_decl | broken_decl | bus_interface_decl | product_decl | catalog_item_decl | active_decl | address_decl | routing_decl | ip_assignment_decl | ip_address_decl | subnet_mask_decl | default_gateway_decl | multicast_ttl_decl | friendly_name_decl | additional_address_decl | ip_routing_decl | ip_device_management_decl | ip_tunnelling_decl | ip_password_user_decl | ip_tunnelling_user_decl | serial_decl | max_apdu_decl | data_secure_decl | rf_retransmitter_decl | rf_slow_resender_decl | rf_ack_slots_decl | parameter_decl | inactive_parameter_decl | object_decl }
+device_item = _{ label_item | location_decl | device_trade_decl | installation_hints_decl | broken_decl | bus_interface_decl | product_decl | catalog_item_decl | active_decl | address_decl | routing_decl | ip_assignment_decl | ip_address_decl | subnet_mask_decl | default_gateway_decl | multicast_ttl_decl | friendly_name_decl | additional_address_decl | ip_routing_decl | ip_device_management_decl | ip_tunnelling_decl | ip_password_user_decl | ip_tunnelling_user_decl | serial_decl | max_apdu_decl | data_secure_decl | rf_retransmitter_decl | rf_slow_resender_decl | rf_ack_slots_decl | parameter_decl | inactive_parameter_decl | object_decl | inactive_object_decl }
 device_trade_decl = { kw_trade ~ identifier }
 installation_hints_decl = { kw_installation_hints ~ quoted_string }
 broken_decl = { kw_broken ~ identifier }
@@ -99,6 +99,7 @@ inactive_parameter_decl = { kw_inactive ~ kw_param ~ quoted_string ~ "=" ~ param
 parameter_value = _{ number | quoted_string }
 
 object_decl = { kw_object ~ unsigned ~ "{" ~ object_item* ~ "}" }
+inactive_object_decl = { kw_inactive ~ kw_object ~ quoted_string ~ "{" ~ object_item* ~ "}" }
 object_item = _{ name_decl | function_text_decl | description_decl | data_type_decl | primary_membership | additional_membership | flags_block }
 function_text_decl = { kw_function_text ~ quoted_string }
 data_type_decl = { kw_type ~ dpt }

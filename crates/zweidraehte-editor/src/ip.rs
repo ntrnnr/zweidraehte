@@ -22,6 +22,9 @@ pub const FRIENDLY_NAME_LENGTH: usize = 30;
 /// here.
 const MULTICAST_TTL: u8 = 16;
 
+/// The user that manages the device.
+pub(crate) const MANAGEMENT: NonZeroU8 = NonZeroU8::MIN;
+
 /// What a product lets the tool configure of a device's KNX/IP side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -160,6 +163,24 @@ pub fn tunnel_address(
         None => Some(own),
         Some(index) => additional.get(index).copied(),
     }
+}
+
+/// The user whose password opens the connection `number` of a device.
+///
+/// ETS numbers the tunnels from 1, and the project the addresses they have. The
+/// first address is the device's own, which is a tunnel only where the device
+/// takes no others (`is_on_own`). Where the project does not secure the tunnel,
+/// it is the user that [`assign_users`] would give it. `None` where that one has
+/// another tunnel already.
+pub(crate) fn tunnel_user(ip: Option<&IpDeviceConfiguration>, number: u8, is_on_own: bool) -> Option<NonZeroU8> {
+    let users = ip.and_then(|ip| ip.security.as_ref()).map_or(&[][..], |security| &security.tunnelling_users);
+    let bound = users.iter().find(|user| user.address_index + u8::from(is_on_own) == number);
+    if let Some(user) = bound {
+        return Some(user.user_id);
+    }
+
+    let next = NonZeroU8::new(number)?.checked_add(1)?;
+    (!users.iter().any(|user| user.user_id == next)).then_some(next)
 }
 
 /// Give every tunnel of `next` a user with a password where tunnelling is

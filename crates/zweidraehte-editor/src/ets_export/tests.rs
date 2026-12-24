@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use zweidraehte_ets_files::archive::{KnxprojArchive, RawArchive};
+use zweidraehte_ets_files::installation::Secret;
 use zweidraehte_ets_files::signing::verify_directory_signature;
 
 use super::*;
@@ -144,12 +145,12 @@ fn a_password_protects_the_project() {
 }
 
 #[test]
-fn what_ets_has_no_place_for_is_reported() {
+fn a_hidden_object_keeps_its_links_in_ets() {
     let (directory, original) = file();
     let project = import(&original, None, &directory, "project");
     let exported = directory.path().join("exported.knxproj");
 
-    // A level of 0 hides both objects of the second page.
+    // A level of 0 hides the objects of the second page.
     let source = std::fs::read_to_string(&project).expect("the project is there");
     let changed = source.replacen("::", "\u{0}", 1);
     let level = changed.lines().find(|line| line.contains('\u{0}')).expect("a page has a level");
@@ -160,8 +161,35 @@ fn what_ets_has_no_place_for_is_reported() {
 
     let report = export_ets_project(&project, &exported, None, &converter_key()).expect("the project can be exported");
     let button = ProjectDeviceId::new("kuechentaster").expect("literal is an identifier");
-    assert_eq!(report.notes, [11, 61].map(|object| ExportNote::ObjectHidden { device: button.clone(), object }));
-    assert_eq!(report.links, 0);
+    // The status is in a module that the page now has none of, and ETS has no
+    // name for it. The project keeps it.
+    let status = ExportNote::ObjectInactive { device: button.clone(), object: "61".into() };
+    assert_eq!((report.notes, report.links), (vec![status], 0));
+
+    let again = ProjectStore::open(import(&exported, None, &directory, "again")).expect("the project opens");
+    let button = &again.authored().devices[&button];
+    let links: Vec<_> = button.inactive_objects.values().map(|object| object.memberships.len()).collect();
+    assert_eq!((button.objects.len(), links), (0, vec![1, 2]));
+}
+
+/// A device that is not commissioned securely has passwords all the same.
+#[test]
+fn passwords_that_are_not_in_use_come_back() {
+    let (directory, original) = file();
+    let project = import(&original, None, &directory, "project");
+    let exported = directory.path().join("exported.knxproj");
+    export_ets_project(&project, &exported, None, &converter_key()).expect("the project can be exported");
+
+    let project = read(&exported, None);
+    let devices = &project.installations[0].areas[0].lines[0].segments[0].devices;
+    let open = devices.iter().find(|device| device.address == Some(9)).expect("it is at 1.0.9");
+    assert!(open.tool_key.is_none());
+    assert!(open.are_passwords_loaded, "ETS would load them again");
+    let spelled = |secret: &Option<Secret>| secret.as_ref().map(|secret| secret.expose().to_owned());
+    assert_eq!(spelled(&open.authentication_code).as_deref(), Some("unused"));
+    assert_eq!(spelled(&open.management_password).as_deref(), Some("unused"));
+    let tunnels: Vec<_> = open.interfaces.iter().map(|tunnel| (tunnel.number, spelled(&tunnel.password))).collect();
+    assert_eq!(tunnels, [(2, Some("spare tunnel".to_owned()))]);
 }
 
 #[test]

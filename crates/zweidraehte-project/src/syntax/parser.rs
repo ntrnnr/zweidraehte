@@ -19,12 +19,12 @@ use super::{AuthoredArea, AuthoredLabel, AuthoredLine, AuthoredProject, Authored
 use crate::model::{
     AttributeKeyword, AttributeSpans, AuthoredGroupRange, BusInterface, Completion, CouplerRoutingPolicy,
     DataSecureMode, DeclarationSpans, DeviceDetails, DomainAddress, ExternalSender, Function, FunctionId,
-    FunctionPoint, GroupAddressStyle, GroupRange, InformationSpans, IpAssignment, IpDeviceConfiguration,
-    IpLineConfiguration, IpSecurityIntent, IpServiceSecurity, IpTunnellingUserBinding, Labels, Medium, MembershipRole,
-    Net, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectMembership, ObjectPriority, ObjectTexts, ParamValue,
-    ParameterAssignment, ProductReference, ProjectDevice, ProjectDeviceId, ProjectDeviceRf, ProjectInformation,
-    ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId, SourceSpan, Space, SpaceDetails, SpaceId,
-    SpaceKind, Task, Trade, TradeId,
+    FunctionPoint, GroupAddressStyle, GroupRange, InactiveObject, InformationSpans, IpAssignment,
+    IpDeviceConfiguration, IpLineConfiguration, IpSecurityIntent, IpServiceSecurity, IpTunnellingUserBinding, Labels,
+    Medium, MembershipRole, Net, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectMembership, ObjectPriority,
+    ObjectTexts, ParamValue, ParameterAssignment, ProductReference, ProjectDevice, ProjectDeviceId, ProjectDeviceRf,
+    ProjectInformation, ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId, SourceSpan, Space,
+    SpaceDetails, SpaceId, SpaceKind, Task, Trade, TradeId,
 };
 
 #[derive(Parser)]
@@ -1092,6 +1092,7 @@ fn parse_device(
     let mut parameters = Vec::new();
     let mut inactive_parameters = Vec::new();
     let mut objects = BTreeMap::new();
+    let mut inactive_objects = BTreeMap::new();
     let mut body = Attributes::default();
     let mut details = DeviceDetails::default();
     let mut trade_spans = Vec::new();
@@ -1411,6 +1412,13 @@ fn parse_device(
                     return Err(error_at(source, object.span, format!("duplicate object {}", object.com_object)));
                 }
             }
+            Rule::inactive_object_decl => {
+                let (id, object) = parse_inactive_object(item, source)?;
+                let object_span = object.span;
+                if inactive_objects.insert(id.clone(), object).is_some() {
+                    return Err(error_at(source, object_span, format!("duplicate inactive object {id:?}")));
+                }
+            }
             rule => unreachable!("grammar yielded unexpected device rule {rule:?}"),
         }
     }
@@ -1567,6 +1575,7 @@ fn parse_device(
         parameters,
         inactive_parameters,
         objects,
+        inactive_objects,
         span: device_span,
     })
 }
@@ -1625,11 +1634,30 @@ fn parse_object(pair: Pair<'_, Rule>, source: &str) -> Result<ProjectObjectConfi
     let number = fields.next().expect("grammar supplies object number");
     let com_object = u16::try_from(parse_u64(&number, source)?)
         .map_err(|_| error_at(source, span(&number), "communication object number exceeds 65535"))?;
+
+    Ok(parse_object_body(fields, object_span, source)?.shown_as(com_object))
+}
+
+/// An object that the parameters hide, with its identifier.
+fn parse_inactive_object(pair: Pair<'_, Rule>, source: &str) -> Result<(String, InactiveObject), ParseError> {
+    let object_span = span(&pair);
+    let mut fields = meaningful(pair);
+    let id = unquote(fields.next().expect("grammar supplies object ID"), source)?;
+
+    Ok((id, parse_object_body(fields, object_span, source)?))
+}
+
+/// What is said of an object between its braces.
+fn parse_object_body<'p>(
+    items: impl Iterator<Item = Pair<'p, Rule>>,
+    object_span: SourceSpan,
+    source: &str,
+) -> Result<InactiveObject, ParseError> {
     let mut memberships = Vec::new();
     let mut flags = ObjectFlagOverrides::default();
     let mut saw_flags = false;
     let mut body = Attributes::default();
-    for item in fields {
+    for item in items {
         match item.as_rule() {
             Rule::primary_membership | Rule::additional_membership => {
                 let role = if item.as_rule() == Rule::primary_membership {
@@ -1660,7 +1688,7 @@ fn parse_object(pair: Pair<'_, Rule>, source: &str) -> Result<ProjectObjectConfi
         dpt: body.dpt,
     };
 
-    Ok(ProjectObjectConfiguration { com_object, texts, memberships, flags, span: object_span })
+    Ok(InactiveObject { texts, memberships, flags, span: object_span })
 }
 
 fn parse_flags(pair: Pair<'_, Rule>, source: &str) -> Result<ObjectFlagOverrides, ParseError> {
@@ -2179,6 +2207,28 @@ external_sender visualisation {
             .replace("catalog_item \"M-00FA_H-1_P-1_CI-1\"", "catalog_item \"M-00FA_H-1_P-1_CI-\\\"1\"");
         let project = AuthoredProject::parse(source).expect("extended lexical forms parse");
         assert_eq!(project.devices["button"].parameters[0].value, ParamValue::Float(-1.5));
+    }
+
+    #[test]
+    fn settings_can_wait_for_their_object() {
+        let id = "M-00FA_A-0001_O-9_R-2";
+        let waiting = |net: &str| {
+            let object = format!("inactive object \"{id}\" {{ name \"Later\" on {net} flags {{ read true }} }}");
+            PROJECT.replace("param \"M-00FA_A-0001_P-1\" = 3", &format!("param \"M-00FA_A-0001_P-1\" = 3 {object}"))
+        };
+        let project = AuthoredProject::parse(PROJECT).expect("the project parses");
+        let net = project.nets.keys().next().expect("the project has a net").as_str();
+
+        let project = AuthoredProject::parse(waiting(net)).expect("the project parses");
+        let device = &project.devices["button"];
+        let object = &device.inactive_objects[id];
+        assert_eq!((object.texts.name.as_deref(), object.flags.read), (Some("Later"), Some(true)));
+        assert_eq!(object.memberships[0].net.as_str(), net);
+        assert!(device.objects.values().all(|object| object.texts.name.is_none()), "nothing is loaded of it");
+
+        let elsewhere = AuthoredProject::parse(waiting("nowhere")).expect("the project parses");
+        let error = elsewhere.validate_download().expect_err("there is no such net");
+        assert!(error.diagnostics().iter().any(|problem| problem.message.contains("unknown net `nowhere`")));
     }
 
     #[test]

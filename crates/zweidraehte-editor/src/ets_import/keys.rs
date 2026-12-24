@@ -8,13 +8,13 @@ use std::collections::BTreeMap;
 
 use zweidraehte_ets_files::installation::Secret;
 use zweidraehte_project::{
-    IpServiceSecurity, KeyEpoch, KeyId, KeyKind, KeyOrigin, KeyScope, KeyStoreError, ProjectDeviceDraft, ProjectDraft,
-    ProjectStore, encode_fdsk_label,
+    KeyEpoch, KeyId, KeyKind, KeyOrigin, KeyScope, KeyStoreError, ProjectDeviceDraft, ProjectDraft, ProjectStore,
+    encode_fdsk_label,
 };
 
 use super::report::ImportNote;
 use super::{Import, Placed, devices_mut, lines};
-use crate::ip::ip_side;
+use crate::ip::{MANAGEMENT, ip_side, tunnel_user};
 use crate::{Error, Result};
 
 const ORIGIN: KeyOrigin = KeyOrigin::Imported;
@@ -91,13 +91,12 @@ impl Import<'_> {
     }
 }
 
-/// The passwords of the services that are secured, each with its place in the
-/// key store.
+/// The passwords of the KNX/IP services, each with its place in the key store.
+///
+/// A device can have some although it does not use them: nothing is secured, or
+/// it is not commissioned securely. They are kept for the time when it is.
 fn passwords<'s>(device: &ProjectDeviceDraft, placed: &Placed<'s>) -> Vec<(KeyId, &'s Secret)> {
     let source = placed.source;
-    let Some(ip) = &device.ip else { return Vec::new() };
-    let Some(security) = ip.security.as_ref().filter(|_| !ip.password_users.is_empty()) else { return Vec::new() };
-
     let interface = || device.id.as_str().to_owned();
     let user =
         |user_id| KeyId { scope: KeyScope::IpUser { interface: interface(), user_id }, kind: KeyKind::IpPasswordHash };
@@ -107,21 +106,16 @@ fn passwords<'s>(device: &ProjectDeviceDraft, placed: &Placed<'s>) -> Vec<(KeyId
         let scope = KeyScope::IpInterface(interface());
         passwords.push((KeyId { scope, kind: KeyKind::DeviceAuthenticationCode }, code));
     }
-    if let (Some(password), Some(management)) = (&source.management_password, ip.password_users.first()) {
-        passwords.push((user(*management), password));
+    if let Some(password) = &source.management_password {
+        passwords.push((user(MANAGEMENT), password));
     }
-    if security.tunnelling == IpServiceSecurity::Secure {
-        // The file numbers the tunnels from 1, and the project the addresses
-        // they have. The first address is the device's own, which is a tunnel
-        // only where the device takes no others.
-        let is_on_own =
-            ip_side(placed.product.product(), placed.medium).is_none_or(|side| side.additional_addresses == 0);
-        for binding in &security.tunnelling_users {
-            let number = binding.address_index + u8::from(is_on_own);
-            let tunnel = source.interfaces.iter().find(|interface| interface.number == number);
-            if let Some(password) = tunnel.and_then(|tunnel| tunnel.password.as_ref()) {
-                passwords.push((user(binding.user_id), password));
-            }
+
+    let is_on_own = ip_side(placed.product.product(), placed.medium).is_none_or(|side| side.additional_addresses == 0);
+    for interface in &source.interfaces {
+        if let Some(password) = &interface.password
+            && let Some(id) = tunnel_user(device.ip.as_ref(), interface.number, is_on_own)
+        {
+            passwords.push((user(id), password));
         }
     }
 

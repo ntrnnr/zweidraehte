@@ -15,7 +15,7 @@ use zweidraehte_ets_files::runtime::configuration::{
     ConfigurationError, EffectiveComObject, EffectiveValueSource, ObjectSetting, ProductConfiguration,
     effective_com_objects,
 };
-use zweidraehte_ets_files::runtime::model::ParameterValue;
+use zweidraehte_ets_files::runtime::model::{GroupAddressBinding, ParameterValue};
 use zweidraehte_ets_files::schema::master_data::MaskVersion;
 use zweidraehte_ets_files::schema::{RfReception, RfTransmission};
 use zweidraehte_ets_files::{Device, MasterData};
@@ -134,6 +134,9 @@ fn without_shown(mut hidden: BTreeMap<String, ParameterValue>, device: &Device) 
 /// One product being edited.
 pub struct ProductEditor {
     view: ProductView,
+    /// The identifier of the object that has, or had last, each number. An
+    /// object that was shown once is still known by it when it is hidden.
+    object_ids: BTreeMap<u16, String>,
     selected: Arc<SelectedProduct>,
     revision: u64,
     com_objects_stale: bool,
@@ -162,6 +165,7 @@ impl ProductEditor {
                 data_secure: settings.data_secure,
                 rf: settings.rf,
             },
+            object_ids: BTreeMap::new(),
             selected,
             revision: 0,
             com_objects_stale: true,
@@ -229,6 +233,38 @@ impl ProductEditor {
         self.view.data_secure = followed.settings.data_secure;
         self.view.rf = followed.settings.rf;
         self.changed();
+    }
+
+    /// Take the links and flags that the project has now. An edit of the
+    /// parameters can bring back an object that has some, and hide another.
+    pub(crate) fn take_objects(&mut self, settings: DeviceSettings) {
+        let linked = |device: &Device| -> BTreeMap<u16, Vec<GroupAddress>> {
+            let addresses = |bindings: &[GroupAddressBinding]| bindings.iter().map(|it| it.group_address).collect();
+            device.all_bindings().map(|(number, bindings)| (number, addresses(bindings))).collect()
+        };
+        let before = linked(&self.view.device);
+        if before == settings.links && self.view.object_flag_overrides == settings.flags {
+            return;
+        }
+
+        for number in before.into_keys() {
+            self.view.device.clear_group_addresses(number);
+        }
+        for (number, addresses) in settings.links {
+            for address in addresses {
+                self.view.device.assign_group_address(number, address);
+            }
+        }
+        self.view.object_flag_overrides = settings.flags;
+        self.changed();
+    }
+
+    /// The identifier of the object with `number` that is shown, or was last.
+    /// The first one with the number where none was since the device is open.
+    pub(crate) fn object_id(&self, number: u16) -> Option<String> {
+        let first = || self.view.device.all_object_ids().into_iter().find(|(_, it)| *it == number);
+
+        self.object_ids.get(&number).cloned().or_else(|| Some(first()?.0))
     }
 
     /// Show the product in `next`, or in its default language where it is
@@ -531,6 +567,9 @@ impl ProductEditor {
         self.revision += 1;
         self.view.visible_param_count = self.view.device.visible_param_refs().count();
         self.view.visible_obj_count = effective_com_objects(&self.view.device, &ProductConfiguration::default()).len();
+        // Of several with one number, the first one stands for them.
+        let shown = self.view.device.visible_object_ids();
+        self.object_ids.extend(shown.into_iter().rev().map(|(id, number)| (number, id)));
         self.com_objects_stale = true;
         self.memory_stale = true;
     }

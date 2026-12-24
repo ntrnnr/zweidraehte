@@ -26,9 +26,7 @@ pub(super) struct Settings {
     pub parameters: Vec<ParameterAssignment>,
     /// Values of parameters that the others hide.
     pub inactive_parameters: Vec<ParameterAssignment>,
-    pub objects: BTreeMap<u16, ObjectSettings>,
-    /// Objects that are not shown, by their references in the file.
-    pub hidden_objects: Vec<(String, Vec<String>)>,
+    pub objects: Objects,
 }
 
 #[derive(Debug, Default)]
@@ -38,6 +36,16 @@ pub(super) struct ObjectSettings {
     pub links: Vec<String>,
     pub texts: ObjectTexts,
     pub flags: ObjectFlagOverrides,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Objects {
+    pub shown: BTreeMap<u16, ObjectSettings>,
+    /// Those that the parameters hide, by their identifiers in the project.
+    pub hidden: BTreeMap<String, ObjectSettings>,
+    /// Those in a module instance that the device does not have, by their
+    /// references in the file, with their links.
+    pub unknown: Vec<(String, Vec<String>)>,
 }
 
 /// The settings that `source` has for a device of `product`.
@@ -58,9 +66,9 @@ pub(super) fn settings(
     };
     let parameters = parameters(product, &device, &mut skip);
     let inactive_parameters = storable(hidden, &mut skip);
-    let (objects, hidden_objects) = objects(&device, source);
+    let objects = objects(&device, source);
 
-    Settings { parameters, inactive_parameters, objects, hidden_objects }
+    Settings { parameters, inactive_parameters, objects }
 }
 
 // ================================================================================
@@ -202,24 +210,10 @@ fn storable(
 // Communication objects
 // ================================================================================
 
-type HiddenObjects = Vec<(String, Vec<String>)>;
-
-fn objects(device: &Device, source: &EtsDevice) -> (BTreeMap<u16, ObjectSettings>, HiddenObjects) {
+fn objects(device: &Device, source: &EtsDevice) -> Objects {
     let instances = Instances::new(device, &source.modules);
-
-    // The number of every object that is shown, by its name in the project.
-    let mut numbers = BTreeMap::new();
-    for reference in device.visible_com_object_refs() {
-        if let Some(object) = device.get_com_object(&reference.ref_id) {
-            numbers.insert(reference.id.clone(), object.number);
-        }
-    }
-    for object in device.visible_module_com_objects() {
-        numbers.insert(format!("{}::{}", object.module.instance_id, object.reference.id), object.number);
-    }
-
-    let mut objects: BTreeMap<u16, ObjectSettings> = BTreeMap::new();
-    let mut hidden = Vec::new();
+    let numbers: BTreeMap<_, _> = device.visible_object_ids().into_iter().collect();
+    let mut objects = Objects::default();
     for object in &source.objects {
         let (flags, texts) = (flags(object), texts(object));
         if object.links.is_empty() && flags == ObjectFlagOverrides::default() && texts == ObjectTexts::default() {
@@ -232,18 +226,20 @@ fn objects(device: &Device, source: &EtsDevice) -> (BTreeMap<u16, ObjectSettings
             None => Some(format!("{}_{reference}", device.program().id)),
         };
 
-        match name.and_then(|name| numbers.get(&name)) {
-            Some(number) => {
-                let settings = objects.entry(*number).or_default();
-                settings.links.extend(object.links.iter().cloned());
-                settings.flags = flags;
-                settings.texts = texts;
-            }
-            None => hidden.push((object.reference.clone(), object.links.clone())),
-        }
+        let Some(name) = name else {
+            objects.unknown.push((object.reference.clone(), object.links.clone()));
+            continue;
+        };
+        let settings = match numbers.get(&name) {
+            Some(number) => objects.shown.entry(*number).or_default(),
+            None => objects.hidden.entry(name).or_default(),
+        };
+        settings.links.extend(object.links.iter().cloned());
+        settings.flags = flags;
+        settings.texts = texts;
     }
 
-    (objects, hidden)
+    objects
 }
 
 fn texts(object: &EtsObject) -> ObjectTexts {

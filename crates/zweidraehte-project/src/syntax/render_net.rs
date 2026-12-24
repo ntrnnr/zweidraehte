@@ -13,8 +13,8 @@ use super::render::{DraftNet, RenderError, appended, policy_name, render_ack_slo
 use super::render_topology::{apply, insert_before_declaration, removals};
 use crate::model::AttributeKeyword;
 use crate::{
-    GroupRange, MembershipRole, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectTexts, ProjectDeviceId,
-    ProjectObjectConfiguration, SourceSpan,
+    GroupRange, InactiveObject, MembershipRole, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectTexts,
+    ProjectDeviceId, SourceSpan,
 };
 
 impl AuthoredProject {
@@ -148,7 +148,7 @@ impl AuthoredProject {
         let (mut declarations, mut replacements) = (Vec::new(), Vec::new());
 
         if let Some(object) = device.objects.get(&object) {
-            unlink(object, nets, &mut declarations, &mut replacements);
+            unlink(&object.clone().into(), nets, &mut declarations, &mut replacements);
         }
         replacements.extend(removals(&self.source, declarations));
 
@@ -174,8 +174,13 @@ impl AuthoredProject {
             declarations.extend([net.address_decl_span, net.span]);
         }
 
-        for object in self.devices.values().flat_map(|device| device.objects.values()) {
-            unlink(object, nets, &mut declarations, &mut replacements);
+        for device in self.devices.values() {
+            for object in device.objects.values() {
+                unlink(&object.clone().into(), nets, &mut declarations, &mut replacements);
+            }
+            for object in device.inactive_objects.values() {
+                unlink(object, nets, &mut declarations, &mut replacements);
+            }
         }
         for function in self.functions.values() {
             let points = function.points.iter().zip(&function.point_spans);
@@ -219,7 +224,7 @@ impl AuthoredProject {
 
 /// Collect what goes and what changes when `object` leaves `nets`.
 fn unlink(
-    object: &ProjectObjectConfiguration,
+    object: &InactiveObject,
     nets: &BTreeSet<NetId>,
     declarations: &mut Vec<SourceSpan>,
     replacements: &mut Vec<(SourceSpan, String)>,
@@ -507,6 +512,21 @@ area 1 house {
         assert_eq!(objects[&1].memberships[0].role, MembershipRole::Primary);
         assert_eq!(objects[&1].memberships[1].role, MembershipRole::Additional);
         assert_eq!(objects[&3].flags.read, Some(true));
+    }
+
+    #[test]
+    fn a_hidden_object_loses_its_link_with_the_net() {
+        let hidden = |links: &str| {
+            let object = format!("            inactive object \"O-9_R-1\" {{ name \"Later\"{links} }}\n");
+            LINKED.replace("            object 3 {", &format!("{object}            object 3 {{"))
+        };
+        let project = parsed(hidden(" on hall"));
+        assert_eq!(project.devices["switch"].all_memberships().count(), 6);
+
+        let project = parsed(project.render_net_remove(&ids(["hall"])).expect("the net is there"));
+        let object = &project.devices["switch"].inactive_objects["O-9_R-1"];
+        assert_eq!((object.memberships.len(), object.texts.name.as_deref()), (0, Some("Later")));
+        assert!(!project.source().contains("hall"), "nothing names the net any more");
     }
 
     #[test]

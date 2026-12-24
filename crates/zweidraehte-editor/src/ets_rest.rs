@@ -49,6 +49,10 @@ pub(crate) struct DeviceRemains {
     /// of the project only knows of its own loads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_tool_key_loaded: bool,
+    /// The same for its KNX/IP passwords, which a device can have without a tool
+    /// key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub are_passwords_loaded: bool,
     /// The data of its plug-in, as XML.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rest: Option<String>,
@@ -168,7 +172,12 @@ mod tests {
         assert_eq!(EtsRemains::load(&project).expect("nothing is no error"), None);
 
         let mut remains = EtsRemains::new(Some(0x193));
-        let device = DeviceRemains { id: "DI-7".into(), is_tool_key_loaded: true, rest: Some("<A B=\"1\" />".into()) };
+        let device = DeviceRemains {
+            id: "DI-7".into(),
+            is_tool_key_loaded: true,
+            are_passwords_loaded: true,
+            rest: Some("<A B=\"1\" />".into()),
+        };
         remains.devices.insert("lamp".into(), device);
         remains.files.insert("UserFiles/Plan 1.pdf".into(), vec![1, 2, 255]);
         remains.save(&project).expect("saves");

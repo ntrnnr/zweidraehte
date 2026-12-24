@@ -41,11 +41,11 @@ pub enum ImportNote {
     AdditionalAddressesSkipped { device: ProjectDeviceId, addresses: Vec<IndividualAddress> },
     /// The file has a value for a parameter that cannot be kept.
     ParameterSkipped { device: ProjectDeviceId, parameter: String, value: String, reason: ParameterProblem },
-    /// Links, flags or texts of an object that the parameters hide, or that the
-    /// product does not have.
+    /// Links, flags or texts of an object in a module instance that the device
+    /// does not have now.
     ObjectSkipped { device: ProjectDeviceId, object: String, links: Vec<GroupAddress> },
     /// The link names a group address that the file does not have.
-    UnknownGroupAddress { device: ProjectDeviceId, object: u16 },
+    UnknownGroupAddress { device: ProjectDeviceId, object: String },
     /// The data type is no pair of a main and a sub type.
     DataTypeSkipped { address: GroupAddress, data_type: String },
     /// A range that is neither a main nor a middle group.
@@ -92,12 +92,6 @@ pub enum IpProblem {
     NoIpSide,
     /// The fixed address is incomplete. The device asks DHCP.
     IncompleteAddress,
-    /// The file has passwords for its services, but the product does not have
-    /// KNX IP Secure.
-    NotSecurable,
-    /// The file has passwords for its services, but no tool key: it is not
-    /// commissioned securely, and so does not use them.
-    NotCommissionedSecurely,
 }
 
 impl fmt::Display for ImportNote {
@@ -124,10 +118,17 @@ impl fmt::Display for ImportNote {
                 }
             }
             Self::ObjectSkipped { device, object, links } if links.is_empty() => {
-                write!(formatter, "{device}: the flags and texts of the hidden object {object} are not taken over")
+                write!(
+                    formatter,
+                    "{device}: the flags and texts of object {object} are not taken over, its module is switched off"
+                )
             }
             Self::ObjectSkipped { device, object, links } => {
-                write!(formatter, "{device}: the hidden object {object} is not linked with {}", list(links))
+                write!(
+                    formatter,
+                    "{device}: object {object} is not linked with {}, its module is switched off",
+                    list(links)
+                )
             }
             Self::UnknownGroupAddress { device, object } => {
                 write!(formatter, "{device}: object {object} is linked with a group address that is not in the file")
@@ -154,10 +155,6 @@ impl fmt::Display for ImportNote {
                 let reason = match reason {
                     IpProblem::NoIpSide => "the KNX/IP settings are not taken over, its product does not take any",
                     IpProblem::IncompleteAddress => "the fixed IP address is incomplete, so DHCP is used",
-                    IpProblem::NotSecurable => "the KNX/IP passwords are not taken over, its product does not use any",
-                    IpProblem::NotCommissionedSecurely => {
-                        "the KNX/IP passwords are not taken over, it is not commissioned securely"
-                    }
                 };
                 write!(formatter, "{device}: {reason}")
             }

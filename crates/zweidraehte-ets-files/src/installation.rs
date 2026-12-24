@@ -176,6 +176,9 @@ pub struct EtsDevice {
     /// The tool key that the device was last given. Without it, ETS takes a
     /// device for one that still has its factory key.
     pub loaded_tool_key: Option<Secret>,
+    /// The device was given the code and the password above, whether or not it
+    /// has a tool key now.
+    pub are_passwords_loaded: bool,
     /// The number of the last secured telegram that was sent to the device.
     pub sequence_number: Option<u64>,
     /// What the plug-in of its product stored with it.
@@ -890,6 +893,14 @@ fn read_device(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> 
         device.authentication_code = security.take_secret("DeviceAuthenticationCode");
         device.management_password = security.take_secret("DeviceManagementPassword");
         device.loaded_tool_key = security.take_secret("LoadedToolKey");
+        let [code, password, loaded_code, loaded_password] = [
+            "DeviceAuthenticationCodeHash",
+            "DeviceManagementPasswordHash",
+            "LoadedDeviceAuthenticationCodeHash",
+            "LoadedDeviceManagementPasswordHash",
+        ]
+        .map(|attribute| security.take(attribute));
+        device.are_passwords_loaded = loaded_password.is_some() && (loaded_code, loaded_password) == (code, password);
         device.sequence_number = security.take_number("SequenceNumber")?;
         security.count_rest(not_read);
     }

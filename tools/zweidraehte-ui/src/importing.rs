@@ -218,7 +218,7 @@ fn describe(note: &ImportNote) -> Described {
         ImportNote::DeviceUnassigned { device } => (LOST, texts.import_unassigned, device.clone()),
         ImportNote::ObjectSkipped { device, object, links } if !links.is_empty() => {
             let links = list(links.iter().map(ToString::to_string).collect());
-            (LOST, texts.import_hidden_link, format!("{device}, {object}: {links}"))
+            (LOST, texts.import_inactive_link, format!("{device}, {object}: {links}"))
         }
         ImportNote::UnknownGroupAddress { device, object } => {
             (LOST, texts.import_unknown_address, format!("{device}, {object}"))
@@ -253,14 +253,12 @@ fn describe(note: &ImportNote) -> Described {
             let text = match reason {
                 IpProblem::NoIpSide => texts.import_no_ip_side,
                 IpProblem::IncompleteAddress => texts.import_ip_incomplete,
-                IpProblem::NotSecurable => texts.import_not_securable,
-                IpProblem::NotCommissionedSecurely => texts.import_not_secured,
             };
             (CHANGED, text, device.to_string())
         }
 
         ImportNote::ObjectSkipped { device, object, .. } => {
-            (MINOR, texts.import_hidden_flags, format!("{device}, {object}"))
+            (LOST, texts.import_inactive_object, format!("{device}, {object}"))
         }
         ImportNote::OtherInstallation { name } => (MINOR, texts.import_installation, name.clone()),
         ImportNote::NotRead { what, count } => (MINOR, texts.import_not_read, format!("{what} ({count})")),

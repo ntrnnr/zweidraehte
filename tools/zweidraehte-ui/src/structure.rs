@@ -386,8 +386,12 @@ fn links_of(project: &AuthoredProject, item: &Item) -> usize {
         _ => false,
     };
 
-    let objects = project.devices.values().flat_map(|device| device.objects.values());
-    objects.flat_map(|object| &object.memberships).filter(|membership| is_gone(&membership.net)).count()
+    project
+        .devices
+        .values()
+        .flat_map(ProjectDevice::all_memberships)
+        .filter(|membership| is_gone(&membership.net))
+        .count()
 }
 
 /// Delete `items` as one step, or none of them. Returns what was done.

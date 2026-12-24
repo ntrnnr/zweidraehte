@@ -232,8 +232,9 @@ impl Writer<'_> {
             .secret("LoadedToolKey", source.loaded_tool_key.as_ref())
             .maybe("SequenceNumber", source.sequence_number);
         // A device that was loaded with its tool key got its passwords with it.
+        let are_loaded = source.are_passwords_loaded || source.loaded_tool_key.is_some();
         let loaded = |password: &Option<Secret>| {
-            password.as_ref().and_then(|password| password.derived.clone()).filter(|_| source.loaded_tool_key.is_some())
+            password.as_ref().and_then(|password| password.derived.clone()).filter(|_| are_loaded)
         };
         let security = security
             .maybe("LoadedDeviceAuthenticationCodeHash", loaded(&source.authentication_code))

@@ -265,6 +265,7 @@ mod tests {
             rf: Default::default(),
             parameters: Vec::new(),
             inactive_parameters: Vec::new(),
+            inactive_objects: Default::default(),
             objects: Default::default(),
             nets: Default::default(),
         }
@@ -462,6 +463,8 @@ mod tests {
             flags: Default::default(),
             span: SourceSpan { start: 0, end: 0 },
         });
+        let hidden = "M-00FA_A-1_O-1_R-2".to_owned();
+        button.inactive_objects.insert(hidden.clone(), button.objects[&1].clone().into());
         let line = LineDraft { number: 1, name: "main".into(), medium: Medium::Tp1, domain: None, ip: None };
 
         let draft = ProjectDraft {
@@ -517,6 +520,7 @@ mod tests {
         let read = &project.devices[&button.id];
         assert_eq!((&read.labels, &read.details), (&button.labels, &button.details));
         assert_eq!(read.objects[&1].texts, texts);
+        assert_eq!(read.inactive_objects[&hidden].texts, texts);
 
         // Off the net, the object still has its texts to say.
         assert!(project.validate_download().is_ok());

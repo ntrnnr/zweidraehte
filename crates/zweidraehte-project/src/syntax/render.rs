@@ -14,7 +14,7 @@ use super::render_net::{added_nets, net_declaration};
 use super::render_topology::apply;
 use super::{AuthoredLine, AuthoredProject};
 use crate::{
-    CouplerRoutingPolicy, DataSecureMode, DeviceDetails, DomainAddress, FunctionId, IpAssignment,
+    CouplerRoutingPolicy, DataSecureMode, DeviceDetails, DomainAddress, FunctionId, InactiveObject, IpAssignment,
     IpDeviceConfiguration, IpLineConfiguration, IpServiceSecurity, Labels, Medium, MembershipRole, NetId,
     NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority, ObjectTexts, ParamValue, ParameterAssignment,
     ProductReference, ProjectDeviceId, ProjectDeviceRf, ProjectObjectConfiguration, SpaceId, TradeId,
@@ -66,6 +66,7 @@ pub struct ProjectDeviceDraft {
     pub parameters: Vec<ParameterAssignment>,
     pub inactive_parameters: Vec<ParameterAssignment>,
     pub objects: BTreeMap<u16, ProjectObjectConfiguration>,
+    pub inactive_objects: BTreeMap<String, InactiveObject>,
     pub nets: BTreeMap<NetId, DraftNet>,
 }
 
@@ -844,8 +845,15 @@ pub(super) fn render_declaration(draft: &ProjectDeviceDraft, prefix: &str, keywo
             .expect("String writes cannot fail");
     }
 
-    for object in draft.objects.values() {
-        writeln!(output, "\n{nested}object {} {{", object.com_object).expect("String writes cannot fail");
+    let shown = draft
+        .objects
+        .values()
+        .map(|object| (format!("object {}", object.com_object), InactiveObject::from(object.clone())));
+    let hidden =
+        draft.inactive_objects.iter().map(|(id, object)| (format!("inactive object {}", quote(id)), object.clone()));
+
+    for (heading, object) in shown.chain(hidden) {
+        writeln!(output, "\n{nested}{heading} {{").expect("String writes cannot fail");
 
         for declaration in Written::object(&object.texts).declarations() {
             writeln!(output, "{nested}    {declaration}").expect("String writes cannot fail");
@@ -1012,6 +1020,7 @@ pub(super) mod tests {
             rf: ProjectDeviceRf::default(),
             parameters: Vec::new(),
             inactive_parameters: Vec::new(),
+            inactive_objects: BTreeMap::new(),
             objects: BTreeMap::from([(0, ProjectObjectConfiguration {
                 texts: ObjectTexts::default(),
                 com_object: 0,

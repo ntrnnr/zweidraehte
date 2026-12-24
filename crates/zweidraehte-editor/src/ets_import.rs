@@ -36,11 +36,11 @@ use zweidraehte_ets_files::schema::CouplerCapability;
 use zweidraehte_project::{
     AreaDraft, AuthoredProject, BusInterface, Completion, CouplerRoutingPolicy, DataSecureMode, DeviceDetails,
     DomainAddress, DraftNet, FunctionDraft, FunctionId, FunctionPoint, GroupAddressStyle, GroupRange, GroupRangeDraft,
-    IpAssignment, IpLineConfiguration, IpServiceSecurity, Labels, LineDraft, LineTreeDraft, Medium, MembershipRole,
-    NetId, NetSecurityPolicy, ObjectMembership, ProductReference, ProjectDeviceDraft, ProjectDeviceId, ProjectDeviceRf,
-    ProjectDraft, ProjectInformation, ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId,
-    ProjectStore, SegmentDraft, SegmentRef, SegmentTreeDraft, SpaceDetails, SpaceDraft, SpaceId, SpaceKind,
-    SpaceTreeDraft, Task, TradeDraft, TradeId, TradeTreeDraft, render_project,
+    InactiveObject, IpAssignment, IpLineConfiguration, IpServiceSecurity, Labels, LineDraft, LineTreeDraft, Medium,
+    MembershipRole, NetId, NetSecurityPolicy, ObjectMembership, ProductReference, ProjectDeviceDraft, ProjectDeviceId,
+    ProjectDeviceRf, ProjectDraft, ProjectInformation, ProjectInstallationId, ProjectPackageId, ProjectStore,
+    SegmentDraft, SegmentRef, SegmentTreeDraft, SpaceDetails, SpaceDraft, SpaceId, SpaceKind, SpaceTreeDraft, Task,
+    TradeDraft, TradeId, TradeTreeDraft, render_project,
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
@@ -203,6 +203,7 @@ impl<'s> Import<'s> {
                 let device = DeviceRemains {
                     id: source.id.clone(),
                     is_tool_key_loaded: source.tool_key.is_some() && source.loaded_tool_key == source.tool_key,
+                    are_passwords_loaded: source.are_passwords_loaded,
                     rest: (!source.rest.is_empty()).then(|| source.rest.to_xml()),
                 };
                 (id.as_str().to_owned(), device)
@@ -629,8 +630,18 @@ impl<'s> Import<'s> {
             self.note(ImportNote::AddressChosen { device: id.clone(), address });
         }
         let settings = product::settings(&product, &id, source, &mut self.report.notes);
-        let objects = self.objects(&id, settings.objects);
-        for (object, links) in settings.hidden_objects {
+        let mut objects = BTreeMap::new();
+        for (number, settings) in settings.objects.shown {
+            let object = self.object(&id, &number.to_string(), settings);
+            self.report.links += object.memberships.len();
+            objects.insert(number, object.shown_as(number));
+        }
+        let mut inactive_objects = BTreeMap::new();
+        for (object, settings) in settings.objects.hidden {
+            let settings = self.object(&id, &object, settings);
+            inactive_objects.insert(object, settings);
+        }
+        for (object, links) in settings.objects.unknown {
             let links = links.iter().filter_map(|link| Some(self.nets.get(link)?.1)).collect();
             self.note(ImportNote::ObjectSkipped { device: id.clone(), object, links });
         }
@@ -659,6 +670,7 @@ impl<'s> Import<'s> {
             parameters: settings.parameters,
             inactive_parameters: settings.inactive_parameters,
             objects,
+            inactive_objects,
             details: DeviceDetails {
                 installation_hints: source.installation_hints.clone(),
                 is_broken: source.is_broken,
@@ -725,41 +737,32 @@ impl<'s> Import<'s> {
         Ok(address)
     }
 
-    fn objects(
-        &mut self,
-        id: &ProjectDeviceId,
-        settings: BTreeMap<u16, product::ObjectSettings>,
-    ) -> BTreeMap<u16, ProjectObjectConfiguration> {
-        let mut objects = BTreeMap::new();
-
-        for (number, settings) in settings {
-            let mut nets: Vec<&NetId> = Vec::new();
-            for link in &settings.links {
-                match self.nets.get(link) {
-                    Some((net, _)) if !nets.contains(&net) => nets.push(net),
-                    Some(_) => {}
-                    None => {
-                        self.report.notes.push(ImportNote::UnknownGroupAddress { device: id.clone(), object: number })
-                    }
+    /// What the project says of the object `name` of the device `id`.
+    fn object(&mut self, id: &ProjectDeviceId, name: &str, settings: product::ObjectSettings) -> InactiveObject {
+        let mut nets: Vec<&NetId> = Vec::new();
+        for link in &settings.links {
+            match self.nets.get(link) {
+                Some((net, _)) if !nets.contains(&net) => nets.push(net),
+                Some(_) => {}
+                None => {
+                    let note = ImportNote::UnknownGroupAddress { device: id.clone(), object: name.to_owned() };
+                    self.report.notes.push(note);
                 }
             }
-            self.report.links += nets.len();
-
-            let memberships = nets.into_iter().enumerate().map(|(index, net)| ObjectMembership {
-                net: net.clone(),
-                role: if index == 0 { MembershipRole::Primary } else { MembershipRole::Additional },
-                span: NO_SPAN,
-            });
-            objects.insert(number, ProjectObjectConfiguration {
-                com_object: number,
-                texts: settings.texts,
-                memberships: memberships.collect(),
-                flags: settings.flags,
-                span: NO_SPAN,
-            });
         }
 
-        objects
+        let memberships = nets.into_iter().enumerate().map(|(index, net)| ObjectMembership {
+            net: net.clone(),
+            role: if index == 0 { MembershipRole::Primary } else { MembershipRole::Additional },
+            span: NO_SPAN,
+        });
+
+        InactiveObject {
+            texts: settings.texts,
+            memberships: memberships.collect(),
+            flags: settings.flags,
+            span: NO_SPAN,
+        }
     }
 
     // ================================================================================
@@ -797,7 +800,7 @@ impl<'s> Import<'s> {
 
             let ip = source.ip.as_ref().filter(|ip| ip.is_fixed);
             let Some(side) = side else {
-                if ip.is_some() || is_secured || has_secured_tunnels {
+                if ip.is_some() {
                     notes.push(note(IpProblem::NoIpSide));
                 }
                 continue;
@@ -827,14 +830,9 @@ impl<'s> Import<'s> {
                     security.tunnelling = IpServiceSecurity::Secure;
                 }
             } else {
-                if is_secured || has_secured_tunnels {
-                    let reason =
-                        if side.is_secure { IpProblem::NotCommissionedSecurely } else { IpProblem::NotSecurable };
-                    notes.push(note(reason));
-                }
-
                 // Without a tool key the device is not commissioned securely.
-                // Settings that say so would have to be written with a key.
+                // Settings that say so would have to be written with a key. Its
+                // passwords wait in the key store.
                 next.security = None;
             }
             assign_users(device.address, &first, &mut next, &side);

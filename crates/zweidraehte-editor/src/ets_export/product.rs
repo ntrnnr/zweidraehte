@@ -8,7 +8,7 @@ use zweidraehte_ets_files::installation::{EtsModule, EtsObject, EtsParameter, Et
 use zweidraehte_ets_files::runtime::configuration::ProductDptReferences;
 use zweidraehte_ets_files::runtime::model::ExpandedModule;
 use zweidraehte_ets_files::schema::{ModuleArg, ParameterTypeDef};
-use zweidraehte_project::{ObjectPriority, ParamValue, ParameterAssignment, ProjectObjectConfiguration};
+use zweidraehte_project::{InactiveObject, ObjectPriority, ParamValue, ParameterAssignment};
 
 use crate::project::assignment;
 
@@ -161,23 +161,25 @@ pub(super) fn parameter(device: &Device, modules: &Modules, source: &ParameterAs
 pub(super) fn object_references(device: &Device, modules: &Modules) -> BTreeMap<u16, String> {
     let mut references = BTreeMap::new();
 
-    for reference in device.visible_com_object_refs() {
-        if let Some(object) = device.get_com_object(&reference.ref_id) {
-            references.entry(object.number).or_insert_with(|| local(device, &reference.id).to_owned());
-        }
-    }
-    for object in device.visible_module_com_objects() {
-        let id = format!("{}::{}", object.module.instance_id, object.reference.id);
+    for (id, number) in device.visible_object_ids() {
         if let Some(reference) = modules.reference(device, &id) {
-            references.entry(object.number).or_insert(reference);
+            references.entry(number).or_insert(reference);
         }
     }
 
     references
 }
 
+/// The reference of the object with `number`, which is not shown. Where several
+/// have one number, the first one stands for them.
+pub(super) fn hidden_reference(device: &Device, modules: &Modules, number: u16) -> Option<String> {
+    let (id, _) = device.all_object_ids().into_iter().find(|(_, it)| *it == number)?;
+
+    modules.reference(device, &id)
+}
+
 /// `links` has the identifiers of the group addresses, the sending one first.
-pub(super) fn object(reference: String, source: &ProjectObjectConfiguration, links: Vec<String>) -> EtsObject {
+pub(super) fn object(reference: String, source: &InactiveObject, links: Vec<String>) -> EtsObject {
     let mut object = EtsObject::default();
     let (texts, flags) = (&source.texts, &source.flags);
 

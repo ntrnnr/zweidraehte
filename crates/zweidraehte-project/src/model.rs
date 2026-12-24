@@ -861,6 +861,37 @@ pub struct ProjectObjectConfiguration {
     pub span: SourceSpan,
 }
 
+/// What a project says of an object that the parameters of its device hide. It
+/// is kept for the time when the object is shown again, and nothing is loaded
+/// of it.
+///
+/// The product can have several objects with one number, of which the parameters
+/// show one. So a hidden object is known by its identifier in the product.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InactiveObject {
+    pub texts: ObjectTexts,
+    pub memberships: Vec<ObjectMembership>,
+    pub flags: ObjectFlagOverrides,
+    pub span: SourceSpan,
+}
+
+impl InactiveObject {
+    /// The same for the object as it is shown, with its `number`.
+    pub fn shown_as(self, number: u16) -> ProjectObjectConfiguration {
+        let Self { texts, memberships, flags, span } = self;
+
+        ProjectObjectConfiguration { com_object: number, texts, memberships, flags, span }
+    }
+}
+
+impl From<ProjectObjectConfiguration> for InactiveObject {
+    fn from(object: ProjectObjectConfiguration) -> Self {
+        let ProjectObjectConfiguration { com_object: _, texts, memberships, flags, span } = object;
+
+        Self { texts, memberships, flags, span }
+    }
+}
+
 /// What a project calls an object, where that is not what its product calls
 /// it. None of it reaches the device.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -998,7 +1029,19 @@ pub struct ProjectDevice {
     /// when the parameter is shown again, and nothing is loaded of them.
     pub inactive_parameters: Vec<ParameterAssignment>,
     pub objects: BTreeMap<u16, ProjectObjectConfiguration>,
+    /// Objects that the parameters hide, by their identifiers in the product.
+    pub inactive_objects: BTreeMap<String, InactiveObject>,
     pub span: SourceSpan,
+}
+
+impl ProjectDevice {
+    /// Every link that the project has for the device, those of hidden objects
+    /// as well. Only the ones in [`Self::objects`] are loaded.
+    pub fn all_memberships(&self) -> impl Iterator<Item = &ObjectMembership> {
+        let shown = self.objects.values().flat_map(|object| &object.memberships);
+
+        shown.chain(self.inactive_objects.values().flat_map(|object| &object.memberships))
+    }
 }
 
 /// What a project keeps of a device for its reader, besides its labels.

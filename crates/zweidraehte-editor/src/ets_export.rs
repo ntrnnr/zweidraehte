@@ -21,6 +21,7 @@
 //! the project as it is now.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU8;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -39,14 +40,15 @@ use zweidraehte_ets_files::runtime::{ProductConfiguration, apply_configuration};
 use zweidraehte_ets_files::signing::{ConverterKey, unsignable_character};
 use zweidraehte_project::{
     AuthoredProject, BuildingSpace, Completion, CouplerRoutingPolicy, DomainAddress, FunctionId, GroupRange,
-    IpAssignment, IpLineConfiguration, IpServiceSecurity, KeyId, KeyKind, KeyMaterialSource, KeyScope, KeyStoreError,
-    Labels, LoadedKeyRecord, Medium, NetId, NetSecurityPolicy, ProductReference, ProjectDevice, ProjectDeviceId,
-    ProjectStore, SecretBytes, TopologyLine, TradeTree, parse_access_key, parse_fdsk, parse_key16,
+    InactiveObject, IpAssignment, IpLineConfiguration, IpServiceSecurity, KeyId, KeyKind, KeyMaterialSource, KeyOrigin,
+    KeyScope, KeyStoreError, Labels, LoadedKeyRecord, Medium, NetId, NetSecurityPolicy, ProductReference,
+    ProjectDevice, ProjectDeviceId, ProjectStore, SecretBytes, TopologyLine, TradeTree, parse_access_key, parse_fdsk,
+    parse_key16,
 };
 use zweidraehte_proto::address::GroupAddress;
 
 use crate::ets_rest::{DeviceRemains, EtsRemains};
-use crate::ip::ip_side;
+use crate::ip::{MANAGEMENT, ip_side, tunnel_user};
 use crate::keyring::write_private;
 use crate::{Error, Result};
 
@@ -85,7 +87,7 @@ pub fn export_ets_project(
         EtsRemains::new(lines.next().map(|line| line.project_installation_id.project()))
     });
 
-    let mut export = Export::new(&store, &packages, &index, remains);
+    let mut export = Export::new(&store, &packages, &index, remains)?;
     let installation = export.installation()?;
     let information = export.information()?;
     let Export { leaves, devices, mut remains, mut report, .. } = export;
@@ -142,6 +144,8 @@ struct Export<'p> {
     nets: BTreeMap<&'p NetId, String>,
     lines: BTreeMap<(u8, u8), String>,
     devices: BTreeMap<String, DeviceRemains>,
+    /// The users of each device whose password the project has.
+    password_users: BTreeMap<String, Vec<NonZeroU8>>,
     report: ExportReport,
 }
 
@@ -151,7 +155,15 @@ impl<'p> Export<'p> {
         packages: &'p PackageStore,
         index: &'p PackageCatalogIndex,
         remains: EtsRemains,
-    ) -> Self {
+    ) -> Result<Self> {
+        let mut password_users: BTreeMap<String, Vec<NonZeroU8>> = BTreeMap::new();
+        let keys = store.keys().map(|keys| keys.list()).transpose()?;
+        for key in keys.unwrap_or_default() {
+            if let KeyScope::IpUser { interface, user_id } = key.id.scope {
+                password_users.entry(interface).or_default().push(user_id);
+            }
+        }
+
         let project = store.authored();
 
         // The file has the addresses in their order.
@@ -174,7 +186,7 @@ impl<'p> Export<'p> {
         });
         let devices = devices.collect();
 
-        Self {
+        Ok(Self {
             project,
             store,
             packages,
@@ -185,8 +197,9 @@ impl<'p> Export<'p> {
             nets,
             lines,
             devices,
+            password_users,
             report: ExportReport::default(),
-        }
+        })
     }
 
     fn note_setting(&mut self, owner: impl ToString, setting: ProjectSetting) {
@@ -522,7 +535,7 @@ impl<'p> Export<'p> {
         let mut result = EtsDevice::default();
         let remains = self.devices[source.id.as_str()].clone();
         let was_in_ets = self.remains.devices.contains_key(source.id.as_str());
-        result.id = remains.id;
+        result.id.clone_from(&remains.id);
         if let Some(rest) = &remains.rest {
             result.rest = EtsRest::parse(rest)?;
         }
@@ -551,7 +564,7 @@ impl<'p> Export<'p> {
             let is_on_own = side.is_none_or(|side| side.additional_addresses == 0);
             self.interfaces(source, program, is_on_own, &mut result)?;
         }
-        self.credentials(source, remains.is_tool_key_loaded, &mut result)?;
+        self.credentials(source, &remains, &mut result)?;
 
         if let Some(ip) = &source.ip {
             let mut config = EtsIpConfig::default();
@@ -620,20 +633,36 @@ impl<'p> Export<'p> {
         let implied = implied.iter().filter_map(|parameter| product::parameter(device, &modules, parameter));
         result.parameters.extend(implied.filter(|parameter| !written.contains(&parameter.reference)));
 
+        // ETS keeps what is said of an object while the parameters hide it.
+        let mut hidden = Vec::new();
         let references = product::object_references(device, &modules);
         for (number, object) in &source.objects {
+            let object = InactiveObject::from(object.clone());
             let Some(reference) = references.get(number) else {
-                self.report.notes.push(ExportNote::ObjectHidden { device: source.id.clone(), object: *number });
+                hidden.push((product::hidden_reference(device, &modules, *number), number.to_string(), object));
                 continue;
             };
-            let links: Vec<_> =
-                object.memberships.iter().map(|membership| self.nets[&membership.net].clone()).collect();
-            self.report.links += links.len();
-            result.objects.push(product::object(reference.clone(), object, links));
+            self.report.links += object.memberships.len();
+            result.objects.push(product::object(reference.clone(), &object, self.links(&object)));
+        }
+
+        for (id, object) in &source.inactive_objects {
+            hidden.push((modules.reference(device, id), id.clone(), object.clone()));
+        }
+        for (reference, name, object) in hidden {
+            match reference {
+                Some(reference) => result.objects.push(product::object(reference, &object, self.links(&object))),
+                None => self.report.notes.push(ExportNote::ObjectInactive { device: source.id.clone(), object: name }),
+            }
         }
         result.modules = modules.into_ets();
 
         Ok(())
+    }
+
+    /// The identifiers of the group addresses of `object`.
+    fn links(&self, object: &InactiveObject) -> Vec<String> {
+        object.memberships.iter().map(|membership| self.nets[&membership.net].clone()).collect()
     }
 
     // ================================================================================
@@ -656,13 +685,14 @@ impl<'p> Export<'p> {
             interface.links = declared.nets.iter().map(|net| self.nets[net].clone()).collect();
         }
 
-        let security = source.ip.as_ref().and_then(|ip| ip.security.as_ref());
-        for user in security.iter().flat_map(|security| &security.tunnelling_users) {
-            let password = self.password(source, KeyScope::IpUser {
-                interface: source.id.as_str().to_owned(),
-                user_id: user.user_id,
-            })?;
-            interfaces.entry(user.address_index + u8::from(is_on_own)).or_default().password = password;
+        for user_id in self.password_users.get(source.id.as_str()).cloned().unwrap_or_default() {
+            // There is a tunnel for every user but the one that manages.
+            let is_of_user = |number: &u8| tunnel_user(source.ip.as_ref(), *number, is_on_own) == Some(user_id);
+            let Some(number) = (1..=u8::MAX).find(is_of_user).filter(|_| user_id != MANAGEMENT) else { continue };
+
+            let password =
+                self.password(source, KeyScope::IpUser { interface: source.id.as_str().to_owned(), user_id })?;
+            interfaces.entry(number).or_default().password = password;
         }
 
         result.interfaces.extend(interfaces.into_iter().map(|(number, mut interface)| {
@@ -674,21 +704,18 @@ impl<'p> Export<'p> {
         Ok(())
     }
 
-    /// The keys of a device that is commissioned securely. ETS takes one with
-    /// a tool key for such a device, so another one goes without what the store
-    /// still has for it.
-    fn credentials(&mut self, source: &ProjectDevice, was_loaded: bool, result: &mut EtsDevice) -> Result<()> {
-        let ip = source.ip.as_ref().and_then(|ip| Some((ip, ip.security.as_ref()?)));
-        if let Some((ip, _)) = ip
-            && let Some(management) = ip.password_users.first()
-        {
-            let interface = || source.id.as_str().to_owned();
-            result.authentication_code = self.password(source, KeyScope::IpInterface(interface()))?;
-            result.management_password =
-                self.password(source, KeyScope::IpUser { interface: interface(), user_id: *management })?;
-        }
+    /// The keys and passwords of a device. ETS takes one with a tool key for a
+    /// device that is commissioned securely, so another one goes without the
+    /// tool key that the store still has for it.
+    fn credentials(&mut self, source: &ProjectDevice, remains: &DeviceRemains, result: &mut EtsDevice) -> Result<()> {
+        let interface = || source.id.as_str().to_owned();
+        result.authentication_code = self.password(source, KeyScope::IpInterface(interface()))?;
+        result.management_password =
+            self.password(source, KeyScope::IpUser { interface: interface(), user_id: MANAGEMENT })?;
+        result.are_passwords_loaded = remains.are_passwords_loaded && self.has_passwords_of_import(source)?;
 
-        if !source.data_secure.is_enabled() && ip.is_none() {
+        let is_ip_secured = source.ip.as_ref().is_some_and(|ip| ip.security.is_some());
+        if !source.data_secure.is_enabled() && !is_ip_secured {
             return Ok(());
         }
         let Some(keys) = self.store.keys() else { return Ok(()) };
@@ -701,7 +728,7 @@ impl<'p> Export<'p> {
         let is_loaded = match loaded {
             Some(LoadedKeyRecord::Key { fingerprint }) => fingerprint == record.metadata.fingerprint,
             Some(LoadedKeyRecord::None) => false,
-            Some(LoadedKeyRecord::Unknown) | None => was_loaded,
+            Some(LoadedKeyRecord::Unknown) | None => remains.is_tool_key_loaded,
         };
         if is_loaded {
             result.loaded_tool_key = Some(key.clone());
@@ -712,6 +739,25 @@ impl<'p> Export<'p> {
         result.tool_key = Some(key);
 
         Ok(())
+    }
+
+    /// Whether the code and the management password are still the ones that came
+    /// with the import, and nothing was loaded since.
+    fn has_passwords_of_import(&self, device: &ProjectDevice) -> Result<bool> {
+        let was_loaded_here = self.store.state().is_some_and(|state| state.programming(device.id.as_str()).is_some());
+        let Some(keys) = self.store.keys().filter(|_| !was_loaded_here) else { return Ok(false) };
+
+        let interface = || device.id.as_str().to_owned();
+        let code = KeyId { scope: KeyScope::IpInterface(interface()), kind: KeyKind::DeviceAuthenticationCode };
+        let user = KeyScope::IpUser { interface: interface(), user_id: MANAGEMENT };
+        let password = KeyId { scope: user, kind: KeyKind::IpPasswordHash };
+        for id in [code, password] {
+            if keys.read(&id, None)?.is_some_and(|record| record.metadata.origin != KeyOrigin::Imported) {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
     }
 
     /// The password in `scope` as it is typed. ETS makes the key from it, and

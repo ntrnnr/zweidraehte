@@ -1,6 +1,6 @@
 //! An open device as the project's source writes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zweidraehte_ets_files::runtime::configuration::{
     ProductConfiguration, ProductDptReferences, configuration_from_device, effective_com_objects,
@@ -13,7 +13,7 @@ use zweidraehte_project::{
 };
 
 use super::ProjectEditor;
-use crate::product::ProductView;
+use crate::product::{ProductEditor, ProductView};
 use crate::{Error, Result};
 
 /// The renderer writes new text for a draft and reads no spans of it.
@@ -57,6 +57,7 @@ pub(crate) fn draft_device(project: &AuthoredProject, device: &ProjectDevice) ->
         parameters: device.parameters.clone(),
         inactive_parameters: device.inactive_parameters.clone(),
         objects: device.objects.clone(),
+        inactive_objects: device.inactive_objects.clone(),
         details: device.details.clone(),
         nets: project.nets.values().map(|net| (net.id.clone(), draft_net(net))).collect(),
     }
@@ -83,6 +84,7 @@ impl ProjectEditor {
             let kept = draft.objects.entry(object.com_object).or_insert_with(|| no_settings(object.com_object));
             kept.texts = object.texts.clone();
         }
+        settle_hidden_objects(&mut draft, editor);
         draft.data_secure = product.data_secure;
 
         // The editor switches these two. The slots are the project's, and
@@ -91,6 +93,35 @@ impl ProjectEditor {
         draft.rf.slow_resender = product.rf.slow_resender;
 
         Ok(self.draft.render_device_update(&draft)?)
+    }
+}
+
+/// Put the settings of objects that the parameters hide aside, and those of
+/// objects that are shown again back.
+///
+/// The links of an object stay with it where an edit hides it: the device
+/// cannot be loaded then, so nobody loses a link without noticing.
+fn settle_hidden_objects(draft: &mut ProjectDeviceDraft, editor: &ProductEditor) {
+    let shown = editor.view().device.visible_object_ids();
+    let numbers: BTreeSet<_> = shown.iter().map(|(_, number)| *number).collect();
+
+    let is_put_aside = |number: &u16, object: &mut ProjectObjectConfiguration| {
+        !numbers.contains(number) && object.memberships.is_empty()
+    };
+    for (number, object) in draft.objects.extract_if(.., is_put_aside).collect::<Vec<_>>() {
+        match editor.object_id(number) {
+            Some(id) => drop(draft.inactive_objects.insert(id, object.into())),
+            // The product has no such object at all. That is for the user to see.
+            None => drop(draft.objects.insert(number, object)),
+        }
+    }
+
+    for (id, number) in shown {
+        if !draft.objects.contains_key(&number)
+            && let Some(object) = draft.inactive_objects.remove(&id)
+        {
+            draft.objects.insert(number, object.shown_as(number));
+        }
     }
 }
 

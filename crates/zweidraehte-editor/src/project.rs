@@ -292,7 +292,14 @@ impl ProjectEditor {
             .and_then(|next| self.commit(label, next, Follow { edited: Some(id), ..Follow::default() }));
 
         match staged {
-            Ok(()) => Ok(result),
+            Ok(()) => {
+                let settings = DeviceSettings::from_project(&self.draft, &self.draft.devices[id]);
+                if let Some(editor) = self.devices.get_mut(id) {
+                    editor.take_objects(settings);
+                }
+
+                Ok(result)
+            }
             Err(error) => {
                 let device = &self.draft.devices[id];
                 let settings = DeviceSettings::from_project(&self.draft, device);
@@ -505,7 +512,10 @@ impl ProjectEditor {
             let before = self.draft.devices.get(id);
             let was_there = |number: u16, net: &NetId| {
                 let object = before.and_then(|device| device.objects.get(&number));
-                let is_linked = object.is_some_and(|object| object.memberships.iter().any(|link| link.net == *net));
+                let shown = object.into_iter().flat_map(|object| &object.memberships);
+                // One that the edit shows again brings its links along.
+                let hidden = before.into_iter().flat_map(|device| device.inactive_objects.values());
+                let is_linked = shown.chain(hidden.flat_map(|object| &object.memberships)).any(|link| link.net == *net);
 
                 is_linked && self.draft.nets.get(net).map(|net| &net.dpt) == next.nets.get(net).map(|net| &net.dpt)
             };

@@ -135,7 +135,8 @@ const TOPOLOGY: &str = r#"<Area Address="1" Name="Ground">
       <BusInterfaces><BusInterface RefId="M-00FA_A-2_BI-2" Password="tunnel two" Name="Panel"><Connectors><Connector GroupAddressRefId="P-0001-0_GA-1"/></Connectors></BusInterface><BusInterface RefId="M-00FA_A-2_BI-1" Password="tunnel one"/></BusInterfaces>
     </DeviceInstance>
     <DeviceInstance Id="P-0001-0_DI-8" Address="9" Name="Open interface" Broken="true" InstallationHints="Mind the step" ProductRefId="M-00FA_H-2_P-1" Hardware2ProgramRefId="M-00FA_H-2_HP-1">
-      <Security DeviceAuthenticationCode="unused" DeviceManagementPassword="unused"/>
+      <Security DeviceAuthenticationCode="unused" DeviceManagementPassword="unused" DeviceManagementPasswordHash="AAEC" LoadedDeviceManagementPasswordHash="AAEC"/>
+      <BusInterfaces><BusInterface RefId="M-00FA_A-2_BI-2" Password="spare tunnel"/></BusInterfaces>
     </DeviceInstance>
   </Segment></Line>
   <Line Id="P-0001-0_L-2" Address="1" Name="Living" Description="Upstairs" CompletionStatus="Tested">
@@ -270,6 +271,9 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
     assert_eq!(types, [Some("1.001"), Some("1")]);
     let status = button.objects.get(&61).expect("the one in the module inside the second page is linked");
     assert_eq!(status.memberships.len(), 1);
+    let (id, hidden) = button.inactive_objects.first_key_value().expect("the object of the first page is kept");
+    assert!(id.contains("[0000000001]::") && id.ends_with("_O-1_R-1"), "{id}");
+    assert_eq!((button.inactive_objects.len(), hidden.memberships.len()), (1, 1));
 
     assert_eq!(button.location.as_ref().map(|space| space.as_str()), Some("kitchen"));
     assert_eq!(device("kuechentaster_2").address, IndividualAddress::new(1, 1, 3), "1.1.1 is taken further down");
@@ -341,9 +345,7 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
         "function light: has a group address that is not in the file",
         "interface: does not take the additional addresses 1.0.4",
         "kuechentaster: parameter M-00FA_A-1_P-9_R-9 is not \"1\": the product does not have it",
-        "kuechentaster: the hidden object MD-1_M-1_MI-1_O-1_R-1 is not linked with 0/0/1",
         "kuechentaster_2: had no address of its own and has 1.1.3 now",
-        "open_interface: the KNX/IP passwords are not taken over, it is not commissioned securely",
         "segment 1.1/1 has no segment coupler; its devices are on the main segment now",
         "the installation \"Garage\" is not taken over",
         "the range \"Odd\" from 0/1/44 to 0/1/54 is neither a main nor a middle group",
@@ -373,6 +375,16 @@ fn the_keys_and_passwords_come_along() {
     assert_eq!(spelled(&store, user(1), KeyKind::IpPasswordHash).as_deref(), Some("managing"));
     assert_eq!(spelled(&store, user(2), KeyKind::IpPasswordHash).as_deref(), Some("tunnel one"));
     assert_eq!(spelled(&store, user(3), KeyKind::IpPasswordHash).as_deref(), Some("tunnel two"));
+
+    // This one is not commissioned securely, and could be some day.
+    let open = KeyScope::IpInterface("open_interface".into());
+    assert_eq!(spelled(&store, open, KeyKind::DeviceAuthenticationCode).as_deref(), Some("unused"));
+    let user = |user_id: u8| KeyScope::IpUser {
+        interface: "open_interface".into(),
+        user_id: user_id.try_into().expect("literal is not zero"),
+    };
+    assert_eq!(spelled(&store, user(1), KeyKind::IpPasswordHash).as_deref(), Some("unused"));
+    assert_eq!(spelled(&store, user(3), KeyKind::IpPasswordHash).as_deref(), Some("spare tunnel"));
 
     // A device refuses a number that it has seen from this tool before.
     assert_eq!(store.state().expect("the project has a state").client_next, 4712);

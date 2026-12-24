@@ -437,6 +437,17 @@ impl AuthoredProject {
                 }
             }
 
+            // Nothing else is checked of a hidden object before it is shown.
+            for (id, object) in &device.inactive_objects {
+                for membership in object.memberships.iter().filter(|it| !self.nets.contains_key(&it.net)) {
+                    let message = format!(
+                        "device `{}`, inactive object {id:?} refers to unknown net `{}`",
+                        device.id, membership.net
+                    );
+                    error(&mut diagnostics, membership.span, message);
+                }
+            }
+
             for object in device.objects.values() {
                 let primary_count =
                     object.memberships.iter().filter(|membership| membership.role == MembershipRole::Primary).count();
