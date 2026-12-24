@@ -142,12 +142,14 @@ impl SeqNumberStore for SharedSeqStore {
 }
 
 fn secure_bus(entry: SecurityEntry) -> (KnxBus, MockBus, SharedSeqStore) {
+    secure_bus_at(ConnectorInfo::new(client_ia(), 254), entry)
+}
+
+fn secure_bus_at(info: ConnectorInfo, entry: SecurityEntry) -> (KnxBus, MockBus, SharedSeqStore) {
     let (to_device_tx, to_device_rx) = mpsc::unbounded_channel();
     let (to_client_tx, to_client_rx) = mpsc::unbounded_channel();
 
     let connector = ChannelConnector { to_device: to_device_tx, from_device: to_client_rx };
-    let info = ConnectorInfo::new(client_ia(), 254);
-
     let store = SharedSeqStore::default();
     let mut security = SecurityStore::with_store(Box::new(store.clone()));
     security.set_device_security(device_ia(), entry);
@@ -2252,6 +2254,128 @@ async fn a_direct_connection_asks_the_device_for_its_apdu_length_and_uses_long_f
 
     access.disconnect().await.expect("the connection closes");
     device.await.expect("mock device runs to completion");
+}
+
+/// On a connection to the device itself a frame has no addresses and no
+/// transport sequence number, and the device counts all of them as zero in
+/// the MAC (03/03/07 §5.1.3). An FDSK is used point-to-point there, as no
+/// broadcast reaches the device.
+#[tokio::test(start_paused = true)]
+async fn a_direct_connection_is_secured_without_any_addressing() {
+    use zweidraehte_client::LocalAccess;
+    use zweidraehte_proto::crypto::ccm::CcmContext;
+
+    // What the device's own transport layer sees of a frame.
+    let without_addressing = |frame: &[u8]| {
+        let mut frame = frame.to_vec();
+        frame[1..5].fill(0);
+        frame[offsets::MSG_TPCI] &= 0x03;
+        frame
+    };
+    let addressed = |mut frame: Vec<u8>, tpci: u8| {
+        frame[1..3].copy_from_slice(device_ia().as_bytes());
+        frame[offsets::MSG_TPCI] |= tpci;
+        frame
+    };
+
+    let nobody = IndividualAddress::new(0, 0, 0);
+    let acknowledgement = move |sequence| frames::build_transport_frame(device_ia(), nobody, Tpci::Ack(sequence));
+
+    let local = LocalAccess::new(Some(SERIAL), true).direct(device_ia());
+    let info = ConnectorInfo::new(nobody, 254).with_local(Some(local));
+    let (bus, mut mock, _) = secure_bus_at(info, SecurityEntry::secure_with_fdsk(FDSK, SERIAL));
+
+    let device = tokio::spawn(async move {
+        let connect = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(connect.as_slice()).get_tpci(), Some(Tpci::Connect));
+        mock.confirm(&connect);
+
+        let sync_req = mock.recv().await;
+        let message = KnxMessageBuffer::from_buffer(sync_req.as_slice());
+        assert_eq!(message.get_dest_addr(), DestinationAddress::Individual(device_ia()));
+        assert_eq!(message.get_tpci(), Some(Tpci::DataConnected(0)));
+
+        let req = SyncReqRef::parse(&sync_req).expect("a point-to-point sync request");
+        let nowhere = CcmContext { seq_nr: req.seq_nr_local(), src: 0, dst: 0, addr_type: 0, tpci_apci: 0x03F1 };
+        let mut challenge: [u8; 6] = req.challenge().try_into().expect("six octets");
+        ccm::verify_and_decrypt_sync_req(&FDSK, &nowhere, req.scf_byte(), &SERIAL, &mut challenge, &req.mac())
+            .expect("the request verifies without addressing");
+        mock.indicate(&acknowledgement(0));
+
+        let random = [0xAA; 6];
+        let cxr = std::array::from_fn(|index| challenge[index] ^ random[index]);
+        let mut payload = [0; 12];
+        payload[..6].copy_from_slice(&seq_to_bytes(100));
+        payload[6..].copy_from_slice(&seq_to_bytes(50));
+        let mac = ccm::encrypt_and_mac_sync_res(&FDSK, &random, 0, 0, 0, 0x03F1, 0x93, &mut payload);
+        let mut answer = vec![0; secure::sync::FRAME_LEN];
+        let (remote, local) = payload.split_at(6);
+        let mac_offset = secure::build_sync_response(
+            &mut answer,
+            0xB0,
+            0,
+            0,
+            0x60,
+            0,
+            0x93,
+            &cxr,
+            remote.try_into().expect("six octets"),
+            local.try_into().expect("six octets"),
+        );
+        answer[mac_offset..mac_offset + secure::MAC_LEN].copy_from_slice(&mac);
+        mock.indicate(&addressed(answer, 0x40));
+        let ack = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(ack.as_slice()).get_tpci(), Some(Tpci::Ack(0)));
+
+        let mut channel = PeerChannel::new(FDSK, 100, 50);
+        let request = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(request.as_slice()).get_tpci(), Some(Tpci::DataConnected(1)));
+        let (plain, _) = channel.unwrap(&without_addressing(&request)).expect("the read verifies without addressing");
+        assert_eq!(KnxMessageBuffer::from_buffer(plain.as_slice()).get_apci_code(), ApciCode::PropertyValueRead);
+        mock.indicate(&acknowledgement(1));
+
+        let response = frames::build_individual_frame(
+            nobody,
+            nobody,
+            Tpci::DataIndividual,
+            ApciCode::PropertyValueResponse,
+            PropertyValueResponse::msg_len(6),
+            |buf| PropertyValueResponse::write(buf, 0, 11, 1, 1, &SERIAL),
+        );
+        let (wrapped, _) = channel.wrap(0, &response);
+        mock.indicate(&addressed(wrapped, 0x44));
+
+        // The bus ends with its connector, which has to outlive the read.
+        mock
+    });
+
+    let mut connection = bus.connect_device(device_ia()).await.expect("the FDSK opens the connection");
+    let value = connection
+        .property_read(PropertyAddress::indexed(0, 11).expect("PID fits one octet"), 1, 1)
+        .await
+        .expect("the answer verifies without addressing");
+    assert_eq!(value, SERIAL);
+    drop(device.await.expect("mock device runs to completion"));
+}
+
+/// A connection to a device itself confirms a broadcast that nobody gets. A
+/// service that needs one must not look done.
+#[cfg(feature = "download")]
+#[tokio::test(start_paused = true)]
+async fn a_direct_connection_refuses_what_is_meant_for_the_bus() {
+    use zweidraehte_client::LocalAccess;
+    use zweidraehte_download::access::NetworkConfiguration;
+
+    let local = LocalAccess::new(Some(SERIAL), true).direct(device_ia());
+    let info = ConnectorInfo::new(IndividualAddress::new(0, 0, 0), 254).with_local(Some(local));
+    let (bus, mut mock, _) = secure_bus_at(info, SecurityEntry::plain(SERIAL));
+    let mut network = zweidraehte_client::BusNetworkConfiguration::new(&bus);
+    let peer = IndividualAddress::new(1, 1, 43);
+
+    network.write_address(peer).await.expect_err("no broadcast leaves the device");
+    network.write_address_by_serial(SERIAL, peer, None).await.expect_err("no broadcast leaves the device");
+    network.read_sequence_number(peer, FDSK, None).await.expect_err("no other device is reached");
+    assert!(mock.from_client.try_recv().is_err(), "nothing was sent");
 }
 
 // ============================================================================

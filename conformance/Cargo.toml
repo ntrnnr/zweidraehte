@@ -190,6 +190,12 @@ name = "conformance-dut-ip-secure"
 path = "src/bin/dut_ip_secure.rs"
 required-features = ["dut"]
 
+# Data Secure on the same loopback sockets, which the DUT above does not have.
+[[bin]]
+name = "conformance-dut-ip-data-secure"
+path = "src/bin/dut_ip_data_secure.rs"
+required-features = ["dut"]
+
 [[bin]]
 name = "conformance-dut-system7"
 path = "src/bin/dut_system7.rs"

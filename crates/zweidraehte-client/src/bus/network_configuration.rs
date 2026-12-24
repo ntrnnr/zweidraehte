@@ -45,6 +45,21 @@ impl<'a> BusNetworkConfiguration<'a> {
 }
 
 impl BusNetworkConfiguration<'_> {
+    /// Refuse a service that has to leave the device the bus is connected to.
+    /// A connection to a device itself takes a broadcast without a word and
+    /// hands the device whatever is meant for another one, so either would
+    /// look done.
+    fn require_a_bus(&self) -> AccessResult<()> {
+        if self.bus.local_interface().is_some_and(|local| local.direct.is_some()) {
+            return Err(AccessError::new(
+                AccessErrorKind::Failed,
+                "the connection is to one device itself, and this needs the bus",
+            ));
+        }
+
+        Ok(())
+    }
+
     /// Select plaintext or secured delivery for a serial-number write. A secured
     /// write requires a matching device and key from the last successful
     /// synchronization.
@@ -229,6 +244,8 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
     }
 
     async fn write_address(&mut self, address: IndividualAddress) -> AccessResult<()> {
+        self.require_a_bus()?;
+
         let bus = self.couplers.bus().await;
         bus.network_management()
             .write_individual_address(AddressTarget::ProgrammingMode, address, Protection::Plain)
@@ -242,6 +259,8 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
         address: IndividualAddress,
         key: Option<[u8; 16]>,
     ) -> AccessResult<()> {
+        self.require_a_bus()?;
+
         let bus = self.couplers.bus().await;
         let protection = self.protection(serial, key)?;
         bus.network_management()
@@ -303,6 +322,8 @@ impl NetworkConfiguration for BusNetworkConfiguration<'_> {
         key: [u8; 16],
         serial: Option<[u8; 6]>,
     ) -> AccessResult<u64> {
+        self.require_a_bus()?;
+
         let bus = self.couplers.bus().await;
         let entry = SecurityEntry::with_credentials(DeviceSecurityMode::Secure, Some(key), None, serial)
             .map_err(|error| AccessError::new(AccessErrorKind::Failed, error.to_string()))?;

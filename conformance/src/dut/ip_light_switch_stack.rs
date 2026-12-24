@@ -26,12 +26,17 @@ use devices::light_switch::{DEVICE_DESCRIPTOR_IP_SECURE, LightSwitchParams};
 use zweidraehte_device::DeviceDefinition;
 use zweidraehte_device::IpPlatform;
 use zweidraehte_device::bcus::system_b::SecureIp;
-use zweidraehte_device::layers::linklayers::knxip::{KnxNetIpBuilder, KnxNetIpDefinition, features::KnxIpDeviceUdp};
-use zweidraehte_device::storage::StaticSecureIdentity;
-use zweidraehte_platform::{IpConfig, NetworkConfig};
+use zweidraehte_device::layers::linklayers::knxip::{
+    KnxNetIpBuilder, KnxNetIpDefinition,
+    features::{KnxIpDeviceUdp, KnxIpSecureRoutingTcp},
+};
+use zweidraehte_device::storage::{SecureRoutingStorage, StaticSecureIdentity};
+use zweidraehte_platform::{IpConfig, LinuxIpTransport, NetworkConfig};
 use zweidraehte_proto::device::DeviceDescriptor;
 
-use super::fixture_common::{DutSecureStorage, GetrandomRng};
+use super::common::DutConfig;
+use super::fixture_common::{DutSecureStorage, GetrandomRng, ShmSiatStore};
+use super::ip_secure_stack::{DutMcTimer, LoopbackIpPlatform};
 use super::ip_transport::IpcIpTransport;
 
 /// The KNX/IP DUT's KNX Serial Number.
@@ -108,3 +113,42 @@ impl NetworkConfig for IpcIpPlatform {
         Ok(())
     }
 }
+
+// ============================================================================
+// The same device on loopback sockets
+// ============================================================================
+//
+// The configuration runner's router is the only peer of the IPC device. A
+// client that opens its own sockets, as a device management connection does,
+// needs a device that has sockets too.
+
+/// The secure light switch on real loopback sockets, for the client tests.
+#[derive(Debug, Clone, Copy)]
+pub struct LoopbackLightSwitchDefinition;
+
+impl KnxNetIpDefinition for LoopbackLightSwitchDefinition {
+    type Transport = LinuxIpTransport;
+    // Only TCP listens on the port the harness picks (UDP is always on 3671,
+    // which another program on this computer may have), and device management
+    // over TCP wants a KNX IP Secure session.
+    type Features = KnxIpSecureRoutingTcp<1>;
+}
+
+impl DeviceDefinition for LoopbackLightSwitchDefinition {
+    const DEVICE: &'static DeviceDescriptor = &DEVICE_DESCRIPTOR_IP_SECURE;
+
+    type Rng = GetrandomRng;
+    type Platform = LoopbackIpPlatform;
+    type Params = LightSwitchParams;
+    type ComObjects = LightSwitchComObjects;
+    type LinkLayer = KnxNetIpBuilder<LoopbackLightSwitch>;
+    type Identity = StaticSecureIdentity;
+    type Storage = LoopbackStorage;
+}
+
+/// The stores of the secure device, with the timer watermark that KNX IP
+/// Secure asks of a device with routing.
+pub type LoopbackStorage = SecureRoutingStorage<DutConfig, ShmSiatStore, DutMcTimer>;
+
+/// The loopback DUT stack.
+pub type LoopbackLightSwitch = SecureIp<LoopbackLightSwitchDefinition>;

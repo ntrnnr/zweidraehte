@@ -28,6 +28,7 @@ pub(crate) mod channel;
 #[cfg(feature = "keyring")]
 mod import;
 pub mod keyring;
+pub(crate) mod local;
 pub mod store;
 
 pub use keyring::{DeviceSecurityMode, SecurityEntry, SecurityStore, SerialSync};

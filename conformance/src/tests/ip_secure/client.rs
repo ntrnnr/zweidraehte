@@ -18,10 +18,11 @@ use super::multicast::{McastNet, advance_dut_clock, make_authentic};
 use super::{DutMode, IpSecureHarness, IpSecureTest};
 use crate::ipc::ip_secure::{
     DUT_BACKBONE_KEY, DUT_DEVICE_AUTH_CODE, DUT_USER1_PASSWORD_HASH, DUT_USER2_PASSWORD_HASH, DUT_USER3_PASSWORD_HASH,
+    IP_SECURE_SERIAL_NUMBER,
 };
 
 pub fn tests() -> Vec<IpSecureTest> {
-    use DutMode::{SecureRouting, SecureUnicast};
+    use DutMode::{DataSecure, SecureRouting, SecureUnicast};
     vec![
         IpSecureTest {
             name: "ip_secure_client_routing_carries_frames",
@@ -38,6 +39,11 @@ pub fn tests() -> Vec<IpSecureTest> {
             name: "ip_secure_client_device_management_reaches_the_device",
             run: device_management_reaches_the_device,
             mode: SecureUnicast,
+        },
+        IpSecureTest {
+            name: "ip_secure_client_data_secure_over_device_management",
+            run: data_secure_over_device_management,
+            mode: DataSecure,
         },
         IpSecureTest {
             name: "ip_secure_client_wrong_device_code_fails",
@@ -95,6 +101,59 @@ fn device_management_reaches_the_device(harness: &IpSecureHarness) -> Result<(),
 
         connection.close().await.map_err(|error| format!("close: {error}"))?;
         bus.disconnect().await.map_err(|error| format!("disconnect: {error}"))
+    })
+}
+
+/// The device's application layer answers a Secure APDU over a device
+/// management connection, whose MAC counts all addressing as zero (03/03/07
+/// §5.1.3): the client synchronises under the FDSK and reads a property.
+fn data_secure_over_device_management(harness: &IpSecureHarness) -> Result<(), String> {
+    use zweidraehte_client::{
+        BusTarget, DeviceManagementTarget, KnxBus, PropertyAddress, SecurityEntry, SecurityStore,
+    };
+
+    /// PID_SERIAL_NUMBER of the Device Object.
+    const SERIAL_NUMBER: u16 = 11;
+
+    let target = DeviceManagementTarget::Secure(SecureTunnelTarget::device_management(
+        harness.addr(),
+        DUT_USER1_PASSWORD_HASH,
+        Some(DUT_DEVICE_AUTH_CODE),
+    ));
+
+    run(async move {
+        let exchange = async {
+            // The connection says which address the device has, by which its
+            // key is filed.
+            let bus = KnxBus::connect(&BusTarget::IpDeviceManagement(target.clone())).await?;
+            let device = bus.interface_address().expect("the connection names the device's address");
+            bus.disconnect().await?;
+
+            let mut security = SecurityStore::new();
+            let entry = SecurityEntry::secure_with_fdsk(DUT_DEVICE_AUTH_CODE, IP_SECURE_SERIAL_NUMBER);
+            security.set_device_security(device, entry);
+
+            let target = BusTarget::IpDeviceManagement(target);
+            let bus = KnxBus::builder().with_security(security).connect(&target).await?;
+            let mut connection = bus.connect_device(device).await?;
+            let is_secure = connection.is_secure_management();
+            let property = PropertyAddress::indexed(0, SERIAL_NUMBER).expect("PID fits one octet");
+            let serial = connection.property_read(property, 1, 1).await?;
+            connection.close().await?;
+            bus.disconnect().await?;
+
+            Ok::<_, BusError>((is_secure, serial))
+        };
+        let (is_secure, serial) = tokio::time::timeout(Duration::from_secs(20), exchange)
+            .await
+            .map_err(|_| "the exchange did not end".to_string())?
+            .map_err(|error| error.to_string())?;
+
+        if !is_secure || serial != IP_SECURE_SERIAL_NUMBER {
+            return Err(format!("expected the serial number over a secured connection, got {serial:02X?}"));
+        }
+
+        Ok(())
     })
 }
 

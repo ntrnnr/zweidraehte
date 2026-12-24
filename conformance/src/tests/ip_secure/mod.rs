@@ -64,6 +64,9 @@ pub enum DutMode {
     /// Secured Routing family with the Appendix A backbone key
     /// provisioned — secure multicast routing tests.
     SecureRouting,
+    /// A device with KNX Data Secure in its factory state, reachable as the
+    /// management user.
+    DataSecure,
 }
 
 pub struct IpSecureHarness {
@@ -94,9 +97,11 @@ impl IpSecureHarness {
         // concurrently running suite.
         let mcast_group = Ipv4Addr::new(239, 250, (port >> 8) as u8, (port & 0xFF) as u8);
 
-        let dut_path = std::env::current_exe()
-            .map(|p| p.with_file_name("conformance-dut-ip-secure"))
-            .map_err(|e| e.to_string())?;
+        let dut_name = match mode {
+            DutMode::SecureUnicast | DutMode::SecureRouting => "conformance-dut-ip-secure",
+            DutMode::DataSecure => "conformance-dut-ip-data-secure",
+        };
+        let dut_path = std::env::current_exe().map(|p| p.with_file_name(dut_name)).map_err(|e| e.to_string())?;
         let child = Command::new(&dut_path)
             .env(PORT_ENV, port.to_string())
             .env(MCAST_ENV, mcast_group.to_string())

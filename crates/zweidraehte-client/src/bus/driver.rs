@@ -36,6 +36,7 @@ const TL_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const TL_CONNECTION_TIMEOUT: Duration = Duration::from_secs(6);
 use crate::bus::{BusError as Error, BusResult as Result};
 use crate::security::channel::{SecureChannel, broadcast_wrap, group_unwrap, group_wrap, seq_from_bytes, seq_to_bytes};
+use crate::security::local::TakenAddressing;
 use crate::security::{SecureError, SecurityEntry, SecurityStore};
 
 /// Completion condition for a connected request after transport acknowledgement.
@@ -929,8 +930,7 @@ impl<C: KnxConnector> BusTask<C> {
                 }
             };
 
-            let src = u16::from_be_bytes(self.info.assigned_address.0);
-            frame = channel.wrap_at(sequence, src, &frame);
+            frame = self.wrap_managed(channel, sequence, frame);
         }
 
         self.pending = Some(Pending::TlRequest(ConnectedExchange {
@@ -978,8 +978,7 @@ impl<C: KnxConnector> BusTask<C> {
                 }
             };
 
-            let src = u16::from_be_bytes(self.info.assigned_address.0);
-            frame = session.channel.wrap_at(sequence, src, &frame);
+            frame = self.wrap_managed(&session.channel, sequence, frame);
         }
 
         match self.send_internal(&frame).await {
@@ -994,6 +993,24 @@ impl<C: KnxConnector> BusTask<C> {
             }
             Err(err) => drop(tx.send(Err(err))),
         }
+    }
+
+    /// Whether the bus is a connection to one device's own transport layer.
+    fn is_direct(&self) -> bool {
+        self.info.local.is_some_and(|local| local.direct.is_some())
+    }
+
+    /// Secure a management frame to the peer of `channel`.
+    fn wrap_managed(&self, channel: &SecureChannel, sequence: u64, mut frame: Vec<u8>) -> Vec<u8> {
+        if !self.is_direct() {
+            return channel.wrap_at(sequence, u16::from_be_bytes(self.info.assigned_address.0), &frame);
+        }
+
+        let addressing = TakenAddressing::take(&mut frame);
+        let mut secured = channel.wrap_at(sequence, 0, &frame);
+        addressing.put_back(&mut secured);
+
+        secured
     }
 
     /// Send a local device management request to the interface.
@@ -1082,9 +1099,7 @@ impl<C: KnxConnector> BusTask<C> {
         // A connection to the device itself sends from a stand-in that no
         // frame carries; only an interface in front of a bus sends from
         // its own address.
-        let direct = self.info.local.is_some_and(|local| local.direct.is_some());
-
-        if !direct && address != self.info.assigned_address {
+        if !self.is_direct() && address != self.info.assigned_address {
             log::info!("the interface now sends from {address} (was {})", self.info.assigned_address);
             self.info.assigned_address = address;
             self.address.set(address);
@@ -1371,9 +1386,10 @@ impl<C: KnxConnector> BusTask<C> {
             return Ok(());
         }
 
+        let is_direct = self.is_direct();
         let session = self.connectionless.as_mut().expect("caller checked the session");
 
-        match session.channel.unwrap(frame) {
+        match unwrap_managed(&mut session.channel, is_direct, frame) {
             Ok((plain, new_table_seq)) => {
                 if let Some(serial) = session.channel.serial().copied() {
                     self.security.save_device_seq(&serial, new_table_seq)?;
@@ -1669,6 +1685,8 @@ impl<C: KnxConnector> BusTask<C> {
                     }
                     TlAction::IndicateData { .. } => {
                         if let Some(frame) = data_frame {
+                            let is_direct = self.is_direct();
+
                             if let Some(sec) = self.tl_security.as_mut() {
                                 match decode_apci_code(frame) {
                                     Some(ApciCode::SecureService) => {
@@ -1678,7 +1696,7 @@ impl<C: KnxConnector> BusTask<C> {
                                             frame
                                         );
 
-                                        match sec.unwrap(frame) {
+                                        match unwrap_managed(sec, is_direct, frame) {
                                             Ok((plain, new_table_seq)) => {
                                                 log::trace!("unwrapped secure connected frame: {plain:02X?}");
 
@@ -1916,9 +1934,11 @@ impl<C: KnxConnector> BusTask<C> {
     /// existing connection's communication mode: connected inside a
     /// transport connection, `T_Data_Individual` for a connectionless
     /// session (DM_SecureSync_RCl). Only initial FDSK access remains a
-    /// serial-addressed system broadcast in either case.
+    /// serial-addressed system broadcast in either case. A connection to the
+    /// device itself carries no broadcast, and there is only that one device
+    /// to select, so the FDSK is used point-to-point there.
     fn is_factory_access(&self, scope: SyncScope) -> bool {
-        self.sync_entry(scope).is_some_and(SecurityEntry::is_factory_access)
+        !self.is_direct() && self.sync_entry(scope).is_some_and(SecurityEntry::is_factory_access)
     }
 
     /// The entry the link of `scope` was opened under.
@@ -1972,9 +1992,10 @@ impl<C: KnxConnector> BusTask<C> {
         }
         .expect("secure channel is set before the sync starts");
         let sequence = seq_to_bytes(self.security.client_sequence());
-        let factory_serial = self.sync_entry(sync.scope).and_then(|entry| {
-            entry.is_factory_access().then_some(entry.serial().map(|serial| (serial, entry.serial_sync()))).flatten()
-        });
+        let factory_serial = self
+            .sync_entry(sync.scope)
+            .filter(|_| self.is_factory_access(sync.scope))
+            .and_then(|entry| entry.serial().map(|serial| (serial, entry.serial_sync())));
 
         match factory_serial {
             Some((serial, serial_sync)) => {
@@ -1996,16 +2017,24 @@ impl<C: KnxConnector> BusTask<C> {
 
                 let serial = sec.serial().copied().unwrap_or([0; 6]);
 
-                log::debug!("starting serial-qualified point-to-point S-A_Sync for Tool Key access");
-                frames::build_sync_req_frame(
-                    self.info.assigned_address,
-                    remote,
-                    tpci,
-                    &serial,
-                    sec.key(),
-                    &sequence,
-                    challenge,
-                )
+                log::debug!("starting serial-qualified point-to-point S-A_Sync");
+                let build = |source, dest, tpci| {
+                    frames::build_sync_req_frame(source, dest, tpci, &serial, sec.key(), &sequence, challenge)
+                };
+
+                if !self.is_direct() {
+                    return build(self.info.assigned_address, remote, tpci);
+                }
+
+                // Secured without addressing, which the transport layer
+                // then needs all the same.
+                let nowhere = IndividualAddress([0, 0]);
+                let mut frame = build(nowhere, nowhere, Tpci::DataIndividual);
+                let mut message = KnxMessageBuffer::from_buffer(frame.as_mut_slice());
+                message.set_dest_addr(DestinationAddress::Individual(remote));
+                message.set_tpci(tpci);
+
+                frame
             }
         }
     }
@@ -2048,7 +2077,12 @@ impl<C: KnxConnector> BusTask<C> {
             None => return Ok(()),
         };
 
-        let verified = SyncResRef::parse(frame).ok().and_then(|res| {
+        let mut frame = frame.to_vec();
+        if self.is_direct() {
+            TakenAddressing::take(&mut frame);
+        }
+
+        let verified = SyncResRef::parse(&frame).ok().and_then(|res| {
             // Random = our challenge XOR the response's
             // challenge_xor_random; it is the CCM nonce of the response
             // (03/03/07 §5.3.2).
@@ -2237,6 +2271,25 @@ impl<C: KnxConnector> BusTask<C> {
 
         self.connector.send_cemi(&cemi).await
     }
+}
+
+/// Verify and decrypt a management frame from the peer of `channel`, which on
+/// a direct connection secured it without any addressing.
+fn unwrap_managed(
+    channel: &mut SecureChannel,
+    is_direct: bool,
+    frame: &[u8],
+) -> std::result::Result<(Vec<u8>, u64), SecureError> {
+    if !is_direct {
+        return channel.unwrap(frame);
+    }
+
+    let mut frame = frame.to_vec();
+    let addressing = TakenAddressing::take(&mut frame);
+    let (mut plain, sequence) = channel.unwrap(&frame)?;
+    addressing.put_back(&mut plain);
+
+    Ok((plain, sequence))
 }
 
 /// A deadline that never fires, for the disabled select arm.
