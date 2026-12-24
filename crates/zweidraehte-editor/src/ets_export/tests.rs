@@ -132,7 +132,12 @@ fn a_device_keeps_what_ets_knows_it_by() {
     assert!(rest.contains("00:00:5E:00:53:02"), "{rest}");
 
     // ETS has every value that is not the declared one, wherever it is from.
+    // Its parameters are named with the application program and its objects
+    // without it. ETS cannot read them otherwise.
+    assert!(button.parameters.iter().all(|parameter| parameter.reference.starts_with("M-00FA_A-1_")));
+    assert!(!button.objects.is_empty() && button.objects.iter().all(|object| !object.reference.contains("_A-")));
     let value = |reference: &str| {
+        let reference = format!("M-00FA_A-1_{reference}");
         let parameter = button.parameters.iter().find(|parameter| parameter.reference == reference);
         parameter.map(|parameter| parameter.value.as_str())
     };

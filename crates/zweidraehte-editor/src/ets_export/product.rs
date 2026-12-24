@@ -48,7 +48,7 @@ impl Modules {
         Self(modules.collect())
     }
 
-    /// What ETS calls `id`. `None` where it is in a module instance that the
+    /// What ETS calls `id` within the application program. `None` where it is in a module instance that the
     /// device does not have.
     pub fn reference(&self, device: &Device, id: &str) -> Option<String> {
         let Some((instance, id)) = id.split_once("::") else { return Some(local(device, id).to_owned()) };
@@ -153,7 +153,12 @@ pub(super) fn parameter(device: &Device, modules: &Modules, source: &ParameterAs
         }
     };
 
-    Some(EtsParameter { reference: modules.reference(device, &source.id)?, value })
+    // ETS reads the reference of a parameter with its application program only,
+    // and the one of an object without. It takes no other form of either: one
+    // that it cannot read costs the project the whole line.
+    let reference = format!("{}_{}", device.program().id, modules.reference(device, &source.id)?);
+
+    Some(EtsParameter { reference, value })
 }
 
 /// The reference of every object that is shown, by the number it has. Where
