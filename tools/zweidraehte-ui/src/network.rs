@@ -4,7 +4,7 @@
 use std::net::Ipv4Addr;
 
 use eframe::egui::Ui;
-use zweidraehte_editor::ip::{FRIENDLY_NAME_LENGTH, IpSide, first_configuration, free_addresses};
+use zweidraehte_editor::ip::{FRIENDLY_NAME_LENGTH, IpSide, first_configuration, first_security, free_addresses};
 use zweidraehte_editor::topology::TopologyAction;
 use zweidraehte_editor::{Error, ProjectEditor, Session, error_message};
 use zweidraehte_project::{
@@ -268,7 +268,14 @@ pub fn secure_service(
     service: IpService,
     on: bool,
 ) -> Result<(), String> {
+    let project = editor.project();
+    // A device that is not commissioned securely has no settings to change.
+    let first = project.devices.get(id).map(|device| first_security(project, device));
+
     configure(editor, id, |ip, _| {
+        if ip.security.is_none() && on {
+            ip.security = first;
+        }
         if let Some(security) = &mut ip.security {
             match service {
                 IpService::DeviceManagement => security.device_management = service_security(on),

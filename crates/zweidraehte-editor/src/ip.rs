@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU8;
 
 use zweidraehte_commissioning::has_ip_side;
-use zweidraehte_ets_files::product::IpConfigurationMode;
+use zweidraehte_ets_files::product::{IpConfigurationMode, ProductData};
 use zweidraehte_project::{
     AuthoredProject, IpAssignment, IpDeviceConfiguration, IpLineConfiguration, IpSecurityIntent, IpServiceSecurity,
     IpTunnellingUserBinding, Medium, ProjectDevice, ProjectDeviceId,
@@ -40,19 +40,23 @@ impl ProductView {
     /// The KNX/IP side of the product on a line of `medium`. `None` where it
     /// has none, or where its own parameters configure it.
     pub fn ip_side(&self, medium: Medium) -> Option<IpSide> {
-        let product = self.device.selected_product()?.product();
-        let options = product.programming_options();
-
-        let is_ours = has_ip_side(medium, product.mask_version_id(), product.hardware_ip_enabled())
-            && options.ip_configuration().value == IpConfigurationMode::Tool;
-
-        is_ours.then(|| IpSide {
-            additional_addresses: options.additional_addresses_count().value as usize,
-            users: options.max_user_entries().value.into(),
-            tunnelling_users: options.max_tunneling_user_entries().value.into(),
-            is_secure: options.is_secure_enabled().value,
-        })
+        ip_side(self.device.selected_product()?.product(), medium)
     }
+}
+
+/// See [`ProductView::ip_side`].
+pub(crate) fn ip_side(product: &ProductData, medium: Medium) -> Option<IpSide> {
+    let options = product.programming_options();
+
+    let is_ours = has_ip_side(medium, product.mask_version_id(), product.hardware_ip_enabled())
+        && options.ip_configuration().value == IpConfigurationMode::Tool;
+
+    is_ours.then(|| IpSide {
+        additional_addresses: options.additional_addresses_count().value as usize,
+        users: options.max_user_entries().value.into(),
+        tunnelling_users: options.max_tunneling_user_entries().value.into(),
+        is_secure: options.is_secure_enabled().value,
+    })
 }
 
 /// The configuration of a device that has none yet: its address comes from
@@ -63,23 +67,29 @@ pub fn first_configuration(
     side: &IpSide,
     name: &str,
 ) -> IpDeviceConfiguration {
-    let line = project.ip_line_of(device).and_then(|line| line.ip);
-    let line = line.as_ref();
-
     IpDeviceConfiguration {
         assignment: IpAssignment::AutomaticDhcp,
         multicast_ttl: MULTICAST_TTL,
         friendly_name: name.chars().take(FRIENDLY_NAME_LENGTH).collect(),
         additional_individual_addresses: Vec::new(),
-        security: side.is_secure.then(|| IpSecurityIntent {
-            routing: IpLineConfiguration::routing_of(line),
-            device_management: IpServiceSecurity::Plain,
-            tunnelling: IpServiceSecurity::Plain,
-            multicast_latency_tolerance_ms: IpLineConfiguration::multicast_latency_tolerance_ms_of(line),
-            sync_latency_fraction: IpLineConfiguration::sync_latency_fraction_of(line),
-            tunnelling_users: Vec::new(),
-        }),
+        security: side.is_secure.then(|| first_security(project, device)),
         password_users: Vec::new(),
+    }
+}
+
+/// The security settings of a device that has none yet: those of its line,
+/// and no service of its own secured.
+pub fn first_security(project: &AuthoredProject, device: &ProjectDevice) -> IpSecurityIntent {
+    let line = project.ip_line_of(device).and_then(|line| line.ip);
+    let line = line.as_ref();
+
+    IpSecurityIntent {
+        routing: IpLineConfiguration::routing_of(line),
+        device_management: IpServiceSecurity::Plain,
+        tunnelling: IpServiceSecurity::Plain,
+        multicast_latency_tolerance_ms: IpLineConfiguration::multicast_latency_tolerance_ms_of(line),
+        sync_latency_fraction: IpLineConfiguration::sync_latency_fraction_of(line),
+        tunnelling_users: Vec::new(),
     }
 }
 
@@ -123,7 +133,7 @@ pub fn tunnel_address(
 ///
 /// A tunnel is an address of the device. One that was there `before` keeps its
 /// user, and so the password its clients know, wherever it is in the list now.
-fn assign_users(
+pub(crate) fn assign_users(
     own: IndividualAddress,
     before: &IpDeviceConfiguration,
     next: &mut IpDeviceConfiguration,
