@@ -3,8 +3,8 @@
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
-use eframe::egui::containers::menu::MenuButton;
-use eframe::egui::{Button, Ui, vec2};
+use eframe::egui::containers::menu::{MenuButton, MenuConfig};
+use eframe::egui::{Button, PopupCloseBehavior, Ui, vec2};
 use zweidraehte_client::connector::FoundInterface;
 use zweidraehte_editor::Session;
 use zweidraehte_editor::interface::{
@@ -64,7 +64,9 @@ impl Interfaces {
         // As wide as most interfaces need, so the toolbar keeps its shape
         // when another one is chosen.
         let label = format!("{}  {selection}  {}", icons::CONNECTION, icons::COLLAPSE);
-        let button = MenuButton::from_button(Button::new(label).min_size(vec2(180.0, 0.0)).truncate());
+        let button = MenuButton::from_button(Button::new(label).min_size(vec2(180.0, 0.0)).truncate())
+            // The list that a search fills is in this menu.
+            .config(MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside));
         let (response, _) = button.ui(ui, |ui| {
             ui.set_min_width(MENU_WIDTH);
 
@@ -107,8 +109,6 @@ impl Interfaces {
                 ui.weak(texts().searching_interfaces);
             });
         } else {
-            // A plain button would close the menu, and with it the list the
-            // search is about to fill.
             let label = if self.found.is_empty() { texts().search_interfaces } else { texts().search_again };
             if ui.button(format!("{} {label}", icons::SEARCH)).clicked() {
                 self.start_search(session.search_plan());
