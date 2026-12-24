@@ -33,7 +33,10 @@ impl ProjectPlanner<'_> {
 
         tool.path_to(target, |router| {
             let told = reported.get(router.as_str()).copied();
-            let plan = planner.plan(std::slice::from_ref(router), BatchSelection::Selected, ProjectTask::Update)?;
+            // Opening a coupler takes its product and its credentials. A task
+            // that loads its application would ask for its group
+            // communication and the products of its secure peers as well.
+            let plan = planner.plan(std::slice::from_ref(router), BatchSelection::Selected, ProjectTask::Info)?;
             let router = plan.device(router).expect("the router was planned");
             let product = router.device().product();
             let options = product.programming_options();
@@ -60,5 +63,51 @@ impl ProjectPlanner<'_> {
                     .or_else(|| options.max_routing_apdu_length().and_then(|declared| u16::try_from(declared).ok())),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::secure_fixture;
+    use std::collections::BTreeMap;
+    use zweidraehte_project::AuthoredProject;
+    use zweidraehte_proto::address::IndividualAddress;
+
+    /// A coupler with secured group objects of its own is still opened with
+    /// its product alone: the products of the devices it shares its secured
+    /// nets with are not at hand in an operation on a device behind it.
+    #[test]
+    fn a_coupler_on_the_way_needs_no_products_of_its_secure_peers() {
+        let fixture = secure_fixture();
+        let source = fixture.project.source().replace("address 1.1.10", "address 1.1.0 routing filter");
+        let source = source.replace("    line 1 main {", "    line 0 top { medium tp1 }\n    line 1 main {");
+        let project = AuthoredProject::parse(source).expect("project with a main line parses");
+
+        let coupler = ProjectDeviceId::new("receiver").expect("literal is an identifier");
+        let target = ProjectDeviceId::new("sender").expect("literal is an identifier");
+        let mut products = fixture.products;
+        let interface = Interface {
+            address: IndividualAddress::new(1, 0, 200),
+            medium: Some(Medium::Tp1),
+            domain: None,
+            routing: false,
+            below: None,
+        };
+        let path = |products: &BTreeMap<ProjectDeviceId, crate::ProjectProduct>| {
+            ProjectPlanner::new(&project, products)
+                .with_keyring(&fixture.keyring)
+                .with_master_data(&fixture.catalogs)
+                .communication_path(interface, &target, &BTreeMap::new())
+        };
+
+        products.remove(&target);
+        let found = path(&products).expect("the coupler's product is enough");
+        assert_eq!(found.couplers.len(), 1);
+        assert_eq!(found.couplers[0].address, IndividualAddress::new(1, 1, 0));
+
+        // Without the coupler's own product the operation names it.
+        products.remove(&coupler);
+        assert!(matches!(path(&products), Err(crate::Error::MissingProduct(id)) if id == coupler));
     }
 }

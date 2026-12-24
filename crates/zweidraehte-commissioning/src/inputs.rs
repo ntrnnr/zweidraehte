@@ -101,7 +101,8 @@ impl ProjectResourceCache {
         files: &mut FileRevision,
         progress: impl FnMut(&ProjectDeviceId, usize, usize),
     ) -> Result<ProductInputs> {
-        let products = self.products.load(project, scope, progress)?;
+        let mut products = self.products.load(project, scope, progress)?;
+        products.extend(self.coupler_products(project, &products));
 
         // An installation that imported this project has seen every device's
         // package, so the rest of the project offers its packages too. They
@@ -111,6 +112,36 @@ impl ProjectResourceCache {
         let master_data = self.master_data(&products, &others, master_data, acquisition, files)?;
 
         Ok(ProductInputs { products, master_data })
+    }
+
+    /// The products of the project's couplers outside `products`.
+    ///
+    /// The way to a device leads over couplers, and how each is opened for
+    /// management depends on its product and its keys. Where the tool is, and
+    /// so which couplers are on the way, is known only once the bus is open;
+    /// that is why every coupler is read here. One that does not load stops
+    /// only an operation whose way leads over it, which then names it.
+    fn coupler_products(
+        &mut self,
+        project: &AuthoredProject,
+        products: &BTreeMap<ProjectDeviceId, ProjectProduct>,
+    ) -> BTreeMap<ProjectDeviceId, ProjectProduct> {
+        let mut couplers = BTreeMap::new();
+
+        for id in project.devices.keys().filter(|id| !products.contains_key(*id)) {
+            let router =
+                project.segment_of_device(id).and_then(|at| project.segment(at)).and_then(|segment| segment.router);
+            if router.as_ref() != Some(id) {
+                continue;
+            }
+
+            match self.products.load(project, [id], |_, _, _| {}) {
+                Ok(product) => couplers.extend(product),
+                Err(error) => log::warn!("the product of coupler `{id}` could not be loaded: {error}"),
+            }
+        }
+
+        couplers
     }
 
     /// The products of every device in `project` outside `products`, as far
