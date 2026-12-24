@@ -214,7 +214,6 @@ after the import:
 | Functions, usage of rooms, own texts of objects | left out |
 | Values of parameters that others hide | left out; they do not reach the device |
 | Links of objects that the parameters hide | left out |
-| Data type without a subtype (`DPT-13`) | no data type |
 | Ranges other than the main and middle groups | left out, but not their addresses |
 | Device without an address of its own | the next free one |
 | Segment without a segment coupler | its devices are on the main segment |
@@ -800,7 +799,8 @@ product has another main type of the same width for it, such as a scene control
 (`18`) on a net with scene numbers (`17`), that is a warning. A net may leave
 it out (`net kitchen_switch { security automatic }`), and is not checked then.
 Both numbers of a DPT have 16 bits and the second one at least three digits:
-`1.001`, `12.1200`. From 60000 on they belong to the manufacturers. Only the
+`1.001`, `12.1200`. The main type alone, such as `13`, says how a value is
+encoded and leaves open what it means. From 60000 on they belong to the manufacturers. Only the
 product says what such a type is, so its width is not checked, and neither is
 that of a text of any length (`24` and `28`).
 

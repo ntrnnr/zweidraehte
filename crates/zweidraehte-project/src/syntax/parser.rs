@@ -1466,17 +1466,21 @@ fn required_text(pair: Option<Pair<'_, Rule>>, expected: Rule) -> String {
 
 /// A DPT as it is written everywhere: `1.001`, and `14.1200` where the number
 /// of the subtype is longer. Both numbers have 16 bits, and those from 60000
-/// on belong to the manufacturers.
-pub(super) fn spell_dpt(main: u16, sub: u16) -> String {
-    format!("{main}.{sub:03}")
+/// on belong to the manufacturers. The main type alone, `13`, says how a value
+/// is encoded and leaves open what it means.
+pub(super) fn spell_dpt(main: u16, sub: Option<u16>) -> String {
+    match sub {
+        Some(sub) => format!("{main}.{sub:03}"),
+        None => main.to_string(),
+    }
 }
 
 fn canonical_dpt(value: &str, value_span: SourceSpan, source: &str) -> Result<String, ParseError> {
-    let (main, sub) = value.split_once('.').expect("DPT grammar supplies a dot");
+    let (main, sub) = value.split_once('.').map_or((value, None), |(main, sub)| (main, Some(sub)));
     let number =
         |digits: &str| digits.parse::<u16>().map_err(|_| error_at(source, value_span, "DPT number is too large"));
 
-    Ok(spell_dpt(number(main)?, number(sub)?))
+    Ok(spell_dpt(number(main)?, sub.map(number).transpose()?))
 }
 
 fn parse_group_address(pair: Pair<'_, Rule>, source: &str) -> Result<GroupAddress, ParseError> {

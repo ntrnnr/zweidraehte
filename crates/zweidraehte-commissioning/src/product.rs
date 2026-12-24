@@ -741,12 +741,14 @@ pub fn check_dpt(
 }
 
 fn canonical_dpt(value: &str) -> Option<(u16, Option<u16>)> {
-    let (main, sub) = value.split_once('.')?;
-    Some((main.parse().ok()?, Some(sub.parse().ok()?)))
+    match value.split_once('.') {
+        Some((main, sub)) => Some((main.parse().ok()?, Some(sub.parse().ok()?))),
+        None => Some((value.parse().ok()?, None)),
+    }
 }
 
 /// How many bits a value of `dpt` has, for a data type spelled as in a
-/// project, such as `9.001`. `None` for one whose size is not known here.
+/// project, such as `9.001` or `9`. `None` for one whose size is not known here.
 pub fn dpt_bits(dpt: &str) -> Option<usize> {
     dpt_payload_bits(canonical_dpt(dpt)?.0)
 }
@@ -1034,6 +1036,8 @@ mod tests {
     #[test]
     fn dpt_validation_accepts_semantic_subtypes_with_the_same_wire_type() {
         assert!(check_dpt("1.001", Some("DPT-1 DPST-1-11"), ComObjectType::Uint1).is_ok());
+        assert!(check_dpt("1", Some("DPST-1-11"), ComObjectType::Uint1).is_ok());
+        assert!(matches!(check_dpt("1", None, ComObjectType::Byte1), Err(DptConflict::Unusable(_))));
 
         // A scene number for a scene control: the octet arrives, whatever the
         // device makes of it.

@@ -860,8 +860,8 @@ pub fn linked_data_types(session: &Session, net: &NetId) -> Vec<String> {
         .map(|object| data_types::id_of_product(&object.dpt))
         .collect();
 
-    // One with a main type alone cannot be given to a net.
-    types.into_iter().filter(|id| id.contains('.') && !id.ends_with(".*")).collect()
+    // Some products say nothing, or name no type that there is.
+    types.into_iter().filter(|id| id.starts_with(|first: char| first.is_ascii_digit())).collect()
 }
 
 /// The group objects of `device`. What they are called and what they do is

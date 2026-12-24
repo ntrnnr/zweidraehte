@@ -7,6 +7,8 @@
 //! layering. Addresses, memberships, credentials, and persistence stay in
 //! the host project layer.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zweidraehte_proto::messages::knx::Priority;
@@ -521,6 +523,16 @@ pub struct EffectiveComObject {
 pub struct ProductDptReference {
     pub main: u16,
     pub subtype: Option<u16>,
+}
+
+/// As a project spells a data type: `1.001`, and `1` for the main type alone.
+impl fmt::Display for ProductDptReference {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.subtype {
+            Some(subtype) => write!(formatter, "{}.{subtype:03}", self.main),
+            None => write!(formatter, "{}", self.main),
+        }
+    }
 }
 
 /// Parsed MTXML datapoint references in source order.

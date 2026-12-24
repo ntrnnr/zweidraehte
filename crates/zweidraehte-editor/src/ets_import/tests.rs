@@ -226,6 +226,8 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
     assert_eq!((button.objects.len(), *number, object.flags.read), (2, 11, Some(true)));
     let nets: Vec<_> = object.memberships.iter().map(|membership| membership.net.as_str()).collect();
     assert_eq!(nets, ["kitchen_2", "kitchen"], "the sending one is first");
+    let types: Vec<_> = project.nets.values().map(|net| net.dpt.as_deref()).collect();
+    assert_eq!(types, [Some("1.001"), Some("1")]);
     let status = button.objects.get(&61).expect("the one in the module inside the second page is linked");
     assert_eq!(status.memberships.len(), 1);
 
@@ -252,7 +254,6 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
     let mut notes: Vec<_> = report.notes.iter().map(ToString::to_string).collect();
     notes.sort();
     assert_eq!(notes, [
-        "0/0/2: the data type DPT-1 is not taken over",
         "Spare: not taken over, it is on no line",
         "Stranger: not taken over: the file does not have its product M-00FA_H-9_P-1",
         // One address of the object is secured and the other is not. That is

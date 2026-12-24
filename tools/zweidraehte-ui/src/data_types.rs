@@ -20,8 +20,16 @@ fn text_of(subtype: &Subtype) -> &str {
     subtype.text.in_language(language().product_tag())
 }
 
-/// `id`, which is spelled as in a project, with what it is: `1.001 switch`.
+/// `id`, which is spelled as in a project, with what it is: `1.001 switch`, or
+/// `1.* 1-bit` for the main type alone.
 pub fn label(types: Option<&DatapointTypes>, id: &str) -> String {
+    if let Ok(number) = id.parse() {
+        return match types.and_then(|types| types.find_main(number)) {
+            Some(main) => format!("{id}.* {}", main.text.in_language(language().product_tag())),
+            None => format!("{id}.*"),
+        };
+    }
+
     match types.and_then(|types| types.find(id)) {
         Some(subtype) => format!("{id} {}", text_of(subtype)),
         None => id.to_owned(),
@@ -36,16 +44,12 @@ fn numbers(id: &str) -> Option<ProductDptReference> {
 /// How a project spells the data type that a product gives an object:
 /// `1.001` for `DPST-1-1`.
 pub fn id_of_product(product: &str) -> String {
-    match numbers(product) {
-        Some(ProductDptReference { main, subtype: Some(subtype) }) => format!("{main}.{subtype:03}"),
-        Some(ProductDptReference { main, subtype: None }) => format!("{main}.*"),
-        None => product.to_owned(),
-    }
+    numbers(product).map_or_else(|| product.to_owned(), |numbers| numbers.to_string())
 }
 
 /// The label in a table, where types sort by their numbers.
 pub fn cell(types: Option<&DatapointTypes>, id: &str) -> Cell {
-    let main = id.split_once('.').and_then(|(main, _)| main.parse::<u32>().ok());
+    let main = id.split('.').next().and_then(|main| main.parse::<u32>().ok());
     let subtype = numbers(id).and_then(|numbers| numbers.subtype).unwrap_or_default();
 
     match main {
@@ -55,16 +59,20 @@ pub fn cell(types: Option<&DatapointTypes>, id: &str) -> Cell {
 }
 
 /// The type whose number was typed, spelled as in a project. The zeros in
-/// front of the subtype can be left out.
+/// front of the subtype can be left out, and so can the subtype.
 fn typed_id(text: &str) -> Option<String> {
     let number = |digits: &str| {
         let is_number = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
 
         digits.parse::<u16>().ok().filter(|_| is_number)
     };
-    let (main, subtype) = text.trim().split_once('.')?;
+    let numbers = match text.trim().split_once('.') {
+        Some((main, "*")) => ProductDptReference { main: number(main)?, subtype: None },
+        Some((main, subtype)) => ProductDptReference { main: number(main)?, subtype: Some(number(subtype)?) },
+        None => ProductDptReference { main: number(text.trim())?, subtype: None },
+    };
 
-    Some(format!("{}.{:03}", number(main)?, number(subtype)?))
+    Some(numbers.to_string())
 }
 
 // ================================================================================
@@ -96,7 +104,12 @@ fn lines(types: Option<&DatapointTypes>, search: &str, suggested: &[String]) -> 
     // A number that was typed in full goes first, or last where nobody knows
     // it: it may be the beginning of a longer one that is in the list.
     let typed = typed_id(search);
-    let is_known = |id: &String| types.is_some_and(|types| types.find(id).is_some());
+    let is_known = |id: &String| {
+        types.is_some_and(|types| match id.parse() {
+            Ok(main) => types.find_main(main).is_some(),
+            Err(_) => types.find(id).is_some(),
+        })
+    };
     lines.extend(typed.as_ref().filter(|id| is_known(id)).map(|id| choice(id)));
 
     let search_words = search.to_lowercase();
@@ -218,6 +231,9 @@ mod tests {
     fn a_search_finds_numbers_texts_names_and_the_main_type() {
         assert_eq!(offered(""), ["1.001", "1.008", "9.001"]);
         assert_eq!(offered("9."), ["9.001"]);
+        assert_eq!(offered("9"), ["9", "9.001"], "the main type alone is one as well");
+        assert_eq!(offered("9.*"), ["9", "9.001"]);
+        assert_eq!(label(Some(&types()), "9"), "9.* 2-byte float value");
         assert_eq!(offered("SWITCH"), ["1.001"]);
         assert_eq!(offered("updown"), ["1.008"]);
         assert_eq!(offered("float temp"), ["9.001"]);

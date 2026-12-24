@@ -231,7 +231,10 @@ fn unlink(
 /// Whether the project language can say `dpt`, in the spelling the parser
 /// gives back.
 fn is_dpt(dpt: &str) -> bool {
-    let numbers = dpt.split_once('.').and_then(|(main, sub)| Some((main.parse().ok()?, sub.parse().ok()?)));
+    let numbers = match dpt.split_once('.') {
+        Some((main, sub)) => main.parse().ok().zip(sub.parse().ok().map(Some)),
+        None => dpt.parse().ok().map(|main| (main, None)),
+    };
 
     numbers.is_some_and(|(main, sub)| spell_dpt(main, sub) == dpt)
 }
@@ -550,7 +553,15 @@ area 1 house {
             Err(RenderError::GroupAddressInUse(_))
         ));
 
-        for dpt in ["1", "1.1", "1.0001", "01.001", "+1.001", "65536.001", "1.65536", "1.001 {"] {
+        for dpt in ["1", "13", "65535"] {
+            let added = project.render_nets_add(from_ref(&net("attic", address(3), Some(dpt)))).expect("it is valid");
+            let again = parsed(added);
+            assert_eq!(again.nets[&net("attic", address(3), None).id].dpt.as_deref(), Some(dpt));
+        }
+
+        for dpt in
+            ["", "01", "1.", "+1", "65536", "1.1", "1.0001", "01.001", "+1.001", "65536.001", "1.65536", "1.001 {"]
+        {
             assert!(
                 matches!(
                     project.render_nets_add(from_ref(&net("attic", address(3), Some(dpt)))),

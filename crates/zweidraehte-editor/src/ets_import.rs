@@ -216,7 +216,7 @@ impl<'s> Import<'s> {
             let id = NetId::new(id).expect("the identifier was made for the grammar");
 
             let dpt = source.data_type.as_deref().and_then(|data_type| {
-                let dpt = sub_type(data_type);
+                let dpt = ProductDptReferences::parse(data_type).map(|types| types.preferred().to_string());
                 if dpt.is_none() {
                     let data_type = data_type.to_owned();
                     self.report.notes.push(ImportNote::DataTypeSkipped { address, data_type });
@@ -687,13 +687,6 @@ fn labels(source: &EtsLabels) -> Labels {
 /// What to call a device that is not in the project.
 fn name_of(device: &EtsDevice) -> String {
     device.labels.name.clone().unwrap_or_else(|| device.id.clone())
-}
-
-/// `1.001` for `DPST-1-1`. The project has no way to write a main type alone.
-fn sub_type(data_type: &str) -> Option<String> {
-    let reference = ProductDptReferences::parse(data_type)?.preferred();
-
-    Some(format!("{}.{:03}", reference.main, reference.subtype?))
 }
 
 /// The kinds have the same names, but for their spelling: `BuildingPart` is

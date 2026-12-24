@@ -179,9 +179,7 @@ fn objects(product: &ProductView, nets: &mut BTreeMap<NetId, DraftNet>) -> BTree
 /// one, which is better than one that does not fit.
 fn net_dpt(references: &str, size: &str) -> Option<String> {
     if let Some(references) = ProductDptReferences::parse(references) {
-        let preferred = references.preferred();
-
-        return Some(format!("{}.{:03}", preferred.main, preferred.subtype.unwrap_or(1)));
+        return Some(references.preferred().to_string());
     }
 
     let common = match size {
@@ -207,6 +205,7 @@ mod tests {
     #[test]
     fn a_new_net_takes_the_specific_type_the_object_names() {
         assert_eq!(net_dpt("DPT-1 DPST-1-1", "1 Bit").as_deref(), Some("1.001"));
+        assert_eq!(net_dpt("DPT-5", "1 Byte").as_deref(), Some("5"), "the product leaves open which it is");
         assert_eq!(net_dpt("", "2 Bytes").as_deref(), Some("7.001"));
         assert_eq!(net_dpt("", "6 Bytes"), None);
     }

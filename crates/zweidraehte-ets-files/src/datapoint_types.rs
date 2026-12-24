@@ -72,12 +72,17 @@ impl DatapointTypes {
         &self.main_types
     }
 
-    /// The type a project calls `id`.
+    /// The main type with this number.
+    pub fn find_main(&self, number: u16) -> Option<&MainType> {
+        self.main_types.iter().find(|main_type| main_type.number == number)
+    }
+
+    /// The subtype a project calls `id`.
     pub fn find(&self, id: &str) -> Option<&Subtype> {
         let (main, number) = id.split_once('.')?;
         let (main, number) = (main.parse::<u16>().ok()?, number.parse::<u16>().ok()?);
 
-        let main = self.main_types.iter().find(|main_type| main_type.number == main)?;
+        let main = self.find_main(main)?;
         main.subtypes.iter().find(|subtype| subtype.number == number)
     }
 
