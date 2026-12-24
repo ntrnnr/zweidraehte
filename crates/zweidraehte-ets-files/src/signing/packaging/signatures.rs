@@ -348,14 +348,20 @@ fn build_digest_string(files: &[(String, &[u8])]) -> String {
     file_hashes.iter().map(|(path, hash)| format!("{}:{}", path, hash)).collect::<Vec<_>>().join(",")
 }
 
+/// The first character that keeps a file with the name `path` out of a
+/// signature, because its place in the order of the names is unknown.
+pub fn unsignable_character(path: &str) -> Option<char> {
+    path.chars().find(|character| matches!(SortWeight::of(*character), SortWeight::Unknown(_)))
+}
+
 /// Sign directory contents and return base64 signature.
 pub fn sign_directory_contents(files: &[(String, &[u8])], key: &ConverterKey) -> Result<String, SigningError> {
     // A name in the wrong place gives a signature that our own verification
     // accepts, because it makes the same mistake, and that ETS rejects. So a
     // name with a character of unknown order is refused.
     for (path, _) in files {
-        if let Some(ch) = path.chars().find(|&ch| matches!(SortWeight::of(ch), SortWeight::Unknown(_))) {
-            return Err(SigningError::UnsortableDigestPath { path: path.clone(), character: ch });
+        if let Some(character) = unsignable_character(path) {
+            return Err(SigningError::UnsortableDigestPath { path: path.clone(), character });
         }
     }
 

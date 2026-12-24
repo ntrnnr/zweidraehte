@@ -320,7 +320,9 @@ impl<'d> Instances<'d> {
             })
             .collect();
         let find = |module: &'d EtsModule| {
-            Some((module.id.as_str(), known.get(&(module.module.clone(), module.rounds.clone()))?.clone()))
+            let rounds = module.order.iter().map(|entry| entry.round).collect();
+
+            Some((module.id.as_str(), known.get(&(module.module.clone(), rounds))?.clone()))
         };
 
         Self(modules.iter().filter_map(find).collect())
@@ -336,19 +338,18 @@ impl<'d> Instances<'d> {
 }
 
 /// Where `module` is, as [`EtsModule`] has it: the authored modules down to it
-/// and the rounds that made it.
+/// and the rounds that made it, each module being in its own first round.
 fn position(device: &Device, module: &ExpandedModule) -> (String, Vec<u32>) {
-    let from_the_inside_out = module.rounds.iter().rev().copied();
+    let rounds = module.rounds.iter().copied().chain([1]);
 
     let Some(outer) = module.outer.as_deref().and_then(|outer| device.get_expanded_module(outer)) else {
-        return (local(&device.program().id, &module.prototype_id).to_owned(), from_the_inside_out.collect());
+        return (local(&device.program().id, &module.prototype_id).to_owned(), rounds.collect());
     };
 
-    let (mut path, mut rounds) = position(device, outer);
+    let (mut path, mut all) = position(device, outer);
     path.push('_');
     path.push_str(local(&outer.module_def_id, &module.prototype_id));
-    rounds.push(1);
-    rounds.extend(from_the_inside_out);
+    all.extend(rounds);
 
-    (path, rounds)
+    (path, all)
 }

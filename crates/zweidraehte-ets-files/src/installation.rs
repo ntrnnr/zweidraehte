@@ -1,9 +1,10 @@
-//! What a `.knxproj` says about an installation, for an import.
+//! What a `.knxproj` says about an installation, for an import or an export.
 //!
-//! [`schema::project`](crate::schema::project) has the documents this crate
-//! writes. This module reads the ones ETS writes, of any schema version, and
+//! [`schema::project`](crate::schema::project) has the documents of a generated
+//! project. This module reads the ones ETS writes, of any schema version, and
 //! gives them one shape: references are spelled out, links are in one list
-//! whose first one sends, and a line always has segments.
+//! whose first one sends, and a line always has segments. [`write_installation`]
+//! and [`write_information`] make documents of that shape again, for an export.
 //!
 //! A project holds much that an import has no use for or does not know. None
 //! of it is dropped unnoticed: every element and attribute that is neither
@@ -13,10 +14,15 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::element::{DocumentError, Element};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use quick_xml::Reader;
-use quick_xml::events::{BytesStart, Event};
+
+mod order;
+mod write;
+
+pub use order::module_places;
+pub use write::{WriteError, write_information, write_installation};
 
 // ================================================================================
 // The installation
@@ -60,16 +66,36 @@ pub struct EtsInstallation {
 /// A secret as the file spells it: a password as its text, and a key in
 /// Base64. It stays out of what is printed for debugging.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Secret(String);
+pub struct Secret {
+    text: String,
+    /// The key that is made from a password, in Base64. It is not read: a
+    /// file has it beside the password, which says the same.
+    derived: Option<String>,
+}
 
 impl Secret {
+    /// A password as its text.
+    pub fn password(text: impl Into<String>) -> Self {
+        Self { text: text.into(), derived: None }
+    }
+
+    /// A password with the key that is made from it, which ETS keeps with it.
+    pub fn password_with_key(text: impl Into<String>, key: &[u8]) -> Self {
+        Self { text: text.into(), derived: Some(BASE64.encode(key)) }
+    }
+
+    /// A key, which is spelled in Base64.
+    pub fn key(key: &[u8; 16]) -> Self {
+        Self { text: BASE64.encode(key), derived: None }
+    }
+
     pub fn expose(&self) -> &str {
-        &self.0
+        &self.text
     }
 
     /// The key this is the Base64 text of.
     pub fn key16(&self) -> Option<[u8; 16]> {
-        BASE64.decode(&self.0).ok()?.try_into().ok()
+        BASE64.decode(&self.text).ok()?.try_into().ok()
     }
 }
 
@@ -147,6 +173,13 @@ pub struct EtsDevice {
     pub is_rf_retransmitter: bool,
     pub installation_hints: Option<String>,
     pub is_broken: bool,
+    /// The tool key that the device was last given. Without it, ETS takes a
+    /// device for one that still has its factory key.
+    pub loaded_tool_key: Option<Secret>,
+    /// The number of the last secured telegram that was sent to the device.
+    pub sequence_number: Option<u64>,
+    /// What the plug-in of its product stored with it.
+    pub rest: EtsRest,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -164,6 +197,8 @@ pub struct EtsInterface {
     /// Its number in the product. The tunnels on additional addresses count
     /// from 1, and 0 is the connection that has the address of the device.
     pub number: u8,
+    /// Its identifier in the application program, which ends in the number.
+    pub reference: String,
     pub labels: EtsLabels,
     /// The identifiers of the group addresses that are used through it.
     pub links: Vec<String>,
@@ -179,20 +214,32 @@ pub struct EtsParameter {
 }
 
 /// An instance of a module of the application program.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EtsModule {
     /// Such as `MD-1_M-4_MI-2`, or `MD-1_M-4_MI-2_SM-1_M-3_MI-1` for a module
-    /// inside that one.
+    /// inside that one. The number after `MI-` is made of the rounds: `MI-2-3`
+    /// is from the third round of a repetition inside the second of another.
     pub id: String,
     /// The module in the application program, after the ones that it is in:
     /// `MD-1_M-4` and `MD-1_M-4_SM-1_M-3`.
     pub module: String,
-    /// For every repetition around the module, from the inside out, the
-    /// round that made this instance. The first round is 1. For a module
-    /// inside another one, those of the outer one are first, with one more
-    /// that is always 1 after them.
-    pub rounds: Vec<u32>,
+    /// What made this instance: every repetition around the module, from the
+    /// outermost one inwards, and then the module itself. For a module inside
+    /// another one, those of the outer one are first.
+    pub order: Vec<EtsRound>,
+    /// The identifier and the value of each argument.
+    pub arguments: Vec<(String, String)>,
+}
+
+/// A round of a repetition. A module itself is in its first round always.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EtsRound {
+    /// Where the repetition is in the dynamic part that it is written in: the
+    /// number of elements that start ahead of it.
+    pub element: u32,
+    /// Counted from 1.
+    pub round: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -313,8 +360,41 @@ pub struct EtsInformation {
     pub group_address_style: Option<String>,
     pub tasks: Vec<EtsTask>,
     pub certificates: Vec<EtsCertificate>,
+    /// What tells ETS that two files hold the same project, a UUID.
+    pub guid: Option<String>,
+    /// What only ETS and its apps have a use for: the log of the project, and
+    /// which files the apps have in it.
+    pub rest: EtsRest,
     /// As with [`EtsInstallation::not_read`].
     pub not_read: BTreeMap<String, usize>,
+}
+
+/// A new identifier for a project ([`EtsInformation::guid`]).
+pub fn new_guid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// A part of a document that this crate does not look into. An export puts it
+/// back where it was.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EtsRest(Element);
+
+impl EtsRest {
+    pub fn is_empty(&self) -> bool {
+        self.0.attributes.is_empty() && self.0.children.is_empty()
+    }
+
+    /// As one XML element.
+    pub fn to_xml(&self) -> String {
+        self.0.to_xml()
+    }
+
+    /// Read what [`to_xml`](Self::to_xml) wrote.
+    pub fn parse(source: &str) -> Result<Self, InstallationError> {
+        let mut document = Element::parse(source)?;
+
+        document.children.pop().map(Self).ok_or(DocumentError::Incomplete.into())
+    }
 }
 
 /// An entry in the list of what is to be done.
@@ -335,16 +415,18 @@ pub struct EtsCertificate {
     pub key: Secret,
 }
 
+impl EtsCertificate {
+    pub fn new(serial: [u8; 6], key: Secret) -> Self {
+        Self { serial, key }
+    }
+}
+
 /// Why a project document could not be read.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum InstallationError {
-    #[error("the project document is no XML")]
-    Xml(#[from] quick_xml::Error),
-    #[error("the project document is no XML: {0}")]
-    Attribute(#[from] quick_xml::events::attributes::AttrError),
-    #[error("the project document ends too early")]
-    Incomplete,
+    #[error("cannot read the project document")]
+    Document(#[from] DocumentError),
     #[error("{element}/{attribute} has the value {value:?}, which is none")]
     Value { element: String, attribute: &'static str, value: String },
 }
@@ -353,78 +435,9 @@ pub enum InstallationError {
 // The document as a tree
 // ================================================================================
 
-/// An element, which loses what is read of it. What is left in the end was
-/// not read.
-#[derive(Debug, Default)]
-struct Element {
-    name: String,
-    attributes: BTreeMap<String, String>,
-    children: Vec<Element>,
-}
-
 impl Element {
-    fn parse(source: &str) -> Result<Self, InstallationError> {
-        let mut reader = Reader::from_str(source.trim_start_matches('\u{feff}'));
-        // The document itself is the parent of its root.
-        let mut open = vec![Self::default()];
-
-        loop {
-            match reader.read_event()? {
-                Event::Start(start) => open.push(Self::new(&start)?),
-                Event::Empty(start) => {
-                    let element = Self::new(&start)?;
-                    open.last_mut().ok_or(InstallationError::Incomplete)?.children.push(element);
-                }
-                Event::End(_) => {
-                    let element = open.pop().ok_or(InstallationError::Incomplete)?;
-                    open.last_mut().ok_or(InstallationError::Incomplete)?.children.push(element);
-                }
-                Event::Eof => break,
-                // The values are all in attributes.
-                _ => {}
-            }
-        }
-
-        match (open.pop(), open.is_empty()) {
-            (Some(document), true) => Ok(document),
-            _ => Err(InstallationError::Incomplete),
-        }
-    }
-
-    fn new(start: &BytesStart<'_>) -> Result<Self, InstallationError> {
-        let name = String::from_utf8_lossy(start.local_name().as_ref()).into_owned();
-        let mut attributes = BTreeMap::new();
-
-        for attribute in start.attributes() {
-            let attribute = attribute?;
-            let key = String::from_utf8_lossy(attribute.key.as_ref()).into_owned();
-            attributes.insert(key, attribute.unescape_value()?.into_owned());
-        }
-
-        Ok(Self { name, attributes, children: Vec::new() })
-    }
-
-    /// Read the children called `name`.
-    fn take_all(&mut self, name: &str) -> Vec<Element> {
-        let (taken, left) = std::mem::take(&mut self.children).into_iter().partition(|child| child.name == name);
-        self.children = left;
-
-        taken
-    }
-
-    /// The children called `item` in the children called `list`. What else a
-    /// list has stays with it.
-    fn take_list(&mut self, list: &str, item: &str) -> Vec<Element> {
-        self.children.iter_mut().filter(|child| child.name == list).flat_map(|list| list.take_all(item)).collect()
-    }
-
-    /// Read a text. An empty one says nothing.
-    fn take(&mut self, attribute: &str) -> Option<String> {
-        self.attributes.remove(attribute).filter(|value| !value.is_empty())
-    }
-
     fn take_secret(&mut self, attribute: &str) -> Option<Secret> {
-        self.take(attribute).map(Secret)
+        self.take(attribute).map(Secret::password)
     }
 
     fn take_with<T>(
@@ -575,6 +588,9 @@ const READ_ELEMENTS: &[&str] = &[
 /// interface a computer uses, and says nothing about the installation.
 const SILENT_ELEMENTS: &[&str] = &["Arguments", "GroupObjectTree", "BusAccess"];
 
+/// What `project.xml` says of itself, which is not true of another file.
+const OUTDATED_INFORMATION: &[&str] = &["ArchivedVersion", "DeviceCount", "LastModified", "LastUsedPuid"];
+
 /// Bookkeeping: identifiers, when something was changed or loaded, and what
 /// follows from the product. Whether a device is loaded is among it, since
 /// what an import makes has no record of a load.
@@ -603,7 +619,6 @@ const SILENT_ATTRIBUTES: &[&str] = &[
     "LoadedDeviceManagementPasswordHash",
     "LoadedIPRoutingBackboneKey",
     "LoadedImage",
-    "LoadedToolKey",
     "MACAddress",
     "MediumConfigLoaded",
     "ParametersLoaded",
@@ -612,7 +627,6 @@ const SILENT_ATTRIBUTES: &[&str] = &[
     "Puid",
     "ReadMaxAPDULength",
     "ReadMaxRoutingAPDULength",
-    "SequenceNumber",
     "SequenceNumberTimestamp",
 ];
 
@@ -641,14 +655,17 @@ pub fn read_information(source: &str) -> Result<EtsInformation, InstallationErro
     let mut document = Element::parse(source)?;
     let mut information = EtsInformation::default();
 
-    for mut root in document.take_all("KNX") {
-        for mut element in root.take_list("Project", "ProjectInformation") {
+    for mut project in document.take_list("KNX", "Project") {
+        let mut rest = Element { name: project.name.clone(), ..Element::default() };
+
+        for mut element in project.take_all("ProjectInformation") {
             information.labels = element.take_labels();
             information.number = element.take("ProjectNumber");
             information.contract = element.take("ContractNumber");
             information.start = element.take("ProjectStart");
             information.end = element.take("ProjectEnd");
             information.group_address_style = element.take("GroupAddressStyle");
+            information.guid = element.take("Guid");
 
             for mut task in element.take_list("ToDoItems", "ToDoItem") {
                 information.tasks.push(EtsTask {
@@ -667,8 +684,20 @@ pub fn read_information(source: &str) -> Result<EtsInformation, InstallationErro
                 certificate.count_rest(&mut information.not_read);
             }
 
-            element.count_rest(&mut information.not_read);
+            // Passwords do not belong into a file that is not protected.
+            for password in ["ProjectPassword", "ProjectTracingPassword"] {
+                if element.take(password).is_some() {
+                    *information.not_read.entry(format!("ProjectInformation/{password}")).or_default() += 1;
+                }
+            }
+            element.attributes.retain(|attribute, _| !OUTDATED_INFORMATION.contains(&attribute.as_str()));
+            element.children.retain(|list| !["ToDoItems", "DeviceCertificates"].contains(&list.name.as_str()));
+            rest.children.push(element);
         }
+
+        project.children.retain(|child| child.name != "Installations");
+        rest.children.append(&mut project.children);
+        information.rest = EtsRest(rest);
     }
 
     Ok(information)
@@ -817,13 +846,25 @@ fn read_device(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> 
         device.modules.push(EtsModule {
             module: id.split('_').filter(is_module).collect::<Vec<_>>().join("_"),
             id,
-            rounds: module.take_with("RepeatIndex", read_rounds)?.unwrap_or_default(),
+            order: module.take_with("RepeatIndex", read_order)?.unwrap_or_default(),
+            arguments: module
+                .take_list("Arguments", "Argument")
+                .into_iter()
+                .filter_map(|mut argument| Some((argument.take("RefId")?, argument.attributes.remove("Value")?)))
+                .collect(),
         });
         module.count_rest(not_read);
     }
 
     for object in element.take_list("ComObjectInstanceRefs", "ComObjectInstanceRef") {
         device.objects.push(read_object(object, not_read)?);
+    }
+
+    // The channels of the product. What they are called follows from it, unless
+    // somebody named one.
+    for mut channel in element.take_list("ChannelInstances", "ChannelInstance") {
+        channel.take("RefId");
+        channel.count_rest(not_read);
     }
 
     for mut address in element.take_list("AdditionalAddresses", "Address") {
@@ -848,6 +889,8 @@ fn read_device(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> 
         device.tool_key = security.take_secret("ToolKey");
         device.authentication_code = security.take_secret("DeviceAuthenticationCode");
         device.management_password = security.take_secret("DeviceManagementPassword");
+        device.loaded_tool_key = security.take_secret("LoadedToolKey");
+        device.sequence_number = security.take_number("SequenceNumber")?;
         security.count_rest(not_read);
     }
 
@@ -857,10 +900,12 @@ fn read_device(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> 
 
         // The identifier ends in the number: `BI-2`. A list without one is
         // taken as complete.
-        let number = interface.take("RefId").and_then(|id| id.rsplit_once("_BI-")?.1.parse().ok());
+        let reference = interface.take("RefId").unwrap_or_default();
+        let number = reference.rsplit_once("_BI-").and_then(|(_, number)| number.parse().ok());
         let number = number.or_else(|| u8::try_from(index + 1).ok()).unwrap_or(0);
         let mut read = EtsInterface {
             number,
+            reference,
             labels: interface.take_labels(),
             links: Vec::new(),
             password: interface.take_secret("Password"),
@@ -871,6 +916,11 @@ fn read_device(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> 
         }
         device.interfaces.push(read);
         interface.count_rest(not_read);
+    }
+
+    let binary = element.take_all("BinaryData");
+    if !binary.is_empty() {
+        device.rest = EtsRest(Element { name: element.name.clone(), children: binary, ..Element::default() });
     }
 
     element.count_rest(not_read);
@@ -1007,20 +1057,15 @@ fn local_id(id: &str) -> &str {
     }
 }
 
-/// The rounds in `9934x2 9935x1`, which is `[2]`.
-///
-/// There is an entry for each repetition around a module and one more, which is
-/// always in its first round: the program as a whole. A module that nothing
-/// repeats has that one alone. The number ahead of the `x` counts elements of
-/// the program and is no identifier.
-// TODO: no project known here has a repetition in another one. That their
-// entries go from the inside out follows from the program being the last.
-fn read_rounds(text: &str) -> Option<Vec<u32>> {
-    let mut rounds: Vec<u32> =
-        text.split_ascii_whitespace().map(|repeat| repeat.split_once('x')?.1.parse().ok()).collect::<Option<_>>()?;
-    rounds.pop();
+/// The rounds in `9934x2 9935x1`.
+fn read_order(text: &str) -> Option<Vec<EtsRound>> {
+    let read = |entry: &str| {
+        let (element, round) = entry.split_once('x')?;
 
-    Some(rounds)
+        Some(EtsRound { element: element.parse().ok()?, round: round.parse().ok()? })
+    };
+
+    text.split_ascii_whitespace().map(read).collect()
 }
 
 /// The text of a comment, which is RTF where it was typed with formatting.
@@ -1176,7 +1221,8 @@ mod tests {
         assert_eq!(device.parameters[0].value, "");
         assert_eq!(device.objects[0].links, ["GA-2", "GA-1"]);
         assert_eq!((device.objects[0].read, device.objects[0].priority.as_deref()), (Some(false), Some("Alert")));
-        assert_eq!(device.modules[0].rounds, [2]);
+        let order = [EtsRound { element: 9934, round: 2 }, EtsRound { element: 9935, round: 1 }];
+        assert_eq!(device.modules[0].order, order);
         assert_eq!(device.objects[1].text.as_deref(), Some("Own text"));
         assert_eq!(device.additional_addresses[0].number, 101);
         let [tunnel] = &device.interfaces[..] else { panic!("there is one") };
@@ -1205,8 +1251,13 @@ mod tests {
         assert_eq!((hall.is_secured, hall.is_central), (None, true));
 
         // What an import can take no notice of is all that is left.
-        let not_read = [("ChannelInstance/Name".to_owned(), 1), ("ChannelInstance/RefId".to_owned(), 2)];
-        assert_eq!(installation.not_read, BTreeMap::from(not_read));
+        assert_eq!(installation.not_read, BTreeMap::from([("ChannelInstance/Name".to_owned(), 1)]));
+
+        // An export has all the rest.
+        let (written, _) = write_installation("P-0001", &installation).expect("each address is in a range");
+        let again = read_installations(&written).expect("it can be read").remove(0);
+        let expected = EtsInstallation { not_read: BTreeMap::new(), ..installation };
+        assert_eq!(format!("{again:#?}"), format!("{expected:#?}"));
     }
 
     #[test]
@@ -1247,8 +1298,14 @@ mod tests {
         assert_eq!(information.tasks, [EtsTask { text: "Paint".into(), is_done: true, about: Some("1.1".into()) }]);
         assert_eq!(information.certificates[0].serial, [0, 0xfa, 0, 0, 0, 1]);
         assert_eq!(information.certificates[0].key.key16().map(|key| key[15]), Some(15));
-        let not_read = [("ProjectTraces".to_owned(), 1)];
-        assert_eq!(information.not_read, BTreeMap::from(not_read));
+        assert_eq!(information.not_read, BTreeMap::new());
+        assert!(information.rest.to_xml().contains("<ProjectTraces"), "{}", information.rest.to_xml());
+        assert_eq!(EtsRest::parse(&information.rest.to_xml()).expect("it is XML"), information.rest);
+
+        let written = write_information("P-0001", &information, 7);
+        assert!(written.contains(r#"LastUsedPuid="7""#), "{written}");
+        let again = read_information(&written).expect("it can be read");
+        assert_eq!(format!("{again:#?}"), format!("{information:#?}"));
     }
 
     #[test]
@@ -1260,6 +1317,23 @@ mod tests {
             ),
             Err(InstallationError::Value { attribute: "Address", .. })
         ));
+    }
+
+    #[test]
+    fn an_export_escapes_what_xml_cannot_have_and_loses_no_address() {
+        let labels = |name: &str| EtsLabels { name: Some(name.to_owned()), ..EtsLabels::default() };
+        let name = "\"A\" & <B>\r\n\tC\u{1}";
+        let address = EtsGroupAddress { id: "GA-1".into(), address: 5, labels: labels(name), ..Default::default() };
+        let mut installation = EtsInstallation { group_addresses: vec![address], ..Default::default() };
+
+        let lost = write_installation("P-0001", &installation).expect_err("there is no range");
+        assert_eq!(lost.to_string(), "the group address 5 is in no range");
+
+        installation.ranges.push(EtsGroupRange { end: 2047, ..Default::default() });
+        let (written, last) = write_installation("P-0001", &installation).expect("there is one now");
+        let again = read_installations(&written).expect("it can be read").remove(0);
+        assert_eq!(again.group_addresses[0].labels.name.as_deref(), Some(&name[..name.len() - 1]));
+        assert_eq!(last, 2);
     }
 
     #[test]

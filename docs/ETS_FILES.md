@@ -395,6 +395,30 @@ store keeps the original archive byte-for-byte, checks available directory
 and registration signatures, and reports mismatches as warnings. See
 [Project package store](#project-package-store).
 
+The digest of a directory goes over its files in the order of their names, and
+that order is the one of a word sort in Windows: symbols before digits before
+letters, with hyphens and apostrophes ignored at first. A name with a character
+whose place in it is not known is refused, because the signature would look
+right here and wrong in ETS.
+
+### Writing a project
+
+`archive::write_project` makes a `.knxproj` from an `EtsProject` and the
+packages of its products:
+
+- `project.xml` and `0.xml` are written in schema 23.
+- Application programs are copied byte for byte.
+- `Hardware.xml`, `Catalog.xml` and `Baggages.xml` keep the entries in use.
+  Those of several packages of one manufacturer become one document, with the
+  newest schema among them.
+- The Master Data is the newest of all packages.
+- With a password, the project directory is an archive of its own with AES-256.
+  The signature is over the files as they are without it.
+
+A parameter is in the file when its value is not the declared one, wherever the
+value came from: also when the product assigned it, and when it starts with an
+`InitialValue`. Without it, whoever opens the file takes the declared value.
+
 ### Repackaging products from a project
 
 A `.knxproj` carries every product its project uses, but not as an

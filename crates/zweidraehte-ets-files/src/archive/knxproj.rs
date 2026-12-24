@@ -20,8 +20,8 @@ pub struct KnxprojArchive {
     raw: RawArchive,
 }
 
-/// One project in a `.knxproj`, read for an import.
-#[derive(Debug, Clone)]
+/// One project of a `.knxproj`.
+#[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct EtsProject {
     /// Its name, or its identifier where it has none.
@@ -30,6 +30,17 @@ pub struct EtsProject {
     pub number: u16,
     pub information: EtsInformation,
     pub installations: Vec<EtsInstallation>,
+    /// The other files of its directory by their paths in it, such as the
+    /// data of plug-ins and what a user attached.
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+impl EtsProject {
+    /// Its identifier, such as `P-0193`. Everything in it has an identifier
+    /// that starts with this one.
+    pub fn id(&self) -> String {
+        format!("P-{:04X}", self.number)
+    }
 }
 
 /// Why a project in an archive could not be read.
@@ -63,21 +74,17 @@ impl KnxprojArchive {
     /// protects them.
     pub fn read_project(&self, password: Option<&str>) -> Result<EtsProject, EtsProjectError> {
         let id = self.project_id()?;
-        let files = self.project_files(&id, password)?;
+        let mut files = self.project_files(&id, password)?;
 
-        let information = match files.get("project.xml") {
-            Some(bytes) => read_document(format!("{id}/project.xml"), bytes, read_information)?,
+        let information = match files.remove("project.xml") {
+            Some(bytes) => read_document(format!("{id}/project.xml"), &bytes, read_information)?,
             None => EtsInformation::default(),
         };
         let mut installations = Vec::new();
-        for (file, bytes) in &files {
-            let is_installation =
-                file.strip_suffix(".xml").is_some_and(|stem| stem.chars().all(|digit| digit.is_ascii_digit()));
-            if !is_installation {
-                continue;
-            }
-
-            installations.extend(read_document(format!("{id}/{file}"), bytes, read_installations)?);
+        let is_installation =
+            |file: &str| file.strip_suffix(".xml").is_some_and(|stem| stem.chars().all(|digit| digit.is_ascii_digit()));
+        for (file, bytes) in files.extract_if(.., |file, _| is_installation(file)) {
+            installations.extend(read_document(format!("{id}/{file}"), &bytes, read_installations)?);
         }
 
         Ok(EtsProject {
@@ -85,6 +92,7 @@ impl KnxprojArchive {
             information,
             number: id.strip_prefix("P-").and_then(|number| u16::from_str_radix(number, 16).ok()).unwrap_or(0),
             installations,
+            files,
         })
     }
 
@@ -367,7 +375,7 @@ fn protected_files(archive: &[u8], password: Option<&str>) -> Result<ProjectFile
 
 /// The password of a protected project's archive: 32 octets derived from what
 /// the user typed, as Base64.
-fn archive_password(password: &str) -> String {
+pub(super) fn archive_password(password: &str) -> String {
     const SALT: &[u8] = b"21.project.ets.knx.org";
     const ITERATIONS: u32 = 65_536;
 

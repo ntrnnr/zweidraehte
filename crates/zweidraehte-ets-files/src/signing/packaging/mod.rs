@@ -35,7 +35,8 @@ pub use packager::{
 };
 pub use repackage::{repackage_knxprod, synthesize_catalogue_xml};
 pub use signatures::{
-    sign_directory_contents, verify_directory_signature, verify_hardware_xml, verify_registration_signature,
+    sign_directory_contents, unsignable_character, verify_directory_signature, verify_hardware_xml,
+    verify_registration_signature,
 };
 
 /// Configuration for signing a KNX product package.

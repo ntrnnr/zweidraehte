@@ -7,6 +7,8 @@
 mod knxprod;
 mod knxproj;
 mod package_store;
+#[cfg(feature = "signing")]
+mod project_export;
 mod raw;
 
 pub use crate::product::{ApplicationProgramRelation, SelectedProduct};
@@ -24,6 +26,8 @@ pub use package_store::{
 pub use product_loader::{
     LoadedProgram, ProductLoadError, ProgramSelection, load_program, resolve_loose_application_program_pairing,
 };
+#[cfg(feature = "signing")]
+pub use project_export::{ProjectExportError, UsedProducts, write_project};
 pub use raw::{ArchiveEntry, RawArchive};
 
 /// Errors at the ZIP/container boundary.

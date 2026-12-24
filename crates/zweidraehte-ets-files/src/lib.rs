@@ -23,6 +23,7 @@
 //! [`project`] module's ETS `.knxproj` model.
 
 pub mod datapoint_types;
+mod element;
 pub mod installation;
 pub mod runtime;
 pub mod schema;
@@ -37,6 +38,7 @@ pub mod product;
 pub mod project;
 pub mod signing;
 
+pub use element::DocumentError;
 pub use runtime::device::Device;
 pub use runtime::parser::{ParseError, parse_application_program, parse_application_program_from_file};
 pub use schema::master_data::{MasterData, MasterDataError};
