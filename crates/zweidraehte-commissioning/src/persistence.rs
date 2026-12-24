@@ -1,5 +1,7 @@
 //! Record load and unload results in the project journal.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use crate::error::{Error, Result};
 use zweidraehte_download::LoadOutcome;
 use zweidraehte_project::{KeyId, KeyKind, KeyMaterialSource, KeyScope, ProjectEvent};
@@ -71,14 +73,22 @@ pub(super) fn record_outcome(
         | ProjectTask::Read => {
             unreachable!("a task that writes nothing returned before any record was made")
         }
-        ProjectTask::Update | ProjectTask::Load(_) => build::record_load(
-            &mut record,
-            planned.device().individual_address(),
-            planned.options(),
-            outcome.result.is_ok(),
-            digests,
-            loaded_credentials(&store, planned, outcome)?,
-        ),
+        ProjectTask::Update | ProjectTask::Load(_) => {
+            build::record_load(
+                &mut record,
+                planned.device().individual_address(),
+                planned.options(),
+                outcome.result.is_ok(),
+                digests,
+                loaded_credentials(&store, planned, outcome)?,
+            );
+
+            if outcome.result.is_ok() {
+                // A clock before 1970 is not set, and says nothing.
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
+                record.loaded_at = now.and_then(|now| i64::try_from(now.as_secs()).ok());
+            }
+        }
     }
 
     // The record names its differential image by the hashes of its files,

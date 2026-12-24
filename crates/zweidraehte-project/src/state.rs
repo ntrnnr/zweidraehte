@@ -135,6 +135,12 @@ pub struct DeviceProgrammingRecord {
     /// stamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub differential: Option<DifferentialRecord>,
+    /// When the last load that went through ended, whatever part it loaded,
+    /// in seconds since the Unix epoch (UTC). A load that fails and an unload
+    /// leave it as it is. Nothing is decided by it, it is for the user only.
+    /// Records made before it existed do not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_at: Option<i64>,
 }
 
 /// A download's stamp and where the image that goes with it is kept.

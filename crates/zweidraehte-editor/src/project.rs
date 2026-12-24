@@ -66,6 +66,10 @@ pub struct ProjectEditor {
     status: Option<StatusCalculation>,
     cache: ProjectStatusCache,
     snapshot: Option<ProgrammingSnapshot>,
+    /// The snapshot of an earlier draft, until the one of this draft is there.
+    outdated: Option<ProgrammingSnapshot>,
+    /// When each device was last loaded, in seconds since the Unix epoch.
+    loaded_at: BTreeMap<ProjectDeviceId, i64>,
     plans: BTreeMap<ProjectDeviceId, Arc<DownloadPlan>>,
     secured: BTreeSet<ProjectDeviceId>,
 }
@@ -95,6 +99,8 @@ impl ProjectEditor {
             status: None,
             cache: ProjectStatusCache::default(),
             snapshot: None,
+            outdated: None,
+            loaded_at: BTreeMap::new(),
             plans: BTreeMap::new(),
             secured: BTreeSet::new(),
         }
@@ -663,6 +669,36 @@ impl ProjectEditor {
 
     pub fn programming_status(&self, id: &ProjectDeviceId) -> Option<DeviceProgrammingStatus> {
         self.snapshot.as_ref()?.view().statuses.get(id).copied()
+    }
+
+    /// Whether the status of the draft as it is now has been calculated.
+    pub fn has_programming_status(&self) -> bool {
+        self.snapshot.is_some()
+    }
+
+    /// The status to show while that of the draft is calculated: the one of
+    /// the draft, or else the last one, which edits may have outdated since.
+    /// Decide nothing by it; [`Self::programming_status`] is for that. After
+    /// a calculation that failed there is none.
+    pub fn last_programming_status(&self, id: &ProjectDeviceId) -> Option<DeviceProgrammingStatus> {
+        self.last_snapshot()?.view().statuses.get(id).copied()
+    }
+
+    /// Why the device could not be built, as of
+    /// [`Self::last_programming_status`].
+    pub fn last_unbuildable_reason(&self, id: &ProjectDeviceId) -> Option<&str> {
+        self.last_snapshot()?.view().unbuildable.get(id).map(String::as_str)
+    }
+
+    fn last_snapshot(&self) -> Option<&ProgrammingSnapshot> {
+        self.snapshot.as_ref().or(self.outdated.as_ref())
+    }
+
+    /// When a load of the device last went through, in seconds since the Unix
+    /// epoch. `None` also while the records have not been read, and for loads
+    /// of older versions, which did not record it.
+    pub fn loaded_at(&self, id: &ProjectDeviceId) -> Option<i64> {
+        self.loaded_at.get(id).copied()
     }
 
     /// Why the device's offline build failed, usually a fact only the

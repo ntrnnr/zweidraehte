@@ -418,6 +418,8 @@ fn a_journaled_load_makes_the_device_current_and_an_unload_makes_it_stale_again(
     let current = state(&session);
     assert_eq!(build::status(id.as_str(), Some(&current), address, planned.digests()), DeviceProgrammingStatus::ALL);
     assert_eq!(current.programming(id.as_str()).expect("record").individual_address, Some(address.0));
+    let loaded_at = current.programming(id.as_str()).expect("record").loaded_at;
+    assert!(loaded_at.is_some());
 
     // A failed partial load forgets the part it touched.
     let parameters = plan(ProjectTask::Load(DownloadOptions::PARAMETERS));
@@ -434,6 +436,7 @@ fn a_journaled_load_makes_the_device_current_and_an_unload_makes_it_stale_again(
 
     let status = build::status(id.as_str(), Some(&state(&session)), address, planned.digests());
     assert!(!status.parameters && status.group_communication && status.individual_address);
+    assert_eq!(state(&session).programming(id.as_str()).expect("record").loaded_at, loaded_at);
 
     // An unload of everything leaves nothing current.
     let unload = plan(ProjectTask::Unload(DownloadOptions::APPLICATION | DownloadOptions::NETWORK_CONFIGURATION));

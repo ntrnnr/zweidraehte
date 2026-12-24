@@ -79,9 +79,10 @@ impl ProjectEditor {
         self.await_status(messages, total);
     }
 
-    /// Forget the status and any calculation of it.
+    /// Forget any calculation of the status. The last one that was calculated
+    /// is only kept as such.
     pub fn invalidate_status(&mut self) {
-        self.snapshot = None;
+        self.outdated = self.snapshot.take().or(self.outdated.take());
         self.plans.clear();
         self.status = None;
     }
@@ -111,8 +112,9 @@ impl ProjectEditor {
                     status.total = total;
                     poll = StatusPoll::Progress;
                 }
-                Ok(StatusMessage::Planned { plans, cache }) => {
+                Ok(StatusMessage::Planned { plans, cache, loaded_at }) => {
                     self.plans = plans;
+                    self.loaded_at = loaded_at;
                     self.cache = cache;
                     poll = StatusPoll::Progress;
                 }
@@ -138,6 +140,7 @@ impl ProjectEditor {
 
                 self.cache = outcome.cache;
                 self.snapshot = Some(outcome.snapshot);
+                self.outdated = None;
                 self.secured = outcome.secured;
                 self.status = None;
 
@@ -145,6 +148,7 @@ impl ProjectEditor {
             }
             Err(error) => {
                 status.error = Some(error);
+                self.outdated = None;
 
                 StatusPoll::Failed
             }

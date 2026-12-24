@@ -67,6 +67,9 @@ pub enum StatusMessage {
     Planned {
         plans: BTreeMap<ProjectDeviceId, Arc<DownloadPlan>>,
         cache: ProjectStatusCache,
+        /// When each device was last loaded, as its record says it. This does
+        /// not wait for the status either.
+        loaded_at: BTreeMap<ProjectDeviceId, i64>,
     },
     Done(Result<Box<StatusOutcome>, String>),
 }
@@ -121,7 +124,17 @@ fn calculate(job: &mut StatusJob, tx: &Sender<StatusMessage>) -> Result<StatusOu
         let plan = DownloadPlan::new(builds, recorded_image(inputs.store(), id).as_ref());
         plans.insert(id.clone(), Arc::new(plan));
     }
-    let _ = tx.send(StatusMessage::Planned { plans, cache: job.cache.clone() });
+    let records = || inputs.store().state().into_iter().flat_map(|state| &state.programming);
+    let loaded_at = records()
+        .filter_map(|(id, record)| Some((ProjectDeviceId::new(id.as_str()).ok()?, record.loaded_at?)))
+        .collect();
+
+    // Each edit starts a calculation, and the answer to an older one is not
+    // waited for. The compilation below is most of the work, so it is not
+    // done for nobody.
+    if tx.send(StatusMessage::Planned { plans, cache: job.cache.clone(), loaded_at }).is_err() {
+        return Err("nobody waits for this status any more".into());
+    }
 
     let _ = tx.send(StatusMessage::Progress {
         label: "Comparing desired and programmed data".into(),
@@ -133,18 +146,10 @@ fn calculate(job: &mut StatusJob, tx: &Sender<StatusMessage>) -> Result<StatusOu
     // Only a programming record says what the device runs. The project's
     // `data_secure` line is intent and may not have been programmed yet; a
     // device left with a tool key runs Data Secure.
-    let secured = inputs
-        .store()
-        .state()
-        .map(|state| {
-            state
-                .programming
-                .iter()
-                .filter(|(_, record)| matches!(record.loaded_key, LoadedKeyRecord::Key { .. }))
-                .filter_map(|(id, _)| ProjectDeviceId::new(id.as_str()).ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let secured = records()
+        .filter(|(_, record)| matches!(record.loaded_key, LoadedKeyRecord::Key { .. }))
+        .filter_map(|(id, _)| ProjectDeviceId::new(id.as_str()).ok())
+        .collect();
 
     Ok(StatusOutcome { snapshot, cache: std::mem::take(&mut job.cache), secured })
 }
