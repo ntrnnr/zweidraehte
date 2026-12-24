@@ -16,10 +16,11 @@ use zweidraehte_commissioning::{
     needs_generated_keys,
 };
 use zweidraehte_project::{
-    AuthoredProject, CouplerRoutingPolicy, DeviceProgrammingStatus, IpServiceSecurity, NetId, NetSecurityPolicy,
-    ProjectDeviceDraft, ProjectDeviceId, ProjectStore, RenderError,
+    AuthoredProject, BusInterface, CouplerRoutingPolicy, DeviceProgrammingStatus, IpServiceSecurity, Labels, NetId,
+    NetSecurityPolicy, ObjectTexts, ProjectDeviceDraft, ProjectDeviceId, ProjectObjectConfiguration, ProjectStore,
+    RenderError,
 };
-use zweidraehte_proto::address::GroupAddress;
+use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::document::{DeviceSettings, PreparedProduct};
 use crate::product::{DownloadPlan, PreviewContext, ProductEditor};
@@ -33,6 +34,7 @@ mod status;
 mod tests;
 
 use history::History;
+use render::no_settings;
 pub(crate) use render::{NO_SPAN, assignment, draft_device};
 pub use status::{StatusInputs, StatusPoll};
 
@@ -384,6 +386,59 @@ impl ProjectEditor {
         routing: CouplerRoutingPolicy,
     ) -> Result<()> {
         self.edit_device_draft(id, label, |draft| draft.routing = Some(routing))
+    }
+
+    /// Give the object `number` other texts than its product does. Nothing of
+    /// this reaches the device, which can be left closed.
+    pub fn set_object_texts(
+        &mut self,
+        id: &ProjectDeviceId,
+        label: impl Into<String>,
+        number: u16,
+        texts: ObjectTexts,
+    ) -> Result<()> {
+        self.edit_device_draft(id, label, |draft| {
+            let object = draft.objects.entry(number).or_insert_with(|| no_settings(number));
+            object.texts = texts;
+            if *object == (ProjectObjectConfiguration { span: object.span, ..no_settings(number) }) {
+                draft.objects.remove(&number);
+            }
+        })
+    }
+
+    /// Say what the connection `number` of a device to computers is for. A
+    /// default one says nothing, and is taken out of the project.
+    pub fn set_bus_interface(
+        &mut self,
+        id: &ProjectDeviceId,
+        label: impl Into<String>,
+        number: u8,
+        interface: BusInterface,
+    ) -> Result<()> {
+        self.edit_device_draft(id, label, |draft| {
+            if interface == BusInterface::default() {
+                draft.details.interfaces.remove(&number);
+            } else {
+                draft.details.interfaces.insert(number, interface);
+            }
+        })
+    }
+
+    /// Say what an additional address of a KNX/IP device is for.
+    pub fn set_address_labels(
+        &mut self,
+        id: &ProjectDeviceId,
+        label: impl Into<String>,
+        address: IndividualAddress,
+        labels: Labels,
+    ) -> Result<()> {
+        self.edit_device_draft(id, label, |draft| {
+            if labels == Labels::default() {
+                draft.details.address_labels.remove(&address);
+            } else {
+                draft.details.address_labels.insert(address, labels);
+            }
+        })
     }
 
     /// Edit what the project has of a device, which does not have to be open.

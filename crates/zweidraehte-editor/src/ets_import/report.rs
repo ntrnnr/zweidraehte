@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use zweidraehte_project::{Diagnostic, GroupRange, ProjectDeviceId, SegmentRef};
+use zweidraehte_project::{Diagnostic, ProjectDeviceId, SegmentRef};
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 /// What an import made, and what of the file is not in it.
@@ -41,7 +41,7 @@ pub enum ImportNote {
     AdditionalAddressesSkipped { device: ProjectDeviceId, addresses: Vec<IndividualAddress> },
     /// The file has a value for a parameter that cannot be kept.
     ParameterSkipped { device: ProjectDeviceId, parameter: String, value: String, reason: ParameterProblem },
-    /// Links or flags of an object that the parameters hide, or that the
+    /// Links, flags or texts of an object that the parameters hide, or that the
     /// product does not have.
     ObjectSkipped { device: ProjectDeviceId, object: String, links: Vec<GroupAddress> },
     /// The link names a group address that the file does not have.
@@ -50,8 +50,8 @@ pub enum ImportNote {
     DataTypeSkipped { address: GroupAddress, data_type: String },
     /// A range that is neither a main nor a middle group.
     RangeSkipped { name: String, start: GroupAddress, end: GroupAddress },
-    /// A main or middle group keeps its name only.
-    RangeDescriptionSkipped { range: GroupRange },
+    /// The function has a group address that the file does not have.
+    FunctionPointSkipped { function: String },
     /// No device of the segment can couple it, so its devices are on the main
     /// segment of the line.
     SegmentMerged { segment: SegmentRef },
@@ -124,7 +124,7 @@ impl fmt::Display for ImportNote {
                 }
             }
             Self::ObjectSkipped { device, object, links } if links.is_empty() => {
-                write!(formatter, "{device}: the flags of the hidden object {object} are not taken over")
+                write!(formatter, "{device}: the flags and texts of the hidden object {object} are not taken over")
             }
             Self::ObjectSkipped { device, object, links } => {
                 write!(formatter, "{device}: the hidden object {object} is not linked with {}", list(links))
@@ -138,8 +138,8 @@ impl fmt::Display for ImportNote {
             Self::RangeSkipped { name, start, end } => {
                 write!(formatter, "the range {name:?} from {start} to {end} is neither a main nor a middle group")
             }
-            Self::RangeDescriptionSkipped { range } => {
-                write!(formatter, "group {range}: the description and the comment are not taken over")
+            Self::FunctionPointSkipped { function } => {
+                write!(formatter, "function {function}: has a group address that is not in the file")
             }
             Self::SegmentMerged { segment } => {
                 write!(formatter, "segment {segment} has no segment coupler; its devices are on the main segment now")

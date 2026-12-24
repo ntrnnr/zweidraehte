@@ -5,7 +5,7 @@ use std::fs;
 
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
-    AuthoredProject, IpServiceSecurity, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority,
+    AuthoredProject, IpServiceSecurity, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority, ObjectTexts,
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
@@ -14,6 +14,7 @@ use super::{ProjectEditor, SerialUpdates};
 use crate::fixture::{DELAY, LEVEL, PROJECT, bench, id, level, links, open, set_level};
 use crate::ip::{IpSide, first_configuration, free_addresses};
 use crate::keys::EditableKey;
+use crate::product::ProductEditor;
 use crate::session::{Session, SessionSettings};
 use crate::topology::TopologyAction;
 use crate::{Error, ObjectFlag};
@@ -411,6 +412,29 @@ fn a_save_leaves_a_project_edited_outside_alone() {
     editor.save(None).expect_err("the saved project is another one");
     assert_eq!(fs::read_to_string(editor.path()).expect("project reads"), outside);
     assert!(editor.has_unsaved_edits(), "the draft is kept");
+}
+
+#[test]
+fn the_texts_of_an_object_stay_while_it_is_hidden() {
+    let (_directory, mut editor) = bench();
+    let texts = ObjectTexts { name: Some("Ceiling".into()), ..ObjectTexts::default() };
+    editor.set_object_texts(&id("button"), "Renamed the object", 0, texts.clone()).expect("the project takes them");
+
+    // Without a link the texts are all that is said of the object, and with 42
+    // the product does not have it.
+    let unlink = |product: &mut ProductEditor| product.set_group_addresses(0, &[]);
+    editor.edit_device(&id("button"), "Changed button", unlink).expect("the link can go");
+    set_level(&mut editor, "button", 42).expect("level is in range");
+    assert_eq!(editor.project().devices["button"].objects[&0].texts, texts);
+
+    editor.close_device(&id("button"));
+    open(&mut editor, "button");
+    set_level(&mut editor, "button", 60).expect("level is in range");
+    assert_eq!(editor.project().devices["button"].objects[&0].texts, texts);
+
+    let label = "Renamed the object";
+    editor.set_object_texts(&id("button"), label, 0, ObjectTexts::default()).expect("the project takes them");
+    assert!(!editor.project().devices["button"].objects.contains_key(&0), "there is nothing left to say of it");
 }
 
 #[test]

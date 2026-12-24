@@ -14,8 +14,8 @@ use zweidraehte_editor::{Session, error_message};
 use zweidraehte_ets_files::archive::{PackageCatalogLeaf, PackageCatalogSelector};
 use zweidraehte_ets_files::schema::CouplerCapability;
 use zweidraehte_project::{
-    AuthoredProject, DraftNet, GroupRange, Labels, LineDraft, Medium, NetId, NetSecurityPolicy, ProjectDeviceId,
-    SegmentDraft, SegmentRef, SpaceDraft, SpaceId, SpaceKind,
+    AuthoredProject, DraftNet, GroupRange, GroupRangeDraft, Labels, LineDraft, Medium, NetId, NetSecurityPolicy,
+    ProjectDeviceId, SegmentDraft, SegmentRef, SpaceDraft, SpaceId, SpaceKind,
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
@@ -637,7 +637,7 @@ impl AddForm {
                         taken.insert(id.clone());
                         let id = SpaceId::new(id).expect("an identifier was made");
 
-                        SpaceDraft { id, kind, labels: labels(&planned.name) }
+                        SpaceDraft { id, kind, labels: labels(&planned.name), details: Default::default() }
                     })
                     .collect();
 
@@ -695,7 +695,12 @@ impl AddForm {
                     .collect();
 
                 let edits = ranges.iter().map(|(range, name)| {
-                    move |project: &AuthoredProject| project.render_group_range_update(*range, Some(name))
+                    move |project: &AuthoredProject| {
+                        let name = Some((*name).to_owned());
+
+                        project
+                            .render_group_range_update(&GroupRangeDraft { name, ..project.group_range_draft(*range) })
+                    }
                 });
                 let result = editor.edit_project_in_turn(done, edits);
 

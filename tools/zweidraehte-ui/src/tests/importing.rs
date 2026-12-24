@@ -11,7 +11,7 @@ const INFORMATION: &str = r#"<KNX xmlns="http://knx.org/xml/project/13"><Project
 const INSTALLATION: &str = r#"<KNX xmlns="http://knx.org/xml/project/13"><Project Id="P-0001"><Installations><Installation Name="">
   <Topology><Area Address="1" Name="Ground"><Line Address="1" Name="Class rooms" MediumTypeRefId="MT-0"/></Area>
     <UnassignedDevices><DeviceInstance Id="P-0001-0_DI-1" Name="Spare"/></UnassignedDevices></Topology>
-  <Buildings><BuildingPart Type="Building" Name="Main building"><Function Name="Light"/></BuildingPart></Buildings>
+  <Buildings><BuildingPart Type="Building" Name="Main building"></BuildingPart></Buildings><P2PLinks><P2PLink/></P2PLinks>
   <GroupAddresses><GroupRanges><GroupRange RangeStart="1" RangeEnd="2047" Name="Lights"><GroupRange RangeStart="1" RangeEnd="255" Name="Switching">
     <GroupAddress Id="P-0001-0_GA-1" Address="1" Name="Class room light" DatapointType="DPST-1-1"/>
   </GroupRange></GroupRange></GroupRanges></GroupAddresses>
@@ -77,7 +77,7 @@ fn a_file_is_imported_opened_and_reported() {
     wait_for(&mut harness, "school is imported");
     assert!(has_text(&harness, "Devices: 0 · Group addresses: 1"));
     assert!(has_text(&harness, "Devices that are missing because they were on no line"));
-    assert!(has_text(&harness, "Function (1)"));
+    assert!(has_text(&harness, "P2PLinks (1)"));
 
     let target = file.path.with_file_name("school").join("school.knx");
     let target = target.canonicalize().expect("the project is there");

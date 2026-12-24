@@ -48,7 +48,7 @@ impl Import<'_> {
         }
 
         let mut certificates = BTreeMap::new();
-        for certificate in &self.project.certificates {
+        for certificate in &self.project.information.certificates {
             match certificate.key.key16() {
                 Some(key) => {
                     certificates.insert(certificate.serial, encode_fdsk_label(certificate.serial, key));
@@ -102,14 +102,15 @@ fn passwords<'s>(device: &ProjectDeviceDraft, placed: &Placed<'s>) -> Vec<(KeyId
         passwords.push((user(*management), password));
     }
     if security.tunnelling == IpServiceSecurity::Secure {
-        // The file numbers the tunnels, and the project the addresses they
-        // have. The first address is the device's own, which is a tunnel only
-        // where the device takes no others.
+        // The file numbers the tunnels from 1, and the project the addresses
+        // they have. The first address is the device's own, which is a tunnel
+        // only where the device takes no others.
         let is_on_own =
             ip_side(placed.product.product(), placed.medium).is_none_or(|side| side.additional_addresses == 0);
         for binding in &security.tunnelling_users {
-            let tunnel = usize::from(binding.address_index).checked_sub(usize::from(!is_on_own));
-            if let Some(password) = tunnel.and_then(|tunnel| source.tunnel_passwords.get(&tunnel)) {
+            let number = binding.address_index + u8::from(is_on_own);
+            let tunnel = source.interfaces.iter().find(|interface| interface.number == number);
+            if let Some(password) = tunnel.and_then(|tunnel| tunnel.password.as_ref()) {
                 passwords.push((user(binding.user_id), password));
             }
         }

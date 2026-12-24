@@ -25,17 +25,20 @@ use std::sync::Arc;
 
 use zweidraehte_ets_files::archive::{EtsProject, EtsProjectError, KnxprojArchive, PackageCatalogLeaf, PackageStore};
 use zweidraehte_ets_files::installation::{
-    EtsDevice, EtsGroupRange, EtsInstallation, EtsLabels, EtsLine, EtsSegment, EtsSpace,
+    EtsDevice, EtsFunction, EtsGroupRange, EtsInstallation, EtsInterface, EtsLabels, EtsLine, EtsSegment, EtsSpace,
+    EtsTrade,
 };
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_ets_files::runtime::configuration::ProductDptReferences;
 use zweidraehte_ets_files::schema::CouplerCapability;
 use zweidraehte_project::{
-    AreaDraft, AuthoredProject, CouplerRoutingPolicy, DataSecureMode, DomainAddress, DraftNet, GroupRange,
-    GroupRangeDraft, IpAssignment, IpLineConfiguration, IpServiceSecurity, Labels, LineDraft, LineTreeDraft, Medium,
-    MembershipRole, NetId, NetSecurityPolicy, ObjectMembership, ProductReference, ProjectDeviceDraft, ProjectDeviceId,
-    ProjectDeviceRf, ProjectDraft, ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId, ProjectStore,
-    SegmentDraft, SegmentRef, SegmentTreeDraft, SpaceDraft, SpaceId, SpaceKind, SpaceTreeDraft, render_project,
+    AreaDraft, AuthoredProject, BusInterface, Completion, CouplerRoutingPolicy, DataSecureMode, DeviceDetails,
+    DomainAddress, DraftNet, FunctionDraft, FunctionId, FunctionPoint, GroupAddressStyle, GroupRange, GroupRangeDraft,
+    IpAssignment, IpLineConfiguration, IpServiceSecurity, Labels, LineDraft, LineTreeDraft, Medium, MembershipRole,
+    NetId, NetSecurityPolicy, ObjectMembership, ProductReference, ProjectDeviceDraft, ProjectDeviceId, ProjectDeviceRf,
+    ProjectDraft, ProjectInformation, ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId,
+    ProjectStore, SegmentDraft, SegmentRef, SegmentTreeDraft, SpaceDetails, SpaceDraft, SpaceId, SpaceKind,
+    SpaceTreeDraft, Task, TradeDraft, TradeId, TradeTreeDraft, render_project,
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
@@ -121,8 +124,12 @@ struct Import<'s> {
     products: BTreeMap<String, Arc<SelectedProduct>>,
     /// The net of each group address, by its identifier in the file.
     nets: BTreeMap<String, (NetId, GroupAddress)>,
-    /// The space of each device, by its identifier in the file.
+    /// The space of each device, by its identifier in the file, and its trades.
     locations: BTreeMap<String, SpaceId>,
+    trades: BTreeMap<String, Vec<TradeId>>,
+    /// The identifiers that the functions have, which count in the whole
+    /// project.
+    functions: BTreeSet<String>,
     devices: BTreeMap<ProjectDeviceId, Placed<'s>>,
     /// The addresses that something in the file has, and those that a device in
     /// the project has already.
@@ -139,7 +146,7 @@ impl<'s> Import<'s> {
 
         let others = project.installations.iter().filter(|other| !std::ptr::eq(*other, source));
         report.notes.extend(others.map(|other| ImportNote::OtherInstallation { name: other.name.clone() }));
-        for (what, count) in project.not_read.iter().chain(&source.not_read) {
+        for (what, count) in project.information.not_read.iter().chain(&source.not_read) {
             report.notes.push(ImportNote::NotRead { what: what.clone(), count: *count });
         }
 
@@ -147,8 +154,8 @@ impl<'s> Import<'s> {
         let mut reserved = BTreeSet::new();
         for (area, line) in lines(source) {
             for device in line.segments.iter().flat_map(|segment| &segment.devices) {
-                let numbers = device.address.iter().chain(&device.additional_addresses);
-                reserved.extend(numbers.map(|number| IndividualAddress::new(area, line.number, *number).0));
+                let numbers = device.address.into_iter().chain(additional_addresses(device));
+                reserved.extend(numbers.map(|number| IndividualAddress::new(area, line.number, number).0));
             }
         }
 
@@ -160,6 +167,8 @@ impl<'s> Import<'s> {
             products: BTreeMap::new(),
             nets: BTreeMap::new(),
             locations: BTreeMap::new(),
+            trades: BTreeMap::new(),
+            functions: BTreeSet::new(),
             devices: BTreeMap::new(),
             reserved,
             used: BTreeSet::new(),
@@ -173,13 +182,13 @@ impl<'s> Import<'s> {
     }
 
     fn project(&mut self) -> Result<ProjectDraft> {
-        let mut heading = vec![self.project.name.clone()];
-        heading.extend(self.project.comment.clone());
-
+        let information = self.information();
         let nets = self.nets();
         let ranges = self.ranges();
         let mut taken = BTreeSet::new();
         let spaces = self.source.spaces.iter().map(|space| self.space(space, &mut taken)).collect();
+        let mut known = BTreeSet::new();
+        let trades = self.source.trades.iter().map(|trade| self.trade(trade, &mut known)).collect();
 
         let mut areas = Vec::new();
         for area in &self.source.areas {
@@ -189,7 +198,7 @@ impl<'s> Import<'s> {
             }
 
             let name = area.labels.name.clone().unwrap_or_else(|| area.number.to_string());
-            areas.push(AreaDraft { number: area.number, name, lines });
+            areas.push(AreaDraft { number: area.number, name, labels: labels(&area.labels), lines });
         }
         for device in &self.source.unassigned {
             self.note(ImportNote::DeviceUnassigned { device: name_of(device) });
@@ -199,7 +208,35 @@ impl<'s> Import<'s> {
         self.report.nets = nets.len();
         self.report.spaces = taken.len();
 
-        Ok(ProjectDraft { heading, ranges, nets, spaces, areas })
+        Ok(ProjectDraft { heading: Vec::new(), information, ranges, nets, spaces, trades, areas })
+    }
+
+    fn information(&mut self) -> ProjectInformation {
+        let source = &self.project.information;
+        let style = source.group_address_style.as_deref();
+
+        // An installation has a state of its own beside that of the project.
+        // Here there is one installation, and so one state.
+        let mut labels = labels(&source.labels);
+        if labels.completion == Completion::Undefined {
+            labels.completion = completion(self.source.completion.as_deref());
+        }
+
+        ProjectInformation {
+            labels,
+            number: source.number.clone(),
+            contract: source.contract.clone(),
+            start: source.start.clone(),
+            end: source.end.clone(),
+            group_address_style: style
+                .and_then(|style| spelled(GroupAddressStyle::ALL, GroupAddressStyle::as_str, style))
+                .unwrap_or(GroupAddressStyle::ThreeLevel),
+            tasks: source
+                .tasks
+                .iter()
+                .map(|task| Task { text: task.text.clone(), is_done: task.is_done, about: task.about.clone() })
+                .collect(),
+        }
     }
 
     // ================================================================================
@@ -270,10 +307,13 @@ impl<'s> Import<'s> {
         let range = GroupRange::new(main as u8, (!is_main).then_some(middle as u8)).filter(|_| is_whole);
         let Some(range) = range else { return self.skip_range(source) };
 
-        if source.labels.description.is_some() || source.labels.comment.is_some() {
-            self.note(ImportNote::RangeDescriptionSkipped { range });
-        }
-        drafts.push(GroupRangeDraft { range, name: source.labels.name.clone(), unfiltered: source.is_unfiltered });
+        drafts.push(GroupRangeDraft {
+            range,
+            name: source.labels.name.clone(),
+            description: source.labels.description.clone(),
+            comment: source.labels.comment.clone(),
+            unfiltered: source.is_unfiltered,
+        });
     }
 
     fn skip_range(&mut self, source: &EtsGroupRange) {
@@ -298,9 +338,54 @@ impl<'s> Import<'s> {
         });
         self.locations.extend(source.devices.iter().map(|device| (device.clone(), id.clone())));
 
+        let default_line = source.default_line.as_deref().and_then(|id| {
+            let (area, line) = lines(self.source).find(|(_, line)| line.id == id)?;
+
+            Some((area, line.number))
+        });
+        let details = SpaceDetails { number: source.number.clone(), usage: source.usage.clone(), default_line };
+
         SpaceTreeDraft {
-            space: SpaceDraft { id, kind, labels: labels(&source.labels) },
+            space: SpaceDraft { id, kind, labels: labels(&source.labels), details },
+            functions: source.functions.iter().map(|function| self.function(function)).collect(),
             spaces: source.spaces.iter().map(|space| self.space(space, taken)).collect(),
+        }
+    }
+
+    fn function(&mut self, source: &EtsFunction) -> FunctionDraft {
+        let id = identifier(source.labels.name.as_deref().unwrap_or_default(), "function", &mut self.functions);
+
+        let mut points = Vec::new();
+        for point in &source.points {
+            match self.nets.get(&point.link) {
+                Some((net, _)) => {
+                    points.push(FunctionPoint { net: net.clone(), role: point.role.clone(), name: point.name.clone() })
+                }
+                None => self.report.notes.push(ImportNote::FunctionPointSkipped { function: id.clone() }),
+            }
+        }
+
+        FunctionDraft {
+            id: FunctionId::new(id).expect("the identifier was made for the grammar"),
+            // The first type in the Master Data is the one for all else.
+            kind: source.kind.clone().unwrap_or_else(|| "FT-0".to_owned()),
+            labels: labels(&source.labels),
+            number: source.number.clone(),
+            points,
+        }
+    }
+
+    fn trade(&mut self, source: &EtsTrade, taken: &mut BTreeSet<String>) -> TradeTreeDraft {
+        let id = identifier(source.labels.name.as_deref().unwrap_or_default(), "trade", taken);
+        let id = TradeId::new(id).expect("the identifier was made for the grammar");
+
+        for device in &source.devices {
+            self.trades.entry(device.clone()).or_default().push(id.clone());
+        }
+
+        TradeTreeDraft {
+            trade: TradeDraft { id, labels: labels(&source.labels), number: source.number.clone() },
+            trades: source.trades.iter().map(|trade| self.trade(trade, taken)).collect(),
         }
     }
 
@@ -314,6 +399,13 @@ impl<'s> Import<'s> {
         let (main, others) = source.segments.split_first().ok_or(Error::UnknownLine(area, source.number))?;
 
         let at = SegmentRef { area, line: source.number, segment: main.number };
+        // The line speaks for its main segment too, which has this name unless
+        // somebody gave it another.
+        let mut said = main.labels.clone();
+        said.name = said.name.filter(|name| name != "Main segment" && Some(name) != source.labels.name.as_ref());
+        if said != EtsLabels::default() {
+            self.note(ImportNote::NotRead { what: format!("Segment {at}"), count: 1 });
+        }
         let medium = self.medium(main, at);
         let domain = self.domain(main, medium, at);
         let line = LineDraft {
@@ -344,7 +436,12 @@ impl<'s> Import<'s> {
             match on_segment.iter().position(|device| self.is_segment_coupler(&device.id)) {
                 Some(position) => {
                     let coupler = on_segment.remove(position);
-                    segments.push(SegmentTreeDraft { segment, coupler, devices: on_segment });
+                    segments.push(SegmentTreeDraft {
+                        segment,
+                        labels: labels(&other.labels),
+                        coupler,
+                        devices: on_segment,
+                    });
                 }
                 None => {
                     if !on_segment.is_empty() {
@@ -355,7 +452,7 @@ impl<'s> Import<'s> {
             }
         }
 
-        Ok(LineTreeDraft { line, devices, segments })
+        Ok(LineTreeDraft { line, labels: labels(&source.labels), devices, segments })
     }
 
     fn medium(&mut self, segment: &EtsSegment, at: SegmentRef) -> Medium {
@@ -500,8 +597,36 @@ impl<'s> Import<'s> {
             parameters: settings.parameters,
             inactive_parameters: settings.inactive_parameters,
             objects,
+            details: DeviceDetails {
+                installation_hints: source.installation_hints.clone(),
+                is_broken: source.is_broken,
+                trades: self.trades.get(&source.id).cloned().unwrap_or_default(),
+                interfaces: self.interfaces(source),
+                // Those of the addresses it takes, which is not known yet.
+                address_labels: BTreeMap::new(),
+            },
             nets: BTreeMap::new(),
         })
+    }
+
+    /// What the file says of the connections for computers. Those with nothing
+    /// but a password have it in the key store only.
+    fn interfaces(&mut self, source: &EtsDevice) -> BTreeMap<u8, BusInterface> {
+        let read = |interface: &EtsInterface| {
+            let mut nets: Vec<NetId> = Vec::new();
+            for (net, _) in interface.links.iter().filter_map(|link| self.nets.get(link)) {
+                if !nets.contains(net) {
+                    nets.push(net.clone());
+                }
+            }
+
+            (interface.number, BusInterface { labels: labels(&interface.labels), nets })
+        };
+
+        let mut interfaces: BTreeMap<_, _> = source.interfaces.iter().map(read).collect();
+        interfaces.retain(|_, interface| *interface != BusInterface::default());
+
+        interfaces
     }
 
     /// Devices of one product share it: parsing it takes longer than all else.
@@ -566,6 +691,7 @@ impl<'s> Import<'s> {
             });
             objects.insert(number, ProjectObjectConfiguration {
                 com_object: number,
+                texts: settings.texts,
                 memberships: memberships.collect(),
                 flags: settings.flags,
                 span: NO_SPAN,
@@ -592,9 +718,9 @@ impl<'s> Import<'s> {
             let note = |reason| ImportNote::IpSettingsSkipped { device: device.id.clone(), reason };
 
             let is_secured = source.authentication_code.is_some() || source.management_password.is_some();
-            let has_secured_tunnels = !source.tunnel_passwords.is_empty();
-            let at = |number: &u8| IndividualAddress::new(device.address.area(), device.address.line(), *number);
-            let mut additional: Vec<_> = source.additional_addresses.iter().map(at).collect();
+            let has_secured_tunnels = source.interfaces.iter().any(|interface| interface.password.is_some());
+            let at = |number| IndividualAddress::new(device.address.area(), device.address.line(), number);
+            let mut additional: Vec<_> = additional_addresses(source).map(at).collect();
 
             let side = ip_side(product.product(), *medium);
             let accepted = side.map_or(0, |side| side.additional_addresses).min(additional.len());
@@ -602,6 +728,11 @@ impl<'s> Import<'s> {
             if !addresses.is_empty() {
                 notes.push(ImportNote::AdditionalAddressesSkipped { device: device.id.clone(), addresses });
             }
+
+            let labelled =
+                source.additional_addresses.iter().map(|address| (at(address.number), labels(&address.labels)));
+            device.details.address_labels =
+                labelled.filter(|(at, labels)| additional.contains(at) && *labels != Labels::default()).collect();
 
             let ip = source.ip.as_ref().filter(|ip| ip.is_fixed);
             let Some(side) = side else {
@@ -615,6 +746,7 @@ impl<'s> Import<'s> {
             let first = first_configuration(&project, &project.devices[&device.id], &side, name);
             let mut next = first.clone();
             next.additional_individual_addresses = additional;
+            next.multicast_ttl = self.source.multicast_ttl.unwrap_or(next.multicast_ttl);
 
             match ip.map(|ip| (ip.address, ip.subnet_mask)) {
                 Some((Some(address), Some(subnet_mask))) => {
@@ -682,7 +814,20 @@ fn identifier(name: &str, kind: &str, taken: &mut BTreeSet<String>) -> String {
 }
 
 fn labels(source: &EtsLabels) -> Labels {
-    Labels { name: source.name.clone(), description: source.description.clone(), comment: source.comment.clone() }
+    Labels {
+        name: source.name.clone(),
+        description: source.description.clone(),
+        comment: source.comment.clone(),
+        completion: completion(source.completion.as_deref()),
+    }
+}
+
+fn completion(source: Option<&str>) -> Completion {
+    source.and_then(|name| spelled(Completion::ALL, Completion::as_str, name)).unwrap_or(Completion::Undefined)
+}
+
+fn additional_addresses(source: &EtsDevice) -> impl Iterator<Item = u8> {
+    source.additional_addresses.iter().map(|address| address.number)
 }
 
 /// What to call a device that is not in the project.
@@ -690,8 +835,12 @@ fn name_of(device: &EtsDevice) -> String {
     device.labels.name.clone().unwrap_or_else(|| device.id.clone())
 }
 
-/// The kinds have the same names, but for their spelling: `BuildingPart` is
-/// `building_part`.
 fn space_kind(name: &str) -> Option<SpaceKind> {
-    SpaceKind::ALL.iter().copied().find(|kind| kind.as_str().replace('_', "").eq_ignore_ascii_case(name))
+    spelled(SpaceKind::ALL, SpaceKind::as_str, name)
+}
+
+/// The one of `all` that the file calls `name`. The values have the same names
+/// here, but for their spelling: `BuildingPart` is `building_part`.
+fn spelled<T: Copy>(all: &[T], spelling: impl Fn(T) -> &'static str, name: &str) -> Option<T> {
+    all.iter().copied().find(|value| spelling(*value).replace('_', "").eq_ignore_ascii_case(name))
 }

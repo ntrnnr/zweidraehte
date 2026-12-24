@@ -40,14 +40,15 @@ pub use keys::{
     KeyEncoding, KeyEpoch, KeyId, KeyKind, KeyMetadata, KeyOrigin, KeyRecord, KeyScope, KeyState, format_serial,
 };
 pub use model::{
-    AuthoredGroupRange, BuildingSpace, CouplerRole, CouplerRoutingPolicy, DataSecureMode, Diagnostic, DiagnosticLevel,
-    DomainAddress, ExternalSender, GroupRange, InvalidIdentifier, IpAssignment, IpDeviceConfiguration,
-    IpLineConfiguration, IpSecurityIntent, IpServiceSecurity, IpTunnellingUserBinding, Labels, LineTopology, Medium,
-    MembershipRole, Net, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectMembership, ObjectPriority, ParamValue,
+    AuthoredGroupRange, BuildingSpace, BusInterface, Completion, CouplerRole, CouplerRoutingPolicy, DataSecureMode,
+    DeviceDetails, Diagnostic, DiagnosticLevel, DomainAddress, ExternalSender, Function, FunctionId, FunctionPoint,
+    GroupAddressStyle, GroupRange, InvalidIdentifier, IpAssignment, IpDeviceConfiguration, IpLineConfiguration,
+    IpSecurityIntent, IpServiceSecurity, IpTunnellingUserBinding, Labels, LineTopology, Medium, MembershipRole, Net,
+    NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectMembership, ObjectPriority, ObjectTexts, ParamValue,
     ParameterAssignment, PathHop, ProductReference, ProjectDevice, ProjectDeviceId, ProjectDeviceRf,
-    ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId, ProjectPackageIdError, RouterRole,
-    SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, Space, SpaceId, SpaceKind, TopologyArea, TopologyError,
-    TopologyLine, TopologySegment,
+    ProjectInformation, ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId, ProjectPackageIdError,
+    RouterRole, SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, Space, SpaceDetails, SpaceId, SpaceKind, Task,
+    TopologyArea, TopologyError, TopologyLine, TopologySegment, Trade, TradeId, TradeTree,
 };
 pub use state::{
     CredentialCommitment, DeviceProgrammingRecord, DeviceProgrammingStatus, DeviceSequenceObservation,
@@ -62,9 +63,10 @@ pub use storage::{
 };
 #[cfg(feature = "syntax")]
 pub use syntax::{
-    AreaDraft, AuthoredProject, Download, DraftNet, GroupRangeDraft, LineDraft, LineTreeDraft, ParseError,
-    ProjectDeviceDraft, ProjectDraft, RenderError, SecurityEdit, SecurityEffect, SegmentDraft, SegmentTreeDraft,
-    SpaceDraft, SpaceTreeDraft, ValidatedProject, ValidationError, render_project, render_single_device_project,
+    AreaDraft, AuthoredProject, Download, DraftNet, FunctionDraft, GroupRangeDraft, LineDraft, LineTreeDraft,
+    ParseError, ProjectDeviceDraft, ProjectDraft, RenderError, SecurityEdit, SecurityEffect, SegmentDraft,
+    SegmentTreeDraft, SpaceDraft, SpaceTreeDraft, TopologyPart, TradeDraft, TradeTreeDraft, ValidatedProject,
+    ValidationError, render_project, render_single_device_project,
 };
 pub use topology_input::{
     IpAssignmentKind, IpDeviceInput, STANDARD_ROUTING_MULTICAST, TopologyInputError, check_routing, ip_line,

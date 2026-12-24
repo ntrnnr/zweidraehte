@@ -7,8 +7,8 @@ use zweidraehte_ets_files::runtime::configuration::{
 };
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
-    AuthoredProject, DraftNet, MembershipRole, Net, NetId, NetSecurityPolicy, ObjectMembership, ParamValue,
-    ParameterAssignment, ProjectDevice, ProjectDeviceDraft, ProjectDeviceId, ProjectDeviceRf,
+    AuthoredProject, DraftNet, MembershipRole, Net, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectMembership,
+    ObjectTexts, ParamValue, ParameterAssignment, ProjectDevice, ProjectDeviceDraft, ProjectDeviceId, ProjectDeviceRf,
     ProjectObjectConfiguration, SourceSpan,
 };
 
@@ -57,6 +57,7 @@ pub(crate) fn draft_device(project: &AuthoredProject, device: &ProjectDevice) ->
         parameters: device.parameters.clone(),
         inactive_parameters: device.inactive_parameters.clone(),
         objects: device.objects.clone(),
+        details: device.details.clone(),
         nets: project.nets.values().map(|net| (net.id.clone(), draft_net(net))).collect(),
     }
 }
@@ -76,6 +77,12 @@ impl ProjectEditor {
         draft.inactive_parameters =
             hidden.map(|(id, value)| assignment(id.clone(), value.clone())).collect::<Result<_>>()?;
         draft.objects = objects(product, &mut draft.nets);
+        // The editor does not know the texts, and an object keeps its own while
+        // the parameters hide it.
+        for object in existing.objects.values().filter(|object| object.texts != ObjectTexts::default()) {
+            let kept = draft.objects.entry(object.com_object).or_insert_with(|| no_settings(object.com_object));
+            kept.texts = object.texts.clone();
+        }
         draft.data_secure = product.data_secure;
 
         // The editor switches these two. The slots are the project's, and
@@ -111,6 +118,16 @@ pub(crate) fn assignment(id: String, value: ParameterValue) -> Result<ParameterA
     };
 
     Ok(ParameterAssignment { id, value, span: NO_SPAN })
+}
+
+pub(super) fn no_settings(number: u16) -> ProjectObjectConfiguration {
+    ProjectObjectConfiguration {
+        com_object: number,
+        texts: ObjectTexts::default(),
+        memberships: Vec::new(),
+        flags: ObjectFlagOverrides::default(),
+        span: NO_SPAN,
+    }
 }
 
 /// The objects with a link or a flag of their own. An address no net has
@@ -165,21 +182,15 @@ fn objects(product: &ProductView, nets: &mut BTreeMap<NetId, DraftNet>) -> BTree
             .collect();
 
         objects.insert(number, ProjectObjectConfiguration {
-            com_object: number,
             memberships,
             flags: product.object_flag_overrides.get(&number).copied().unwrap_or_default(),
-            span: NO_SPAN,
+            ..no_settings(number)
         });
     }
 
     // An object can have flags of its own without a link.
     for (&number, &flags) in &product.object_flag_overrides {
-        objects.entry(number).or_insert(ProjectObjectConfiguration {
-            com_object: number,
-            memberships: Vec::new(),
-            flags,
-            span: NO_SPAN,
-        });
+        objects.entry(number).or_insert(ProjectObjectConfiguration { flags, ..no_settings(number) });
     }
 
     objects

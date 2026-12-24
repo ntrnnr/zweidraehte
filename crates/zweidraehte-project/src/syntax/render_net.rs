@@ -7,12 +7,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::AuthoredProject;
-use super::attributes::{AttributeEdit, insert_after, label_declarations};
+use super::attributes::{AttributeEdit, Written, insert_after};
 use super::parser::spell_dpt;
 use super::render::{DraftNet, RenderError, appended, policy_name, render_ack_slots, render_nets};
 use super::render_topology::{apply, insert_before_declaration, removals};
+use crate::model::AttributeKeyword;
 use crate::{
-    GroupRange, MembershipRole, NetId, NetSecurityPolicy, ObjectFlagOverrides, ProjectDeviceId,
+    GroupRange, MembershipRole, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectTexts, ProjectDeviceId,
     ProjectObjectConfiguration, SourceSpan,
 };
 
@@ -43,11 +44,19 @@ impl AuthoredProject {
         let net = self.nets.get(&draft.id).ok_or_else(|| RenderError::UnknownNet(draft.id.clone()))?;
         self.check_net_draft(draft)?;
 
-        let mut replacements = AttributeEdit::new(net.span, &net.attributes)
-            .labels(&net.labels, &draft.labels)
-            .central(net.central, draft.central)
-            .unfiltered(net.unfiltered, draft.unfiltered)
-            .replacements(&self.source, &self.child_prefix(net.span));
+        let written = |labels, central, unfiltered| {
+            Written::default()
+                .net_labels(labels)
+                .switch(AttributeKeyword::Central, central)
+                .switch(AttributeKeyword::Unfiltered, unfiltered)
+        };
+        let mut replacements = AttributeEdit::new(
+            net.span,
+            &net.attributes,
+            written(&net.labels, net.central, net.unfiltered),
+            written(&draft.labels, draft.central, draft.unfiltered),
+        )
+        .replacements(&self.source, &self.child_prefix(net.span));
 
         if net.address != draft.address {
             replacements.push((net.address_span, draft.address.to_string()));
@@ -168,8 +177,15 @@ impl AuthoredProject {
         for object in self.devices.values().flat_map(|device| device.objects.values()) {
             unlink(object, nets, &mut declarations, &mut replacements);
         }
+        for function in self.functions.values() {
+            let points = function.points.iter().zip(&function.point_spans);
+            declarations.extend(points.filter(|(point, _)| nets.contains(&point.net)).map(|(_, span)| *span));
+        }
 
         for device in self.devices.values() {
+            let used = device.interface_net_spans.iter().filter(|(net, _)| nets.contains(net));
+            declarations.extend(used.map(|(_, span)| *span));
+
             let slots = &device.rf.ack_slots;
             let Some(span) = device.rf.ack_slots_span.filter(|_| slots.keys().any(|net| nets.contains(net))) else {
                 continue;
@@ -215,7 +231,8 @@ fn unlink(
         return;
     }
 
-    if kept.is_empty() && object.flags == ObjectFlagOverrides::default() {
+    let says_more = object.flags != ObjectFlagOverrides::default() || object.texts != ObjectTexts::default();
+    if kept.is_empty() && !says_more {
         declarations.push(object.span);
         return;
     }
@@ -242,10 +259,11 @@ fn is_dpt(dpt: &str) -> bool {
 /// A net's `net` declaration on one line.
 pub(super) fn net_declaration(net: &DraftNet) -> String {
     let dpt = net.dpt.as_ref().map_or_else(String::new, |dpt| format!(" : {dpt}"));
-    let switches = [("central", net.central), ("unfiltered", net.unfiltered)];
-    let switches = switches.into_iter().filter(|(_, on)| *on).map(|(keyword, _)| format!("{keyword} true"));
-    let attributes: String =
-        label_declarations(&net.labels).into_iter().chain(switches).map(|it| format!("{it} ")).collect();
+    let written = Written::default()
+        .net_labels(&net.labels)
+        .switch(AttributeKeyword::Central, net.central)
+        .switch(AttributeKeyword::Unfiltered, net.unfiltered);
+    let attributes: String = written.declarations().iter().map(|declaration| format!("{declaration} ")).collect();
 
     format!("net {}{dpt} {{ {attributes}security {} }}", net.id, policy_name(net.security))
 }

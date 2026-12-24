@@ -8,12 +8,16 @@
 use std::collections::BTreeSet;
 
 use super::AuthoredProject;
-use super::attributes::{AttributeEdit, label_declarations};
-use super::render::{RenderError, append_block, appended, quote};
+use super::attributes::{AttributeEdit, Written};
+use super::render::{RenderError, append_block, quote};
+use super::render_project::GroupRangeDraft;
 use super::render_topology::{
     apply, insert_before_declaration, last_child, line_end, relocate, removals, remove_topology_declaration,
 };
-use crate::{AuthoredGroupRange, GroupRange, Labels, NetId, ProjectDeviceId, SourceSpan, Space, SpaceId, SpaceKind};
+use crate::model::AttributeKeyword;
+use crate::{
+    GroupRange, Labels, NetId, ProjectDevice, ProjectDeviceId, SourceSpan, Space, SpaceDetails, SpaceId, SpaceKind,
+};
 
 /// What a space is to be. The identifier says which space it is and does
 /// not change; where the space is, [`AuthoredProject::render_space_move`]
@@ -23,10 +27,8 @@ pub struct SpaceDraft {
     pub id: SpaceId,
     pub kind: SpaceKind,
     pub labels: Labels,
+    pub details: SpaceDetails,
 }
-
-/// The body of a range whose addresses couplers always pass on.
-const UNFILTERED: &str = "{ unfiltered true }";
 
 impl AuthoredProject {
     // ========================================================================
@@ -44,7 +46,7 @@ impl AuthoredProject {
         let step = self.indent_step();
         let mut block = format!("{prefix}space {} {} {{\n", draft.kind.as_str(), draft.id);
 
-        for declaration in label_declarations(&draft.labels) {
+        for declaration in Written::space(&draft.labels, &draft.details).declarations() {
             block.push_str(&format!("{prefix}{step}{declaration}\n"));
         }
 
@@ -57,13 +59,17 @@ impl AuthoredProject {
         Ok(source)
     }
 
-    /// Change the kind and the labels of the space `draft` names.
+    /// Change everything but the identifier of the space `draft` names.
     pub fn render_space_update(&self, draft: &SpaceDraft) -> Result<String, RenderError> {
         let space = self.space_for_edit(&draft.id)?;
 
-        let mut replacements = AttributeEdit::new(space.span, &space.attributes)
-            .labels(&space.labels, &draft.labels)
-            .replacements(&self.source, &self.child_prefix(space.span));
+        let mut replacements = AttributeEdit::new(
+            space.span,
+            &space.attributes,
+            Written::space(&space.labels, &space.details),
+            Written::space(&draft.labels, &draft.details),
+        )
+        .replacements(&self.source, &self.child_prefix(space.span));
 
         if space.kind != draft.kind {
             replacements.push((space.kind_span, draft.kind.as_str().to_owned()));
@@ -93,7 +99,7 @@ impl AuthoredProject {
         relocate(&self.source, space.span, &[], &self.space_prefix(parent)?, |block| self.last_space_in(parent, block))
     }
 
-    /// Delete a space with the spaces in it. The devices in them stay in the
+    /// Delete a space with the spaces in it and their functions. The devices in them stay in the
     /// project, and are in no space then.
     pub fn render_space_remove(&self, id: &SpaceId) -> Result<String, RenderError> {
         let space = self.space_for_edit(id)?;
@@ -106,11 +112,7 @@ impl AuthoredProject {
             .devices
             .values()
             .filter(|device| device.location.as_ref().is_some_and(is_inside))
-            .flat_map(|device| {
-                AttributeEdit::new(device.span, &device.attributes)
-                    .location(device.location.as_ref(), None)
-                    .replacements(&self.source, &self.child_prefix(device.span))
-            })
+            .flat_map(|device| self.relocated_device(device, None))
             .collect();
         edits.extend(removals(&self.source, [space.span]));
 
@@ -137,19 +139,9 @@ impl AuthoredProject {
             return Ok(last_child(&self.source, self.space_for_edit(parent)?.span, block));
         }
 
-        let last = self.spaces.values().filter(|space| space.parent.is_none()).map(|space| space.span.end).max();
-        if let Some(end) = last {
-            let at = line_end(&self.source, end);
-            let newline = if self.source[..at].ends_with('\n') { "" } else { "\n" };
+        let last = self.spaces.values().filter(|space| space.parent.is_none()).map(|space| space.span).max();
 
-            return Ok((at, format!("{newline}\n{block}")));
-        }
-
-        if let Some(first) = self.areas.iter().map(|area| area.span).min_by_key(|span| span.start) {
-            return Ok(insert_before_declaration(&self.source, first, &format!("{block}\n")));
-        }
-
-        Ok(appended(&self.source, block))
+        Ok(self.at_the_top(last, block))
     }
 
     // ========================================================================
@@ -160,9 +152,38 @@ impl AuthoredProject {
     pub fn render_device_labels_update(&self, id: &ProjectDeviceId, labels: &Labels) -> Result<String, RenderError> {
         let device = self.devices.get(id).ok_or_else(|| RenderError::UnknownDevice(id.clone()))?;
 
-        Ok(AttributeEdit::new(device.span, &device.attributes)
-            .labels(&device.labels, labels)
+        let written = |labels| Written::default().labels(labels);
+
+        Ok(AttributeEdit::new(device.span, &device.attributes, written(&device.labels), written(labels))
             .render(&self.source, &self.child_prefix(device.span)))
+    }
+
+    /// Change what is to be known when a device is put in, and whether it is
+    /// defective.
+    pub fn render_device_condition_update(
+        &self,
+        id: &ProjectDeviceId,
+        installation_hints: Option<&str>,
+        is_broken: bool,
+    ) -> Result<String, RenderError> {
+        let device = self.devices.get(id).ok_or_else(|| RenderError::UnknownDevice(id.clone()))?;
+        let written = |hints, is_broken| {
+            Written::default()
+                .text(AttributeKeyword::InstallationHints, hints)
+                .switch(AttributeKeyword::Broken, is_broken)
+        };
+        let current = written(device.details.installation_hints.as_deref(), device.details.is_broken);
+
+        Ok(AttributeEdit::new(device.span, &device.attributes, current, written(installation_hints, is_broken))
+            .render(&self.source, &self.child_prefix(device.span)))
+    }
+
+    /// The edits that put `device` in the space `location`, or in none.
+    fn relocated_device(&self, device: &ProjectDevice, location: Option<&SpaceId>) -> Vec<(SourceSpan, String)> {
+        let written = |location| Written::default().location(location);
+
+        AttributeEdit::new(device.span, &device.attributes, written(device.location.as_ref()), written(location))
+            .replacements(&self.source, &self.child_prefix(device.span))
     }
 
     /// Put every device in `devices` in the space `location`, or in none.
@@ -181,11 +202,7 @@ impl AuthoredProject {
         for id in devices.iter().collect::<BTreeSet<_>>() {
             let device = self.devices.get(id).ok_or_else(|| RenderError::UnknownDevice(id.clone()))?;
 
-            replacements.extend(
-                AttributeEdit::new(device.span, &device.attributes)
-                    .location(device.location.as_ref(), location)
-                    .replacements(&self.source, &self.child_prefix(device.span)),
-            );
+            replacements.extend(self.relocated_device(device, location));
         }
 
         Ok(apply(&self.source, replacements))
@@ -196,8 +213,9 @@ impl AuthoredProject {
     pub fn render_net_labels_update(&self, id: &NetId, labels: &Labels) -> Result<String, RenderError> {
         let net = self.nets.get(id).ok_or_else(|| RenderError::UnknownNet(id.clone()))?;
 
-        Ok(AttributeEdit::new(net.span, &net.attributes)
-            .labels(&net.labels, labels)
+        let written = |labels| Written::default().net_labels(labels);
+
+        Ok(AttributeEdit::new(net.span, &net.attributes, written(&net.labels), written(labels))
             .render(&self.source, &self.child_prefix(net.span)))
     }
 
@@ -217,63 +235,76 @@ impl AuthoredProject {
     // Group ranges
     // ========================================================================
 
-    /// Name a main or middle group, or take its name away. The addresses in
-    /// it are not affected.
-    pub fn render_group_range_update(&self, range: GroupRange, name: Option<&str>) -> Result<String, RenderError> {
-        let name = name.map(str::trim);
-        if name.is_some_and(str::is_empty) {
-            return Err(RenderError::EmptyName);
-        }
+    /// What the project says of `range` now, for a change of it. That is
+    /// nothing for a range it does not declare.
+    pub fn group_range_draft(&self, range: GroupRange) -> GroupRangeDraft {
+        let nothing = GroupRangeDraft { range, name: None, description: None, comment: None, unfiltered: false };
 
-        let Some(existing) = self.group_ranges.get(&range) else {
-            return Ok(name.map_or_else(|| self.source.clone(), |name| self.with_group_range(range, &quote(name))));
-        };
-
-        let after_range = SourceSpan { start: existing.range_span.end, end: existing.range_span.end };
-
-        Ok(match (existing.name_span, name) {
-            (Some(span), Some(name)) => apply(&self.source, vec![(span, quote(name))]),
-            (None, Some(name)) => apply(&self.source, vec![(after_range, format!(" {}", quote(name)))]),
-            (Some(span), None) if existing.unfiltered_spans.is_some() => {
-                apply(&self.source, vec![(SourceSpan { end: span.end, ..after_range }, String::new())])
-            }
-            (Some(_), None) => self.without_group_range(existing),
-            (None, None) => self.source.clone(),
+        self.group_ranges.get(&range).map_or(nothing, |declared| GroupRangeDraft {
+            range,
+            name: declared.name.clone(),
+            description: declared.description.clone(),
+            comment: declared.comment.clone(),
+            unfiltered: declared.unfiltered,
         })
     }
 
-    /// Have couplers pass on every address of a main or middle group, or only
-    /// those that they have to.
+    /// Change what the project says of a main or middle group. The addresses in
+    /// it are not affected.
     ///
-    /// The couplers of the project are loaded with these addresses, so their
-    /// programming is out of date when this makes a difference to them.
-    pub fn render_group_range_unfiltered_update(&self, range: GroupRange, unfiltered: bool) -> String {
-        let Some(existing) = self.group_ranges.get(&range) else {
-            return if unfiltered { self.with_group_range(range, UNFILTERED) } else { self.source.clone() };
-        };
-
-        match (existing.unfiltered_spans, unfiltered) {
-            _ if existing.unfiltered == unfiltered => self.source.clone(),
-            (Some(spans), true) => apply(&self.source, vec![(spans.value, "true".to_owned())]),
-            (None, _) => {
-                let behind = SourceSpan { start: existing.span.end, end: existing.span.end };
-                apply(&self.source, vec![(behind, format!(" {UNFILTERED}"))])
-            }
-            (Some(spans), false) => match existing.name_span {
-                Some(name) => {
-                    let body = SourceSpan { start: name.end, end: spans.declaration.end };
-                    apply(&self.source, vec![(body, String::new())])
-                }
-                None => self.without_group_range(existing),
-            },
+    /// The couplers of the project are loaded with the addresses that they pass
+    /// on, so their programming is out of date when `unfiltered` makes a
+    /// difference to them.
+    pub fn render_group_range_update(&self, draft: &GroupRangeDraft) -> Result<String, RenderError> {
+        if draft.name.as_deref().is_some_and(|name| name.trim().is_empty()) {
+            return Err(RenderError::EmptyName);
         }
-    }
 
-    fn without_group_range(&self, existing: &AuthoredGroupRange) -> String {
-        let mut source = self.source.clone();
-        remove_topology_declaration(&mut source, existing.span);
+        let current = self.group_range_draft(draft.range);
+        if current == *draft {
+            return Ok(self.source.clone());
+        }
 
-        source
+        let (name, body) = (draft.name.as_deref().map(quote), draft.written());
+        let Some(existing) = self.group_ranges.get(&draft.range) else {
+            return Ok(draft
+                .says()
+                .map_or_else(|| self.source.clone(), |says| self.with_group_range(draft.range, &says)));
+        };
+        if draft.says().is_none() {
+            let mut source = self.source.clone();
+            remove_topology_declaration(&mut source, existing.span);
+
+            return Ok(source);
+        }
+
+        let mut replacements = Vec::new();
+        let after_range = SourceSpan { start: existing.range_span.end, end: existing.range_span.end };
+        match (existing.name_span, name) {
+            (Some(span), Some(name)) => replacements.push((span, name)),
+            (Some(span), None) => replacements.push((SourceSpan { end: span.end, ..after_range }, String::new())),
+            (None, Some(name)) => replacements.push((after_range, format!(" {name}"))),
+            (None, None) => {}
+        }
+
+        // The braces are there for what is in them, and go with the last of it.
+        let head_end = existing.name_span.unwrap_or(existing.range_span).end;
+        match existing.body_span {
+            Some(body_span) if body.is_empty() => {
+                replacements.push((SourceSpan { start: head_end, end: body_span.end }, String::new()));
+            }
+            Some(_) => replacements.extend(
+                AttributeEdit::new(existing.span, &existing.attributes, current.written(), body)
+                    .replacements(&self.source, &self.child_prefix(existing.span)),
+            ),
+            None if body.is_empty() => {}
+            None => {
+                let behind = SourceSpan { start: head_end, end: head_end };
+                replacements.push((behind, format!(" {{ {} }}", body.declarations().join(" "))));
+            }
+        }
+
+        Ok(apply(&self.source, replacements))
     }
 
     /// The source with a declaration of `range`, which it has none of. `says`
@@ -432,13 +463,23 @@ area 1 "Ground floor" {
     #[test]
     fn spaces_are_added_at_the_top_inside_another_and_into_an_empty_one() {
         let project = parsed(HOUSE);
-        let garden = SpaceDraft { id: space("garden"), kind: SpaceKind::Ground, labels: named("Garden") };
+        let garden = SpaceDraft {
+            id: space("garden"),
+            kind: SpaceKind::Ground,
+            labels: named("Garden"),
+            details: SpaceDetails::default(),
+        };
 
         let top = project.render_space_add(None, &garden).expect("space is added");
         assert!(top.contains("    }\n}\n\nspace ground garden {\n    name \"Garden\"\n}\n\narea 1"), "{top}");
         assert_eq!(parsed(top).building_tree().len(), 2);
 
-        let board = SpaceDraft { id: space("board"), kind: SpaceKind::DistributionBoard, labels: Labels::default() };
+        let board = SpaceDraft {
+            id: space("board"),
+            kind: SpaceKind::DistributionBoard,
+            labels: Labels::default(),
+            details: SpaceDetails::default(),
+        };
         let inside = project.render_space_add(Some(&space("hall")), &board).expect("space is added");
         assert!(
             inside.contains(
@@ -470,7 +511,12 @@ area 1 "Ground floor" {
         let draft = SpaceDraft {
             id: space("ground"),
             kind: SpaceKind::BuildingPart,
-            labels: Labels { name: None, description: Some("Street level".into()), comment: Some("a\nb".into()) },
+            labels: Labels {
+                description: Some("Street level".into()),
+                comment: Some("a\nb".into()),
+                ..Labels::default()
+            },
+            details: SpaceDetails::default(),
         };
         let source = project.render_space_update(&draft).expect("space changes");
 
@@ -573,6 +619,7 @@ area 1 "Ground floor" {
             name: Some("Relay \"A\"".into()),
             description: Some("Lights".into()),
             comment: Some("Checked".into()),
+            ..Labels::default()
         };
         let source = project.render_device_labels_update(&device("relay"), &labels).expect("labels change");
 
@@ -613,38 +660,46 @@ area 1 "Ground floor" {
         assert_eq!(parsed(source).nets[&light].labels.comment.as_deref(), Some("x"));
     }
 
+    fn rename(project: &AuthoredProject, range: GroupRange, name: Option<&str>) -> Result<String, RenderError> {
+        let draft = GroupRangeDraft { name: name.map(Into::into), ..project.group_range_draft(range) };
+        project.render_group_range_update(&draft)
+    }
+
+    fn filter(project: &AuthoredProject, range: GroupRange, unfiltered: bool) -> String {
+        let draft = GroupRangeDraft { unfiltered, ..project.group_range_draft(range) };
+        project.render_group_range_update(&draft).expect("nothing is wrong with it")
+    }
+
     #[test]
     fn group_ranges_are_named_in_order_and_unnamed_again() {
         let range = |main, middle| GroupRange::new(main, middle).expect("a valid range");
         let mut project = parsed(HOUSE);
 
         for (range, name) in [(range(1, Some(2)), "Upstairs"), (range(1, None), "Light"), (range(3, None), "Heating")] {
-            project = parsed(project.render_group_range_update(range, Some(name)).expect("range is named"));
+            project = parsed(rename(&project, range, Some(name)).expect("range is named"));
         }
 
         let named =
             "group_range 1 \"Light\"\ngroup_range 1/2 \"Upstairs\"\ngroup_range 3 \"Heating\"\n\n# the house\nga light";
         assert!(project.source().starts_with(named), "{}", project.source());
 
-        project = parsed(project.render_group_range_update(range(1, None), Some("Lamps")).expect("range is renamed"));
+        project = parsed(rename(&project, range(1, None), Some("Lamps")).expect("range is renamed"));
         assert_eq!(project.group_ranges[&range(1, None)].name.as_deref(), Some("Lamps"));
 
         for range in [range(1, Some(2)), range(1, None), range(3, None)] {
-            project = parsed(project.render_group_range_update(range, None).expect("name goes"));
+            project = parsed(rename(&project, range, None).expect("name goes"));
         }
         assert!(project.group_ranges.is_empty());
 
-        assert!(matches!(project.render_group_range_update(range(1, None), Some(" ")), Err(RenderError::EmptyName)));
+        assert!(matches!(rename(&project, range(1, None), Some(" ")), Err(RenderError::EmptyName)));
     }
 
     #[test]
     fn a_group_range_is_unfiltered_with_and_without_a_name() {
         let lights = GroupRange::new(1, None).expect("a valid range");
-        let unfiltered =
-            |project: &AuthoredProject, on| parsed(project.render_group_range_unfiltered_update(lights, on));
-        let named = |project: &AuthoredProject, name| {
-            parsed(project.render_group_range_update(lights, name).expect("a name can come and go"))
-        };
+        let unfiltered = |project: &AuthoredProject, on| parsed(filter(project, lights, on));
+        let named =
+            |project: &AuthoredProject, name| parsed(rename(project, lights, name).expect("a name can come and go"));
         let starts = |project: &AuthoredProject, head: &str| {
             let expected = format!("{head}# the house\nga light");
             assert!(project.source().starts_with(&expected), "{}", project.source());
@@ -652,7 +707,7 @@ area 1 "Ground floor" {
         let house = parsed(HOUSE);
 
         // Off is what it is without a word.
-        assert_eq!(house.render_group_range_unfiltered_update(lights, false), HOUSE);
+        assert_eq!(filter(&house, lights, false), HOUSE);
 
         let without_name = unfiltered(&house, true);
         starts(&without_name, "group_range 1 { unfiltered true }\n\n");

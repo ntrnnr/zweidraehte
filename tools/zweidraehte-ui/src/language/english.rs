@@ -53,7 +53,7 @@ pub const TEXTS: Texts = Texts {
     import_not_securable: "KNX/IP passwords that the product does not use",
     import_not_secured: "KNX/IP passwords of devices that are not commissioned securely",
     import_hidden_flags: "Flags of hidden objects",
-    import_range_text: "Descriptions and comments of groups",
+    import_function_point: "Group addresses of functions that are not in the file",
     import_installation: "Other installations in the file",
     import_not_read: "What a project has no place for, by its name in the file",
 

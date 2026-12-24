@@ -9,15 +9,15 @@ use std::fmt::Write as _;
 use thiserror::Error;
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
-use super::attributes::label_declarations;
+use super::attributes::Written;
 use super::render_net::{added_nets, net_declaration};
 use super::render_topology::apply;
 use super::{AuthoredLine, AuthoredProject};
 use crate::{
-    CouplerRoutingPolicy, DataSecureMode, DomainAddress, IpAssignment, IpDeviceConfiguration, IpLineConfiguration,
-    IpServiceSecurity, Labels, Medium, MembershipRole, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority,
-    ParamValue, ParameterAssignment, ProductReference, ProjectDeviceId, ProjectDeviceRf, ProjectObjectConfiguration,
-    SpaceId,
+    CouplerRoutingPolicy, DataSecureMode, DeviceDetails, DomainAddress, FunctionId, IpAssignment,
+    IpDeviceConfiguration, IpLineConfiguration, IpServiceSecurity, Labels, Medium, MembershipRole, NetId,
+    NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority, ObjectTexts, ParamValue, ParameterAssignment,
+    ProductReference, ProjectDeviceId, ProjectDeviceRf, ProjectObjectConfiguration, SpaceId, TradeId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +39,7 @@ pub struct ProjectDeviceDraft {
     /// a device carries this and the labels over, as it does everything
     /// else the project says about it.
     pub location: Option<SpaceId>,
+    pub details: DeviceDetails,
     pub active: bool,
     /// Complete immutable package selector. A draft cannot name a package
     /// without also naming its exact `CatalogItem` leaf.
@@ -92,6 +93,14 @@ pub enum RenderError {
     UnknownSpace(SpaceId),
     #[error("space `{0}` cannot be moved into itself")]
     SpaceInItself(SpaceId),
+    #[error("the project has no function `{0}`")]
+    UnknownFunction(FunctionId),
+    #[error("`{0}` is no type of a function; the Master Data has them, such as `FT-1`")]
+    InvalidFunctionType(String),
+    #[error("the project has no trade `{0}`")]
+    UnknownTrade(TradeId),
+    #[error("trade `{0}` cannot be moved into itself")]
+    TradeInItself(TradeId),
     #[error("area {area}, line {line} uses {existing:?}, not {requested:?}")]
     MediumConflict { area: u8, line: u8, existing: Medium, requested: Medium },
     #[error("area {area}, line {line} uses domain {existing:?}, not {requested:?}")]
@@ -730,12 +739,10 @@ pub(super) fn render_declaration(draft: &ProjectDeviceDraft, prefix: &str, keywo
 
     writeln!(output, "{prefix}{keyword} {} {{", draft.id).expect("String writes cannot fail");
 
-    for declaration in label_declarations(&draft.labels) {
+    let written = Written::device(&draft.labels, draft.location.as_ref(), &draft.details).declarations();
+    let trades = draft.details.trades.iter().map(|trade| format!("trade {trade}"));
+    for declaration in written.into_iter().chain(trades) {
         writeln!(output, "{nested}{declaration}").expect("String writes cannot fail");
-    }
-
-    if let Some(location) = &draft.location {
-        writeln!(output, "{nested}location {location}").expect("String writes cannot fail");
     }
 
     if !draft.active {
@@ -765,7 +772,11 @@ pub(super) fn render_declaration(draft: &ProjectDeviceDraft, prefix: &str, keywo
         writeln!(output, "{nested}friendly_name {}", quote(&ip.friendly_name)).expect("String writes cannot fail");
 
         for address in &ip.additional_individual_addresses {
-            writeln!(output, "{nested}additional_address {address}").expect("String writes cannot fail");
+            let says = draft.details.address_labels.get(address);
+            let says = says.map(|labels| Written::default().net_labels(labels).declarations()).unwrap_or_default();
+            let body = if says.is_empty() { String::new() } else { format!(" {{ {} }}", says.join(" ")) };
+
+            writeln!(output, "{nested}additional_address {address}{body}").expect("String writes cannot fail");
         }
 
         if let Some(security) = &ip.security {
@@ -783,6 +794,17 @@ pub(super) fn render_declaration(draft: &ProjectDeviceDraft, prefix: &str, keywo
                     .expect("String writes cannot fail");
             }
         }
+    }
+
+    for (number, interface) in &draft.details.interfaces {
+        writeln!(output, "{nested}bus_interface {number} {{").expect("String writes cannot fail");
+
+        let labels = Written::default().net_labels(&interface.labels).declarations();
+        for declaration in labels.into_iter().chain(interface.nets.iter().map(|net| format!("on {net}"))) {
+            writeln!(output, "{nested}    {declaration}").expect("String writes cannot fail");
+        }
+
+        writeln!(output, "{nested}}}").expect("String writes cannot fail");
     }
 
     if let Some(routing) = draft.routing {
@@ -825,6 +847,10 @@ pub(super) fn render_declaration(draft: &ProjectDeviceDraft, prefix: &str, keywo
     for object in draft.objects.values() {
         writeln!(output, "\n{nested}object {} {{", object.com_object).expect("String writes cannot fail");
 
+        for declaration in Written::object(&object.texts).declarations() {
+            writeln!(output, "{nested}    {declaration}").expect("String writes cannot fail");
+        }
+
         for membership in &object.memberships {
             let keyword = if membership.role == MembershipRole::Primary { "on" } else { "also on" };
 
@@ -832,7 +858,7 @@ pub(super) fn render_declaration(draft: &ProjectDeviceDraft, prefix: &str, keywo
         }
 
         if object.flags != ObjectFlagOverrides::default() {
-            let gap = if object.memberships.is_empty() { "" } else { "\n" };
+            let gap = if object.memberships.is_empty() && object.texts == ObjectTexts::default() { "" } else { "\n" };
             writeln!(output, "{gap}{nested}    flags {{").expect("String writes cannot fail");
             render_flags(&mut output, &nested, object.flags);
             writeln!(output, "{nested}    }}").expect("String writes cannot fail");
@@ -967,6 +993,7 @@ pub(super) mod tests {
         ProjectDeviceDraft {
             id: ProjectDeviceId::new("button").expect("literal is an identifier"),
             labels: Labels::default(),
+            details: DeviceDetails::default(),
             location: None,
             active: true,
             product: ProductReference::Package {
@@ -986,6 +1013,7 @@ pub(super) mod tests {
             parameters: Vec::new(),
             inactive_parameters: Vec::new(),
             objects: BTreeMap::from([(0, ProjectObjectConfiguration {
+                texts: ObjectTexts::default(),
                 com_object: 0,
                 memberships: vec![crate::ObjectMembership {
                     net: net.id.clone(),
@@ -1200,8 +1228,12 @@ pub(super) mod tests {
         let project = AuthoredProject::parse(source).expect("project parses");
 
         let mut placed = draft();
-        placed.labels =
-            Labels { name: Some("Taster Küche".into()), description: None, comment: Some("a\tb\r\nc".into()) };
+        placed.labels = Labels {
+            name: Some("Taster Küche".into()),
+            description: None,
+            comment: Some("a\tb\r\nc".into()),
+            ..Labels::default()
+        };
         placed.location = Some(SpaceId::new("kitchen").expect("literal is an identifier"));
 
         let updated = project.render_device_update(&placed).expect("device updates");

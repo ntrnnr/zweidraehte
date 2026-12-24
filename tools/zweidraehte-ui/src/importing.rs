@@ -318,6 +318,7 @@ fn describe(note: &ImportNote) -> (u8, &'static str, String) {
             let addresses = list(addresses.iter().map(ToString::to_string).collect());
             (LOST, texts.import_additional, format!("{device}: {addresses}"))
         }
+        ImportNote::FunctionPointSkipped { function } => (LOST, texts.import_function_point, function.clone()),
         ImportNote::DataTypeSkipped { address, data_type } => {
             (LOST, texts.import_data_type, format!("{address}: {data_type}"))
         }
@@ -342,7 +343,6 @@ fn describe(note: &ImportNote) -> (u8, &'static str, String) {
         ImportNote::ObjectSkipped { device, object, .. } => {
             (MINOR, texts.import_hidden_flags, format!("{device}, {object}"))
         }
-        ImportNote::RangeDescriptionSkipped { range } => (MINOR, texts.import_range_text, range.to_string()),
         ImportNote::OtherInstallation { name } => (MINOR, texts.import_installation, name.clone()),
         ImportNote::NotRead { what, count } => (MINOR, texts.import_not_read, format!("{what} ({count})")),
         other => (MINOR, texts.import_not_read, other.to_string()),

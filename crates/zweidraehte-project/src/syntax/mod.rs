@@ -4,6 +4,7 @@ mod attributes;
 mod parser;
 mod render;
 mod render_building;
+mod render_details;
 mod render_net;
 mod render_project;
 mod render_topology;
@@ -13,8 +14,10 @@ mod validate;
 pub use parser::ParseError;
 pub use render::{DraftNet, ProjectDeviceDraft, RenderError, render_single_device_project};
 pub use render_building::SpaceDraft;
+pub use render_details::{FunctionDraft, TopologyPart, TradeDraft};
 pub use render_project::{
-    AreaDraft, GroupRangeDraft, LineTreeDraft, ProjectDraft, SegmentTreeDraft, SpaceTreeDraft, render_project,
+    AreaDraft, GroupRangeDraft, LineTreeDraft, ProjectDraft, SegmentTreeDraft, SpaceTreeDraft, TradeTreeDraft,
+    render_project,
 };
 pub use render_topology::{LineDraft, SegmentDraft};
 pub use security::{SecurityEdit, SecurityEffect};
@@ -26,10 +29,11 @@ use std::path::PathBuf;
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::model::{
-    AuthoredGroupRange, BuildingSpace, CouplerRole, CouplerRoutingPolicy, DomainAddress, ExternalSender, GroupRange,
-    IpLineConfiguration, IpServiceSecurity, LineTopology, Medium, Net, NetId, PathHop, ProjectDevice, ProjectDeviceId,
-    RouterRole, SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, Space, SpaceId, TopologyArea, TopologyError,
-    TopologyLine, TopologySegment,
+    AttributeSpans, AuthoredGroupRange, BuildingSpace, CouplerRole, CouplerRoutingPolicy, DomainAddress,
+    ExternalSender, Function, FunctionId, GroupRange, InformationSpans, IpLineConfiguration, IpServiceSecurity, Labels,
+    LineTopology, Medium, Net, NetId, PathHop, ProjectDevice, ProjectDeviceId, ProjectInformation, RouterRole,
+    SegmentLookup, SegmentRef, SegmentTopology, SourceSpan, Space, SpaceId, TopologyArea, TopologyError, TopologyLine,
+    TopologySegment, Trade, TradeId, TradeTree,
 };
 use parser::parse_project;
 
@@ -53,6 +57,14 @@ pub struct AuthoredProject {
     /// Every space of the building, whatever it is in.
     /// [`Self::building_tree`] arranges them.
     pub spaces: BTreeMap<SpaceId, Space>,
+    /// The functions of all spaces.
+    pub functions: BTreeMap<FunctionId, Function>,
+    /// Every trade, whatever it is in. [`Self::trade_tree`] arranges them.
+    pub trades: BTreeMap<TradeId, Trade>,
+    /// What the project says about itself. Without a `project` block that is
+    /// nothing.
+    pub information: ProjectInformation,
+    pub(crate) information_spans: Option<InformationSpans>,
     pub group_ranges: BTreeMap<GroupRange, AuthoredGroupRange>,
     pub(crate) areas: Vec<AuthoredArea>,
 }
@@ -70,6 +82,9 @@ pub(crate) struct AuthoredLabel {
 pub(crate) struct AuthoredArea {
     pub number: u8,
     pub label: AuthoredLabel,
+    /// What it says besides its name, which is in `label`.
+    pub labels: Labels,
+    pub attributes: AttributeSpans,
     pub span: SourceSpan,
     pub lines: Vec<AuthoredLine>,
 }
@@ -78,6 +93,8 @@ pub(crate) struct AuthoredArea {
 pub(crate) struct AuthoredLine {
     pub number: u8,
     pub label: AuthoredLabel,
+    pub labels: Labels,
+    pub attributes: AttributeSpans,
     /// The medium and domain of the line's main segment.
     pub medium: Medium,
     pub domain: Option<DomainAddress>,
@@ -95,6 +112,8 @@ pub(crate) struct AuthoredLine {
 pub(crate) struct AuthoredSegment {
     pub number: u8,
     pub label: AuthoredLabel,
+    pub labels: Labels,
+    pub attributes: AttributeSpans,
     pub medium: Medium,
     pub domain: Option<DomainAddress>,
     pub domain_span: Option<SourceSpan>,
@@ -449,6 +468,7 @@ impl AuthoredProject {
             .map(|area| TopologyArea {
                 number: area.number,
                 name: area.label.name.clone(),
+                labels: area.labels.clone(),
                 lines: area
                     .lines
                     .iter()
@@ -456,6 +476,7 @@ impl AuthoredProject {
                         area: area.number,
                         number: line.number,
                         name: line.label.name.clone(),
+                        labels: line.labels.clone(),
                         medium: line.medium,
                         domain: line.domain,
                         ip: line.ip,
@@ -468,6 +489,7 @@ impl AuthoredProject {
                                 TopologySegment {
                                     at,
                                     name: segment.label.name.clone(),
+                                    labels: segment.labels.clone(),
                                     medium: segment.medium,
                                     domain: segment.domain,
                                     coupler: segment.coupler.clone(),
@@ -497,7 +519,36 @@ impl AuthoredProject {
                 kind: space.kind,
                 labels: space.labels.clone(),
                 devices: self.devices_by_address(|device| device.location.as_ref() == Some(&space.id)),
+                functions: self.functions_of(&space.id),
                 spaces: self.spaces_in(Some(&space.id)),
+            })
+            .collect()
+    }
+
+    /// The functions of a space itself, in source order.
+    pub fn functions_of(&self, space: &SpaceId) -> Vec<FunctionId> {
+        let mut functions: Vec<&Function> =
+            self.functions.values().filter(|function| function.space == *space).collect();
+        functions.sort_by_key(|function| function.span.start);
+
+        functions.into_iter().map(|function| function.id.clone()).collect()
+    }
+
+    /// The trades in source order, each with the devices in it.
+    pub fn trade_tree(&self) -> Vec<TradeTree> {
+        self.trades_in(None)
+    }
+
+    fn trades_in(&self, parent: Option<&TradeId>) -> Vec<TradeTree> {
+        let mut trades: Vec<&Trade> = self.trades.values().filter(|trade| trade.parent.as_ref() == parent).collect();
+        trades.sort_by_key(|trade| trade.span.start);
+
+        trades
+            .into_iter()
+            .map(|trade| TradeTree {
+                id: trade.id.clone(),
+                devices: self.devices_by_address(|device| device.details.trades.contains(&trade.id)),
+                trades: self.trades_in(Some(&trade.id)),
             })
             .collect()
     }
@@ -547,7 +598,7 @@ impl AuthoredProject {
 
     /// Group addresses that cross the boundary of the coupler `device_id`,
     /// whatever it is told to route: a net crosses when at least one active
-    /// member is on each side, and one that is not to be filtered crosses
+    /// member is on each side, be it an object or a computer on a tunnel, and one that is not to be filtered crosses
     /// every coupler, whoever is linked with it.
     ///
     /// A line or backbone coupler (address zero) has its line or area on
@@ -646,10 +697,13 @@ impl AuthoredProject {
             let mut primary_member = false;
 
             for device in self.devices.values().filter(|device| device.active && device.id != coupler.id) {
+                // A computer on a tunnel hears of a net through the couplers in
+                // between, as an object does.
                 let is_member = device
                     .objects
                     .values()
-                    .any(|object| object.memberships.iter().any(|membership| membership.net == net.id));
+                    .any(|object| object.memberships.iter().any(|membership| membership.net == net.id))
+                    || device.interface_nets().any(|used| *used == net.id);
                 if !is_member {
                     continue;
                 }
@@ -900,6 +954,35 @@ mod tests {
 
         // A device that couples nothing passes nothing.
         assert_eq!(project.coupled_addresses(&id("light")).expect("known device"), None);
+    }
+
+    #[test]
+    fn a_tunnel_takes_part_in_a_net_once_it_has_an_address() {
+        let with = |addresses: &str| {
+            let source = topology()
+                .source()
+                .replacen(
+                    "area 0",
+                    "ga light = 1/0/1\nga wind = 1/0/2\nnet light { security plain }\nnet wind { security plain }\narea 0",
+                    1,
+                )
+                .replacen("address 1.1.10", "address 1.1.10 object 1 { on light } object 2 { on wind }", 1)
+                .replacen(
+                    "address 1.2.5",
+                    &format!("address 1.2.5 {addresses} bus_interface 0 {{ on light }} bus_interface 1 {{ on wind }}"),
+                    1,
+                );
+            let project = AuthoredProject::parse(source).expect("project parses");
+
+            project.coupled_addresses(&id("coupler_2")).expect("known device").expect("it is a coupler")
+        };
+        let address = |sub| GroupAddress::from_three_level(1, 0, sub);
+
+        assert_eq!(with(""), BTreeSet::from([address(1)]));
+        assert_eq!(
+            with("ip_assignment dhcp multicast_ttl 16 friendly_name \"Tunnel\" additional_address 1.2.6"),
+            BTreeSet::from([address(1), address(2)])
+        );
     }
 
     #[test]

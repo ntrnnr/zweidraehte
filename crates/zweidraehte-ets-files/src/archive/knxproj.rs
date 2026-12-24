@@ -7,9 +7,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use sha2::Sha256;
 use zip::result::ZipError;
 
-use crate::installation::{
-    EtsCertificate, EtsInformation, EtsInstallation, InstallationError, read_information, read_installations,
-};
+use crate::installation::{EtsInformation, EtsInstallation, InstallationError, read_information, read_installations};
 use crate::schema::{CatalogKnx, HardwareKnx, Knx, ProjectKnx};
 use crate::xml;
 
@@ -26,14 +24,11 @@ pub struct KnxprojArchive {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct EtsProject {
+    /// Its name, or its identifier where it has none.
     pub name: String,
     /// The number in its identifier `P-0193`, which is hexadecimal.
     pub number: u16,
-    pub comment: Option<String>,
-    pub certificates: Vec<EtsCertificate>,
-    /// What was not read of the document that names the project, as with
-    /// [`EtsInstallation::not_read`].
-    pub not_read: BTreeMap<String, usize>,
+    pub information: EtsInformation,
     pub installations: Vec<EtsInstallation>,
 }
 
@@ -86,10 +81,8 @@ impl KnxprojArchive {
         }
 
         Ok(EtsProject {
-            name: information.name.unwrap_or_else(|| id.clone()),
-            comment: information.comment,
-            certificates: information.certificates,
-            not_read: information.not_read,
+            name: information.labels.name.clone().unwrap_or_else(|| id.clone()),
+            information,
             number: id.strip_prefix("P-").and_then(|number| u16::from_str_radix(number, 16).ok()).unwrap_or(0),
             installations,
         })

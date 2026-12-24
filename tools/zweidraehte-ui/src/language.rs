@@ -125,7 +125,7 @@ pub struct Texts {
     pub import_not_securable: &'static str,
     pub import_not_secured: &'static str,
     pub import_hidden_flags: &'static str,
-    pub import_range_text: &'static str,
+    pub import_function_point: &'static str,
     pub import_installation: &'static str,
     pub import_not_read: &'static str,
 

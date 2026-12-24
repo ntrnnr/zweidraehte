@@ -36,6 +36,11 @@ pub struct EtsInstallation {
     /// `Some` where it was decided whether to secure the routing.
     pub is_routing_secured: Option<bool>,
     pub multicast_address: Option<[u8; 4]>,
+    /// How many routers the telegrams of a KNX/IP line pass, where that is not
+    /// the usual 16.
+    pub multicast_ttl: Option<u8>,
+    /// As with [`EtsLabels::completion`].
+    pub completion: Option<String>,
     pub latency_tolerance_ms: Option<u16>,
     /// The share of the latency tolerance, from 0 to 1.
     pub sync_latency_fraction: Option<f64>,
@@ -43,6 +48,7 @@ pub struct EtsInstallation {
     /// Devices that were not put on a line yet.
     pub unassigned: Vec<EtsDevice>,
     pub spaces: Vec<EtsSpace>,
+    pub trades: Vec<EtsTrade>,
     /// The ranges at the top, with the ones in them.
     pub ranges: Vec<EtsGroupRange>,
     pub group_addresses: Vec<EtsGroupAddress>,
@@ -80,6 +86,8 @@ pub struct EtsLabels {
     pub description: Option<String>,
     /// Plain text. The file often has it as RTF.
     pub comment: Option<String>,
+    /// How far the work on it has come, such as `Tested`, where that was said.
+    pub completion: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -93,6 +101,8 @@ pub struct EtsArea {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct EtsLine {
+    /// Such as `L-4`. A space can refer to it.
+    pub id: String,
     pub number: u8,
     pub labels: EtsLabels,
     /// The main segment, which has number 0, and the ones behind segment
@@ -126,14 +136,38 @@ pub struct EtsDevice {
     pub modules: Vec<EtsModule>,
     pub objects: Vec<EtsObject>,
     /// The last parts of the further individual addresses, in their order.
-    pub additional_addresses: Vec<u8>,
+    pub additional_addresses: Vec<EtsAdditionalAddress>,
     pub ip: Option<EtsIpConfig>,
     pub tool_key: Option<Secret>,
     pub authentication_code: Option<Secret>,
     pub management_password: Option<Secret>,
-    /// The password of each tunnel that has one, by its place in the list.
-    pub tunnel_passwords: BTreeMap<usize, Secret>,
+    /// The connections it offers to computers. Only those are here that
+    /// something is said of.
+    pub interfaces: Vec<EtsInterface>,
     pub is_rf_retransmitter: bool,
+    pub installation_hints: Option<String>,
+    pub is_broken: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EtsAdditionalAddress {
+    /// The last part of the individual address.
+    pub number: u8,
+    pub labels: EtsLabels,
+}
+
+/// A tunnel of a KNX/IP device, or the connection of a USB interface.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EtsInterface {
+    /// Its number in the product. The tunnels on additional addresses count
+    /// from 1, and 0 is the connection that has the address of the device.
+    pub number: u8,
+    pub labels: EtsLabels,
+    /// The identifiers of the group addresses that are used through it.
+    pub links: Vec<String>,
+    pub password: Option<Secret>,
 }
 
 /// A value that was set. `reference` is a parameter reference as the file
@@ -165,6 +199,12 @@ pub struct EtsModule {
 #[non_exhaustive]
 pub struct EtsObject {
     pub reference: String,
+    /// Its own name and function, where they are not those of the product.
+    pub text: Option<String>,
+    pub function_text: Option<String>,
+    pub description: Option<String>,
+    /// As with [`EtsGroupAddress::data_type`].
+    pub data_type: Option<String>,
     /// The identifiers of its group addresses. The first one is sent to.
     pub links: Vec<String>,
     pub read: Option<bool>,
@@ -192,8 +232,44 @@ pub struct EtsSpace {
     /// `Building`, `Floor`, `Room` and so on.
     pub kind: String,
     pub labels: EtsLabels,
+    pub number: Option<String>,
+    /// Such as `tag:kitchen`, or `SU-3` in older files.
+    pub usage: Option<String>,
+    /// The identifier of the line that new devices go on.
+    pub default_line: Option<String>,
     pub devices: Vec<String>,
+    pub functions: Vec<EtsFunction>,
     pub spaces: Vec<EtsSpace>,
+}
+
+/// What a space does for the people in it, such as a light.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct EtsFunction {
+    /// Its type in the Master Data, such as `FT-1`.
+    pub kind: Option<String>,
+    pub labels: EtsLabels,
+    pub number: Option<String>,
+    pub points: Vec<EtsFunctionPoint>,
+}
+
+/// A group address of a function.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EtsFunctionPoint {
+    pub link: String,
+    pub role: Option<String>,
+    pub name: Option<String>,
+}
+
+/// A group of devices by who looks after them.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct EtsTrade {
+    pub labels: EtsLabels,
+    pub number: Option<String>,
+    pub devices: Vec<String>,
+    pub trades: Vec<EtsTrade>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -226,11 +302,29 @@ pub struct EtsGroupAddress {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct EtsInformation {
-    pub name: Option<String>,
-    pub comment: Option<String>,
+    /// The description is always empty: a project has none.
+    pub labels: EtsLabels,
+    pub number: Option<String>,
+    pub contract: Option<String>,
+    /// When the work starts and ends, such as `2026-01-31T10:00:00Z`.
+    pub start: Option<String>,
+    pub end: Option<String>,
+    /// `ThreeLevel`, `TwoLevel` or `Free`.
+    pub group_address_style: Option<String>,
+    pub tasks: Vec<EtsTask>,
     pub certificates: Vec<EtsCertificate>,
     /// As with [`EtsInstallation::not_read`].
     pub not_read: BTreeMap<String, usize>,
+}
+
+/// An entry in the list of what is to be done.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EtsTask {
+    pub text: String,
+    pub is_done: bool,
+    /// The path of what it is about, such as a device.
+    pub about: Option<String>,
 }
 
 /// The factory key of the device with a serial number, from its label.
@@ -379,7 +473,34 @@ impl Element {
             name: self.take("Name"),
             description: self.take("Description"),
             comment: self.take("Comment").map(|comment| plain_text(&comment)).filter(|comment| !comment.is_empty()),
+            completion: self.take_unless("CompletionStatus", "Undefined"),
         }
+    }
+
+    /// A word that says nothing where it is `default`.
+    fn take_unless(&mut self, attribute: &str, default: &str) -> Option<String> {
+        self.take(attribute).filter(|value| value != default)
+    }
+
+    /// The identifier of something in the same project.
+    fn take_reference(&mut self, attribute: &str) -> Option<String> {
+        self.take(attribute).map(|id| local_id(&id).to_owned())
+    }
+
+    /// The data type. Some versions list several, the preferred one first.
+    fn take_data_type(&mut self) -> Option<String> {
+        self.take("DatapointType").and_then(|types| Some(types.split(' ').next()?.to_owned()))
+    }
+
+    /// The devices that this element lists.
+    fn take_devices(&mut self, not_read: &mut BTreeMap<String, usize>) -> Vec<String> {
+        let mut devices = Vec::new();
+        for mut device in self.take_all("DeviceInstanceRef") {
+            devices.extend(device.take_reference("RefId"));
+            device.count_rest(not_read);
+        }
+
+        devices
     }
 
     /// Count what is left in `not_read`.
@@ -417,7 +538,10 @@ const READ_ELEMENTS: &[&str] = &[
     "ParameterInstanceRef",
     "ComObjectInstanceRefs",
     "ComObjectInstanceRef",
+    "ChannelInstances",
+    "ChannelInstance",
     "Connectors",
+    "Connector",
     "ModuleInstances",
     "ModuleInstance",
     "AdditionalAddresses",
@@ -431,6 +555,10 @@ const READ_ELEMENTS: &[&str] = &[
     "BuildingPart",
     "Space",
     "DeviceInstanceRef",
+    "Function",
+    "GroupAddressRef",
+    "Trades",
+    "Trade",
     "GroupAddresses",
     "GroupRanges",
     "GroupRange",
@@ -438,12 +566,14 @@ const READ_ELEMENTS: &[&str] = &[
     "ProjectInformation",
     "DeviceCertificates",
     "DeviceCertificate",
+    "ToDoItems",
+    "ToDoItem",
 ];
 
 /// What follows from the rest: the arguments of a module and the tree of the
 /// objects come out of the product with its parameters. `BusAccess` is the
 /// interface a computer uses, and says nothing about the installation.
-const SILENT_ELEMENTS: &[&str] = &["Arguments", "GroupObjectTree", "BusAccess", "ChannelInstances"];
+const SILENT_ELEMENTS: &[&str] = &["Arguments", "GroupObjectTree", "BusAccess"];
 
 /// Bookkeeping: identifiers, when something was changed or loaded, and what
 /// follows from the product. Whether a device is loaded is among it, since
@@ -455,7 +585,6 @@ const SILENT_ATTRIBUTES: &[&str] = &[
     "CheckSums",
     "CodePage",
     "CommunicationPartLoaded",
-    "DefaultLine",
     "DeviceCount",
     "DeviceAuthenticationCodeHash",
     "DeviceManagementPasswordHash",
@@ -479,7 +608,6 @@ const SILENT_ATTRIBUTES: &[&str] = &[
     "MediumConfigLoaded",
     "ParametersLoaded",
     "PasswordHash",
-    "ProjectStart",
     "ProjectType",
     "Puid",
     "ReadMaxAPDULength",
@@ -515,14 +643,20 @@ pub fn read_information(source: &str) -> Result<EtsInformation, InstallationErro
 
     for mut root in document.take_all("KNX") {
         for mut element in root.take_list("Project", "ProjectInformation") {
-            let labels = element.take_labels();
-            information.name = labels.name;
-            information.comment = labels.comment;
+            information.labels = element.take_labels();
+            information.number = element.take("ProjectNumber");
+            information.contract = element.take("ContractNumber");
+            information.start = element.take("ProjectStart");
+            information.end = element.take("ProjectEnd");
+            information.group_address_style = element.take("GroupAddressStyle");
 
-            // Group addresses always have three levels here. The two other
-            // styles are a wish that an import does not fulfil.
-            if element.attributes.get("GroupAddressStyle").is_some_and(|style| style == "ThreeLevel") {
-                element.attributes.remove("GroupAddressStyle");
+            for mut task in element.take_list("ToDoItems", "ToDoItem") {
+                information.tasks.push(EtsTask {
+                    text: task.take("Description").unwrap_or_default(),
+                    is_done: task.take("Status").is_some_and(|status| status == "Accomplished"),
+                    about: task.take("ObjectPath"),
+                });
+                task.count_rest(&mut information.not_read);
             }
 
             for mut certificate in element.take_list("DeviceCertificates", "DeviceCertificate") {
@@ -556,6 +690,8 @@ fn read_installation(mut element: Element) -> Result<EtsInstallation, Installati
         backbone_key: element.take_secret("IPRoutingBackboneKey"),
         is_routing_secured: element.take_security("IPRoutingBackboneSecurity")?,
         multicast_address: element.take_ipv4("IPRoutingMulticastAddress")?,
+        multicast_ttl: element.take_number("MulticastTTL")?.filter(|ttl| *ttl != 16),
+        completion: element.take_unless("CompletionStatus", "Undefined"),
         latency_tolerance_ms: element.take_number("IPRoutingLatencyTolerance")?,
         sync_latency_fraction: element.take_number("IPSyncLatencyFraction")?,
         ..EtsInstallation::default()
@@ -577,6 +713,10 @@ fn read_installation(mut element: Element) -> Result<EtsInstallation, Installati
                 installation.spaces.push(read_space(space, &mut installation.not_read)?);
             }
         }
+    }
+
+    for trade in element.take_list("Trades", "Trade") {
+        installation.trades.push(read_trade(trade, &mut installation.not_read));
     }
 
     let mut groups = Element { children: element.take_all("GroupAddresses"), ..Element::default() };
@@ -609,6 +749,7 @@ fn read_area(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> Re
 /// Before schema 21 a line has its medium and its devices itself. That is the
 /// main segment here.
 fn read_line(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> Result<EtsLine, InstallationError> {
+    let id = element.take_reference("Id").unwrap_or_default();
     let number = element.take_number("Address")?.unwrap_or(0);
     let labels = element.take_labels();
 
@@ -623,7 +764,7 @@ fn read_line(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> Re
     }
     segments.sort_by_key(|segment| segment.number);
 
-    Ok(EtsLine { number, labels, segments })
+    Ok(EtsLine { id, number, labels, segments })
 }
 
 fn read_segment(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> Result<EtsSegment, InstallationError> {
@@ -645,13 +786,15 @@ fn read_segment(mut element: Element, not_read: &mut BTreeMap<String, usize>) ->
 
 fn read_device(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> Result<EtsDevice, InstallationError> {
     let mut device = EtsDevice {
-        id: local_id(&element.take("Id").unwrap_or_default()).to_owned(),
+        id: element.take_reference("Id").unwrap_or_default(),
         labels: element.take_labels(),
         address: element.take_number("Address")?,
         product: element.take("ProductRefId").unwrap_or_default(),
         hardware2program: element.take("Hardware2ProgramRefId").unwrap_or_default(),
         serial: element.take_with("SerialNumber", read_serial)?,
         is_rf_retransmitter: element.take_switch("IsRFRetransmitter")?.unwrap_or(false),
+        installation_hints: element.take("InstallationHints").map(|hints| plain_text(&hints)),
+        is_broken: element.take_switch("Broken")?.unwrap_or(false),
         ..EtsDevice::default()
     };
 
@@ -684,7 +827,9 @@ fn read_device(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> 
     }
 
     for mut address in element.take_list("AdditionalAddresses", "Address") {
-        device.additional_addresses.extend(address.take_number::<u8>("Address")?);
+        if let Some(number) = address.take_number("Address")? {
+            device.additional_addresses.push(EtsAdditionalAddress { number, labels: address.take_labels() });
+        }
         address.count_rest(not_read);
     }
 
@@ -707,12 +852,24 @@ fn read_device(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> 
     }
 
     for (index, mut interface) in element.take_list("BusInterfaces", "BusInterface").into_iter().enumerate() {
-        interface.take("RefId");
         // Where it is off there is no password, and that is all it says.
         interface.take_switch("IsSecureEnabled")?;
-        if let Some(password) = interface.take_secret("Password") {
-            device.tunnel_passwords.insert(index, password);
+
+        // The identifier ends in the number: `BI-2`. A list without one is
+        // taken as complete.
+        let number = interface.take("RefId").and_then(|id| id.rsplit_once("_BI-")?.1.parse().ok());
+        let number = number.or_else(|| u8::try_from(index + 1).ok()).unwrap_or(0);
+        let mut read = EtsInterface {
+            number,
+            labels: interface.take_labels(),
+            links: Vec::new(),
+            password: interface.take_secret("Password"),
+        };
+        for mut link in interface.take_list("Connectors", "Connector") {
+            read.links.extend(link.take_reference("GroupAddressRefId"));
+            link.count_rest(not_read);
         }
+        device.interfaces.push(read);
         interface.count_rest(not_read);
     }
 
@@ -729,12 +886,16 @@ fn read_object(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> 
         .unwrap_or_default();
     for role in ["Send", "Receive"] {
         for mut link in element.take_list("Connectors", role) {
-            links.extend(link.take("GroupAddressRefId").map(|link| local_id(&link).to_owned()));
+            links.extend(link.take_reference("GroupAddressRefId"));
         }
     }
 
     let object = EtsObject {
         reference: element.take("RefId").unwrap_or_default(),
+        text: element.take("Text"),
+        function_text: element.take("FunctionText"),
+        description: element.take("Description"),
+        data_type: element.take_data_type(),
         links,
         read: element.take_switch("ReadFlag")?,
         write: element.take_switch("WriteFlag")?,
@@ -753,12 +914,15 @@ fn read_space(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> R
     let mut space = EtsSpace {
         kind: element.take("Type").unwrap_or_default(),
         labels: element.take_labels(),
+        number: element.take("Number"),
+        usage: element.take("Usage"),
+        default_line: element.take_reference("DefaultLine"),
+        devices: element.take_devices(not_read),
         ..Default::default()
     };
 
-    for mut device in element.take_all("DeviceInstanceRef") {
-        space.devices.extend(device.take("RefId").map(|id| local_id(&id).to_owned()));
-        device.count_rest(not_read);
+    for function in element.take_all("Function") {
+        space.functions.push(read_function(function, not_read));
     }
     for part in ["BuildingPart", "Space"] {
         for inner in element.take_all(part) {
@@ -768,6 +932,36 @@ fn read_space(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> R
     element.count_rest(not_read);
 
     Ok(space)
+}
+
+fn read_function(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> EtsFunction {
+    let mut function = EtsFunction {
+        kind: element.take("Type"),
+        labels: element.take_labels(),
+        number: element.take("Number"),
+        points: Vec::new(),
+    };
+    for mut point in element.take_all("GroupAddressRef") {
+        if let Some(link) = point.take_reference("RefId") {
+            function.points.push(EtsFunctionPoint { link, role: point.take("Role"), name: point.take("Name") });
+        }
+        point.count_rest(not_read);
+    }
+    element.count_rest(not_read);
+
+    function
+}
+
+fn read_trade(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> EtsTrade {
+    let trade = EtsTrade {
+        labels: element.take_labels(),
+        number: element.take("Number"),
+        devices: element.take_devices(not_read),
+        trades: element.take_all("Trade").into_iter().map(|trade| read_trade(trade, not_read)).collect(),
+    };
+    element.count_rest(not_read);
+
+    trade
 }
 
 fn read_range(
@@ -788,11 +982,10 @@ fn read_range(
     }
     for mut address in element.take_all("GroupAddress") {
         addresses.push(EtsGroupAddress {
-            id: local_id(&address.take("Id").unwrap_or_default()).to_owned(),
+            id: address.take_reference("Id").unwrap_or_default(),
             address: address.take_number("Address")?.unwrap_or(0),
             labels: address.take_labels(),
-            // Some versions list several, the preferred one first.
-            data_type: address.take("DatapointType").and_then(|types| Some(types.split(' ').next()?.to_owned())),
+            data_type: address.take_data_type(),
             is_secured: address.take_security("Security")?,
             key: address.take_secret("Key"),
             is_central: address.take_switch("Central")?.unwrap_or(false),
@@ -956,11 +1149,14 @@ mod tests {
         </ComObjectInstanceRefs>
         <ModuleInstances><ModuleInstance Id="MD-1_M-4_MI-2" RefId="MD-1_M-4" RepeatIndex="9934x2 9935x1"><Arguments><Argument RefId="MD-1_A-1" Value="1" /></Arguments></ModuleInstance></ModuleInstances>
         <AdditionalAddresses><Address Address="101" Name="" /></AdditionalAddresses>
+        <BusInterfaces><BusInterface RefId="M-00FA_A-1_BI-2" Name="Tablet" Password="secret"><Connectors><Connector GroupAddressRefId="P-0001-0_GA-2" /></Connectors></BusInterface></BusInterfaces>
+        <ChannelInstances><ChannelInstance Id="CI-1" RefId="CH-1" IsActive="true" /><ChannelInstance Id="CI-2" RefId="CH-2" Name="Left" /></ChannelInstances>
         <IPConfig IPAddress="192.0.2.7" MACAddress="00:00:5E:00:53:01" />
         <Security ToolKey="AAECAwQFBgcICQoLDA0ODw==" />
       </DeviceInstance>
     </Segment></Line></Area></Topology>
-  <Locations><Space Type="Building" Id="P-0001-0_BP-1" Name="House" Usage="SU-1"><Space Type="Room" Name="Kitchen"><DeviceInstanceRef RefId="P-0001-0_DI-7" /><Function Id="P-0001-0_F-1" Name="Light"><GroupAddressRef RefId="P-0001-0_GA-1" /></Function></Space></Space></Locations>
+  <Locations><Space Type="Building" Id="P-0001-0_BP-1" Name="House" Usage="SU-1" DefaultLine="P-0001-0_L-1" CompletionStatus="Tested"><Space Type="Room" Name="Kitchen" Number="1.2"><DeviceInstanceRef RefId="P-0001-0_DI-7" /><Function Id="P-0001-0_F-1" Type="FT-1" Name="Light"><GroupAddressRef RefId="P-0001-0_GA-1" Role="SwitchOnOff" Name="On" /></Function></Space></Space></Locations>
+  <Trades><Trade Name="Electric" Number="4"><Trade Name="Light"><DeviceInstanceRef RefId="P-0001-0_DI-7" /></Trade></Trade></Trades>
   <GroupAddresses><GroupRanges><GroupRange RangeStart="2048" RangeEnd="4095" Name="Lights"><GroupRange RangeStart="2048" RangeEnd="2303" Name="Switching">
     <GroupAddress Id="P-0001-0_GA-1" Address="2049" Name="Kitchen" DatapointType="DPST-1-1" Security="Off" />
     <GroupAddress Id="P-0001-0_GA-2" Address="2050" Name="Hall" Key="AAECAwQFBgcICQoLDA0ODw==" Central="true" />
@@ -981,20 +1177,35 @@ mod tests {
         assert_eq!(device.objects[0].links, ["GA-2", "GA-1"]);
         assert_eq!((device.objects[0].read, device.objects[0].priority.as_deref()), (Some(false), Some("Alert")));
         assert_eq!(device.modules[0].rounds, [2]);
-        assert_eq!(device.additional_addresses, [101]);
+        assert_eq!(device.objects[1].text.as_deref(), Some("Own text"));
+        assert_eq!(device.additional_addresses[0].number, 101);
+        let [tunnel] = &device.interfaces[..] else { panic!("there is one") };
+        assert_eq!((tunnel.number, tunnel.labels.name.as_deref()), (2, Some("Tablet")));
+        assert_eq!((&tunnel.links[..], tunnel.password.is_some()), (&["GA-2".to_owned()][..], true));
         assert!(!device.ip.as_ref().expect("it is read").is_fixed);
         assert_eq!(device.tool_key.as_ref().and_then(Secret::key16).map(|key| key[15]), Some(15));
         assert_eq!(format!("{:?}", device.tool_key), "Some(Secret(..))");
 
-        assert_eq!(installation.spaces[0].spaces[0].devices, ["DI-7"]);
+        let house = &installation.spaces[0];
+        assert_eq!((house.usage.as_deref(), house.labels.completion.as_deref()), (Some("SU-1"), Some("Tested")));
+        assert_eq!(house.default_line.as_deref(), Some(line.id.as_str()));
+        let kitchen = &house.spaces[0];
+        assert_eq!((kitchen.number.as_deref(), &kitchen.devices[..]), (Some("1.2"), &["DI-7".to_owned()][..]));
+        let light = &kitchen.functions[0];
+        assert_eq!((light.kind.as_deref(), light.points[0].link.as_str()), (Some("FT-1"), "GA-1"));
+        assert_eq!(light.points[0].role.as_deref(), Some("SwitchOnOff"));
+        let electric = &installation.trades[0];
+        assert_eq!(
+            (electric.number.as_deref(), &electric.trades[0].devices[..]),
+            (Some("4"), &["DI-7".to_owned()][..])
+        );
         assert_eq!(installation.ranges[0].ranges[0].labels.name.as_deref(), Some("Switching"));
         let [kitchen, hall] = &installation.group_addresses[..] else { panic!("there are two") };
         assert_eq!((kitchen.is_secured, kitchen.data_type.as_deref()), (Some(false), Some("DPST-1-1")));
         assert_eq!((hall.is_secured, hall.is_central), (None, true));
 
         // What an import can take no notice of is all that is left.
-        let not_read =
-            [("ComObjectInstanceRef/Text".to_owned(), 1), ("Function".to_owned(), 1), ("Space/Usage".to_owned(), 1)];
+        let not_read = [("ChannelInstance/Name".to_owned(), 1), ("ChannelInstance/RefId".to_owned(), 2)];
         assert_eq!(installation.not_read, BTreeMap::from(not_read));
     }
 
@@ -1017,19 +1228,26 @@ mod tests {
     }
 
     #[test]
-    fn the_project_has_a_name_and_the_certificates_of_its_devices() {
+    fn the_project_has_information_and_the_certificates_of_its_devices() {
         let information = read_information(
-            r#"<KNX><Project Id="P-0001"><ProjectInformation Name="House" GroupAddressStyle="Free" Guid="0">
+            r#"<KNX><Project Id="P-0001"><ProjectInformation Name="House" GroupAddressStyle="Free" ProjectNumber="7" ProjectStart="2026-01-31T10:00:00Z" Guid="0">
+  <ToDoItems><ToDoItem Description="Paint" ObjectPath="1.1" Status="Accomplished" /></ToDoItems>
   <DeviceCertificates><DeviceCertificate SerialNumber="APoAAAAB" FDSK="AAECAwQFBgcICQoLDA0ODw==" /></DeviceCertificates>
   <ProjectTraces><ProjectTrace Comment="Moved in" /></ProjectTraces>
 </ProjectInformation></Project></KNX>"#,
         )
         .expect("the document can be read");
 
-        assert_eq!(information.name.as_deref(), Some("House"));
+        assert_eq!(information.labels.name.as_deref(), Some("House"));
+        assert_eq!(
+            (information.number.as_deref(), information.group_address_style.as_deref()),
+            (Some("7"), Some("Free"))
+        );
+        assert_eq!(information.start.as_deref(), Some("2026-01-31T10:00:00Z"));
+        assert_eq!(information.tasks, [EtsTask { text: "Paint".into(), is_done: true, about: Some("1.1".into()) }]);
         assert_eq!(information.certificates[0].serial, [0, 0xfa, 0, 0, 0, 1]);
         assert_eq!(information.certificates[0].key.key16().map(|key| key[15]), Some(15));
-        let not_read = [("ProjectInformation/GroupAddressStyle".to_owned(), 1), ("ProjectTraces".to_owned(), 1)];
+        let not_read = [("ProjectTraces".to_owned(), 1)];
         assert_eq!(information.not_read, BTreeMap::from(not_read));
     }
 

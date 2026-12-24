@@ -6,13 +6,15 @@
 
 use std::fmt::Write as _;
 
-use super::attributes::label_declarations;
+use super::attributes::Written;
 use super::render::{
     DeviceKeyword, DraftNet, ProjectDeviceDraft, RenderError, quote, render_declaration, render_nets, validate_device,
 };
 use super::render_building::SpaceDraft;
+use super::render_details::{FunctionDraft, TradeDraft, render_function, render_information, render_trade};
 use super::render_topology::{LineDraft, SegmentDraft, container_name};
-use crate::GroupRange;
+use crate::model::AttributeKeyword;
+use crate::{GroupRange, Labels, ProjectInformation};
 
 /// Everything a project says. What refers to something else does so by its
 /// identifier; whether that is there is checked when the result is parsed and
@@ -21,9 +23,11 @@ use crate::GroupRange;
 pub struct ProjectDraft {
     /// Comment lines at the top of the file.
     pub heading: Vec<String>,
+    pub information: ProjectInformation,
     pub ranges: Vec<GroupRangeDraft>,
     pub nets: Vec<DraftNet>,
     pub spaces: Vec<SpaceTreeDraft>,
+    pub trades: Vec<TradeTreeDraft>,
     pub areas: Vec<AreaDraft>,
 }
 
@@ -31,13 +35,43 @@ pub struct ProjectDraft {
 pub struct GroupRangeDraft {
     pub range: GroupRange,
     pub name: Option<String>,
+    pub description: Option<String>,
+    pub comment: Option<String>,
     pub unfiltered: bool,
 }
 
-/// A space with the spaces in it.
+impl GroupRangeDraft {
+    /// What is said in the braces behind the name.
+    pub(super) fn written(&self) -> Written {
+        Written::default()
+            .text(AttributeKeyword::Description, self.description.as_deref())
+            .text(AttributeKeyword::Comment, self.comment.as_deref())
+            .switch(AttributeKeyword::Unfiltered, self.unfiltered)
+    }
+
+    /// What follows the range in its declaration. One that says nothing is not
+    /// declared.
+    pub(super) fn says(&self) -> Option<String> {
+        let body = self.written();
+        let body = (!body.is_empty()).then(|| format!("{{ {} }}", body.declarations().join(" ")));
+        let says: Vec<_> = self.name.as_deref().map(quote).into_iter().chain(body).collect();
+
+        (!says.is_empty()).then(|| says.join(" "))
+    }
+}
+
+/// A trade with the trades in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TradeTreeDraft {
+    pub trade: TradeDraft,
+    pub trades: Vec<TradeTreeDraft>,
+}
+
+/// A space with its functions and the spaces in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceTreeDraft {
     pub space: SpaceDraft,
+    pub functions: Vec<FunctionDraft>,
     pub spaces: Vec<SpaceTreeDraft>,
 }
 
@@ -45,6 +79,8 @@ pub struct SpaceTreeDraft {
 pub struct AreaDraft {
     pub number: u8,
     pub name: String,
+    /// What is said of it besides its name, as with the lines and segments.
+    pub labels: Labels,
     pub lines: Vec<LineTreeDraft>,
 }
 
@@ -52,6 +88,7 @@ pub struct AreaDraft {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LineTreeDraft {
     pub line: LineDraft,
+    pub labels: Labels,
     /// The devices of its main segment.
     pub devices: Vec<ProjectDeviceDraft>,
     pub segments: Vec<SegmentTreeDraft>,
@@ -60,6 +97,7 @@ pub struct LineTreeDraft {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SegmentTreeDraft {
     pub segment: SegmentDraft,
+    pub labels: Labels,
     pub coupler: ProjectDeviceDraft,
     pub devices: Vec<ProjectDeviceDraft>,
 }
@@ -77,15 +115,16 @@ pub fn render_project(draft: &ProjectDraft) -> Result<String, RenderError> {
         output.push('\n');
     }
 
-    // A range that says nothing is not declared.
-    let mut ranges = draft.ranges.iter().filter(|range| range.name.is_some() || range.unfiltered).peekable();
+    let information = render_information(&draft.information);
+    if !information.is_empty() {
+        output.push_str(&information);
+        output.push('\n');
+    }
+
+    let mut ranges = draft.ranges.iter().filter_map(|range| Some((range.range, range.says()?))).peekable();
     let has_ranges = ranges.peek().is_some();
-    for range in ranges {
-        write!(output, "group_range {}", range.range).expect("String writes cannot fail");
-        if let Some(name) = &range.name {
-            write!(output, " {}", quote(name)).expect("String writes cannot fail");
-        }
-        output.push_str(if range.unfiltered { " { unfiltered true }\n" } else { "\n" });
+    for (range, says) in ranges {
+        writeln!(output, "group_range {range} {says}").expect("String writes cannot fail");
     }
     if has_ranges {
         output.push('\n');
@@ -100,6 +139,13 @@ pub fn render_project(draft: &ProjectDraft) -> Result<String, RenderError> {
         output.push('\n');
     }
 
+    for trade in &draft.trades {
+        output.push_str(&render_trade_tree(trade, ""));
+    }
+    if !draft.trades.is_empty() {
+        output.push('\n');
+    }
+
     for area in &draft.areas {
         render_area(&mut output, area)?;
     }
@@ -107,13 +153,23 @@ pub fn render_project(draft: &ProjectDraft) -> Result<String, RenderError> {
     Ok(output)
 }
 
+fn render_trade_tree(draft: &TradeTreeDraft, prefix: &str) -> String {
+    let nested = format!("{prefix}{STEP}");
+    let inner: String = draft.trades.iter().map(|trade| render_trade_tree(trade, &nested)).collect();
+
+    render_trade(&draft.trade, prefix, STEP, &inner)
+}
+
 fn render_space(output: &mut String, draft: &SpaceTreeDraft, prefix: &str) {
     let nested = format!("{prefix}{STEP}");
 
     writeln!(output, "{prefix}space {} {} {{", draft.space.kind.as_str(), draft.space.id)
         .expect("String writes cannot fail");
-    for declaration in label_declarations(&draft.space.labels) {
+    for declaration in Written::space(&draft.space.labels, &draft.space.details).declarations() {
         writeln!(output, "{nested}{declaration}").expect("String writes cannot fail");
+    }
+    for function in &draft.functions {
+        output.push_str(&render_function(function, &nested, STEP));
     }
     for space in &draft.spaces {
         render_space(output, space, &nested);
@@ -124,25 +180,29 @@ fn render_space(output: &mut String, draft: &SpaceTreeDraft, prefix: &str) {
 fn render_area(output: &mut String, area: &AreaDraft) -> Result<(), RenderError> {
     writeln!(output, "area {} {} {{", area.number, container_name(&area.name)).expect("String writes cannot fail");
 
-    for LineTreeDraft { line, devices, segments } in &area.lines {
+    for declaration in Written::notes(&area.labels).declarations() {
+        writeln!(output, "{STEP}{declaration}").expect("String writes cannot fail");
+    }
+
+    for LineTreeDraft { line, labels, devices, segments } in &area.lines {
         line.validate()?;
         writeln!(output, "{STEP}line {} {} {{", line.number, container_name(&line.name))
             .expect("String writes cannot fail");
 
         let nested = STEP.repeat(2);
-        for declaration in line.header() {
+        for declaration in Written::notes(labels).declarations().into_iter().chain(line.header()) {
             writeln!(output, "{nested}{declaration}").expect("String writes cannot fail");
         }
         render_devices(output, devices, &nested)?;
 
-        for SegmentTreeDraft { segment, coupler, devices } in segments {
+        for SegmentTreeDraft { segment, labels, coupler, devices } in segments {
             segment.validate()?;
             validate_device(coupler)?;
             writeln!(output, "\n{nested}segment {} {} {{", segment.number, container_name(&segment.name))
                 .expect("String writes cannot fail");
 
             let inner = STEP.repeat(3);
-            for declaration in segment.header() {
+            for declaration in Written::notes(labels).declarations().into_iter().chain(segment.header()) {
                 writeln!(output, "{inner}{declaration}").expect("String writes cannot fail");
             }
             output.push('\n');
@@ -171,18 +231,22 @@ fn render_devices(output: &mut String, devices: &[ProjectDeviceDraft], prefix: &
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
     use super::*;
     use crate::{
-        AuthoredProject, Labels, Medium, NetId, NetSecurityPolicy, ProductReference, ProjectDeviceId, ProjectPackageId,
-        SegmentRef, SpaceId, SpaceKind,
+        AuthoredProject, BusInterface, Completion, DeviceDetails, FunctionId, FunctionPoint, GroupAddressStyle, Labels,
+        Medium, NetId, NetSecurityPolicy, ObjectTexts, ProductReference, ProjectDeviceId, ProjectObjectConfiguration,
+        ProjectPackageId, SegmentRef, SourceSpan, SpaceDetails, SpaceId, SpaceKind, Task, TradeId,
     };
 
     fn device(id: &str, address: IndividualAddress) -> ProjectDeviceDraft {
         ProjectDeviceDraft {
             id: ProjectDeviceId::new(id).expect("literal is an identifier"),
             labels: Labels { name: Some(format!("The {id}")), ..Labels::default() },
+            details: Default::default(),
             location: Some(SpaceId::new("hall").expect("literal is an identifier")),
             active: true,
             product: ProductReference::Package {
@@ -213,19 +277,37 @@ mod tests {
                 id: SpaceId::new(id).expect("literal is an identifier"),
                 kind,
                 labels: Labels { name: Some(name.into()), ..Labels::default() },
+                details: Default::default(),
             },
+            functions: Vec::new(),
             spaces,
         };
         let draft = ProjectDraft {
             heading: vec!["Imported\nfrom a file".into()],
+            information: ProjectInformation::default(),
+            trades: Vec::new(),
             ranges: vec![
                 GroupRangeDraft {
                     range: GroupRange::new(1, None).expect("a range"),
                     name: Some("\"Lights\"".into()),
+                    description: None,
+                    comment: None,
                     unfiltered: false,
                 },
-                GroupRangeDraft { range: GroupRange::new(1, Some(2)).expect("a range"), name: None, unfiltered: true },
-                GroupRangeDraft { range: GroupRange::new(3, None).expect("a range"), name: None, unfiltered: false },
+                GroupRangeDraft {
+                    range: GroupRange::new(1, Some(2)).expect("a range"),
+                    name: None,
+                    description: None,
+                    comment: None,
+                    unfiltered: true,
+                },
+                GroupRangeDraft {
+                    range: GroupRange::new(3, None).expect("a range"),
+                    name: None,
+                    description: None,
+                    comment: None,
+                    unfiltered: false,
+                },
             ],
             nets: vec![DraftNet {
                 id: NetId::new("hall_light").expect("literal is an identifier"),
@@ -245,10 +327,13 @@ mod tests {
             areas: vec![AreaDraft {
                 number: 1,
                 name: "Ground floor".into(),
+                labels: Labels::default(),
                 lines: vec![LineTreeDraft {
+                    labels: Labels::default(),
                     line: LineDraft { number: 1, name: "main".into(), medium: Medium::Tp1, domain: None, ip: None },
                     devices: vec![device("button", IndividualAddress::new(1, 1, 10))],
                     segments: vec![SegmentTreeDraft {
+                        labels: Labels::default(),
                         segment: SegmentDraft { number: 2, name: "Attic".into(), medium: Medium::Tp1, domain: None },
                         coupler: device("coupler", IndividualAddress::new(1, 1, 64)),
                         devices: vec![device("lamp", IndividualAddress::new(1, 1, 65))],
@@ -284,10 +369,156 @@ mod tests {
         let areas = vec![AreaDraft {
             number: 1,
             name: "house".into(),
-            lines: vec![LineTreeDraft { line, devices: vec![nameless], segments: Vec::new() }],
+            labels: Labels::default(),
+            lines: vec![LineTreeDraft {
+                labels: Labels::default(),
+                line,
+                devices: vec![nameless],
+                segments: Vec::new(),
+            }],
         }];
 
         let result = render_project(&ProjectDraft { areas, ..ProjectDraft::default() });
         assert!(matches!(result, Err(RenderError::EmptyCatalogItem)));
+    }
+
+    #[test]
+    fn everything_for_the_reader_survives_the_way_through_the_source() {
+        let labels = |name: &str| Labels {
+            name: Some(name.into()),
+            description: Some("d".into()),
+            comment: Some("a\nb".into()),
+            completion: Completion::Accepted,
+        };
+        let plain = |name: &str| Labels { completion: Completion::Undefined, ..labels(name) };
+        let notes = || Labels { name: None, ..labels("") };
+        let net = |name: &str| NetId::new(name).expect("literal is an identifier");
+        let trade = |name: &str| TradeId::new(name).expect("literal is an identifier");
+
+        let information = ProjectInformation {
+            labels: labels("House"),
+            number: Some("7".into()),
+            contract: Some("C".into()),
+            start: Some("2026-01-02".into()),
+            end: Some("2026-12-24T10:00:00Z".into()),
+            group_address_style: GroupAddressStyle::TwoLevel,
+            tasks: vec![Task { text: "Paint".into(), is_done: true, about: Some("Hall".into()) }],
+        };
+        let range = GroupRangeDraft {
+            range: GroupRange::new(1, None).expect("a range"),
+            name: None,
+            description: Some("Lights".into()),
+            comment: Some("c".into()),
+            unfiltered: true,
+        };
+        let space = SpaceDraft {
+            id: SpaceId::new("hall").expect("literal is an identifier"),
+            kind: SpaceKind::Room,
+            labels: labels("Hall"),
+            details: SpaceDetails {
+                number: Some("0.1".into()),
+                usage: Some("tag:hall".into()),
+                default_line: Some((1, 1)),
+            },
+        };
+        let function = FunctionDraft {
+            id: FunctionId::new("lamp").expect("literal is an identifier"),
+            kind: "FT-1".into(),
+            labels: labels("Lamp"),
+            number: Some("1".into()),
+            points: vec![FunctionPoint {
+                net: net("light"),
+                role: Some("SwitchOnOff".into()),
+                name: Some("On".into()),
+            }],
+        };
+        let trades = vec![TradeTreeDraft {
+            trade: TradeDraft { id: trade("electric"), labels: labels("Electric"), number: Some("2".into()) },
+            trades: vec![TradeTreeDraft {
+                trade: TradeDraft { id: trade("light"), labels: Labels::default(), number: None },
+                trades: Vec::new(),
+            }],
+        }];
+
+        let mut button = device("button", IndividualAddress::new(1, 1, 10));
+        button.labels = labels("Button");
+        button.details = DeviceDetails {
+            installation_hints: Some("Behind the door".into()),
+            is_broken: true,
+            trades: vec![trade("light"), trade("electric")],
+            interfaces: BTreeMap::from([(0, BusInterface { labels: plain("USB"), nets: vec![net("light")] })]),
+            address_labels: BTreeMap::new(),
+        };
+        let texts = ObjectTexts {
+            name: Some("Key".into()),
+            function: Some("Switch".into()),
+            description: Some("left".into()),
+            dpt: Some("1.001".into()),
+        };
+        button.objects.insert(1, ProjectObjectConfiguration {
+            com_object: 1,
+            texts: texts.clone(),
+            memberships: Vec::new(),
+            flags: Default::default(),
+            span: SourceSpan { start: 0, end: 0 },
+        });
+        let line = LineDraft { number: 1, name: "main".into(), medium: Medium::Tp1, domain: None, ip: None };
+
+        let draft = ProjectDraft {
+            information: information.clone(),
+            ranges: vec![range.clone()],
+            nets: vec![DraftNet {
+                id: net("light"),
+                labels: plain("Light"),
+                address: GroupAddress::from_three_level(1, 2, 3),
+                dpt: None,
+                central: false,
+                unfiltered: false,
+                security: NetSecurityPolicy::Automatic,
+            }],
+            spaces: vec![SpaceTreeDraft {
+                space: space.clone(),
+                functions: vec![function.clone()],
+                spaces: Vec::new(),
+            }],
+            trades,
+            areas: vec![AreaDraft {
+                number: 1,
+                name: "Ground".into(),
+                labels: notes(),
+                lines: vec![LineTreeDraft {
+                    line,
+                    labels: notes(),
+                    devices: vec![button.clone()],
+                    segments: vec![SegmentTreeDraft {
+                        segment: SegmentDraft { number: 1, name: "Attic".into(), medium: Medium::Tp1, domain: None },
+                        labels: notes(),
+                        coupler: device("coupler", IndividualAddress::new(1, 1, 64)),
+                        devices: Vec::new(),
+                    }],
+                }],
+            }],
+            ..ProjectDraft::default()
+        };
+
+        let source = render_project(&draft).expect("the draft is complete");
+        let project = AuthoredProject::parse(source.clone()).unwrap_or_else(|error| panic!("{error}\n{source}"));
+
+        assert_eq!(project.information, information);
+        assert_eq!(project.group_range_draft(range.range), range);
+        let hall = &project.spaces[&space.id];
+        assert_eq!((&hall.labels, &hall.details), (&space.labels, &space.details));
+        assert_eq!(FunctionDraft::from(&project.functions[&function.id]), function);
+        assert_eq!(project.trades[&trade("light")].parent, Some(trade("electric")));
+        assert_eq!(project.trades[&trade("electric")].number.as_deref(), Some("2"));
+        let tree = project.topology_tree();
+        let line = &tree[0].lines[0];
+        assert_eq!([&tree[0].labels, &line.labels, &line.segments[0].labels], [&notes(), &notes(), &notes()]);
+        let read = &project.devices[&button.id];
+        assert_eq!((&read.labels, &read.details), (&button.labels, &button.details));
+        assert_eq!(read.objects[&1].texts, texts);
+
+        // Off the net, the object still has its texts to say.
+        assert!(project.validate_download().is_ok());
     }
 }

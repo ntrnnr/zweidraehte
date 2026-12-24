@@ -174,6 +174,7 @@ impl ProjectEditor {
             parameters: Vec::new(),
             inactive_parameters: Vec::new(),
             objects: BTreeMap::new(),
+            details: Default::default(),
             nets: BTreeMap::new(),
         };
 

@@ -10,6 +10,7 @@ use std::marker::PhantomData;
 use thiserror::Error;
 
 use super::AuthoredProject;
+use crate::model::AttributeKeyword;
 use crate::model::{
     Diagnostic, DiagnosticLevel, DomainAddress, IpLineConfiguration, IpServiceSecurity, Medium, MembershipRole,
     NetSecurityPolicy, ProductReference, ProjectDeviceId, SourceSpan,
@@ -142,6 +143,15 @@ impl AuthoredProject {
             }
         }
 
+        for function in self.functions.values() {
+            for (point, span) in function.points.iter().zip(&function.point_spans) {
+                if !self.nets.contains_key(&point.net) {
+                    let message = format!("function `{}` refers to unknown net `{}`", function.id, point.net);
+                    warning(&mut diagnostics, *span, message);
+                }
+            }
+        }
+
         for device in self.devices.values() {
             // Where a device is in the building changes nothing it is
             // loaded with, so a place that does not exist stops no download.
@@ -150,9 +160,22 @@ impl AuthoredProject {
             {
                 warning(
                     &mut diagnostics,
-                    device.attributes.location.map_or(device.span, |spans| spans.value),
+                    device.attributes.get(AttributeKeyword::Location).map_or(device.span, |spans| spans.value),
                     format!("device `{}` is in unknown space `{location}`", device.id),
                 );
+            }
+
+            for (trade, span) in device.details.trades.iter().zip(&device.trade_spans) {
+                if !self.trades.contains_key(trade) {
+                    let message = format!("device `{}` is in unknown trade `{trade}`", device.id);
+                    warning(&mut diagnostics, *span, message);
+                }
+            }
+            for (net, span) in &device.interface_net_spans {
+                if !self.nets.contains_key(net) {
+                    let message = format!("an interface of device `{}` uses unknown net `{net}`", device.id);
+                    error(&mut diagnostics, *span, message);
+                }
             }
 
             let mut disabled_secure_nets = BTreeSet::new();

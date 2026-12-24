@@ -494,7 +494,7 @@ impl AuthoredProject {
     // Lookups and layout
     // ========================================================================
 
-    fn unique_area_for_edit(&self, number: u8) -> Result<&AuthoredArea, RenderError> {
+    pub(super) fn unique_area_for_edit(&self, number: u8) -> Result<&AuthoredArea, RenderError> {
         let mut areas = self.areas.iter().filter(|area| area.number == number);
         let area = areas.next().ok_or(RenderError::UnknownArea(number))?;
 
@@ -505,7 +505,11 @@ impl AuthoredProject {
         Ok(area)
     }
 
-    fn unique_line_for_edit(&self, area: u8, line: u8) -> Result<(&AuthoredArea, &AuthoredLine), RenderError> {
+    pub(super) fn unique_line_for_edit(
+        &self,
+        area: u8,
+        line: u8,
+    ) -> Result<(&AuthoredArea, &AuthoredLine), RenderError> {
         let authored_area = self.unique_area_for_edit(area)?;
         let mut lines = authored_area.lines.iter().filter(|candidate| candidate.number == line);
         let authored = lines.next().ok_or(RenderError::UnknownLine { area, line })?;
@@ -517,7 +521,7 @@ impl AuthoredProject {
         Ok((authored_area, authored))
     }
 
-    fn segment_for_edit(
+    pub(super) fn segment_for_edit(
         &self,
         area: u8,
         line: u8,

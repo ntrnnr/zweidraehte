@@ -1,94 +1,134 @@
-//! Editing the attributes in a declaration's body.
+//! The attributes in a declaration's body, and editing them.
 //!
-//! A net, a device and a space each carry `name`, `description` and
-//! `comment`, a device a `location`, and a net can be `central` and
-//! `unfiltered`. They are changed the same way
-//! everywhere: a value is replaced where it stands, a value that goes takes
-//! its declaration with it, and a new one is put in the fixed order name,
-//! description, comment, location, central, unfiltered at the head of the body. Nothing else of
-//! the body changes.
+//! Most declarations carry some: a name, a description, a place. What a part
+//! of a project says of itself is written as [`Written`], and that is all there
+//! is to know about it, for a new declaration as for a change of one. A change
+//! compares what is written with what shall be: a value is replaced where it
+//! stands, a value that goes takes its declaration with it, and a new one is
+//! put in the order of [`AttributeKeyword`] at the head of the body. Nothing
+//! else of the body changes.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::render::{declaration_indent, quote, removal_span};
 use super::render_topology::{apply, last_child, line_end, line_start, with_leading_comments};
-use crate::model::{AttributeSpans, DeclarationSpans};
-use crate::{Labels, SourceSpan, SpaceId};
+use crate::model::{AttributeKeyword, AttributeSpans};
+use crate::{
+    Completion, DeviceDetails, GroupAddressStyle, Labels, ObjectTexts, ProjectInformation, SourceSpan, SpaceDetails,
+    SpaceId,
+};
 
-/// What is to become of one attribute.
-enum Change {
-    Keep,
-    Remove,
-    /// The new value as it is written in the source.
-    Set(String),
+/// The attributes that something has, each with its value as it is written in
+/// the source. What is empty, off or left open is not in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Written(BTreeMap<AttributeKeyword, String>);
+
+impl Written {
+    /// A text, which says nothing where it is blank.
+    pub(super) fn text(mut self, keyword: AttributeKeyword, text: Option<&str>) -> Self {
+        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+            self.0.insert(keyword, quote(text));
+        }
+
+        self
+    }
+
+    pub(super) fn word(mut self, keyword: AttributeKeyword, word: Option<String>) -> Self {
+        self.0.extend(word.map(|word| (keyword, word)));
+        self
+    }
+
+    pub(super) fn switch(self, keyword: AttributeKeyword, is_on: bool) -> Self {
+        self.word(keyword, is_on.then(|| "true".to_owned()))
+    }
+
+    pub(super) fn labels(self, labels: &Labels) -> Self {
+        let completion = Some(labels.completion).filter(|completion| *completion != Completion::Undefined);
+
+        self.net_labels(labels).word(AttributeKeyword::Completion, completion.map(|it| it.as_str().to_owned()))
+    }
+
+    /// The labels of something that is never completed, such as a net.
+    pub(super) fn net_labels(self, labels: &Labels) -> Self {
+        self.text(AttributeKeyword::Name, labels.name.as_deref())
+            .text(AttributeKeyword::Description, labels.description.as_deref())
+            .text(AttributeKeyword::Comment, labels.comment.as_deref())
+    }
+
+    /// The labels of an area, line or segment, which has its name in its head.
+    pub(super) fn notes(labels: &Labels) -> Self {
+        let mut written = Self::default().labels(labels);
+        written.0.remove(&AttributeKeyword::Name);
+
+        written
+    }
+
+    pub(super) fn location(self, location: Option<&SpaceId>) -> Self {
+        self.word(AttributeKeyword::Location, location.map(ToString::to_string))
+    }
+
+    /// What a device says in attributes. Its trades and interfaces are
+    /// declarations of their own.
+    pub(super) fn device(labels: &Labels, location: Option<&SpaceId>, details: &DeviceDetails) -> Self {
+        Self::default()
+            .labels(labels)
+            .location(location)
+            .text(AttributeKeyword::InstallationHints, details.installation_hints.as_deref())
+            .switch(AttributeKeyword::Broken, details.is_broken)
+    }
+
+    pub(super) fn space(labels: &Labels, details: &SpaceDetails) -> Self {
+        Self::numbered(labels, details.number.as_deref())
+            .text(AttributeKeyword::Usage, details.usage.as_deref())
+            .word(AttributeKeyword::DefaultLine, details.default_line.map(|(area, line)| format!("{area}.{line}")))
+    }
+
+    /// A function or a trade.
+    pub(super) fn numbered(labels: &Labels, number: Option<&str>) -> Self {
+        Self::default().labels(labels).text(AttributeKeyword::Number, number)
+    }
+
+    pub(super) fn object(texts: &ObjectTexts) -> Self {
+        Self::default()
+            .text(AttributeKeyword::Name, texts.name.as_deref())
+            .text(AttributeKeyword::FunctionText, texts.function.as_deref())
+            .text(AttributeKeyword::Description, texts.description.as_deref())
+            .word(AttributeKeyword::DataType, texts.dpt.clone())
+    }
+
+    pub(super) fn information(information: &ProjectInformation) -> Self {
+        let style = Some(information.group_address_style).filter(|style| *style != GroupAddressStyle::default());
+
+        Self::numbered(&information.labels, information.number.as_deref())
+            .text(AttributeKeyword::Contract, information.contract.as_deref())
+            .text(AttributeKeyword::Start, information.start.as_deref())
+            .text(AttributeKeyword::End, information.end.as_deref())
+            .word(AttributeKeyword::GroupAddressStyle, style.map(|style| style.as_str().to_owned()))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The declarations, in the order they are written.
+    pub(super) fn declarations(&self) -> Vec<String> {
+        self.0.iter().map(|(keyword, value)| format!("{} {value}", keyword.as_str())).collect()
+    }
 }
 
-struct Attribute {
-    keyword: &'static str,
-    spans: Option<DeclarationSpans>,
-    change: Change,
-}
-
-/// The attributes of one declaration, as they are and as they shall be.
-pub(super) struct AttributeEdit {
+/// A change of the attributes of one declaration.
+pub(super) struct AttributeEdit<'s> {
     container: SourceSpan,
-    first_item: Option<SourceSpan>,
-    attributes: [Attribute; 6],
+    spans: &'s AttributeSpans,
+    current: Written,
+    wanted: Written,
 }
 
-impl AttributeEdit {
-    /// An edit of the declaration at `container` which changes nothing yet.
-    pub(super) fn new(container: SourceSpan, spans: &AttributeSpans) -> Self {
-        let keep = |keyword, spans| Attribute { keyword, spans, change: Change::Keep };
-
-        Self {
-            container,
-            first_item: spans.first_item,
-            attributes: [
-                keep("name", spans.name),
-                keep("description", spans.description),
-                keep("comment", spans.comment),
-                keep("location", spans.location),
-                keep("central", spans.central),
-                keep("unfiltered", spans.unfiltered),
-            ],
-        }
-    }
-
-    pub(super) fn labels(mut self, current: &Labels, wanted: &Labels) -> Self {
-        let pairs = [
-            (&current.name, &wanted.name),
-            (&current.description, &wanted.description),
-            (&current.comment, &wanted.comment),
-        ];
-
-        for (attribute, (current, wanted)) in self.attributes.iter_mut().zip(pairs) {
-            attribute.change = match written_label(wanted) {
-                wanted if wanted == current.as_deref() => Change::Keep,
-                Some(wanted) => Change::Set(quote(wanted)),
-                None => Change::Remove,
-            };
-        }
-
-        self
-    }
-
-    pub(super) fn location(mut self, current: Option<&SpaceId>, wanted: Option<&SpaceId>) -> Self {
-        self.attributes[3].change = match wanted {
-            wanted if wanted == current => Change::Keep,
-            Some(wanted) => Change::Set(wanted.to_string()),
-            None => Change::Remove,
-        };
-
-        self
-    }
-
-    pub(super) fn central(mut self, current: bool, wanted: bool) -> Self {
-        self.attributes[4].change = switched(current, wanted);
-        self
-    }
-
-    pub(super) fn unfiltered(mut self, current: bool, wanted: bool) -> Self {
-        self.attributes[5].change = switched(current, wanted);
-        self
+impl<'s> AttributeEdit<'s> {
+    /// Have the declaration at `container` say `wanted` instead of `current`.
+    /// What is in neither stays as it is.
+    pub(super) fn new(container: SourceSpan, spans: &'s AttributeSpans, current: Written, wanted: Written) -> Self {
+        Self { container, spans, current, wanted }
     }
 
     /// The replacements which make this edit, for [`apply`]. `prefix` is the
@@ -98,22 +138,27 @@ impl AttributeEdit {
         let mut added_to_empty_body = String::new();
         let mut preceding = None;
 
-        for Attribute { keyword, spans, change } in &self.attributes {
-            match (change, spans) {
-                (Change::Set(value), Some(spans)) => replacements.push((spans.value, value.clone())),
-                (Change::Set(value), None) => {
-                    let declaration = format!("{keyword} {value}");
+        let keywords: BTreeSet<_> =
+            self.spans.declared.keys().chain(self.current.0.keys()).chain(self.wanted.0.keys()).copied().collect();
 
-                    match (preceding, self.first_item) {
+        for keyword in keywords {
+            let spans = self.spans.get(keyword);
+            let (current, wanted) = (self.current.0.get(&keyword), self.wanted.0.get(&keyword));
+
+            match (wanted, spans) {
+                _ if wanted == current => {}
+                (Some(value), Some(spans)) => replacements.push((spans.value, value.clone())),
+                (Some(value), None) => {
+                    let declaration = format!("{} {value}", keyword.as_str());
+
+                    match (preceding, self.spans.first_item) {
                         (Some(preceding), _) => replacements.push(insert_after(source, preceding, &[declaration])),
                         (None, Some(first)) => replacements.push(insert_before(source, first, &declaration)),
                         (None, None) => added_to_empty_body.push_str(&format!("{prefix}{declaration}\n")),
                     }
                 }
-                (Change::Remove, Some(spans)) => {
-                    replacements.push((removal_span(source, spans.declaration), String::new()));
-                }
-                (Change::Remove, None) | (Change::Keep, _) => {}
+                (None, Some(spans)) => replacements.push((removal_span(source, spans.declaration), String::new())),
+                (None, None) => {}
             }
 
             preceding = spans.map(|spans| spans.declaration).or(preceding);
@@ -130,28 +175,6 @@ impl AttributeEdit {
     pub(super) fn render(&self, source: &str, prefix: &str) -> String {
         apply(source, self.replacements(source, prefix))
     }
-}
-
-/// What is off is not written at all.
-fn switched(current: bool, wanted: bool) -> Change {
-    match wanted {
-        wanted if wanted == current => Change::Keep,
-        true => Change::Set("true".to_owned()),
-        false => Change::Remove,
-    }
-}
-
-/// A label as it is stored: one that is blank is none.
-fn written_label(label: &Option<String>) -> Option<&str> {
-    label.as_deref().filter(|label| !label.trim().is_empty())
-}
-
-/// The declarations of `labels`, in the order they are written.
-pub(super) fn label_declarations(labels: &Labels) -> Vec<String> {
-    [("name", &labels.name), ("description", &labels.description), ("comment", &labels.comment)]
-        .into_iter()
-        .filter_map(|(keyword, label)| Some(format!("{keyword} {}", quote(written_label(label)?))))
-        .collect()
 }
 
 /// Each on a line of its own under `item` where `item` is alone on its line,

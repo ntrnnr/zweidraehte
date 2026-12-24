@@ -16,9 +16,10 @@ use zweidraehte_editor::topology::TopologyAction;
 use zweidraehte_editor::{Error, ObjectFlag, ProductEditor, ProjectEditor, Result, Session, error_message};
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
-    AuthoredProject, BuildingSpace, CouplerRoutingPolicy, DraftNet, GroupRange, IpAssignment, Labels, Medium, NetId,
-    NetSecurityPolicy, ObjectPriority, ProductReference, ProjectDevice, ProjectDeviceId, RenderError, SecretBytes,
-    SegmentRef, SpaceDraft, SpaceId, SpaceKind, TopologyLine, TopologySegment, format_serial, parse_serial,
+    AuthoredProject, BuildingSpace, CouplerRoutingPolicy, DraftNet, GroupRange, GroupRangeDraft, IpAssignment, Labels,
+    Medium, NetId, NetSecurityPolicy, ObjectPriority, ProductReference, ProjectDevice, ProjectDeviceId, RenderError,
+    SecretBytes, SegmentRef, SpaceDraft, SpaceId, SpaceKind, TopologyLine, TopologySegment, format_serial,
+    parse_serial,
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
@@ -920,7 +921,8 @@ pub fn apply(
         Change::Unfiltered(on) => match item {
             Item::Net(id) => edit_net(editor, id, |net| net.unfiltered = on),
             Item::Range(range) => editor.edit_project((texts().changed_named)(&range.to_string()), |project| {
-                Ok(project.render_group_range_unfiltered_update(*range, on))
+                project
+                    .render_group_range_update(&GroupRangeDraft { unfiltered: on, ..project.group_range_draft(*range) })
             }),
             _ => Ok(()),
         },
@@ -1079,7 +1081,8 @@ fn edit_net(editor: &mut ProjectEditor, id: &NetId, edit: impl FnOnce(&mut Draft
 fn edit_space(editor: &mut ProjectEditor, item: &Item, edit: impl FnOnce(&mut SpaceDraft)) -> Result<()> {
     let Item::Space(id) = item else { return Ok(()) };
     let space = editor.project().spaces.get(id).ok_or_else(|| RenderError::UnknownSpace(id.clone()))?;
-    let mut draft = SpaceDraft { id: id.clone(), kind: space.kind, labels: space.labels.clone() };
+    let mut draft =
+        SpaceDraft { id: id.clone(), kind: space.kind, labels: space.labels.clone(), details: space.details.clone() };
     edit(&mut draft);
 
     editor.edit_project((texts().changed_named)(id.as_str()), |project| project.render_space_update(&draft))
@@ -1111,7 +1114,7 @@ fn edit_text(editor: &mut ProjectEditor, item: &Item, field: TextField, text: &s
         Item::Segment(at) => network::edit_segment(editor, *at, |segment| segment.name = text.to_owned()),
 
         Item::Range(range) => editor.edit_project((texts().renamed_named)(&range.to_string()), |project| {
-            project.render_group_range_update(*range, given.as_deref())
+            project.render_group_range_update(&GroupRangeDraft { name: given, ..project.group_range_draft(*range) })
         }),
         Item::Net(id) => edit_net(editor, id, |net| relabel(&mut net.labels)),
 

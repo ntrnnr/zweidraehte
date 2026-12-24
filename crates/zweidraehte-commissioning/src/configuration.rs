@@ -20,6 +20,10 @@ pub fn product_configuration(device: &ProjectDevice) -> ProductConfiguration {
         objects: device
             .objects
             .values()
+            // What an object is called does not reach the device. One with
+            // nothing else to say may be hidden, and then the product would
+            // refuse settings for it.
+            .filter(|object| !object.memberships.is_empty() || object.flags != ObjectFlagOverrides::default())
             .map(|object| ObjectSetting { com_object: object.com_object, flags: product_object_flags(object.flags) })
             .collect(),
     }

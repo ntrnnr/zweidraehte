@@ -12,7 +12,7 @@ use std::str::FromStr;
 use thiserror::Error;
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SourceSpan {
     pub start: usize,
     pub end: usize,
@@ -107,13 +107,26 @@ project_identifier!(
     SpaceId
 );
 
+project_identifier!(
+    /// The authored name of one function of the building, such as the ceiling
+    /// light of a room. Unique within a project.
+    FunctionId
+);
+
+project_identifier!(
+    /// The authored name of one trade, unique within a project. A device names
+    /// the trades it belongs to by it.
+    TradeId
+);
+
 // ================================================================================
 // What a project says for its reader
 // ================================================================================
 //
-// Names, descriptions, comments, the building and the names of group-address
-// ranges document an installation. None of them reaches a device, so none may
-// enter a device image, a programming record or a programming status.
+// Names, descriptions, comments, the building with its functions, the trades
+// and the names of group-address ranges document an installation. None of them
+// reaches a device, so none may enter a device image, a programming record or a
+// programming status.
 
 /// The free text a project keeps of one of its parts. The identifier stays
 /// the key everywhere else, so changing a label orphans nothing.
@@ -122,6 +135,99 @@ pub struct Labels {
     pub name: Option<String>,
     pub description: Option<String>,
     pub comment: Option<String>,
+    /// How far the work on it has come. A net has no such state: the project
+    /// language does not take one there, and it is not written.
+    pub completion: Completion,
+}
+
+/// The spellings a closed set of values has in the project language.
+macro_rules! spelled {
+    ($(#[$attribute:meta])* $name:ident { $($(#[$variant_attribute:meta])* $variant:ident = $spelling:literal),+ $(,)? }) => {
+        $(#[$attribute])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum $name {
+            $($(#[$variant_attribute])* $variant),+
+        }
+
+        impl $name {
+            pub const ALL: &[Self] = &[$(Self::$variant),+];
+
+            /// The spelling in the project language.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $spelling),+
+                }
+            }
+        }
+    };
+}
+
+spelled! {
+    /// How far the work on a part of the installation has come: the states the
+    /// KNX project schema has (`CompletionStatus_t`).
+    #[derive(Default)]
+    Completion {
+        /// Nothing is said. A project does not write this one.
+        #[default]
+        Undefined = "undefined",
+        Editing = "editing",
+        FinishedDesign = "finished_design",
+        FinishedCommissioning = "finished_commissioning",
+        Tested = "tested",
+        Accepted = "accepted",
+        Locked = "locked",
+    }
+}
+
+/// The attributes a declaration can have in its body, in the order in which
+/// they are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum AttributeKeyword {
+    Name,
+    Number,
+    Contract,
+    Description,
+    Comment,
+    Completion,
+    Location,
+    Usage,
+    DefaultLine,
+    InstallationHints,
+    Broken,
+    Central,
+    Unfiltered,
+    Start,
+    End,
+    GroupAddressStyle,
+    FunctionText,
+    DataType,
+    Role,
+}
+
+impl AttributeKeyword {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Number => "number",
+            Self::Contract => "contract",
+            Self::Description => "description",
+            Self::Comment => "comment",
+            Self::Completion => "completion",
+            Self::Location => "location",
+            Self::Usage => "usage",
+            Self::DefaultLine => "default_line",
+            Self::InstallationHints => "installation_hints",
+            Self::Broken => "broken",
+            Self::Central => "central",
+            Self::Unfiltered => "unfiltered",
+            Self::Start => "start",
+            Self::End => "end",
+            Self::GroupAddressStyle => "group_address_style",
+            Self::FunctionText => "function_text",
+            Self::DataType => "type",
+            Self::Role => "role",
+        }
+    }
 }
 
 /// Where one `keyword value` declaration stands, and its value within it.
@@ -133,56 +239,46 @@ pub(crate) struct DeclarationSpans {
 
 /// Where the attributes of a declaration stand in its body, so an editor can
 /// change one of them and leave the rest as written.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AttributeSpans {
-    pub name: Option<DeclarationSpans>,
-    pub description: Option<DeclarationSpans>,
-    pub comment: Option<DeclarationSpans>,
-    pub location: Option<DeclarationSpans>,
-    pub central: Option<DeclarationSpans>,
-    pub unfiltered: Option<DeclarationSpans>,
+    pub declared: BTreeMap<AttributeKeyword, DeclarationSpans>,
     /// The first item of the body, whatever it is. `None` for an empty body.
     pub first_item: Option<SourceSpan>,
 }
 
-macro_rules! space_kinds {
-    ($($variant:ident = $spelling:literal),+ $(,)?) => {
-        /// What a space of the building is: the kinds the KNX project schema
-        /// has (`SpaceType_t`).
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub enum SpaceKind {
-            $($variant),+
-        }
-
-        impl SpaceKind {
-            pub const ALL: &[Self] = &[$(Self::$variant),+];
-
-            /// The spelling in the project language.
-            pub const fn as_str(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $spelling),+
-                }
-            }
-
-            #[cfg(feature = "syntax")]
-            pub(crate) fn from_spelling(spelling: &str) -> Option<Self> {
-                Self::ALL.iter().copied().find(|kind| kind.as_str() == spelling)
-            }
-        }
-    };
+impl AttributeSpans {
+    pub(crate) fn get(&self, keyword: AttributeKeyword) -> Option<DeclarationSpans> {
+        self.declared.get(&keyword).copied()
+    }
 }
 
-space_kinds! {
-    Building = "building",
-    BuildingPart = "building_part",
-    Floor = "floor",
-    Room = "room",
-    DistributionBoard = "distribution_board",
-    Stairway = "stairway",
-    Corridor = "corridor",
-    Area = "area",
-    Ground = "ground",
-    Segment = "segment",
+spelled! {
+    /// What a space of the building is: the kinds the KNX project schema has
+    /// (`SpaceType_t`).
+    SpaceKind {
+        Building = "building",
+        BuildingPart = "building_part",
+        Floor = "floor",
+        Room = "room",
+        DistributionBoard = "distribution_board",
+        Stairway = "stairway",
+        Corridor = "corridor",
+        Area = "area",
+        Ground = "ground",
+        Segment = "segment",
+    }
+}
+
+/// What a space says besides its name and kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpaceDetails {
+    /// The number of a room, as it is on its door.
+    pub number: Option<String>,
+    /// What the space is used for, by its identifier in the KNX Master Data,
+    /// such as `tag:kitchen`.
+    pub usage: Option<String>,
+    /// The area and line that new devices in the space go on.
+    pub default_line: Option<(u8, u8)>,
 }
 
 /// One space as authored. Spaces nest in any order: a distribution board
@@ -192,6 +288,7 @@ pub struct Space {
     pub id: SpaceId,
     pub kind: SpaceKind,
     pub labels: Labels,
+    pub details: SpaceDetails,
     /// The space this one is in; `None` at the top of the building.
     pub parent: Option<SpaceId>,
     pub(crate) kind_span: SourceSpan,
@@ -207,7 +304,107 @@ pub struct BuildingSpace {
     pub labels: Labels,
     /// The devices in this space itself, by address.
     pub devices: Vec<ProjectDeviceId>,
+    /// The functions of this space itself, as they are declared.
+    pub functions: Vec<FunctionId>,
     pub spaces: Vec<BuildingSpace>,
+}
+
+/// Something the building does for the people in it, such as the light in a
+/// room, with the group addresses that work it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function {
+    pub id: FunctionId,
+    /// Its type in the KNX Master Data, such as `FT-1` for a light that is
+    /// switched. The Master Data also has the roles of each type.
+    pub kind: String,
+    pub labels: Labels,
+    pub number: Option<String>,
+    /// The space whose function it is.
+    pub space: SpaceId,
+    pub points: Vec<FunctionPoint>,
+    pub(crate) point_spans: Vec<SourceSpan>,
+    pub(crate) kind_span: SourceSpan,
+    pub(crate) attributes: AttributeSpans,
+    pub span: SourceSpan,
+}
+
+/// A group address of a function, and what it does there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionPoint {
+    pub net: NetId,
+    /// The role in the type of the function, as the Master Data spells it.
+    pub role: Option<String>,
+    pub name: Option<String>,
+}
+
+/// A group of devices by who looks after them, such as `Heating`. Trades nest,
+/// and a device can be in several.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trade {
+    pub id: TradeId,
+    pub labels: Labels,
+    pub number: Option<String>,
+    /// The trade this one is in; `None` at the top.
+    pub parent: Option<TradeId>,
+    pub(crate) attributes: AttributeSpans,
+    pub span: SourceSpan,
+}
+
+/// One trade with everything in it, as an editor shows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TradeTree {
+    pub id: TradeId,
+    /// The devices in this trade itself, by address.
+    pub devices: Vec<ProjectDeviceId>,
+    pub trades: Vec<TradeTree>,
+}
+
+// ================================================================================
+// The project itself
+// ================================================================================
+
+spelled! {
+    /// How group addresses are shown. The project language always writes them
+    /// with three levels.
+    #[derive(Default)]
+    GroupAddressStyle {
+        #[default]
+        ThreeLevel = "three_level",
+        TwoLevel = "two_level",
+        Free = "free",
+    }
+}
+
+/// What a project says about itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectInformation {
+    pub labels: Labels,
+    pub number: Option<String>,
+    pub contract: Option<String>,
+    /// When the work starts and ends, as a date that is written `2026-12-24`,
+    /// with a time behind it or without one.
+    pub start: Option<String>,
+    pub end: Option<String>,
+    pub group_address_style: GroupAddressStyle,
+    pub tasks: Vec<Task>,
+}
+
+/// An entry in the list of what is to be done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    pub text: String,
+    pub is_done: bool,
+    /// What it is about. This is free text for the reader and no reference.
+    pub about: Option<String>,
+}
+
+/// Where a project has its information.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InformationSpans {
+    pub attributes: AttributeSpans,
+    /// The tasks, in their order.
+    pub tasks: Vec<SourceSpan>,
+    pub span: SourceSpan,
 }
 
 /// A main group (`1`) or a middle group (`1/2`) of group addresses. A main
@@ -252,12 +449,15 @@ impl std::fmt::Display for GroupRange {
 pub struct AuthoredGroupRange {
     pub range: GroupRange,
     pub name: Option<String>,
+    pub description: Option<String>,
+    pub comment: Option<String>,
     /// Whether couplers pass on every address in the range, as with
     /// [`Net::unfiltered`].
     pub unfiltered: bool,
     pub(crate) range_span: SourceSpan,
     pub(crate) name_span: Option<SourceSpan>,
-    pub(crate) unfiltered_spans: Option<DeclarationSpans>,
+    pub(crate) body_span: Option<SourceSpan>,
+    pub(crate) attributes: AttributeSpans,
     pub span: SourceSpan,
 }
 
@@ -511,6 +711,8 @@ pub struct SegmentTopology {
 pub struct TopologyArea {
     pub number: u8,
     pub name: String,
+    /// Its description, comment and completion. The name is the one above.
+    pub labels: Labels,
     pub lines: Vec<TopologyLine>,
 }
 
@@ -521,6 +723,8 @@ pub struct TopologyLine {
     pub area: u8,
     pub number: u8,
     pub name: String,
+    /// As with [`TopologyArea::labels`].
+    pub labels: Labels,
     pub medium: Medium,
     pub domain: Option<DomainAddress>,
     pub ip: Option<IpLineConfiguration>,
@@ -534,6 +738,8 @@ pub struct TopologyLine {
 pub struct TopologySegment {
     pub at: SegmentRef,
     pub name: String,
+    /// As with [`TopologyArea::labels`].
+    pub labels: Labels,
     pub medium: Medium,
     pub domain: Option<DomainAddress>,
     /// The segment coupler, declared on the segment.
@@ -649,9 +855,23 @@ pub struct ObjectMembership {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectObjectConfiguration {
     pub com_object: u16,
+    pub texts: ObjectTexts,
     pub memberships: Vec<ObjectMembership>,
     pub flags: ObjectFlagOverrides,
     pub span: SourceSpan,
+}
+
+/// What a project calls an object, where that is not what its product calls
+/// it. None of it reaches the device.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObjectTexts {
+    pub name: Option<String>,
+    /// What the object does, which a product names beside the object.
+    pub function: Option<String>,
+    pub description: Option<String>,
+    /// The data type of its values, such as `1.001`. This is for the reader:
+    /// the size of the object stays that of the product.
+    pub dpt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -741,6 +961,7 @@ pub struct ProjectDevice {
     pub labels: Labels,
     /// The space of the building the device is in.
     pub location: Option<SpaceId>,
+    pub details: DeviceDetails,
     pub(crate) attributes: AttributeSpans,
     /// Whether automatic project operations and topology derivation include
     /// this device. Explicit single-device operations may still select it.
@@ -763,6 +984,9 @@ pub struct ProjectDevice {
     pub(crate) address_decl_span: SourceSpan,
     /// Where each of the additional addresses in [`Self::ip`] is written.
     pub(crate) additional_address_spans: Vec<SourceSpan>,
+    pub(crate) trade_spans: Vec<SourceSpan>,
+    /// Where the interfaces of the device name the nets they use.
+    pub(crate) interface_net_spans: Vec<(NetId, SourceSpan)>,
     pub(crate) serial_decl_span: Option<SourceSpan>,
     pub(crate) serial_value_span: Option<SourceSpan>,
     pub max_apdu: Option<u16>,
@@ -775,6 +999,31 @@ pub struct ProjectDevice {
     pub inactive_parameters: Vec<ParameterAssignment>,
     pub objects: BTreeMap<u16, ProjectObjectConfiguration>,
     pub span: SourceSpan,
+}
+
+/// What a project keeps of a device for its reader, besides its labels.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceDetails {
+    /// What to know when the device is put in.
+    pub installation_hints: Option<String>,
+    /// The device is defective.
+    pub is_broken: bool,
+    /// The trades the device belongs to.
+    pub trades: Vec<TradeId>,
+    /// The connections the device offers to computers, by the number that its
+    /// product gives them. One that nothing is said of is left out.
+    pub interfaces: BTreeMap<u8, BusInterface>,
+    /// What is said about the additional addresses of a KNX/IP device.
+    pub address_labels: BTreeMap<IndividualAddress, Labels>,
+}
+
+/// A connection that a device offers to computers: a tunnel of a KNX/IP device,
+/// or that of a USB interface.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BusInterface {
+    pub labels: Labels,
+    /// The group addresses that a computer uses through it.
+    pub nets: Vec<NetId>,
 }
 
 /// What a project keeps of a device on an RF line besides its product.
@@ -847,6 +1096,19 @@ pub struct ExternalSender {
 }
 
 impl ProjectDevice {
+    /// The nets that computers use through the device. A tunnel without an
+    /// individual address carries nothing, so its nets are left out.
+    pub fn interface_nets(&self) -> impl Iterator<Item = &NetId> {
+        let addresses = self.ip.as_ref().map_or(0, |ip| ip.additional_individual_addresses.len());
+
+        // Number 0 is the device itself, and the tunnels count from 1.
+        self.details
+            .interfaces
+            .iter()
+            .filter(move |(number, _)| usize::from(**number) <= addresses)
+            .flat_map(|(_, interface)| &interface.nets)
+    }
+
     pub fn segment_ref(&self) -> SegmentRef {
         SegmentRef { area: self.area, line: self.line, segment: self.segment }
     }

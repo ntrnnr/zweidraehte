@@ -206,14 +206,15 @@ Of a file with several installations the first one is taken, or the one that
 page does the same, and so does a `.knxproj` dropped onto the window.
 
 The parameters of a device are given to its product, and the project says what
-then differs from the defaults. What the project has no place for is listed
-after the import:
+then differs from the defaults. What the file says of the project, its rooms,
+functions, trades and lines, of the interfaces of a device and of its objects
+comes along as [the project writes it](#names-rooms-and-group-ranges). What the
+project has no place for is listed after the import:
 
 | In the file | In the project |
 | --- | --- |
-| Functions, usage of rooms, own texts of objects | left out |
 | Values of parameters that others hide | `inactive param` |
-| Links of objects that the parameters hide | left out |
+| Links, flags and texts of objects that the parameters hide | left out |
 | Ranges other than the main and middle groups | left out, but not their addresses |
 | Device without an address of its own | the next free one |
 | Segment without a segment coupler | its devices are on the main segment |
@@ -369,6 +370,87 @@ project. A device has at most one `location`; naming a space that does not
 exist is a warning. `group_range` names a main group or a middle group and
 does not require any address in it. The name of an area, line or segment is
 quoted unless it is an identifier.
+
+Areas, lines and segments take a `description` and a `comment` too, ahead of
+all else in their block, and a group range takes them in braces behind its name.
+Everything but a net and a group range can also have a `completion`, which says
+how far the work on it has come: `editing`, `finished_design`,
+`finished_commissioning`, `tested`, `accepted` or `locked`.
+
+### The project, functions and trades
+
+This is for the reader as well:
+
+```knx
+project {
+    name "Haus am See"
+    number "2026-14"
+    contract "A 77"
+    completion editing
+    start "2026-01-31"
+    end "2026-12-24"
+    group_address_style three_level
+    todo open "Taster beschriften" about "Küche"
+    todo done "Leitungen prüfen"
+}
+
+trade electric {
+    name "Elektro"
+    trade light { name "Beleuchtung" }
+}
+
+space room kitchen {
+    name "Küche"
+    number "0.12"
+    usage "tag:kitchen"
+    default_line 1.1
+
+    function FT-1 kitchen_light {
+        name "Deckenlicht"
+        on lamp { role "SwitchOnOff" }
+        on lamp_status { role "InfoOnOff" name "Rückmeldung" }
+    }
+}
+```
+
+`usage`, the type of a `function` and the roles of its nets are identifiers of
+the KNX Master Data. `default_line` is where new devices of the space go.
+`group_address_style` is how the project's addresses are meant to be shown; the
+source always has them with three levels. Trades nest, and a device can be in
+several of them.
+
+A device takes these lines besides:
+
+```knx
+trade light
+installation_hints "Erst den Rahmen, dann den Einsatz"
+broken true
+
+additional_address 1.0.5 { name "Tablet" }
+bus_interface 1 {
+    name "Visualisierung"
+    on lamp
+    on lamp_status
+}
+
+object 3 {
+    name "Deckenlicht"
+    function_text "Ein/Aus"
+    description "Wippe links"
+    type 1.001
+}
+```
+
+`bus_interface` is a connection that the device offers to computers, by the
+number it has in the product: the tunnels on additional addresses count from 1,
+and 0 is the connection with the address of the device itself. The nets in it
+are what a computer uses through it. They are the one thing here that has an
+effect: a coupler has to pass them on, so they are in the filter tables as if
+the device were linked with them. An interface with a number other than 0 counts
+only while the additional address is set that it is on.
+
+The `type` of an object is a note. Its size and what it can be linked with stay
+those of the product.
 
 ### Addresses that every coupler passes on
 

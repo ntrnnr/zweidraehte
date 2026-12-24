@@ -4,7 +4,7 @@
 //! rejects duplicate identities, and attaches precise source spans used by
 //! validation and editor diagnostics.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU8;
 use std::path::PathBuf;
 
@@ -17,12 +17,14 @@ use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use super::{AuthoredArea, AuthoredLabel, AuthoredLine, AuthoredProject, AuthoredSegment};
 use crate::model::{
-    AttributeSpans, AuthoredGroupRange, CouplerRoutingPolicy, DataSecureMode, DeclarationSpans, DomainAddress,
-    ExternalSender, GroupRange, IpAssignment, IpDeviceConfiguration, IpLineConfiguration, IpSecurityIntent,
-    IpServiceSecurity, IpTunnellingUserBinding, Labels, Medium, MembershipRole, Net, NetId, NetSecurityPolicy,
-    ObjectFlagOverrides, ObjectMembership, ObjectPriority, ParamValue, ParameterAssignment, ProductReference,
-    ProjectDevice, ProjectDeviceId, ProjectDeviceRf, ProjectInstallationId, ProjectObjectConfiguration,
-    ProjectPackageId, SourceSpan, Space, SpaceId, SpaceKind,
+    AttributeKeyword, AttributeSpans, AuthoredGroupRange, BusInterface, Completion, CouplerRoutingPolicy,
+    DataSecureMode, DeclarationSpans, DeviceDetails, DomainAddress, ExternalSender, Function, FunctionId,
+    FunctionPoint, GroupAddressStyle, GroupRange, InformationSpans, IpAssignment, IpDeviceConfiguration,
+    IpLineConfiguration, IpSecurityIntent, IpServiceSecurity, IpTunnellingUserBinding, Labels, Medium, MembershipRole,
+    Net, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectMembership, ObjectPriority, ObjectTexts, ParamValue,
+    ParameterAssignment, ProductReference, ProjectDevice, ProjectDeviceId, ProjectDeviceRf, ProjectInformation,
+    ProjectInstallationId, ProjectObjectConfiguration, ProjectPackageId, SourceSpan, Space, SpaceDetails, SpaceId,
+    SpaceKind, Task, Trade, TradeId,
 };
 
 #[derive(Parser)]
@@ -47,7 +49,9 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
     let mut devices = BTreeMap::new();
     let mut external_senders = BTreeMap::new();
     let mut areas = Vec::new();
-    let mut spaces = BTreeMap::new();
+    let mut building = Building::default();
+    let mut trades = BTreeMap::new();
+    let mut information = None;
     let mut group_ranges = BTreeMap::new();
     let mut language = None;
     let mut language_decl_span = None;
@@ -85,7 +89,14 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
                     return Err(error_at(&source, declaration_span, format!("group range {range} is declared twice")));
                 }
             }
-            Rule::space_decl => parse_space(declaration, None, &mut spaces, &source)?,
+            Rule::space_decl => parse_space(declaration, None, &mut building, &source)?,
+            Rule::trade_decl => parse_trade(declaration, None, &mut trades, &source)?,
+            Rule::project_decl => {
+                let declaration_span = span(&declaration);
+                if information.replace(parse_information(declaration, &source)?).is_some() {
+                    return Err(error_at(&source, declaration_span, "a project may only have one `project` block"));
+                }
+            }
             Rule::ga_decl => {
                 let (id, declared) = parse_group_address_declaration(declaration, &source)?;
                 let declaration_span = declared.span;
@@ -162,6 +173,8 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
         ));
     }
 
+    let (information, information_spans) = information.unzip();
+
     Ok(AuthoredProject {
         source,
         project_path,
@@ -171,7 +184,11 @@ pub(crate) fn parse_project(source: String, project_path: Option<PathBuf>) -> Re
         nets,
         devices,
         external_senders,
-        spaces,
+        spaces: building.spaces,
+        functions: building.functions,
+        trades,
+        information: information.unwrap_or_default(),
+        information_spans,
         group_ranges,
         areas,
     })
@@ -246,7 +263,8 @@ fn parse_net(pair: Pair<'_, Rule>, source: &str) -> Result<RawNet, ParseError> {
         "authentication_confidentiality" => NetSecurityPolicy::AuthenticationConfidentiality,
         other => return Err(error_at(source, span(&policy_pair), format!("unknown security policy `{other}`"))),
     };
-    let Attributes { labels, central, unfiltered, spans: attributes, .. } = body;
+    let (central, unfiltered) = (body.is_on(AttributeKeyword::Central), body.is_on(AttributeKeyword::Unfiltered));
+    let Attributes { labels, spans: attributes, .. } = body;
 
     Ok(RawNet {
         id,
@@ -264,7 +282,7 @@ fn parse_net(pair: Pair<'_, Rule>, source: &str) -> Result<RawNet, ParseError> {
 }
 
 // ================================================================================
-// Labels, spaces and group ranges
+// Attributes
 // ================================================================================
 
 /// The attributes of a declaration, collected as its body is read. Each may
@@ -273,8 +291,13 @@ fn parse_net(pair: Pair<'_, Rule>, source: &str) -> Result<RawNet, ParseError> {
 struct Attributes {
     labels: Labels,
     location: Option<SpaceId>,
-    central: bool,
-    unfiltered: bool,
+    default_line: Option<(u8, u8)>,
+    group_address_style: GroupAddressStyle,
+    dpt: Option<String>,
+    /// The texts that are no labels.
+    texts: BTreeMap<AttributeKeyword, String>,
+    /// The switches that are on.
+    switches: BTreeSet<AttributeKeyword>,
     spans: AttributeSpans,
 }
 
@@ -284,57 +307,128 @@ impl Attributes {
         self.spans.first_item.get_or_insert(span(item));
     }
 
+    fn is_on(&self, keyword: AttributeKeyword) -> bool {
+        self.switches.contains(&keyword)
+    }
+
+    /// Take the text of an attribute that is no label.
+    fn text(&mut self, keyword: AttributeKeyword) -> Option<String> {
+        self.texts.remove(&keyword)
+    }
+
     /// Record `item`, which declares one of the attributes.
     fn take(&mut self, item: Pair<'_, Rule>, enclosing: SourceSpan, source: &str) -> Result<(), ParseError> {
-        let rule = item.as_rule();
+        let keyword = attribute_keyword(item.as_rule());
         let declaration = span(&item);
         let value = meaningful(item).next().expect("grammar supplies a value");
         let spans = DeclarationSpans { declaration, value: span(&value) };
 
-        let (keyword, slot) = match rule {
-            Rule::name_decl => {
-                self.labels.name = Some(unquote(value, source)?);
-                ("name", &mut self.spans.name)
+        match keyword {
+            AttributeKeyword::Name => self.labels.name = Some(unquote(value, source)?),
+            AttributeKeyword::Description => self.labels.description = Some(unquote(value, source)?),
+            AttributeKeyword::Comment => self.labels.comment = Some(unquote(value, source)?),
+            AttributeKeyword::Completion => {
+                self.labels.completion = parse_word(&value, "completion", Completion::ALL, Completion::as_str, source)?;
             }
-            Rule::description_decl => {
-                self.labels.description = Some(unquote(value, source)?);
-                ("description", &mut self.spans.description)
+            AttributeKeyword::GroupAddressStyle => {
+                let (all, as_str) = (GroupAddressStyle::ALL, GroupAddressStyle::as_str);
+                self.group_address_style = parse_word(&value, "group address style", all, as_str, source)?;
             }
-            Rule::comment_decl => {
-                self.labels.comment = Some(unquote(value, source)?);
-                ("comment", &mut self.spans.comment)
-            }
-            Rule::location_decl => {
+            AttributeKeyword::Location => {
                 self.location =
                     Some(SpaceId::new(value.as_str()).expect("the grammar's identifier rule is the space-id rule"));
-                ("location", &mut self.spans.location)
             }
-            Rule::central_decl => {
-                self.central = parse_switch(&value, "central", source)?;
-                ("central", &mut self.spans.central)
-            }
-            Rule::unfiltered_decl => {
-                self.unfiltered = parse_switch(&value, "unfiltered", source)?;
-                ("unfiltered", &mut self.spans.unfiltered)
-            }
-            rule => unreachable!("the caller passes attributes only, not {rule:?}"),
-        };
+            AttributeKeyword::DefaultLine => {
+                let number = |text: &str| text.parse::<u8>().ok().filter(|number| *number <= 15);
+                let line = value.as_str().split_once('.').and_then(|(area, line)| number(area).zip(number(line)));
 
-        if slot.replace(spans).is_some() {
-            return Err(error_at(source, enclosing, format!("a declaration may only have one `{keyword}`")));
+                self.default_line =
+                    Some(line.ok_or_else(|| error_at(source, spans.value, "area and line numbers are 0..15"))?);
+            }
+            AttributeKeyword::DataType => self.dpt = Some(canonical_dpt(value.as_str(), spans.value, source)?),
+            AttributeKeyword::Broken | AttributeKeyword::Central | AttributeKeyword::Unfiltered => {
+                if parse_switch(&value, keyword.as_str(), source)? {
+                    self.switches.insert(keyword);
+                }
+            }
+            AttributeKeyword::Number
+            | AttributeKeyword::Contract
+            | AttributeKeyword::Usage
+            | AttributeKeyword::InstallationHints
+            | AttributeKeyword::Start
+            | AttributeKeyword::End
+            | AttributeKeyword::FunctionText
+            | AttributeKeyword::Role => {
+                self.texts.insert(keyword, unquote(value, source)?);
+            }
+        }
+
+        if self.spans.declared.insert(keyword, spans).is_some() {
+            let message = format!("a declaration may only have one `{}`", keyword.as_str());
+            return Err(error_at(source, enclosing, message));
         }
 
         Ok(())
     }
 }
 
-/// Read a space and the spaces in it into `spaces`, which is flat: an
-/// identifier is unique in the whole building, not within its parent, so
-/// that a device can name its place without a path.
+fn attribute_keyword(rule: Rule) -> AttributeKeyword {
+    match rule {
+        Rule::name_decl => AttributeKeyword::Name,
+        Rule::number_decl => AttributeKeyword::Number,
+        Rule::contract_decl => AttributeKeyword::Contract,
+        Rule::description_decl => AttributeKeyword::Description,
+        Rule::comment_decl => AttributeKeyword::Comment,
+        Rule::completion_decl => AttributeKeyword::Completion,
+        Rule::location_decl => AttributeKeyword::Location,
+        Rule::usage_decl => AttributeKeyword::Usage,
+        Rule::default_line_decl => AttributeKeyword::DefaultLine,
+        Rule::installation_hints_decl => AttributeKeyword::InstallationHints,
+        Rule::broken_decl => AttributeKeyword::Broken,
+        Rule::central_decl => AttributeKeyword::Central,
+        Rule::unfiltered_decl => AttributeKeyword::Unfiltered,
+        Rule::start_decl => AttributeKeyword::Start,
+        Rule::end_decl => AttributeKeyword::End,
+        Rule::group_address_style_decl => AttributeKeyword::GroupAddressStyle,
+        Rule::function_text_decl => AttributeKeyword::FunctionText,
+        Rule::data_type_decl => AttributeKeyword::DataType,
+        Rule::role_decl => AttributeKeyword::Role,
+        rule => unreachable!("the caller passes attributes only, not {rule:?}"),
+    }
+}
+
+/// Read `value` as one of the words in `all`. `what` is what they are called.
+fn parse_word<T: Copy>(
+    value: &Pair<'_, Rule>,
+    what: &str,
+    all: &[T],
+    as_str: fn(T) -> &'static str,
+    source: &str,
+) -> Result<T, ParseError> {
+    all.iter().copied().find(|word| as_str(*word) == value.as_str()).ok_or_else(|| {
+        let known = all.iter().map(|word| format!("`{}`", as_str(*word))).collect::<Vec<_>>().join(", ");
+        error_at(source, span(value), format!("unknown {what} `{}`; expected {known}", value.as_str()))
+    })
+}
+
+// ================================================================================
+// The project, its building, its trades and its group ranges
+// ================================================================================
+
+/// The spaces of the building and their functions. Both are flat: an
+/// identifier is unique in the whole building, not within its parent, so that a
+/// device can name its place without a path.
+#[derive(Default)]
+struct Building {
+    spaces: BTreeMap<SpaceId, Space>,
+    functions: BTreeMap<FunctionId, Function>,
+}
+
+/// Read a space, with its functions and the spaces in it, into `building`.
 fn parse_space(
     pair: Pair<'_, Rule>,
     parent: Option<&SpaceId>,
-    spaces: &mut BTreeMap<SpaceId, Space>,
+    building: &mut Building,
     source: &str,
 ) -> Result<(), ParseError> {
     let space_span = span(&pair);
@@ -342,10 +436,7 @@ fn parse_space(
 
     let kind_pair = fields.next().expect("grammar supplies the kind of space");
     let kind_span = span(&kind_pair);
-    let kind = SpaceKind::from_spelling(kind_pair.as_str()).ok_or_else(|| {
-        let known = SpaceKind::ALL.iter().map(|kind| format!("`{}`", kind.as_str())).collect::<Vec<_>>().join(", ");
-        error_at(source, kind_span, format!("unknown kind of space `{}`; expected {known}", kind_pair.as_str()))
-    })?;
+    let kind = parse_word(&kind_pair, "kind of space", SpaceKind::ALL, SpaceKind::as_str, source)?;
 
     let id = SpaceId::new(required_text(fields.next(), Rule::identifier))
         .expect("the grammar's identifier rule is the space-id rule");
@@ -355,25 +446,163 @@ fn parse_space(
         body.saw(&item);
 
         match item.as_rule() {
-            Rule::space_decl => parse_space(item, Some(&id), spaces, source)?,
+            Rule::space_decl => parse_space(item, Some(&id), building, source)?,
+            Rule::function_decl => {
+                let function = parse_function(item, &id, source)?;
+                let (function_id, function_span) = (function.id.clone(), function.span);
+
+                if building.functions.insert(function_id.clone(), function).is_some() {
+                    let message = format!("duplicate function identifier `{function_id}`");
+                    return Err(error_at(source, function_span, message));
+                }
+            }
             _ => body.take(item, space_span, source)?,
         }
     }
 
+    let details = SpaceDetails {
+        number: body.text(AttributeKeyword::Number),
+        usage: body.text(AttributeKeyword::Usage),
+        default_line: body.default_line,
+    };
     let space = Space {
         id: id.clone(),
         kind,
         labels: body.labels,
+        details,
         parent: parent.cloned(),
         kind_span,
         attributes: body.spans,
         span: space_span,
     };
-    if spaces.insert(id.clone(), space).is_some() {
+    if building.spaces.insert(id.clone(), space).is_some() {
         return Err(error_at(source, space_span, format!("duplicate space identifier `{id}`")));
     }
 
     Ok(())
+}
+
+fn parse_function(pair: Pair<'_, Rule>, space: &SpaceId, source: &str) -> Result<Function, ParseError> {
+    let function_span = span(&pair);
+    let mut fields = meaningful(pair);
+    let kind_pair = fields.next().expect("grammar supplies the type of the function");
+    let id = FunctionId::new(required_text(fields.next(), Rule::identifier))
+        .expect("the grammar's identifier rule is the function-id rule");
+
+    let mut body = Attributes::default();
+    let (mut points, mut point_spans) = (Vec::new(), Vec::new());
+    for item in fields {
+        body.saw(&item);
+
+        if item.as_rule() != Rule::point_decl {
+            body.take(item, function_span, source)?;
+            continue;
+        }
+
+        let point_span = span(&item);
+        let mut fields = meaningful(item);
+        let net = NetId::new(required_text(fields.next(), Rule::identifier))
+            .expect("the grammar's identifier rule is the net-id rule");
+        let mut says = Attributes::default();
+        for item in fields.next().into_iter().flat_map(meaningful) {
+            says.take(item, point_span, source)?;
+        }
+
+        let role = says.text(AttributeKeyword::Role);
+        points.push(FunctionPoint { net, role, name: says.labels.name });
+        point_spans.push(point_span);
+    }
+
+    Ok(Function {
+        id,
+        kind: kind_pair.as_str().to_owned(),
+        number: body.text(AttributeKeyword::Number),
+        labels: body.labels,
+        space: space.clone(),
+        points,
+        point_spans,
+        kind_span: span(&kind_pair),
+        attributes: body.spans,
+        span: function_span,
+    })
+}
+
+/// Read a trade and the trades in it into `trades`, which is flat for the same
+/// reason as [`Building`].
+fn parse_trade(
+    pair: Pair<'_, Rule>,
+    parent: Option<&TradeId>,
+    trades: &mut BTreeMap<TradeId, Trade>,
+    source: &str,
+) -> Result<(), ParseError> {
+    let trade_span = span(&pair);
+    let mut fields = meaningful(pair);
+    let id = TradeId::new(required_text(fields.next(), Rule::identifier))
+        .expect("the grammar's identifier rule is the trade-id rule");
+
+    let mut body = Attributes::default();
+    for item in fields {
+        body.saw(&item);
+
+        match item.as_rule() {
+            Rule::trade_decl => parse_trade(item, Some(&id), trades, source)?,
+            _ => body.take(item, trade_span, source)?,
+        }
+    }
+
+    let trade = Trade {
+        id: id.clone(),
+        number: body.text(AttributeKeyword::Number),
+        labels: body.labels,
+        parent: parent.cloned(),
+        attributes: body.spans,
+        span: trade_span,
+    };
+    if trades.insert(id.clone(), trade).is_some() {
+        return Err(error_at(source, trade_span, format!("duplicate trade identifier `{id}`")));
+    }
+
+    Ok(())
+}
+
+fn parse_information(pair: Pair<'_, Rule>, source: &str) -> Result<(ProjectInformation, InformationSpans), ParseError> {
+    let block_span = span(&pair);
+    let mut body = Attributes::default();
+    let (mut tasks, mut task_spans) = (Vec::new(), Vec::new());
+
+    for item in meaningful(pair) {
+        body.saw(&item);
+
+        if item.as_rule() != Rule::todo_decl {
+            body.take(item, block_span, source)?;
+            continue;
+        }
+
+        task_spans.push(span(&item));
+        let mut fields = meaningful(item);
+        let state = fields.next().expect("grammar supplies the state of a task");
+        let is_done = parse_word(&state, "state of a task", &[false, true], task_state, source)?;
+        let text = unquote(fields.next().expect("grammar supplies the text of a task"), source)?;
+        let about = fields.next().map(|about| unquote(about, source)).transpose()?;
+        tasks.push(Task { text, is_done, about });
+    }
+
+    let information = ProjectInformation {
+        number: body.text(AttributeKeyword::Number),
+        contract: body.text(AttributeKeyword::Contract),
+        start: body.text(AttributeKeyword::Start),
+        end: body.text(AttributeKeyword::End),
+        group_address_style: body.group_address_style,
+        labels: body.labels,
+        tasks,
+    };
+
+    Ok((information, InformationSpans { attributes: body.spans, tasks: task_spans, span: block_span }))
+}
+
+/// The word for a task that is done, or is not.
+pub(super) fn task_state(is_done: bool) -> &'static str {
+    if is_done { "done" } else { "open" }
 }
 
 /// The value of the declaration `keyword`, which is on or off.
@@ -409,24 +638,23 @@ fn parse_group_range(pair: Pair<'_, Rule>, source: &str) -> Result<AuthoredGroup
     let name = name_pair.map(|name| unquote(name, source)).transpose()?;
 
     let mut attributes = Attributes::default();
-    let mut unfiltered_spans = None;
-    if let Some(body) = fields.next() {
-        let body_span = span(&body);
-        let item = meaningful(body).next().expect("grammar supplies what the range says");
-
+    let body = fields.next();
+    let body_span = body.as_ref().map(span);
+    for item in body.into_iter().flat_map(meaningful) {
+        attributes.saw(&item);
         attributes.take(item, declaration_span, source)?;
-        // The braces are there for this one item and go with it.
-        unfiltered_spans =
-            attributes.spans.unfiltered.map(|spans| DeclarationSpans { declaration: body_span, ..spans });
     }
 
     Ok(AuthoredGroupRange {
         range,
         name,
-        unfiltered: attributes.unfiltered,
+        unfiltered: attributes.is_on(AttributeKeyword::Unfiltered),
+        description: attributes.labels.description,
+        comment: attributes.labels.comment,
         range_span: span(&range_pair),
         name_span,
-        unfiltered_spans,
+        body_span,
+        attributes: attributes.spans,
         span: declaration_span,
     })
 }
@@ -443,10 +671,11 @@ struct ParsedLine {
 
 fn parse_area(pair: Pair<'_, Rule>, ip_lines: &IpLines, source: &str) -> Result<ParsedArea, ParseError> {
     let area_span = span(&pair);
-    let mut fields = meaningful(pair);
+    let mut fields = meaningful(pair).peekable();
     let area_pair = fields.next().expect("grammar supplies area number");
     let area = bounded_u8(&area_pair, 15, "area must be 0..15", source)?;
     let label = label(&area_pair, fields.next().expect("grammar supplies area name"), source)?;
+    let notes = parse_notes(&mut fields, area_span, source)?;
 
     let mut devices = Vec::new();
     let mut lines = Vec::new();
@@ -457,7 +686,30 @@ fn parse_area(pair: Pair<'_, Rule>, ip_lines: &IpLines, source: &str) -> Result<
         lines.push(parsed.line);
     }
 
-    Ok(ParsedArea { area: AuthoredArea { number: area, label, span: area_span, lines }, devices })
+    let area =
+        AuthoredArea { number: area, label, labels: notes.labels, attributes: notes.spans, span: area_span, lines };
+
+    Ok(ParsedArea { area, devices })
+}
+
+/// Read what an area, line or segment says of itself, which the grammar has at
+/// the head of its body.
+fn parse_notes<'a>(
+    fields: &mut std::iter::Peekable<impl Iterator<Item = Pair<'a, Rule>>>,
+    container: SourceSpan,
+    source: &str,
+) -> Result<Attributes, ParseError> {
+    let mut notes = Attributes::default();
+    if let Some(first) = fields.peek() {
+        notes.saw(first);
+    }
+    while let Some(item) = fields
+        .next_if(|item| matches!(item.as_rule(), Rule::description_decl | Rule::comment_decl | Rule::completion_decl))
+    {
+        notes.take(item, container, source)?;
+    }
+
+    Ok(notes)
 }
 
 /// The number and name of an area, line or segment declaration.
@@ -602,10 +854,12 @@ type IpLines = BTreeMap<(u8, u8), Option<IpLineConfiguration>>;
 fn ip_lines(project: Pair<'_, Rule>, source: &str) -> Result<IpLines, ParseError> {
     let mut lines = IpLines::new();
     for area in project.into_inner().filter(|declaration| declaration.as_rule() == Rule::area_decl) {
-        let mut fields = meaningful(area);
+        let area_span = span(&area);
+        let mut fields = meaningful(area).peekable();
         let area_pair = fields.next().expect("grammar supplies area number");
         let area = bounded_u8(&area_pair, 15, "area must be 0..15", source)?;
         let _area_name = fields.next().expect("grammar supplies area name");
+        parse_notes(&mut fields, area_span, source)?;
 
         for line in fields {
             let line_span = span(&line);
@@ -613,6 +867,7 @@ fn ip_lines(project: Pair<'_, Rule>, source: &str) -> Result<IpLines, ParseError
             let line_pair = fields.next().expect("grammar supplies line number");
             let line = bounded_u8(&line_pair, 15, "line must be 0..15", source)?;
             let _line_name = fields.next().expect("grammar supplies line name");
+            parse_notes(&mut fields, line_span, source)?;
             let header = parse_line_header(&mut fields, line_span, source)?;
 
             if header.medium == Medium::Ip {
@@ -649,6 +904,7 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, ip_lines: &IpLines, source: &str) 
     let line_pair = fields.next().expect("grammar supplies line number");
     let line = bounded_u8(&line_pair, 15, "line must be 0..15", source)?;
     let line_label = label(&line_pair, fields.next().expect("grammar supplies line name"), source)?;
+    let notes = parse_notes(&mut fields, line_span, source)?;
 
     let header = parse_line_header(&mut fields, line_span, source)?;
     let medium = header.medium;
@@ -695,6 +951,8 @@ fn parse_line(pair: Pair<'_, Rule>, area: u8, ip_lines: &IpLines, source: &str) 
         line: AuthoredLine {
             number: line,
             label: line_label,
+            labels: notes.labels,
+            attributes: notes.spans,
             medium,
             domain: header.domain,
             domain_span: header.domain_span,
@@ -727,7 +985,7 @@ fn parse_segment(
     source: &str,
 ) -> Result<(AuthoredSegment, Vec<ProjectDevice>), ParseError> {
     let segment_span = span(&pair);
-    let mut fields = meaningful(pair);
+    let mut fields = meaningful(pair).peekable();
     let number_pair = fields.next().expect("grammar supplies segment number");
 
     let number = bounded_u8(&number_pair, 255, "segment must be 1..255", source)?;
@@ -736,6 +994,7 @@ fn parse_segment(
     }
 
     let segment_label = label(&number_pair, fields.next().expect("grammar supplies segment name"), source)?;
+    let notes = parse_notes(&mut fields, segment_span, source)?;
     let medium_pair = fields.next().expect("grammar supplies medium");
     let mut header_span = span(&medium_pair);
     let medium = parse_medium(medium_pair, source)?;
@@ -773,6 +1032,8 @@ fn parse_segment(
         AuthoredSegment {
             number,
             label: segment_label,
+            labels: notes.labels,
+            attributes: notes.spans,
             medium,
             domain,
             domain_span,
@@ -832,13 +1093,41 @@ fn parse_device(
     let mut inactive_parameters = Vec::new();
     let mut objects = BTreeMap::new();
     let mut body = Attributes::default();
+    let mut details = DeviceDetails::default();
+    let mut trade_spans = Vec::new();
+    let mut interface_net_spans = Vec::new();
 
     for item in fields {
         body.saw(&item);
 
         match item.as_rule() {
-            Rule::name_decl | Rule::description_decl | Rule::comment_decl | Rule::location_decl => {
-                body.take(item, device_span, source)?;
+            Rule::name_decl
+            | Rule::description_decl
+            | Rule::comment_decl
+            | Rule::completion_decl
+            | Rule::location_decl
+            | Rule::installation_hints_decl
+            | Rule::broken_decl => body.take(item, device_span, source)?,
+            Rule::device_trade_decl => {
+                let declaration = span(&item);
+                let value = meaningful(item).next().expect("grammar supplies a trade");
+                let trade = TradeId::new(value.as_str()).expect("the grammar's identifier rule is the trade-id rule");
+
+                if details.trades.contains(&trade) {
+                    return Err(error_at(source, declaration, format!("the device is in trade `{trade}` already")));
+                }
+
+                details.trades.push(trade);
+                trade_spans.push(declaration);
+            }
+            Rule::bus_interface_decl => {
+                let interface_span = span(&item);
+                let (number, interface) = parse_bus_interface(item, &mut interface_net_spans, source)?;
+
+                if details.interfaces.insert(number, interface).is_some() {
+                    let message = format!("the device declares its interface {number} twice");
+                    return Err(error_at(source, interface_span, message));
+                }
             }
             Rule::product_decl => {
                 let value = meaningful(item).next().expect("grammar supplies package ID");
@@ -984,9 +1273,20 @@ fn parse_device(
                 }
             }
             Rule::additional_address_decl => {
-                let value = meaningful(item).next().expect("grammar supplies additional address");
+                let declaration = span(&item);
+                let mut fields = meaningful(item);
+                let value = fields.next().expect("grammar supplies additional address");
                 additional_address_spans.push(span(&value));
-                additional_individual_addresses.push(parse_individual_address(value, source)?);
+                let address = parse_individual_address(value, source)?;
+                additional_individual_addresses.push(address);
+
+                let mut says = Attributes::default();
+                for item in fields.next().into_iter().flat_map(meaningful) {
+                    says.take(item, declaration, source)?;
+                }
+                if says.labels != Labels::default() {
+                    details.address_labels.insert(address, says.labels);
+                }
             }
             // Routing security was once a device's own declaration. It is
             // the KNX/IP line's now, and a device that still declares it
@@ -1231,9 +1531,15 @@ fn parse_device(
         None
     };
 
+    details.installation_hints = body.text(AttributeKeyword::InstallationHints);
+    details.is_broken = body.is_on(AttributeKeyword::Broken);
+
     Ok(ProjectDevice {
         id,
         labels: body.labels,
+        details,
+        trade_spans,
+        interface_net_spans,
         location: body.location,
         attributes: body.spans,
         active: active.unwrap_or(true),
@@ -1265,6 +1571,36 @@ fn parse_device(
     })
 }
 
+/// One of the connections a device offers to computers, with its number. Where
+/// it names a net is added to `net_spans`.
+fn parse_bus_interface(
+    pair: Pair<'_, Rule>,
+    net_spans: &mut Vec<(NetId, SourceSpan)>,
+    source: &str,
+) -> Result<(u8, BusInterface), ParseError> {
+    let interface_span = span(&pair);
+    let mut fields = meaningful(pair);
+    let number = fields.next().expect("grammar supplies the number of the interface");
+    let number = bounded_u8(&number, u8::MAX, "the number of an interface is 0..255", source)?;
+
+    let mut body = Attributes::default();
+    let mut nets = Vec::new();
+    for item in fields {
+        if item.as_rule() != Rule::primary_membership {
+            body.take(item, interface_span, source)?;
+            continue;
+        }
+
+        let net_span = span(&item);
+        let net = NetId::new(required_text(meaningful(item).next(), Rule::identifier))
+            .expect("the grammar's identifier rule is the net-id rule");
+        net_spans.push((net.clone(), net_span));
+        nets.push(net);
+    }
+
+    Ok((number, BusInterface { labels: body.labels, nets }))
+}
+
 fn parse_parameter(pair: Pair<'_, Rule>, source: &str) -> Result<ParameterAssignment, ParseError> {
     let assignment_span = span(&pair);
     let mut fields = meaningful(pair);
@@ -1292,6 +1628,7 @@ fn parse_object(pair: Pair<'_, Rule>, source: &str) -> Result<ProjectObjectConfi
     let mut memberships = Vec::new();
     let mut flags = ObjectFlagOverrides::default();
     let mut saw_flags = false;
+    let mut body = Attributes::default();
     for item in fields {
         match item.as_rule() {
             Rule::primary_membership | Rule::additional_membership => {
@@ -1305,6 +1642,9 @@ fn parse_object(pair: Pair<'_, Rule>, source: &str) -> Result<ProjectObjectConfi
                     .expect("the grammar's identifier rule is the net-id rule");
                 memberships.push(ObjectMembership { net, role, span: membership_span });
             }
+            Rule::name_decl | Rule::function_text_decl | Rule::description_decl | Rule::data_type_decl => {
+                body.take(item, object_span, source)?;
+            }
             Rule::flags_block if !saw_flags => {
                 flags = parse_flags(item, source)?;
                 saw_flags = true;
@@ -1313,7 +1653,14 @@ fn parse_object(pair: Pair<'_, Rule>, source: &str) -> Result<ProjectObjectConfi
             rule => unreachable!("grammar yielded unexpected object rule {rule:?}"),
         }
     }
-    Ok(ProjectObjectConfiguration { com_object, memberships, flags, span: object_span })
+    let texts = ObjectTexts {
+        function: body.text(AttributeKeyword::FunctionText),
+        name: body.labels.name,
+        description: body.labels.description,
+        dpt: body.dpt,
+    };
+
+    Ok(ProjectObjectConfiguration { com_object, texts, memberships, flags, span: object_span })
 }
 
 fn parse_flags(pair: Pair<'_, Rule>, source: &str) -> Result<ObjectFlagOverrides, ParseError> {
@@ -1459,6 +1806,25 @@ fn is_keyword(rule: Rule) -> bool {
             | Rule::kw_also
             | Rule::kw_flags
             | Rule::kw_external_sender
+            | Rule::kw_project
+            | Rule::kw_contract
+            | Rule::kw_start
+            | Rule::kw_end
+            | Rule::kw_group_address_style
+            | Rule::kw_todo
+            | Rule::kw_about
+            | Rule::kw_completion
+            | Rule::kw_number
+            | Rule::kw_usage
+            | Rule::kw_default_line
+            | Rule::kw_function
+            | Rule::kw_role
+            | Rule::kw_trade
+            | Rule::kw_installation_hints
+            | Rule::kw_broken
+            | Rule::kw_bus_interface
+            | Rule::kw_function_text
+            | Rule::kw_type
     )
 }
 

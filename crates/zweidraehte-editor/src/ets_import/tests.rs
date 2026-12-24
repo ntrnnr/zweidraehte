@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
-use zweidraehte_project::{KeyId, KeyKind, KeyScope, ParamValue, ProjectDevice};
+use zweidraehte_project::{KeyId, KeyKind, KeyScope, ObjectTexts, ParamValue, ProjectDevice};
 
 use super::*;
 use crate::ProjectEditor;
@@ -94,7 +94,7 @@ fn hardware() -> String {
     manufacturer(&format!("<Hardware>{}{}</Hardware>", hardware(1, "MT-0", false), hardware(2, "MT-5", true)))
 }
 
-const INFORMATION: &str = r#"<Project Id="P-0001"><ProjectInformation Name="House" Comment="By the lake"><DeviceCertificates>
+const INFORMATION: &str = r#"<Project Id="P-0001"><ProjectInformation Name="House" Comment="By the lake" ProjectNumber="7" ProjectStart="2026-01-31T10:00:00Z" GroupAddressStyle="TwoLevel"><ToDoItems><ToDoItem Description="Paint" ObjectPath="1.1" Status="Accomplished"/></ToDoItems><DeviceCertificates>
   <DeviceCertificate SerialNumber="APoAAAAB" FDSK="AAECAwQFBgcICQoLDA0ODw=="/>
   <DeviceCertificate SerialNumber="APoAAAAJ" FDSK="AAECAwQFBgcICQoLDA0ODw=="/>
 </DeviceCertificates></ProjectInformation></Project>"#;
@@ -102,16 +102,16 @@ const INFORMATION: &str = r#"<Project Id="P-0001"><ProjectInformation Name="Hous
 const TOPOLOGY: &str = r#"<Area Address="1" Name="Ground">
   <Line Address="0" Name="Backbone"><Segment Number="0" MediumTypeRefId="MT-5">
     <DeviceInstance Id="P-0001-0_DI-3" Address="1" Name="Interface" ProductRefId="M-00FA_H-2_P-1" Hardware2ProgramRefId="M-00FA_H-2_HP-1" SerialNumber="APoAAAAC">
-      <AdditionalAddresses><Address Address="2"/><Address Address="3"/><Address Address="4"/></AdditionalAddresses>
+      <AdditionalAddresses><Address Address="2" Name="Tablet"/><Address Address="3"/><Address Address="4" Name="Too many"/></AdditionalAddresses>
       <IPConfig Assign="Fixed" IPAddress="192.0.2.7" SubnetMask="255.255.255.0" DefaultGateway="192.0.2.1"/>
       <Security ToolKey="AAECAwQFBgcICQoLDA0ODw==" DeviceAuthenticationCode="authentic" DeviceManagementPassword="managing"/>
-      <BusInterfaces><BusInterface RefId="a" Password="tunnel one"/><BusInterface RefId="b" Password="tunnel two"/></BusInterfaces>
+      <BusInterfaces><BusInterface RefId="M-00FA_A-2_BI-2" Password="tunnel two" Name="Panel"><Connectors><Connector GroupAddressRefId="P-0001-0_GA-1"/></Connectors></BusInterface><BusInterface RefId="M-00FA_A-2_BI-1" Password="tunnel one"/></BusInterfaces>
     </DeviceInstance>
-    <DeviceInstance Id="P-0001-0_DI-8" Address="9" Name="Open interface" ProductRefId="M-00FA_H-2_P-1" Hardware2ProgramRefId="M-00FA_H-2_HP-1">
+    <DeviceInstance Id="P-0001-0_DI-8" Address="9" Name="Open interface" Broken="true" InstallationHints="Mind the step" ProductRefId="M-00FA_H-2_P-1" Hardware2ProgramRefId="M-00FA_H-2_HP-1">
       <Security DeviceAuthenticationCode="unused" DeviceManagementPassword="unused"/>
     </DeviceInstance>
   </Segment></Line>
-  <Line Address="1" Name="Living">
+  <Line Id="P-0001-0_L-2" Address="1" Name="Living" Description="Upstairs" CompletionStatus="Tested">
     <Segment Number="0" MediumTypeRefId="MT-0">
       <DeviceInstance Id="P-0001-0_DI-1" Address="10" Name="Küchentaster" ProductRefId="M-00FA_H-1_P-1" Hardware2ProgramRefId="M-00FA_H-1_HP-1" SerialNumber="APoAAAAB">
         <ParameterInstanceRefs>
@@ -123,7 +123,7 @@ const TOPOLOGY: &str = r#"<Area Address="1" Name="Ground">
           <ParameterInstanceRef RefId="M-00FA_A-1_P-9_R-9" Value="1"/>
         </ParameterInstanceRefs>
         <ComObjectInstanceRefs>
-          <ComObjectInstanceRef RefId="MD-1_M-1_MI-2_O-1_R-1" Links="GA-2 GA-1 GA-2" ReadFlag="Enabled"/>
+          <ComObjectInstanceRef RefId="MD-1_M-1_MI-2_O-1_R-1" Links="GA-2 GA-1 GA-2" ReadFlag="Enabled" Text="Ceiling" FunctionText="On and off" DatapointType="DPST-1-1"/>
           <ComObjectInstanceRef RefId="MD-1_M-1_MI-1_O-1_R-1" Links="GA-1"/>
           <ComObjectInstanceRef RefId="MD-1_M-1_MI-2_SM-1_M-3_MI-1_SM-1_O-1_R-1" Links="GA-2"/>
         </ComObjectInstanceRefs>
@@ -143,9 +143,9 @@ const TOPOLOGY: &str = r#"<Area Address="1" Name="Ground">
   </Line>
 </Area><UnassignedDevices><DeviceInstance Id="P-0001-0_DI-6" Name="Spare"/></UnassignedDevices>"#;
 
-const BUILDING: &str = r#"<Space Type="Building" Name="House"><Space Type="BuildingPart" Name="Annex"><Space Type="Room" Name="Kitchen"><DeviceInstanceRef RefId="P-0001-0_DI-1"/></Space></Space></Space>"#;
+const BUILDING: &str = r#"<Space Type="Building" Name="House"><Space Type="BuildingPart" Name="Annex"><Space Type="Room" Name="Kitchen" Number="0.1" Usage="tag:kitchen" DefaultLine="P-0001-0_L-2"><Function Id="P-0001-0_F-1" Type="FT-1" Name="Light"><GroupAddressRef RefId="P-0001-0_GA-1" Role="SwitchOnOff" Name="On"/><GroupAddressRef RefId="P-0001-0_GA-9"/></Function><DeviceInstanceRef RefId="P-0001-0_DI-1"/></Space></Space></Space>"#;
 
-const GROUPS: &str = r#"<GroupRange RangeStart="1" RangeEnd="2047" Name="Lights"><GroupRange RangeStart="1" RangeEnd="255" Name="Switching" Unfiltered="true">
+const GROUPS: &str = r#"<GroupRange RangeStart="1" RangeEnd="2047" Name="Lights" Description="All of them"><GroupRange RangeStart="1" RangeEnd="255" Name="Switching" Unfiltered="true">
   <GroupAddress Id="P-0001-0_GA-1" Address="1" Name="Kitchen" DatapointType="DPST-1-1" Key="AAECAwQFBgcICQoLDA0ODw=="/>
   <GroupAddress Id="P-0001-0_GA-2" Address="2" Name="Kitchen" DatapointType="DPT-1" Security="Off"/>
 </GroupRange><GroupRange RangeStart="300" RangeEnd="310" Name="Odd"/></GroupRange>"#;
@@ -154,8 +154,9 @@ const GROUPS: &str = r#"<GroupRange RangeStart="1" RangeEnd="2047" Name="Lights"
 fn file() -> (tempfile::TempDir, PathBuf) {
     let installation = format!(
         r#"<Project Id="P-0001"><Installations>
-          <Installation Name="" BCUKey="305419896" IPRoutingMulticastAddress="224.0.23.12" IPRoutingBackboneKey="AAECAwQFBgcICQoLDA0ODw==" IPRoutingLatencyTolerance="1000">
+          <Installation Name="" BCUKey="305419896" IPRoutingMulticastAddress="224.0.23.12" IPRoutingBackboneKey="AAECAwQFBgcICQoLDA0ODw==" IPRoutingLatencyTolerance="1000" MulticastTTL="4" CompletionStatus="Editing">
             <Topology>{TOPOLOGY}</Topology><Locations>{BUILDING}</Locations>
+            <Trades><Trade Name="Electric" Number="4"><Trade Name="Light"><DeviceInstanceRef RefId="P-0001-0_DI-1"/></Trade></Trade></Trades>
             <GroupAddresses><GroupRanges>{GROUPS}</GroupRanges></GroupAddresses>
           </Installation>
           <Installation InstallationId="1" Name="Garage"/>
@@ -238,12 +239,51 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
     assert_eq!(device("kuechentaster_2").address, IndividualAddress::new(1, 1, 2), "1.1.1 is taken further down");
     assert_eq!(device("landing").address, IndividualAddress::new(1, 1, 1));
 
+    assert_eq!(object.texts, ObjectTexts {
+        name: Some("Ceiling".into()),
+        function: Some("On and off".into()),
+        description: None,
+        dpt: Some("1.001".into()),
+    });
+
+    // What is there for the reader only.
+    let named = |labels: &Labels| labels.name.clone().unwrap_or_default();
+    let information = &project.information;
+    assert_eq!((named(&information.labels).as_str(), information.number.as_deref()), ("House", Some("7")));
+    assert_eq!(information.labels.completion, Completion::Editing);
+    assert_eq!(information.group_address_style, GroupAddressStyle::TwoLevel);
+    assert!(information.tasks[0].is_done);
+    let kitchen = project.spaces.values().find(|space| space.id.as_str() == "kitchen").expect("it is there");
+    assert_eq!((kitchen.details.usage.as_deref(), kitchen.details.default_line), (Some("tag:kitchen"), Some((1, 1))));
+    let light = project.functions.values().next().expect("the kitchen has a light");
+    assert_eq!((light.kind.as_str(), light.points.len(), light.points[0].net.as_str()), ("FT-1", 1, "kitchen"));
+    let trade = &project.trades[&button.details.trades[0]];
+    assert_eq!(
+        (named(&trade.labels).as_str(), trade.parent.as_ref().map(TradeId::as_str)),
+        ("Light", Some("electric"))
+    );
+    let tree = project.topology_tree();
+    let living = &tree[0].lines[1];
+    assert_eq!(
+        (living.labels.description.as_deref(), living.labels.completion),
+        (Some("Upstairs"), Completion::Tested)
+    );
+    let details = &device("open_interface").details;
+    assert_eq!((details.is_broken, details.installation_hints.as_deref()), (true, Some("Mind the step")));
+
+    let details = &device("interface").details;
+    assert_eq!(details.interfaces.keys().collect::<Vec<_>>(), [&2], "the other one has a password only");
+    assert_eq!((named(&details.interfaces[&2].labels).as_str(), details.interfaces[&2].nets.len()), ("Panel", 1));
+    let tablet = IndividualAddress::new(1, 0, 2);
+    assert_eq!(details.address_labels.keys().collect::<Vec<_>>(), [&tablet], "the third address is not taken");
+
     let interface = device("interface").ip.as_ref().expect("it is set up");
     assert_eq!(interface.assignment, IpAssignment::Fixed {
         address: [192, 0, 2, 7],
         subnet_mask: [255, 255, 255, 0],
         default_gateway: [192, 0, 2, 1],
     });
+    assert_eq!(interface.multicast_ttl, 4);
     let security = interface.security.as_ref().expect("the product is secured");
     assert_eq!(
         (security.routing, security.device_management, security.tunnelling),
@@ -262,6 +302,7 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
         // One address of the object is secured and the other is not. That is
         // as it was in the file, and has to be seen to.
         "device `kuechentaster`, object 11 belongs to nets with incompatible security policies; PID 61 is per object",
+        "function light: has a group address that is not in the file",
         "interface: does not take the additional addresses 1.0.4",
         "kuechentaster: parameter M-00FA_A-1_P-9_R-9 is not \"1\": the product does not have it",
         "kuechentaster: the hidden object MD-1_M-1_MI-1_O-1_R-1 is not linked with 0/0/1",

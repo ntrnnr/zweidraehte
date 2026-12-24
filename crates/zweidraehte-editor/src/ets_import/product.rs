@@ -12,10 +12,10 @@ use std::sync::Arc;
 use zweidraehte_ets_files::Device;
 use zweidraehte_ets_files::installation::{EtsDevice, EtsModule, EtsObject, EtsParameter};
 use zweidraehte_ets_files::product::SelectedProduct;
-use zweidraehte_ets_files::runtime::configuration::ConfigurationError;
+use zweidraehte_ets_files::runtime::configuration::{ConfigurationError, ProductDptReferences};
 use zweidraehte_ets_files::runtime::model::{ExpandedModule, ParameterValue};
 use zweidraehte_ets_files::runtime::{apply_configuration, configuration_from_device};
-use zweidraehte_project::{ObjectFlagOverrides, ObjectPriority, ParameterAssignment, ProjectDeviceId};
+use zweidraehte_project::{ObjectFlagOverrides, ObjectPriority, ObjectTexts, ParameterAssignment, ProjectDeviceId};
 
 use super::report::{ImportNote, ParameterProblem};
 use crate::project::assignment;
@@ -36,6 +36,7 @@ pub(super) struct ObjectSettings {
     /// The identifiers of its group addresses in the file, the sending one
     /// first.
     pub links: Vec<String>,
+    pub texts: ObjectTexts,
     pub flags: ObjectFlagOverrides,
 }
 
@@ -225,8 +226,8 @@ fn objects(device: &Device, source: &EtsDevice) -> (BTreeMap<u16, ObjectSettings
     let mut objects: BTreeMap<u16, ObjectSettings> = BTreeMap::new();
     let mut hidden = Vec::new();
     for object in &source.objects {
-        let flags = flags(object);
-        if object.links.is_empty() && flags == ObjectFlagOverrides::default() {
+        let (flags, texts) = (flags(object), texts(object));
+        if object.links.is_empty() && flags == ObjectFlagOverrides::default() && texts == ObjectTexts::default() {
             continue;
         }
 
@@ -241,12 +242,24 @@ fn objects(device: &Device, source: &EtsDevice) -> (BTreeMap<u16, ObjectSettings
                 let settings = objects.entry(*number).or_default();
                 settings.links.extend(object.links.iter().cloned());
                 settings.flags = flags;
+                settings.texts = texts;
             }
             None => hidden.push((object.reference.clone(), object.links.clone())),
         }
     }
 
     (objects, hidden)
+}
+
+fn texts(object: &EtsObject) -> ObjectTexts {
+    let dpt = object.data_type.as_deref().and_then(ProductDptReferences::parse);
+
+    ObjectTexts {
+        name: object.text.clone(),
+        function: object.function_text.clone(),
+        description: object.description.clone(),
+        dpt: dpt.map(|types| types.preferred().to_string()),
+    }
 }
 
 fn flags(object: &EtsObject) -> ObjectFlagOverrides {
