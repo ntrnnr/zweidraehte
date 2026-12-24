@@ -193,9 +193,36 @@ impl ProjectProgramming {
         Connect: FnOnce(SecurityStore) -> Connecting,
         Connecting: Future<Output = BusResult<KnxBus>>,
     {
+        let devices = self.plan.devices().iter().map(|device| device.id().clone()).collect();
+        let mut connect = Some(connect);
+
+        self.execute_over(
+            vec![((), devices)],
+            |(), security| connect.take().expect("there is one leg")(security),
+            observer,
+        )
+        .await
+    }
+
+    /// Program the queue over several connections, one after the other: each
+    /// of `legs` has the devices that `connect` reaches for it. Together they
+    /// have to be the devices of the plan.
+    ///
+    /// The first failure ends all legs, as it ends the queue of
+    /// [`Self::execute`]. The report then has the devices of the legs before.
+    pub async fn execute_over<Way, Connect, Connecting>(
+        self,
+        legs: Vec<(Way, Vec<ProjectDeviceId>)>,
+        connect: Connect,
+        observer: &mut impl ProgrammingObserver,
+    ) -> Result<ProjectBatchReport>
+    where
+        Connect: FnMut(Way, SecurityStore) -> Connecting,
+        Connecting: Future<Output = BusResult<KnxBus>>,
+    {
         let Self { inputs, plan } = self;
         let session = inputs.begin_session()?;
 
-        execute_batch(session, plan, connect, inputs.programming_inputs(), observer).await
+        execute_batch(session, plan, legs, connect, inputs.programming_inputs(), observer).await
     }
 }

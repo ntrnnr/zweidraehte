@@ -28,6 +28,9 @@ pub enum Error {
     #[error("device `{0}` is not in the evaluated plan")]
     NotPlanned(ProjectDeviceId),
 
+    #[error("device `{0}` is planned, but no connection is meant to reach it")]
+    NoConnectionPlanned(ProjectDeviceId),
+
     #[error("no product loaded for `{0}`")]
     MissingProduct(ProjectDeviceId),
 

@@ -295,19 +295,10 @@ impl ProgrammingBatchPlan {
 }
 
 impl ProjectCommissioningSession {
-    /// Program the queue in order. The whole queue is planned once before
-    /// the first device is touched, so a plan that no longer evaluates
-    /// fails before any write; each device is then planned again right
-    /// before it runs. Later failures retain every earlier device report.
-    pub(crate) async fn program_queued(
-        &self,
-        bus: &KnxBus,
-        initial: ProgrammingBatchPlan,
-        inputs: ProjectProgrammingInputs<'_>,
-        observer: &mut impl ProgrammingObserver,
-    ) -> Result<ProjectBatchReport> {
-        for original in &initial.devices {
-            self.replan_queued_device(original, &inputs).map_err(|source| {
+    /// Whether every device of `plan` can still be planned as it was.
+    pub(crate) fn check_queue(&self, plan: &ProgrammingBatchPlan, inputs: &ProjectProgrammingInputs<'_>) -> Result<()> {
+        for original in &plan.devices {
+            self.replan_queued_device(original, inputs).map_err(|source| {
                 project_batch_error(
                     original.id.clone(),
                     ProjectBatchFailureStage::Preparation,
@@ -318,6 +309,20 @@ impl ProjectCommissioningSession {
             })?;
         }
 
+        Ok(())
+    }
+
+    /// Program the queue in order. Each device is planned again right before it
+    /// runs. A failure retains every earlier device report. The caller has
+    /// [checked the queue](Self::check_queue), so that a plan that no longer
+    /// evaluates fails before any write.
+    pub(crate) async fn program_queued(
+        &self,
+        bus: &KnxBus,
+        initial: ProgrammingBatchPlan,
+        inputs: ProjectProgrammingInputs<'_>,
+        observer: &mut impl ProgrammingObserver,
+    ) -> Result<ProjectBatchReport> {
         // A tool below a segment coupler has that coupler pass its frames
         // on before the first device is reached, and gives the address
         // back when the queue is through, however it ended.
@@ -1027,6 +1032,7 @@ impl<Observer: ProgrammingObserver> LoadCallbacks for DeviceCallbacks<'_, Observ
 }
 
 /// Static project inputs acquired before any queue mutation begins.
+#[derive(Clone, Copy)]
 pub(crate) struct ProjectProgrammingInputs<'a> {
     pub(crate) products: &'a BTreeMap<ProjectDeviceId, super::ProjectProduct>,
     pub(crate) master_data: &'a super::ProjectMasterData,

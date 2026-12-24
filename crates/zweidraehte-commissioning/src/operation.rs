@@ -18,18 +18,21 @@ use zweidraehte_download::DownloadOptions;
 use zweidraehte_project::ProjectDeviceId;
 
 /// Run the exact selected queue, retaining all effects and cleanup failures.
+/// The devices of each leg share one connection, and the legs follow each
+/// other in one project session.
 ///
 /// Missing Tool Keys are persisted first when the plan's policy asks for it,
 /// so a generated key is durable before any device can receive it.
-pub(crate) async fn execute_batch<Connect, Connecting>(
+pub(crate) async fn execute_batch<Way, Connect, Connecting>(
     session: ProjectCommissioningSession,
     mut plan: ProgrammingBatchPlan,
-    connect: Connect,
+    legs: Vec<(Way, Vec<ProjectDeviceId>)>,
+    mut connect: Connect,
     inputs: ProjectProgrammingInputs<'_>,
     observer: &mut impl ProgrammingObserver,
 ) -> Result<ProjectBatchReport>
 where
-    Connect: FnOnce(SecurityStore) -> Connecting,
+    Connect: FnMut(Way, SecurityStore) -> Connecting,
     Connecting: Future<Output = BusResult<KnxBus>>,
 {
     if let Err(error) = ensure_not_cancelled(observer) {
@@ -42,8 +45,101 @@ where
         return Err(setup_failure(session, error));
     }
 
-    let operation = ProjectOperation::connect(session, inputs.keyring, connect).await?;
-    operation.program(plan, inputs, observer).await
+    // Whatever keeps a later leg from being planned is found before the first
+    // device is touched.
+    let legs = match split_plan(plan, legs) {
+        Ok(legs) => legs,
+        Err(error) => return Err(setup_failure(session, error)),
+    };
+    for (_, plan) in &legs {
+        if let Err(error) = session.check_queue(plan, &inputs) {
+            return Err(finish_batch(session, Err(error), Vec::new()).expect_err("the batch failed"));
+        }
+    }
+
+    let mut done = Vec::new();
+    let mut failures = Vec::new();
+    let mut failed = None;
+
+    for (way, plan) in legs {
+        let result = async {
+            // Read anew for each leg: the one before has moved the sequence
+            // numbers on.
+            let bus = connect(way, session.security_store(inputs.keyring)?).await?;
+            let result = session.program_queued(&bus, plan, inputs, observer).await;
+
+            if let Err(error) = bus.disconnect().await {
+                failures.push(ProjectFinalizationFailure::Disconnect(error.into()));
+            }
+
+            result
+        }
+        .await;
+
+        match capture(result) {
+            Ok(report) => done.extend(report.devices),
+            Err(mut failure) => {
+                // What the legs before did is part of the report.
+                done.append(&mut failure.report.devices);
+                failed = Some(failure);
+                break;
+            }
+        }
+    }
+
+    let result = match failed {
+        None => Ok(ProjectBatchReport { devices: done, ..Default::default() }),
+        Some(mut failure) => {
+            failure.report.devices = done;
+            Err(Error::ProjectBatch(failure))
+        }
+    };
+
+    finish_batch(session, result, failures)
+}
+
+/// Divide the queue of `plan` among `legs`, each in the order of the queue.
+fn split_plan<Way>(
+    plan: ProgrammingBatchPlan,
+    legs: Vec<(Way, Vec<ProjectDeviceId>)>,
+) -> Result<Vec<(Way, ProgrammingBatchPlan)>> {
+    let mut left = plan.devices;
+    let mut split = Vec::with_capacity(legs.len());
+
+    for (way, ids) in legs {
+        if let Some(id) = ids.iter().find(|id| !left.iter().any(|device| device.id == **id)) {
+            return Err(Error::NotPlanned(id.clone()));
+        }
+
+        let (devices, others) = left.into_iter().partition(|device| ids.contains(&device.id));
+        left = others;
+        split.push((way, ProgrammingBatchPlan { impact: plan.impact.clone(), devices, policy: plan.policy }));
+    }
+
+    // Leaving a device out would look as if it had been programmed.
+    match left.first() {
+        Some(device) => Err(Error::NoConnectionPlanned(device.id.clone())),
+        None => Ok(split),
+    }
+}
+
+/// Reconcile authored identities, then compact. Every phase is attempted even
+/// when an earlier phase fails; physical reports survive.
+///
+/// Programming never completes recovery; only synchronization does.
+fn finish_batch(
+    session: ProjectCommissioningSession,
+    result: Result<ProjectBatchReport>,
+    mut failures: Vec<ProjectFinalizationFailure>,
+) -> Result<ProjectBatchReport> {
+    let mut outcome = capture(result);
+    failures.extend(reconcile_serials(&session, &mut outcome));
+
+    if let Err(error) = session.finish() {
+        failures.push(ProjectFinalizationFailure::Compact(error));
+    }
+
+    finish_result(outcome, failures)
 }
 
 /// A batch cancelled before its first device fails with no physical effect.
@@ -113,30 +209,7 @@ impl ProjectOperation {
         &self.session
     }
 
-    pub(crate) async fn program(
-        self,
-        plan: ProgrammingBatchPlan,
-        inputs: ProjectProgrammingInputs<'_>,
-        observer: &mut impl ProgrammingObserver,
-    ) -> Result<ProjectBatchReport> {
-        let result = self.session.program_queued(&self.bus, plan, inputs, observer).await;
-        self.finish(result).await
-    }
-
-    /// Reconcile authored identities, disconnect, then compact. Every phase is
-    /// attempted even when an earlier phase fails; physical reports survive.
-    ///
-    /// Programming never completes recovery; only synchronization does.
-    pub(crate) async fn finish(self, result: Result<ProjectBatchReport>) -> Result<ProjectBatchReport> {
-        let mut outcome = capture(result);
-        let mut failures = reconcile_serials(&self.session, &self.bus, &mut outcome).await;
-        failures.extend(self.close(false).await);
-        finish_result(outcome, failures)
-    }
-
-    /// Programming and raw management share ordered cleanup and retain every
-    /// failure. Their reports remain separate because they describe different
-    /// evidence: configuration effects versus diagnostic observations.
+    /// Disconnect, then compact, and retain every failure.
     pub(super) async fn close(self, complete_recovery: bool) -> Vec<ProjectFinalizationFailure> {
         let mut failures = Vec::new();
         if let Err(error) = self.bus.disconnect().await {
@@ -188,11 +261,7 @@ fn report_mut(outcome: &mut Outcome) -> &mut ProjectBatchReport {
 /// Update project serial numbers from batch results. Record a serial number
 /// discovered during a load and clear the association after a device is reset to its
 /// unloaded address.
-async fn reconcile_serials(
-    session: &ProjectCommissioningSession,
-    _bus: &KnxBus,
-    outcome: &mut Outcome,
-) -> Vec<ProjectFinalizationFailure> {
+fn reconcile_serials(session: &ProjectCommissioningSession, outcome: &mut Outcome) -> Vec<ProjectFinalizationFailure> {
     let report = report_mut(outcome);
     let mut updates = std::collections::BTreeMap::new();
     for device in &report.devices {
@@ -260,3 +329,6 @@ pub(super) fn finish_result(outcome: Outcome, failures: Vec<ProjectFinalizationF
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
