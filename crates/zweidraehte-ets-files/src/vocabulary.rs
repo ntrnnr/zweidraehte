@@ -1,9 +1,13 @@
-//! The datapoint types that a Master Data document defines, with their names
-//! in all its languages.
+//! What a Master Data document has names for: the datapoint types, and the
+//! types of functions a building can have, in all its languages.
 //!
 //! This is what an editor offers to choose from. It is read apart from
 //! [`MasterData`](crate::MasterData), which commissioning loads for every
 //! product and which has no use for names and translations.
+//!
+//! The uses of a room are left out on purpose. The document numbers them
+//! (`SU-1`), but newer projects name them by tags such as `tag:kitchen`, which
+//! are in no document.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -15,13 +19,59 @@ use crate::MasterDataError;
 use crate::schema::Languages;
 use crate::schema::schema_version_from_namespace;
 
-/// The types of one Master Data document, in its order.
+/// The names of one Master Data document.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DatapointTypes {
+pub struct Vocabulary {
     schema: u16,
     version: u64,
-    main_types: Vec<MainType>,
+    datapoint_types: DatapointTypes,
+    function_types: Vec<FunctionType>,
 }
+
+impl Vocabulary {
+    pub fn datapoint_types(&self) -> &DatapointTypes {
+        &self.datapoint_types
+    }
+
+    /// The types of functions, in the order of the document.
+    pub fn function_types(&self) -> &[FunctionType] {
+        &self.function_types
+    }
+
+    /// Whether these names are of a newer document than `other`. Documents
+    /// are numbered anew with each project schema, so that goes first.
+    pub fn is_newer_than(&self, other: &Self) -> bool {
+        (self.schema, self.version) > (other.schema, other.version)
+    }
+}
+
+/// A kind of function that a building can have, such as a light that is
+/// dimmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FunctionType {
+    /// As a project names it, such as `FT-1`.
+    pub id: String,
+    pub text: Text,
+    /// Another one has taken its place. Projects that have it keep it.
+    pub is_deprecated: bool,
+    /// What the group addresses of such a function do.
+    pub points: Vec<FunctionTypePoint>,
+}
+
+/// One of the things that a function of a type has a group address for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FunctionTypePoint {
+    /// As a project names it, such as `SwitchOnOff`.
+    pub role: String,
+    /// What it is, such as `switching`.
+    pub text: Text,
+}
+
+/// The datapoint types of one Master Data document, in its order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DatapointTypes(Vec<MainType>);
 
 /// A main type, which decides how a value is encoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,12 +119,12 @@ impl Text {
 
 impl DatapointTypes {
     pub fn main_types(&self) -> &[MainType] {
-        &self.main_types
+        &self.0
     }
 
     /// The main type with this number.
     pub fn find_main(&self, number: u16) -> Option<&MainType> {
-        self.main_types.iter().find(|main_type| main_type.number == number)
+        self.0.iter().find(|main_type| main_type.number == number)
     }
 
     /// The subtype a project calls `id`.
@@ -84,12 +134,6 @@ impl DatapointTypes {
 
         let main = self.find_main(main)?;
         main.subtypes.iter().find(|subtype| subtype.number == number)
-    }
-
-    /// Whether these types are of a newer document than `other`. Documents
-    /// are numbered anew with each project schema, so that goes first.
-    pub fn is_newer_than(&self, other: &Self) -> bool {
-        (self.schema, self.version) > (other.schema, other.version)
     }
 }
 
@@ -111,6 +155,10 @@ struct Content {
     version: String,
     #[serde(rename = "DatapointTypes", default)]
     datapoint_types: TypeList,
+    #[serde(rename = "DatapointRoles", default)]
+    roles: RoleList,
+    #[serde(rename = "FunctionTypes", default)]
+    function_types: FunctionTypeList,
     #[serde(rename = "Languages", default)]
     languages: Languages,
 }
@@ -151,12 +199,54 @@ struct SubtypeElement {
     text: String,
 }
 
-impl FromStr for DatapointTypes {
+#[derive(Default, Deserialize)]
+struct RoleList {
+    #[serde(rename = "DatapointRole", default)]
+    roles: Vec<RoleElement>,
+}
+
+#[derive(Deserialize)]
+struct RoleElement {
+    #[serde(rename = "@Id")]
+    id: String,
+    #[serde(rename = "@Name")]
+    name: String,
+}
+
+#[derive(Default, Deserialize)]
+struct FunctionTypeList {
+    #[serde(rename = "FunctionType", default)]
+    types: Vec<FunctionTypeElement>,
+}
+
+#[derive(Deserialize)]
+struct FunctionTypeElement {
+    #[serde(rename = "@Id")]
+    id: String,
+    #[serde(rename = "@Text", default)]
+    text: String,
+    #[serde(rename = "@Status", default)]
+    status: String,
+    #[serde(rename = "FunctionPoint", default)]
+    points: Vec<FunctionPointElement>,
+}
+
+#[derive(Deserialize)]
+struct FunctionPointElement {
+    #[serde(rename = "@Id")]
+    id: String,
+    #[serde(rename = "@Text", default)]
+    text: String,
+    #[serde(rename = "@Role", default)]
+    role: String,
+}
+
+impl FromStr for Vocabulary {
     type Err = MasterDataError;
 
     fn from_str(xml: &str) -> Result<Self, Self::Err> {
         let Document { namespace, master_data } = from_str(xml).map_err(MasterDataError::Xml)?;
-        let Content { version, datapoint_types, languages } = master_data;
+        let Content { version, datapoint_types, roles, function_types, languages } = master_data;
 
         let schema = schema_version_from_namespace(&namespace)
             .ok_or(MasterDataError::MissingSchema { namespace: Some(namespace).filter(|name| !name.is_empty()) })?;
@@ -164,12 +254,14 @@ impl FromStr for DatapointTypes {
 
         // The languages translate everything in the document, in units that
         // are of no interest here. What is wanted is the texts by the ID of
-        // what they belong to.
+        // what they belong to. A document can have the same language twice,
+        // each with some of them.
         let mut translations: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         for language in languages.languages {
             let elements = language.translation_units.into_iter().flat_map(|unit| unit.elements);
 
-            for element in elements.filter(|element| element.ref_id.starts_with("DP")) {
+            let is_wanted = |id: &str| ["DP", "FT-", "FP-"].iter().any(|prefix| id.starts_with(prefix));
+            for element in elements.filter(|element| is_wanted(&element.ref_id)) {
                 let text = element.translations.into_iter().find(|text| text.attribute_name == "Text");
 
                 if let Some(text) = text {
@@ -191,7 +283,26 @@ impl FromStr for DatapointTypes {
             MainType { number: main.number, text: text(&main.id, main.text), subtypes }
         });
 
-        Ok(Self { schema, version, main_types: main_types.collect() })
+        let datapoint_types = DatapointTypes(main_types.collect());
+
+        // A project names a role by its name, and the document by its ID.
+        let roles: BTreeMap<String, String> = roles.roles.into_iter().map(|role| (role.id, role.name)).collect();
+        let function_types = function_types.types.into_iter().map(|function| {
+            let points = function.points.into_iter().filter_map(|point| {
+                Some(FunctionTypePoint { role: roles.get(&point.role)?.clone(), text: text(&point.id, point.text) })
+            });
+            let points = points.collect();
+
+            FunctionType {
+                is_deprecated: function.status == "deprecated",
+                text: text(&function.id, function.text),
+                id: function.id,
+                points,
+            }
+        });
+        let function_types = function_types.collect();
+
+        Ok(Self { schema, version, datapoint_types, function_types })
     }
 }
 
@@ -217,24 +328,36 @@ mod tests {
                   </DatapointSubtypes>
                 </DatapointType>
               </DatapointTypes>
+              <DatapointRoles><DatapointRole Id="DR-1" Number="1" Name="SwitchOnOff"/></DatapointRoles>
+              <FunctionTypes>
+                <FunctionType Id="FT-0" Number="0" Text="custom"/>
+                <FunctionType Id="FT-1" Number="1" Text="switchable light">
+                  <FunctionPoint Id="FP-1_DR-1" Text="switching" DatapointType="DPST-1-1" Role="DR-1" Characteristics="central"/>
+                  <FunctionPoint Id="FP-1_DR-9" Text="of no role" Role="DR-9"/>
+                </FunctionType>
+                <FunctionType Id="FT-2" Number="2" Text="dimmable light" Status="deprecated"/>
+              </FunctionTypes>
               <Languages><Language Identifier="de-DE"><TranslationUnit RefId="MD-1" Version="1">
                 <TranslationElement RefId="DPT-1"><Translation AttributeName="Text" Text="1-Bit" /></TranslationElement>
                 <TranslationElement RefId="DPST-1-1">
                   <Translation AttributeName="Name" Text="another attribute" />
                   <Translation AttributeName="Text" Text="Schalten" />
                 </TranslationElement>
+                <TranslationElement RefId="FT-1"><Translation AttributeName="Text" Text="Licht schalten"/></TranslationElement>
+                <TranslationElement RefId="FP-1_DR-1"><Translation AttributeName="Text" Text="Schalten"/></TranslationElement>
               </TranslationUnit></Language></Languages>
             </MasterData></KNX>"#
         )
     }
 
-    fn types(schema: u16, version: u64) -> DatapointTypes {
+    fn vocabulary(schema: u16, version: u64) -> Vocabulary {
         document(schema, version).parse().expect("the document is valid")
     }
 
     #[test]
     fn a_type_is_found_as_a_project_spells_it() {
-        let types = types(23, 7);
+        let vocabulary = vocabulary(23, 7);
+        let types = vocabulary.datapoint_types();
 
         let switch = types.find("1.001").expect("the type is defined");
         assert_eq!((switch.id().as_str(), switch.name.as_str()), ("1.001", "DPT_Switch"));
@@ -247,7 +370,8 @@ mod tests {
 
     #[test]
     fn a_text_without_a_translation_stays_as_it_is() {
-        let types = types(23, 7);
+        let vocabulary = vocabulary(23, 7);
+        let types = vocabulary.datapoint_types();
         let text = |id, language| types.find(id).expect("the type is defined").text.in_language(language);
 
         assert_eq!(text("1.001", "de-DE"), "Schalten");
@@ -258,17 +382,30 @@ mod tests {
 
     #[test]
     fn a_newer_schema_is_newer_whatever_the_number_of_its_document() {
-        assert!(types(23, 1).is_newer_than(&types(20, 300)));
-        assert!(types(20, 10).is_newer_than(&types(20, 9)));
-        assert!(!types(20, 9).is_newer_than(&types(20, 9)));
+        assert!(vocabulary(23, 1).is_newer_than(&vocabulary(20, 300)));
+        assert!(vocabulary(20, 10).is_newer_than(&vocabulary(20, 9)));
+        assert!(!vocabulary(20, 9).is_newer_than(&vocabulary(20, 9)));
     }
 
     #[test]
-    fn a_document_without_types_has_none() {
+    fn a_function_has_the_roles_that_a_project_can_name() {
+        let vocabulary = vocabulary(23, 7);
+        let [custom, light, old] = vocabulary.function_types() else { panic!("there are three") };
+        assert!(custom.points.is_empty());
+        assert!(old.is_deprecated && !light.is_deprecated);
+
+        assert_eq!((light.id.as_str(), light.text.in_language("de-DE")), ("FT-1", "Licht schalten"));
+        let [switching] = light.points.as_slice() else { panic!("the other one has no role") };
+        assert_eq!((switching.role.as_str(), switching.text.in_language("de-DE")), ("SwitchOnOff", "Schalten"));
+    }
+
+    #[test]
+    fn a_document_without_names_has_none() {
         let empty = r#"<KNX xmlns="http://knx.org/xml/project/20"><MasterData Version="1"/></KNX>"#;
-        assert!(empty.parse::<DatapointTypes>().expect("the document is valid").main_types().is_empty());
+        let empty: Vocabulary = empty.parse().expect("the document is valid");
+        assert!(empty.datapoint_types().main_types().is_empty() && empty.function_types().is_empty());
 
         let nameless = r#"<KNX><MasterData Version="1"/></KNX>"#;
-        assert!(matches!(nameless.parse::<DatapointTypes>(), Err(MasterDataError::MissingSchema { .. })));
+        assert!(matches!(nameless.parse::<Vocabulary>(), Err(MasterDataError::MissingSchema { .. })));
     }
 }

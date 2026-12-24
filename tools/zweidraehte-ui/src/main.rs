@@ -106,7 +106,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |context| {
             let mut app = App::new(&context.egui_ctx, context.storage, language);
-            app.look_up_types_in(cached_documents());
+            app.look_up_names_in(cached_documents());
             for path in &arguments.projects {
                 app.open(path);
             }

@@ -5,8 +5,8 @@
 //! newer one. So a type can also be typed as its number.
 
 use eframe::egui::{Id, Ui};
-use zweidraehte_ets_files::datapoint_types::{DatapointTypes, Subtype};
 use zweidraehte_ets_files::runtime::{ProductDptReference, ProductDptReferences};
+use zweidraehte_ets_files::vocabulary::{DatapointTypes, Subtype};
 
 use crate::language::{language, texts};
 use crate::picker::{Line, Look, Picker};
@@ -188,6 +188,8 @@ impl DataTypePicker {
 
 #[cfg(test)]
 mod tests {
+    use zweidraehte_ets_files::vocabulary::Vocabulary;
+
     use super::*;
     use crate::language::{Language, set_language};
 
@@ -206,14 +208,16 @@ mod tests {
         let bits = subtype(1, 1, "DPT_Switch", "switch") + &subtype(1, 8, "DPT_UpDown", "up/down");
         let floats = subtype(9, 1, "DPT_Value_Temp", "temperature (°C)");
 
-        format!(
+        let vocabulary: Vocabulary = format!(
             "<KNX xmlns=\"http://knx.org/xml/project/23\"><MasterData Version=\"1\"><DatapointTypes>{}{}\
              </DatapointTypes></MasterData></KNX>",
             main(1, "1-bit", bits),
             main(9, "2-byte float value", floats)
         )
         .parse()
-        .expect("the document is valid")
+        .expect("the document is valid");
+
+        vocabulary.datapoint_types().clone()
     }
 
     /// The types that `search` offers, in their order.

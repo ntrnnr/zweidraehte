@@ -14,7 +14,7 @@ use std::thread;
 use zweidraehte_ets_files::archive::{
     PackageCatalogIndex, PackageCatalogSelector, PackageDigest, PackageStore, PackageStoreError, StoredPackage,
 };
-use zweidraehte_ets_files::datapoint_types::DatapointTypes;
+use zweidraehte_ets_files::vocabulary::{DatapointTypes, FunctionType, Vocabulary};
 use zweidraehte_project::{ProductReference, ProjectDevice, ProjectDeviceId, ProjectPackageId};
 
 use super::Session;
@@ -55,7 +55,7 @@ type Labels = BTreeMap<String, ProductLabel>;
 /// One answer of a thread that reads packages.
 enum Answer {
     Labels(ProjectPackageId, core::result::Result<Labels, String>),
-    Types(DatapointTypes),
+    Vocabulary(Vocabulary),
 }
 
 struct Load {
@@ -69,8 +69,8 @@ pub(super) struct Products {
     packages: BTreeMap<ProjectPackageId, core::result::Result<Labels, String>>,
     reading: BTreeSet<ProjectPackageId>,
     answers: Vec<Receiver<Answer>>,
-    /// The newest ones read so far.
-    types: Option<DatapointTypes>,
+    /// The newest one read so far.
+    vocabulary: Option<Vocabulary>,
     /// Whether the documents named in the settings were read.
     has_read_documents: bool,
     loads: BTreeMap<ProjectDeviceId, Load>,
@@ -153,20 +153,20 @@ impl Session {
                     return;
                 }
 
-                // Master Data without types is no fault of the package.
+                // Master Data without names is no fault of the package.
                 let document = opened.ok().and_then(|package| package.master_data_xml().ok().flatten());
-                if let Some(types) = document.and_then(|xml| xml.parse().ok()) {
-                    let _ = sender.send(Answer::Types(types));
+                if let Some(vocabulary) = document.and_then(|xml| xml.parse().ok()) {
+                    let _ = sender.send(Answer::Vocabulary(vocabulary));
                 }
             }
         });
     }
 
-    /// Read the documents that the settings name for datapoint types, once
+    /// Read the documents that the settings name for their names, once
     /// and on another thread. One that cannot be read is left out: there may
     /// be others, and a project can be edited without any.
-    pub fn load_datapoint_types(&mut self) {
-        let documents = self.settings.datapoint_types.clone();
+    pub fn load_vocabulary(&mut self) {
+        let documents = self.settings.vocabulary.clone();
         if documents.is_empty() || std::mem::replace(&mut self.products.has_read_documents, true) {
             return;
         }
@@ -177,8 +177,8 @@ impl Session {
         thread::spawn(move || {
             let read = |path| fs::read_to_string(path).ok()?.parse().ok();
 
-            for types in documents.into_iter().filter_map(read) {
-                let _ = sender.send(Answer::Types(types));
+            for vocabulary in documents.into_iter().filter_map(read) {
+                let _ = sender.send(Answer::Vocabulary(vocabulary));
             }
         });
     }
@@ -186,7 +186,13 @@ impl Session {
     /// The datapoint types there are, by the newest Master Data at hand;
     /// `None` while none was read.
     pub fn datapoint_types(&self) -> Option<&DatapointTypes> {
-        self.products.types.as_ref()
+        self.products.vocabulary.as_ref().map(Vocabulary::datapoint_types)
+    }
+
+    /// The types of functions that the building can have, by the same
+    /// document. There are none while no document was read.
+    pub fn function_types(&self) -> &[FunctionType] {
+        self.products.vocabulary.as_ref().map_or(&[], Vocabulary::function_types)
     }
 
     /// What the packages say of the product of `device`; `None` while its
@@ -262,7 +268,7 @@ impl Session {
     }
 
     fn poll_answers(&mut self) -> bool {
-        let Products { packages, reading, answers, types, .. } = &mut self.products;
+        let Products { packages, reading, answers, vocabulary, .. } = &mut self.products;
         let mut has_news = false;
 
         answers.retain(|answer| {
@@ -273,9 +279,9 @@ impl Session {
                         packages.insert(package, result);
                         has_news = true;
                     }
-                    Ok(Answer::Types(found)) => {
-                        if types.as_ref().is_none_or(|known| found.is_newer_than(known)) {
-                            *types = Some(found);
+                    Ok(Answer::Vocabulary(found)) => {
+                        if vocabulary.as_ref().is_none_or(|known| found.is_newer_than(known)) {
+                            *vocabulary = Some(found);
                             has_news = true;
                         }
                     }
@@ -412,14 +418,14 @@ mod tests {
 
             path
         });
-        session.settings_mut().datapoint_types = documents.into_iter().chain([directory.path().join("none")]).collect();
+        session.settings_mut().vocabulary = documents.into_iter().chain([directory.path().join("none")]).collect();
 
-        session.load_datapoint_types();
+        session.load_vocabulary();
         wait(&mut session);
         let types = session.datapoint_types().expect("there are three documents");
         assert_eq!(types.find("1.001").expect("the type is defined").text.in_language("en-US"), "new");
 
-        session.load_datapoint_types();
+        session.load_vocabulary();
         assert!(!session.is_loading_products(), "once is enough");
     }
 

@@ -454,7 +454,7 @@ impl Workspace {
     pub fn new(mut session: Session) -> Self {
         session.settings_mut().language = Some(language().product_tag().to_owned());
         session.load_product_labels();
-        session.load_datapoint_types();
+        session.load_vocabulary();
         session.load_catalog();
 
         // A keyring can only be imported while there are no edits, so this is

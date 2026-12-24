@@ -6,6 +6,7 @@ use std::num::NonZeroU8;
 
 use zweidraehte_commissioning::has_ip_side;
 use zweidraehte_ets_files::product::{IpConfigurationMode, ProductData};
+use zweidraehte_ets_files::schema::BusAccessType;
 use zweidraehte_project::{
     AuthoredProject, IpAssignment, IpDeviceConfiguration, IpLineConfiguration, IpSecurityIntent, IpServiceSecurity,
     IpTunnellingUserBinding, Medium, ProjectDevice, ProjectDeviceId,
@@ -36,11 +37,44 @@ pub struct IpSide {
     pub is_secure: bool,
 }
 
+/// A connection that a product offers to computers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProductInterface {
+    /// The number by which a project says something about it.
+    pub number: u8,
+    pub kind: BusAccessType,
+    /// What the product calls it, if it does.
+    pub name: Option<String>,
+}
+
 impl ProductView {
     /// The KNX/IP side of the product on a line of `medium`. `None` where it
     /// has none, or where its own parameters configure it.
     pub fn ip_side(&self, medium: Medium) -> Option<IpSide> {
         ip_side(self.device.selected_product()?.product(), medium)
+    }
+
+    /// The connections that the product offers to computers.
+    pub fn bus_interfaces(&self) -> Vec<ProductInterface> {
+        let interfaces = self.device.selected_product().map(|selected| selected.product().bus_interfaces());
+
+        // A project names them by the number at the end of their identifiers.
+        let number = |index: usize, id: &str| {
+            let of_id = id.rsplit_once("_BI-").and_then(|(_, number)| number.parse().ok());
+            of_id.or_else(|| u8::try_from(index + 1).ok())
+        };
+        let interfaces = interfaces.unwrap_or_default().iter().enumerate();
+
+        interfaces
+            .filter_map(|(index, interface)| {
+                Some(ProductInterface {
+                    number: number(index, &interface.id)?,
+                    kind: interface.access_type,
+                    name: interface.text.clone(),
+                })
+            })
+            .collect()
     }
 }
 

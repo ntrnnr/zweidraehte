@@ -74,8 +74,8 @@ pub struct App {
     picker: FilePicker<Purpose>,
     import: Import,
     export: Export,
-    /// Master Data to look up datapoint types in.
-    datapoint_types: Vec<PathBuf>,
+    /// Master Data to look up names in, such as those of datapoint types.
+    vocabulary: Vec<PathBuf>,
     /// Why the last project could not be opened.
     problem: Option<String>,
     closing: Option<Closing>,
@@ -104,7 +104,7 @@ impl App {
             picker: FilePicker::default(),
             import: Import::default(),
             export: Export::default(),
-            datapoint_types: Vec::new(),
+            vocabulary: Vec::new(),
             problem: None,
             closing: None,
             interrupting: None,
@@ -112,10 +112,10 @@ impl App {
         }
     }
 
-    /// Know the datapoint types of `documents` in every project opened from
-    /// now on, besides those of its own packages.
-    pub fn look_up_types_in(&mut self, documents: Vec<PathBuf>) {
-        self.datapoint_types = documents;
+    /// Know the names in `documents`, such as those of datapoint types, in
+    /// every project opened from now on, besides those of its own packages.
+    pub fn look_up_names_in(&mut self, documents: Vec<PathBuf>) {
+        self.vocabulary = documents;
     }
 
     pub fn save(&self, storage: &mut dyn Storage) {
@@ -148,7 +148,7 @@ impl App {
         };
 
         self.recent.remember(RecentProject { devices: editor.project().devices.len(), path });
-        let settings = SessionSettings { datapoint_types: self.datapoint_types.clone(), ..SessionSettings::default() };
+        let settings = SessionSettings { vocabulary: self.vocabulary.clone(), ..SessionSettings::default() };
         self.projects.push(Workspace::new(Session::new(editor, settings)));
         self.page = Page::Project(self.projects.len() - 1);
     }

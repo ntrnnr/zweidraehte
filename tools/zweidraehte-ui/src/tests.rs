@@ -122,7 +122,7 @@ fn window_after<'a>(theme: Theme, project: Option<&Project>, prepare: impl FnOnc
     let mut app = App::new(&context, None, Language::English);
     if let Some(project) = project {
         // Only there where a test has written it.
-        app.look_up_types_in(vec![project.path.with_file_name("types.xml")]);
+        app.look_up_names_in(vec![project.path.with_file_name("types.xml")]);
         app.open(&project.path);
         assert_eq!(app.problem(), None);
     }

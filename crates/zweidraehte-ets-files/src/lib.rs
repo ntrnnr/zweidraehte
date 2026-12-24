@@ -22,11 +22,11 @@
 //! `zweidraehte-project` syntax is a separate commissioning format, not the
 //! [`project`] module's ETS `.knxproj` model.
 
-pub mod datapoint_types;
 mod element;
 pub mod installation;
 pub mod runtime;
 pub mod schema;
+pub mod vocabulary;
 pub mod xml;
 
 #[cfg(feature = "archives")]
