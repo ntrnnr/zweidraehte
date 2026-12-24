@@ -17,7 +17,8 @@ use crate::product::ProductView;
 use crate::{Error, Result};
 
 /// The renderer writes new text for a draft and reads no spans of it.
-const NO_SPAN: SourceSpan = SourceSpan { start: 0, end: 0 };
+/// For a draft, which stands nowhere yet.
+pub(crate) const NO_SPAN: SourceSpan = SourceSpan { start: 0, end: 0 };
 
 pub(super) fn draft_net(net: &Net) -> DraftNet {
     DraftNet {

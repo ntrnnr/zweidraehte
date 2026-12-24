@@ -33,6 +33,8 @@ pub struct EtsInstallation {
     /// programmed, where one was set.
     pub bcu_key: Option<u32>,
     pub backbone_key: Option<Secret>,
+    /// `Some` where it was decided whether to secure the routing.
+    pub is_routing_secured: Option<bool>,
     pub multicast_address: Option<[u8; 4]>,
     pub latency_tolerance_ms: Option<u16>,
     /// The share of the latency tolerance, from 0 to 1.
@@ -150,9 +152,9 @@ pub struct EtsModule {
     pub id: String,
     /// The module in the application program: `MD-1_M-4`.
     pub module: String,
-    /// The repetitions that made it, with the number of the round: `X-9934`
-    /// and 2.
-    pub repeats: BTreeMap<String, u32>,
+    /// For every repetition around the module, from the inside out, the
+    /// round that made this instance. The first round is 1.
+    pub rounds: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -214,6 +216,25 @@ pub struct EtsGroupAddress {
     pub key: Option<Secret>,
     pub is_central: bool,
     pub is_unfiltered: bool,
+}
+
+/// What `project.xml` says about the project as a whole.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct EtsInformation {
+    pub name: Option<String>,
+    pub comment: Option<String>,
+    pub certificates: Vec<EtsCertificate>,
+    /// As with [`EtsInstallation::not_read`].
+    pub not_read: BTreeMap<String, usize>,
+}
+
+/// The factory key of the device with a serial number, from its label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EtsCertificate {
+    pub serial: [u8; 6],
+    pub key: Secret,
 }
 
 /// Why a project document could not be read.
@@ -337,6 +358,18 @@ impl Element {
         })
     }
 
+    /// `None` where the decision is left to the tool.
+    fn take_security(&mut self, attribute: &'static str) -> Result<Option<bool>, InstallationError> {
+        let security = self.take_with(attribute, |security| match security {
+            "Auto" => Some(None),
+            "On" => Some(Some(true)),
+            "Off" => Some(Some(false)),
+            _ => None,
+        })?;
+
+        Ok(security.flatten())
+    }
+
     fn take_labels(&mut self) -> EtsLabels {
         EtsLabels {
             name: self.take("Name"),
@@ -398,6 +431,9 @@ const READ_ELEMENTS: &[&str] = &[
     "GroupRanges",
     "GroupRange",
     "GroupAddress",
+    "ProjectInformation",
+    "DeviceCertificates",
+    "DeviceCertificate",
 ];
 
 /// What follows from the rest: the arguments of a module and the tree of the
@@ -410,12 +446,16 @@ const SILENT_ELEMENTS: &[&str] = &["Arguments", "GroupObjectTree", "BusAccess", 
 /// what an import makes has no record of a load.
 const SILENT_ATTRIBUTES: &[&str] = &[
     "ApplicationProgramLoaded",
+    "ArchivedVersion",
     "ChannelId",
     "CheckSums",
+    "CodePage",
     "CommunicationPartLoaded",
     "DefaultLine",
+    "DeviceCount",
     "DeviceAuthenticationCodeHash",
     "DeviceManagementPasswordHash",
+    "Guid",
     "Id",
     "IndividualAddressLoaded",
     "InstallationId",
@@ -425,6 +465,7 @@ const SILENT_ATTRIBUTES: &[&str] = &[
     "LastDownload",
     "LastModified",
     "LastUsedAPDULength",
+    "LastUsedPuid",
     "LoadedDeviceAuthenticationCodeHash",
     "LoadedDeviceManagementPasswordHash",
     "LoadedIPRoutingBackboneKey",
@@ -434,6 +475,8 @@ const SILENT_ATTRIBUTES: &[&str] = &[
     "MediumConfigLoaded",
     "ParametersLoaded",
     "PasswordHash",
+    "ProjectStart",
+    "ProjectType",
     "Puid",
     "ReadMaxAPDULength",
     "ReadMaxRoutingAPDULength",
@@ -461,6 +504,42 @@ pub fn read_installations(source: &str) -> Result<Vec<EtsInstallation>, Installa
     Ok(installations)
 }
 
+/// Read the document that names the project (`project.xml`).
+pub fn read_information(source: &str) -> Result<EtsInformation, InstallationError> {
+    let mut document = Element::parse(source)?;
+    let mut information = EtsInformation::default();
+
+    for mut root in document.take_all("KNX") {
+        for mut element in root.take_list("Project", "ProjectInformation") {
+            let labels = element.take_labels();
+            information.name = labels.name;
+            information.comment = labels.comment;
+
+            // Group addresses always have three levels here. The two other
+            // styles are a wish that an import does not fulfil.
+            if element.attributes.get("GroupAddressStyle").is_some_and(|style| style == "ThreeLevel") {
+                element.attributes.remove("GroupAddressStyle");
+            }
+
+            for mut certificate in element.take_list("DeviceCertificates", "DeviceCertificate") {
+                let serial = certificate.take_with("SerialNumber", read_serial)?;
+                if let (Some(serial), Some(key)) = (serial, certificate.take_secret("FDSK")) {
+                    information.certificates.push(EtsCertificate { serial, key });
+                }
+                certificate.count_rest(&mut information.not_read);
+            }
+
+            element.count_rest(&mut information.not_read);
+        }
+    }
+
+    Ok(information)
+}
+
+fn read_serial(text: &str) -> Option<[u8; 6]> {
+    BASE64.decode(text).ok()?.try_into().ok()
+}
+
 fn read_installation(mut element: Element) -> Result<EtsInstallation, InstallationError> {
     let mut installation = EtsInstallation {
         name: element.take("Name").unwrap_or_default(),
@@ -471,6 +550,7 @@ fn read_installation(mut element: Element) -> Result<EtsInstallation, Installati
             .map(|key| key as u32)
             .filter(|key| *key != u32::MAX),
         backbone_key: element.take_secret("IPRoutingBackboneKey"),
+        is_routing_secured: element.take_security("IPRoutingBackboneSecurity")?,
         multicast_address: element.take_ipv4("IPRoutingMulticastAddress")?,
         latency_tolerance_ms: element.take_number("IPRoutingLatencyTolerance")?,
         sync_latency_fraction: element.take_number("IPSyncLatencyFraction")?,
@@ -566,7 +646,7 @@ fn read_device(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> 
         address: element.take_number("Address")?,
         product: element.take("ProductRefId").unwrap_or_default(),
         hardware2program: element.take("Hardware2ProgramRefId").unwrap_or_default(),
-        serial: element.take_with("SerialNumber", |serial| BASE64.decode(serial).ok()?.try_into().ok())?,
+        serial: element.take_with("SerialNumber", read_serial)?,
         is_rf_retransmitter: element.take_switch("IsRFRetransmitter")?.unwrap_or(false),
         ..EtsDevice::default()
     };
@@ -584,7 +664,7 @@ fn read_device(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> 
         device.modules.push(EtsModule {
             id: module.take("Id").unwrap_or_default(),
             module: module.take("RefId").unwrap_or_default(),
-            repeats: module.take_with("RepeatIndex", read_repeats)?.unwrap_or_default(),
+            rounds: module.take_with("RepeatIndex", read_rounds)?.unwrap_or_default(),
         });
         module.count_rest(not_read);
     }
@@ -703,14 +783,7 @@ fn read_range(
             labels: address.take_labels(),
             // Some versions list several, the preferred one first.
             data_type: address.take("DatapointType").and_then(|types| Some(types.split(' ').next()?.to_owned())),
-            is_secured: address
-                .take_with("Security", |security| match security {
-                    "Auto" => Some(None),
-                    "On" => Some(Some(true)),
-                    "Off" => Some(Some(false)),
-                    _ => None,
-                })?
-                .flatten(),
+            is_secured: address.take_security("Security")?,
             key: address.take_secret("Key"),
             is_central: address.take_switch("Central")?.unwrap_or(false),
             is_unfiltered: address.take_switch("Unfiltered")?.unwrap_or(false),
@@ -731,16 +804,20 @@ fn local_id(id: &str) -> &str {
     }
 }
 
-/// `9934x2 9935x1`: the second round of repetition `X-9934` in the first one
-/// of `X-9935`.
-fn read_repeats(text: &str) -> Option<BTreeMap<String, u32>> {
-    text.split_ascii_whitespace()
-        .map(|repeat| {
-            let (id, round) = repeat.split_once('x')?;
+/// The rounds in `9934x2 9935x1`, which is `[2]`.
+///
+/// There is an entry for each repetition around a module and one more, which is
+/// always in its first round: the program as a whole. A module that nothing
+/// repeats has that one alone. The number ahead of the `x` counts elements of
+/// the program and is no identifier.
+// TODO: no project known here has a repetition in another one. That their
+// entries go from the inside out follows from the program being the last.
+fn read_rounds(text: &str) -> Option<Vec<u32>> {
+    let mut rounds: Vec<u32> =
+        text.split_ascii_whitespace().map(|repeat| repeat.split_once('x')?.1.parse().ok()).collect::<Option<_>>()?;
+    rounds.pop();
 
-            Some((format!("X-{id}"), round.parse().ok()?))
-        })
-        .collect()
+    Some(rounds)
 }
 
 /// The text of a comment, which is RTF where it was typed with formatting.
@@ -893,7 +970,7 @@ mod tests {
         assert_eq!(device.parameters[0].value, "");
         assert_eq!(device.objects[0].links, ["GA-2", "GA-1"]);
         assert_eq!((device.objects[0].read, device.objects[0].priority.as_deref()), (Some(false), Some("Alert")));
-        assert_eq!(device.modules[0].repeats, BTreeMap::from([("X-9934".into(), 2), ("X-9935".into(), 1)]));
+        assert_eq!(device.modules[0].rounds, [2]);
         assert_eq!(device.additional_addresses, [101]);
         assert!(!device.ip.as_ref().expect("it is read").is_fixed);
         assert_eq!(device.tool_key.as_ref().and_then(Secret::key16).map(|key| key[15]), Some(15));
@@ -927,6 +1004,23 @@ mod tests {
         assert_eq!(installation.unassigned[0].id, "DI-2");
         assert_eq!(installation.spaces[0].kind, "Building");
         assert_eq!(installation.not_read, BTreeMap::new());
+    }
+
+    #[test]
+    fn the_project_has_a_name_and_the_certificates_of_its_devices() {
+        let information = read_information(
+            r#"<KNX><Project Id="P-0001"><ProjectInformation Name="House" GroupAddressStyle="Free" Guid="0">
+  <DeviceCertificates><DeviceCertificate SerialNumber="APoAAAAB" FDSK="AAECAwQFBgcICQoLDA0ODw==" /></DeviceCertificates>
+  <ProjectTraces><ProjectTrace Comment="Moved in" /></ProjectTraces>
+</ProjectInformation></Project></KNX>"#,
+        )
+        .expect("the document can be read");
+
+        assert_eq!(information.name.as_deref(), Some("House"));
+        assert_eq!(information.certificates[0].serial, [0, 0xfa, 0, 0, 0, 1]);
+        assert_eq!(information.certificates[0].key.key16().map(|key| key[15]), Some(15));
+        let not_read = [("ProjectInformation/GroupAddressStyle".to_owned(), 1), ("ProjectTraces".to_owned(), 1)];
+        assert_eq!(information.not_read, BTreeMap::from(not_read));
     }
 
     #[test]

@@ -1,0 +1,308 @@
+//! An import of a file that is made here: a push button with a page for each
+//! of its channels, and a KNX/IP interface, both of them secured.
+
+use std::io::{Cursor, Write as _};
+use std::path::PathBuf;
+
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+use zweidraehte_project::{KeyId, KeyKind, KeyScope, ParamValue, ProjectDevice};
+
+use super::*;
+use crate::ProjectEditor;
+
+const HEAD: &str = r#"<KNX CreatedBy="zweidraehte" ToolVersion="1" xmlns="http://knx.org/xml/project/23">"#;
+
+/// The document that has `content` for the manufacturer.
+fn manufacturer(content: &str) -> String {
+    format!(r#"{HEAD}<ManufacturerData><Manufacturer RefId="M-00FA">{content}</Manufacturer></ManufacturerData></KNX>"#)
+}
+
+/// The object of a page is there while the level of the page is not 0.
+fn button_program() -> String {
+    manufacturer(
+        r##"<ApplicationPrograms><ApplicationProgram Id="M-00FA_A-1" ApplicationNumber="1" ApplicationVersion="1" ProgramType="ApplicationProgram" MaskVersion="MV-07B0" Name="Push button" LoadProcedureStyle="ProductProcedure" PeiType="0" DefaultLanguage="en-US" DynamicTableManagement="false" Linkable="false" IsSecureEnabled="true">
+  <Static>
+    <Code/>
+    <ParameterTypes>
+      <ParameterType Id="M-00FA_A-1_PT-N8" Name="N8"><TypeNumber SizeInBit="8" Type="unsignedInt" minInclusive="0" maxInclusive="10"/></ParameterType>
+      <ParameterType Id="M-00FA_A-1_PT-TEXT" Name="Text"><TypeText SizeInBit="32"/></ParameterType>
+      <ParameterType Id="M-00FA_A-1_PT-RGB" Name="RGB"><TypeColor Space="RGB"/></ParameterType>
+    </ParameterTypes>
+    <Parameters>
+      <Parameter Id="M-00FA_A-1_P-1" Name="Pages" ParameterType="M-00FA_A-1_PT-N8" Text="Pages" Value="1"/>
+      <Parameter Id="M-00FA_A-1_P-2" Name="Label" ParameterType="M-00FA_A-1_PT-TEXT" Text="Label" Value=""/>
+      <Parameter Id="M-00FA_A-1_P-3" Name="Light" ParameterType="M-00FA_A-1_PT-RGB" Text="Light" Value="#000000"/>
+    </Parameters>
+    <ParameterRefs>
+      <ParameterRef Id="M-00FA_A-1_P-1_R-1" RefId="M-00FA_A-1_P-1"/>
+      <ParameterRef Id="M-00FA_A-1_P-2_R-2" RefId="M-00FA_A-1_P-2"/>
+      <ParameterRef Id="M-00FA_A-1_P-3_R-3" RefId="M-00FA_A-1_P-3"/>
+    </ParameterRefs>
+    <Allocators><Allocator Id="M-00FA_A-1_L-1" Name="Objects" Start="10" maxInclusive="99"/></Allocators>
+  </Static>
+  <ModuleDefs><ModuleDef Id="M-00FA_A-1_MD-1" Name="Page">
+    <Arguments><Argument Id="M-00FA_A-1_MD-1_A-1" Name="Base" Allocates="1"/></Arguments>
+    <Static>
+      <Parameters><Parameter Id="M-00FA_A-1_MD-1_P-1" Name="Level" ParameterType="M-00FA_A-1_PT-N8" Text="Level" Value="0"/></Parameters>
+      <ParameterRefs><ParameterRef Id="M-00FA_A-1_MD-1_P-1_R-1" RefId="M-00FA_A-1_MD-1_P-1"/></ParameterRefs>
+      <ComObjects><ComObject Id="M-00FA_A-1_MD-1_O-1" Name="Switch" Text="Switch" Number="0" FunctionText="Switch" ObjectSize="1 Bit" ReadFlag="Disabled" WriteFlag="Enabled" CommunicationFlag="Enabled" TransmitFlag="Enabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled" BaseNumber="M-00FA_A-1_MD-1_A-1"/></ComObjects>
+      <ComObjectRefs><ComObjectRef Id="M-00FA_A-1_MD-1_O-1_R-1" RefId="M-00FA_A-1_MD-1_O-1" DatapointType="DPST-1-1"/></ComObjectRefs>
+    </Static>
+    <Dynamic><ParameterBlock Id="M-00FA_A-1_MD-1_PB-1" Text="Page">
+      <ParameterRefRef RefId="M-00FA_A-1_MD-1_P-1_R-1"/>
+      <choose ParamRefId="M-00FA_A-1_MD-1_P-1_R-1"><when test="&gt;0"><ComObjectRefRef RefId="M-00FA_A-1_MD-1_O-1_R-1"/></when></choose>
+    </ParameterBlock></Dynamic>
+  </ModuleDef></ModuleDefs>
+  <Dynamic><ChannelIndependentBlock><ParameterBlock Id="M-00FA_A-1_PB-1" Text="General">
+    <ParameterRefRef RefId="M-00FA_A-1_P-1_R-1"/>
+    <ParameterRefRef RefId="M-00FA_A-1_P-2_R-2"/>
+    <ParameterRefRef RefId="M-00FA_A-1_P-3_R-3"/>
+    <Repeat Id="M-00FA_A-1_X-1" Name="" ParameterRefId="M-00FA_A-1_P-1_R-1">
+      <Module Id="M-00FA_A-1_MD-1_M-1" RefId="M-00FA_A-1_MD-1"><NumericArg RefId="M-00FA_A-1_MD-1_A-1" AllocatorRefId="M-00FA_A-1_L-1"/></Module>
+    </Repeat>
+  </ParameterBlock></ChannelIndependentBlock></Dynamic>
+</ApplicationProgram></ApplicationPrograms>"##,
+    )
+}
+
+fn interface_program() -> String {
+    manufacturer(
+        r#"<ApplicationPrograms><ApplicationProgram Id="M-00FA_A-2" ApplicationNumber="2" ApplicationVersion="1" ProgramType="ApplicationProgram" MaskVersion="MV-57B0" Name="Interface" LoadProcedureStyle="ProductProcedure" PeiType="0" DefaultLanguage="en-US" DynamicTableManagement="false" Linkable="false" IPConfig="Tool" AdditionalAddressesCount="2" IsSecureEnabled="true" MaxUserEntries="3" MaxTunnelingUserEntries="2"><Static><Code/></Static></ApplicationProgram></ApplicationPrograms>"#,
+    )
+}
+
+fn hardware() -> String {
+    let hardware = |number: u8, medium: &str, is_ip: bool| {
+        format!(
+            r#"<Hardware Id="M-00FA_H-{number}" Name="Hardware" SerialNumber="{number}" VersionNumber="1" HasIndividualAddress="true" HasApplicationProgram="true" IsIPEnabled="{is_ip}"><Products><Product Id="M-00FA_H-{number}_P-1" Text="Product {number}" OrderNumber="{number}" IsRailMounted="false" DefaultLanguage="en-US"/></Products><Hardware2Programs><Hardware2Program Id="M-00FA_H-{number}_HP-1" MediumTypes="{medium}"><ApplicationProgramRef RefId="M-00FA_A-{number}"/></Hardware2Program></Hardware2Programs></Hardware>"#
+        )
+    };
+
+    manufacturer(&format!("<Hardware>{}{}</Hardware>", hardware(1, "MT-0", false), hardware(2, "MT-5", true)))
+}
+
+const INFORMATION: &str = r#"<Project Id="P-0001"><ProjectInformation Name="House" Comment="By the lake"><DeviceCertificates>
+  <DeviceCertificate SerialNumber="APoAAAAB" FDSK="AAECAwQFBgcICQoLDA0ODw=="/>
+  <DeviceCertificate SerialNumber="APoAAAAJ" FDSK="AAECAwQFBgcICQoLDA0ODw=="/>
+</DeviceCertificates></ProjectInformation></Project>"#;
+
+const TOPOLOGY: &str = r#"<Area Address="1" Name="Ground">
+  <Line Address="0" Name="Backbone"><Segment Number="0" MediumTypeRefId="MT-5">
+    <DeviceInstance Id="P-0001-0_DI-3" Address="1" Name="Interface" ProductRefId="M-00FA_H-2_P-1" Hardware2ProgramRefId="M-00FA_H-2_HP-1" SerialNumber="APoAAAAC">
+      <AdditionalAddresses><Address Address="2"/><Address Address="3"/><Address Address="4"/></AdditionalAddresses>
+      <IPConfig Assign="Fixed" IPAddress="192.0.2.7" SubnetMask="255.255.255.0" DefaultGateway="192.0.2.1"/>
+      <Security ToolKey="AAECAwQFBgcICQoLDA0ODw==" DeviceAuthenticationCode="authentic" DeviceManagementPassword="managing"/>
+      <BusInterfaces><BusInterface RefId="a" Password="tunnel one"/><BusInterface RefId="b" Password="tunnel two"/></BusInterfaces>
+    </DeviceInstance>
+    <DeviceInstance Id="P-0001-0_DI-8" Address="9" Name="Open interface" ProductRefId="M-00FA_H-2_P-1" Hardware2ProgramRefId="M-00FA_H-2_HP-1">
+      <Security DeviceAuthenticationCode="unused" DeviceManagementPassword="unused"/>
+    </DeviceInstance>
+  </Segment></Line>
+  <Line Address="1" Name="Living">
+    <Segment Number="0" MediumTypeRefId="MT-0">
+      <DeviceInstance Id="P-0001-0_DI-1" Address="10" Name="Küchentaster" ProductRefId="M-00FA_H-1_P-1" Hardware2ProgramRefId="M-00FA_H-1_HP-1" SerialNumber="APoAAAAB">
+        <ParameterInstanceRefs>
+          <ParameterInstanceRef RefId="M-00FA_A-1_MD-1_M-1_MI-2_P-1_R-1" Value="5"/>
+          <ParameterInstanceRef RefId="M-00FA_A-1_MD-1_M-1_MI-1_P-1_R-1" Value="0"/>
+          <ParameterInstanceRef RefId="M-00FA_A-1_P-1_R-1" Value="2"/>
+          <ParameterInstanceRef RefId="M-00FA_A-1_P-2_R-2" Value="Küüü"/>
+          <ParameterInstanceRef RefId="M-00FA_A-1_P-3_R-3" Value="0B0E0F"/>
+          <ParameterInstanceRef RefId="M-00FA_A-1_P-9_R-9" Value="1"/>
+        </ParameterInstanceRefs>
+        <ComObjectInstanceRefs>
+          <ComObjectInstanceRef RefId="MD-1_M-1_MI-2_O-1_R-1" Links="GA-2 GA-1 GA-2" ReadFlag="Enabled"/>
+          <ComObjectInstanceRef RefId="MD-1_M-1_MI-1_O-1_R-1" Links="GA-1"/>
+        </ComObjectInstanceRefs>
+        <ModuleInstances>
+          <ModuleInstance Id="MD-1_M-1_MI-1" RefId="MD-1_M-1" RepeatIndex="70x1 71x1"/>
+          <ModuleInstance Id="MD-1_M-1_MI-2" RefId="MD-1_M-1" RepeatIndex="70x2 71x1"/>
+        </ModuleInstances>
+        <Security ToolKey="AAECAwQFBgcICQoLDA0ODw=="/>
+      </DeviceInstance>
+      <DeviceInstance Id="P-0001-0_DI-2" Name="Küchentaster" ProductRefId="M-00FA_H-1_P-1" Hardware2ProgramRefId="M-00FA_H-1_HP-1"/>
+      <DeviceInstance Id="P-0001-0_DI-4" Address="12" Name="Stranger" ProductRefId="M-00FA_H-9_P-1" Hardware2ProgramRefId="M-00FA_H-9_HP-1"/>
+    </Segment>
+    <Segment Number="1" MediumTypeRefId="MT-0">
+      <DeviceInstance Id="P-0001-0_DI-5" Address="1" Name="Landing" ProductRefId="M-00FA_H-1_P-1" Hardware2ProgramRefId="M-00FA_H-1_HP-1"/>
+    </Segment>
+  </Line>
+</Area><UnassignedDevices><DeviceInstance Id="P-0001-0_DI-6" Name="Spare"/></UnassignedDevices>"#;
+
+const BUILDING: &str = r#"<Space Type="Building" Name="House"><Space Type="BuildingPart" Name="Annex"><Space Type="Room" Name="Kitchen"><DeviceInstanceRef RefId="P-0001-0_DI-1"/></Space></Space></Space>"#;
+
+const GROUPS: &str = r#"<GroupRange RangeStart="1" RangeEnd="2047" Name="Lights"><GroupRange RangeStart="1" RangeEnd="255" Name="Switching" Unfiltered="true">
+  <GroupAddress Id="P-0001-0_GA-1" Address="1" Name="Kitchen" DatapointType="DPST-1-1" Key="AAECAwQFBgcICQoLDA0ODw=="/>
+  <GroupAddress Id="P-0001-0_GA-2" Address="2" Name="Kitchen" DatapointType="DPT-1" Security="Off"/>
+</GroupRange><GroupRange RangeStart="300" RangeEnd="310" Name="Odd"/></GroupRange>"#;
+
+/// The file, in a directory of its own.
+fn file() -> (tempfile::TempDir, PathBuf) {
+    let installation = format!(
+        r#"<Project Id="P-0001"><Installations>
+          <Installation Name="" BCUKey="305419896" IPRoutingMulticastAddress="224.0.23.12" IPRoutingBackboneKey="AAECAwQFBgcICQoLDA0ODw==" IPRoutingLatencyTolerance="1000">
+            <Topology>{TOPOLOGY}</Topology><Locations>{BUILDING}</Locations>
+            <GroupAddresses><GroupRanges>{GROUPS}</GroupRanges></GroupAddresses>
+          </Installation>
+          <Installation InstallationId="1" Name="Garage"/>
+        </Installations></Project>"#
+    );
+    let files = [
+        ("P-0001/project.xml", format!("{HEAD}{INFORMATION}</KNX>")),
+        ("P-0001/0.xml", format!("{HEAD}{installation}</KNX>")),
+        ("M-00FA/Hardware.xml", hardware()),
+        ("M-00FA/M-00FA_A-1.xml", button_program()),
+        ("M-00FA/M-00FA_A-2.xml", interface_program()),
+    ];
+
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for (path, contents) in files {
+        writer.start_file(path, SimpleFileOptions::default()).expect("entry starts");
+        writer.write_all(contents.as_bytes()).expect("entry writes");
+    }
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("house.knxproj");
+    std::fs::write(&path, writer.finish().expect("archive finishes").into_inner()).expect("file is written");
+
+    (directory, path)
+}
+
+fn spelled(store: &ProjectStore, scope: KeyScope, kind: KeyKind) -> Option<String> {
+    let keys = store.keys().expect("the project has keys");
+    let found = keys.spelled([&KeyId { scope, kind }]).expect("the keys can be read").remove(0)?;
+
+    Some(String::from_utf8(found.text.as_slice().to_vec()).expect("a key is text"))
+}
+
+#[test]
+fn a_file_becomes_a_project_and_the_rest_is_reported() {
+    let (directory, file) = file();
+    let target = directory.path().join("imported").join("project.knx");
+    std::fs::create_dir(target.parent().expect("it is in a directory")).expect("directory is made");
+
+    let report = import_ets_project(&file, None, None, &target).expect("the file can be imported");
+    assert_eq!((report.devices, report.nets, report.spaces, report.links), (5, 2, 3, 2));
+
+    let editor = ProjectEditor::open(target.clone()).expect("the project opens");
+    let project = editor.project();
+    let device = |id: &str| -> &ProjectDevice {
+        let id = ProjectDeviceId::new(id).expect("literal is an identifier");
+        project.devices.get(&id).unwrap_or_else(|| panic!("no {id} in {}", project.source()))
+    };
+    let button = device("kuechentaster");
+
+    // The second page is the one with the value and the links, whatever order
+    // the file has them in. The first keeps its default, and its object is
+    // hidden.
+    let parameters: Vec<_> = button
+        .parameters
+        .iter()
+        .map(|parameter| (parameter.id.rsplit("M-00FA_A-1_").next().unwrap_or_default(), parameter.value.clone()))
+        .collect();
+    let text = |text: &str| ParamValue::Text(text.into());
+    assert_eq!(parameters.len(), 4, "{parameters:?}");
+    for expected in [("P-1_R-1", ParamValue::Integer(2)), ("P-2_R-2", text("Küüü")), ("P-3_R-3", text("#0B0E0F"))] {
+        assert!(parameters.contains(&expected), "{expected:?} in {parameters:?}");
+    }
+    let paged = button.parameters.iter().find(|parameter| parameter.id.contains("::")).expect("a page has a value");
+    assert!(paged.id.contains("[0000000002]::"), "{}", paged.id);
+    assert_eq!(paged.value, ParamValue::Integer(5));
+
+    let (number, object) = button.objects.first_key_value().expect("an object is linked");
+    assert_eq!((button.objects.len(), *number, object.flags.read), (1, 11, Some(true)));
+    let nets: Vec<_> = object.memberships.iter().map(|membership| membership.net.as_str()).collect();
+    assert_eq!(nets, ["kitchen_2", "kitchen"], "the sending one is first");
+
+    assert_eq!(button.location.as_ref().map(|space| space.as_str()), Some("kitchen"));
+    assert_eq!(device("kuechentaster_2").address, IndividualAddress::new(1, 1, 2), "1.1.1 is taken further down");
+    assert_eq!(device("landing").address, IndividualAddress::new(1, 1, 1));
+
+    let interface = device("interface").ip.as_ref().expect("it is set up");
+    assert_eq!(interface.assignment, IpAssignment::Fixed {
+        address: [192, 0, 2, 7],
+        subnet_mask: [255, 255, 255, 0],
+        default_gateway: [192, 0, 2, 1],
+    });
+    let security = interface.security.as_ref().expect("the product is secured");
+    assert_eq!(
+        (security.routing, security.device_management, security.tunnelling),
+        (IpServiceSecurity::Plain, IpServiceSecurity::Secure, IpServiceSecurity::Secure),
+        "the other interface could not follow secured routing"
+    );
+
+    let open = device("open_interface").ip.as_ref().expect("it is set up");
+    assert_eq!(open.security, None, "settings of any kind take a key");
+
+    let mut notes: Vec<_> = report.notes.iter().map(ToString::to_string).collect();
+    notes.sort();
+    assert_eq!(notes, [
+        "0/0/2: the data type DPT-1 is not taken over",
+        "Spare: not taken over, it is on no line",
+        "Stranger: not taken over: the file does not have its product M-00FA_H-9_P-1",
+        // One address of the object is secured and the other is not. That is
+        // as it was in the file, and has to be seen to.
+        "device `kuechentaster`, object 11 belongs to nets with incompatible security policies; PID 61 is per object",
+        "interface: does not take the additional addresses 1.0.4",
+        "kuechentaster: parameter M-00FA_A-1_P-9_R-9 is not \"1\": the product does not have it",
+        "kuechentaster: the hidden object MD-1_M-1_MI-1_O-1_R-1 is not linked with 0/0/1",
+        "kuechentaster_2: had no address of its own and has 1.1.2 now",
+        "open_interface: the KNX/IP passwords are not taken over, it is not commissioned securely",
+        "segment 1.1/1 has no segment coupler; its devices are on the main segment now",
+        "the installation \"Garage\" is not taken over",
+        "the range \"Odd\" from 0/1/44 to 0/1/54 is neither a main nor a middle group",
+    ]);
+}
+
+#[test]
+fn the_keys_and_passwords_come_along() {
+    let (directory, file) = file();
+    let target = directory.path().join("project.knx");
+    import_ets_project(&file, None, None, &target).expect("the file can be imported");
+
+    let store = ProjectStore::open(&target).expect("the project opens");
+    let key = "000102030405060708090A0B0C0D0E0F";
+    let device = |id: &str| KeyScope::Device(id.into());
+    let interface = || KeyScope::IpInterface("interface".into());
+    let user = |id: u8| KeyScope::IpUser {
+        interface: "interface".into(),
+        user_id: id.try_into().expect("literal is not zero"),
+    };
+
+    assert_eq!(spelled(&store, device("kuechentaster"), KeyKind::ToolKey).as_deref(), Some(key));
+    assert_eq!(spelled(&store, device("interface"), KeyKind::ToolKey).as_deref(), Some(key));
+    assert_eq!(spelled(&store, KeyScope::Group("kitchen".into()), KeyKind::GroupKey).as_deref(), Some(key));
+    assert_eq!(spelled(&store, KeyScope::Group("kitchen_2".into()), KeyKind::GroupKey), None);
+    assert_eq!(spelled(&store, interface(), KeyKind::DeviceAuthenticationCode).as_deref(), Some("authentic"));
+    assert_eq!(spelled(&store, user(1), KeyKind::IpPasswordHash).as_deref(), Some("managing"));
+    assert_eq!(spelled(&store, user(2), KeyKind::IpPasswordHash).as_deref(), Some("tunnel one"));
+    assert_eq!(spelled(&store, user(3), KeyKind::IpPasswordHash).as_deref(), Some("tunnel two"));
+
+    // One certificate is of a device in the project, and the other waits for
+    // its device.
+    let certificates = store.keys().expect("the project has keys").certificates().expect("they can be read");
+    let certificates: Vec<_> = certificates.into_iter().map(|stored| (stored.scope, stored.serial)).collect();
+    let spare = [0, 0xfa, 0, 0, 0, 9];
+    assert_eq!(certificates, [
+        (device("kuechentaster"), Some([0, 0xfa, 0, 0, 0, 1])),
+        (KeyScope::SerialNumber(spare), Some(spare))
+    ]);
+}
+
+#[test]
+fn an_import_takes_the_place_of_nothing() {
+    let (directory, file) = file();
+    let target = directory.path().join("project.knx");
+
+    let missing = import_ets_project(&file, None, Some(7), &target);
+    assert!(matches!(missing, Err(Error::NoInstallation(Some(7)))), "{missing:?}");
+    assert!(!target.exists());
+
+    let garage = import_ets_project(&file, None, Some(1), &target).expect("the other installation is empty");
+    assert_eq!((garage.devices, garage.nets), (0, 0));
+
+    let before = std::fs::read(&target).expect("the project is there");
+    let again = import_ets_project(&file, None, None, &target);
+    assert!(matches!(&again, Err(Error::ProjectExists(path)) if *path == target), "{again:?}");
+    assert_eq!(std::fs::read(&target).expect("the project is there"), before);
+}

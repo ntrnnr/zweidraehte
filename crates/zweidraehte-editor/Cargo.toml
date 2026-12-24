@@ -25,3 +25,4 @@ zweidraehte-proto = { version = "0.1.0", path = "../zweidraehte-proto" }
 
 [dev-dependencies]
 tempfile = "=3.25.0"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }

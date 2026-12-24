@@ -1437,7 +1437,9 @@ fn serial_digits(serial: &[u8; 6]) -> String {
     serial.iter().map(|byte| format!("{byte:02X}")).collect()
 }
 
-fn encode_fdsk_label(serial: [u8; 6], key: [u8; 16]) -> String {
+/// The certificate of the device with `serial` and the factory key `key`, as
+/// its label spells it. [`parse_fdsk`] reads it.
+pub fn encode_fdsk_label(serial: [u8; 6], key: [u8; 16]) -> String {
     String::from_utf8(fdsk_string(&serial, &key).to_vec()).expect("FDSK labels are ASCII")
 }
 

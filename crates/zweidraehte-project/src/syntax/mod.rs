@@ -139,7 +139,13 @@ impl AuthoredProject {
     /// Source-only parses have no filesystem authority, so this deliberately
     /// returns `None` instead of guessing the process working directory.
     pub fn package_store_directory(&self) -> Option<PathBuf> {
-        Some(self.project_directory()?.join(".zweidraehte").join("packages"))
+        Some(Self::package_store_beside(self.project_path()?))
+    }
+
+    /// The package store of the project at `project_path`, which need not be
+    /// there yet.
+    pub fn package_store_beside(project_path: &std::path::Path) -> PathBuf {
+        project_path.with_file_name(".zweidraehte").join("packages")
     }
 
     /// Return the unique authored line at an individual-address prefix.

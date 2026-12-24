@@ -25,6 +25,7 @@ use zweidraehte_commissioning::report::{comparison_lines, info_lines, read_lines
 use zweidraehte_download::{
     AddressSpace, DownloadOptions, LoadError, LoadStage, PROGRAMMING_MODE_WAIT, ProgrammingModeWait,
 };
+use zweidraehte_editor::ets_import::import_ets_project;
 use zweidraehte_ets_files::archive::{
     PackageCatalogLeaf, PackageCatalogOnlyReason, PackageInstantiation, PackageInstantiationBlock, PackageStore,
     StoredPackage,
@@ -128,6 +129,18 @@ enum Command {
     },
     /// Create an empty project and its matching key/sequence state
     Init,
+    /// Make the project from a `.knxproj` of ETS, with its products, its keys
+    /// and its passwords. What the project cannot hold is listed
+    ImportEts {
+        /// The project file of ETS
+        file: PathBuf,
+        /// File with the password of a protected project on its first line
+        #[arg(long, value_name = "FILE")]
+        password_file: Option<PathBuf>,
+        /// The number of the installation, in a file with several
+        #[arg(long, value_name = "NUMBER")]
+        installation: Option<u8>,
+    },
     /// Index and retain a project-local `.knxprod` without adding a device
     ImportProduct {
         /// Complete ETS product package
@@ -522,6 +535,9 @@ async fn main() -> Result<()> {
             return run_interface_address(&args.target, &args.security, *address).await;
         }
         Command::Init => return run_init(&args.project),
+        Command::ImportEts { file, password_file, installation } => {
+            return run_import_ets(&args.project, file, password_file.as_deref(), *installation);
+        }
         Command::ImportProduct { product } => return run_import_product(&args.project, product),
         Command::Add { device, product, address, serial, fdsk, max_apdu, data_secure, topology, catalog_item } => {
             return run_add(
@@ -547,6 +563,7 @@ async fn main() -> Result<()> {
         Command::Interfaces { .. }
         | Command::InterfaceAddress { .. }
         | Command::Init
+        | Command::ImportEts { .. }
         | Command::ImportProduct { .. }
         | Command::Add { .. } => {
             unreachable!("commands that need no open project return before one is opened")
@@ -778,6 +795,28 @@ fn run_init(project_path: &Path) -> Result<()> {
         _ => bail!("project keys/state are only partially initialized; use recover-state rather than init"),
     }
     println!("initialized project: {}", project_path.display());
+    Ok(())
+}
+
+fn run_import_ets(project: &Path, file: &Path, password_file: Option<&Path>, installation: Option<u8>) -> Result<()> {
+    let password = password_file
+        .map(|path| {
+            std::fs::read_to_string(path).with_context(|| format!("while attempting to read {}", path.display()))
+        })
+        .transpose()?;
+    let password = password.as_deref().and_then(|text| text.lines().next());
+
+    let report = import_ets_project(file, password, installation, project)
+        .with_context(|| format!("while attempting to import {}", file.display()))?;
+
+    println!(
+        "imported {:?}: {} devices, {} group addresses, {} links, {} spaces",
+        report.name, report.devices, report.nets, report.links, report.spaces
+    );
+    for note in &report.notes {
+        println!("  {note}");
+    }
+
     Ok(())
 }
 

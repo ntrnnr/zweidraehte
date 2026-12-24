@@ -33,6 +33,7 @@ mod status;
 mod tests;
 
 use history::History;
+pub(crate) use render::NO_SPAN;
 pub(crate) use render::draft_device;
 pub use status::{StatusInputs, StatusPoll};
 

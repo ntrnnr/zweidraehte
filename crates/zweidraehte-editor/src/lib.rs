@@ -13,6 +13,7 @@
 pub mod catalog;
 pub mod document;
 mod error;
+pub mod ets_import;
 #[cfg(test)]
 mod fixture;
 pub mod identifier;

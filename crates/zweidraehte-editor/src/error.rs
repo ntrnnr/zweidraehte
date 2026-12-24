@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 use zweidraehte_client::cli::SecurityArgsError;
 use zweidraehte_ets_files::MasterDataError;
-use zweidraehte_ets_files::archive::PackageStoreError;
+use zweidraehte_ets_files::archive::{EtsProjectError, PackageStoreError};
 use zweidraehte_ets_files::keyring::KnxKeysError;
 use zweidraehte_ets_files::product::ProductError;
 use zweidraehte_ets_files::runtime::baggage::BaggageError;
@@ -84,6 +84,22 @@ pub enum Error {
 
     #[error("the project source has no filesystem path for its package store")]
     NoPackageStore,
+
+    #[error("the file does not have its product {0}")]
+    ProductNotInFile(String),
+
+    #[error("line {0}.{1} has no free address left")]
+    LineFull(u8, u8),
+
+    #[error(transparent)]
+    EtsProject(#[from] EtsProjectError),
+
+    #[error("the file holds no installation{}", .0.map(|number| format!(" with the number {number}")).unwrap_or_default())]
+    NoInstallation(Option<u8>),
+
+    /// An import makes a new project, and does not add to one.
+    #[error("there is a project at {} already", .0.display())]
+    ProjectExists(PathBuf),
 
     #[error(transparent)]
     Render(#[from] RenderError),

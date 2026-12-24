@@ -7,7 +7,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use sha2::Sha256;
 use zip::result::ZipError;
 
-use crate::installation::{EtsInstallation, InstallationError, read_installations};
+use crate::installation::{
+    EtsCertificate, EtsInformation, EtsInstallation, InstallationError, read_information, read_installations,
+};
 use crate::schema::{CatalogKnx, HardwareKnx, Knx, ProjectKnx};
 use crate::xml;
 
@@ -27,6 +29,11 @@ pub struct EtsProject {
     pub name: String,
     /// The number in its identifier `P-0193`, which is hexadecimal.
     pub number: u16,
+    pub comment: Option<String>,
+    pub certificates: Vec<EtsCertificate>,
+    /// What was not read of the document that names the project, as with
+    /// [`EtsInstallation::not_read`].
+    pub not_read: BTreeMap<String, usize>,
     pub installations: Vec<EtsInstallation>,
 }
 
@@ -63,7 +70,10 @@ impl KnxprojArchive {
         let id = self.project_id()?;
         let files = self.project_files(&id, password)?;
 
-        let name = files.get("project.xml").map(|bytes| project_name(&id, bytes)).transpose()?.flatten();
+        let information = match files.get("project.xml") {
+            Some(bytes) => read_document(format!("{id}/project.xml"), bytes, read_information)?,
+            None => EtsInformation::default(),
+        };
         let mut installations = Vec::new();
         for (file, bytes) in &files {
             let is_installation =
@@ -72,15 +82,14 @@ impl KnxprojArchive {
                 continue;
             }
 
-            let path = format!("{id}/{file}");
-            let source =
-                std::str::from_utf8(bytes).map_err(|source| ArchiveError::Utf8 { path: path.clone(), source })?;
-            let read = read_installations(source).map_err(|source| EtsProjectError::Document { path, source })?;
-            installations.extend(read);
+            installations.extend(read_document(format!("{id}/{file}"), bytes, read_installations)?);
         }
 
         Ok(EtsProject {
-            name: name.unwrap_or_else(|| id.clone()),
+            name: information.name.unwrap_or_else(|| id.clone()),
+            comment: information.comment,
+            certificates: information.certificates,
+            not_read: information.not_read,
             number: id.strip_prefix("P-").and_then(|number| u16::from_str_radix(number, 16).ok()).unwrap_or(0),
             installations,
         })
@@ -300,31 +309,15 @@ impl KnxprojArchive {
     }
 }
 
-/// `Project/ProjectInformation/@Name`. Read apart from
-/// [`ProjectKnx`], which has attributes that older files lack.
-fn project_name(id: &str, document: &[u8]) -> Result<Option<String>, ArchiveError> {
-    #[derive(serde::Deserialize)]
-    struct Root {
-        #[serde(rename = "Project")]
-        project: Project,
+fn read_document<T>(
+    path: String,
+    bytes: &[u8],
+    read: impl FnOnce(&str) -> Result<T, InstallationError>,
+) -> Result<T, EtsProjectError> {
+    match std::str::from_utf8(bytes) {
+        Ok(source) => read(source).map_err(|source| EtsProjectError::Document { path, source }),
+        Err(source) => Err(ArchiveError::Utf8 { path, source }.into()),
     }
-    #[derive(serde::Deserialize)]
-    struct Project {
-        #[serde(rename = "ProjectInformation")]
-        information: Option<Information>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Information {
-        #[serde(rename = "@Name")]
-        name: Option<String>,
-    }
-
-    let path = format!("{id}/project.xml");
-    let source = std::str::from_utf8(document).map_err(|source| ArchiveError::Utf8 { path: path.clone(), source })?;
-    let root: Root = quick_xml::de::from_str(source.trim_start_matches('\u{feff}'))
-        .map_err(|source| ArchiveError::Xml { path, source })?;
-
-    Ok(root.project.information.and_then(|information| information.name).filter(|name| !name.is_empty()))
 }
 
 /// The files in the archive of a protected project.
