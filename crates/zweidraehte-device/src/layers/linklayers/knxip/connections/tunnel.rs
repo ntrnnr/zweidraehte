@@ -278,6 +278,38 @@ impl<'a, A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelC
         Ok(Some(PendingResponse { buffer, target: conn.response_target() }))
     }
 
+    /// Take in a request of the client by its sequence number, which counts
+    /// for the feature services as for TUNNELLING_REQUEST (03/08/04 §3.1).
+    fn accept(
+        sequence_counter: u8,
+        conn: &mut ConnectionContext,
+        buffer_manager: &DynBufferManager<'static>,
+    ) -> Result<Accepted, ServerError> {
+        let expected_seq = conn.recv_sequence_counter;
+
+        // Sequence counter validation, UDP only: over TCP the receiver does
+        // not evaluate it (03/08/04 §2.6.2).
+        let is_tcp = matches!(conn.transport, ConnectionTransport::Tcp { .. });
+
+        if is_tcp || sequence_counter == expected_seq {
+            conn.recv_sequence_counter = expected_seq.wrapping_add(1);
+            conn.last_activity = Instant::now();
+
+            Ok(Accepted::New(Self::ack(sequence_counter, conn, buffer_manager)?))
+        } else if sequence_counter == expected_seq.wrapping_sub(1) {
+            // One less than expected: acknowledge again, discard (§2.6.1).
+            Ok(Accepted::Discarded(Self::ack(sequence_counter, conn, buffer_manager)?))
+        } else {
+            // Neither expected nor one less: no reply, discard (§2.6.1).
+            debug!(
+                "Tunnel sequence counter mismatch: got {}, expected {} (channel {}), discarded",
+                sequence_counter, expected_seq, conn.channel_id
+            );
+
+            Ok(Accepted::Discarded(None))
+        }
+    }
+
     /// Handle a tunneling feature GET request.
     ///
     /// Returns the feature value bytes for the requested feature, or `None`
@@ -340,53 +372,47 @@ impl<'a, A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelC
         }
     }
 
-    /// Process a `TunnelingFeatureGet` request and build the response.
-    fn handle_feature_get(
-        &self,
-        channel_id: u8,
-        sequence_counter: u8,
-        feature_id: u8,
-        slot_idx: usize,
-        conn: &ConnectionContext,
+    /// Acknowledge a feature request, and answer it with the frame that
+    /// `serialize` writes.
+    ///
+    /// The answer is a frame of the server like any other: it takes the
+    /// connection's next sequence number, and waits for its acknowledgement
+    /// (03/08/04 §3.1).
+    fn answer_feature_request(
+        ack: Option<PendingResponse>,
+        response: &TunnelingFeatureResponseBuilder,
+        conn: &mut ConnectionContext,
         buffer_manager: &DynBufferManager<'static>,
-    ) -> Option<PendingResponse> {
-        let (return_code, value) = match self.get_feature_value(feature_id, slot_idx) {
-            Some(v) => (0x00u8, v),                 // success
-            None => (0x01u8, heapless::Vec::new()), // unknown feature
-        };
+    ) -> DataFrameAction {
+        let mut responses: heapless::Vec<_, 4> = ack.into_iter().collect();
 
-        let builder =
-            TunnelingFeatureResponseBuilder::with_value(channel_id, sequence_counter, feature_id, return_code, &value);
-        let mut buffer = buffer_manager.try_alloc()?;
-        buffer.serialize(&builder);
-        Some(PendingResponse { buffer, target: conn.response_target() })
-    }
+        if let Some(mut buffer) = buffer_manager.try_alloc() {
+            buffer.serialize(response);
 
-    /// Process a `TunnelingFeatureSet` request and build the response.
-    // The handler receives decoded wire fields plus the connection resources;
-    // grouping them would add a second request representation.
-    #[allow(clippy::too_many_arguments)]
-    fn handle_feature_set(
-        &mut self,
-        channel_id: u8,
-        sequence_counter: u8,
-        feature_id: u8,
-        feature_data: &[u8],
-        slot_idx: usize,
-        conn: &ConnectionContext,
-        buffer_manager: &DynBufferManager<'static>,
-    ) -> Option<PendingResponse> {
-        let return_code = if self.set_feature_value(feature_id, slot_idx, feature_data) {
-            0x00u8 // success
+            if let Some(response) = conn.send_data_frame(buffer, buffer_manager) {
+                let _ = responses.push(response);
+            }
         } else {
-            0x01u8 // error (read-only or unknown)
-        };
+            warn!("Tunnel: no buffer for feature response (channel {})", conn.channel_id);
+        }
 
-        let builder = TunnelingFeatureResponseBuilder::new(channel_id, sequence_counter, feature_id, return_code);
-        let mut buffer = buffer_manager.try_alloc()?;
-        buffer.serialize(&builder);
-        Some(PendingResponse { buffer, target: conn.response_target() })
+        DataFrameAction::Responses(responses)
     }
+}
+
+/// The return code of a feature that is unknown or cannot be written.
+// TODO: the standard has a code for each case (03/08/04 §3.3 and §3.5), such as
+// E_ADDRESS_VOID for an unknown feature and E_ACCESS_READ_ONLY for a write.
+const FEATURE_REFUSED: u8 = 0x01;
+
+/// What becomes of a request, by its sequence number.
+enum Accepted {
+    /// It is the next one, to be processed and acknowledged with this. `None`
+    /// on TCP, which has no acknowledgements.
+    New(Option<PendingResponse>),
+    /// It is not to be processed. A repetition is acknowledged with this; a
+    /// request out of sequence gets no reply at all.
+    Discarded(Option<PendingResponse>),
 }
 
 impl<A: IpAdditionalIndividualAddressContext + Copy, const N: usize> ConnectionTypeHandler
@@ -594,35 +620,10 @@ impl<A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelConne
             Err(_) => return Err(ServerError::ParseError),
         };
 
-        let sequence_counter = request.sequence_counter;
-        let expected_seq = conn.recv_sequence_counter;
-
-        // Sequence counter validation, UDP only: over TCP the receiver does
-        // not evaluate it (03/08/04 §2.6.2).
-        let is_tcp = matches!(conn.transport, ConnectionTransport::Tcp { .. });
-        let is_retransmission = !is_tcp && sequence_counter == expected_seq.wrapping_sub(1);
-
-        let is_expected = is_tcp || sequence_counter == expected_seq;
-
-        // Neither expected nor one less: no reply, discard (§2.6.1).
-        if !is_expected && !is_retransmission {
-            debug!(
-                "Tunnel sequence counter mismatch: got {}, expected {} (channel {}), discarded",
-                sequence_counter, expected_seq, conn.channel_id
-            );
-
-            return Ok(DataFrameAction::Responses(heapless::Vec::new()));
-        }
-
-        // One less than expected: acknowledge again, discard (§2.6.1).
-        if is_retransmission {
-            return Ok(DataFrameAction::ack_only(Self::ack(sequence_counter, conn, buffer_manager)?));
-        }
-
-        conn.recv_sequence_counter = expected_seq.wrapping_add(1);
-        conn.last_activity = Instant::now();
-
-        let ack = Self::ack(sequence_counter, conn, buffer_manager)?;
+        let ack = match Self::accept(request.sequence_counter, conn, buffer_manager)? {
+            Accepted::New(ack) => ack,
+            Accepted::Discarded(ack) => return Ok(DataFrameAction::ack_only(ack)),
+        };
 
         // Extract cEMI payload: everything after KNXnet/IP header (6) + tunneling header (4).
         let cemi_offset = 6 + 4;
@@ -734,26 +735,22 @@ impl<A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelConne
             Err(_) => return Err(ServerError::ParseError),
         };
 
-        conn.last_activity = Instant::now();
-
         let slot_idx = self.slot_index_for_channel(conn.channel_id).ok_or(ServerError::InvalidMessage)?;
 
-        let mut responses = heapless::Vec::<_, 4>::new();
+        let ack = match Self::accept(request.sequence_counter, conn, buffer_manager)? {
+            Accepted::New(ack) => ack,
+            Accepted::Discarded(ack) => return Ok(DataFrameAction::ack_only(ack)),
+        };
 
-        if let Some(response) = self.handle_feature_get(
-            conn.channel_id,
-            request.sequence_counter,
-            request.feature_identifier,
-            slot_idx,
-            conn,
-            buffer_manager,
-        ) {
-            let _ = responses.push(response);
-        } else {
-            warn!("Tunnel: no buffer for feature response (channel {})", conn.channel_id);
-        }
+        let feature_id = request.feature_identifier;
+        // The connection sets the sequence counter when it sends the answer.
+        let (return_code, value) = match self.get_feature_value(feature_id, slot_idx) {
+            Some(value) => (0x00, value),
+            None => (FEATURE_REFUSED, heapless::Vec::new()),
+        };
+        let response = TunnelingFeatureResponseBuilder::with_value(conn.channel_id, 0, feature_id, return_code, &value);
 
-        Ok(DataFrameAction::Responses(responses))
+        Ok(Self::answer_feature_request(ack, &response, conn, buffer_manager))
     }
 
     /// Handle a `TunnelingFeatureSet` service type.
@@ -769,31 +766,23 @@ impl<A: IpAdditionalIndividualAddressContext + Copy, const N: usize> TunnelConne
             Err(_) => return Err(ServerError::ParseError),
         };
 
-        conn.last_activity = Instant::now();
-
         let slot_idx = self.slot_index_for_channel(conn.channel_id).ok_or(ServerError::InvalidMessage)?;
+
+        let ack = match Self::accept(request.sequence_counter, conn, buffer_manager)? {
+            Accepted::New(ack) => ack,
+            Accepted::Discarded(ack) => return Ok(DataFrameAction::ack_only(ack)),
+        };
 
         // Feature value: everything after KNXnet/IP header (6) + feature header (4).
         let value_offset = 6 + 4;
         let feature_data = if data.len() > value_offset { &data[value_offset..] } else { &[] };
+        let feature_id = request.feature_identifier;
 
-        let mut responses = heapless::Vec::<_, 4>::new();
+        let return_code =
+            if self.set_feature_value(feature_id, slot_idx, feature_data) { 0x00 } else { FEATURE_REFUSED };
+        let response = TunnelingFeatureResponseBuilder::new(conn.channel_id, 0, feature_id, return_code);
 
-        if let Some(response) = self.handle_feature_set(
-            conn.channel_id,
-            request.sequence_counter,
-            request.feature_identifier,
-            feature_data,
-            slot_idx,
-            conn,
-            buffer_manager,
-        ) {
-            let _ = responses.push(response);
-        } else {
-            warn!("Tunnel: no buffer for feature set response (channel {})", conn.channel_id);
-        }
-
-        Ok(DataFrameAction::Responses(responses))
+        Ok(Self::answer_feature_request(ack, &response, conn, buffer_manager))
     }
 }
 
@@ -803,6 +792,7 @@ mod tests {
     use crate::layers::linklayers::knxip::connections::TunnelOccupancy;
     use core::cell::RefCell;
     use zweidraehte_proto::encoding::cemi::{CemiLDataBuilder, CemiMessageCode};
+    use zweidraehte_proto::messages::knxip::TunnelingFeatureGetBuilder;
     use zweidraehte_proto::messages::knxip::substructs::TunnelingCRI;
 
     /// Counts the restarts the handler asks for.
@@ -1145,6 +1135,24 @@ mod tests {
             .expect("the request parses")
     }
 
+    /// Tunnel channel 7 as it is right after the connect.
+    fn udp_connection(endpoint: core::net::SocketAddrV4) -> ConnectionContext {
+        ConnectionContext {
+            channel_id: 7,
+            connection_type: zweidraehte_proto::messages::knxip::substructs::ConnectionType::Tunnel,
+            control_endpoint: endpoint,
+            data_endpoint: endpoint,
+            recv_sequence_counter: 0,
+            send_sequence_counter: 0,
+            last_activity: Instant::now(),
+            socket_idx: 0,
+            transport: ConnectionTransport::Udp,
+            pending_ack: None,
+            send_queue: heapless::Deque::new(),
+            secure_session_id: None,
+        }
+    }
+
     #[test]
     fn requests_are_acknowledged_on_udp_in_sequence_only_and_never_on_tcp() {
         let occupancy = TunnelOccupancy::new();
@@ -1160,20 +1168,7 @@ mod tests {
         for transport in [ConnectionTransport::Udp, ConnectionTransport::Tcp { tcp_idx: 0 }] {
             let udp = matches!(transport, ConnectionTransport::Udp);
             let endpoint = core::net::SocketAddrV4::new(core::net::Ipv4Addr::LOCALHOST, 3671);
-            let mut conn = ConnectionContext {
-                channel_id: 7,
-                connection_type: zweidraehte_proto::messages::knxip::substructs::ConnectionType::Tunnel,
-                control_endpoint: endpoint,
-                data_endpoint: endpoint,
-                recv_sequence_counter: 0,
-                send_sequence_counter: 0,
-                last_activity: Instant::now(),
-                socket_idx: 0,
-                transport,
-                pending_ack: None,
-                send_queue: heapless::Deque::new(),
-                secure_session_id: None,
-            };
+            let mut conn = ConnectionContext { transport, ..udp_connection(endpoint) };
 
             // In sequence: sent on, with the source stamped, and
             // acknowledged on UDP only (03/08/04 §2.6).
@@ -1212,6 +1207,52 @@ mod tests {
         }
 
         handler.close_connection(7);
+    }
+
+    /// The feature services count and are acknowledged as TUNNELLING_REQUEST
+    /// is, in both directions (03/08/04 §3.1).
+    #[test]
+    fn a_feature_request_is_acknowledged_and_answered_as_a_frame_of_the_server() {
+        let occupancy = TunnelOccupancy::new();
+        let source = Addresses::new(&[IndividualAddress::new(15, 15, 1)]);
+        let mut handler = TunnelConnectionHandler::<_, 2>::new(&source, &NO_RESTART, 0x57b0, 0x0083, 254, &occupancy);
+        let cri = CRI::Tunnel(TunnelingCRI::new(TunnelingLayer::LinkLayer));
+        handler.accept_connection(7, &cri, &ConnectAccess::OPEN).expect("slot available");
+
+        let endpoint = core::net::SocketAddrV4::new(core::net::Ipv4Addr::LOCALHOST, 3671);
+        let mut conn = udp_connection(endpoint);
+        // The server sent three frames already, so its counter is not that of
+        // the request.
+        conn.send_sequence_counter = 3;
+        let buffers = crate::layers::linklayers::knxip::test_support::leaked_buffer_manager::<8, 64>();
+
+        let mut get = |conn: &mut ConnectionContext, sequence_counter| {
+            let mut frame = [0u8; 32];
+            let mut cursor = frame.as_mut_slice();
+            let request = TunnelingFeatureGetBuilder::new(7, sequence_counter, feature_id::MAX_APDU_LENGTH);
+            let (frame, _) = cursor.serialize(&request);
+
+            match embassy_futures::block_on(handler.on_data_frame(7, frame, conn, buffers)) {
+                Ok(DataFrameAction::Responses(responses)) => {
+                    responses.iter().map(|response| response.buffer.to_vec()).collect::<Vec<_>>()
+                }
+                _ => panic!("a feature request is answered"),
+            }
+        };
+
+        const ACK: [u8; 10] = [0x06, 0x10, 0x04, 0x21, 0x00, 0x0A, 4, 7, 0, 0];
+        let answer = vec![0x06, 0x10, 0x04, 0x23, 0x00, 0x0E, 4, 7, 3, 0, feature_id::MAX_APDU_LENGTH, 0, 0, 254];
+        assert_eq!(get(&mut conn, 0), [ACK.to_vec(), answer]);
+        assert_eq!(conn.pending_ack.as_ref().map(|pending| pending.sequence_counter), Some(3));
+
+        // A repetition is acknowledged, and not answered twice.
+        assert_eq!(get(&mut conn, 0), [ACK.to_vec()]);
+
+        // The next answer waits until the client has acknowledged this one.
+        assert_eq!(get(&mut conn, 1).len(), 1);
+        conn.acknowledge(3, true);
+        let queued = conn.send_queued(buffers).expect("the second answer waits");
+        assert_eq!(queued.buffer[8], 4);
     }
 
     #[test]
