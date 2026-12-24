@@ -1,0 +1,192 @@
+//! What a `.knxproj` has that only ETS has a use for, kept beside the project.
+//!
+//! The directory `ets` holds the log of the project, the data of plug-ins and
+//! apps, and the files that a user attached. Nothing here is needed to edit or
+//! to program the project: an import puts it there, and an export takes it
+//! from there again. So a project that came from ETS goes back as the same
+//! one, and not as a stranger with the same devices.
+//!
+//! ```text
+//! ets/project.toml   what the documents of the project say
+//! ets/files/         the other files of the project directory
+//! ```
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::{fs, io};
+
+use serde::{Deserialize, Serialize};
+use zweidraehte_ets_files::installation::new_guid;
+
+use crate::{Error, Result};
+
+const DIRECTORY: &str = "ets";
+const DOCUMENT: &str = "project.toml";
+const FILES: &str = "files";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EtsRemains {
+    /// The number in the identifier of the project. Files refer to devices by
+    /// identifiers that start with it.
+    pub number: u16,
+    pub guid: String,
+    /// The part of the information that nobody read, as XML.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub information: Option<String>,
+    /// By the identifiers of the devices in the project.
+    #[serde(default)]
+    pub devices: BTreeMap<String, DeviceRemains>,
+    /// The other files of the project, by their paths in its directory.
+    #[serde(skip)]
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeviceRemains {
+    /// Its identifier in ETS, such as `DI-155`.
+    pub id: String,
+    /// ETS loaded the device with the tool key that the project has. The state
+    /// of the project only knows of its own loads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_tool_key_loaded: bool,
+    /// The data of its plug-in, as XML.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest: Option<String>,
+}
+
+impl EtsRemains {
+    /// For a project that never was in ETS.
+    ///
+    /// `number` is the one its KNX/IP devices know the project by, if it has
+    /// any.
+    pub fn new(number: Option<u16>) -> Self {
+        let guid = new_guid();
+        // Two projects with the same number get in the way of each other on
+        // one KNX/IP network, so it is as random as the identifier. A device
+        // has 12 bits for it.
+        let random = guid.get(..3).and_then(|digits| u16::from_str_radix(digits, 16).ok()).unwrap_or(0);
+
+        Self { number: number.filter(|number| *number != 0).unwrap_or(random.max(1)), guid, ..Self::default() }
+    }
+
+    /// Where it is for the project `project`.
+    pub fn directory(project: &Path) -> PathBuf {
+        project.with_file_name(DIRECTORY)
+    }
+
+    /// `None` where the project never was in ETS.
+    pub fn load(project: &Path) -> Result<Option<Self>> {
+        let directory = Self::directory(project);
+        let path = directory.join(DOCUMENT);
+        let source = match fs::read_to_string(&path) {
+            Ok(source) => source,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(Error::Read { path, source }),
+        };
+
+        let mut remains: Self =
+            toml::from_str(&source).map_err(|error| Error::Read { path, source: io::Error::other(error) })?;
+        read_files(&directory.join(FILES), "", &mut remains.files)?;
+
+        Ok(Some(remains))
+    }
+
+    /// Write what the documents say, and every file.
+    ///
+    /// A path that leads out of the directory is refused: the names come from
+    /// an archive that anybody can have made.
+    pub fn save(&self, project: &Path) -> Result<()> {
+        let directory = Self::directory(project).join(FILES);
+        for (name, bytes) in &self.files {
+            let path = directory.join(name);
+            if !is_inside(name) {
+                return Err(Error::Write { path, source: io::ErrorKind::InvalidFilename.into() });
+            }
+            write(&path, bytes)?;
+        }
+
+        self.save_document(project)
+    }
+
+    /// Write what the documents say, without the files.
+    pub fn save_document(&self, project: &Path) -> Result<()> {
+        let document = toml::to_string(self).expect("texts and numbers with names can be written");
+
+        write(&Self::directory(project).join(DOCUMENT), document.as_bytes())
+    }
+}
+
+fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let directory = path.parent().unwrap_or(path);
+
+    fs::create_dir_all(directory)
+        .and_then(|()| fs::write(path, bytes))
+        .map_err(|source| Error::Write { path: path.to_owned(), source })
+}
+
+fn is_inside(name: &str) -> bool {
+    // On Windows a backslash leads into another directory as well.
+    !name.is_empty()
+        && !name.contains('\\')
+        && Path::new(name).components().all(|part| matches!(part, Component::Normal(_)))
+}
+
+/// Read what is in `directory` into `files`. `prefix` is the path to it from
+/// the first one.
+fn read_files(directory: &Path, prefix: &str, files: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    let failed = |source| Error::Read { path: directory.to_owned(), source };
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(failed(error)),
+    };
+
+    for entry in entries {
+        let entry = entry.map_err(failed)?;
+        let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+
+        // A link is no file of the project, whatever it leads to.
+        let kind = entry.file_type().map_err(failed)?;
+        if kind.is_dir() {
+            read_files(&entry.path(), &format!("{name}/"), files)?;
+        } else if kind.is_file() {
+            files.insert(name, fs::read(entry.path()).map_err(failed)?);
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_kept_comes_back() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let project = directory.path().join("house.knx");
+        assert_eq!(EtsRemains::load(&project).expect("nothing is no error"), None);
+
+        let mut remains = EtsRemains::new(Some(0x193));
+        let device = DeviceRemains { id: "DI-7".into(), is_tool_key_loaded: true, rest: Some("<A B=\"1\" />".into()) };
+        remains.devices.insert("lamp".into(), device);
+        remains.files.insert("UserFiles/Plan 1.pdf".into(), vec![1, 2, 255]);
+        remains.save(&project).expect("saves");
+
+        assert_eq!(EtsRemains::load(&project).expect("loads"), Some(remains));
+    }
+
+    #[test]
+    fn a_file_cannot_leave_the_directory() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let project = directory.path().join("house.knx");
+
+        for name in ["../keys.toml", "/etc/passwd", "a/../../b", "..\\b", ""] {
+            let mut remains = EtsRemains::new(None);
+            remains.files.insert(name.into(), Vec::new());
+
+            assert!(remains.save(&project).is_err(), "{name:?} is written");
+            assert!(!directory.path().join("keys.toml").exists());
+        }
+    }
+}

@@ -69,6 +69,9 @@ pub enum Error {
     #[error("cannot write {}: {source}", path.display())]
     Write { path: PathBuf, source: std::io::Error },
 
+    #[error("cannot read {}: {source}", path.display())]
+    Read { path: PathBuf, source: std::io::Error },
+
     /// The device certificate names another device than the project does.
     #[error("FDSK serial {} disagrees with project serial {}", format_serial(.embedded), format_serial(.configured))]
     SerialMismatch { embedded: [u8; 6], configured: [u8; 6] },

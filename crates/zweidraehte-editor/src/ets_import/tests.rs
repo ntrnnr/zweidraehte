@@ -20,7 +20,9 @@ fn manufacturer(content: &str) -> String {
 
 /// The object of a page is there while the level of the page is not 0, and from
 /// level 5 on there is another one, in a module inside that of the page. The
-/// light can be set while there is one page only.
+/// light can be set while there is one page only. Nobody can set the place of the
+/// tile, which is for a tool of the manufacturer, and the product itself says
+/// what the mode is. A new device starts with a day.
 fn button_program() -> String {
     manufacturer(
         r##"<ApplicationPrograms><ApplicationProgram Id="M-00FA_A-1" ApplicationNumber="1" ApplicationVersion="1" ProgramType="ApplicationProgram" MaskVersion="MV-07B0" Name="Push button" LoadProcedureStyle="ProductProcedure" PeiType="0" DefaultLanguage="en-US" DynamicTableManagement="false" Linkable="false" IsSecureEnabled="true">
@@ -35,11 +37,17 @@ fn button_program() -> String {
       <Parameter Id="M-00FA_A-1_P-1" Name="Pages" ParameterType="M-00FA_A-1_PT-N8" Text="Pages" Value="1"/>
       <Parameter Id="M-00FA_A-1_P-2" Name="Label" ParameterType="M-00FA_A-1_PT-TEXT" Text="Label" Value=""/>
       <Parameter Id="M-00FA_A-1_P-3" Name="Light" ParameterType="M-00FA_A-1_PT-RGB" Text="Light" Value="#000000"/>
+      <Parameter Id="M-00FA_A-1_P-4" Name="Tile" ParameterType="M-00FA_A-1_PT-N8" Text="" Access="None" Value="0"/>
+      <Parameter Id="M-00FA_A-1_P-5" Name="Mode" ParameterType="M-00FA_A-1_PT-N8" Text="" Access="None" Value="0"/>
+      <Parameter Id="M-00FA_A-1_P-6" Name="Day" ParameterType="M-00FA_A-1_PT-TEXT" Text="Day" Value="" InitialValue="Mo"/>
     </Parameters>
     <ParameterRefs>
       <ParameterRef Id="M-00FA_A-1_P-1_R-1" RefId="M-00FA_A-1_P-1"/>
       <ParameterRef Id="M-00FA_A-1_P-2_R-2" RefId="M-00FA_A-1_P-2"/>
       <ParameterRef Id="M-00FA_A-1_P-3_R-3" RefId="M-00FA_A-1_P-3"/>
+      <ParameterRef Id="M-00FA_A-1_P-4_R-4" RefId="M-00FA_A-1_P-4"/>
+      <ParameterRef Id="M-00FA_A-1_P-5_R-5" RefId="M-00FA_A-1_P-5"/>
+      <ParameterRef Id="M-00FA_A-1_P-6_R-6" RefId="M-00FA_A-1_P-6"/>
     </ParameterRefs>
     <Allocators><Allocator Id="M-00FA_A-1_L-1" Name="Objects" Start="10" maxInclusive="99"/></Allocators>
   </Static>
@@ -69,6 +77,10 @@ fn button_program() -> String {
   <Dynamic><ChannelIndependentBlock><ParameterBlock Id="M-00FA_A-1_PB-1" Text="General">
     <ParameterRefRef RefId="M-00FA_A-1_P-1_R-1"/>
     <ParameterRefRef RefId="M-00FA_A-1_P-2_R-2"/>
+    <ParameterRefRef RefId="M-00FA_A-1_P-4_R-4"/>
+    <ParameterRefRef RefId="M-00FA_A-1_P-5_R-5"/>
+    <ParameterRefRef RefId="M-00FA_A-1_P-6_R-6"/>
+    <Assign TargetParamRefRef="M-00FA_A-1_P-5_R-5" Value="3"/>
     <choose ParamRefId="M-00FA_A-1_P-1_R-1"><when test="1"><ParameterRefRef RefId="M-00FA_A-1_P-3_R-3"/></when></choose>
     <Repeat Id="M-00FA_A-1_X-1" Name="" ParameterRefId="M-00FA_A-1_P-1_R-1">
       <Module Id="M-00FA_A-1_MD-1_M-1" RefId="M-00FA_A-1_MD-1"><NumericArg RefId="M-00FA_A-1_MD-1_A-1" AllocatorRefId="M-00FA_A-1_L-1"/></Module>
@@ -94,6 +106,21 @@ fn hardware() -> String {
     manufacturer(&format!("<Hardware>{}{}</Hardware>", hardware(1, "MT-0", false), hardware(2, "MT-5", true)))
 }
 
+/// The entries that the devices were chosen from.
+fn catalogue() -> String {
+    let item = |number: u8| {
+        format!(
+            r#"<CatalogItem Id="M-00FA_H-{number}_HP-1_CI-{number}-1" Name="Product {number}" Number="{number}" ProductRefId="M-00FA_H-{number}_P-1" Hardware2ProgramRefId="M-00FA_H-{number}_HP-1" DefaultLanguage="en-US"/>"#
+        )
+    };
+
+    manufacturer(&format!(
+        r#"<Catalog><CatalogSection Id="M-00FA_CS-1" Name="All" Number="1" DefaultLanguage="en-US">{}{}</CatalogSection></Catalog>"#,
+        item(1),
+        item(2)
+    ))
+}
+
 const INFORMATION: &str = r#"<Project Id="P-0001"><ProjectInformation Name="House" Comment="By the lake" ProjectNumber="7" ProjectStart="2026-01-31T10:00:00Z" GroupAddressStyle="TwoLevel"><ToDoItems><ToDoItem Description="Paint" ObjectPath="1.1" Status="Accomplished"/></ToDoItems><DeviceCertificates>
   <DeviceCertificate SerialNumber="APoAAAAB" FDSK="AAECAwQFBgcICQoLDA0ODw=="/>
   <DeviceCertificate SerialNumber="APoAAAAJ" FDSK="AAECAwQFBgcICQoLDA0ODw=="/>
@@ -113,13 +140,16 @@ const TOPOLOGY: &str = r#"<Area Address="1" Name="Ground">
   </Segment></Line>
   <Line Id="P-0001-0_L-2" Address="1" Name="Living" Description="Upstairs" CompletionStatus="Tested">
     <Segment Number="0" MediumTypeRefId="MT-0">
-      <DeviceInstance Id="P-0001-0_DI-1" Address="10" Name="Küchentaster" ProductRefId="M-00FA_H-1_P-1" Hardware2ProgramRefId="M-00FA_H-1_HP-1" SerialNumber="APoAAAAB">
+      <DeviceInstance Id="P-0001-0_DI-1" Address="2" Name="Küchentaster" ProductRefId="M-00FA_H-1_P-1" Hardware2ProgramRefId="M-00FA_H-1_HP-1" SerialNumber="APoAAAAB">
         <ParameterInstanceRefs>
           <ParameterInstanceRef RefId="M-00FA_A-1_MD-1_M-1_MI-2_P-1_R-1" Value="5"/>
           <ParameterInstanceRef RefId="M-00FA_A-1_MD-1_M-1_MI-1_P-1_R-1" Value="0"/>
           <ParameterInstanceRef RefId="M-00FA_A-1_P-1_R-1" Value="2"/>
           <ParameterInstanceRef RefId="M-00FA_A-1_P-2_R-2" Value="Küüü"/>
           <ParameterInstanceRef RefId="M-00FA_A-1_P-3_R-3" Value="0B0E0F"/>
+          <ParameterInstanceRef RefId="M-00FA_A-1_P-4_R-4" Value="7"/>
+          <ParameterInstanceRef RefId="M-00FA_A-1_P-5_R-5" Value="3"/>
+          <ParameterInstanceRef RefId="M-00FA_A-1_P-6_R-6" Value="Mo"/>
           <ParameterInstanceRef RefId="M-00FA_A-1_P-9_R-9" Value="1"/>
         </ParameterInstanceRefs>
         <ComObjectInstanceRefs>
@@ -132,7 +162,7 @@ const TOPOLOGY: &str = r#"<Area Address="1" Name="Ground">
           <ModuleInstance Id="MD-1_M-1_MI-2" RefId="MD-1_M-1" RepeatIndex="70x2 71x1"/>
           <ModuleInstance Id="MD-1_M-1_MI-2_SM-1_M-3_MI-1" RefId="MD-1_M-1" RepeatIndex="70x2 71x1 9x1"/>
         </ModuleInstances>
-        <Security ToolKey="AAECAwQFBgcICQoLDA0ODw=="/>
+        <Security ToolKey="AAECAwQFBgcICQoLDA0ODw==" LoadedToolKey="AAECAwQFBgcICQoLDA0ODw==" SequenceNumber="4711"/>
       </DeviceInstance>
       <DeviceInstance Id="P-0001-0_DI-2" Name="Küchentaster" ProductRefId="M-00FA_H-1_P-1" Hardware2ProgramRefId="M-00FA_H-1_HP-1"/>
       <DeviceInstance Id="P-0001-0_DI-4" Address="12" Name="Stranger" ProductRefId="M-00FA_H-9_P-1" Hardware2ProgramRefId="M-00FA_H-9_HP-1"/>
@@ -151,7 +181,7 @@ const GROUPS: &str = r#"<GroupRange RangeStart="1" RangeEnd="2047" Name="Lights"
 </GroupRange><GroupRange RangeStart="300" RangeEnd="310" Name="Odd"/></GroupRange>"#;
 
 /// The file, in a directory of its own.
-fn file() -> (tempfile::TempDir, PathBuf) {
+pub(crate) fn file() -> (tempfile::TempDir, PathBuf) {
     let installation = format!(
         r#"<Project Id="P-0001"><Installations>
           <Installation Name="" BCUKey="305419896" IPRoutingMulticastAddress="224.0.23.12" IPRoutingBackboneKey="AAECAwQFBgcICQoLDA0ODw==" IPRoutingLatencyTolerance="1000" MulticastTTL="4" CompletionStatus="Editing">
@@ -165,7 +195,10 @@ fn file() -> (tempfile::TempDir, PathBuf) {
     let files = [
         ("P-0001/project.xml", format!("{HEAD}{INFORMATION}</KNX>")),
         ("P-0001/0.xml", format!("{HEAD}{installation}</KNX>")),
+        ("P-0001/UserFiles/Plan.txt", "The plan".to_owned()),
+        ("knx_master.xml", format!(r#"{HEAD}<MasterData Id="MD" Version="7"/></KNX>"#)),
         ("M-00FA/Hardware.xml", hardware()),
+        ("M-00FA/Catalog.xml", catalogue()),
         ("M-00FA/M-00FA_A-1.xml", button_program()),
         ("M-00FA/M-00FA_A-2.xml", interface_program()),
     ];
@@ -216,8 +249,11 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
         .map(|parameter| (parameter.id.rsplit("M-00FA_A-1_").next().unwrap_or_default(), parameter.value.clone()))
         .collect();
     let text = |text: &str| ParamValue::Text(text.into());
-    assert_eq!(parameters.len(), 3, "{parameters:?}");
-    for expected in [("P-1_R-1", ParamValue::Integer(2)), ("P-2_R-2", text("Küüü"))] {
+    // The tile has a value that nobody can set, and it reaches the device. The
+    // mode and the day follow from the product.
+    assert_eq!(parameters.len(), 4, "{parameters:?}");
+    let tile = ("P-4_R-4", ParamValue::Integer(7));
+    for expected in [("P-1_R-1", ParamValue::Integer(2)), ("P-2_R-2", text("Küüü")), tile] {
         assert!(parameters.contains(&expected), "{expected:?} in {parameters:?}");
     }
     let [hidden] = button.inactive_parameters.as_slice() else { panic!("{:?}", button.inactive_parameters) };
@@ -236,7 +272,7 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
     assert_eq!(status.memberships.len(), 1);
 
     assert_eq!(button.location.as_ref().map(|space| space.as_str()), Some("kitchen"));
-    assert_eq!(device("kuechentaster_2").address, IndividualAddress::new(1, 1, 2), "1.1.1 is taken further down");
+    assert_eq!(device("kuechentaster_2").address, IndividualAddress::new(1, 1, 3), "1.1.1 is taken further down");
     assert_eq!(device("landing").address, IndividualAddress::new(1, 1, 1));
 
     assert_eq!(object.texts, ObjectTexts {
@@ -306,7 +342,7 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
         "interface: does not take the additional addresses 1.0.4",
         "kuechentaster: parameter M-00FA_A-1_P-9_R-9 is not \"1\": the product does not have it",
         "kuechentaster: the hidden object MD-1_M-1_MI-1_O-1_R-1 is not linked with 0/0/1",
-        "kuechentaster_2: had no address of its own and has 1.1.2 now",
+        "kuechentaster_2: had no address of its own and has 1.1.3 now",
         "open_interface: the KNX/IP passwords are not taken over, it is not commissioned securely",
         "segment 1.1/1 has no segment coupler; its devices are on the main segment now",
         "the installation \"Garage\" is not taken over",
@@ -337,6 +373,9 @@ fn the_keys_and_passwords_come_along() {
     assert_eq!(spelled(&store, user(1), KeyKind::IpPasswordHash).as_deref(), Some("managing"));
     assert_eq!(spelled(&store, user(2), KeyKind::IpPasswordHash).as_deref(), Some("tunnel one"));
     assert_eq!(spelled(&store, user(3), KeyKind::IpPasswordHash).as_deref(), Some("tunnel two"));
+
+    // A device refuses a number that it has seen from this tool before.
+    assert_eq!(store.state().expect("the project has a state").client_next, 4712);
 
     // One certificate is of a device in the project, and the other waits for
     // its device.

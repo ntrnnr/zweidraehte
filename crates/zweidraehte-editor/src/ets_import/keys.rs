@@ -13,7 +13,7 @@ use zweidraehte_project::{
 };
 
 use super::report::ImportNote;
-use super::{Import, Placed, devices_mut};
+use super::{Import, Placed, devices_mut, lines};
 use crate::ip::ip_side;
 use crate::{Error, Result};
 
@@ -24,6 +24,15 @@ impl Import<'_> {
     /// does not have is made by the next save.
     pub(super) fn store_keys(&mut self, draft: &mut ProjectDraft, store: ProjectStore) -> Result<()> {
         let mut writer = store.into_writer()?;
+        // The devices refuse a telegram with a number that they have seen from
+        // this tool, so the numbers go on where ETS was.
+        let devices = lines(self.source).flat_map(|(_, line)| &line.segments).flat_map(|segment| &segment.devices);
+        // They have six octets, and more would be no number of a telegram.
+        let numbers = devices.filter_map(|device| device.sequence_number).filter(|number| *number < 0xffff_ffff_ffff);
+        if let Some(last) = numbers.max() {
+            writer.begin_mutation()?;
+            writer.advance_client_sequence(last + 1)?;
+        }
         let mut keys = writer.keys_mut().ok_or(Error::KeysNotInitialized)?;
         let mut notes = Vec::new();
         let mut check = |owner: &str, stored: std::result::Result<(), KeyStoreError>| {

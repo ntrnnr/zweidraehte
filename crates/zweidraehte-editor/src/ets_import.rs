@@ -8,11 +8,13 @@
 //!     store --> settings[settings of each device] --> draft
 //!     draft --> source[project.knx]
 //!     reader --> keys[keys.toml]
+//!     reader --> remains[ets/]
 //! ```
 //!
 //! The two formats do not say the same things. What the file has and the
 //! project cannot say is in the [`ImportReport`], and nothing is left out
-//! without a word there.
+//! without a word there. What only ETS has a use for is kept beside the project,
+//! for the way back.
 //!
 //! The parameters of a device are not copied one by one: they are given to
 //! its product, and the project says what then differs from the defaults.
@@ -43,6 +45,7 @@ use zweidraehte_project::{
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::catalog::check_medium;
+use crate::ets_rest::{DeviceRemains, EtsRemains};
 use crate::identifier::identifier_for;
 use crate::ip::{assign_users, first_configuration, ip_side};
 use crate::project::NO_SPAN;
@@ -52,7 +55,7 @@ mod keys;
 mod product;
 mod report;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use report::{ImportNote, ImportReport, IpProblem, ParameterProblem};
 
@@ -71,7 +74,8 @@ pub fn import_ets_project(
     installation: Option<u8>,
     target: &Path,
 ) -> Result<ImportReport> {
-    let existing = ProjectStore::input_files(target).find(|path| path.exists());
+    let mut files = ProjectStore::input_files(target).chain([EtsRemains::directory(target)]);
+    let existing = files.find(|path| path.exists());
     if let Some(path) = existing {
         return Err(Error::ProjectExists(path));
     }
@@ -96,6 +100,7 @@ pub fn import_ets_project(
     let text = render_project(&draft)?;
     ProjectStore::write_authored(target, None, &text)?;
     import.store_keys(&mut draft, ProjectStore::open(target)?.initialize()?)?;
+    import.remains().save(target)?;
 
     // The project is there, whatever is still wrong with it: the operator puts
     // that right in the editor.
@@ -181,6 +186,32 @@ impl<'s> Import<'s> {
         self.report.notes.push(note);
     }
 
+    /// What an export needs besides the project, to make the same one of it.
+    fn remains(&self) -> EtsRemains {
+        let information = &self.project.information;
+        let mut remains = EtsRemains::new(Some(self.project.number));
+
+        if let Some(guid) = &information.guid {
+            remains.guid.clone_from(guid);
+        }
+        remains.information = (!information.rest.is_empty()).then(|| information.rest.to_xml());
+        remains.files.clone_from(&self.project.files);
+        remains.devices = self
+            .devices
+            .iter()
+            .map(|(id, Placed { source, .. })| {
+                let device = DeviceRemains {
+                    id: source.id.clone(),
+                    is_tool_key_loaded: source.tool_key.is_some() && source.loaded_tool_key == source.tool_key,
+                    rest: (!source.rest.is_empty()).then(|| source.rest.to_xml()),
+                };
+                (id.as_str().to_owned(), device)
+            })
+            .collect();
+
+        remains
+    }
+
     fn project(&mut self) -> Result<ProjectDraft> {
         let information = self.information();
         let nets = self.nets();
@@ -247,7 +278,11 @@ impl<'s> Import<'s> {
         let mut taken = BTreeSet::new();
         let mut nets = Vec::new();
 
-        for source in &self.source.group_addresses {
+        // ETS has them in the order in which they were made.
+        let mut sources: Vec<_> = self.source.group_addresses.iter().collect();
+        sources.sort_by_key(|source| source.address);
+
+        for source in sources {
             let address = GroupAddress(source.address.to_be_bytes());
             let id = identifier(source.labels.name.as_deref().unwrap_or_default(), "ga", &mut taken);
             let id = NetId::new(id).expect("the identifier was made for the grammar");
@@ -292,6 +327,7 @@ impl<'s> Import<'s> {
                 }
             }
         }
+        drafts.sort_by_key(|draft| draft.range);
 
         drafts
     }
@@ -307,6 +343,11 @@ impl<'s> Import<'s> {
         let range = GroupRange::new(main as u8, (!is_main).then_some(middle as u8)).filter(|_| is_whole);
         let Some(range) = range else { return self.skip_range(source) };
 
+        // Every address there is in a range, and many of those say nothing.
+        // Here only a range that says something is declared.
+        if source.labels == EtsLabels::default() && !source.is_unfiltered {
+            return;
+        }
         drafts.push(GroupRangeDraft {
             range,
             name: source.labels.name.clone(),
@@ -448,6 +489,7 @@ impl<'s> Import<'s> {
                         self.note(ImportNote::SegmentMerged { segment: at });
                     }
                     devices.append(&mut on_segment);
+                    devices.sort_by_key(|device| device.address.0);
                 }
             }
         }
@@ -532,20 +574,38 @@ impl<'s> Import<'s> {
     // ================================================================================
 
     fn devices(&mut self, area: u8, line: &LineDraft, segment: &'s EtsSegment) -> Vec<ProjectDeviceDraft> {
-        let mut drafts = Vec::new();
+        let mut sources = Vec::new();
         for source in &segment.devices {
-            match self.device(area, line, source) {
+            match self.address(area, line.number, source) {
+                Ok(address) => sources.push((address, source)),
+                Err(error) => self.skip(source, &error),
+            }
+        }
+        // ETS writes them in no order that means anything, and the first one
+        // of a name gets it without a number.
+        sources.sort_by_key(|(address, _)| address.0);
+
+        let mut drafts = Vec::new();
+        for (address, source) in sources {
+            match self.device(address, line, source) {
                 Ok(draft) => drafts.push(draft),
-                Err(error) => {
-                    self.note(ImportNote::DeviceSkipped { device: name_of(source), reason: error_message(&error) });
-                }
+                Err(error) => self.skip(source, &error),
             }
         }
 
         drafts
     }
 
-    fn device(&mut self, area: u8, line: &LineDraft, source: &'s EtsDevice) -> Result<ProjectDeviceDraft> {
+    fn skip(&mut self, source: &EtsDevice, error: &Error) {
+        self.note(ImportNote::DeviceSkipped { device: name_of(source), reason: error_message(error) });
+    }
+
+    fn device(
+        &mut self,
+        address: IndividualAddress,
+        line: &LineDraft,
+        source: &'s EtsDevice,
+    ) -> Result<ProjectDeviceDraft> {
         let leaf = self
             .leaves
             .iter()
@@ -565,7 +625,9 @@ impl<'s> Import<'s> {
         let id = identifier_for(name, "device", |id| self.devices.contains_key(id));
         let id = ProjectDeviceId::new(id).expect("the identifier was made for the grammar");
 
-        let address = self.address(area, line.number, source, &id)?;
+        if source.address != Some(address.device()) {
+            self.note(ImportNote::AddressChosen { device: id.clone(), address });
+        }
         let settings = product::settings(&product, &id, source, &mut self.report.notes);
         let objects = self.objects(&id, settings.objects);
         for (object, links) in settings.hidden_objects {
@@ -644,7 +706,7 @@ impl<'s> Import<'s> {
 
     /// The address in the file, or a free one where it has none or one that a
     /// device before it has.
-    fn address(&mut self, area: u8, line: u8, source: &EtsDevice, id: &ProjectDeviceId) -> Result<IndividualAddress> {
+    fn address(&mut self, area: u8, line: u8, source: &EtsDevice) -> Result<IndividualAddress> {
         let at = |number| IndividualAddress::new(area, line, number);
 
         if let Some(address) = source.address.map(at)
@@ -659,7 +721,6 @@ impl<'s> Import<'s> {
             .ok_or(Error::LineFull(area, line))?;
         self.reserved.insert(address.0);
         self.used.insert(address.0);
-        self.note(ImportNote::AddressChosen { device: id.clone(), address });
 
         Ok(address)
     }

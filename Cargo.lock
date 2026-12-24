@@ -9856,10 +9856,12 @@ name = "zweidraehte-editor"
 version = "0.1.0"
 dependencies = [
  "quick-xml 0.37.5",
+ "serde",
  "tempfile",
  "thiserror 2.0.20",
  "time",
  "tokio",
+ "toml 1.2.3+spec-1.1.0",
  "zip",
  "zweidraehte-client",
  "zweidraehte-commissioning",
