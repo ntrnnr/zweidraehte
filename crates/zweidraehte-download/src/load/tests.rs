@@ -7057,6 +7057,7 @@ fn a_connection_to_the_interface_as_a_device_loads_it_without_a_search() {
 
     assert_eq!(network.calls, ["local address 1.1.23"]);
     assert!(outcome.state.individual_address_loaded);
+    assert_eq!(outcome.state.serial_number, Some([0x00, 0xFA, 0, 0, 0, 1]), "it is known by it from now on");
 
     // One that holds it already is written nothing.
     let mut network = Network { local: Some(interface(TARGET, false, Local)), ..Default::default() };

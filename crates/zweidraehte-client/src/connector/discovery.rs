@@ -27,8 +27,8 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant;
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::messages::knxip::substructs::{
-    DescriptionInformationBlock, DeviceInformation, HPAI, KNXMedium, SearchRequestParameterBuilder, ServiceFamily,
-    SupportedService,
+    DescriptionInformationBlock, DeviceInformation, DeviceStatus, HPAI, KNXMedium, SearchRequestParameterBuilder,
+    ServiceFamily, SupportedService,
 };
 use zweidraehte_proto::messages::knxip::{
     KNXnetIPServiceFamily, SearchRequestBuilder, SearchRequestExtendedBuilder, SearchResponse, SearchResponseExtended,
@@ -52,6 +52,9 @@ pub struct FoundInterface {
     pub medium: Option<BusMedium>,
     /// KNX serial number, if advertised by the interface.
     pub serial_number: Option<[u8; 6]>,
+    /// Whether it was in programming mode when it answered. `false` also for
+    /// one that does not say.
+    pub in_programming_mode: bool,
     /// How many of its tunnels are free, if the interface says so.
     pub tunnels: Option<TunnelCount>,
     /// Transport used to access the interface.
@@ -131,7 +134,15 @@ impl FoundInterface {
     /// An interface of `name` reached by `access` that said nothing more
     /// about itself, for frontends that replay or simulate a search.
     pub fn new(name: impl Into<String>, access: InterfaceAccess) -> Self {
-        Self { name: name.into(), individual_address: None, medium: None, serial_number: None, tunnels: None, access }
+        Self {
+            name: name.into(),
+            individual_address: None,
+            medium: None,
+            serial_number: None,
+            in_programming_mode: false,
+            tunnels: None,
+            access,
+        }
     }
 
     /// Construct a tunnel or USB target from this discovery result. A routing-only
@@ -562,6 +573,7 @@ fn describe(
         individual_address: Some(device.individual_address),
         medium,
         serial_number: Some(device.knx_serial_number).filter(|serial| *serial != [0; 6]),
+        in_programming_mode: device.device_status == DeviceStatus::ProgrammingMode,
         tunnels: None,
         access: InterfaceAccess::Ip {
             control,
@@ -622,6 +634,7 @@ pub async fn search_usb() -> Result<Vec<FoundInterface>> {
             individual_address: None,
             medium: None,
             serial_number: None,
+            in_programming_mode: false,
             tunnels: None,
             access: InterfaceAccess::Usb { vendor_id: device.vendor_id, product_id: device.product_id },
         };
@@ -640,8 +653,8 @@ pub async fn search_usb() -> Result<Vec<FoundInterface>> {
 pub(super) mod tests {
     use super::*;
     use zweidraehte_proto::messages::knxip::substructs::{
-        DescriptionInformationBlockBuilder, DeviceStatus, SecuredServiceFamiliesBuilder,
-        SupportedServiceFamiliesBuilder, TunnelingInfoBuilder, TunnelingSlotInfo,
+        DescriptionInformationBlockBuilder, SecuredServiceFamiliesBuilder, SupportedServiceFamiliesBuilder,
+        TunnelingInfoBuilder, TunnelingSlotInfo,
     };
     use zweidraehte_proto::messages::knxip::{SearchRequest, SearchResponseBuilder, SearchResponseExtendedBuilder};
 
@@ -744,6 +757,22 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_answer_tells_a_pressed_programming_button() {
+        let services = services(&[ServiceFamily::Core]);
+        let pressed = DeviceInformation { device_status: DeviceStatus::ProgrammingMode, ..device("Line 1") };
+        let control = HPAI::Ipv4Udp { addr: Ipv4Addr::new(192, 168, 1, 21), port: 3671 };
+        let builder = SearchResponseBuilder::new(control, pressed, &services);
+        let mut octets = vec![0u8; builder.bytes_len()];
+        {
+            let mut slice: &mut [u8] = &mut octets;
+            slice.serialize(&builder);
+        }
+
+        let sender = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 21), 3671);
+        assert!(answered(&octets, sender).expect("a search response").in_programming_mode);
+    }
+
+    #[test]
     fn an_answer_describes_the_server_and_what_it_offers() {
         let sender = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 3671);
         let named = HPAI::Ipv4Udp { addr: Ipv4Addr::new(192, 168, 1, 21), port: 3671 };
@@ -754,6 +783,7 @@ pub(super) mod tests {
         assert_eq!(found.individual_address, Some(IndividualAddress::new(1, 1, 0)));
         assert_eq!(found.medium, Some(BusMedium::Tp1));
         assert_eq!(found.serial_number, Some([0x00, 0xFA, 1, 2, 3, 4]));
+        assert!(!found.in_programming_mode);
 
         // The endpoint the server names goes before where it answered from.
         let control = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 21), 3671);

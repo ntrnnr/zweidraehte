@@ -6,13 +6,14 @@
 
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zweidraehte_client::cli::SecurityArgs;
+use zweidraehte_client::security::Keyring;
 use zweidraehte_client::{BusTarget, IndividualAddress, KnxBus, local_networks};
 use zweidraehte_commissioning::interface::{InterfaceKnowledge, UsableInterface};
 use zweidraehte_commissioning::report::{comparison_lines, info_lines, read_lines};
@@ -25,12 +26,15 @@ use zweidraehte_project::{
     KeyId, KeyKind, KeyMaterialSource, KeyScope, ProjectDeviceId, ProjectStore, format_serial, project_keyring,
 };
 
+use self::direct::DirectDevice;
 use self::interface::InterfaceChooser;
 use crate::error_message;
-use crate::interface::{RoutingSelection, SearchPlan, search};
+use crate::interface::{InterfaceSearch, RoutingSelection, SearchPlan, search};
 
+mod direct;
 mod interface;
 
+pub use self::direct::{DirectAccess, NotDirect};
 pub use self::interface::{ChosenInterface, InterfaceRequest};
 
 /// How long a load waits for the programming button.
@@ -248,6 +252,10 @@ pub enum WorkerMessage {
     InterfaceRequest(InterfaceRequest),
     /// The interface that was chosen by itself or by the operator.
     Interface(Box<UsableInterface>),
+    /// Whether the KNX IP device of the operation is reached over a connection
+    /// to itself. Only sent for such a device, before anything is said of an
+    /// interface.
+    Direct(DirectAccess),
     Done(Result<WorkerOutcome, String>),
 }
 
@@ -362,7 +370,8 @@ pub struct WorkerOutcome {
     pub status_scope: BTreeSet<ProjectDeviceId>,
 }
 
-/// What a job reaches the bus through.
+/// What a job reaches the bus through. A KNX IP device alone is reached over a
+/// connection to itself where that works, whatever this says.
 #[derive(Debug, Clone)]
 pub enum JobTarget {
     /// The interface chosen before the job.
@@ -370,78 +379,17 @@ pub enum JobTarget {
     /// KNXnet/IP routing, on a network that is looked up by its name.
     Routing(RoutingSelection),
     /// The interface the project's topology, what is known of interfaces and
-    /// a search on `networks` choose for the job's devices, once they are
-    /// planned.
-    Automatic { networks: Vec<Ipv4Addr>, knowledge: InterfaceKnowledge },
-}
-
-impl JobTarget {
-    /// The interface that reaches `devices`, searched for where it is
-    /// automatic. A secured tunnel takes its credentials from what the
-    /// operator entered, the keyring of `security`, or else from the
-    /// project's own keys.
-    async fn resolve(
-        &self,
-        project_path: &Path,
-        security: &SecurityArgs,
-        devices: &[ProjectDeviceId],
-        tx: &Sender<WorkerMessage>,
-        control: &mut UnboundedReceiver<Answer>,
-    ) -> Result<BusTarget, String> {
-        let (networks, knowledge) = match self {
-            Self::Fixed(target) => return Ok(target.clone()),
-            Self::Routing(selection) => return routing_target(selection, project_path, security),
-            Self::Automatic { networks, knowledge } => (networks, knowledge),
-        };
-
-        stage(tx, "Searching for an interface");
-
-        let found = search(SearchPlan { addresses: networks.clone(), notes: Vec::new() }).await;
-
-        let store = ProjectStore::open(project_path).map_err(|error| format!("opening project: {error}"))?;
-        let keyring = match security.keyring_path() {
-            Some(_) => security.load_keyring().map_err(|error| format!("loading the keyring: {error}"))?,
-            None => project_keyring(&store).ok(),
-        };
-        let chooser = InterfaceChooser { project: store.authored(), devices, keyring: keyring.as_ref() };
-
-        // An interface is only known to have a free tunnel once one is open.
-        // It is closed again, as the operation opens its own with the keys of
-        // its devices.
-        let connect = async |target: &BusTarget| {
-            let bus = KnxBus::connect(target).await.map_err(|error| error.to_string())?;
-
-            bus.disconnect().await.map_err(|error| error.to_string())
-        };
-        let ask = async |request| {
-            let _ = tx.send(WorkerMessage::InterfaceRequest(request));
-
-            loop {
-                match control.recv().await {
-                    Some(Answer::Interface(chosen)) => return Some(*chosen),
-                    Some(Answer::Cancel) | None => return None,
-                    // Left over from an earlier prompt.
-                    Some(_) => {}
-                }
-            }
-        };
-        let (interface, target) =
-            chooser.choose(found, knowledge.clone(), connect, ask, |text| stage(tx, text)).await?;
-
-        let _ = tx.send(WorkerMessage::Interface(Box::new(interface)));
-
-        Ok(target)
-    }
+    /// a search choose for the job's devices, once they are planned.
+    Automatic,
 }
 
 /// What opens the routing of `selection` now.
 fn routing_target(
     selection: &RoutingSelection,
-    project_path: &Path,
+    store: &ProjectStore,
     security: &SecurityArgs,
 ) -> Result<BusTarget, String> {
     let present = local_networks().map_err(|error| format!("listing this machine's networks: {error}"))?;
-    let store = ProjectStore::open(project_path).map_err(|error| format!("opening project: {error}"))?;
 
     // A keyring stands in for the keys of the project. Otherwise only this key
     // is read: that another one is missing is no reason against routing.
@@ -471,6 +419,9 @@ pub struct Job {
     pub request: OperationRequest,
     pub project_path: PathBuf,
     pub target: JobTarget,
+    /// Where this computer's networks are searched for interfaces.
+    pub networks: Vec<Ipv4Addr>,
+    pub knowledge: InterfaceKnowledge,
     pub master_data: Option<PathBuf>,
     pub security: SecurityArgs,
 }
@@ -531,16 +482,137 @@ impl Job {
             .map_err(|error| format!("loading project inputs: {}", error_message(&error)))
     }
 
-    /// The interface that reaches every device of `programming`.
+    /// What reaches every device of `programming`: a connection to the device
+    /// itself, or else the interface of [`Self::target`].
     async fn interface(
         &self,
         programming: &ProjectProgramming,
         tx: &Sender<WorkerMessage>,
         control: &mut UnboundedReceiver<Answer>,
     ) -> Result<BusTarget, String> {
-        let devices: Vec<_> = programming.plan().devices().iter().map(|device| device.id().clone()).collect();
+        let store = ProjectStore::open(&self.project_path).map_err(|error| format!("opening project: {error}"))?;
+        let planned = programming.plan().devices();
 
-        self.target.resolve(&self.project_path, &self.security, &devices, tx, control).await
+        // One search does for both.
+        let mut found = None;
+
+        let is_direct_already = matches!(self.target, JobTarget::Fixed(BusTarget::IpDeviceManagement(_)));
+        if !is_direct_already
+            && let [device] = planned
+            && let Some(device) = DirectDevice::of(device, store.authored())
+        {
+            match self.direct_target(&device, &store, &mut found, tx).await {
+                Ok(target) => {
+                    let _ = tx.send(WorkerMessage::Direct(DirectAccess { device: device.id, refusal: None }));
+
+                    return Ok(target);
+                }
+                Err(refusal) => {
+                    let _ = tx.send(WorkerMessage::Direct(DirectAccess { device: device.id, refusal: Some(refusal) }));
+                }
+            }
+        }
+
+        match &self.target {
+            JobTarget::Fixed(target) => Ok(target.clone()),
+            JobTarget::Routing(selection) => routing_target(selection, &store, &self.security),
+            JobTarget::Automatic => {
+                let devices: Vec<_> = planned.iter().map(|device| device.id().clone()).collect();
+                let found = match found {
+                    Some(found) => found,
+                    None => self.search(tx).await,
+                };
+
+                self.automatic_target(&devices, &store, found, tx, control).await
+            }
+        }
+    }
+
+    async fn search(&self, tx: &Sender<WorkerMessage>) -> InterfaceSearch {
+        stage(tx, "Searching for interfaces");
+
+        search(SearchPlan { addresses: self.networks.clone(), notes: Vec::new() }).await
+    }
+
+    /// The keys of secured interfaces, except for those that were entered: of
+    /// the ETS keyring, or else of the project.
+    fn keyring(&self, store: &ProjectStore) -> Result<Option<Keyring>, String> {
+        match self.security.keyring_path() {
+            Some(_) => self.security.load_keyring().map_err(|error| format!("loading the keyring: {error}")),
+            None => Ok(project_keyring(store).ok()),
+        }
+    }
+
+    /// A connection to `device` itself. The search for it is left in `found`.
+    async fn direct_target(
+        &self,
+        device: &DirectDevice,
+        store: &ProjectStore,
+        found: &mut Option<InterfaceSearch>,
+        tx: &Sender<WorkerMessage>,
+    ) -> Result<BusTarget, NotDirect> {
+        if let Some(refusal) = device.ruled_out() {
+            return Err(refusal);
+        }
+
+        let keyring = self.keyring(store).map_err(NotDirect::Credentials)?;
+        let found = found.insert(self.search(tx).await);
+
+        // As with an interface, the operation opens its own connection, with
+        // the keys of its device. The device takes one at a time.
+        let connect = async |target: &BusTarget| {
+            stage(tx, &format!("Connecting to {} itself", device.id));
+
+            let bus = KnxBus::connect(target).await.map_err(|error| error.to_string())?;
+            let serial = bus.local_interface().and_then(|local| local.serial);
+            bus.disconnect().await.map_err(|error| error.to_string())?;
+
+            Ok(serial)
+        };
+
+        device.target(store.authored(), &found.found, &self.knowledge, keyring.as_ref(), connect).await
+    }
+
+    /// The interface of those `found` that reaches `devices` best. A secured
+    /// tunnel takes its credentials from what the operator entered, the
+    /// keyring, or else from the project's own keys.
+    async fn automatic_target(
+        &self,
+        devices: &[ProjectDeviceId],
+        store: &ProjectStore,
+        found: InterfaceSearch,
+        tx: &Sender<WorkerMessage>,
+        control: &mut UnboundedReceiver<Answer>,
+    ) -> Result<BusTarget, String> {
+        let keyring = self.keyring(store)?;
+        let chooser = InterfaceChooser { project: store.authored(), devices, keyring: keyring.as_ref() };
+
+        // An interface is only known to have a free tunnel once one is open.
+        // It is closed again, as the operation opens its own with the keys of
+        // its devices.
+        let connect = async |target: &BusTarget| {
+            let bus = KnxBus::connect(target).await.map_err(|error| error.to_string())?;
+
+            bus.disconnect().await.map_err(|error| error.to_string())
+        };
+        let ask = async |request| {
+            let _ = tx.send(WorkerMessage::InterfaceRequest(request));
+
+            loop {
+                match control.recv().await {
+                    Some(Answer::Interface(chosen)) => return Some(*chosen),
+                    Some(Answer::Cancel) | None => return None,
+                    // Left over from an earlier prompt.
+                    Some(_) => {}
+                }
+            }
+        };
+        let (interface, target) =
+            chooser.choose(found, self.knowledge.clone(), connect, ask, |text| stage(tx, text)).await?;
+
+        let _ = tx.send(WorkerMessage::Interface(Box::new(interface)));
+
+        Ok(target)
     }
 }
 
@@ -1062,6 +1134,7 @@ mod tests {
     use crate::fixture::bench;
     use crate::interface::{RoutingKey, RoutingSelection};
     use crate::keys::EditableKey;
+    use crate::project::ProjectEditor;
 
     use super::{
         Answer, PROGRAMMING_MODE_TIMEOUT, ProgrammingOperation, ProgrammingScope, UnloadScope,
@@ -1070,7 +1143,7 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::mpsc::unbounded_channel;
     use zweidraehte_download::ProgrammingModeWait;
-    use zweidraehte_project::ProjectDeviceId;
+    use zweidraehte_project::{ProjectDeviceId, ProjectStore};
 
     #[test]
     fn secure_routing_takes_the_backbone_key_of_the_project() {
@@ -1084,11 +1157,12 @@ mod tests {
         let security = SecurityArgs::default();
         editor.save(None).expect("the bench saves");
 
-        let error = routing_target(&selection, editor.path(), &security).err();
+        let open = |editor: &ProjectEditor| ProjectStore::open(editor.path()).expect("the bench opens");
+        let error = routing_target(&selection, &open(&editor), &security).err();
         assert!(error.is_some_and(|error| error.starts_with("the backbone key for secure routing")));
 
         editor.persist_key(&EditableKey::BackboneKey, &"0A".repeat(16)).expect("it is a key");
-        let key_of = |selection: &RoutingSelection| match routing_target(selection, editor.path(), &security) {
+        let key_of = |selection: &RoutingSelection| match routing_target(selection, &open(&editor), &security) {
             Ok(BusTarget::IpRouting(target)) => target.security.map(|security| security.backbone_key),
             other => panic!("routing, and not {other:?}"),
         };

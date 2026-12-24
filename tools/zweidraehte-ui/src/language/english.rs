@@ -135,6 +135,22 @@ pub const TEXTS: Texts = Texts {
     lacks_credentials: "Takes only secure tunnels, and the password is missing",
     cannot_connect: |reason| format!("No connection: {reason}"),
     goes_through: |interface| format!("Interface: {interface}"),
+    goes_direct: "Direct IP connection to the device",
+    goes_not_direct: |reason| format!("No direct IP connection to the device: {reason}"),
+    lacks_serial_number: "its serial number is not known",
+    not_on_the_network: "it does not answer on the searched networks",
+    nothing_in_programming_mode: "its serial number is not known, and no IP device is in programming mode",
+    several_in_programming_mode: |count| {
+        format!("its serial number is not known, and {count} IP devices are in programming mode")
+    },
+    other_in_programming_mode: |device| format!("{device} is in programming mode"),
+    lacks_device_management: "it cannot be loaded over IP",
+    keeps_other_address: |address| format!("it still has the address {address}"),
+    secures_other_address: |address| {
+        format!("it still has the address {address}, which a secured device changes only over the bus")
+    },
+    unloads_over_bus: "the address is unloaded over the bus",
+    lacks_management_password: "its management password is missing",
     enter_credentials: "Enter credentials",
     interface_credentials: "Credentials of the interface",
     asks_credentials: "This interface takes only secure tunnels.",

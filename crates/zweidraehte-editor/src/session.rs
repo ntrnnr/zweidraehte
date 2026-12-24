@@ -353,15 +353,17 @@ impl Session {
         let target = match &self.settings.interface {
             InterfaceSelection::Fixed(target) => JobTarget::Fixed(target.clone()),
             InterfaceSelection::Routing(routing) => JobTarget::Routing(routing.clone()),
-            InterfaceSelection::Automatic => {
-                JobTarget::Automatic { networks: self.search_plan().addresses, knowledge: self.knowledge.clone() }
-            }
+            InterfaceSelection::Automatic => JobTarget::Automatic,
         };
+
+        let networks = self.search_plan().addresses;
 
         let worker = (self.start_worker)(Job {
             request: self.operations[index].request().clone(),
             project_path: self.editor.path().to_owned(),
             target,
+            networks,
+            knowledge: self.knowledge.clone(),
             master_data: self.settings.master_data.clone(),
             security: self.settings.security.clone(),
         });

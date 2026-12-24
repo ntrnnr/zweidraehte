@@ -9,8 +9,8 @@ use zweidraehte_commissioning::{Error as ProjectError, ProjectBatchReport, ReadP
 use zweidraehte_project::{ProjectDeviceId, format_serial, parse_access_key, parse_fdsk};
 
 use crate::worker::{
-    Answer, ChosenInterface, DeviceTask, InterfaceRequest, LoadQuestion, OperationRequest, Worker, WorkerMessage,
-    WorkerOutcome,
+    Answer, ChosenInterface, DeviceTask, DirectAccess, InterfaceRequest, LoadQuestion, OperationRequest, Worker,
+    WorkerMessage, WorkerOutcome,
 };
 
 /// Names an operation of a session for as long as the session lives.
@@ -92,6 +92,7 @@ pub struct Operation {
     data: Option<(u64, u64)>,
     prompt: Option<Prompt>,
     interface: Option<UsableInterface>,
+    direct: Option<DirectAccess>,
     result: Option<Result<String, String>>,
     execution: Option<ProjectResult<ProjectBatchReport>>,
 }
@@ -116,6 +117,7 @@ impl Operation {
             data: None,
             prompt: None,
             interface: None,
+            direct: None,
             result: None,
             execution: None,
         }
@@ -155,6 +157,12 @@ impl Operation {
     /// operator had chosen one beforehand.
     pub fn interface(&self) -> Option<&UsableInterface> {
         self.interface.as_ref()
+    }
+
+    /// Whether the operation reaches its KNX IP device over a connection to
+    /// it. `None` for any other operation, and before that is known.
+    pub fn direct(&self) -> Option<&DirectAccess> {
+        self.direct.as_ref()
     }
 
     /// How many controls of the load procedure are done, out of how many;
@@ -431,6 +439,13 @@ impl Operation {
             WorkerMessage::Interface(interface) => {
                 self.advance(Some(format!("Interface: {interface}")));
                 self.interface = Some(*interface);
+            }
+            WorkerMessage::Direct(access) => {
+                self.advance(Some(match &access.refusal {
+                    None => format!("Connected to {} itself", access.device),
+                    Some(reason) => format!("No connection to {} itself: {reason}", access.device),
+                }));
+                self.direct = Some(access);
             }
             WorkerMessage::Done(_) => unreachable!("the caller handles the last message"),
         }

@@ -18,7 +18,7 @@ use zweidraehte_editor::{Operation, OperationId, OperationState, Prompt, PromptE
 use zweidraehte_project::{AuthoredProject, ProjectDeviceId, format_serial};
 use zweidraehte_proto::address::IndividualAddress;
 
-use crate::connection::usable_label;
+use crate::connection::{describe_not_direct, usable_label};
 use crate::contents::{device_label, name_or};
 use crate::dialog::{self, Choice, Heading, Question, Reason, field};
 use crate::icons;
@@ -677,8 +677,16 @@ impl OperationsView {
     }
 }
 
-/// What an operation reaches the bus through, where it chose that itself.
+/// What an operation reaches its devices through, where it chose that itself.
 fn show_interface(ui: &mut Ui, session: &Session, operation: &Operation) {
+    if let Some(access) = operation.direct() {
+        let text = match &access.refusal {
+            None => texts().goes_direct.to_owned(),
+            Some(reason) => (texts().goes_not_direct)(&describe_not_direct(session, reason)),
+        };
+        ui.add(Label::new(RichText::new(text).weak()).wrap());
+    }
+
     if let Some(interface) = operation.interface() {
         let text = (texts().goes_through)(&usable_label(session, interface));
         ui.add(Label::new(RichText::new(text).weak()).wrap());

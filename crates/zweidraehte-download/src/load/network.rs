@@ -251,6 +251,15 @@ impl<'s, 'l, D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Addressin
                 self.record.address_loaded();
             }
 
+            // Where the project knew no serial number, this is the device it
+            // has from now on. Another one than known is a replacement, which
+            // the security stage has to notice by the difference.
+            if let Some(serial) = interface.serial
+                && self.record.known_serial().is_none()
+            {
+                self.record.serial_reported(serial);
+            }
+
             return Ok(Addressed { serial: interface.serial, key: None, local: true, local_refused: !taken });
         }
 

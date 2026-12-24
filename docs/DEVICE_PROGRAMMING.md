@@ -162,11 +162,37 @@ A USB interface's own application cannot be loaded: that needs the cEMI
 transport layer of a local connection, which the USB connector does not
 offer. A KNX/IP device's application can, over `--device-management`.
 
-When a load has given a KNX/IP device its address and IP configuration, it
-looks for the device by serial number and, if the device offers device
-management version 2, loads the rest over a direct device management
-connection. A device managed under Data Secure stays on the connection the
-load started on.
+The TUI and the desktop editor reach a single KNX/IP device over a connection
+to itself from the start, even if an interface was chosen by hand. This needs
+no interface and passes no coupler. The device is found by its serial number.
+If the project knows none and the operation gives the device its address, it is
+the one KNX/IP device in programming mode, whose button has to be pressed before
+the operation starts. The connection is secured with the management password
+where one is known. Data Secure works over it as over the bus (03/08/09
+§2.2.1.4.3).
+
+The operation says which way it takes. It uses the chosen interface, or searches
+for one, in these cases:
+
+- the device does not answer, or offers no device management version 2;
+- its serial number is not known, and none or several KNX/IP devices are in
+  programming mode, or the one in it is another device of the project;
+- it has another address than in the project, and the operation gives it none.
+  A device that was loaded with a key takes an address only over the bus;
+- its address is to be unloaded, or it is readdressed from an address that the
+  operator named;
+- it secures its management, and its password is not known;
+- several devices are loaded in one operation.
+
+A load whose restart gives the device another IP address, or secures its
+management, loses the connection. This is no problem at the end of a load, where
+devices restart. The next operation finds the device again.
+
+Over any other connection, a load that has given a KNX/IP device its address and
+IP configuration looks for the device by serial number and, if the device offers
+device management version 2, loads the rest over a direct device management
+connection. A device managed under Data Secure stays on the connection the load
+started on.
 
 ## Project directory
 

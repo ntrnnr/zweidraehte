@@ -135,6 +135,22 @@ pub const TEXTS: Texts = Texts {
     lacks_credentials: "Lässt nur gesicherte Tunnel zu, und das Passwort fehlt",
     cannot_connect: |reason| format!("Keine Verbindung: {reason}"),
     goes_through: |interface| format!("Schnittstelle: {interface}"),
+    goes_direct: "Direkte IP-Verbindung zum Gerät",
+    goes_not_direct: |reason| format!("Keine direkte IP-Verbindung zum Gerät: {reason}"),
+    lacks_serial_number: "Seriennummer nicht bekannt",
+    not_on_the_network: "keine Antwort in den durchsuchten Netzwerken",
+    nothing_in_programming_mode: "Seriennummer nicht bekannt, und kein IP-Gerät ist im Programmiermodus",
+    several_in_programming_mode: |count| {
+        format!("Seriennummer nicht bekannt, und {count} IP-Geräte sind im Programmiermodus")
+    },
+    other_in_programming_mode: |device| format!("{device} ist im Programmiermodus"),
+    lacks_device_management: "Laden über IP wird nicht unterstützt",
+    keeps_other_address: |address| format!("Gerät hat noch die Adresse {address}"),
+    secures_other_address: |address| {
+        format!("Gerät hat noch die Adresse {address}, die bei gesicherten Geräten nur über den Bus änderbar ist")
+    },
+    unloads_over_bus: "die Adresse wird über den Bus entladen",
+    lacks_management_password: "das Verwaltungspasswort fehlt",
     enter_credentials: "Zugangsdaten eingeben",
     interface_credentials: "Zugangsdaten der Schnittstelle",
     asks_credentials: "Diese Schnittstelle lässt nur gesicherte Tunnel zu.",

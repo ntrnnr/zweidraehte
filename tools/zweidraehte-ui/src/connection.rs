@@ -23,7 +23,7 @@ use zweidraehte_editor::interface::{
     CredentialProblem, EnteredCredentials, InterfaceError, InterfaceSearch, InterfaceSelection, InterfaceWatch,
     ListedInterface, is_same_interface, reaches_a_bus, target_for, target_label,
 };
-use zweidraehte_editor::worker::InterfaceRequest;
+use zweidraehte_editor::worker::{InterfaceRequest, NotDirect};
 use zweidraehte_editor::{OperationId, Prompt, Session};
 use zweidraehte_project::ProjectDeviceId;
 
@@ -649,6 +649,27 @@ fn describe_refusal(session: &Session, reason: &Refusal) -> String {
         Refusal::OtherAddress { device, reported } => (texts().has_other_address)(&name(device), &reported.to_string()),
         Refusal::Credentials(_) => texts().lacks_credentials.to_owned(),
         Refusal::Connection(error) => (texts().cannot_connect)(error),
+        // One that was added since is said in the words of the library.
+        other => other.to_string(),
+    }
+}
+
+/// Why an operation has no connection to its IP device itself.
+pub fn describe_not_direct(session: &Session, reason: &NotDirect) -> String {
+    match reason {
+        NotDirect::NoSerialNumber => texts().lacks_serial_number.to_owned(),
+        NotDirect::NotFound => texts().not_on_the_network.to_owned(),
+        NotDirect::NotInProgrammingMode => texts().nothing_in_programming_mode.to_owned(),
+        NotDirect::SeveralInProgrammingMode(count) => (texts().several_in_programming_mode)(*count),
+        NotDirect::OtherDevice(device) => {
+            (texts().other_in_programming_mode)(&label_of_device(session.editor().project(), device))
+        }
+        NotDirect::NoDeviceManagement => texts().lacks_device_management.to_owned(),
+        NotDirect::OtherAddress(address) => (texts().keeps_other_address)(&address.to_string()),
+        NotDirect::SecuredAddress(address) => (texts().secures_other_address)(&address.to_string()),
+        NotDirect::UnloadsAddress => texts().unloads_over_bus.to_owned(),
+        NotDirect::Credentials(_) => texts().lacks_management_password.to_owned(),
+        NotDirect::Connection(error) => error.clone(),
         // One that was added since is said in the words of the library.
         other => other.to_string(),
     }

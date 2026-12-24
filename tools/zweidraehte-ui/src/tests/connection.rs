@@ -8,7 +8,9 @@ use zweidraehte_client::{BusTarget, SecureTunnelTarget};
 use zweidraehte_commissioning::interface::{InterfaceKey, Refusal, RefusedInterface, UsableInterface};
 use zweidraehte_editor::interface::{InterfaceSelection, RoutingKey};
 use zweidraehte_editor::keys::EditableKey;
-use zweidraehte_editor::worker::{Answer, ChosenInterface, InterfaceRequest, ProgrammingOperation, WorkerMessage};
+use zweidraehte_editor::worker::{
+    Answer, ChosenInterface, DirectAccess, InterfaceRequest, NotDirect, ProgrammingOperation, WorkerMessage,
+};
 
 use super::operations::{Bus, choose, program, window_on_bus};
 use super::*;
@@ -272,6 +274,29 @@ fn an_operation_asks_before_it_uses_an_interface_the_project_does_not_know() {
     bus.say(WorkerMessage::Interface(Box::new(interface)));
     harness.run_steps(20);
     assert!(has_text(&harness, "Interface: 1.1.9 Neighbour, 1 coupler in between"));
+}
+
+/// An IP device needs no interface. Where it gets one all the same, the
+/// operator is told why.
+#[test]
+fn an_operation_says_whether_it_reaches_its_device_directly() {
+    let (project, bus) = (house_with_serial(), Bus::default());
+    let mut harness = window_on_bus(&project, &bus);
+    click_row(&mut harness, "1.1.100 Actuator 0083:00000001", Modifiers::NONE);
+    choose(&mut harness, "Program the changes");
+
+    let device = ProjectDeviceId::new("actuator").expect("literal is an identifier");
+    bus.say(WorkerMessage::Direct(DirectAccess { device: device.clone(), refusal: Some(NotDirect::NotFound) }));
+    let interface = UsableInterface { found: server("Near", 1), device: None, couplers: Some(0), is_secured: false };
+    bus.say(WorkerMessage::Interface(Box::new(interface)));
+    harness.run_steps(20);
+    let reason = "No direct IP connection to the device: it does not answer on the searched networks";
+    assert!(has_text(&harness, reason));
+    assert!(has_text(&harness, "Interface: 1.1.1 Near, on the same line"));
+
+    bus.say(WorkerMessage::Direct(DirectAccess { device, refusal: None }));
+    harness.run_steps(20);
+    assert!(has_text(&harness, "Direct IP connection to the device"));
 }
 
 #[test]
