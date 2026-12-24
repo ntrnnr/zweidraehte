@@ -50,6 +50,19 @@ pub fn show<T: Copy>(
     cancel: T,
     body: impl FnOnce(&mut Ui),
 ) -> Option<T> {
+    show_with(ui, heading, choices, (texts().cancel, cancel), body)
+}
+
+/// The same for a dialog that has nothing to cancel: `last` is its last button,
+/// and the answer that closes it.
+pub fn show_with<T: Copy>(
+    ui: &Ui,
+    heading: &Heading<'_>,
+    choices: &[Choice<T>],
+    last: (&str, T),
+    body: impl FnOnce(&mut Ui),
+) -> Option<T> {
+    let (last_text, cancel) = last;
     let palette = Palette::from_ui(ui);
     let mut answer = None;
 
@@ -87,7 +100,7 @@ pub fn show<T: Copy>(
                 ui.spacing_mut().item_spacing.x = 8.0;
 
                 // From the right, so the last one comes first.
-                if ui.add(button(texts().cancel)).clicked() {
+                if ui.add(button(last_text)).clicked() {
                     answer = Some(cancel);
                 }
                 for (index, choice) in choices.iter().enumerate().rev() {

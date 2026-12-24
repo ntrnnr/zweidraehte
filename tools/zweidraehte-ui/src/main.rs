@@ -23,6 +23,7 @@ mod hex;
 mod highlight;
 mod home;
 mod icons;
+mod importing;
 mod language;
 mod layout;
 mod logo;

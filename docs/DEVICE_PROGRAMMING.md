@@ -190,6 +190,41 @@ Opening, checking, and dry-running a project do not create keys or state. Use
 the same random `state_id`. A mismatch or missing mutable state blocks secure
 group sending until explicit recovery.
 
+## Importing an ETS project
+
+`import-ets` makes a project from a `.knxproj`, with its products, keys and
+passwords. The project must not exist yet:
+
+```sh
+cargo run --release -p knx-config --bin knx-loader -- \
+  --project house/house.knx import-ets House.knxproj
+```
+
+A protected file needs `--password-file` with its password on the first line.
+Of a file with several installations the first one is taken, or the one that
+`--installation` names. In `zweidraehte-ui`, "Import ETS project" on the start
+page does the same, and so does a `.knxproj` dropped onto the window.
+
+The parameters of a device are given to its product, and the project says what
+then differs from the defaults. What the project has no place for is listed
+after the import:
+
+| In the file | In the project |
+| --- | --- |
+| Functions, usage of rooms, own texts of objects | left out |
+| Values of parameters that others hide | left out; they do not reach the device |
+| Links of objects that the parameters hide | left out |
+| Data type without a subtype (`DPT-13`) | no data type |
+| Ranges other than the main and middle groups | left out, but not their addresses |
+| Device without an address of its own | the next free one |
+| Segment without a segment coupler | its devices are on the main segment |
+| KNX/IP passwords of a device without a tool key | left out; it is not commissioned securely |
+
+The password of the file does not protect the project. Its keys are in
+`keys.toml`, which only the user can read. The programming status starts out
+empty, as the file does not say what the devices hold: each of them has to be
+loaded completely once.
+
 ## Project language
 
 These examples use illustrative package digests and catalogue item IDs. For

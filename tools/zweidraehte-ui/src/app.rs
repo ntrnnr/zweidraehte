@@ -15,6 +15,7 @@ use crate::connection::Interfaces;
 use crate::dialog::{Choice, Heading, Question, Reason};
 use crate::files::FilePicker;
 use crate::home::{self, HomeAction, RecentProject, RecentProjects, project_name};
+use crate::importing::{Import, ImportAction};
 use crate::language::{Language, set_language, texts};
 use crate::logo;
 use crate::settings::{Settings, set_expert_mode};
@@ -34,6 +35,15 @@ enum Page {
     Home,
     Settings,
     Project(usize),
+}
+
+/// What a file dialog is open for.
+#[derive(Debug, Clone, Copy)]
+enum Purpose {
+    Open,
+    Import,
+    /// The folder that an imported project goes to.
+    ImportInto,
 }
 
 /// What is to be closed once the user has decided about unsaved edits.
@@ -56,7 +66,8 @@ pub struct App {
     recent: RecentProjects,
     settings: Settings,
     interfaces: Interfaces,
-    picker: FilePicker<()>,
+    picker: FilePicker<Purpose>,
+    import: Import,
     /// Master Data to look up datapoint types in.
     datapoint_types: Vec<PathBuf>,
     /// Why the last project could not be opened.
@@ -85,6 +96,7 @@ impl App {
             recent: storage.and_then(|storage| get_value(storage, RECENT_PROJECTS)).unwrap_or_default(),
             interfaces: Interfaces::default(),
             picker: FilePicker::default(),
+            import: Import::default(),
             datapoint_types: Vec::new(),
             problem: None,
             closing: None,
@@ -144,6 +156,12 @@ impl App {
     #[cfg(test)]
     pub fn workspace_mut(&mut self) -> &mut Workspace {
         self.projects.last_mut().expect("a project is open")
+    }
+
+    /// Ask about an import of `file`, as after it was picked.
+    #[cfg(test)]
+    pub fn import(&mut self, file: PathBuf) {
+        self.import.ask(file);
     }
 
     #[cfg(test)]
@@ -281,19 +299,44 @@ impl App {
             .add_filter(texts().project_files, &["knx"])
             .pick_file();
 
-        self.picker.show(context, (), dialog);
+        self.picker.show(context, Purpose::Open, dialog);
+    }
+
+    fn pick_import(&mut self, context: &Context) {
+        let dialog = AsyncFileDialog::new()
+            .set_title(texts().import_ets_project)
+            .add_filter(texts().ets_project_files, &["knxproj"])
+            .pick_file();
+
+        self.picker.show(context, Purpose::Import, dialog);
+    }
+
+    fn pick_import_folder(&mut self, context: &Context) {
+        let dialog = AsyncFileDialog::new().set_title(texts().choose_folder).pick_folder();
+
+        self.picker.show(context, Purpose::ImportInto, dialog);
+    }
+
+    /// Open `path`, a project of its own or one of ETS.
+    fn take(&mut self, path: &Path) {
+        if has_ending(path, "knxproj") { self.import.ask(path.to_path_buf()) } else { self.open(path) }
     }
 
     fn take_files(&mut self, context: &Context) {
-        for path in self.picker.take().map(|((), files)| files).unwrap_or_default() {
-            self.open(&path);
+        if let Some((purpose, files)) = self.picker.take() {
+            for path in files {
+                match purpose {
+                    Purpose::Open => self.take(&path),
+                    Purpose::Import => self.import.ask(path),
+                    Purpose::ImportInto => self.import.set_folder(&path),
+                }
+            }
         }
 
         // Products go into the project that is in front.
         let dropped = context.input(|input| input.raw.dropped_files.clone());
-        let is_product = |path: &Path| path.extension().is_some_and(|end| end.eq_ignore_ascii_case("knxprod"));
         let (products, projects): (Vec<_>, Vec<_>) =
-            dropped.iter().map(|file| file.path().to_path_buf()).partition(|path| is_product(path));
+            dropped.iter().map(|file| file.path().to_path_buf()).partition(|path| has_ending(path, "knxprod"));
 
         match self.page {
             _ if products.is_empty() => {}
@@ -301,7 +344,7 @@ impl App {
             _ => self.problem = Some(texts().open_project_first.to_owned()),
         }
         for path in projects {
-            self.open(&path);
+            self.take(&path);
         }
     }
 
@@ -328,10 +371,16 @@ impl App {
             .show(ui, |ui| self.show_bar(ui));
 
         self.show_problem(ui);
+        match self.import.show(ui) {
+            Some(ImportAction::PickFolder) => self.pick_import_folder(&ui.ctx().clone()),
+            Some(ImportAction::Open(path)) => self.open(&path),
+            None => {}
+        }
 
         match self.page {
             Page::Home => match home::show(ui, &self.recent) {
                 Some(HomeAction::Pick) => self.pick_project(&ui.ctx().clone()),
+                Some(HomeAction::Import) => self.pick_import(&ui.ctx().clone()),
                 Some(HomeAction::Open(path)) => self.open(&path),
                 Some(HomeAction::Forget(path)) => self.recent.forget(&path),
                 None => {}
@@ -398,6 +447,10 @@ impl App {
             });
         });
     }
+}
+
+fn has_ending(path: &Path, ending: &str) -> bool {
+    path.extension().is_some_and(|end| end.eq_ignore_ascii_case(ending))
 }
 
 /// The mark and the name of the program. The weight sets the two words of the

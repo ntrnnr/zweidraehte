@@ -10082,6 +10082,7 @@ dependencies = [
  "sys-locale",
  "tempfile",
  "tokio",
+ "zip",
  "zweidraehte-client",
  "zweidraehte-commissioning",
  "zweidraehte-download",

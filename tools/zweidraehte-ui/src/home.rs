@@ -50,8 +50,10 @@ pub fn project_name(path: &Path) -> String {
 }
 
 pub enum HomeAction {
-    /// Let the user pick a file.
+    /// Let the user pick a project.
     Pick,
+    /// Let the user pick a file of ETS.
+    Import,
     Open(PathBuf),
     Forget(PathBuf),
 }
@@ -68,6 +70,9 @@ pub fn show(ui: &mut Ui, recent: &RecentProjects) -> Option<HomeAction> {
 
             if ui.button(format!("{} {}", icons::OPEN, texts().open_project)).clicked() {
                 action = Some(HomeAction::Pick);
+            }
+            if ui.button(format!("{} {}", icons::IMPORT, texts().import_ets_project)).clicked() {
+                action = Some(HomeAction::Import);
             }
         });
         ui.add_space(16.0);
