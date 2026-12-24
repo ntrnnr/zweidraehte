@@ -40,10 +40,10 @@ use zweidraehte_proto::util::packets::{ParseBuffer, SerializablePacket, Serializ
 /// CONNECT_REQUEST → CONNECT_RESPONSE timeout (03/08/02: 10 s).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// TunnelingFeatureGet → Response timeout. Short on purpose: interfaces
-/// without the feature service simply never answer, and connect latency
-/// is bounded by this.
-const FEATURE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a server that acknowledged a TunnelingFeatureGet has to answer
+/// it (03/08/04 §3.2: 3 s). A server without the feature services ignores the
+/// request altogether, so only [`ACK_TIMEOUT`] is spent on it.
+const FEATURE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// TunnelingRequest → TunnelingAck timeout (03/08/04 §2.6: 1 s).
 const ACK_TIMEOUT: Duration = Duration::from_secs(1);
@@ -114,11 +114,12 @@ enum State {
     AwaitingConnectResponse {
         deadline: Instant,
     },
-    /// Waiting for the MAX_APDU TunnelingFeatureResponse. `seq_zero_used`
-    /// on the outer struct stays tentative until this resolves: a silent
-    /// interface never consumed sequence number 0.
+    /// Waiting for a TunnelingFeatureResponse.
     AwaitingFeatureResponse {
         deadline: Instant,
+        /// The server has the request, and with it the sequence number that
+        /// it went out under. One that a server ignored is used again.
+        received: bool,
         /// The feature asked for: the maximum APDU length first, then the
         /// host device descriptor that names the bus medium.
         feature: u8,
@@ -339,22 +340,6 @@ impl TunnelSession {
         }
     }
 
-    /// Channel and sequence number of a request the server sent, where
-    /// `data` is this connection's request service.
-    fn parse_request(&self, data: &[u8]) -> Option<(u8, u8)> {
-        let mut slice = data;
-
-        match self.kind {
-            ConnectionKind::Tunnel(_) => {
-                slice.parse::<TunnelingRequest>().ok().map(|req| (req.communication_channel_id, req.sequence_counter))
-            }
-            ConnectionKind::DeviceManagement => slice
-                .parse::<DeviceConfigurationRequest>()
-                .ok()
-                .map(|req| (req.communication_channel_id, req.sequence_counter)),
-        }
-    }
-
     /// Channel, sequence number and status of an acknowledgement, where
     /// `data` is this connection's acknowledgement service.
     fn parse_ack(&self, data: &[u8]) -> Option<(u8, u8, ConnectionStatus)> {
@@ -417,16 +402,13 @@ impl TunnelSession {
 
                 return effects;
             }
-            State::AwaitingFeatureResponse { deadline, feature } if now >= deadline => {
-                // An unanswered request consumed no sequence number: send
-                // on from the one it used. Without the feature service the
-                // extended-frame default and an unknown medium stand.
+            State::AwaitingFeatureResponse { deadline, feature, .. } if now >= deadline => {
+                // Without the feature service the extended-frame default and
+                // an unknown medium stand.
                 if feature == tunneling_feature_id::MAX_APDU_LENGTH {
                     log::debug!("TunnelingFeatureGet unanswered; assuming max APDU {}", MAX_APDU_LENGTH_EXTENDED);
-                    self.send_seq = 0;
                 } else {
                     log::debug!("Host device descriptor unanswered; the bus medium stays unknown");
-                    self.send_seq = 1;
                 }
 
                 effects.extend(self.enter_connected(now));
@@ -590,31 +572,48 @@ impl TunnelSession {
         self.assigned_address = assigned;
         log::info!("Tunnel connected: channel_id={}, assigned_address={}", self.channel_id, self.assigned_address);
 
-        // Query the tunnel's IP-side max APDU (feature 0x07). This consumes
-        // sequence number 0 only if the interface answers.
-        let req = TunnelingFeatureGetBuilder::new(self.channel_id, 0, tunneling_feature_id::MAX_APDU_LENGTH);
+        // Query the tunnel's IP-side max APDU (feature 0x07).
+        vec![self.ask_feature(tunneling_feature_id::MAX_APDU_LENGTH, now)]
+    }
 
-        self.send_seq = 1;
-        self.state = State::AwaitingFeatureResponse {
-            deadline: now + FEATURE_TIMEOUT,
-            feature: tunneling_feature_id::MAX_APDU_LENGTH,
-        };
-        vec![Effect::Send(serialize(&req))]
+    /// Ask the server for `feature`, and wait for the answer.
+    fn ask_feature(&mut self, feature: u8, now: Instant) -> Effect {
+        let request = TunnelingFeatureGetBuilder::new(self.channel_id, self.send_seq, feature);
+        self.state = State::AwaitingFeatureResponse { deadline: now + ACK_TIMEOUT, received: false, feature };
+
+        Effect::Send(serialize(&request))
+    }
+
+    /// The server has the feature request that is waited for.
+    fn feature_request_received(&mut self, now: Instant) {
+        if let State::AwaitingFeatureResponse { deadline, received, .. } = &mut self.state
+            && !*received
+        {
+            *received = true;
+            *deadline = now + FEATURE_TIMEOUT;
+            self.send_seq = self.send_seq.wrapping_add(1);
+        }
     }
 
     fn handle_feature_phase(&mut self, service_type: KNXnetIPServiceType, data: &[u8], now: Instant) -> Vec<Effect> {
         match service_type {
             KNXnetIPServiceType::TunnelingFeatureResponse => {
+                let mut effects = match self.accept(service_type, data) {
+                    Ok(effects) => effects,
+                    Err(effects) => return effects,
+                };
                 let mut slice: &[u8] = data;
 
-                let Ok(resp) = slice.parse::<TunnelingFeatureResponse>() else {
-                    return Vec::new();
-                };
-                let State::AwaitingFeatureResponse { feature, .. } = self.state else { return Vec::new() };
+                let Ok(resp) = slice.parse::<TunnelingFeatureResponse>() else { return effects };
+                let State::AwaitingFeatureResponse { feature, .. } = self.state else { return effects };
 
-                if resp.communication_channel_id != self.channel_id || resp.feature_identifier != feature {
-                    return Vec::new();
+                if resp.feature_identifier != feature {
+                    return effects;
                 }
+
+                // The acknowledgement of the request can be lost, or arrive
+                // after the answer to it.
+                self.feature_request_received(now);
 
                 let value = if resp.return_code == 0x00 {
                     resp.value_u16().or_else(|| {
@@ -628,8 +627,9 @@ impl TunnelSession {
 
                 if feature != tunneling_feature_id::MAX_APDU_LENGTH {
                     self.medium = value.and_then(BusMedium::from_mask_version);
+                    effects.extend(self.enter_connected(now));
 
-                    return self.enter_connected(now);
+                    return effects;
                 }
 
                 if let Some(max_apdu) = value {
@@ -638,25 +638,26 @@ impl TunnelSession {
 
                 // An interface that answers the feature service also names
                 // its bus medium, which decides how RF devices are loaded.
-                let req = TunnelingFeatureGetBuilder::new(
-                    self.channel_id,
-                    1,
-                    tunneling_feature_id::HOST_DEVICE_DESCRIPTOR_TYPE_0,
-                );
+                effects.push(self.ask_feature(tunneling_feature_id::HOST_DEVICE_DESCRIPTOR_TYPE_0, now));
 
-                self.send_seq = 2;
-                self.state = State::AwaitingFeatureResponse {
-                    deadline: now + FEATURE_TIMEOUT,
-                    feature: tunneling_feature_id::HOST_DEVICE_DESCRIPTOR_TYPE_0,
-                };
-                vec![Effect::Send(serialize(&req))]
+                effects
+            }
+            KNXnetIPServiceType::TunnelingAck => {
+                if let Some((channel, sequence_counter, _)) = self.parse_ack(data)
+                    && channel == self.channel_id
+                    && sequence_counter == self.send_seq
+                {
+                    self.feature_request_received(now);
+                }
+
+                Vec::new()
             }
             // Bus traffic can start before the feature query resolves —
             // process it exactly as when connected (ack + deliver), so
             // nothing is lost and the server's sequence stays aligned.
-            KNXnetIPServiceType::TunnelingRequest | KNXnetIPServiceType::DisconnectRequest => {
-                self.handle_connected(service_type, data, now)
-            }
+            KNXnetIPServiceType::TunnelingRequest
+            | KNXnetIPServiceType::TunnelingFeatureInfo
+            | KNXnetIPServiceType::DisconnectRequest => self.handle_connected(service_type, data, now),
             _ => {
                 log::debug!("Ignoring {} during feature query", service_type);
                 Vec::new()
@@ -682,43 +683,26 @@ impl TunnelSession {
     fn handle_connected(&mut self, service_type: KNXnetIPServiceType, data: &[u8], now: Instant) -> Vec<Effect> {
         match service_type {
             request if request == self.data_services().0 => {
-                let Some((channel, sequence_counter)) = self.parse_request(data) else {
-                    return Vec::new();
+                let mut effects = match self.accept(request, data) {
+                    Ok(effects) => effects,
+                    Err(effects) => return effects,
                 };
 
-                if channel != self.channel_id {
-                    return Vec::new();
+                if data.len() > CEMI_OFFSET {
+                    effects.push(Effect::DeliverCemi(data[CEMI_OFFSET..].to_vec()));
                 }
 
-                if self.transport == Transport::Tcp {
-                    return if data.len() > CEMI_OFFSET {
-                        vec![Effect::DeliverCemi(data[CEMI_OFFSET..].to_vec())]
-                    } else {
-                        Vec::new()
-                    };
-                }
+                effects
+            }
 
-                // 03/08/04 §2.6: acknowledge the expected sequence number and
-                // the one before it (a repeat); silently discard anything else.
-                let expected = self.recv_seq;
-                let previous = self.recv_seq.wrapping_sub(1);
-
-                if sequence_counter == expected {
-                    self.recv_seq = self.recv_seq.wrapping_add(1);
-
-                    let mut effects = vec![Effect::Send(self.ack_packet(sequence_counter))];
-
-                    if data.len() > CEMI_OFFSET {
-                        effects.push(Effect::DeliverCemi(data[CEMI_OFFSET..].to_vec()));
-                    }
-
-                    effects
-                } else if sequence_counter == previous {
-                    vec![Effect::Send(self.ack_packet(sequence_counter))]
-                } else {
-                    log::warn!("Discarding {request} with seq {sequence_counter} (expected {expected})");
-                    Vec::new()
-                }
+            // An answer that came after its question was given up, and what
+            // the server reports by itself. Neither is used, but both count
+            // and are acknowledged as a request is (03/08/04 §3.1). A server
+            // sends nothing else before it has the acknowledgement.
+            KNXnetIPServiceType::TunnelingFeatureResponse | KNXnetIPServiceType::TunnelingFeatureInfo
+                if matches!(self.kind, ConnectionKind::Tunnel(_)) =>
+            {
+                self.accept(service_type, data).unwrap_or_else(|effects| effects)
             }
 
             // Received acknowledgements are ignored on TCP (§2.6.2).
@@ -778,14 +762,41 @@ impl TunnelSession {
                 vec![Effect::Send(serialize(&resp)), Effect::Fatal(SessionError::Disconnected)]
             }
 
-            // TODO: TunnelingFeatureInfo rides the connection-header sequence
-            // space on some interfaces. If one misaligns recv_seq by sending
-            // these unsolicited, the previous-seq ack rule above resyncs after
-            // one frame; revisit if that proves insufficient in practice.
             other => {
                 log::debug!("Ignoring service type: {}", other);
                 Vec::new()
             }
+        }
+    }
+
+    /// Take in a frame of the server that has a sequence number. Either result
+    /// has what acknowledges it; `Err` is for a frame that is not to be
+    /// processed: a repeated one, one out of sequence or of another channel.
+    fn accept(&mut self, service_type: KNXnetIPServiceType, data: &[u8]) -> Result<Vec<Effect>, Vec<Effect>> {
+        // The connection header is the same in all of them (03/08/02 §5.3).
+        let Some(&[_, channel, sequence_counter, _]) = data.get(6..CEMI_OFFSET) else { return Err(Vec::new()) };
+
+        if channel != self.channel_id {
+            return Err(Vec::new());
+        }
+
+        if self.transport == Transport::Tcp {
+            return Ok(Vec::new());
+        }
+
+        // 03/08/04 §2.6: acknowledge the expected sequence number and
+        // the one before it (a repeat); silently discard anything else.
+        let expected = self.recv_seq;
+
+        if sequence_counter == expected {
+            self.recv_seq = self.recv_seq.wrapping_add(1);
+
+            Ok(vec![Effect::Send(self.ack_packet(sequence_counter))])
+        } else if sequence_counter == expected.wrapping_sub(1) {
+            Err(vec![Effect::Send(self.ack_packet(sequence_counter))])
+        } else {
+            log::warn!("Discarding {service_type} with seq {sequence_counter} (expected {expected})");
+            Err(Vec::new())
         }
     }
 
@@ -824,10 +835,10 @@ mod tests {
         serialize(&ConnectResponseBuilder::new(CHANNEL, ConnectionStatus::NoError, nat_hpai(), Some(crd)))
     }
 
-    fn server_feature_response(max_apdu: u16) -> Vec<u8> {
+    fn server_feature_response(seq: u8, max_apdu: u16) -> Vec<u8> {
         serialize(&TunnelingFeatureResponseBuilder::with_value(
             CHANNEL,
-            0,
+            seq,
             tunneling_feature_id::MAX_APDU_LENGTH,
             0x00,
             &max_apdu.to_be_bytes(),
@@ -846,6 +857,11 @@ mod tests {
         })
     }
 
+    /// What the client acknowledges the server's frame `seq` with.
+    fn client_ack(seq: u8) -> Vec<u8> {
+        server_ack(seq)
+    }
+
     /// Drive a session through the full handshake, returning it Connected.
     fn connected_session(now: Instant) -> TunnelSession {
         let (mut session, effects) = TunnelSession::start(now);
@@ -855,11 +871,16 @@ mod tests {
         let effects = session.handle_packet(&server_connect_response(), now);
         assert!(matches!(effects[..], [Effect::Send(_)])); // FeatureGet
 
-        let effects = session.handle_packet(&server_feature_response(254), now);
-        assert!(matches!(effects[..], [Effect::Send(_)])); // FeatureGet of the medium
+        let effects = session.handle_packet(&server_feature_response(0, 254), now);
+        // The acknowledgement, and the FeatureGet of the medium.
+        assert!(matches!(&effects[..], [Effect::Send(ack), Effect::Send(_)] if *ack == client_ack(0)));
 
         let effects = session.handle_packet(&server_descriptor_response(0x091A), now);
-        assert!(matches!(effects[0], Effect::Opened { max_apdu: 254, medium: Some(BusMedium::Tp1), .. }));
+        assert!(matches!(
+            &effects[..],
+            [Effect::Send(ack), Effect::Opened { max_apdu: 254, medium: Some(BusMedium::Tp1), .. }]
+                if *ack == client_ack(1)
+        ));
         assert!(matches!(session.state, State::Connected));
 
         session
@@ -886,7 +907,7 @@ mod tests {
             Some(crd),
         ));
         session.handle_packet(&response, now);
-        session.handle_packet(&server_feature_response(254), now);
+        session.handle_packet(&server_feature_response(0, 254), now);
         let effects = session.handle_packet(&server_descriptor_response(0x57B0), now);
         assert!(matches!(effects[0], Effect::Opened { assigned_address, .. } if assigned_address == address));
 
@@ -991,15 +1012,55 @@ mod tests {
         let now = t0();
         let (mut session, _) = TunnelSession::start(now);
         session.handle_packet(&server_connect_response(), now);
-        session.handle_packet(&server_feature_response(254), now);
+        session.handle_packet(&server_feature_response(0, 254), now);
 
         // A response to another feature does not answer the medium query.
-        assert!(session.handle_packet(&server_feature_response(128), now).is_empty());
+        assert_eq!(session.handle_packet(&server_feature_response(1, 128), now), [Effect::Send(client_ack(1))]);
 
-        let effects = session.poll(now + FEATURE_TIMEOUT + Duration::from_millis(1));
+        let effects = session.poll(now + ACK_TIMEOUT + Duration::from_millis(1));
 
         assert!(matches!(effects[0], Effect::Opened { max_apdu: 254, medium: None, .. }));
         assert_eq!(session.send_seq, 1); // seq 1 was never consumed
+    }
+
+    /// A server that has a request, but no answer to it in time. Its sequence
+    /// number is gone: a frame under the same one would be a repetition.
+    #[test]
+    fn a_feature_request_that_was_received_keeps_its_sequence_number() {
+        let now = t0();
+        let (mut session, _) = TunnelSession::start(now);
+        session.handle_packet(&server_connect_response(), now);
+
+        assert!(session.handle_packet(&server_ack(0), now).is_empty());
+        assert!(session.poll(now + ACK_TIMEOUT + Duration::from_millis(1)).is_empty(), "it has 3 s to answer");
+
+        let effects = session.poll(now + FEATURE_TIMEOUT + Duration::from_millis(1));
+        assert!(matches!(effects[..], [Effect::Opened { .. }]));
+        assert_eq!(session.send_seq, 1);
+
+        // The answer that comes after all is acknowledged, as the server
+        // holds everything back until it is, and changes nothing.
+        let late = session.handle_packet(&server_feature_response(0, 100), now);
+        assert_eq!(late, [Effect::Send(client_ack(0))]);
+        assert_eq!(session.tunnel_max_apdu, MAX_APDU_LENGTH_EXTENDED);
+
+        let cemi = [0x29, 0x00, 0xBC, 0xE0, 0x11, 0x01, 0x08, 0x01, 0x01, 0x00, 0x80];
+        assert_eq!(session.handle_packet(&server_tunneling_request(1, &cemi), now), [
+            Effect::Send(client_ack(1)),
+            Effect::DeliverCemi(cemi.to_vec())
+        ]);
+    }
+
+    /// A server repeats an answer when its acknowledgement was lost.
+    #[test]
+    fn a_repeated_feature_response_is_acknowledged_again_and_asks_nothing() {
+        let now = t0();
+        let (mut session, _) = TunnelSession::start(now);
+        session.handle_packet(&server_connect_response(), now);
+        session.handle_packet(&server_feature_response(0, 254), now);
+
+        assert_eq!(session.handle_packet(&server_feature_response(0, 254), now), [Effect::Send(client_ack(0))]);
+        assert!(matches!(session.state, State::AwaitingFeatureResponse { received: false, .. }));
     }
 
     #[test]
@@ -1033,7 +1094,7 @@ mod tests {
         session.handle_packet(&server_connect_response(), now);
 
         // No feature response — poll past the deadline.
-        let effects = session.poll(now + FEATURE_TIMEOUT + Duration::from_millis(1));
+        let effects = session.poll(now + ACK_TIMEOUT + Duration::from_millis(1));
 
         assert!(matches!(effects[0], Effect::Opened { max_apdu: MAX_APDU_LENGTH_EXTENDED, medium: None, .. }));
         assert_eq!(session.send_seq, 0); // seq 0 was never consumed
@@ -1109,12 +1170,12 @@ mod tests {
         let mut session = connected_session(now);
 
         let cemi = [0x29, 0x00, 0xBC, 0xE0, 0x11, 0x01, 0x00, 0x03, 0x01, 0x00, 0x81];
-        let effects = session.handle_packet(&server_tunneling_request(0, &cemi), now);
+        let effects = session.handle_packet(&server_tunneling_request(2, &cemi), now);
         assert!(matches!(effects[0], Effect::Send(_))); // TunnelingAck
         assert_eq!(effects[1], Effect::DeliverCemi(cemi.to_vec()));
 
         // A repeat of the same frame: acked again, not delivered again.
-        let effects = session.handle_packet(&server_tunneling_request(0, &cemi), now);
+        let effects = session.handle_packet(&server_tunneling_request(2, &cemi), now);
         assert!(matches!(effects[..], [Effect::Send(_)]));
 
         // Far-future sequence: discarded without ack.
