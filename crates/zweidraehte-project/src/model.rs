@@ -164,6 +164,7 @@ macro_rules! space_kinds {
                 }
             }
 
+            #[cfg(feature = "syntax")]
             pub(crate) fn from_spelling(spelling: &str) -> Option<Self> {
                 Self::ALL.iter().copied().find(|kind| kind.as_str() == spelling)
             }
