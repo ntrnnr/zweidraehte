@@ -234,8 +234,8 @@ The password of the file does not protect the project. Its keys are in
 empty, as the file does not say what the devices hold: each of them has to be
 loaded completely once.
 
-Sequence numbers of secured telegrams go on after the highest one in the file,
-because the devices refuse a number that they have seen from this address.
+The sequence number of a device is the one of the last secured telegram that came
+from it. It is kept for the device and exported again, as in a keyring.
 
 ## Exporting to ETS
 

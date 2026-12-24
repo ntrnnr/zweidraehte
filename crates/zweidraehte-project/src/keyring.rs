@@ -87,22 +87,6 @@ pub fn build_project_keyring(
             ProjectKeyringError::Unrepresentable(format!("keyring creation time is not RFC 3339: {error}"))
         })?;
 
-    // A live SIAT read may be newer than the direct observation of its
-    // sender. ETS has one sequence value per device, so export the greatest
-    // last-valid value learned through any project-state path.
-    let mut sender_last_valid = state.sender_floors.clone();
-    for (serial, observation) in &state.devices {
-        let identity = SenderIdentity::ManagedSerial(serial.clone());
-        let direct = observation.outgoing_next.saturating_sub(1);
-        sender_last_valid.entry(identity).and_modify(|old| *old = (*old).max(direct)).or_insert(direct);
-        for (sender, &last_valid) in &observation.siat_last_valid {
-            sender_last_valid
-                .entry(sender.clone())
-                .and_modify(|old| *old = (*old).max(last_valid))
-                .or_insert(last_valid);
-        }
-    }
-
     let mut group_keys = BTreeMap::new();
     for net in project.nets.values() {
         let id = KeyId { scope: KeyScope::Group(net.id.to_string()), kind: KeyKind::GroupKey };
@@ -167,8 +151,7 @@ pub fn build_project_keyring(
         }
         let sequence_number = serial
             .as_ref()
-            .and_then(|serial| sender_last_valid.get(&SenderIdentity::ManagedSerial(format_serial(serial))))
-            .copied()
+            .and_then(|serial| state.last_sent(&SenderIdentity::ManagedSerial(format_serial(serial))))
             .unwrap_or(0);
         let fdsk = fdsk.map(|record| record.value.key16()).transpose().map_err(KeyStoreError::from)?;
 
@@ -264,7 +247,7 @@ pub fn build_project_keyring(
     for sender in project.external_senders.values() {
         let identity = SenderIdentity::UnmanagedAddress(sender.address.to_string());
 
-        let sequence_number = sender_last_valid.get(&identity).copied().unwrap_or(0);
+        let sequence_number = state.last_sent(&identity).unwrap_or(0);
         if sequence_number == 0 {
             continue;
         }

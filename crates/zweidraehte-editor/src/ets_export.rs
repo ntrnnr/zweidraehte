@@ -42,8 +42,8 @@ use zweidraehte_project::{
     AuthoredProject, BuildingSpace, Completion, CouplerRoutingPolicy, DomainAddress, FunctionId, GroupRange,
     InactiveObject, IpAssignment, IpLineConfiguration, IpServiceSecurity, KeyId, KeyKind, KeyMaterialSource, KeyOrigin,
     KeyScope, KeyStoreError, Labels, LoadedKeyRecord, Medium, NetId, NetSecurityPolicy, ProductReference,
-    ProjectDevice, ProjectDeviceId, ProjectStore, SecretBytes, TopologyLine, TradeTree, parse_access_key, parse_fdsk,
-    parse_key16,
+    ProjectDevice, ProjectDeviceId, ProjectStore, SecretBytes, SenderIdentity, TopologyLine, TradeTree, format_serial,
+    parse_access_key, parse_fdsk, parse_key16,
 };
 use zweidraehte_proto::address::GroupAddress;
 
@@ -732,9 +732,11 @@ impl<'p> Export<'p> {
         };
         if is_loaded {
             result.loaded_tool_key = Some(key.clone());
-            // One counter is for every device here, so the last number of this
-            // one is at most the last one of all.
-            result.sequence_number = state.map(|state| state.client_next.saturating_sub(1));
+            let sender = match source.serial {
+                Some(serial) => SenderIdentity::ManagedSerial(format_serial(&serial)),
+                None => SenderIdentity::UnmanagedAddress(source.address.to_string()),
+            };
+            result.sequence_number = state.and_then(|state| state.last_sent(&sender));
         }
         result.tool_key = Some(key);
 

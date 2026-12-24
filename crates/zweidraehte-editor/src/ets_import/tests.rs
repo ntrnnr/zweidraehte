@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
-use zweidraehte_project::{KeyId, KeyKind, KeyScope, ObjectTexts, ParamValue, ProjectDevice};
+use zweidraehte_project::{KeyId, KeyKind, KeyScope, ObjectTexts, ParamValue, ProjectDevice, SenderIdentity};
 
 use super::*;
 use crate::ProjectEditor;
@@ -386,8 +386,11 @@ fn the_keys_and_passwords_come_along() {
     assert_eq!(spelled(&store, user(1), KeyKind::IpPasswordHash).as_deref(), Some("unused"));
     assert_eq!(spelled(&store, user(3), KeyKind::IpPasswordHash).as_deref(), Some("spare tunnel"));
 
-    // A device refuses a number that it has seen from this tool before.
-    assert_eq!(store.state().expect("the project has a state").client_next, 4712);
+    // The number is of the device. What the tool sends is counted by itself.
+    let state = store.state().expect("the project has a state");
+    let button = SenderIdentity::ManagedSerial("00FA:00000001".into());
+    assert_eq!(state.last_sent(&button), Some(4711));
+    assert_eq!(state.client_next, 1);
 
     // One certificate is of a device in the project, and the other waits for
     // its device.

@@ -286,6 +286,20 @@ impl MutableProjectState {
         }
     }
 
+    /// The number of the last secured telegram that `sender` is known to have
+    /// sent, whoever saw it: the project itself, or a receiver whose table was
+    /// read and may be ahead of that.
+    pub fn last_sent(&self, sender: &SenderIdentity) -> Option<u64> {
+        let own = match sender {
+            SenderIdentity::ManagedSerial(serial) => self.devices.get(serial),
+            SenderIdentity::UnmanagedAddress(_) => None,
+        };
+        let own = own.map(|observed| observed.outgoing_next.saturating_sub(1));
+        let received = self.devices.values().filter_map(|observed| observed.siat_last_valid.get(sender).copied());
+
+        own.into_iter().chain(self.sender_floors.get(sender).copied()).chain(received).max().filter(|last| *last > 0)
+    }
+
     pub fn programming(&self, device: &str) -> Option<&DeviceProgrammingRecord> {
         self.programming.get(device)
     }
@@ -387,6 +401,24 @@ mod v2_tests {
 
         assert_eq!(decoded, state);
         assert_eq!(decoded.version, 2);
+    }
+
+    #[test]
+    fn the_last_sent_number_is_the_highest_that_anybody_saw() {
+        let button = SenderIdentity::ManagedSerial("00FA:00000001".into());
+        let observed = |outgoing_next, received| DeviceSequenceObservation {
+            outgoing_next,
+            siat_last_valid: BTreeMap::from([(button.clone(), received)]),
+        };
+        let mut state = MutableProjectState::new("test-state".into());
+        assert_eq!(state.last_sent(&button), None);
+
+        // The next number of the button is 12, so it sent 11.
+        state.devices.insert("00FA:00000001".into(), observed(12, 0));
+        assert_eq!(state.last_sent(&button), Some(11));
+
+        state.devices.insert("00FA:00000002".into(), observed(90, 20));
+        assert_eq!(state.last_sent(&button), Some(20), "a receiver saw a later one");
     }
 
     #[test]

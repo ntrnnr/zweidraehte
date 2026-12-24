@@ -8,30 +8,45 @@ use std::collections::BTreeMap;
 
 use zweidraehte_ets_files::installation::Secret;
 use zweidraehte_project::{
-    KeyEpoch, KeyId, KeyKind, KeyOrigin, KeyScope, KeyStoreError, ProjectDeviceDraft, ProjectDraft, ProjectStore,
-    encode_fdsk_label,
+    KeyEpoch, KeyId, KeyKind, KeyOrigin, KeyScope, KeyStoreError, ProjectDeviceDraft, ProjectDraft, ProjectEvent,
+    ProjectStore, SenderIdentity, encode_fdsk_label, format_serial,
 };
 
 use super::report::ImportNote;
-use super::{Import, Placed, devices_mut, lines};
+use super::{Import, Placed, devices_mut};
 use crate::ip::{MANAGEMENT, ip_side, tunnel_user};
 use crate::{Error, Result};
 
 const ORIGIN: KeyOrigin = KeyOrigin::Imported;
+
+/// The highest number that a secured telegram can have.
+const MAX_SEQUENCE: u64 = 0xffff_ffff_ffff;
 
 impl Import<'_> {
     /// Store what devices share, and what each of them has. A key the file
     /// does not have is made by the next save.
     pub(super) fn store_keys(&mut self, draft: &mut ProjectDraft, store: ProjectStore) -> Result<()> {
         let mut writer = store.into_writer()?;
-        // The devices refuse a telegram with a number that they have seen from
-        // this tool, so the numbers go on where ETS was.
-        let devices = lines(self.source).flat_map(|(_, line)| &line.segments).flat_map(|segment| &segment.devices);
-        // They have six octets, and more would be no number of a telegram.
-        let numbers = devices.filter_map(|device| device.sequence_number).filter(|number| *number < 0xffff_ffff_ffff);
-        if let Some(last) = numbers.max() {
+        // The number is of the last telegram that ETS had from the device, and
+        // not of one that it sent. Whoever is loaded to receive from the device
+        // is told it, to refuse older telegrams.
+        let sent = devices_mut(draft).filter_map(|device| {
+            let last = self.devices[&device.id].source.sequence_number?;
+            // They have six octets, and more would be no number of a telegram.
+            (1..MAX_SEQUENCE).contains(&last).then(|| match device.serial {
+                Some(serial) => ProjectEvent::ObserveDeviceOutgoing { serial: format_serial(&serial), next: last + 1 },
+                None => ProjectEvent::ObserveSender {
+                    sender: SenderIdentity::UnmanagedAddress(device.address.to_string()),
+                    last_valid: last,
+                },
+            })
+        });
+        let sent: Vec<_> = sent.collect();
+        if !sent.is_empty() {
             writer.begin_mutation()?;
-            writer.advance_client_sequence(last + 1)?;
+        }
+        for event in sent {
+            writer.record(event)?;
         }
         let mut keys = writer.keys_mut().ok_or(Error::KeysNotInitialized)?;
         let mut notes = Vec::new();

@@ -179,7 +179,8 @@ pub struct EtsDevice {
     /// The device was given the code and the password above, whether or not it
     /// has a tool key now.
     pub are_passwords_loaded: bool,
-    /// The number of the last secured telegram that was sent to the device.
+    /// The number of the last secured telegram that came from the device. The
+    /// devices that receive from it are given it when they are loaded.
     pub sequence_number: Option<u64>,
     /// What the plug-in of its product stored with it.
     pub rest: EtsRest,
