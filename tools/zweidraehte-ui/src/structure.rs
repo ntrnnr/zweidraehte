@@ -3,17 +3,20 @@
 //! What can be done with an item is the same in the trees, in the tables and
 //! in the toolbar, so [`show_menu`] and [`additions`] decide it for all three.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{Button, Ui};
 use zweidraehte_editor::topology::TopologyAction;
 use zweidraehte_editor::{ProjectEditor, Session, error_message};
 use zweidraehte_ets_files::archive::PackageCatalogSelector;
-use zweidraehte_project::{AuthoredProject, GroupRange, Net, NetId, ProjectDevice, SegmentRef, SpaceId};
+use zweidraehte_project::{AuthoredProject, GroupRange, Net, NetId, ProjectDevice, SegmentRef, SpaceId, TradeId};
 
 use crate::catalog;
 use crate::contents::{label_of, label_of_all, linked_nets, name_or, range_of};
+use crate::details::remove_task;
 use crate::dialog::{Question, Reason};
+use crate::functions::remove_point;
 use crate::icons;
 use crate::language::texts;
 use crate::navigation::{Item, View};
@@ -37,6 +40,12 @@ pub enum Addition {
     Devices(DevicePlace),
     /// On a line, each with its coupler.
     Segments(SegmentRef),
+    /// Something that a room does.
+    Function(SpaceId),
+    /// In another trade, or at the top.
+    Trade(Option<TradeId>),
+    /// Something that is to be done for the project.
+    Task,
 }
 
 /// Where new devices go, and what they are, as far as that is said yet. The
@@ -59,6 +68,9 @@ impl Addition {
             Self::Net(_) => texts().add_group_address,
             Self::Devices(_) => texts().add_devices,
             Self::Segments(_) => texts().add_segments,
+            Self::Function(_) => texts().add_function,
+            Self::Trade(_) => texts().add_trade,
+            Self::Task => texts().add_task,
         }
     }
 
@@ -66,7 +78,9 @@ impl Addition {
     /// in the dialog, so it is not said ahead of that.
     pub fn parent(&self) -> Item {
         match self {
-            Self::Space(Some(space)) => Item::Space(space.clone()),
+            Self::Space(Some(space)) | Self::Function(space) => Item::Space(space.clone()),
+            Self::Trade(Some(trade)) => Item::Trade(trade.clone()),
+            Self::Trade(None) | Self::Task => Item::Project,
             Self::Space(None) | Self::Area | Self::MainGroup | Self::Devices(_) => Item::Project,
             Self::Segments(line) => Item::Segment(*line),
             Self::Line(area) => Item::Area(*area),
@@ -100,7 +114,7 @@ pub fn additions(session: &Session, view: View, path: &[Item], items: &[Item]) -
         (View::Buildings, Item::Project) => vec![Addition::Space(None)],
         (View::Buildings, Item::Space(id)) => {
             let devices = DevicePlace { room: Some(id.clone()), ..DevicePlace::default() };
-            vec![Addition::Devices(devices), Addition::Space(Some(id.clone()))]
+            vec![Addition::Devices(devices), Addition::Space(Some(id.clone())), Addition::Function(id.clone())]
         }
         (View::Buildings, Item::NoSpace) => vec![Addition::Devices(DevicePlace::default())],
         (View::Topology, Item::Project) => vec![Addition::Area],
@@ -115,6 +129,8 @@ pub fn additions(session: &Session, view: View, path: &[Item], items: &[Item]) -
             vec![Addition::MiddleGroup(range.main())]
         }
         (View::GroupAddresses, Item::Range(range)) => vec![Addition::Net(*range)],
+        (View::Trades, Item::Project) => vec![Addition::Trade(None)],
+        (View::Trades, Item::Trade(id)) => vec![Addition::Trade(Some(id.clone()))],
         _ => Vec::new(),
     };
 
@@ -136,6 +152,10 @@ pub fn devices_of(session: &Session, items: &[Item]) -> Option<DevicePlace> {
 pub fn can_be_deleted(item: &Item) -> bool {
     match item {
         Item::Space(_) | Item::Area(_) | Item::Segment(_) | Item::Range(_) | Item::Net(_) | Item::Device(_) => true,
+        Item::Function(_) | Item::FunctionPoint(..) | Item::Trade(_) | Item::Task(_) => true,
+        // What there is of these is up to the product, or to the address of the
+        // device.
+        Item::Interface(..) | Item::AdditionalAddress(..) => false,
         Item::Project | Item::SearchFolders | Item::NoSpace | Item::Unlinked | Item::Outdated | Item::Object(..) => {
             false
         }
@@ -376,6 +396,14 @@ pub fn delete(session: &mut Session, items: &[Item]) -> Result<String, String> {
     let links = items.iter().map(|item| links_of(project, item)).sum();
     let done = (texts().deleted_named)(&label_of_all(session, items), links);
 
+    // What is known by its place in a list has another one once something ahead
+    // of it is gone, so these go from the last to the first.
+    let mut items: Vec<_> = items.iter().collect();
+    items.sort_by_key(|item| match item {
+        Item::Task(index) | Item::FunctionPoint(_, index) => Reverse(*index),
+        _ => Reverse(0),
+    });
+
     session.in_one_step(done.clone(), |session| {
         items.iter().try_for_each(|item| delete_one(session.editor_mut(), item, &done))
     })?;
@@ -387,6 +415,10 @@ fn delete_one(editor: &mut ProjectEditor, item: &Item, label: &str) -> Result<()
     match item {
         Item::Space(id) => editor.edit_project(label, |project| project.render_space_remove(id)),
         Item::Range(range) => editor.edit_project(label, |project| project.render_group_range_remove(*range)),
+        Item::Function(id) => editor.edit_project(label, |project| project.render_function_remove(id)),
+        Item::FunctionPoint(id, index) => editor.edit_project(label, |project| remove_point(project, id, *index)),
+        Item::Trade(id) => editor.edit_project(label, |project| project.render_trade_remove(id)),
+        Item::Task(index) => editor.edit_project(label, |project| remove_task(project, *index)),
         Item::Net(id) => editor.edit_project(label, |project| project.render_net_remove(&BTreeSet::from([id.clone()]))),
         Item::Area(number) => editor.apply_topology(&TopologyAction::RemoveArea(*number)),
         Item::Segment(at) if at.is_main() => {

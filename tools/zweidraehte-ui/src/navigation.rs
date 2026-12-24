@@ -2,7 +2,8 @@
 
 use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_ets_files::archive::PackageCatalogSelector;
-use zweidraehte_project::{GroupRange, NetId, ProjectDeviceId, SegmentRef, SpaceId};
+use zweidraehte_project::{FunctionId, GroupRange, NetId, ProjectDeviceId, SegmentRef, SpaceId, TradeId};
+use zweidraehte_proto::address::IndividualAddress;
 
 use crate::icons::{self, Icon};
 use crate::language::texts;
@@ -15,18 +16,21 @@ pub enum View {
     Buildings,
     Topology,
     GroupAddresses,
+    /// The devices by who looks after them.
+    Trades,
     /// The products that devices can be added of.
     Catalog,
 }
 
 impl View {
-    pub const ALL: [Self; 4] = [Self::Buildings, Self::Topology, Self::GroupAddresses, Self::Catalog];
+    pub const ALL: [Self; 5] = [Self::Buildings, Self::Topology, Self::GroupAddresses, Self::Trades, Self::Catalog];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Buildings => texts().buildings,
             Self::Topology => texts().topology,
             Self::GroupAddresses => texts().group_addresses,
+            Self::Trades => texts().trades,
             Self::Catalog => texts().catalog,
         }
     }
@@ -36,6 +40,7 @@ impl View {
             Self::Buildings => icons::BUILDINGS,
             Self::Topology => icons::TOPOLOGY,
             Self::GroupAddresses => icons::GROUP_ADDRESSES,
+            Self::Trades => icons::TRADE,
             Self::Catalog => icons::CATALOG,
         }
     }
@@ -68,6 +73,17 @@ pub enum Item {
     /// A group object of a device. It is in tables only, and is no place to
     /// go to.
     Object(ProjectDeviceId, u16),
+    Function(FunctionId),
+    /// A group address of a function, by its place there. This and what
+    /// follows down to the additional address are in tables only, too.
+    FunctionPoint(FunctionId, usize),
+    Trade(TradeId),
+    /// By its place in the list.
+    Task(usize),
+    /// A tunnel or another connection of a device, by its number.
+    Interface(ProjectDeviceId, u8),
+    /// An additional individual address of a KNX/IP device.
+    AdditionalAddress(ProjectDeviceId, IndividualAddress),
     /// By its ID, as are the sections of the catalogue below it.
     Manufacturer(String),
     CatalogSection(String),

@@ -16,10 +16,10 @@ use zweidraehte_editor::topology::TopologyAction;
 use zweidraehte_editor::{Error, ObjectFlag, ProductEditor, ProjectEditor, Result, Session, error_message};
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
-    AuthoredProject, BuildingSpace, CouplerRoutingPolicy, DraftNet, GroupRange, GroupRangeDraft, IpAssignment, Labels,
-    Medium, NetId, NetSecurityPolicy, ObjectPriority, ProductReference, ProjectDevice, ProjectDeviceId, RenderError,
-    SecretBytes, SegmentRef, SpaceDraft, SpaceId, SpaceKind, TopologyLine, TopologySegment, format_serial,
-    parse_serial,
+    AuthoredProject, BuildingSpace, Completion, CouplerRoutingPolicy, DraftNet, FunctionPoint, GroupAddressStyle,
+    GroupRange, GroupRangeDraft, IpAssignment, Labels, Medium, NetId, NetSecurityPolicy, ObjectPriority,
+    ProductReference, ProjectDevice, ProjectDeviceId, RenderError, SecretBytes, SegmentRef, SpaceDraft, SpaceId,
+    SpaceKind, TopologyLine, TopologyPart, TopologySegment, TradeId, format_serial, parse_serial,
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
@@ -30,14 +30,20 @@ use crate::contents::{
     space_kind_label,
 };
 use crate::data_types::{self, Chosen, DataTypePicker};
+use crate::details;
+use crate::functions;
+use crate::home::project_name;
 use crate::icons;
+use crate::interfaces;
 use crate::language::texts;
 use crate::navigation::Item;
 use crate::network::{self, IpField, IpService, LineField};
 use crate::renumber::{explain_medium, media, set_medium, set_number};
 use crate::secrets::{KeyringUse, StoredKeys, keys_of};
 use crate::status;
+use crate::structure::Addition;
 use crate::theme::{Palette, strong};
+use crate::trades;
 use crate::widgets::small_button;
 
 // ================================================================================
@@ -80,8 +86,17 @@ pub enum TextField {
     Address,
     /// Of an area, a line or a segment.
     Number,
+    /// What the user numbers a room, a function, a trade or the project by.
+    OwnNumber,
     SerialNumber,
     Language,
+    Contract,
+    Start,
+    End,
+    InstallationHints,
+    /// What a group object does, in the words of the user.
+    ObjectFunction,
+    TaskAbout,
     /// All the addresses an object is linked with, the sending one first.
     GroupAddresses,
     Ip(IpField),
@@ -91,7 +106,7 @@ pub enum TextField {
 impl TextField {
     const fn section(self) -> Section {
         match self {
-            Self::Comment => Section::Comment,
+            Self::Comment | Self::InstallationHints => Section::Comment,
             Self::Ip(_) => Section::Network,
             Self::Line(LineField::Domain) => Section::Settings,
             Self::Line(_) => Section::Network,
@@ -103,8 +118,21 @@ impl TextField {
     /// item from the next.
     const fn can_be_shared(self) -> bool {
         match self {
-            Self::Description | Self::Comment | Self::GroupAddresses => true,
-            Self::Name | Self::Address | Self::Number | Self::SerialNumber | Self::Language => false,
+            Self::Description
+            | Self::Comment
+            | Self::GroupAddresses
+            | Self::InstallationHints
+            | Self::ObjectFunction
+            | Self::TaskAbout => true,
+            Self::Name
+            | Self::Address
+            | Self::Number
+            | Self::OwnNumber
+            | Self::SerialNumber
+            | Self::Language
+            | Self::Contract
+            | Self::Start
+            | Self::End => false,
             Self::Ip(field) => matches!(field, IpField::SubnetMask | IpField::Gateway | IpField::MulticastTtl),
             Self::Line(field) => {
                 matches!(field, LineField::Installation | LineField::LatencyTolerance | LineField::SyncLatency)
@@ -121,6 +149,23 @@ pub enum Change {
     Room(Option<SpaceId>),
     /// Put a space into another one, or at the top of the building.
     Parent(Option<SpaceId>),
+    /// How far the work on it has come.
+    Completion(Completion),
+    /// What a room is used for.
+    Usage(Option<String>),
+    /// The line that new devices in a room go onto.
+    DefaultLine(Option<(u8, u8)>),
+    Broken(bool),
+    /// Whether a device is in a trade.
+    Trade(TradeId, bool),
+    /// Put a trade into another one, or at the top.
+    TradeParent(Option<TradeId>),
+    GroupAddressStyle(GroupAddressStyle),
+    TaskDone(bool),
+    /// By its identifier in the Master Data.
+    FunctionKind(String),
+    /// What a group address does in a function, by its name in the Master Data.
+    FunctionRole(Option<String>),
     /// Link an object with one more group address.
     Link(GroupAddress),
     /// Take these group addresses away from an object.
@@ -165,6 +210,7 @@ pub enum Change {
 pub enum Request {
     Edit(Change),
     /// The rest are dialogs.
+    Add(Addition),
     FixAddress,
     EnterKey {
         key: EditableKey,
@@ -178,8 +224,8 @@ pub enum Request {
 
 /// Something that is on or off.
 #[derive(Debug, Clone, PartialEq)]
-struct Switch {
-    label: &'static str,
+pub struct Switch {
+    label: String,
     /// `None` where it is on for some of several items only.
     on: Option<bool>,
     /// What a click does. Where it is not on for all, it is then.
@@ -187,13 +233,13 @@ struct Switch {
 }
 
 impl Switch {
-    fn new(label: &'static str, on: bool, change: Change) -> Self {
-        Self { label, on: Some(on), change }
+    pub fn new(label: impl Into<String>, on: bool, change: Change) -> Self {
+        Self { label: label.into(), on: Some(on), change }
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Value {
+pub enum Value {
     /// Nothing to edit, or nothing that can be edited here.
     Shown(String),
     Text {
@@ -251,7 +297,7 @@ impl Properties {
         Section::ALL.into_iter().filter(|section| !section.is_optional() || has(*section)).collect()
     }
 
-    fn push(mut self, section: Section, label: impl Into<String>, value: Value) -> Self {
+    pub fn push(mut self, section: Section, label: impl Into<String>, value: Value) -> Self {
         self.0.push(Property { section, label: label.into(), value, action: None });
         self
     }
@@ -315,11 +361,11 @@ impl Properties {
     }
 
     /// The name goes first. Without one the identifier stands in for it.
-    fn name(self, labels: &Labels, id: &str) -> Self {
+    pub fn name(self, labels: &Labels, id: &str) -> Self {
         self.text(texts().name, TextField::Name, labels.name.as_deref().unwrap_or_default(), id)
     }
 
-    fn description_and_comment(self, labels: &Labels) -> Self {
+    pub fn description_and_comment(self, labels: &Labels) -> Self {
         self.text(texts().description, TextField::Description, labels.description.as_deref().unwrap_or_default(), "")
             .text(texts().comment, TextField::Comment, labels.comment.as_deref().unwrap_or_default(), "")
     }
@@ -462,35 +508,41 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
     let new = Properties::default();
 
     Some(match item {
-        Item::Project => new
-            .text(
-                texts().language,
-                TextField::Language,
-                project.language.as_deref().unwrap_or_default(),
-                texts().as_in_product,
-            )
-            .keys(session, item, keys)
-            .push(
-                Security,
-                texts().certificates,
-                Value::Buttons(vec![(icons::CERTIFICATE_BUTTON, texts().add_certificates, Request::AddCertificates)]),
-            )
-            .push(
-                Security,
-                texts().keyring,
-                Value::Buttons(vec![
-                    (icons::IMPORT, texts().import, Request::Keyring(KeyringUse::Import)),
-                    (icons::EXPORT, texts().export, Request::Keyring(KeyringUse::Export)),
-                ]),
-            )
-            .shown(
-                Information,
-                texts().file,
-                project.project_path().map(|path| path.display().to_string()).unwrap_or_default(),
-            )
-            .shown(Information, texts().devices, project.devices.len().to_string())
-            .shown(Information, texts().group_addresses, project.nets.len().to_string())
-            .shown(Information, texts().spaces, project.spaces.len().to_string()),
+        Item::Project => {
+            details::project_properties(project, &project.project_path().map(project_name).unwrap_or_default())
+                .text(
+                    texts().language,
+                    TextField::Language,
+                    project.language.as_deref().unwrap_or_default(),
+                    texts().as_in_product,
+                )
+                .keys(session, item, keys)
+                .push(
+                    Security,
+                    texts().certificates,
+                    Value::Buttons(vec![(
+                        icons::CERTIFICATE_BUTTON,
+                        texts().add_certificates,
+                        Request::AddCertificates,
+                    )]),
+                )
+                .push(
+                    Security,
+                    texts().keyring,
+                    Value::Buttons(vec![
+                        (icons::IMPORT, texts().import, Request::Keyring(KeyringUse::Import)),
+                        (icons::EXPORT, texts().export, Request::Keyring(KeyringUse::Export)),
+                    ]),
+                )
+                .shown(
+                    Information,
+                    texts().file,
+                    project.project_path().map(|path| path.display().to_string()).unwrap_or_default(),
+                )
+                .shown(Information, texts().devices, project.devices.len().to_string())
+                .shown(Information, texts().group_addresses, project.nets.len().to_string())
+                .shown(Information, texts().spaces, project.spaces.len().to_string())
+        }
 
         Item::SearchFolders => new,
         Item::Unlinked => new.shown(Information, texts().shows, texts().shows_unlinked),
@@ -502,8 +554,15 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
             let kinds =
                 SpaceKind::ALL.iter().map(|kind| (space_kind_label(*kind).to_owned(), Change::SpaceKind(*kind)));
 
-            new.name(&space.labels, id.as_str())
-                .choice(Settings, texts().kind, kinds.collect(), space_kind_label(space.kind))
+            let properties = new.name(&space.labels, id.as_str()).choice(
+                Settings,
+                texts().kind,
+                kinds.collect(),
+                space_kind_label(space.kind),
+            );
+
+            details::space_properties(properties, project, space)
+                .completion(space.labels.completion)
                 .description_and_comment(&space.labels)
                 .shown(Information, texts().identifier, id.as_str())
         }
@@ -513,6 +572,8 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
 
             new.text(texts().name, TextField::Name, area.name, "")
                 .text(texts().number, TextField::Number, area.number.to_string(), "")
+                .completion(area.labels.completion)
+                .description_and_comment(&area.labels)
                 .shown(Information, texts().lines, area.lines.len().to_string())
         }
 
@@ -527,6 +588,8 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
                 .text(texts().name, TextField::Name, segment_name(project, *at)?, "")
                 .text(texts().number, TextField::Number, number.to_string(), "")
                 .choice(Settings, texts().medium, media.collect(), medium_label(topology.medium));
+            let labels = labels_on(project, *at)?;
+            let properties = properties.completion(labels.completion).description_and_comment(&labels);
 
             network::line_properties(properties, &topology).keys(session, item, keys).shown(
                 Information,
@@ -536,16 +599,18 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
         }
 
         Item::Range(range) => {
-            let name = project.group_ranges.get(range).and_then(|declared| declared.name.as_deref());
+            let GroupRangeDraft { name, description, comment, .. } = project.group_range_draft(*range);
+            let labels = Labels { name, description, comment, ..Labels::default() };
             let unfiltered = project.is_range_unfiltered(*range);
             let switch = Switch::new(texts().unfiltered, unfiltered, Change::Unfiltered(!unfiltered));
             let by_main_group = GroupRange::new(range.main(), None)
                 .filter(|main| range.middle().is_some() && project.is_range_unfiltered(*main));
 
-            new.text(texts().name, TextField::Name, name.unwrap_or_default(), &range.to_string())
+            new.name(&labels, &range.to_string())
                 .shown(Settings, texts().address, range.to_string())
                 .push(Settings, texts().special_function, Value::Switches(vec![switch]))
                 .shown(Settings, texts().also_unfiltered, by_group(by_main_group))
+                .description_and_comment(&labels)
         }
 
         Item::Net(id) => {
@@ -583,6 +648,7 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
                 .choice(Security, texts().security, policies.into(), security_label(net.security))
                 .shown(Security, texts().currently, currently)
                 .keys(session, item, keys)
+                .completion(net.labels.completion)
                 .description_and_comment(&net.labels)
                 .shown(Information, texts().identifier, id.as_str())
         }
@@ -606,10 +672,13 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
                 .shown(Settings, texts().left_out, if device.active { "" } else { texts().yes })
                 .push(Security, texts().data_secure, data_secure(session, device));
             let properties = radio_properties(coupler_properties(properties, device), session, device);
+            let properties = details::device_properties(properties, project, device);
+            let hints = device.details.installation_hints.as_deref().unwrap_or_default();
             let properties = network::device_properties(properties, session, device);
             let properties = network::service_properties(properties, session, device)
                 .keys(session, item, keys)
-                .description_and_comment(&device.labels);
+                .description_and_comment(&device.labels)
+                .text(texts().installation_hints, TextField::InstallationHints, hints, "");
 
             let properties = properties
                 .shown(Information, texts().programming_status, status::summary(session, device))
@@ -633,6 +702,14 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
         }
 
         Item::Object(device, number) => return object_properties(session, device, *number),
+        Item::Function(id) => return functions::properties(session, id),
+        Item::FunctionPoint(id, index) => return functions::point_properties(session, id, *index),
+        Item::Trade(id) => return trades::properties(project, id),
+        Item::Task(index) => details::task_properties(project.information.tasks.get(*index)?),
+        Item::Interface(device, number) => return interfaces::properties(session, device, *number),
+        Item::AdditionalAddress(device, address) => {
+            return interfaces::address_properties(project, device, *address);
+        }
         Item::Manufacturer(_) | Item::CatalogSection(_) => new,
         Item::Product(selector) => return catalog::properties(session, selector),
         Item::Certificate(key) => {
@@ -723,13 +800,23 @@ fn object_properties(session: &Session, id: &ProjectDeviceId, number: u16) -> Op
     };
     let object = product.view().com_object_rows.iter().find(|object| object.number == number);
 
-    // The links of an object that is switched off can still be taken away.
-    let name = object.map_or(texts().switched_off, |object| object.name.as_str());
-    let new = new
-        .shown(Settings, texts().name, name)
-        .shown(Settings, texts().function, object.map(|object| object.function.as_str()).unwrap_or_default())
-        .text(texts().group_addresses, TextField::GroupAddresses, addresses, texts().addresses_hint);
-    let Some(object) = object else { return Some(new) };
+    let Some(object) = object else {
+        // The links of an object that is switched off can still be taken away.
+        return Some(new.shown(Settings, texts().name, texts().switched_off).text(
+            texts().group_addresses,
+            TextField::GroupAddresses,
+            addresses,
+            texts().addresses_hint,
+        ));
+    };
+    let own = device.objects.get(&number).map(|object| object.texts.clone()).unwrap_or_default();
+    let new = details::object_properties(new, &own, object)
+        .text(texts().group_addresses, TextField::GroupAddresses, addresses, texts().addresses_hint)
+        .push(Settings, texts().data_type, Value::DataType {
+            chosen: own.dpt,
+            is_mixed: false,
+            suggested: linked_nets(project, device, number).iter().filter_map(|net| net.dpt.clone()).collect(),
+        });
 
     let flags = [
         (texts().communication, ObjectFlag::Communication, object.flag_c),
@@ -799,6 +886,15 @@ fn segment_name(project: &AuthoredProject, at: SegmentRef) -> Option<String> {
     }
 }
 
+/// What a line or a segment says of itself besides its name.
+fn labels_on(project: &AuthoredProject, at: SegmentRef) -> Option<Labels> {
+    if at.is_main() {
+        find_line(project, at).map(|line| line.labels)
+    } else {
+        find_segment(project, at).map(|segment| segment.labels)
+    }
+}
+
 // ================================================================================
 // Editing
 // ================================================================================
@@ -857,6 +953,26 @@ pub fn apply(
 
                     link_object(editor, id, *number, &addresses, to_open)
                 }
+                (Item::Function(id), TextField::GroupAddresses) => {
+                    let nets = functions::nets_at(editor.project(), &parse_addresses(text)?)?;
+
+                    functions::set_nets(editor, id, nets)
+                }
+                (Item::Interface(id, number), TextField::GroupAddresses) => {
+                    let nets = functions::nets_at(editor.project(), &parse_addresses(text)?)?;
+
+                    interfaces::edit(editor, id, *number, |interface| interface.nets = nets)
+                }
+                (Item::Project, TextField::Start) => {
+                    let start = details::date(text, editor.project().information.start.as_deref())?;
+
+                    details::edit_information(editor, |information| information.start = start)
+                }
+                (Item::Project, TextField::End) => {
+                    let end = details::date(text, editor.project().information.end.as_deref())?;
+
+                    details::edit_information(editor, |information| information.end = end)
+                }
                 (Item::Device(id), TextField::Ip(field)) => return network::enter_for_device(editor, id, field, text),
                 (Item::Segment(at), TextField::Line(field)) => {
                     return network::enter_for_line(editor, *at, field, text);
@@ -871,6 +987,8 @@ pub fn apply(
             Item::Device(id) => editor.edit_project((texts().moved_named)(id.as_str()), |project| {
                 project.render_device_location_update(std::slice::from_ref(id), room.as_ref())
             }),
+            Item::Function(id) if let Some(room) = room => editor
+                .edit_project((texts().moved_named)(id.as_str()), |project| project.render_function_move(id, &room)),
             _ => Ok(()),
         },
 
@@ -881,7 +999,58 @@ pub fn apply(
             _ => Ok(()),
         },
 
+        Change::Completion(completion) => edit_labels(editor, item, |labels| labels.completion = completion),
+        Change::Usage(usage) => edit_space(editor, item, |space| space.details.usage = usage),
+        Change::DefaultLine(line) => edit_space(editor, item, |space| space.details.default_line = line),
+
+        Change::Broken(on) => match item {
+            Item::Device(id) => details::set_condition(editor, id, |_, is_broken| *is_broken = on),
+            _ => Ok(()),
+        },
+
+        Change::Trade(trade, is_in) => match item {
+            Item::Device(id) => details::set_membership(editor, id, &trade, is_in),
+            _ => Ok(()),
+        },
+
+        Change::TradeParent(parent) => match item {
+            Item::Trade(id) => editor.edit_project((texts().moved_named)(id.as_str()), |project| {
+                project.render_trade_move(id, parent.as_ref())
+            }),
+            _ => Ok(()),
+        },
+
+        Change::GroupAddressStyle(style) => {
+            details::edit_information(editor, |information| information.group_address_style = style)
+        }
+
+        Change::TaskDone(is_done) => match item {
+            Item::Task(index) => details::edit_task(editor, *index, |task| task.is_done = is_done),
+            _ => Ok(()),
+        },
+
+        Change::FunctionKind(kind) => match item {
+            Item::Function(id) => functions::edit(editor, id, |function| function.kind = kind),
+            _ => Ok(()),
+        },
+
+        Change::FunctionRole(role) => match item {
+            Item::FunctionPoint(id, index) => functions::edit_point(editor, id, *index, |point| point.role = role),
+            _ => Ok(()),
+        },
+
         Change::Link(address) => match item {
+            Item::Function(id) => {
+                let nets = functions::nets_at(editor.project(), &[address])?;
+                let points = nets.into_iter().map(|net| FunctionPoint { net, role: None, name: None });
+
+                functions::edit(editor, id, |function| function.points.extend(points))
+            }
+            Item::Interface(id, number) => {
+                let nets = functions::nets_at(editor.project(), &[address])?;
+
+                interfaces::edit(editor, id, *number, |interface| interface.nets.extend(nets))
+            }
             Item::Object(id, number) => {
                 let project = editor.project();
                 let linked = project.devices.get(id).map(|device| linked_nets(project, device, *number));
@@ -905,6 +1074,9 @@ pub fn apply(
 
         Change::DataType(data_type) => match item {
             Item::Net(id) => edit_net(editor, id, |net| net.dpt = data_type),
+            Item::Object(id, number) => {
+                details::edit_object_texts(editor, id, *number, |object| object.dpt = data_type)
+            }
             _ => Ok(()),
         },
 
@@ -1092,42 +1264,128 @@ fn edit_space(editor: &mut ProjectEditor, item: &Item, edit: impl FnOnce(&mut Sp
 fn edit_text(editor: &mut ProjectEditor, item: &Item, field: TextField, text: &str) -> Result<()> {
     let given = (!text.is_empty()).then(|| text.to_owned());
 
-    let relabel = |labels: &mut Labels| match field {
-        TextField::Name => labels.name = given.clone(),
-        TextField::Description => labels.description = given.clone(),
-        TextField::Comment => labels.comment = given.clone(),
-        _ => {}
-    };
+    match (item, field) {
+        (Item::Project, TextField::Language) => editor.set_language(given.as_deref()),
+        (Item::Project, TextField::Contract) => {
+            details::edit_information(editor, |information| information.contract = given)
+        }
+        (Item::Project, TextField::OwnNumber) => {
+            details::edit_information(editor, |information| information.number = given)
+        }
+        (Item::Space(_), TextField::OwnNumber) => edit_space(editor, item, |space| space.details.number = given),
+        (Item::Function(id), TextField::OwnNumber) => functions::edit(editor, id, |function| function.number = given),
+        (Item::Trade(id), TextField::OwnNumber) => trades::edit(editor, id, |trade| trade.number = given),
+        (Item::Device(id), TextField::InstallationHints) => {
+            details::set_condition(editor, id, |hints, _| *hints = given)
+        }
 
-    match item {
-        Item::Project => editor.set_language(given.as_deref()),
-        Item::SearchFolders | Item::NoSpace | Item::Unlinked | Item::Outdated | Item::Object(..) => Ok(()),
-        Item::Manufacturer(_) | Item::CatalogSection(_) | Item::Product(_) | Item::Certificate(_) => Ok(()),
-        Item::Space(_) => edit_space(editor, item, |space| relabel(&mut space.labels)),
+        (Item::FunctionPoint(id, index), TextField::Name) => {
+            functions::edit_point(editor, id, *index, |point| point.name = given)
+        }
+        // A task is nothing but its text.
+        (Item::Task(_), TextField::Name) if given.is_none() => Err(RenderError::EmptyName.into()),
+        (Item::Task(index), TextField::Name) => details::edit_task(editor, *index, |task| task.text = text.to_owned()),
+        (Item::Task(index), TextField::TaskAbout) => details::edit_task(editor, *index, |task| task.about = given),
+        (Item::Object(id, number), _) => details::edit_object_texts(editor, id, *number, |object| match field {
+            TextField::Name => object.name = given,
+            TextField::ObjectFunction => object.function = given,
+            TextField::Description => object.description = given,
+            _ => {}
+        }),
 
-        Item::Area(number) => editor.apply_topology(&TopologyAction::UpdateArea {
+        // In the topology the name is not one of the labels: it has to be there.
+        (Item::Area(number), TextField::Name) => editor.apply_topology(&TopologyAction::UpdateArea {
             number: *number,
             new_number: *number,
             name: text.to_owned(),
         }),
-        Item::Segment(at) if at.is_main() => network::edit_line(editor, *at, |line| line.name = text.to_owned()),
-        Item::Segment(at) => network::edit_segment(editor, *at, |segment| segment.name = text.to_owned()),
+        (Item::Segment(at), TextField::Name) if at.is_main() => {
+            network::edit_line(editor, *at, |line| line.name = text.to_owned())
+        }
+        (Item::Segment(at), TextField::Name) => {
+            network::edit_segment(editor, *at, |segment| segment.name = text.to_owned())
+        }
 
-        Item::Range(range) => editor.edit_project((texts().renamed_named)(&range.to_string()), |project| {
-            project.render_group_range_update(&GroupRangeDraft { name: given, ..project.group_range_draft(*range) })
+        _ => edit_labels(editor, item, |labels| match field {
+            TextField::Name => labels.name = given,
+            TextField::Description => labels.description = given,
+            TextField::Comment => labels.comment = given,
+            _ => {}
         }),
-        Item::Net(id) => edit_net(editor, id, |net| relabel(&mut net.labels)),
+    }
+}
+
+/// Change what an item is called and said to be. Those that have no such texts
+/// stay as they are.
+fn edit_labels(editor: &mut ProjectEditor, item: &Item, edit: impl FnOnce(&mut Labels)) -> Result<()> {
+    match item {
+        Item::Project => details::edit_information(editor, |information| edit(&mut information.labels)),
+        Item::Space(_) => edit_space(editor, item, |space| edit(&mut space.labels)),
+        Item::Net(id) => edit_net(editor, id, |net| edit(&mut net.labels)),
+        Item::Function(id) => functions::edit(editor, id, |function| edit(&mut function.labels)),
+        Item::Trade(id) => trades::edit(editor, id, |trade| edit(&mut trade.labels)),
+        Item::Interface(id, number) => interfaces::edit(editor, id, *number, |interface| edit(&mut interface.labels)),
+        Item::AdditionalAddress(id, address) => interfaces::edit_address_labels(editor, id, *address, edit),
+
+        Item::Area(number) => {
+            let area = editor.project().topology_tree().into_iter().find(|area| area.number == *number);
+            let labels = area.map(|area| area.labels).unwrap_or_default();
+
+            edit_topology_labels(editor, TopologyPart::Area(*number), &number.to_string(), labels, edit)
+        }
+        Item::Segment(at) => {
+            let labels = labels_on(editor.project(), *at).unwrap_or_default();
+            let (part, name) = if at.is_main() {
+                (TopologyPart::Line(at.area, at.line), format!("{}.{}", at.area, at.line))
+            } else {
+                (TopologyPart::Segment(*at), at.to_string())
+            };
+
+            edit_topology_labels(editor, part, &name, labels, edit)
+        }
+
+        Item::Range(range) => {
+            let draft = editor.project().group_range_draft(*range);
+            let mut labels = Labels {
+                name: draft.name.clone(),
+                description: draft.description.clone(),
+                comment: draft.comment.clone(),
+                ..Labels::default()
+            };
+            edit(&mut labels);
+            let Labels { name, description, comment, .. } = labels;
+
+            editor.edit_project((texts().changed_named)(&range.to_string()), |project| {
+                project.render_group_range_update(&GroupRangeDraft { name, description, comment, ..draft })
+            })
+        }
 
         Item::Device(id) => {
             let device = editor.project().devices.get(id).ok_or_else(|| Error::UnknownDevice(id.clone()))?;
             let mut labels = device.labels.clone();
-            relabel(&mut labels);
+            edit(&mut labels);
 
             editor.edit_project((texts().changed_named)(id.as_str()), |project| {
                 project.render_device_labels_update(id, &labels)
             })
         }
+
+        Item::SearchFolders | Item::NoSpace | Item::Unlinked | Item::Outdated | Item::Object(..) => Ok(()),
+        Item::FunctionPoint(..) | Item::Task(_) => Ok(()),
+        Item::Manufacturer(_) | Item::CatalogSection(_) | Item::Product(_) | Item::Certificate(_) => Ok(()),
     }
+}
+
+fn edit_topology_labels(
+    editor: &mut ProjectEditor,
+    part: TopologyPart,
+    name: &str,
+    mut labels: Labels,
+    edit: impl FnOnce(&mut Labels),
+) -> Result<()> {
+    edit(&mut labels);
+
+    editor.edit_project((texts().changed_named)(name), |project| project.render_topology_labels_update(part, &labels))
 }
 
 // ================================================================================
@@ -1315,11 +1573,11 @@ impl Form {
             _ => text.clone(),
         };
 
-        let edit = if matches!(field, TextField::Comment | TextField::Description) {
-            let rows = if field == TextField::Comment { 12 } else { 3 };
-            TextEdit::multiline(&mut shown).desired_rows(rows)
-        } else {
-            TextEdit::singleline(&mut shown)
+        let edit = match field {
+            TextField::Comment => TextEdit::multiline(&mut shown).desired_rows(12),
+            TextField::InstallationHints => TextEdit::multiline(&mut shown).desired_rows(6),
+            TextField::Description => TextEdit::multiline(&mut shown).desired_rows(3),
+            _ => TextEdit::singleline(&mut shown),
         };
         let edit = edit.id_salt((items, field)).hint_text(hint).desired_width(f32::INFINITY);
         let response = edit.margin(Margin::symmetric(8, 5)).ui(ui).labelled_by(label);

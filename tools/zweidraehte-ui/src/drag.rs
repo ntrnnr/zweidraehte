@@ -1,6 +1,7 @@
 //! Dragging things onto others: a group address onto a group object or the
-//! other way round, a device into a room, and a room into another one. A
-//! product becomes a device on the line or in the room it is dropped onto.
+//! other way round, a device into a room, and a room into another one. A group
+//! address also goes onto a function or an interface, and a device into a trade.
+//! A product becomes a device on the line or in the room it is dropped onto.
 //!
 //! [`drop_onto`] decides what a drop does, for the trees and the tables
 //! alike. Dragging a device to another line, or a group address to another
@@ -8,7 +9,7 @@
 
 use eframe::egui::{Context, CursorIcon, DragAndDrop, PointerButton, Response, Stroke, StrokeKind};
 use zweidraehte_editor::Session;
-use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId, SpaceId};
+use zweidraehte_project::{AuthoredProject, BusInterface, NetId, ProjectDeviceId, SpaceId};
 
 use crate::contents::{label_of, linked_nets};
 use crate::icons::Icon;
@@ -18,6 +19,7 @@ use crate::properties::Change;
 use crate::security::assess;
 use crate::structure::{Addition, DevicePlace, devices_of};
 use crate::theme::Palette;
+use crate::trades;
 use crate::widgets::show_beside_pointer;
 
 /// What is under way with the pointer.
@@ -111,6 +113,44 @@ fn drop_one(session: &Session, view: View, dragged: &Item, target: &Item) -> Opt
             is_elsewhere.then(|| Outcome::Edit(dragged.clone(), Change::Room(room.cloned())))
         }
 
+        (Item::Net(id), Item::Function(function)) => {
+            let function = project.functions.get(function)?;
+            let is_linked = function.points.iter().any(|point| point.net == *id);
+
+            Some(if is_linked {
+                Outcome::IsLinked
+            } else {
+                Outcome::Edit(target.clone(), Change::Link(project.nets.get(id)?.address))
+            })
+        }
+        (Item::Net(id), Item::Interface(device, number)) => {
+            let nothing = BusInterface::default();
+            let interface = project.devices.get(device)?.details.interfaces.get(number).unwrap_or(&nothing);
+
+            Some(if interface.nets.contains(id) {
+                Outcome::IsLinked
+            } else {
+                Outcome::Edit(target.clone(), Change::Link(project.nets.get(id)?.address))
+            })
+        }
+
+        (Item::Function(id), Item::Space(space)) => {
+            let is_elsewhere = project.functions.get(id)?.space != *space;
+
+            is_elsewhere.then(|| Outcome::Edit(dragged.clone(), Change::Room(Some(space.clone()))))
+        }
+
+        (Item::Device(id), Item::Trade(trade)) => {
+            let is_in = project.devices.get(id)?.details.trades.contains(trade);
+
+            (!is_in).then(|| Outcome::Edit(dragged.clone(), Change::Trade(trade.clone(), true)))
+        }
+        (Item::Trade(id), Item::Trade(_) | Item::Project) if view == View::Trades => {
+            let parent = if let Item::Trade(parent) = target { Some(parent) } else { None };
+
+            trades::moved(project, id, parent).map(|change| Outcome::Edit(dragged.clone(), change))
+        }
+
         // In the other views the root is not the building.
         (Item::Space(id), Item::Space(_) | Item::Project) if view == View::Buildings => {
             let parent = if let Item::Space(space) = target { Some(space) } else { None };
@@ -156,6 +196,7 @@ fn link(session: &Session, net: &NetId, id: &ProjectDeviceId, number: u16) -> Ou
 
 fn can_be_dragged(item: &Item) -> bool {
     matches!(item, Item::Net(_) | Item::Object(..) | Item::Device(_) | Item::Space(_) | Item::Product(_))
+        || matches!(item, Item::Function(_) | Item::Trade(_))
 }
 
 /// Let the row of `item` be dragged, and others be dropped onto it. Returns

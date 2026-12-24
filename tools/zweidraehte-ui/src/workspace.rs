@@ -25,6 +25,7 @@ use crate::catalog::import_report;
 use crate::certificates::{CertificateForm, IMAGE_FILES, device_of};
 use crate::connection::Interfaces;
 use crate::contents::{self, Content, Entry, Tab, linked_nets, segments};
+use crate::details::default_line;
 use crate::dialog::{Question, Reason, ask};
 use crate::drag::{self, Dropped};
 use crate::expert::{self, PlanView, ShowOctets};
@@ -738,7 +739,9 @@ impl Workspace {
             [] => return,
             [_] => make(&mut self.session, &edits, agreed),
             _ => {
-                let is_move = edits.iter().all(|(_, change)| matches!(change, Change::Room(_) | Change::Parent(_)));
+                let is_move = edits
+                    .iter()
+                    .all(|(_, change)| matches!(change, Change::Room(_) | Change::Parent(_) | Change::TradeParent(_)));
                 let label = if is_move { texts().moved_named } else { texts().changed_named };
                 let label = label(&(texts().entries)(edits.len()));
 
@@ -901,6 +904,7 @@ impl Workspace {
 
         match request {
             Request::Edit(_) => {}
+            Request::Add(addition) => self.change(self.focused, Action::Add(addition)),
             Request::FixAddress => self.dialog = Some(Dialog::FixAddress(AddressForm::new(item.clone()))),
             Request::EnterKey { key, replaces } => {
                 self.dialog = KeyForm::new(&self.session, item, key, replaces).map(Dialog::EnterKey);
@@ -1015,8 +1019,8 @@ impl Workspace {
     }
 
     /// Where devices go that were asked for without saying so: to the line that
-    /// a pane shows, or else where the last ones went. A room is only filled in
-    /// where a pane shows one.
+    /// the room says, or that a pane shows, or else where the last ones went. A
+    /// room is only filled in where a pane shows one.
     fn with_place(&self, mut addition: Addition) -> Addition {
         let Addition::Devices(devices) = &mut addition else { return addition };
         let project = self.session.editor().project();
@@ -1028,16 +1032,18 @@ impl Workspace {
             .map(|pane| (pane.place.view, items_to(&pane.nodes, &pane.place.item)))
             .collect();
 
+        if devices.room.is_none() && !devices.products.is_empty() {
+            let room_of = |item: &Item| if let Item::Space(room) = item { Some(room.clone()) } else { None };
+            devices.room = paths.iter().find_map(|(_, path)| path.iter().rev().find_map(room_of));
+        }
         if devices.at.is_none() {
             let line_of = |item: &Item| if let Item::Segment(at) = item { Some(*at) } else { None };
             let shown = paths.iter().find_map(|(_, path)| path.iter().rev().find_map(line_of));
             let first = || segments(project).first().map(|(_, at)| *at);
 
-            devices.at = shown.or(self.last_line).filter(|at| project.segment(*at).is_some()).or_else(first);
-        }
-        if devices.room.is_none() && !devices.products.is_empty() {
-            let room_of = |item: &Item| if let Item::Space(room) = item { Some(room.clone()) } else { None };
-            devices.room = paths.iter().find_map(|(_, path)| path.iter().rev().find_map(room_of));
+            let of_room = devices.room.as_ref().and_then(|room| default_line(project, room));
+            devices.at =
+                of_room.or(shown).or(self.last_line).filter(|at| project.segment(*at).is_some()).or_else(first);
         }
 
         addition
@@ -1386,8 +1392,15 @@ impl Workspace {
                 let Some(net) = net else { return };
                 Item::Net(net.id.clone())
             }
-            // It is in the table alone, and there is nothing in it.
-            Item::Product(_) => return,
+            Item::FunctionPoint(function, index) => {
+                let functions = &self.session.editor().project().functions;
+                let Some(point) = functions.get(&function).and_then(|function| function.points.get(index)) else {
+                    return;
+                };
+                Item::Net(point.net.clone())
+            }
+            // These are in the table alone, and there is nothing in them.
+            Item::Product(_) | Item::Task(_) | Item::Interface(..) | Item::AdditionalAddress(..) => return,
             Item::Certificate(key) => {
                 let Some(device) = device_of(self.session.editor().project(), &key) else { return };
                 Item::Device(device.clone())
@@ -1404,8 +1417,9 @@ impl Workspace {
         }
 
         let view = match item {
-            Item::Range(_) | Item::Net(_) | Item::Unlinked => View::GroupAddresses,
-            Item::Space(_) | Item::NoSpace => View::Buildings,
+            Item::Range(_) | Item::Net(_) | Item::Unlinked | Item::FunctionPoint(..) => View::GroupAddresses,
+            Item::Space(_) | Item::NoSpace | Item::Function(_) | Item::Task(_) => View::Buildings,
+            Item::Trade(_) => View::Trades,
             Item::Manufacturer(_) | Item::CatalogSection(_) | Item::Product(_) => View::Catalog,
             // The search folders are in whichever view they were opened from.
             Item::Project
@@ -1415,6 +1429,8 @@ impl Workspace {
             | Item::Segment(_)
             | Item::Device(_)
             | Item::Certificate(_)
+            | Item::Interface(..)
+            | Item::AdditionalAddress(..)
             | Item::Object(..) => View::Topology,
         };
         self.go_to(pane, Place { view, item });

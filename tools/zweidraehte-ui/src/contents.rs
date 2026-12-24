@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use zweidraehte_editor::product::ComObjectRow;
 use zweidraehte_editor::{Session, dpt_bits};
 use zweidraehte_project::{
-    AuthoredProject, BuildingSpace, GroupRange, Labels, Medium, MembershipRole, Net, NetId, NetSecurityPolicy,
-    ProjectDevice, ProjectDeviceId, SegmentRef, SpaceId, SpaceKind, TopologyArea, TopologyLine, format_serial,
+    AuthoredProject, BuildingSpace, FunctionId, GroupRange, Labels, Medium, MembershipRole, Net, NetId,
+    NetSecurityPolicy, ObjectTexts, ProjectDevice, ProjectDeviceId, SegmentRef, SpaceId, SpaceKind, TopologyArea,
+    TopologyLine, format_serial,
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
@@ -18,15 +19,19 @@ use crate::catalog;
 use crate::certificates;
 use crate::columns::Column;
 use crate::data_types;
+use crate::details::{self, completion_cell, usage_label};
 use crate::expert::{Aspect, PlanView};
+use crate::functions;
 use crate::home::project_name;
 use crate::icons::{self, Icon};
+use crate::interfaces;
 use crate::language::texts;
 use crate::navigation::{Item, View};
 use crate::parameters::ParameterView;
 use crate::settings::expert_mode;
 use crate::status;
 use crate::table::{Cell, Row, Table};
+use crate::trades;
 use crate::tree::{Node, path_to};
 
 // ================================================================================
@@ -109,7 +114,7 @@ fn group_address_number(address: GroupAddress) -> u16 {
     u16::from_be_bytes([address.as_bytes()[0], address.as_bytes()[1]])
 }
 
-fn group_address_cell(address: GroupAddress) -> Cell {
+pub fn group_address_cell(address: GroupAddress) -> Cell {
     Cell::numbered(group_address_number(address), address.to_string())
 }
 
@@ -137,13 +142,15 @@ pub fn tree(session: &Session, view: View) -> Vec<Node<Item>> {
         View::Buildings => building_nodes(project),
         View::Topology => project.topology_tree().into_iter().map(|area| area_node(project, area)).collect(),
         View::GroupAddresses => range_nodes(project),
+        View::Trades => trades::nodes(project),
         View::Catalog => catalog::nodes(session),
     };
 
     // What the buildings are in is the project, which has a name. The other
     // roots are what the view is called.
-    let root = match (view, project.project_path()) {
-        (View::Buildings, Some(path)) => Node::new(Item::Project, icons::PROJECT, project_name(path)),
+    let own_name = project.information.labels.name.clone();
+    let root = match (view, own_name.or_else(|| project.project_path().map(project_name))) {
+        (View::Buildings, Some(name)) => Node::new(Item::Project, icons::PROJECT, name),
         _ => Node::new(Item::Project, view.icon(), view.label()),
     }
     .with_children(below);
@@ -177,7 +184,7 @@ fn search_folders(session: &Session, view: View) -> Vec<Node<Item>> {
 
             vec![if is_known { folder.with_count(count.count()) } else { folder }]
         }
-        View::Catalog => Vec::new(),
+        View::Trades | View::Catalog => Vec::new(),
         // The nets are in the tree already, each below its middle group, and
         // a second node for the same one would be selected along with it.
         View::GroupAddresses => {
@@ -219,18 +226,35 @@ pub fn label_of(session: &Session, item: &Item) -> (Icon, String) {
         return (icons::CERTIFICATE, certificates::name(session.editor().project(), key));
     }
     if let Item::Object(id, number) = item {
-        let object = session
-            .editor()
+        let editor = session.editor();
+        let object = editor
             .device(id)
             .and_then(|product| product.view().com_object_rows.iter().find(|object| object.number == *number));
-        let name = object.map(|object| object.name.as_str()).unwrap_or_default();
+        let own = editor.project().devices.get(id).and_then(|device| device.objects.get(number));
+        let name = own.and_then(|own| own.texts.name.as_deref()).or(object.map(|object| object.name.as_str()));
 
-        return (icons::OBJECT, format!("{number} {name}"));
+        return (icons::OBJECT, format!("{number} {}", name.unwrap_or_default()));
+    }
+    if let Some((icon, name)) = label_in_table(session, item) {
+        return (icon, name.unwrap_or_default());
     }
 
     let node_in = |view| path_to(&tree(session, view), item)?.last().map(|node| (node.icon, node.label.clone()));
 
     View::ALL.into_iter().find_map(node_in).unwrap_or((icons::OBJECT, String::new()))
+}
+
+/// The same for what is listed with something else and has no node either.
+fn label_in_table(session: &Session, item: &Item) -> Option<(Icon, Option<String>)> {
+    let project = session.editor().project();
+
+    Some(match item {
+        Item::FunctionPoint(function, index) => (icons::NET, functions::point_label(project, function, *index)),
+        Item::Task(index) => (icons::TASK, project.information.tasks.get(*index).map(|task| task.text.clone())),
+        Item::Interface(device, number) => (icons::INTERFACE, interfaces::label(session, device, *number)),
+        Item::AdditionalAddress(_, address) => (icons::INTERFACE, Some(address.to_string())),
+        _ => return None,
+    })
 }
 
 /// What several things are called together, and one by its name.
@@ -245,7 +269,8 @@ fn building_nodes(project: &AuthoredProject) -> Vec<Node<Item>> {
     fn space_node(project: &AuthoredProject, space: BuildingSpace) -> Node<Item> {
         let label = name_or(&space.labels, space.id.as_str()).to_owned();
         let spaces = space.spaces.into_iter().map(|inner| space_node(project, inner));
-        let children = spaces.chain(device_nodes(project, space.devices)).collect();
+        let functions = functions::nodes(project, &space.functions);
+        let children = spaces.chain(functions).chain(device_nodes(project, space.devices)).collect();
 
         Node::new(Item::Space(space.id), icons::space(space.kind), label).with_children(children)
     }
@@ -403,18 +428,24 @@ impl Tab {
 /// The tabs of `item`: what is in it, or is linked with it.
 pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
     let project = session.editor().project();
+    let tasks = || (!project.information.tasks.is_empty()).then(|| details::task_tab(project));
 
     match item {
         Item::Project => match view {
             View::Buildings => {
-                let tabs = [device_tab(session, |_| true), space_tab(project.building_tree())];
-                tabs.into_iter().chain(certificates::tab(session)).collect()
+                let tabs = [
+                    device_tab(session, |_| true),
+                    space_tab(project, project.building_tree()),
+                    functions::tab(session, |_| true),
+                ];
+                tabs.into_iter().chain(tasks()).chain(certificates::tab(session)).collect()
             }
             View::Topology => {
                 let tabs = [device_tab(session, |_| true), line_tab(project, |_| true)];
-                tabs.into_iter().chain(certificates::tab(session)).collect()
+                tabs.into_iter().chain(tasks()).chain(certificates::tab(session)).collect()
             }
             View::GroupAddresses => vec![net_tab(session, |_| true)],
+            View::Trades => trades::tabs(session, None),
             View::Catalog => vec![catalog::product_tab(session, item)],
         },
 
@@ -422,8 +453,14 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
             let Some(space) = find_space(project.building_tree(), id) else { return Vec::new() };
             let mut inside = BTreeSet::new();
             collect_devices(&space, &mut inside);
+            let mut functions = BTreeSet::new();
+            collect_functions(&space, &mut functions);
 
-            vec![device_tab(session, |device| inside.contains(&device.id)), space_tab(space.spaces)]
+            vec![
+                device_tab(session, |device| inside.contains(&device.id)),
+                space_tab(project, space.spaces),
+                functions::tab(session, |function| functions.contains(&function.id)),
+            ]
         }
         Item::SearchFolders => vec![search_folder_tab(session, view)],
         Item::Unlinked => {
@@ -456,6 +493,7 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
             };
 
             let mut tabs = vec![object_tab(session, device), parameters];
+            tabs.extend(interfaces::tab(session, device));
 
             if expert_mode() {
                 let plans = [
@@ -472,8 +510,11 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
 
             tabs
         }
+        Item::Function(id) => functions::point_tab(session, id).into_iter().collect(),
+        Item::Trade(id) => trades::tabs(session, Some(id)),
         Item::Manufacturer(_) | Item::CatalogSection(_) => vec![catalog::product_tab(session, item)],
         Item::Object(..) | Item::Product(_) | Item::Certificate(_) => Vec::new(),
+        Item::FunctionPoint(..) | Item::Task(_) | Item::Interface(..) | Item::AdditionalAddress(..) => Vec::new(),
     }
 }
 
@@ -486,6 +527,14 @@ fn collect_devices(space: &BuildingSpace, inside: &mut BTreeSet<ProjectDeviceId>
 
     for inner in &space.spaces {
         collect_devices(inner, inside);
+    }
+}
+
+fn collect_functions(space: &BuildingSpace, inside: &mut BTreeSet<FunctionId>) {
+    inside.extend(space.functions.iter().cloned());
+
+    for inner in &space.spaces {
+        collect_functions(inner, inside);
     }
 }
 
@@ -502,7 +551,7 @@ pub fn place_of(project: &AuthoredProject, device: &ProjectDevice) -> String {
 /// The devices that `is_shown` takes, by address. What is known of their
 /// products comes later, once the packages are read, and their programming
 /// status after that.
-fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) -> Tab {
+pub fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) -> Tab {
     let [address, application, parameters, group_communication, medium] = texts().loaded_parts;
 
     let columns = vec![
@@ -528,6 +577,9 @@ fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) -> T
         Column::new("medium", texts().medium, 70.0).on_demand(),
         Column::new("mask_version", texts().mask_version, 110.0).on_demand(),
         Column::new("left_out", texts().left_out, 110.0).on_demand(),
+        Column::new("completion", texts().completion, 180.0).on_demand(),
+        Column::new("broken", texts().broken, 110.0).on_demand(),
+        Column::new("installation_hints", texts().installation_hints, 200.0).on_demand(),
         Column::new("identifier", texts().identifier, 160.0).on_demand(),
     ];
 
@@ -565,6 +617,9 @@ fn device_tab(session: &Session, is_shown: impl Fn(&ProjectDevice) -> bool) -> T
                     Cell::text(medium_label(device.medium)),
                     Cell::text(product.map(|product| product.mask_version.as_str()).unwrap_or_default()),
                     Cell::text(if device.active { "" } else { texts().yes }),
+                    completion_cell(device.labels.completion),
+                    Cell::text(if device.details.is_broken { texts().yes } else { "" }),
+                    Cell::text(device.details.installation_hints.as_deref().unwrap_or_default()),
                     Cell::text(device.id.as_str()),
                 ],
             }
@@ -601,7 +656,7 @@ fn search_folder_tab(session: &Session, view: View) -> Tab {
     }
 }
 
-fn space_tab(spaces: Vec<BuildingSpace>) -> Tab {
+fn space_tab(project: &AuthoredProject, spaces: Vec<BuildingSpace>) -> Tab {
     let columns = vec![
         Column::of_icons(),
         Column::new("name", texts().name, 240.0),
@@ -609,6 +664,9 @@ fn space_tab(spaces: Vec<BuildingSpace>) -> Tab {
         Column::new("devices", texts().devices, 80.0),
         Column::new("description", texts().description, 160.0),
         Column::new("comment", texts().comment, 160.0).on_demand(),
+        Column::new("number", texts().number, 80.0).on_demand(),
+        Column::new("usage", texts().usage, 140.0).on_demand(),
+        Column::new("completion", texts().completion, 180.0).on_demand(),
         Column::new("identifier", texts().identifier, 160.0).on_demand(),
     ];
 
@@ -617,6 +675,7 @@ fn space_tab(spaces: Vec<BuildingSpace>) -> Tab {
         .map(|space| {
             let mut inside = BTreeSet::new();
             collect_devices(&space, &mut inside);
+            let details = project.spaces.get(&space.id).map(|space| space.details.clone()).unwrap_or_default();
 
             Row {
                 cells: vec![
@@ -626,6 +685,9 @@ fn space_tab(spaces: Vec<BuildingSpace>) -> Tab {
                     Cell::numbered(inside.len() as u64, inside.len().to_string()),
                     Cell::text(space.labels.description.unwrap_or_default()),
                     Cell::text(space.labels.comment.unwrap_or_default()),
+                    Cell::text(details.number.unwrap_or_default()),
+                    Cell::text(details.usage.as_deref().map(usage_label).unwrap_or_default()),
+                    completion_cell(space.labels.completion),
                     Cell::text(space.id.as_str()),
                 ],
                 key: Item::Space(space.id).into(),
@@ -649,6 +711,9 @@ fn line_tab(project: &AuthoredProject, is_shown: impl Fn(&TopologyLine) -> bool)
         Column::new("devices", texts().devices, 80.0),
         Column::new("domain", texts().domain_address, 160.0),
         Column::new("segments", texts().segments, 90.0).on_demand(),
+        Column::new("description", texts().description, 160.0).on_demand(),
+        Column::new("comment", texts().comment, 160.0).on_demand(),
+        Column::new("completion", texts().completion, 180.0).on_demand(),
     ];
 
     let rows = project
@@ -676,6 +741,9 @@ fn line_tab(project: &AuthoredProject, is_shown: impl Fn(&TopologyLine) -> bool)
                     Cell::numbered(count as u64, count.to_string()),
                     Cell::text(line.domain.map(|domain| domain.to_string()).unwrap_or_default()),
                     Cell::numbered(line.segments.len() as u64, line.segments.len().to_string()),
+                    Cell::text(line.labels.description.unwrap_or_default()),
+                    Cell::text(line.labels.comment.unwrap_or_default()),
+                    completion_cell(line.labels.completion),
                 ],
             }
         })
@@ -697,6 +765,9 @@ fn segment_tab(project: &AuthoredProject, line: SegmentRef) -> Tab {
         Column::new("coupler", texts().coupler, 200.0),
         Column::new("devices", texts().devices, 80.0),
         Column::new("domain", texts().domain_address, 160.0),
+        Column::new("description", texts().description, 160.0).on_demand(),
+        Column::new("comment", texts().comment, 160.0).on_demand(),
+        Column::new("completion", texts().completion, 180.0).on_demand(),
     ];
 
     let rows = project
@@ -720,6 +791,9 @@ fn segment_tab(project: &AuthoredProject, line: SegmentRef) -> Tab {
                     Cell::text(coupler.unwrap_or_default()),
                     Cell::numbered(count as u64, count.to_string()),
                     Cell::text(segment.domain.map(|domain| domain.to_string()).unwrap_or_default()),
+                    Cell::text(segment.labels.description.unwrap_or_default()),
+                    Cell::text(segment.labels.comment.unwrap_or_default()),
+                    completion_cell(segment.labels.completion),
                 ],
             }
         })
@@ -747,6 +821,7 @@ fn net_tab(session: &Session, is_shown: impl Fn(&Net) -> bool) -> Tab {
         Column::new("security_policy", texts().security, 160.0).on_demand(),
         Column::new("central", texts().central, 120.0).on_demand(),
         Column::new("unfiltered", texts().unfiltered, 200.0).on_demand(),
+        Column::new("completion", texts().completion, 180.0).on_demand(),
         Column::new("identifier", texts().identifier, 160.0).on_demand(),
     ];
 
@@ -779,6 +854,7 @@ fn net_tab(session: &Session, is_shown: impl Fn(&Net) -> bool) -> Tab {
                     Cell::text(security_label(net.security)),
                     Cell::text(if net.central { texts().yes } else { "" }),
                     unfiltered_cell(project, net),
+                    completion_cell(net.labels.completion),
                     Cell::text(net.id.as_str()),
                 ],
             }
@@ -887,7 +963,9 @@ fn object_tab(session: &Session, device: &ProjectDevice) -> Tab {
         Column::headed_by("read_on_init", texts().read_on_init, read_on_init).on_demand(),
         Column::new("data_type", texts().data_type, 150.0),
         Column::new("priority", texts().priority, 90.0),
+        Column::new("description", texts().description, 160.0).on_demand(),
     ];
+    let nothing = ObjectTexts::default();
 
     let product = session.editor().device(&device.id);
     let known: BTreeMap<u16, &ComObjectRow> = product
@@ -911,6 +989,12 @@ fn object_tab(session: &Session, device: &ProjectDevice) -> Tab {
             let nets = linked_nets(project, device, number);
             let names: Vec<_> = nets.iter().map(|net| name_or(&net.labels, net.id.as_str())).collect();
 
+            // What the user calls it, and what the product does otherwise.
+            let called = device.objects.get(&number).map_or(&nothing, |object| &object.texts);
+            let or_product = |text: &Option<String>, of: fn(&ComObjectRow) -> String| {
+                Cell::text(text.clone().or_else(|| object.map(of)).unwrap_or_default())
+            };
+
             let is_lost = object.is_none() && product.is_some();
             let is_secured = nets.first().is_some_and(|net| is_secured(project, net));
             let text = |of: fn(&ComObjectRow) -> String| Cell::text(object.map(of).unwrap_or_default());
@@ -922,8 +1006,12 @@ fn object_tab(session: &Session, device: &ProjectDevice) -> Tab {
                     Cell::icon(Some(if is_lost { icons::LOST_OBJECT } else { icons::OBJECT })),
                     Cell::icon(is_secured.then_some(icons::SECURED)),
                     Cell::numbered(number, number.to_string()),
-                    if is_lost { Cell::text(texts().switched_off) } else { text(|object| object.name.clone()) },
-                    text(|object| object.function.clone()),
+                    if is_lost {
+                        Cell::text(texts().switched_off)
+                    } else {
+                        or_product(&called.name, |object| object.name.clone())
+                    },
+                    or_product(&called.function, |object| object.function.clone()),
                     Cell::text(names.join(", ")),
                     match nets.first() {
                         Some(net) => Cell::numbered(group_address_number(net.address), addresses_of(&nets)),
@@ -936,11 +1024,12 @@ fn object_tab(session: &Session, device: &ProjectDevice) -> Tab {
                     flag(|object| object.flag_t).changed(own.transmit.is_some()),
                     flag(|object| object.flag_u).changed(own.update.is_some()),
                     flag(|object| object.flag_i).changed(own.read_on_init.is_some()),
-                    object.map_or_else(
-                        || Cell::text(""),
-                        |object| data_types::cell(session.datapoint_types(), &data_types::id_of_product(&object.dpt)),
-                    ),
+                    match called.dpt.clone().or_else(|| object.map(|object| data_types::id_of_product(&object.dpt))) {
+                        Some(data_type) => data_types::cell(session.datapoint_types(), &data_type),
+                        None => Cell::text(""),
+                    },
                     text(|object| priority_label(&object.priority).to_owned()).changed(own.priority.is_some()),
+                    Cell::text(called.description.as_deref().unwrap_or_default()),
                 ],
             }
         })

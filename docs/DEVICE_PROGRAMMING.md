@@ -1411,8 +1411,8 @@ like in the properties at the right. `Ctrl+S` saves, `Ctrl+Z` and
 `Ctrl+Shift+Z` undo and redo.
 
 Each project is a tab with one or more panes. A pane shows the buildings, the
-topology, the group addresses or the catalog as a tree, and beside it a table of
-what is in the selected item. A double click on a row, or `Enter`, goes to what the row
+topology, the group addresses, the trades or the catalog as a tree, and beside
+it a table of what is in the selected item. A double click on a row, or `Enter`, goes to what the row
 stands for. `Alt+Left` and `Alt+Right` go back and forward, as do the side
 buttons of a mouse.
 
@@ -1430,8 +1430,8 @@ some of them is switched on for all first. What belongs to one item alone, such
 as its name, its address, its serial number and its keys, is not shown, and
 neither is information that differs.
 
-The plus in the toolbar adds spaces, areas, lines, segments, devices, groups or
-group addresses, whichever go into what is selected in the tree. Where that is
+The plus in the toolbar adds spaces, areas, lines, segments, devices, groups,
+group addresses, functions or trades, whichever go into what is selected in the tree. Where that is
 more than one kind, it opens a menu. Any number of them can be added as one
 step. Each row of the dialog has a name and a count: "Lamp" three times
 becomes "Lamp 1" to "Lamp 3", and "Lamp 08" counts on from there. The numbers
@@ -1448,9 +1448,38 @@ group addresses or from all. `Delete` does so where there is only one.
   everything in it. The group keys stay in the key store.
 - A space goes with the spaces in it. The devices in them stay in the project,
   and are in no room then.
+- A trade goes with the trades in it. Their devices stay.
 - An area or a line can be deleted once no device is on it.
 - A device is deleted after a question, since its keys and its programming
   record go with the next save. The coupler of a segment goes with the segment.
+
+Some of what the window edits is there for its readers only, and no device is
+loaded with it. An ETS project has the same, so an import brings it along and an
+export writes it.
+
+- The root of each tree has the properties of the project: its name, number,
+  contract and dates, how far the work has come, and its tasks. "Add task" is
+  there too, and the tasks are a table of the project. The style of the group
+  addresses is how ETS shows them; here they always have three levels.
+- Rooms, lines, devices, group addresses, functions and trades can say how far
+  the work on them has come. That and most of what follows are columns that can
+  be switched on.
+- A space has a number and what it is used for. It can name the line that new
+  devices in it go onto, which also counts for the spaces in it that name none.
+- A device can be marked as defective, and has installation hints beside its
+  comment.
+- A function is something that a room does, such as a light. It is below its
+  room in the tree, and has a type and a table of its group addresses. Each of
+  them can have a role, which the type decides, and a name of its own. The types
+  come from the Master Data, as the data types do; without it their
+  identifiers are shown. Group addresses typed here have to be in the project.
+- Trades group the devices by who looks after them. A device can be in several,
+  which its properties say as well.
+- A group object can have a name, a function, a description and a data type of
+  its own. Where a field is empty, that of the product counts.
+- A device that offers tunnels or another connection for a computer has a tab
+  "Interfaces", with a name and the group addresses of each, and the names of its
+  additional individual addresses.
 
 The catalog has the products of the packages in the project's
 `.zweidraehte/packages`, by manufacturer and by the sections of their catalogs.
@@ -1502,6 +1531,8 @@ from one pane to another. `Escape` ends it without a change.
 - A product of the catalog that goes onto a line, a segment or a room opens the
   dialog that adds devices.
 - A space goes into another one, or on the root to the top of the building.
+- A group address goes onto a function or an interface of a device, a function
+  into another room, a device into a trade, and a trade into another one.
 - A selected row takes the others that are selected along. Several group
   addresses are linked with an object in the order the table shows them, so the
   first is the one it sends to if it had none. What is linked or in the room

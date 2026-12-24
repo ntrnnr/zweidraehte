@@ -14,8 +14,9 @@ use zweidraehte_editor::{Session, error_message};
 use zweidraehte_ets_files::archive::{PackageCatalogLeaf, PackageCatalogSelector};
 use zweidraehte_ets_files::schema::CouplerCapability;
 use zweidraehte_project::{
-    AuthoredProject, DraftNet, GroupRange, GroupRangeDraft, Labels, LineDraft, Medium, NetId, NetSecurityPolicy,
-    ProjectDeviceId, SegmentDraft, SegmentRef, SpaceDraft, SpaceId, SpaceKind,
+    AuthoredProject, DraftNet, FunctionDraft, FunctionId, GroupRange, GroupRangeDraft, Labels, LineDraft, Medium,
+    NetId, NetSecurityPolicy, ProjectDeviceId, SegmentDraft, SegmentRef, SpaceDraft, SpaceId, SpaceKind, Task,
+    TradeDraft, TradeId,
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
@@ -23,6 +24,7 @@ use crate::catalog::{self, media_label};
 use crate::contents::{label_of, medium_label, range_of, segments, space_kind_label};
 use crate::data_types::{Chosen, DataTypePicker};
 use crate::dialog::{self, Choice, Heading, show_list};
+use crate::functions;
 use crate::icons;
 use crate::language::texts;
 use crate::navigation::Item;
@@ -85,7 +87,7 @@ impl Numbers {
         let ranges = || project.group_ranges.keys().copied();
 
         Some(match addition {
-            Addition::Space(_) => return None,
+            Addition::Space(_) | Addition::Function(_) | Addition::Trade(_) | Addition::Task => return None,
             Addition::Devices(DevicePlace { at, .. }) => at.map(|at| Self::of_devices(project, at)).unwrap_or_default(),
             Addition::Segments(line) => {
                 let areas = project.topology_tree();
@@ -220,6 +222,7 @@ struct Row {
     name: String,
     count: usize,
     space_kind: SpaceKind,
+    function_kind: String,
     medium: Medium,
     data_type: Option<String>,
     data_types: DataTypePicker,
@@ -285,6 +288,7 @@ impl AddForm {
                 name: String::new(),
                 count: 1,
                 space_kind,
+                function_kind: functions::CUSTOM.to_owned(),
                 medium: Medium::Tp1,
                 data_type: None,
                 data_types: DataTypePicker::default(),
@@ -428,7 +432,9 @@ impl AddForm {
             Addition::Net(_) => Some(texts().data_type),
             Addition::Devices(_) => Some(texts().product),
             Addition::Segments(_) => Some(texts().coupler),
+            Addition::Function(_) => Some(texts().function_kind),
             Addition::Area | Addition::MainGroup | Addition::MiddleGroup(_) => None,
+            Addition::Trade(_) | Addition::Task => None,
         };
         let kind_width = if self.takes_products() { PRODUCT_WIDTH } else { KIND_WIDTH };
         let kind_room = if kind.is_some() { kind_width + GAP } else { 0.0 };
@@ -486,6 +492,7 @@ impl AddForm {
                 name: String::new(),
                 count: 1,
                 space_kind: like.space_kind,
+                function_kind: like.function_kind.clone(),
                 medium: like.medium,
                 data_type: like.data_type.clone(),
                 data_types: DataTypePicker::default(),
@@ -731,6 +738,64 @@ impl AddForm {
 
                 (drafts.first().map(|draft| Item::Net(draft.id.clone())), result)
             }
+
+            Addition::Function(space) => {
+                let mut taken: BTreeSet<String> = editor.project().functions.keys().map(ToString::to_string).collect();
+                let drafts: Vec<_> = planned
+                    .iter()
+                    .map(|planned| {
+                        let id = identifier_for(&planned.name, "function", |id| taken.contains(id));
+                        taken.insert(id.clone());
+
+                        FunctionDraft {
+                            id: FunctionId::new(id).expect("an identifier was made"),
+                            kind: planned.row.function_kind.clone(),
+                            labels: labels(&planned.name),
+                            number: None,
+                            points: Vec::new(),
+                        }
+                    })
+                    .collect();
+
+                let edits = drafts
+                    .iter()
+                    .map(|draft| move |project: &AuthoredProject| project.render_function_add(space, draft));
+                let result = editor.edit_project_in_turn(done, edits);
+
+                (drafts.first().map(|draft| Item::Function(draft.id.clone())), result)
+            }
+
+            Addition::Trade(parent) => {
+                let mut taken: BTreeSet<String> = editor.project().trades.keys().map(ToString::to_string).collect();
+                let drafts: Vec<_> = planned
+                    .iter()
+                    .map(|planned| {
+                        let id = identifier_for(&planned.name, "trade", |id| taken.contains(id));
+                        taken.insert(id.clone());
+                        let id = TradeId::new(id).expect("an identifier was made");
+
+                        TradeDraft { id, labels: labels(&planned.name), number: None }
+                    })
+                    .collect();
+
+                let edits = drafts
+                    .iter()
+                    .map(|draft| move |project: &AuthoredProject| project.render_trade_add(parent.as_ref(), draft));
+                let result = editor.edit_project_in_turn(done, edits);
+
+                (drafts.first().map(|draft| Item::Trade(draft.id.clone())), result)
+            }
+
+            Addition::Task => {
+                let tasks =
+                    planned.iter().map(|planned| Task { text: planned.name.clone(), about: None, is_done: false });
+                let mut information = editor.project().information.clone();
+                information.tasks.extend(tasks);
+                let result = editor.edit_project(done, |project| project.render_information_update(&information));
+
+                // The list of them is with the project.
+                (Some(Item::Project), result)
+            }
         };
 
         result.map_err(|error| error_message(&error))?;
@@ -841,11 +906,12 @@ impl Row {
     }
 
     fn show_kind(&mut self, ui: &mut Ui, addition: &Addition, label: Id, session: &Session) {
-        let combo = |ui: &Ui, text| ComboBox::from_id_salt("kind").width(ui.available_width()).selected_text(text);
+        let combo =
+            |ui: &Ui, text: String| ComboBox::from_id_salt("kind").width(ui.available_width()).selected_text(text);
 
         match addition {
             Addition::Space(_) => {
-                let shown = combo(ui, space_kind_label(self.space_kind)).show_ui(ui, |ui| {
+                let shown = combo(ui, space_kind_label(self.space_kind).to_owned()).show_ui(ui, |ui| {
                     for kind in SpaceKind::ALL {
                         ui.selectable_value(&mut self.space_kind, *kind, space_kind_label(*kind));
                     }
@@ -853,7 +919,7 @@ impl Row {
                 shown.response.labelled_by(label);
             }
             Addition::Line(_) => {
-                let shown = combo(ui, medium_label(self.medium)).show_ui(ui, |ui| {
+                let shown = combo(ui, medium_label(self.medium).to_owned()).show_ui(ui, |ui| {
                     for medium in [Medium::Tp1, Medium::Ip, Medium::Rf, Medium::Pl110] {
                         ui.selectable_value(&mut self.medium, medium, medium_label(medium));
                     }
@@ -870,7 +936,17 @@ impl Row {
             }
             Addition::Devices(_) => self.show_products(ui, label, session, false),
             Addition::Segments(_) => self.show_products(ui, label, session, true),
+            Addition::Function(_) => {
+                let types = session.function_types();
+                let shown = combo(ui, functions::kind_label(types, &self.function_kind)).show_ui(ui, |ui| {
+                    for (label, kind) in functions::kinds(types, &self.function_kind) {
+                        ui.selectable_value(&mut self.function_kind, kind, label);
+                    }
+                });
+                shown.response.labelled_by(label);
+            }
             Addition::Area | Addition::MainGroup | Addition::MiddleGroup(_) => {}
+            Addition::Trade(_) | Addition::Task => {}
         }
     }
 }

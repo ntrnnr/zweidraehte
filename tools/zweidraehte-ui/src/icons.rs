@@ -132,6 +132,13 @@ pub const MAIN_GROUP: Icon = Icon::outline(regular::SQUARES_FOUR, Tint::Violet);
 pub const MIDDLE_GROUP: Icon = Icon::outline(regular::SQUARES_FOUR, Tint::Green);
 pub const NET: Icon = Icon::outline(regular::SQUARES_FOUR, Tint::Red);
 
+pub const FUNCTION: Icon = Icon::filled(fill::LIGHTBULB, Tint::Amber);
+pub const TRADE: Icon = Icon::filled(fill::WRENCH, Tint::Brown);
+/// A tunnel or another way for a computer onto the bus.
+pub const INTERFACE: Icon = Icon::outline(regular::PLUGS, Tint::Blue);
+pub const TASK: Icon = Icon::outline(regular::SQUARE, Tint::Slate);
+pub const DONE_TASK: Icon = Icon::filled(fill::CHECK_SQUARE, Tint::Green);
+
 pub const PARAMETERS: Icon = Icon::outline(regular::SLIDERS_HORIZONTAL, Tint::Blue);
 pub const PARAMETER_GROUP: Icon = Icon::filled(fill::FOLDER, Tint::Slate);
 pub const PARAMETER_PAGE: Icon = Icon::outline(regular::SLIDERS_HORIZONTAL, Tint::Blue);
