@@ -5,6 +5,7 @@ mod parser;
 mod render;
 mod render_building;
 mod render_net;
+mod render_project;
 mod render_topology;
 mod security;
 mod validate;
@@ -12,6 +13,9 @@ mod validate;
 pub use parser::ParseError;
 pub use render::{DraftNet, ProjectDeviceDraft, RenderError, render_single_device_project};
 pub use render_building::SpaceDraft;
+pub use render_project::{
+    AreaDraft, GroupRangeDraft, LineTreeDraft, ProjectDraft, SegmentTreeDraft, SpaceTreeDraft, render_project,
+};
 pub use render_topology::{LineDraft, SegmentDraft};
 pub use security::{SecurityEdit, SecurityEffect};
 pub use validate::{Download, ValidatedProject, ValidationError};

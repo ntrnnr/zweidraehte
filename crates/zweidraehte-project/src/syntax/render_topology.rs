@@ -50,7 +50,7 @@ pub struct SegmentDraft {
 }
 
 impl LineDraft {
-    fn validate(&self) -> Result<(), RenderError> {
+    pub(super) fn validate(&self) -> Result<(), RenderError> {
         if self.number > 15 {
             return Err(RenderError::InvalidNumber);
         }
@@ -70,13 +70,13 @@ impl LineDraft {
         }
     }
 
-    fn header(&self) -> Vec<String> {
+    pub(super) fn header(&self) -> Vec<String> {
         header_declarations(self.medium, self.domain, self.ip)
     }
 }
 
 impl SegmentDraft {
-    fn validate(&self) -> Result<(), RenderError> {
+    pub(super) fn validate(&self) -> Result<(), RenderError> {
         if self.number == 0 {
             return Err(RenderError::InvalidNumber);
         }
@@ -90,7 +90,7 @@ impl SegmentDraft {
         validate_domain(self.medium, self.domain)
     }
 
-    fn header(&self) -> Vec<String> {
+    pub(super) fn header(&self) -> Vec<String> {
         header_declarations(self.medium, self.domain, None)
     }
 }
@@ -101,7 +101,7 @@ fn validate_name(name: &str) -> Result<(), RenderError> {
 
 /// The name of an area, line or segment as it is written: bare where it is
 /// an identifier, quoted otherwise.
-fn container_name(name: &str) -> String {
+pub(super) fn container_name(name: &str) -> String {
     if ProjectDeviceId::new(name).is_ok() { name.to_owned() } else { quote(name) }
 }
 
