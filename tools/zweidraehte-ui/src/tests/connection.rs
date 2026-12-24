@@ -9,7 +9,8 @@ use zweidraehte_commissioning::interface::{InterfaceKey, Refusal, RefusedInterfa
 use zweidraehte_editor::interface::{InterfaceSelection, RoutingKey};
 use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::worker::{
-    Answer, ChosenInterface, DirectAccess, InterfaceRequest, NotDirect, ProgrammingOperation, WorkerMessage,
+    Answer, ChosenInterface, DirectAccess, InterfaceRequest, InterfaceUse, NotDirect, ProgrammingOperation,
+    WorkerMessage,
 };
 
 use super::operations::{Bus, choose, program, window_on_bus};
@@ -271,7 +272,8 @@ fn an_operation_asks_before_it_uses_an_interface_the_project_does_not_know() {
 
     // It says what it goes through from here on.
     let interface = UsableInterface { found: chosen.found, device: None, couplers: Some(1), is_secured: false };
-    bus.say(WorkerMessage::Interface(Box::new(interface)));
+    let devices = vec![ProjectDeviceId::new("actuator").expect("literal is an identifier")];
+    bus.say(WorkerMessage::Interface(Box::new(InterfaceUse { interface, devices, is_partial: false })));
     harness.run_steps(20);
     assert!(has_text(&harness, "Interface: 1.1.9 Neighbour, 1 coupler in between"));
 }
@@ -288,7 +290,8 @@ fn an_operation_says_whether_it_reaches_its_device_directly() {
     let device = ProjectDeviceId::new("actuator").expect("literal is an identifier");
     bus.say(WorkerMessage::Direct(DirectAccess { device: device.clone(), refusal: Some(NotDirect::NotFound) }));
     let interface = UsableInterface { found: server("Near", 1), device: None, couplers: Some(0), is_secured: false };
-    bus.say(WorkerMessage::Interface(Box::new(interface)));
+    let used = InterfaceUse { interface, devices: vec![device.clone()], is_partial: false };
+    bus.say(WorkerMessage::Interface(Box::new(used)));
     harness.run_steps(20);
     let reason = "No direct IP connection to the device: it does not answer on the searched networks";
     assert!(has_text(&harness, reason));

@@ -6,7 +6,7 @@
 //! chosen:
 //!
 //! ```text
-//! one device with an IP side
+//! a device with an IP side
 //!   ├─ serial number known ──> the server with that number
 //!   └─ not known, and the load gives the address
 //!        └──────────────────> the one server in programming mode
@@ -30,6 +30,8 @@ use zweidraehte_client::{
 use zweidraehte_commissioning::interface::{InterfaceKey, InterfaceKnowledge, project_device};
 use zweidraehte_commissioning::{PlannedProjectDevice, ProjectTask, has_ip_side};
 use zweidraehte_project::{AuthoredProject, LoadedKeyRecord, Medium, ProjectDeviceId};
+
+use super::{OperationRequest, ProgrammingOperation, UnloadScope};
 
 /// The user that manages a KNXnet/IP device (03/08/09 §2.3.1.4).
 const MANAGEMENT_USER: u8 = 1;
@@ -74,7 +76,7 @@ pub enum NotDirect {
     Connection(String),
 }
 
-/// The one device of an operation, which may be reached directly.
+/// A device of an operation, which may be reached directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DirectDevice {
     pub id: ProjectDeviceId,
@@ -238,6 +240,35 @@ impl DirectDevice {
     }
 }
 
+/// Whether `request`, which is still queued, is sure to need an interface. The
+/// device is not planned yet, so this only says no where a direct connection is
+/// likely; if it fails after all, the operation asks when it is its turn.
+pub(super) fn needs_interface(
+    request: &OperationRequest,
+    project: &AuthoredProject,
+    found: &[FoundInterface],
+) -> Option<ProjectDeviceId> {
+    let device = project.devices.get(request.device()?)?;
+    // One on no line has no place to look for an interface from.
+    device.place?;
+
+    let is_kept_on_the_bus = matches!(
+        request,
+        OperationRequest::Unload { scope: UnloadScope::All, .. }
+            | OperationRequest::Program { operation: ProgrammingOperation::OverwriteIndividualAddress, .. }
+    );
+    let is_likely_direct = match device.serial {
+        Some(serial) => found.iter().any(|server| {
+            server.serial_number == Some(serial)
+                && matches!(server.access, InterfaceAccess::Ip { device_management: Some(version), .. } if version >= 2)
+        }),
+        // Its programming button decides, which is pressed for its own turn.
+        None => device.ip.is_some() || device.medium == Some(Medium::Ip),
+    };
+
+    (is_kept_on_the_bus || !is_likely_direct).then(|| device.id.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -388,6 +419,23 @@ mod tests {
 
         let spare = ProjectDeviceId::new("spare").expect("literal is an identifier");
         assert_eq!(result_of(&[pressed(3, OTHER)]), Err(NotDirect::OtherDevice(spare)));
+    }
+
+    #[test]
+    fn a_queue_needs_an_interface_where_a_device_is_not_likely_reached_directly() {
+        let project = project();
+        let found = [server(1, SERIAL)];
+        let ask = |device: &str| OperationRequest::Task {
+            device: ProjectDeviceId::new(device).expect("literal is an identifier"),
+            task: super::super::DeviceTask::Info,
+        };
+        let needs = |request: &OperationRequest| needs_interface(request, &project, &found).is_some();
+
+        assert!(!needs(&ask("router")), "it answers and takes a direct connection");
+        assert!(needs(&ask("spare")), "it did not answer the search");
+
+        let device = ProjectDeviceId::new("router").expect("literal is an identifier");
+        assert!(needs(&OperationRequest::Unload { device, scope: UnloadScope::All }), "its address goes over the bus");
     }
 
     #[test]

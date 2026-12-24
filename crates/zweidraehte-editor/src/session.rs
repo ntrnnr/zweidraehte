@@ -315,16 +315,27 @@ impl Session {
     /// in the way that is now, and a save that fails is returned; a queued
     /// operation fails with it.
     pub fn enqueue(&mut self, request: OperationRequest) -> Result<OperationId> {
-        if self.running().is_some() {
-            return Ok(self.add(request));
+        let ids = self.enqueue_all([request])?;
+
+        Ok(ids[0])
+    }
+
+    /// Run `requests` one after the other, as [`Self::enqueue`] does. The first
+    /// one knows of the others, and asks for an interface where one of them
+    /// will need it.
+    pub fn enqueue_all(&mut self, requests: impl IntoIterator<Item = OperationRequest>) -> Result<Vec<OperationId>> {
+        let is_idle = self.running().is_none();
+        if is_idle {
+            self.editor.save(Some(&self.settings.security))?;
         }
 
-        self.editor.save(Some(&self.settings.security))?;
+        let first = self.operations.len();
+        let ids: Vec<_> = requests.into_iter().map(|request| self.add(request)).collect();
+        if is_idle && !ids.is_empty() {
+            self.start(first);
+        }
 
-        let id = self.add(request);
-        self.start(self.operations.len() - 1);
-
-        Ok(id)
+        Ok(ids)
     }
 
     /// Take a queued operation out of the queue, or a finished one off the
@@ -357,9 +368,11 @@ impl Session {
         };
 
         let networks = self.search_plan().addresses;
+        let upcoming = self.operations[index + 1..].iter().map(|operation| operation.request().clone()).collect();
 
         let worker = (self.start_worker)(Job {
             request: self.operations[index].request().clone(),
+            upcoming,
             project_path: self.editor.path().to_owned(),
             target,
             networks,
@@ -446,8 +459,17 @@ impl Session {
             Err(error) => (Err(error), None),
         };
 
-        if let Some(operation) = self.running_mut() {
-            operation.finish(result, execution);
+        let Some(operation) = self.running_mut() else { return };
+        let gave_up = result.clone().err().filter(|_| operation.has_no_interface());
+        operation.finish(result, execution);
+
+        // The question was for all of them. Each one would ask it again.
+        if let Some(error) = gave_up {
+            for operation in &mut self.operations {
+                if operation.state() == OperationState::Queued {
+                    operation.finish(Err(error.clone()), None);
+                }
+            }
         }
     }
 

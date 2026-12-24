@@ -4,13 +4,12 @@
 use std::sync::mpsc::TryRecvError;
 
 use thiserror::Error;
-use zweidraehte_commissioning::interface::UsableInterface;
 use zweidraehte_commissioning::{Error as ProjectError, ProjectBatchReport, ReadParameter, Result as ProjectResult};
 use zweidraehte_project::{ProjectDeviceId, format_serial, parse_access_key, parse_fdsk};
 
 use crate::worker::{
-    Answer, ChosenInterface, DeviceTask, DirectAccess, InterfaceRequest, LoadQuestion, OperationRequest, Worker,
-    WorkerMessage, WorkerOutcome,
+    Answer, ChosenInterface, DeviceTask, DirectAccess, InterfaceRequest, InterfaceUse, LoadQuestion, OperationRequest,
+    Worker, WorkerMessage, WorkerOutcome,
 };
 
 /// Names an operation of a session for as long as the session lives.
@@ -91,8 +90,10 @@ pub struct Operation {
     step: (usize, usize),
     data: Option<(u64, u64)>,
     prompt: Option<Prompt>,
-    interface: Option<UsableInterface>,
-    direct: Option<DirectAccess>,
+    interfaces: Vec<InterfaceUse>,
+    direct: Vec<DirectAccess>,
+    /// The operator chose no interface when asked for one.
+    has_no_interface: bool,
     result: Option<Result<String, String>>,
     execution: Option<ProjectResult<ProjectBatchReport>>,
 }
@@ -116,8 +117,9 @@ impl Operation {
             step: (0, 0),
             data: None,
             prompt: None,
-            interface: None,
-            direct: None,
+            interfaces: Vec::new(),
+            direct: Vec::new(),
+            has_no_interface: false,
             result: None,
             execution: None,
         }
@@ -153,16 +155,21 @@ impl Operation {
         self.current.as_deref()
     }
 
-    /// The interface the operation chose. `None` before that, and where the
+    /// The interfaces the operation chose. Empty before that, and where the
     /// operator had chosen one beforehand.
-    pub fn interface(&self) -> Option<&UsableInterface> {
-        self.interface.as_ref()
+    pub fn interfaces(&self) -> &[InterfaceUse] {
+        &self.interfaces
     }
 
-    /// Whether the operation reaches its KNX IP device over a connection to
-    /// it. `None` for any other operation, and before that is known.
-    pub fn direct(&self) -> Option<&DirectAccess> {
-        self.direct.as_ref()
+    /// For each KNX IP device of the operation, whether it is reached over a
+    /// connection to itself. Empty before that is known.
+    pub fn direct(&self) -> &[DirectAccess] {
+        &self.direct
+    }
+
+    /// Whether the operator chose no interface when the operation asked.
+    pub(crate) fn has_no_interface(&self) -> bool {
+        self.has_no_interface
     }
 
     /// How many controls of the load procedure are done, out of how many;
@@ -347,7 +354,7 @@ impl Operation {
     }
 
     /// Do without what the prompt asks for. That ends the load of the
-    /// device.
+    /// device, and without an interface also everything queued behind it.
     pub fn decline(&mut self) -> Result<(), PromptError> {
         let (answer, progress) = match &self.prompt {
             Some(Prompt::Assignment { .. }) => (Answer::Cancel, Some("Cancelling individual-address assignment")),
@@ -358,6 +365,7 @@ impl Operation {
             None => return Err(PromptError::NotAsked),
         };
 
+        self.has_no_interface |= matches!(self.prompt, Some(Prompt::Interface(_)));
         self.answer(answer, progress.map(str::to_owned));
 
         Ok(())
@@ -436,16 +444,21 @@ impl Operation {
                 self.prompt = Some(Prompt::Question { device, question });
             }
             WorkerMessage::InterfaceRequest(request) => self.prompt = Some(Prompt::Interface(request)),
-            WorkerMessage::Interface(interface) => {
-                self.advance(Some(format!("Interface: {interface}")));
-                self.interface = Some(*interface);
+            WorkerMessage::Interface(used) => {
+                let mut line = format!("Interface: {}", used.interface);
+                if used.is_partial {
+                    let devices: Vec<_> = used.devices.iter().map(ToString::to_string).collect();
+                    line.push_str(&format!(", for {}", devices.join(", ")));
+                }
+                self.advance(Some(line));
+                self.interfaces.push(*used);
             }
             WorkerMessage::Direct(access) => {
                 self.advance(Some(match &access.refusal {
                     None => format!("Connected to {} itself", access.device),
                     Some(reason) => format!("No connection to {} itself: {reason}", access.device),
                 }));
-                self.direct = Some(access);
+                self.direct.push(access);
             }
             WorkerMessage::Done(_) => unreachable!("the caller handles the last message"),
         }

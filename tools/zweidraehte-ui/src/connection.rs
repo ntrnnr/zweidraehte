@@ -30,7 +30,7 @@ use zweidraehte_project::ProjectDeviceId;
 use crate::dialog::{self, Choice, Heading, field};
 use crate::icons;
 use crate::language::texts;
-use crate::operations::label_of_device;
+use crate::operations::{label_of_device, label_of_devices};
 use crate::report::password_field;
 use crate::routing::{RoutingForm, routing_label};
 use crate::theme::{Palette, strong};
@@ -367,9 +367,8 @@ impl Interfaces {
 
         let answer = dialog::show(ui, &heading, &choices, Answer::Cancel, |ui| {
             let palette = Palette::from_ui(ui);
-            let device = session.running().and_then(|operation| operation.request().device());
-            if let Some(device) = device {
-                ui.label(strong(label_of_device(session.editor().project(), device)));
+            if !question.request.devices.is_empty() {
+                ui.add(Label::new(strong(label_of_devices(session, &question.request.devices))).wrap());
             }
 
             let intro = if question.request.refused.is_empty() {

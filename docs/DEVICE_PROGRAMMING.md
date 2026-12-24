@@ -162,7 +162,7 @@ A USB interface's own application cannot be loaded: that needs the cEMI
 transport layer of a local connection, which the USB connector does not
 offer. A KNX/IP device's application can, over `--device-management`.
 
-The TUI and the desktop editor reach a single KNX/IP device over a connection
+The TUI and the desktop editor reach a KNX/IP device over a connection
 to itself from the start, even if an interface was chosen by hand. This needs
 no interface and passes no coupler. The device is found by its serial number.
 If the project knows none and the operation gives the device its address, it is
@@ -181,8 +181,19 @@ for one, in these cases:
   A device that was loaded with a key takes an address only over the bus;
 - its address is to be unloaded, or it is readdressed from an address that the
   operator named;
-- it secures its management, and its password is not known;
-- several devices are loaded in one operation.
+- it secures its management, and its password is not known.
+
+An operation on several devices reaches each KNX/IP device this way. The others
+share the interface with the fewest couplers to all of them. Those that another
+interface of the project is nearer to go through that one, so an operation can
+use several connections, one after the other. The KNX/IP devices come last, as
+one of them may be the interface of the others and restarts after its load.
+Where the interface was chosen by hand, all go through it.
+
+All connections are tried before the first device is touched. This includes the
+operations queued behind the first one: if one of them will need an interface
+and the first one needs none, the question comes at the start. Giving no answer
+ends the whole queue.
 
 A load whose restart gives the device another IP address, or secures its
 management, loses the connection. This is no problem at the end of a load, where

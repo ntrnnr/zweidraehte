@@ -1227,13 +1227,11 @@ impl Workspace {
     fn enqueue_with_new_keys(&mut self, requests: Vec<OperationRequest>) {
         self.message = None;
 
-        for request in requests {
-            // An operation works on the project as it is on disk, so it is
-            // saved first. Where that fails none of them can start.
-            if let Err(error) = self.session.enqueue(request) {
-                self.message = Some(Message::Problem((texts().not_saved)(&error_message(&error))));
-                return;
-            }
+        // An operation works on the project as it is on disk, so it is saved
+        // first. Where that fails none of them can start.
+        if let Err(error) = self.session.enqueue_all(requests) {
+            self.message = Some(Message::Problem((texts().not_saved)(&error_message(&error))));
+            return;
         }
 
         self.after_operation_save();

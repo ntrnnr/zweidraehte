@@ -247,6 +247,20 @@ pub fn label_of_device(project: &AuthoredProject, id: &ProjectDeviceId) -> Strin
     }
 }
 
+/// The first of `devices` in one line, and how many more there are.
+pub fn label_of_devices(session: &Session, devices: &[ProjectDeviceId]) -> String {
+    const SHOWN: usize = 3;
+
+    let project = session.editor().project();
+    let shown: Vec<_> = devices.iter().take(SHOWN).map(|device| label_of_device(project, device)).collect();
+    let shown = shown.join(", ");
+
+    match devices.len().saturating_sub(SHOWN) {
+        0 => shown,
+        more => (texts().and_more)(&shown, more),
+    }
+}
+
 /// Which address a device answers at now, before it gets another one.
 pub struct CurrentAddressForm {
     pub command: Command,
@@ -678,18 +692,24 @@ impl OperationsView {
 }
 
 /// What an operation reaches its devices through, where it chose that itself.
+/// The devices are named where they do not all go the same way.
 fn show_interface(ui: &mut Ui, session: &Session, operation: &Operation) {
-    if let Some(access) = operation.direct() {
+    let is_single = operation.request().device().is_some();
+    let mut line = |devices: &[ProjectDeviceId], text: String| {
+        let text = if is_single { text } else { format!("{}: {text}", label_of_devices(session, devices)) };
+        ui.add(Label::new(RichText::new(text).weak()).wrap());
+    };
+
+    for access in operation.direct() {
         let text = match &access.refusal {
             None => texts().goes_direct.to_owned(),
             Some(reason) => (texts().goes_not_direct)(&describe_not_direct(session, reason)),
         };
-        ui.add(Label::new(RichText::new(text).weak()).wrap());
+        line(std::slice::from_ref(&access.device), text);
     }
 
-    if let Some(interface) = operation.interface() {
-        let text = (texts().goes_through)(&usable_label(session, interface));
-        ui.add(Label::new(RichText::new(text).weak()).wrap());
+    for used in operation.interfaces() {
+        line(&used.devices, (texts().goes_through)(&usable_label(session, &used.interface)));
     }
 }
 

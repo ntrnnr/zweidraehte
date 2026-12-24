@@ -15,7 +15,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zweidraehte_client::cli::SecurityArgs;
 use zweidraehte_client::security::Keyring;
 use zweidraehte_client::{BusTarget, IndividualAddress, KnxBus, local_networks};
-use zweidraehte_commissioning::interface::{InterfaceKnowledge, UsableInterface};
+use zweidraehte_commissioning::interface::InterfaceKnowledge;
 use zweidraehte_commissioning::report::{comparison_lines, info_lines, read_lines};
 use zweidraehte_commissioning::{
     BatchSelection, ProgrammingObserver, ProgrammingPolicy, ProjectBatchReport, ProjectInputRequest,
@@ -26,8 +26,8 @@ use zweidraehte_project::{
     KeyId, KeyKind, KeyMaterialSource, KeyScope, ProjectDeviceId, ProjectStore, format_serial, project_keyring,
 };
 
-use self::direct::DirectDevice;
-use self::interface::InterfaceChooser;
+use self::direct::{DirectDevice, needs_interface};
+use self::interface::{InterfaceChooser, Leg};
 use crate::error_message;
 use crate::interface::{InterfaceSearch, RoutingSelection, SearchPlan, search};
 
@@ -35,7 +35,7 @@ mod direct;
 mod interface;
 
 pub use self::direct::{DirectAccess, NotDirect};
-pub use self::interface::{ChosenInterface, InterfaceRequest};
+pub use self::interface::{ChosenInterface, InterfaceRequest, InterfaceUse};
 
 /// How long a load waits for the programming button.
 const PROGRAMMING_MODE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -250,10 +250,11 @@ pub enum WorkerMessage {
     /// No interface can be used without asking. Answer with
     /// [`Answer::Interface`].
     InterfaceRequest(InterfaceRequest),
-    /// The interface that was chosen by itself or by the operator.
-    Interface(Box<UsableInterface>),
-    /// Whether the KNX IP device of the operation is reached over a connection
-    /// to itself. Only sent for such a device, before anything is said of an
+    /// An interface that was chosen by itself or by the operator. Sent for each
+    /// one the operation uses.
+    Interface(Box<InterfaceUse>),
+    /// Whether a KNX IP device of the operation is reached over a connection to
+    /// itself. Sent for each such device, before anything is said of an
     /// interface.
     Direct(DirectAccess),
     Done(Result<WorkerOutcome, String>),
@@ -370,7 +371,7 @@ pub struct WorkerOutcome {
     pub status_scope: BTreeSet<ProjectDeviceId>,
 }
 
-/// What a job reaches the bus through. A KNX IP device alone is reached over a
+/// What a job reaches the bus through. A KNX IP device is reached over a
 /// connection to itself where that works, whatever this says.
 #[derive(Debug, Clone)]
 pub enum JobTarget {
@@ -417,6 +418,9 @@ fn routing_target(
 /// One operation with everything a worker needs for it.
 pub struct Job {
     pub request: OperationRequest,
+    /// What is queued behind it. If the queue will need an interface, it is
+    /// settled before the first device is touched.
+    pub upcoming: Vec<OperationRequest>,
     pub project_path: PathBuf,
     pub target: JobTarget,
     /// Where this computer's networks are searched for interfaces.
@@ -424,6 +428,12 @@ pub struct Job {
     pub knowledge: InterfaceKnowledge,
     pub master_data: Option<PathBuf>,
     pub security: SecurityArgs,
+}
+
+/// One connection of a job, and the devices it reaches.
+struct Route {
+    target: BusTarget,
+    devices: Vec<ProjectDeviceId>,
 }
 
 /// The two channels to a running worker.
@@ -482,50 +492,102 @@ impl Job {
             .map_err(|error| format!("loading project inputs: {}", error_message(&error)))
     }
 
-    /// What reaches every device of `programming`: a connection to the device
-    /// itself, or else the interface of [`Self::target`].
-    async fn interface(
+    /// What reaches the devices of `programming`: connections to the devices
+    /// themselves, and for all others what [`Self::target`] says.
+    async fn routes(
         &self,
         programming: &ProjectProgramming,
         tx: &Sender<WorkerMessage>,
         control: &mut UnboundedReceiver<Answer>,
-    ) -> Result<BusTarget, String> {
+    ) -> Result<Vec<Route>, String> {
         let store = ProjectStore::open(&self.project_path).map_err(|error| format!("opening project: {error}"))?;
-        let planned = programming.plan().devices();
-
-        // One search does for both.
-        let mut found = None;
-
         let is_direct_already = matches!(self.target, JobTarget::Fixed(BusTarget::IpDeviceManagement(_)));
-        if !is_direct_already
-            && let [device] = planned
-            && let Some(device) = DirectDevice::of(device, store.authored())
-        {
-            match self.direct_target(&device, &store, &mut found, tx).await {
-                Ok(target) => {
-                    let _ = tx.send(WorkerMessage::Direct(DirectAccess { device: device.id, refusal: None }));
 
-                    return Ok(target);
-                }
-                Err(refusal) => {
-                    let _ = tx.send(WorkerMessage::Direct(DirectAccess { device: device.id, refusal: Some(refusal) }));
-                }
+        // One search does for everything.
+        let mut found = None;
+        let mut direct = Vec::new();
+        let mut others = Vec::new();
+
+        for planned in programming.plan().devices() {
+            let Some(device) = DirectDevice::of(planned, store.authored()).filter(|_| !is_direct_already) else {
+                others.push(planned.id().clone());
+                continue;
+            };
+
+            let result = self.direct_target(&device, &store, &mut found, tx).await;
+            let refusal = result.as_ref().err().cloned();
+            let _ = tx.send(WorkerMessage::Direct(DirectAccess { device: device.id.clone(), refusal }));
+
+            match result {
+                Ok(target) => direct.push(Route { target, devices: vec![device.id] }),
+                Err(_) => others.push(device.id),
             }
         }
 
+        let mut routes = Vec::new();
+
         match &self.target {
-            JobTarget::Fixed(target) => Ok(target.clone()),
-            JobTarget::Routing(selection) => routing_target(selection, &store, &self.security),
+            JobTarget::Fixed(target) => routes.push(Route { target: target.clone(), devices: others }),
+            JobTarget::Routing(selection) if !others.is_empty() => {
+                routes.push(Route { target: routing_target(selection, &store, &self.security)?, devices: others });
+            }
+            JobTarget::Routing(_) => {}
             JobTarget::Automatic => {
-                let devices: Vec<_> = planned.iter().map(|device| device.id().clone()).collect();
+                let is_ahead = others.is_empty();
+                if is_ahead && self.upcoming.is_empty() {
+                    return Ok(direct);
+                }
+
                 let found = match found {
                     Some(found) => found,
                     None => self.search(tx).await,
                 };
 
-                self.automatic_target(&devices, &store, found, tx, control).await
+                // An interface is good for every device of the project, so
+                // once one is settled for this job the queue has one too. Only
+                // where this job needs none is it looked for ahead.
+                if is_ahead {
+                    let upcoming = self.upcoming.iter();
+                    others = upcoming
+                        .filter_map(|request| needs_interface(request, store.authored(), &found.found))
+                        .collect();
+                }
+                if !others.is_empty() {
+                    let legs = self.legs(&others, &store, &found, tx, control).await?;
+                    if !is_ahead {
+                        let is_partial = legs.len() > 1 || !direct.is_empty();
+                        for Leg { interface, target, devices } in legs {
+                            let used = InterfaceUse { interface, devices: devices.clone(), is_partial };
+                            let _ = tx.send(WorkerMessage::Interface(Box::new(used)));
+                            routes.push(Route { target, devices });
+                        }
+                    }
+                }
             }
         }
+
+        // An IP device may be the interface of the other ones, and restarts at
+        // the end of its load. Its turn is therefore last.
+        routes.retain(|route| !route.devices.is_empty());
+        routes.extend(direct);
+
+        Ok(routes)
+    }
+
+    /// Run `programming` over `routes`.
+    async fn execute(
+        programming: ProjectProgramming,
+        routes: Vec<Route>,
+        progress: &mut WorkerProgress<'_>,
+    ) -> ProjectResult<ProjectBatchReport> {
+        stage(progress.tx, "Connecting to the bus");
+
+        let legs = routes.into_iter().map(|route| (route.target, route.devices)).collect();
+        let connect = |target: BusTarget, security| async move {
+            KnxBus::builder().with_security(security).connect(&target).await
+        };
+
+        programming.execute_over(legs, connect, progress).await
     }
 
     async fn search(&self, tx: &Sender<WorkerMessage>) -> InterfaceSearch {
@@ -556,7 +618,10 @@ impl Job {
         }
 
         let keyring = self.keyring(store).map_err(NotDirect::Credentials)?;
-        let found = found.insert(self.search(tx).await);
+        let found = match found {
+            Some(found) => found,
+            None => found.insert(self.search(tx).await),
+        };
 
         // As with an interface, the operation opens its own connection, with
         // the keys of its device. The device takes one at a time.
@@ -573,17 +638,17 @@ impl Job {
         device.target(store.authored(), &found.found, &self.knowledge, keyring.as_ref(), connect).await
     }
 
-    /// The interface of those `found` that reaches `devices` best. A secured
+    /// The interfaces of those `found` that reach `devices` best. A secured
     /// tunnel takes its credentials from what the operator entered, the
     /// keyring, or else from the project's own keys.
-    async fn automatic_target(
+    async fn legs(
         &self,
         devices: &[ProjectDeviceId],
         store: &ProjectStore,
-        found: InterfaceSearch,
+        found: &InterfaceSearch,
         tx: &Sender<WorkerMessage>,
         control: &mut UnboundedReceiver<Answer>,
-    ) -> Result<BusTarget, String> {
+    ) -> Result<Vec<Leg>, String> {
         let keyring = self.keyring(store)?;
         let chooser = InterfaceChooser { project: store.authored(), devices, keyring: keyring.as_ref() };
 
@@ -607,12 +672,10 @@ impl Job {
                 }
             }
         };
-        let (interface, target) =
-            chooser.choose(found, self.knowledge.clone(), connect, ask, |text| stage(tx, text)).await?;
+        let stage = |text: &str| stage(tx, text);
+        let choice = chooser.choose(found, self.knowledge.clone(), &connect, ask, stage).await?;
 
-        let _ = tx.send(WorkerMessage::Interface(Box::new(interface)));
-
-        Ok(target)
+        chooser.split(choice, &found.found, &connect, stage).await
     }
 }
 
@@ -639,18 +702,9 @@ async fn run_task(
         return Err("the task did not resolve exactly one device".into());
     }
 
-    let target = job.interface(&programming, tx, control).await?;
-
-    stage(tx, "Connecting to the bus");
-
-    let execution = programming
-        .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut WorkerProgress {
-            tx,
-            control: Some(control),
-            serial_number: None,
-            interface: false,
-        })
-        .await;
+    let routes = job.routes(&programming, tx, control).await?;
+    let mut progress = WorkerProgress { tx, control: Some(control), serial_number: None, interface: false };
+    let execution = Job::execute(programming, routes, &mut progress).await;
 
     let summary = match &execution {
         Ok(report) => device_task_summary(task, device, report),
@@ -819,17 +873,14 @@ async fn program(
         programming.initialize().map_err(|error| format!("initializing project state: {error}"))?;
     }
 
-    let target = job.interface(&programming, tx, control).await?;
-
-    stage(tx, "Connecting to the bus");
+    let routes = job.routes(&programming, tx, control).await?;
 
     // Only a USB interface is reached through local management while the
     // load runs over the bus behind it; a device management connection
     // loads its device without a wait.
-    let interface = matches!(target, BusTarget::Usb(_));
+    let interface = matches!(routes[..], [Route { target: BusTarget::Usb(_), .. }]);
     let mut progress = WorkerProgress { tx, control: Some(control), serial_number: assignment_serial, interface };
-    let execution =
-        programming.execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut progress).await;
+    let execution = Job::execute(programming, routes, &mut progress).await;
     let completed = execution
         .as_ref()
         .map(|report| report.devices.iter().map(|device| device.id.to_string()).collect::<Vec<_>>().join(", "))
@@ -928,18 +979,9 @@ async fn unload(
 
     programming.set_policy(ProgrammingPolicy::default());
 
-    let target = job.interface(&programming, tx, control).await?;
-
-    stage(tx, "Connecting to the bus");
-
-    let execution = programming
-        .execute(|security| KnxBus::builder().with_security(security).connect(&target), &mut WorkerProgress {
-            tx,
-            control: Some(control),
-            serial_number: None,
-            interface: false,
-        })
-        .await;
+    let routes = job.routes(&programming, tx, control).await?;
+    let mut progress = WorkerProgress { tx, control: Some(control), serial_number: None, interface: false };
+    let execution = Job::execute(programming, routes, &mut progress).await;
 
     Ok(WorkerOutcome {
         summary: format!("Unloaded {} from {device}", scope.label().to_lowercase()),

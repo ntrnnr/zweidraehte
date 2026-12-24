@@ -27,6 +27,7 @@ use crate::{Error, Operation, OperationState, ProjectEditor, Prompt, PromptError
 /// The bus side of an operation that was started.
 struct Started {
     request: OperationRequest,
+    upcoming: Vec<OperationRequest>,
     messages: Sender<WorkerMessage>,
     answers: UnboundedReceiver<Answer>,
 }
@@ -54,7 +55,7 @@ fn session() -> (tempfile::TempDir, Session, Bus) {
     session.set_fixture_workers(move |job| {
         let (messages, received) = channel();
         let (sent, answers) = unbounded_channel();
-        started.borrow_mut().push(Started { request: job.request, messages, answers });
+        started.borrow_mut().push(Started { request: job.request, upcoming: job.upcoming, messages, answers });
 
         Worker { messages: received, answers: sent }
     });
@@ -358,6 +359,28 @@ fn a_chosen_interface_is_confirmed_for_the_queue_or_from_then_on() {
     // The project says so to whoever opens it next.
     let editor = ProjectEditor::open(session.editor().path()).expect("project opens");
     assert!(Session::new(editor, SessionSettings::default()).interface_knowledge().is_confirmed(key));
+}
+
+/// The first operation can ask for an interface that only a later one needs, and
+/// giving up counts for all of them.
+#[test]
+fn a_queue_is_asked_for_its_interface_once() {
+    let (_directory, mut session, bus) = session();
+    let requests = [ask("button", DeviceTask::Info), ask("relay", DeviceTask::Info), ask("relay", DeviceTask::Compare)];
+    let ids = session.enqueue_all(requests.clone()).expect("project saves");
+    assert_eq!(ids.len(), 3);
+    assert_eq!(bus.borrow()[0].upcoming, requests[1..]);
+
+    ask_for_interface(&mut session, &bus);
+    session.running_mut().expect("it asks").decline().expect("it can be declined");
+    let refused = WorkerMessage::Done(Err("no interface was chosen".into()));
+    bus.borrow()[0].messages.send(refused).expect("the session listens");
+    session.poll_operations();
+
+    assert_eq!(bus.borrow().len(), 1, "no other operation starts");
+    for operation in session.operations() {
+        assert_eq!(operation.result(), Some(Err("no interface was chosen")));
+    }
 }
 
 #[test]
