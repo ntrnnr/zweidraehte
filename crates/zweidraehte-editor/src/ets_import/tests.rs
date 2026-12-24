@@ -130,11 +130,12 @@ const TOPOLOGY: &str = r#"<Area Address="1" Name="Ground">
   <Line Address="0" Name="Backbone"><Segment Number="0" MediumTypeRefId="MT-5">
     <DeviceInstance Id="P-0001-0_DI-3" Address="1" Name="Interface" ProductRefId="M-00FA_H-2_P-1" Hardware2ProgramRefId="M-00FA_H-2_HP-1" SerialNumber="APoAAAAC">
       <AdditionalAddresses><Address Address="2" Name="Tablet"/><Address Address="3"/><Address Address="4" Name="Too many"/></AdditionalAddresses>
-      <IPConfig Assign="Fixed" IPAddress="192.0.2.7" SubnetMask="255.255.255.0" DefaultGateway="192.0.2.1"/>
+      <IPConfig Assign="Fixed" IPAddress="192.0.2.7" SubnetMask="255.255.255.0" DefaultGateway="192.0.2.1" MACAddress="00:00:5E:00:53:01"/>
       <Security ToolKey="AAECAwQFBgcICQoLDA0ODw==" DeviceAuthenticationCode="authentic" DeviceManagementPassword="managing"/>
       <BusInterfaces><BusInterface RefId="M-00FA_A-2_BI-2" Password="tunnel two" Name="Panel"><Connectors><Connector GroupAddressRefId="P-0001-0_GA-1"/></Connectors></BusInterface><BusInterface RefId="M-00FA_A-2_BI-1" Password="tunnel one"/></BusInterfaces>
     </DeviceInstance>
     <DeviceInstance Id="P-0001-0_DI-8" Address="9" Name="Open interface" Broken="true" InstallationHints="Mind the step" ProductRefId="M-00FA_H-2_P-1" Hardware2ProgramRefId="M-00FA_H-2_HP-1">
+      <IPConfig IPAddress="192.0.2.8" MACAddress="00:00:5E:00:53:02"/>
       <Security DeviceAuthenticationCode="unused" DeviceManagementPassword="unused" DeviceManagementPasswordHash="AAEC" LoadedDeviceManagementPasswordHash="AAEC"/>
       <BusInterfaces><BusInterface RefId="M-00FA_A-2_BI-2" Password="spare tunnel"/></BusInterfaces>
     </DeviceInstance>

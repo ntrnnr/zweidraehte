@@ -239,6 +239,8 @@ impl Writer<'_> {
         let security = security
             .maybe("LoadedDeviceAuthenticationCodeHash", loaded(&source.authentication_code))
             .maybe("LoadedDeviceManagementPasswordHash", loaded(&source.management_password));
+        let (observed, rest): (Vec<_>, Vec<_>) =
+            source.rest.0.children.iter().cloned().partition(|child| child.name == "IPConfig");
         let ip = source.ip.as_ref().map(|ip| {
             Element::named("IPConfig")
                 .with("Assign", if ip.is_fixed { "Fixed" } else { "Auto" })
@@ -246,13 +248,18 @@ impl Writer<'_> {
                 .maybe("SubnetMask", ip.subnet_mask.map(Ipv4Addr::from))
                 .maybe("DefaultGateway", ip.default_gateway.map(Ipv4Addr::from))
         });
+        // What is set goes before what was observed.
+        let ip = ip.into_iter().chain(observed).reduce(|mut ip, observed| {
+            ip.merge(observed);
+            ip
+        });
 
         element
             .list("ParameterInstanceRefs", parameters)
             .list("ComObjectInstanceRefs", source.objects.iter().map(object))
             .list("ModuleInstances", source.modules.iter().map(module))
             .list("AdditionalAddresses", addresses)
-            .children(source.rest.0.children.iter().cloned())
+            .children(rest)
             .children(ip)
             .children((!security.attributes.is_empty()).then_some(security))
             .list("BusInterfaces", interfaces)

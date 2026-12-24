@@ -116,6 +116,21 @@ fn a_device_keeps_what_ets_knows_it_by() {
     assert_eq!(button.loaded_tool_key, button.tool_key, "without it ETS tries the key of the factory");
     assert_eq!(button.sequence_number, Some(4711));
 
+    // One address is set and the other one was only seen. Both have the MAC
+    // address that ETS has seen.
+    let backbone = &installation.areas[0].lines[0].segments[0].devices;
+    let ip = |address: u8| {
+        let device = backbone.iter().find(|device| device.address == Some(address)).expect("it is on the backbone");
+        let ip = device.ip.as_ref().expect("it has a configuration");
+        (ip.is_fixed, ip.address, device.rest.to_xml())
+    };
+    let (is_fixed, address, rest) = ip(1);
+    assert_eq!((is_fixed, address), (true, Some([192, 0, 2, 7])));
+    assert!(rest.contains("00:00:5E:00:53:01") && !rest.contains("192.0.2.7"), "{rest}");
+    let (is_fixed, address, rest) = ip(9);
+    assert_eq!((is_fixed, address), (false, Some([192, 0, 2, 8])));
+    assert!(rest.contains("00:00:5E:00:53:02"), "{rest}");
+
     // ETS has every value that is not the declared one, wherever it is from.
     let value = |reference: &str| {
         let parameter = button.parameters.iter().find(|parameter| parameter.reference == reference);

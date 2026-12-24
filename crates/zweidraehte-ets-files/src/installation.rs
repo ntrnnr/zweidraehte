@@ -182,7 +182,8 @@ pub struct EtsDevice {
     /// The number of the last secured telegram that came from the device. The
     /// devices that receive from it are given it when they are loaded.
     pub sequence_number: Option<u64>,
-    /// What the plug-in of its product stored with it.
+    /// What the plug-in of its product stored with it, and the IP and MAC
+    /// address that ETS last saw it with.
     pub rest: EtsRest,
 }
 
@@ -878,15 +879,24 @@ fn read_device(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> 
         address.count_rest(not_read);
     }
 
+    // An address that nobody has set is the one that the device had last, as is
+    // its MAC address. They are no settings, so they are kept among the rest.
+    let mut observed = Vec::new();
     for mut ip in element.take_all("IPConfig") {
-        let assignment = ip.take("Assign");
+        let is_fixed = ip.take("Assign").is_some_and(|assignment| assignment == "Fixed");
+        let as_it_was = ip.clone();
         device.ip = Some(EtsIpConfig {
-            is_fixed: assignment.is_some_and(|assignment| assignment == "Fixed"),
+            is_fixed,
             address: ip.take_ipv4("IPAddress")?,
             subnet_mask: ip.take_ipv4("SubnetMask")?,
             default_gateway: ip.take_ipv4("DefaultGateway")?,
         });
         ip.count_rest(not_read);
+
+        let left = if is_fixed { ip } else { as_it_was };
+        if !left.attributes.is_empty() {
+            observed.push(left);
+        }
     }
 
     for mut security in element.take_all("Security") {
@@ -930,9 +940,10 @@ fn read_device(mut element: Element, not_read: &mut BTreeMap<String, usize>) -> 
         interface.count_rest(not_read);
     }
 
-    let binary = element.take_all("BinaryData");
-    if !binary.is_empty() {
-        device.rest = EtsRest(Element { name: element.name.clone(), children: binary, ..Element::default() });
+    let mut rest = element.take_all("BinaryData");
+    rest.extend(observed);
+    if !rest.is_empty() {
+        device.rest = EtsRest(Element { name: element.name.clone(), children: rest, ..Element::default() });
     }
 
     element.count_rest(not_read);
