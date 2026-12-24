@@ -53,6 +53,11 @@ pub struct RawArchive {
 }
 
 impl RawArchive {
+    /// An archive to put files in.
+    pub fn empty() -> Self {
+        Self { original: None, entries: Vec::new(), dirty: false }
+    }
+
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, ArchiveError> {
         Self::from_bytes(&std::fs::read(path)?)
     }

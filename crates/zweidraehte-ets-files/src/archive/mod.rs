@@ -14,7 +14,7 @@ pub use crate::product::{ApplicationProgramRelation, SelectedProduct};
 pub mod product_loader;
 
 pub use knxprod::{KnxprodArchive, KnxprodDevice};
-pub use knxproj::KnxprojArchive;
+pub use knxproj::{EtsProject, EtsProjectError, KnxprojArchive};
 pub use package_store::{
     ApplicationLabel, ImportedPackage, PackageArchive, PackageCatalogIndex, PackageCatalogLeaf,
     PackageCatalogManufacturer, PackageCatalogOnlyReason, PackageCatalogSection, PackageCatalogSelector, PackageDigest,

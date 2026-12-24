@@ -23,6 +23,7 @@
 //! [`project`] module's ETS `.knxproj` model.
 
 pub mod datapoint_types;
+pub mod installation;
 pub mod runtime;
 pub mod schema;
 pub mod xml;

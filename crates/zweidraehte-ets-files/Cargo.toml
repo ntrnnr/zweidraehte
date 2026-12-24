@@ -21,7 +21,7 @@ uuid = { version = "1.21.0", features = ["v4"] }
 sha2 = { workspace = true, features = ["std"] }
 
 # Archive support
-zip = { version = "2.2", default-features = false, features = ["deflate"], optional = true }
+zip = { version = "2.2", default-features = false, features = ["aes-crypto", "deflate"], optional = true }
 
 # Converter signing
 sha1 = { version = "0.10", optional = true }
@@ -45,7 +45,9 @@ boa_engine = { version = "0.22.0", optional = true, default-features = false }
 
 [features]
 default = []
-archives = ["dep:zip", "dep:serde_json"]
+# The password of a protected project is not the one of its archive, which is
+# derived from it.
+archives = ["dep:zip", "dep:serde_json", "dep:pbkdf2"]
 signing = [
     "archives",
     "dep:sha1",
