@@ -828,7 +828,8 @@ pub(super) fn render_declaration(draft: &ProjectDeviceDraft, prefix: &str, keywo
         }
 
         if object.flags != ObjectFlagOverrides::default() {
-            writeln!(output, "\n{nested}    flags {{").expect("String writes cannot fail");
+            let gap = if object.memberships.is_empty() { "" } else { "\n" };
+            writeln!(output, "{gap}{nested}    flags {{").expect("String writes cannot fail");
             render_flags(&mut output, &nested, object.flags);
             writeln!(output, "{nested}    }}").expect("String writes cannot fail");
         }

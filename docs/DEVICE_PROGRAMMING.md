@@ -756,11 +756,13 @@ and layer over product defaults and visible `ComObjectRef` overrides. Each
 field is optional: `communication`, `read`, `write`, `transmit`, `update`,
 `read_on_init`, and `priority`.
 
-An object with memberships needs exactly one primary. Effective `T`, `R`, or
-`I` without one is rejected. `I` without `U`, and traffic flags with `C =
-false`, are warnings. All memberships of one object must resolve to one Data
-Secure protection mode because PID 61 is per object. A net's DPT is
-checked against the effective product DPT and payload width. A net may leave
+An object with memberships needs exactly one primary. One without any can have
+whatever flags it likes; it stays unlinked. `I` without `U`, and traffic flags
+with `C = false`, are warnings. All memberships of one object must resolve to
+one Data Secure protection mode because PID 61 is per object. A net's DPT is
+checked against the payload width of the object, and has to have it. Where the
+product has another main type of the same width for it, such as a scene control
+(`18`) on a net with scene numbers (`17`), that is a warning. A net may leave
 it out (`net kitchen_switch { security automatic }`), and is not checked then.
 Both numbers of a DPT have 16 bits and the second one at least three digits:
 `1.001`, `12.1200`. From 60000 on they belong to the manufacturers. Only the

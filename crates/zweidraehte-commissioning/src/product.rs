@@ -272,7 +272,9 @@ impl ProjectProduct {
             // Product objects omitted from the project have no authored links or
             // overrides. Their default T/R/I flags do not create a half-defined
             // association; they simply remain unlinked in the generated tables.
+            // The same holds for an object with overrides but without a link.
             let Some(authored) = project_device.objects.get(&object.number) else { continue };
+            let is_linked = !authored.memberships.is_empty();
 
             let primary_count = {
                 authored
@@ -281,7 +283,8 @@ impl ProjectProduct {
                     .filter(|membership| membership.role == ProjectMembershipRole::Primary)
                     .count()
             };
-            if (flags.transmission_enable() || flags.read_enable() || flags.read_on_init()) && primary_count != 1 {
+            let sends = flags.transmission_enable() || flags.read_enable() || flags.read_on_init();
+            if sends && is_linked && primary_count != 1 {
                 return Err(Error::InvalidProject(ErrorDetail::new(format!(
                     "device `{}`, object {} has effective T/R/I traffic but no unique primary association",
                     project_device.id, object.number
@@ -315,12 +318,19 @@ impl ProjectProduct {
                 // unnoticed, as each object is checked against the net only.
                 let Some(dpt) = &net.dpt else { continue };
 
-                check_dpt(dpt, object.datapoint_type.as_deref(), object.object_type).map_err(|reason| {
-                    Error::InvalidProject(ErrorDetail::new(format!(
-                        "device `{}`, object {}, net `{}`: {reason}",
-                        project_device.id, object.number, net.id
-                    )))
-                })?;
+                let Err(conflict) = check_dpt(dpt, object.datapoint_type.as_deref(), object.object_type) else {
+                    continue;
+                };
+                let message =
+                    format!("device `{}`, object {}, net `{}`: {conflict}", project_device.id, object.number, net.id);
+
+                // A scene number (17) reaches an object that takes a scene
+                // control (18). Installations rely on such links, so what the
+                // devices make of the value is left to the operator.
+                match conflict {
+                    DptConflict::Meaning(_) => warnings.push(message),
+                    DptConflict::Unusable(_) => return Err(Error::InvalidProject(ErrorDetail::new(message))),
+                }
             }
         }
 
@@ -668,22 +678,50 @@ fn validate_data_secure_capability(project_device: &ProjectDevice, product: &Pro
     Ok(())
 }
 
+/// Why a net and an object do not go together. Each has the reason in English.
+/// Exhaustive by design: a value either arrives or it does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DptConflict {
+    /// The value has the size of the object, but the product takes it for
+    /// something else.
+    Meaning(String),
+    /// The value does not fit the object, or nobody can tell.
+    Unusable(String),
+}
+
+impl core::fmt::Display for DptConflict {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (Self::Meaning(reason) | Self::Unusable(reason)) = self;
+        formatter.write_str(reason)
+    }
+}
+
 /// Check that a net of data type `net` can be linked with an object: one of
 /// `object_type`, for which the product says `product`, if anything.
-pub fn check_dpt(net: &str, product: Option<&str>, object_type: ComObjectType) -> core::result::Result<(), String> {
-    let net = canonical_dpt(net).ok_or_else(|| format!("invalid net DPT `{net}`"))?;
+pub fn check_dpt(
+    net: &str,
+    product: Option<&str>,
+    object_type: ComObjectType,
+) -> core::result::Result<(), DptConflict> {
+    use DptConflict::{Meaning, Unusable};
 
-    if let Some(product) = product {
-        let references =
-            ProductDptReferences::parse(product).ok_or_else(|| format!("unknown product DPT `{product}`"))?;
-        if !references.accepts(ProductDptReference { main: net.0, subtype: net.1 }) {
-            return Err(format!("net DPT main type is incompatible with effective product DPT `{product}`"));
-        }
-    }
+    let net = canonical_dpt(net).ok_or_else(|| Unusable(format!("invalid net DPT `{net}`")))?;
 
-    // Without a size of its own the type fits an object of any size. What the
-    // product says of the object was compared above.
-    let Some(expected_bits) = dpt_payload_bits(net.0) else { return Ok(()) };
+    let references = product
+        .map(|product| {
+            ProductDptReferences::parse(product).ok_or_else(|| Unusable(format!("unknown product DPT `{product}`")))
+        })
+        .transpose()?;
+    let is_accepted =
+        references.is_none_or(|references| references.accepts(ProductDptReference { main: net.0, subtype: net.1 }));
+    let other_type =
+        || format!("net DPT main type is incompatible with effective product DPT `{}`", product.unwrap_or_default());
+
+    // Without a size of its own the type fits an object of any size, and only
+    // what the product says of the object is left to go by.
+    let Some(expected_bits) = dpt_payload_bits(net.0) else {
+        return if is_accepted { Ok(()) } else { Err(Unusable(other_type())) };
+    };
 
     let actual_bits = match object_type {
         ComObjectType::Uint1 => 1,
@@ -696,10 +734,10 @@ pub fn check_dpt(net: &str, product: Option<&str>, object_type: ComObjectType) -
         other => other.size_in_bytes().0 * 8,
     };
     if expected_bits != actual_bits {
-        return Err(format!("DPT needs {expected_bits} bits but the effective object has {actual_bits}"));
+        return Err(Unusable(format!("DPT needs {expected_bits} bits but the effective object has {actual_bits}")));
     }
 
-    Ok(())
+    if is_accepted { Ok(()) } else { Err(Meaning(other_type())) }
 }
 
 fn canonical_dpt(value: &str) -> Option<(u16, Option<u16>)> {
@@ -997,12 +1035,16 @@ mod tests {
     fn dpt_validation_accepts_semantic_subtypes_with_the_same_wire_type() {
         assert!(check_dpt("1.001", Some("DPT-1 DPST-1-11"), ComObjectType::Uint1).is_ok());
 
-        let incompatible_main =
-            check_dpt("5.001", Some("DPT-1 DPST-1-11"), ComObjectType::Byte1).expect_err("main types differ");
-        assert!(incompatible_main.contains("main type is incompatible"));
+        // A scene number for a scene control: the octet arrives, whatever the
+        // device makes of it.
+        let other_meaning =
+            check_dpt("17.001", Some("DPST-18-1"), ComObjectType::Byte1).expect_err("main types differ");
+        assert!(matches!(other_meaning, DptConflict::Meaning(reason) if reason.contains("main type is incompatible")));
 
-        let incompatible_width = check_dpt("1.001", None, ComObjectType::Byte1).expect_err("wire widths differ");
-        assert!(incompatible_width.contains("DPT needs 1 bits"));
+        for product in [None, Some("DPT-1"), Some("DPT-5")] {
+            let width = check_dpt("1.001", product, ComObjectType::Byte1).expect_err("wire widths differ");
+            assert!(matches!(width, DptConflict::Unusable(reason) if reason.contains("DPT needs 1 bits")));
+        }
     }
 
     #[test]
@@ -1012,7 +1054,8 @@ mod tests {
         // A text of any length, and the type of a manufacturer.
         assert!(check_dpt("28.001", Some("DPST-28-1"), ComObjectType::Byte10).is_ok());
         assert!(check_dpt("60001.001", Some("DPST-60001-1"), ComObjectType::Byte3).is_ok());
-        assert!(check_dpt("60001.001", Some("DPST-60002-1"), ComObjectType::Byte3).is_err());
+        let other_type = check_dpt("60001.001", Some("DPST-60002-1"), ComObjectType::Byte3);
+        assert!(matches!(other_type, Err(DptConflict::Unusable(_))), "its size is not known");
     }
 
     /// Line 1.1 with a sub-segment behind `coupler` and one device on it.

@@ -488,19 +488,10 @@ impl AuthoredProject {
 
                 // These checks use explicit overrides only. Effective
                 // product/ref flags are checked again during lowering.
+                //
+                // There is none for flags of an object without links: it is
+                // unlinked in the same way as one that the project leaves out.
                 let flags = object.flags;
-                let traffic_without_primary =
-                    flags.transmit == Some(true) || flags.read == Some(true) || flags.read_on_init == Some(true);
-                if traffic_without_primary && primary_count == 0 {
-                    error(
-                        &mut diagnostics,
-                        object.span,
-                        format!(
-                            "device `{}`, object {} enables T, R, or I without a primary association",
-                            device.id, object.com_object
-                        ),
-                    );
-                }
                 if flags.read_on_init == Some(true) && flags.update == Some(false) {
                     warning(
                         &mut diagnostics,
@@ -909,6 +900,12 @@ mod tests {
         let project = project("on a flags { communication true write true update true }");
         project.validate_download().expect("project validates");
         assert!(project.explicit_sender_devices(&crate::NetId::new("a").expect("literal is an identifier")).is_empty());
+    }
+
+    #[test]
+    fn an_object_without_links_can_have_any_flags() {
+        let project = project("flags { read true transmit true read_on_init true }");
+        project.validate_download().expect("nothing is linked, so nothing is sent");
     }
 
     #[test]
