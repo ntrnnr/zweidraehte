@@ -27,10 +27,11 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant;
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::messages::knxip::substructs::{
-    DescriptionInformationBlock, DeviceInformation, HPAI, KNXMedium, ServiceFamily, SupportedService,
+    DescriptionInformationBlock, DeviceInformation, HPAI, KNXMedium, SearchRequestParameterBuilder, ServiceFamily,
+    SupportedService,
 };
 use zweidraehte_proto::messages::knxip::{
-    SearchRequestBuilder, SearchRequestExtendedBuilder, SearchResponse, SearchResponseExtended,
+    KNXnetIPServiceFamily, SearchRequestBuilder, SearchRequestExtendedBuilder, SearchResponse, SearchResponseExtended,
 };
 use zweidraehte_proto::util::packets::{ParseBuffer, SerializablePacket, SerializeBuffer};
 
@@ -51,8 +52,26 @@ pub struct FoundInterface {
     pub medium: Option<BusMedium>,
     /// KNX serial number, if advertised by the interface.
     pub serial_number: Option<[u8; 6]>,
+    /// How many of its tunnels are free, if the interface says so.
+    pub tunnels: Option<TunnelCount>,
     /// Transport used to access the interface.
     pub access: InterfaceAccess,
+}
+
+/// The tunnels of a KNXnet/IP server, as its Tunnelling Information DIB lists
+/// them (03/08/02 §7.5.4.8). They are those of the moment it answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TunnelCount {
+    /// Tunnels that are neither in use nor kept from being used.
+    pub free: usize,
+    pub total: usize,
+}
+
+impl TunnelCount {
+    pub fn new(free: usize, total: usize) -> Self {
+        Self { free, total }
+    }
 }
 
 /// Connection details reported by interface discovery.
@@ -112,7 +131,7 @@ impl FoundInterface {
     /// An interface of `name` reached by `access` that said nothing more
     /// about itself, for frontends that replay or simulate a search.
     pub fn new(name: impl Into<String>, access: InterfaceAccess) -> Self {
-        Self { name: name.into(), individual_address: None, medium: None, serial_number: None, access }
+        Self { name: name.into(), individual_address: None, medium: None, serial_number: None, tunnels: None, access }
     }
 
     /// Construct a tunnel or USB target from this discovery result. A routing-only
@@ -361,12 +380,26 @@ pub async fn search_ip(search: IpSearch) -> Result<Vec<FoundInterface>> {
         // A server that answers on several of its addresses, or twice, is
         // one interface for each endpoint it names. Of its two answers the
         // extended one says more, whichever comes first.
-        match found.iter().position(|known| control_endpoint(known) == control_endpoint(&interface)) {
-            Some(index) if is_extended && !extended[index] => {
+        let known = found.iter().position(|known| control_endpoint(known) == control_endpoint(&interface));
+        let is_first_extended = is_extended && known.is_none_or(|index| !extended[index]);
+
+        // The basic descriptions leave the tunnels out, and only a server
+        // that answers the extended search can be asked for them. It is asked
+        // alone, and what it said already stands if it does not answer.
+        if is_first_extended
+            && interface.tunnels.is_none()
+            && let InterfaceAccess::Ip { control, tunnelling: true, .. } = interface.access
+        {
+            // A server that cannot be sent to stays found without them.
+            let _ = socket.send_to(&tunnelling_information_request(endpoint), control).await;
+        }
+
+        match known {
+            Some(index) if is_first_extended => {
                 found[index] = interface;
                 extended[index] = true;
             }
-            Some(_) => {}
+            Some(index) => found[index].tunnels = interface.tunnels.or(found[index].tunnels),
             None => {
                 found.push(interface);
                 extended.push(is_extended);
@@ -403,7 +436,26 @@ fn search_request(endpoint: SocketAddrV4) -> Vec<u8> {
 /// Secured service families (03/08/09 §2.6.2.2), and a parameter that a
 /// server does not know would keep it from answering at all.
 fn search_request_extended(endpoint: SocketAddrV4) -> Vec<u8> {
-    let request = SearchRequestExtendedBuilder::new(HPAI::Ipv4Udp { addr: *endpoint.ip(), port: endpoint.port() }, &[]);
+    extended_request(endpoint, &[])
+}
+
+/// The SEARCH_REQUEST_EXTENDED that asks one server for its tunnels as well
+/// (03/08/02 §7.6.3.3.6). It asks for the basic descriptions again, since an
+/// answer without them describes no interface.
+fn tunnelling_information_request(endpoint: SocketAddrV4) -> Vec<u8> {
+    const WANTED: [KNXnetIPServiceFamily; 4] = [
+        KNXnetIPServiceFamily::DeviceInfo,
+        KNXnetIPServiceFamily::SupportedServiceFamilies,
+        KNXnetIPServiceFamily::SecuredServices,
+        KNXnetIPServiceFamily::TunnelingInfo,
+    ];
+
+    extended_request(endpoint, &[SearchRequestParameterBuilder::RequestDIBs { selectors: &WANTED }])
+}
+
+fn extended_request(endpoint: SocketAddrV4, parameters: &[SearchRequestParameterBuilder<'_>]) -> Vec<u8> {
+    let endpoint = HPAI::Ipv4Udp { addr: *endpoint.ip(), port: endpoint.port() };
+    let request = SearchRequestExtendedBuilder::new(endpoint, parameters);
     let mut octets = vec![0u8; request.bytes_len()];
     {
         let mut slice: &mut [u8] = &mut octets;
@@ -439,6 +491,7 @@ fn search_response(datagram: &[u8], sender: SocketAddrV4) -> Option<(FoundInterf
     let mut device = None;
     let mut services = None;
     let mut secured = SecuredServices::default();
+    let mut tunnels = None;
 
     for dib in response.description_information_blocks.iter() {
         match dib {
@@ -449,11 +502,26 @@ fn search_response(datagram: &[u8], sender: SocketAddrV4) -> Option<(FoundInterf
             DescriptionInformationBlock::SecuredServiceFamilies(families) => {
                 secured = SecuredServices::from_families(families.iter().map(|service| service.family));
             }
+            DescriptionInformationBlock::TunnelingInfo(information) => {
+                // Bit 0 is set while the tunnel is free, bit 2 while it can
+                // be used: two tunnels may share one address.
+                const FREE_AND_USABLE: u16 = 0b101;
+
+                tunnels = Some(TunnelCount {
+                    free: information
+                        .slots_iter()
+                        .filter(|slot| slot.status.get() & FREE_AND_USABLE == FREE_AND_USABLE)
+                        .count(),
+                    total: information.slot_count(),
+                });
+            }
             _ => {}
         }
     }
 
-    Some((describe(response.control_endpoint, sender, &device?, &services?, secured), true))
+    let interface = describe(response.control_endpoint, sender, &device?, &services?, secured);
+
+    Some((FoundInterface { tunnels, ..interface }, true))
 }
 
 /// The interface a server describes with `device` and `services`, at the
@@ -494,6 +562,7 @@ fn describe(
         individual_address: Some(device.individual_address),
         medium,
         serial_number: Some(device.knx_serial_number).filter(|serial| *serial != [0; 6]),
+        tunnels: None,
         access: InterfaceAccess::Ip {
             control,
             tunnelling: offers(ServiceFamily::Tunneling),
@@ -553,6 +622,7 @@ pub async fn search_usb() -> Result<Vec<FoundInterface>> {
             individual_address: None,
             medium: None,
             serial_number: None,
+            tunnels: None,
             access: InterfaceAccess::Usb { vendor_id: device.vendor_id, product_id: device.product_id },
         };
 
@@ -571,7 +641,7 @@ pub(super) mod tests {
     use super::*;
     use zweidraehte_proto::messages::knxip::substructs::{
         DescriptionInformationBlockBuilder, DeviceStatus, SecuredServiceFamiliesBuilder,
-        SupportedServiceFamiliesBuilder,
+        SupportedServiceFamiliesBuilder, TunnelingInfoBuilder, TunnelingSlotInfo,
     };
     use zweidraehte_proto::messages::knxip::{SearchRequest, SearchResponseBuilder, SearchResponseExtendedBuilder};
 
@@ -618,6 +688,17 @@ pub(super) mod tests {
         families: &[ServiceFamily],
         secured: &[ServiceFamily],
     ) -> Vec<u8> {
+        extended_response_with(control, name, families, secured, None)
+    }
+
+    /// The same, of a server that lists its tunnels as well.
+    fn extended_response_with(
+        control: HPAI,
+        name: &str,
+        families: &[ServiceFamily],
+        secured: &[ServiceFamily],
+        tunnels: Option<&[TunnelingSlotInfo]>,
+    ) -> Vec<u8> {
         let device = device(name);
         let offered = services(families);
         let secured = services(secured);
@@ -633,6 +714,10 @@ pub(super) mod tests {
             dibs.push(DescriptionInformationBlockBuilder::SecuredServiceFamilies(SecuredServiceFamiliesBuilder::new(
                 &secured,
             )));
+        }
+
+        if let Some(tunnels) = tunnels {
+            dibs.push(DescriptionInformationBlockBuilder::TunnelingInfo(TunnelingInfoBuilder::new(254, tunnels)));
         }
 
         let builder = SearchResponseExtendedBuilder::new(control, &dibs);
@@ -790,6 +875,51 @@ pub(super) mod tests {
                 "extended answer first: {extended_first}"
             );
         }
+    }
+
+    /// A Core v2 server leaves its tunnels out of the first answer. It is asked
+    /// for them alone, and only those count that are free and can be used.
+    #[tokio::test]
+    async fn a_server_is_asked_how_many_tunnels_are_free() {
+        use zweidraehte_proto::messages::knxip::SearchRequestExtended;
+
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("a loopback socket");
+
+        let SocketAddr::V4(at) = server.local_addr().expect("a bound socket") else { panic!("an IPv4 socket") };
+
+        let serving = tokio::spawn(async move {
+            let control = HPAI::Ipv4Udp { addr: *at.ip(), port: at.port() };
+            let families = [ServiceFamily::Core, ServiceFamily::Tunneling];
+            let mut extended_requests = 0;
+
+            while extended_requests < 2 {
+                let mut datagram = [0u8; 64];
+                let (length, _) = server.recv_from(&mut datagram).await.expect("a request");
+
+                let mut slice = &datagram[..length];
+                let Ok(request) = slice.parse::<SearchRequestExtended<&[u8]>>() else { continue };
+                extended_requests += 1;
+
+                // Occupied, free, and free but with the address of one that
+                // is occupied.
+                let slot = |status: u16| TunnelingSlotInfo {
+                    individual_address: IndividualAddress::new(1, 1, 250),
+                    status: status.into(),
+                };
+                let slots = [slot(0xFFFE), slot(0xFFFF), slot(0xFFFB)];
+                let tunnels = (extended_requests == 2).then_some(slots.as_slice());
+
+                let HPAI::Ipv4Udp { addr, port } = request.discovery_endpoint else { panic!("a UDP endpoint") };
+                let answer = extended_response_with(control, "Line", &families, &[], tunnels);
+                server.send_to(&answer, (addr, port)).await.expect("an answer");
+            }
+        });
+
+        let found = search_ip(IpSearch::new().to(at).waiting(Duration::from_millis(300))).await.expect("a search");
+        serving.await.expect("the server ran");
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].tunnels, Some(TunnelCount { free: 1, total: 3 }));
     }
 
     /// A search sent to one address finds the server there: the request
