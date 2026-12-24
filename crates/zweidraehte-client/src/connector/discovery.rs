@@ -47,7 +47,8 @@ pub struct FoundInterface {
     /// The name the interface gives itself.
     pub name: String,
     /// The interface's own individual address. `None` for a USB
-    /// interface, which says it only once it is opened.
+    /// interface, which says it only once it is opened
+    /// ([`identify_usb`](super::identify_usb)).
     pub individual_address: Option<IndividualAddress>,
     /// Bus medium, if advertised by the interface.
     pub medium: Option<BusMedium>,
@@ -96,8 +97,15 @@ pub enum InterfaceAccess {
         /// The service families the server takes only secured.
         secured: SecuredServices,
     },
-    /// A KNX USB interface, by its USB vendor and product ID.
-    Usb { vendor_id: u16, product_id: u16 },
+    /// A KNX USB interface.
+    Usb {
+        /// The USB vendor and product ID, which name the model.
+        vendor_id: u16,
+        product_id: u16,
+        /// Where the system has it, which tells it from another one of its
+        /// model. It has a new path once it was unplugged.
+        path: String,
+    },
 }
 
 /// The service families a KNXnet/IP server takes only secured, as its
@@ -154,15 +162,13 @@ impl FoundInterface {
     ///
     /// [`SecureTunnelTarget::from_keyring`]: super::SecureTunnelTarget
     pub fn target(&self) -> Option<BusTarget> {
-        match self.access {
+        match &self.access {
             InterfaceAccess::Ip { control, tunnelling: true, secured, .. } if !secured.tunnelling => {
-                Some(BusTarget::Ip(control))
+                Some(BusTarget::Ip(*control))
             }
             InterfaceAccess::Ip { .. } => None,
             #[cfg(feature = "usb")]
-            InterfaceAccess::Usb { vendor_id, product_id } => {
-                Some(BusTarget::Usb(super::UsbSelector::VidPid { vendor_id, product_id }))
-            }
+            InterfaceAccess::Usb { path, .. } => Some(BusTarget::Usb(super::UsbSelector::Path(path.clone()))),
             #[cfg(not(feature = "usb"))]
             InterfaceAccess::Usb { .. } => None,
         }
@@ -704,9 +710,6 @@ fn description_request(endpoint: SocketAddrV4) -> Vec<u8> {
 /// # Errors
 ///
 /// The machine's HID devices cannot be listed.
-// TODO: two interfaces of one vendor and product are found as two and
-// opened as the first; a selector by serial number or path tells them
-// apart.
 #[cfg(feature = "usb")]
 pub async fn search_usb() -> Result<Vec<FoundInterface>> {
     use async_hid::HidBackend;
@@ -733,17 +736,48 @@ pub async fn search_usb() -> Result<Vec<FoundInterface>> {
             serial_number: None,
             in_programming_mode: false,
             tunnels: None,
-            access: InterfaceAccess::Usb { vendor_id: device.vendor_id, product_id: device.product_id },
+            access: InterfaceAccess::Usb {
+                vendor_id: device.vendor_id,
+                product_id: device.product_id,
+                path: super::usb::path_of(&device.id),
+            },
         };
 
-        // An interface with several HID collections is listed once for
-        // each; it is one interface.
-        if !found.contains(&interface) {
-            found.push(interface);
-        }
+        found.push(interface);
     }
+    keep_one_of_each(&mut found);
 
     Ok(found)
+}
+
+/// Keep one entry for each USB interface. The system lists it once for each of
+/// its HID collections, and the first is the one to open.
+#[cfg(feature = "usb")]
+fn keep_one_of_each(found: &mut Vec<FoundInterface>) {
+    let mut devices = Vec::new();
+
+    found.retain(|interface| {
+        let InterfaceAccess::Usb { path, .. } = &interface.access else { return true };
+        let device = usb_device_of(path).to_owned();
+        let is_new = !devices.contains(&device);
+        devices.push(device);
+
+        is_new
+    });
+}
+
+/// The part of a HID path that names the USB device. On Linux that is what
+/// comes before its USB interface, such as `1-4.2:1.0`. A PCI address, such as
+/// `0000:00:14.0`, has no dash.
+#[cfg(feature = "usb")]
+fn usb_device_of(path: &str) -> &str {
+    let is_usb_interface =
+        |part: &&str| part.split_once(':').is_some_and(|(port, function)| port.contains('-') && function.contains('.'));
+
+    match path.split('/').find(is_usb_interface).and_then(|interface| path.find(interface)) {
+        Some(end) if path.starts_with("/sys/") => &path[..end],
+        _ => path,
+    }
 }
 
 #[cfg(test)]
@@ -1245,5 +1279,26 @@ pub(super) mod tests {
         let SocketAddr::V4(at) = silent.local_addr().expect("a bound socket") else { panic!("an IPv4 socket") };
 
         assert_eq!(ask_server(at, Duration::from_millis(100)).await.expect("the request goes out"), None);
+    }
+
+    #[cfg(feature = "usb")]
+    #[test]
+    fn usb_interfaces_of_one_model_are_told_apart() {
+        let stick = |path: &str| {
+            let access = InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120, path: path.into() };
+            FoundInterface::new("Stick", access)
+        };
+        let bus = "/sys/devices/pci0000:00/0000:00:14.0/usb1";
+        let first = stick(&format!("{bus}/1-4/1-4:1.0/0003:147B:5120.0005/hidraw/hidraw3"));
+        let again = stick(&format!("{bus}/1-4/1-4:1.1/0003:147B:5120.0006/hidraw/hidraw4"));
+        let second = stick(&format!("{bus}/1-4.2/1-4.2:1.0/0003:147B:5120.0007/hidraw/hidraw5"));
+
+        let mut found = vec![first.clone(), first.clone(), again, second.clone()];
+        keep_one_of_each(&mut found);
+        assert_eq!(found, [first.clone(), second]);
+
+        let InterfaceAccess::Usb { path, .. } = &first.access else { panic!("a USB interface") };
+        let target = first.target();
+        assert!(matches!(target, Some(BusTarget::Usb(crate::connector::UsbSelector::Path(chosen))) if chosen == *path));
     }
 }

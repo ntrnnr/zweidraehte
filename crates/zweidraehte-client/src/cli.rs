@@ -28,8 +28,9 @@
 //!                          device at HOST itself; with IA@, securely with
 //!                          the device management password the ETS keyring
 //!                          holds for IA
-//! --usb[=VID:PID]          KNX USB interface (first known one, or by
-//!                          hex VID:PID, e.g. --usb=147B:5120)
+//! --usb[=VID:PID|PATH]     KNX USB interface (first known one, by hex
+//!                          VID:PID, e.g. --usb=147B:5120, or exactly one
+//!                          by the path that a search names)
 //!
 //! The `--usb` value requires the `=` spelling: with an optional
 //! space-separated value, clap would swallow whatever token follows —
@@ -92,7 +93,7 @@ pub struct TargetArgs {
     #[arg(long, value_name = "[IA@]HOST[:PORT]", value_parser = parse_device_management)]
     device_management: Option<DeviceManagementArg>,
 
-    /// KNX USB interface: first known one, or a hex VID:PID (e.g. --usb=147B:5120)
+    /// KNX USB interface: first known one, a hex VID:PID (e.g. --usb=147B:5120), or the path of one
     #[arg(long, value_name = "VID:PID", num_args = 0..=1, require_equals = true,
           default_missing_value = "auto", value_parser = parse_usb_selector)]
     usb: Option<UsbSelector>,
@@ -147,7 +148,7 @@ pub struct OptionalTargetArgs {
     #[arg(long, value_name = "[IA@]HOST[:PORT]", value_parser = parse_device_management)]
     device_management: Option<DeviceManagementArg>,
 
-    /// KNX USB interface: first known one, or a hex VID:PID (e.g. --usb=147B:5120)
+    /// KNX USB interface: first known one, a hex VID:PID (e.g. --usb=147B:5120), or the path of one
     #[arg(long, value_name = "VID:PID", num_args = 0..=1, require_equals = true,
           default_missing_value = "auto", value_parser = parse_usb_selector)]
     usb: Option<UsbSelector>,
@@ -354,13 +355,20 @@ impl ProjectKeysArgs {
 }
 
 /// The `--usb` value: absent value means auto-discovery, otherwise a
-/// `VID:PID` pair in hex, e.g. `147B:5120`.
+/// `VID:PID` pair in hex, e.g. `147B:5120`, or the path of one interface, which
+/// tells it from others of its model.
 fn parse_usb_selector(s: &str) -> Result<UsbSelector, String> {
     if s == "auto" {
         return Ok(UsbSelector::AutoDiscover);
     }
 
-    let (vid, pid) = s.split_once(':').ok_or_else(|| format!("'{}': expected VID:PID in hex", s))?;
+    // No system has a path that looks like a pair: it has separators in it, or
+    // is a number.
+    if s.contains(['/', '\\']) || (!s.is_empty() && s.bytes().all(|digit| digit.is_ascii_digit())) {
+        return Ok(UsbSelector::Path(s.to_owned()));
+    }
+
+    let (vid, pid) = s.split_once(':').ok_or_else(|| format!("'{}': expected VID:PID in hex, or a path", s))?;
     let vendor_id = u16::from_str_radix(vid, 16).map_err(|_| format!("'{}': VID is not hex", vid))?;
     let product_id = u16::from_str_radix(pid, 16).map_err(|_| format!("'{}': PID is not hex", pid))?;
 
@@ -583,5 +591,22 @@ mod tests {
             Err(TargetArgsError::MissingKeyring)
         ));
         assert!(parse_device_management("1.1@192.168.1.100").is_err());
+    }
+
+    #[test]
+    fn a_usb_interface_is_named_by_model_or_path() {
+        assert!(matches!(parse_usb_selector("auto"), Ok(UsbSelector::AutoDiscover)));
+        let model = parse_usb_selector("147B:5120");
+        assert!(matches!(model, Ok(UsbSelector::VidPid { vendor_id: 0x147B, product_id: 0x5120 })));
+
+        // Linux, Windows and macOS.
+        for path in
+            ["/sys/devices/usb1/1-4/1-4:1.0/hidraw/hidraw3", r"\\?\hid#vid_147b&pid_5120#7&1#{4d1e}", "4295009381"]
+        {
+            assert!(matches!(parse_usb_selector(path), Ok(UsbSelector::Path(chosen)) if chosen == path));
+        }
+        for wrong in ["", "147B", "147B:", "stick"] {
+            assert!(parse_usb_selector(wrong).is_err(), "{wrong:?}");
+        }
     }
 }

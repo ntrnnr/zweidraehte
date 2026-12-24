@@ -14,9 +14,13 @@
 //! async-hid runs its own backend threads, so it composes with tokio
 //! without a dedicated bridge; timeouts use `tokio::time`.
 
+#[cfg(target_os = "linux")]
+use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use async_hid::{AsyncHidRead, AsyncHidWrite, DeviceReader, DeviceReaderWriter, DeviceWriter, HidBackend};
+use async_hid::{AsyncHidRead, AsyncHidWrite, DeviceId, DeviceReader, DeviceReaderWriter, DeviceWriter, HidBackend};
 use futures_lite::StreamExt;
 
 use zweidraehte_proto::address::IndividualAddress;
@@ -74,8 +78,116 @@ pub enum UsbSelector {
     /// table.
     #[default]
     AutoDiscover,
-    /// Match by vendor and product ID.
+    /// Match by vendor and product ID. Of several interfaces of one model it is
+    /// the first.
     VidPid { vendor_id: u16, product_id: u16 },
+    /// Exactly the interface that a search found here, as
+    /// [`InterfaceAccess::Usb`](super::InterfaceAccess::Usb) names it.
+    Path(String),
+}
+
+/// The name of a HID device in [`UsbSelector::Path`]. It is the system's own,
+/// and good until the interface is unplugged.
+pub(super) fn path_of(id: &DeviceId) -> String {
+    match id {
+        #[cfg(target_os = "linux")]
+        DeviceId::DevPath(path) => path.to_string_lossy().into_owned(),
+        #[cfg(target_os = "windows")]
+        DeviceId::UncPath(path) => path.to_string(),
+        #[cfg(target_os = "macos")]
+        DeviceId::RegistryEntryId(id) => id.to_string(),
+        #[allow(unreachable_patterns, reason = "the enum is non-exhaustive")]
+        other => format!("{other:?}"),
+    }
+}
+
+/// Whether a program has the interface at `path` open, as far as that can be
+/// seen: on Linux those of the same user, and this one. Elsewhere it is never
+/// known, and the answer is no.
+///
+/// The system lets several programs open one interface, and each of them gets
+/// the answers to the others' requests. So this is to be asked before anything
+/// is opened without the operator's request.
+pub fn is_usb_in_use(path: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let name = Path::new(path).file_name();
+
+        name.is_some_and(|name| is_open(&Path::new("/dev").join(name)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+
+        false
+    }
+}
+
+/// Whether a process that this one may look into has `file` open.
+#[cfg(target_os = "linux")]
+fn is_open(file: &Path) -> bool {
+    // A process that ends in the meantime, or belongs to somebody else, has
+    // nothing to say.
+    let entries = |directory: PathBuf| std::fs::read_dir(directory).into_iter().flatten().flatten();
+    let is_process = |name: &OsStr| name.as_encoded_bytes().iter().all(u8::is_ascii_digit);
+
+    entries("/proc".into())
+        .filter(|process| is_process(&process.file_name()))
+        .flat_map(|process| entries(process.path().join("fd")))
+        .any(|descriptor| std::fs::read_link(descriptor.path()).is_ok_and(|target| target == file))
+}
+
+/// What a USB interface is, as it says itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UsbIdentity {
+    pub individual_address: Option<IndividualAddress>,
+    pub serial_number: Option<[u8; 6]>,
+    pub medium: Option<BusMedium>,
+}
+
+/// How far [`identify_usb`] goes to learn what an interface is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UsbIdentification {
+    /// Only ask, and change nothing: another program may be using it. An
+    /// interface that is not in cEMI mode already cannot be asked this way.
+    Passive,
+    /// Bring it up as for the bus, for a program that is about to use it.
+    BringUp,
+}
+
+/// Ask the USB interface at `path` for its address and serial number. Nothing
+/// reaches the bus.
+///
+/// # Errors
+///
+/// It cannot be opened, or does not answer.
+pub async fn identify_usb(path: &str, how: UsbIdentification) -> Result<UsbIdentity> {
+    let selector = UsbSelector::Path(path.to_owned());
+
+    if how == UsbIdentification::BringUp {
+        let (mut connector, info) = UsbConnector::connect(&selector).await?;
+        let identity = UsbIdentity {
+            individual_address: Some(info.assigned_address),
+            serial_number: info.local.and_then(|local| local.serial),
+            medium: info.medium,
+        };
+        connector.close().await?;
+
+        return Ok(identity);
+    }
+
+    let mut connector = UsbConnector::open(&selector).await?;
+    if !connector.supported_emi_types().await?.supports_cemi() || connector.active_emi_type().await? != EmiId::CEmi {
+        return Err(Error::Usb("the interface is not in cEMI mode".into()));
+    }
+
+    Ok(UsbIdentity {
+        individual_address: connector.individual_address().await.ok(),
+        serial_number: connector.serial_number().await,
+        medium: connector.device_descriptor().await.ok().and_then(BusMedium::from_mask_version),
+    })
 }
 
 pub struct UsbConnector {
@@ -88,6 +200,14 @@ pub struct UsbConnector {
 impl UsbConnector {
     /// Open and bring up a KNX USB interface.
     pub async fn connect(selector: &UsbSelector) -> Result<(Self, ConnectorInfo)> {
+        let mut connector = Self::open(selector).await?;
+        let info = connector.bring_up().await?;
+
+        Ok((connector, info))
+    }
+
+    /// Open the interface and leave it as it is.
+    async fn open(selector: &UsbSelector) -> Result<Self> {
         let backend = HidBackend::default();
         let mut devices = backend.enumerate().await.map_err(|e| Error::Usb(format!("enumeration failed: {e:?}")))?;
 
@@ -107,6 +227,7 @@ impl UsbConnector {
                 UsbSelector::VidPid { vendor_id, product_id } => {
                     device.vendor_id == *vendor_id && device.product_id == *product_id
                 }
+                UsbSelector::Path(path) => path_of(&device.id) == *path,
             };
             if !matches {
                 continue;
@@ -124,10 +245,7 @@ impl UsbConnector {
             let (reader, writer): DeviceReaderWriter =
                 device.open().await.map_err(|e| Error::Usb(format!("open failed: {e:?}")))?;
 
-            let mut connector = Self { reader, writer, reassembly: ReassemblyBuffer::new(), bus_monitor: false };
-            let info = connector.bring_up().await?;
-
-            return Ok((connector, info));
+            return Ok(Self { reader, writer, reassembly: ReassemblyBuffer::new(), bus_monitor: false });
         }
 
         Err(Error::Usb("no matching KNX USB interface found".into()))
@@ -208,15 +326,7 @@ impl UsbConnector {
         // The interface's own individual address and APDU limit.
         log::debug!("Bring-up: reading interface individual address");
 
-        let subnet = self.prop_read(interface::DEVICE_OBJECT, interface::PID_SUBNET_ADDR).await?;
-        let device_addr = self.prop_read(interface::DEVICE_OBJECT, interface::PID_DEVICE_ADDR).await?;
-
-        let (&subnet, &device_addr) = match (subnet.first(), device_addr.first()) {
-            (Some(s), Some(d)) => (s, d),
-            _ => return Err(Error::Parse("empty interface address property")),
-        };
-
-        let assigned_address = IndividualAddress::from_bytes(&[subnet, device_addr]);
+        let assigned_address = self.individual_address().await?;
 
         let max_apdu = match self.prop_read(interface::DEVICE_OBJECT, interface::PID_MAX_APDU_LENGTH).await {
             Ok(data) if data.len() >= 2 => u16::from_be_bytes([data[0], data[1]]),
@@ -241,13 +351,7 @@ impl UsbConnector {
         // whether it can say that it is in programming mode. An interface
         // that answers neither is still opened: it is then never taken for
         // the device a load is looking for.
-        let serial = match self.prop_read(interface::DEVICE_OBJECT, interface::PID_SERIAL_NUMBER).await {
-            Ok(data) => <[u8; 6]>::try_from(data.as_slice()).ok(),
-            Err(error) => {
-                log::debug!("Interface did not report its serial number: {error}");
-                None
-            }
-        };
+        let serial = self.serial_number().await;
 
         let programming_mode_readable =
             self.prop_read(interface::DEVICE_OBJECT, interface::PID_PROGMODE).await.is_ok_and(|data| !data.is_empty());
@@ -262,6 +366,28 @@ impl UsbConnector {
         );
 
         Ok(ConnectorInfo::new(assigned_address, max_apdu).with_medium(medium).with_local(Some(local)))
+    }
+
+    /// The individual address of the interface itself.
+    async fn individual_address(&mut self) -> Result<IndividualAddress> {
+        let subnet = self.prop_read(interface::DEVICE_OBJECT, interface::PID_SUBNET_ADDR).await?;
+        let device = self.prop_read(interface::DEVICE_OBJECT, interface::PID_DEVICE_ADDR).await?;
+
+        match (subnet.first(), device.first()) {
+            (Some(subnet), Some(device)) => Ok(IndividualAddress::from_bytes(&[*subnet, *device])),
+            _ => Err(Error::Parse("empty interface address property")),
+        }
+    }
+
+    /// The serial number of the interface. `None` for one that does not say.
+    async fn serial_number(&mut self) -> Option<[u8; 6]> {
+        match self.prop_read(interface::DEVICE_OBJECT, interface::PID_SERIAL_NUMBER).await {
+            Ok(data) => <[u8; 6]>::try_from(data.as_slice()).ok(),
+            Err(error) => {
+                log::debug!("Interface did not report its serial number: {error}");
+                None
+            }
+        }
     }
 
     /// The interface's device descriptor type 0 (Bus Access Server feature
@@ -489,5 +615,22 @@ impl KnxConnector for UsbConnector {
             self.bus_monitor = false;
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_open_file_is_in_use() {
+        let path = std::env::temp_dir().join(format!("zweidraehte-usb-{}", std::process::id()));
+        let file = std::fs::File::create(&path).expect("the file can be made");
+        let path = path.canonicalize().expect("it is there");
+        assert!(is_open(&path));
+
+        drop(file);
+        assert!(!is_open(&path));
+        std::fs::remove_file(path).expect("it is ours");
     }
 }

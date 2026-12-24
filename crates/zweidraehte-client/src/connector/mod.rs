@@ -42,7 +42,7 @@ pub use ip_secure::{IpSecureTunnelConnector, SecureCredentials, SecureError, Sec
 pub use ip_tunnel::IpTunnelConnector;
 pub use target::BusTarget;
 #[cfg(feature = "usb")]
-pub use usb::{UsbConnector, UsbSelector};
+pub use usb::{UsbConnector, UsbIdentification, UsbIdentity, UsbSelector, identify_usb, is_usb_in_use};
 
 /// Interface capabilities available after the connector opens.
 #[derive(Debug, Clone, Copy)]

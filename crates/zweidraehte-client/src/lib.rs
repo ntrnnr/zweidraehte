@@ -93,7 +93,7 @@ pub use connector::{
     SecuredServices, TunnelCount, ask_server, find_by_serial, local_networks, search_ip, search_ip_on,
 };
 #[cfg(feature = "usb")]
-pub use connector::{UsbConnector, UsbSelector};
+pub use connector::{UsbConnector, UsbIdentification, UsbIdentity, UsbSelector, identify_usb, is_usb_in_use};
 pub use security::{DeviceSecurityMode, SecurityEntry, SecurityStore, SeqNumberStore, SerialSync};
 /// Re-export commonly used proto types for convenience.
 pub use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
