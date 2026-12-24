@@ -107,11 +107,8 @@ pub enum SigningError {
     DuplicateManufacturer(String),
 
     #[error(
-        "cannot faithfully sign the file name {path:?}: it contains {character:?}, \
-         which the word-sort collation model is not validated to order the way \
-         Windows NLS (and therefore ETS) does, and a mis-ordered digest would \
-         make ETS reject the package; rename the file, or extend the model after \
-         validating the character against a real ETS-signed database"
+        "cannot sign the file name {path:?}: the place of {character:?} in the order of a \
+         signature is unknown, and ETS rejects a signature in the wrong order; rename the file"
     )]
     UnsortableDigestPath { path: String, character: char },
 

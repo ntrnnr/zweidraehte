@@ -187,23 +187,8 @@ pub fn verify_directory_signature(
         }
     };
 
-    // The package format orders file hashes with .NET's invariant comparer.
-    // .NET Framework on Windows delegates that comparer
-    // to NLS word sort, while real CvNext/Mono packages demonstrate the
-    // portable ASCII order below. Verification therefore tries both genuine
-    // runtime orders against the same exact member names and bytes.
-    let windows_digest = build_digest_string(files);
-    if verify_sha1(windows_digest.as_bytes(), &signature, KeyType::Converter)? {
-        return Ok(DirectorySignatureResult {
-            valid: true,
-            key: Some("knxconv".to_string()),
-            files: files.len(),
-            error: None,
-        });
-    }
-
-    let portable_digest = build_digest_string_with(files, portable_invariant_cmp);
-    if portable_digest != windows_digest && verify_sha1(portable_digest.as_bytes(), &signature, KeyType::Converter)? {
+    let digest = build_digest_string(files);
+    if verify_sha1(digest.as_bytes(), &signature, KeyType::Converter)? {
         return Ok(DirectorySignatureResult {
             valid: true,
             key: Some("knxconv".to_string()),
@@ -220,79 +205,133 @@ pub fn verify_directory_signature(
     })
 }
 
-/// The characters [`wordsort_cmp`] is *validated* to order exactly as the
-/// Windows NLS word sort does for the signed-package fixture corpus: ASCII
-/// alphanumerics, space, underscore, hyphen, period, and the path separators
-/// (`/` is normalized to `\` by [`build_digest_string`]).
-///
-/// [`sign_directory_contents`] refuses any path outside this set, whitelist
-/// rather than blacklist: other ASCII punctuation (`+`, `(`, ...) has a
-/// plausible but unproven ordering, and non-ASCII letters are known to
-/// mis-sort (raw codepoint instead of linguistic weight). Growing this set
-/// requires validating the new character's ordering against a real
-/// ETS-signed database, or against `CompareStringEx(LOCALE_NAME_INVARIANT,
-/// 0, ...)` on Windows — which is the actual comparer ETS uses.
-fn wordsort_validated(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '_' | '-' | '.' | '\\' | '/')
+/// The symbols of a path in the order in which Windows sorts them. All of them
+/// come before the digits, and the digits before the letters.
+const SYMBOLS_IN_ORDER: &str = " !\"#$%&()*,./:;?@[\\]^_`{|}~+<=>";
+
+/// How a character counts in the Windows word sort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SortWeight {
+    /// A symbol, by its place in [`SYMBOLS_IN_ORDER`].
+    Symbol(usize),
+    Digit(char),
+    /// A letter in lower case, and the weight of its accent.
+    Letter(char, u8),
+    /// A hyphen or an apostrophe. A word sort passes over them, so that
+    /// `co-op` stays beside `coop`.
+    Ignored(char),
+    /// A character whose place we do not know.
+    Unknown(char),
 }
 
-/// Compare two path strings the way .NET/Windows NLS *word sort* does.
-///
-/// The rule is validated to reproduce real product signatures byte-for-byte:
-/// non-alphanumeric punctuation (space, `_`,
-/// `.`, `-`, ...) sorts *before* digits and letters; digits before letters; the
-/// path separator `\` sorts after letters; letters compare case-insensitively,
-/// with the raw string breaking exact ties.
-///
-/// This is an ASCII-oriented model — it orders non-ASCII letters by raw
-/// codepoint rather than true NLS weights, which is why signing only accepts
-/// the [`wordsort_validated`] character set.
-fn wordsort_cmp(a: &str, b: &str) -> Ordering {
-    // Primary weight of a character: the leading class (punctuation < digits <
-    // letters < path separator) plus a within-class ordinal. Letters fold to
-    // lowercase so case never changes primary order.
-    fn weight(ch: char) -> (u8, u32) {
-        if ch.is_ascii_digit() {
-            (1, ch as u32)
-        } else if ch.is_alphabetic() {
-            (2, ch.to_lowercase().next().map_or(ch as u32, |c| c as u32))
-        } else if ch == '\\' {
-            (3, 0)
-        } else {
-            (0, 0)
+impl SortWeight {
+    fn of(ch: char) -> Self {
+        // Accents by their Windows weight. It decides only between names
+        // that are the same without their accents.
+        const ACUTE: u8 = 14;
+        const GRAVE: u8 = 15;
+        const CIRCUMFLEX: u8 = 18;
+        const DIAERESIS: u8 = 19;
+        const TILDE: u8 = 25;
+        const RING: u8 = 26;
+        const CEDILLA: u8 = 28;
+
+        // The capitals of Latin-1 have simple lower case forms.
+        let lower = ch.to_lowercase().next().unwrap_or(ch);
+        let accented = |base, accent| Self::Letter(base, accent);
+        match lower {
+            '-' | '\'' => Self::Ignored(lower),
+            '0'..='9' => Self::Digit(lower),
+            'a'..='z' => Self::Letter(lower, 0),
+            'á' => accented('a', ACUTE),
+            'à' => accented('a', GRAVE),
+            'â' => accented('a', CIRCUMFLEX),
+            'ä' => accented('a', DIAERESIS),
+            'ã' => accented('a', TILDE),
+            'å' => accented('a', RING),
+            'ç' => accented('c', CEDILLA),
+            'é' => accented('e', ACUTE),
+            'è' => accented('e', GRAVE),
+            'ê' => accented('e', CIRCUMFLEX),
+            'ë' => accented('e', DIAERESIS),
+            'í' => accented('i', ACUTE),
+            'ì' => accented('i', GRAVE),
+            'î' => accented('i', CIRCUMFLEX),
+            'ï' => accented('i', DIAERESIS),
+            'ñ' => accented('n', TILDE),
+            'ó' => accented('o', ACUTE),
+            'ò' => accented('o', GRAVE),
+            'ô' => accented('o', CIRCUMFLEX),
+            'ö' => accented('o', DIAERESIS),
+            'õ' => accented('o', TILDE),
+            'ú' => accented('u', ACUTE),
+            'ù' => accented('u', GRAVE),
+            'û' => accented('u', CIRCUMFLEX),
+            'ü' => accented('u', DIAERESIS),
+            'ý' => accented('y', ACUTE),
+            'ÿ' => accented('y', DIAERESIS),
+            _ => SYMBOLS_IN_ORDER.chars().position(|symbol| symbol == ch).map_or(Self::Unknown(ch), Self::Symbol),
         }
     }
-
-    // Compare weight tuples lexicographically (this already decides unequal
-    // lengths, shorter-prefix first); only a full weight-tie falls through to
-    // the raw string, mirroring Python's `(tuple(weights), path)` sort key.
-    a.chars().map(weight).cmp(b.chars().map(weight)).then_with(|| a.cmp(b))
 }
 
-/// Compare the portable ASCII path vocabulary used by CvNext/Mono.
+/// What decides the place of a path, in this order.
+#[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
+struct SortKey {
+    characters: Vec<SortWeight>,
+    accents: Vec<u8>,
+    capitals: Vec<bool>,
+    /// The hyphens and apostrophes, by the number of characters before them.
+    ignored: Vec<(usize, char)>,
+}
+
+impl SortKey {
+    fn of(path: &str) -> Self {
+        let mut key = Self::default();
+        for ch in path.chars() {
+            let (character, accent) = match SortWeight::of(ch) {
+                SortWeight::Ignored(ch) => {
+                    key.ignored.push((key.characters.len(), ch));
+                    continue;
+                }
+                SortWeight::Letter(base, accent) => (SortWeight::Letter(base, 0), accent),
+                other => (other, 0),
+            };
+            key.characters.push(character);
+            key.accents.push(accent);
+            key.capitals.push(ch.is_uppercase());
+        }
+        key
+    }
+}
+
+/// Compare two paths in the order of the Windows *word sort* (NLS, invariant
+/// culture), which is the order of the entries in a directory digest.
 ///
-/// The package digest uses `StringComparer.InvariantCulture`, but the
-/// collation backend is runtime-specific. For portable KNX archive filenames,
-/// Mono and non-Windows .NET packages in the fixture corpus order by
-/// case-insensitive ASCII code point. A raw tie-break keeps this a total order;
-/// package extraction independently rejects case-fold aliases.
-fn portable_invariant_cmp(a: &str, b: &str) -> Ordering {
-    a.bytes()
-        .map(|byte| byte.to_ascii_lowercase())
-        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
-        .then_with(|| a.cmp(b))
+/// Four things decide, each only where those before it leave a tie:
+///
+/// 1. the characters without accent and case, passing over hyphens and
+///    apostrophes,
+/// 2. the accents,
+/// 3. the case, lower case first,
+/// 4. the hyphens and apostrophes.
+///
+/// The weights are those of the Windows sorting table. The order reproduces
+/// the signatures of real product and project archives, among them
+/// directories with `ü`, `%`, `+` and parentheses in their file names and
+/// with names that differ only in case.
+///
+/// TODO: Letters that count as two (`ß`, `æ`) and everything beyond Latin-1
+/// are not covered, and [`sign_directory_contents`] refuses them.
+fn wordsort_cmp(a: &str, b: &str) -> Ordering {
+    SortKey::of(a).cmp(&SortKey::of(b))
 }
 
 /// Build the `path:hash,...` digest string, ordered the way ETS orders it.
 ///
-/// ETS signs directories on Windows/.NET Framework, placing the digest entries
-/// in a `SortedDictionary` whose comparer (`StringComparer.InvariantCulture`)
-/// is the Windows NLS *word sort*, reproduced here by [`wordsort_cmp`].
+/// ETS sorts the entries with the invariant culture of Windows, see
+/// [`wordsort_cmp`].
 fn build_digest_string(files: &[(String, &[u8])]) -> String {
-    build_digest_string_with(files, wordsort_cmp)
-}
-
-fn build_digest_string_with(files: &[(String, &[u8])], compare: fn(&str, &str) -> Ordering) -> String {
     // Calculate SHA1 hash for each file, normalising the path to Windows style.
     let mut file_hashes: Vec<(String, String)> = files
         .iter()
@@ -304,28 +343,22 @@ fn build_digest_string_with(files: &[(String, &[u8])], compare: fn(&str, &str) -
         })
         .collect();
 
-    file_hashes.sort_by(|a, b| compare(&a.0, &b.0));
+    file_hashes.sort_by(|a, b| wordsort_cmp(&a.0, &b.0));
 
     file_hashes.iter().map(|(path, hash)| format!("{}:{}", path, hash)).collect::<Vec<_>>().join(",")
 }
 
 /// Sign directory contents and return base64 signature.
 pub fn sign_directory_contents(files: &[(String, &[u8])], key: &ConverterKey) -> Result<String, SigningError> {
-    // Signing must commit to ONE ordering, and it must be the one ETS-on-Windows
-    // recomputes at import. `wordsort_cmp` guarantees that only for the
-    // character set it was validated against, so anything outside it is refused
-    // loudly: a name the model mis-orders would produce a digest our own
-    // verification happily accepts (same wrong order on both sides) but ETS
-    // rejects — a silent break.
-    // TODO: grow `wordsort_validated` (or port the NLS linguistic sort weights)
-    // should a real DB with richer file names ever show up.
+    // A name in the wrong place gives a signature that our own verification
+    // accepts, because it makes the same mistake, and that ETS rejects. So a
+    // name with a character of unknown order is refused.
     for (path, _) in files {
-        if let Some(ch) = path.chars().find(|&ch| !wordsort_validated(ch)) {
+        if let Some(ch) = path.chars().find(|&ch| matches!(SortWeight::of(ch), SortWeight::Unknown(_))) {
             return Err(SigningError::UnsortableDigestPath { path: path.clone(), character: ch });
         }
     }
 
-    // Sign with the order ETS itself uses, so ETS on Windows accepts our output.
     let digest = build_digest_string(files);
     let signature = sign_sha1(digest.as_bytes(), key)?;
     Ok(BASE64.encode(&signature))
@@ -633,31 +666,6 @@ mod tests {
         v
     }
 
-    fn portable_sorted(names: &[&str]) -> Vec<String> {
-        let mut paths: Vec<String> = names.iter().map(|path| (*path).to_owned()).collect();
-        paths.sort_by(|left, right| portable_invariant_cmp(left, right));
-        paths
-    }
-
-    #[test]
-    fn verifier_accepts_the_portable_invariant_order() {
-        let files = vec![
-            ("Baggages\\context_help_de-DE.zip".to_owned(), b"de-DE help".as_slice()),
-            ("Baggages\\context_help.zip".to_owned(), b"default help".as_slice()),
-            ("Catalog.xml".to_owned(), b"<Catalog/>".as_slice()),
-        ];
-        let windows_digest = build_digest_string(&files);
-        let portable_digest = build_digest_string_with(&files, portable_invariant_cmp);
-        assert_ne!(portable_digest, windows_digest, "fixture must distinguish the two runtime orders");
-
-        let signature =
-            BASE64.encode(sign_sha1(portable_digest.as_bytes(), &converter_key()).expect("portable digest signs"));
-        let result = verify_directory_signature(&files, &signature).expect("directory verification completes");
-        assert!(result.valid);
-        assert_eq!(result.key.as_deref(), Some("knxconv"));
-        assert_eq!(result.files, files.len());
-    }
-
     #[test]
     fn wordsort_punctuation_sorts_before_alphanumerics() {
         // The distinguishing rule vs ICU/ordinal: space/underscore/period sort
@@ -671,55 +679,39 @@ mod tests {
     #[test]
     fn wordsort_digits_before_letters_case_insensitive() {
         assert_eq!(wordsorted(&["b", "A", "1"]), ["1", "A", "b"]);
-        // Case does not change primary order (raw string only breaks exact ties).
-        assert_eq!(wordsorted(&["Symbol", "symbol"]), ["Symbol", "symbol"]);
+        // The case decides only between names that are otherwise the same.
+        assert_eq!(wordsorted(&["TW_75%.PNG", "TW_75%.png"]), ["TW_75%.png", "TW_75%.PNG"]);
+        assert_eq!(wordsorted(&["symbol2", "Symbol1"]), ["Symbol1", "symbol2"]);
     }
 
     #[test]
-    fn wordsort_path_separator_sorts_after_letters() {
-        // "Baggages.xml" precedes the "Baggages\\..." subtree because '.' (punct)
-        // sorts before '\\' (separator).
+    fn wordsort_puts_the_extension_before_the_path_separator() {
+        // "Baggages.xml" precedes the "Baggages\\..." subtree because '.'
+        // comes before '\\' among the symbols.
         assert_eq!(wordsorted(&["Baggages\\x.png", "Baggages.xml"]), ["Baggages.xml", "Baggages\\x.png"],);
     }
 
     #[test]
-    fn portable_invariant_keeps_extension_before_locale_suffix() {
-        assert_eq!(portable_sorted(&["Baggages\\context_help_de-DE.zip", "Baggages\\context_help.zip"]), [
-            "Baggages\\context_help.zip",
-            "Baggages\\context_help_de-DE.zip"
-        ],);
-        assert_eq!(wordsorted(&["Baggages\\context_help_de-DE.zip", "Baggages\\context_help.zip"]), [
-            "Baggages\\context_help_de-DE.zip",
-            "Baggages\\context_help.zip"
-        ],);
+    fn wordsort_symbols_have_an_order_of_their_own() {
+        assert_eq!(wordsorted(&["help_de-DE.zip", "help.zip"]), ["help.zip", "help_de-DE.zip"]);
+        assert_eq!(wordsorted(&["a+", "a_", "a.", "a%", "a "]), ["a ", "a%", "a.", "a_", "a+"]);
     }
 
     #[test]
-    fn wordsort_nonascii_letters_sort_by_codepoint_not_nls() {
-        // Documents the model's known gap, it does not bless it: real NLS
-        // places `Ä` (U+00C4) next to `A`, i.e. before `B`; the model uses the
-        // raw codepoint and puts it after. This is exactly why
-        // `sign_directory_contents` only accepts the validated character set.
-        assert_eq!(wordsorted(&["Ärger.png", "Beta.png"]), ["Beta.png", "Ärger.png"]);
+    fn wordsort_passes_over_hyphens() {
+        assert_eq!(wordsorted(&["co-op", "coop", "con"]), ["con", "coop", "co-op"]);
     }
 
     #[test]
-    fn signing_rejects_paths_outside_the_validated_charset() {
-        // Both guard rejections fire before any key material is touched, so
-        // this test does not need converter_key.xml.
+    fn wordsort_accents_decide_only_between_equal_names() {
+        assert_eq!(wordsorted(&["Beta.png", "Ärger.png", "Arger.png"]), ["Arger.png", "Ärger.png", "Beta.png"]);
+        assert_eq!(wordsorted(&["grün.png", "gruen.png", "grun_1.png"]), ["gruen.png", "grün.png", "grun_1.png"]);
+    }
 
-        // Non-ASCII letters are known to mis-sort (see the codepoint test).
-        let files = vec![("Bäggage.png".to_string(), b"content".as_slice())];
-        let err =
-            sign_directory_contents(&files, &converter_key()).expect_err("non-ASCII letters must not be signable");
-        assert!(matches!(err, SigningError::UnsortableDigestPath { character: 'ä', .. }), "got: {err}");
-
-        // ASCII outside the validated set is refused too — whitelist, not
-        // blacklist: parentheses plausibly sort like other punctuation, but no
-        // real signature has proven it.
-        let files = vec![("Symbol (1).png".to_string(), b"content".as_slice())];
-        let err = sign_directory_contents(&files, &converter_key())
-            .expect_err("unvalidated punctuation must not be signable");
-        assert!(matches!(err, SigningError::UnsortableDigestPath { character: '(', .. }), "got: {err}");
+    #[test]
+    fn signing_refuses_a_name_of_unknown_order() {
+        let files = vec![("Straße.png".to_string(), b"content".as_slice())];
+        let err = sign_directory_contents(&files, &converter_key()).expect_err("the place of the letter is unknown");
+        assert!(matches!(err, SigningError::UnsortableDigestPath { character: 'ß', .. }), "got: {err}");
     }
 }
