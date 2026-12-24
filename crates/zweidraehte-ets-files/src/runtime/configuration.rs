@@ -305,8 +305,12 @@ fn validate_value(device: &Device, param_id: &str, value: &ParameterValue) -> Re
         }
         (ParameterTypeDef::TypeText(t), ParameterValue::Text(s)) => {
             let capacity = (t.size_in_bit / 8) as usize;
-            if s.len() > capacity {
-                return Err(invalid(format!("{} bytes of text exceed the field's {capacity}", s.len())));
+            // Most programs store an octet for each character. One that
+            // stores UTF-8 may have less room; a load then leaves out whole
+            // characters at the end.
+            let characters = s.chars().count();
+            if characters > capacity {
+                return Err(invalid(format!("{characters} characters of text exceed the field's {capacity}")));
             }
 
             // A pattern the editor cannot check refuses every value rather
